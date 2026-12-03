@@ -104,24 +104,26 @@ def test_managed_admission_uses_terminal_observations_and_full_replay(
     path = store._turn_path(sid, tid)
     assert store.queued_turns(sid, strict=True) == []
 
-    read_json = chat_store._read_json
+    read_text = Path.read_text
     reads = []
 
-    def observe_read(candidate: Path) -> dict:
+    def observe_read(candidate: Path, *args, **kwargs):
         if candidate == path:
             reads.append(candidate)
-        return read_json(candidate)
+        return read_text(candidate, *args, **kwargs)
 
-    monkeypatch.setattr(chat_store, "_read_json", observe_read)
+    monkeypatch.setattr(Path, "read_text", observe_read)
     _, created = store.create_turn(sid, client_turn_id="new-managed", message="New App request")
     assert created
     if file_change_fingerprint(path) is not None:
         assert not reads
 
     store.update_turn(sid, tid, response={"message": "Updated App answer"})
+    reads.clear()
     replay, created = store.create_turn(sid, **request)
     assert not created
     assert replay["turn_id"] == tid and replay["response"]["message"] == "Updated App answer"
+    assert reads
     with pytest.raises(ValueError, match="different request"):
         store.create_turn(sid, **{**request, "message": "Conflicting App request"})
 

@@ -36,6 +36,7 @@ from .chat.ingress_common import (
     QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
     QueuedTurnAttachmentRecoveryError,
 )
+from .chat.ingress_discovery import admission_turn_rows
 from .control_plane.chat_turn_acceptance import (
     CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA,
     AcceptedManagedTurn,
@@ -1035,9 +1036,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             turns_dir = self._session_dir(session_token) / "turns"
             turns = []
             existing = None
-            for path, turn, fresh in self._turn_discovery_rows(session_token, turns_dir, _read_json):
-                if turn.get("schema_version") != CHAT_TURN_SCHEMA_VERSION:
-                    continue
+            for path, turn, fresh in admission_turn_rows(self, session_token, turns_dir):
                 # The planner needs live prepared Turns and the full
                 # current request when its client ID matches.
                 if existing is None and turn.get("client_turn_id") == client_id:
