@@ -36,6 +36,11 @@ import {
 } from "../../loopx/control_plane/quota/unsettled_host_turn_recovery.ts";
 import { requireJsonObject } from "../../loopx/control_plane/runtime_decode.ts";
 import {
+  readGoalRolloutEventSnapshot,
+  type GoalRolloutEventSnapshot,
+} from "../../loopx/control_plane/rollout_receipt_log.ts";
+import { isDeeplyFrozenReceiptLogRecords } from "../../loopx/control_plane/runtime/receipt_log_snapshot.ts";
+import {
   AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
   AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID,
   AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION,
@@ -1182,9 +1187,9 @@ test("accepted semantic progress settles its Turn while the Todo stays open", as
       ["mismatched outcome", {triggers: [{kind: "material_delivery_outcome", delivery_outcome: "outcome_gap"}]}],
     ].map(([name, patch]) => ({name: String(name), spend: true, checkpoint: {...checkpoint, ...(patch as Record<string, unknown>)}, expected: "open"})),
     ...["goal_id", "agent_id", "todo_id", "turn_instance_id"].map(field => ({
-      name: `other ${field}`, spend: true, patch: {[field]: "other"}, expected: "open",
+      name: `other ${field}`, spend: true, patch: {[field]: "other"}, expected: null,
     })),
-    {name: "other effect", spend: true, patch: {settlement_identity: {...identity, effect_id: "other"}}, expected: "open"},
+    {name: "other effect", spend: true, patch: {settlement_identity: {...identity, effect_id: "other"}}, expected: null},
   ];
   for (const entry of cases) await t.test(entry.name, async () => {
     const root = await fixture({writeback: true, spend: entry.spend,
@@ -1203,6 +1208,7 @@ test("accepted semantic progress settles its Turn while the Todo stays open", as
       }
       const result = await readQuotaSettlement(request(root));
       assert.equal(result.replay_phase, entry.expected);
+      if (entry.expected === null) assert.equal((result.identity as any).result.failure.kind, "identity_mismatch");
       assert.equal(result.completion_event, null);
       assert.equal((result.terminal_closeout as any).payload.ok, false);
       if (entry.name === "paid progress") assert.equal((result.progress as any).state, "settled");
@@ -1234,10 +1240,10 @@ test("qualified path replan closes its Turn without a preselected obligation or 
       semantic_delta: {schema_version: "replan_semantic_delta_v0", accepted: false}}, spend: true, expected: "open"},
     {name: "wrong delta schema", ack: {...accepted, delta_contract: {schema_version: "other", delta_present: true}}, spend: true, expected: "open"},
     ...["goal_id", "agent_id", "todo_id", "turn_instance_id"].map(field => ({
-      name: `wrong ${field}`, ack: accepted, spend: true, patch: {[field]: "other"}, expected: "open",
+      name: `wrong ${field}`, ack: accepted, spend: true, patch: {[field]: "other"}, expected: null,
     })),
     {name: "wrong effect", ack: accepted, spend: true,
-      patch: {settlement_identity: {...identity, effect_id: "other"}}, expected: "open"},
+      patch: {settlement_identity: {...identity, effect_id: "other"}}, expected: null},
   ];
   for (const entry of cases) await t.test(entry.name, async () => {
     const root = await fixture({writeback: true, spend: entry.spend, autonomousReplanAck: entry.ack});
@@ -1255,6 +1261,7 @@ test("qualified path replan closes its Turn without a preselected obligation or 
       }
       const result = await readQuotaSettlement(request(root));
       assert.equal(result.replay_phase, entry.expected);
+      if (entry.expected === null) assert.equal((result.identity as any).result.failure.kind, "identity_mismatch");
       if ("remove" in entry && entry.remove === "refresh_state") {
         assert.equal((result.progress as any).state, "writeback_receipt_required");
         assert.equal((result.progress as any).next_step, "durable_writeback");
@@ -1271,7 +1278,7 @@ test("in-flight replay rejects unaccepted checkpoints and unrelated identities",
     delivery_boundary: "in_flight_continuation",
     triggers: [{kind: "in_flight_continuation", todo_id: todoId}],
   };
-  const patches: [string, Record<string, unknown>][] = [
+  const patches: [string, Record<string, unknown>, boolean?][] = [
     ["checkpoint absent", {vision_checkpoint: null}],
     ["checkpoint malformed", {vision_checkpoint: []}],
     ["not accepted", {vision_checkpoint: {...checkpoint, satisfied: false}}],
@@ -1283,10 +1290,10 @@ test("in-flight replay rejects unaccepted checkpoints and unrelated identities",
     ["trigger other Todo", {vision_checkpoint: {...checkpoint, triggers: [{kind: "in_flight_continuation", todo_id: "todo_other"}]}}],
     ["trigger wrong kind", {vision_checkpoint: {...checkpoint, triggers: [{kind: "vision_unchanged", todo_id: todoId}]}}],
     ...["surface_only", "outcome_gap", "primary_goal_outcome"].map(outcome => [outcome, {delivery_outcome: outcome}] as [string, Record<string, unknown>]),
-    ...["goal_id", "agent_id", "todo_id", "turn_instance_id"].map(field => [field, {[field]: "other"}] as [string, Record<string, unknown>]),
-    ["effect mismatch", {settlement_identity: {...identity, effect_id: "other"}}],
+    ...["goal_id", "agent_id", "todo_id", "turn_instance_id"].map(field => [field, {[field]: "other"}, true] as [string, Record<string, unknown>, boolean]),
+    ["effect mismatch", {settlement_identity: {...identity, effect_id: "other"}}, true],
   ];
-  for (const [name, patch] of patches) await t.test(name, async () => {
+  for (const [name, patch, conflicting] of patches) await t.test(name, async () => {
     const root = await fixture({writeback: true, spend: true, visionCheckpoint: checkpoint});
     try {
       const path = join(root, "goals", goalId, "runs", "index.jsonl");
@@ -1294,7 +1301,8 @@ test("in-flight replay rejects unaccepted checkpoints and unrelated identities",
       runs[0] = {...runs[0], ...patch};
       await writeFile(path, runs.map(run => JSON.stringify(run)).join("\n") + "\n");
       const result = await readQuotaSettlement(request(root));
-      assert.equal(result.replay_phase, "open");
+      assert.equal(result.replay_phase, conflicting ? null : "open");
+      if (conflicting) assert.equal((result.identity as any).result.failure.kind, "identity_mismatch");
       assert.equal(result.completion_event, null);
     } finally { await rm(root, {recursive: true, force: true}); }
   });
@@ -1741,6 +1749,55 @@ test("recovers legacy quota commit rows by exact effect ref", async () => {
   assert.equal((result.spend as any).result.failure.kind, "receipt_missing");
 });
 
+test("a conflicting debit stays unresolved even beside a matching debit", async t => {
+  const valid = {classification: "quota_slot_spent", goal_id: goalId, agent_id: agentId,
+    effect_ref: `${identity.effect_id}#quota_spend`};
+  const mixed = {...valid, turn_instance_id: "another-turn"};
+  for (const [name, rows] of [["older", [mixed, valid]], ["newer", [valid, mixed]]] as const) {
+    await t.test(name, async () => {
+      const root = await fixture({spend: true});
+      try {
+        const index = join(root, "goals", goalId, "runs", "index.jsonl");
+        await appendFile(index, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+        const result = await readQuotaSettlement(request(root));
+        assert.equal((result.identity as any).result.failure.kind, "identity_mismatch");
+        assert.equal(result.spend_run, null);
+        assert.equal(result.replay_phase, null);
+      } finally { await rm(root, {recursive:true, force:true}); }
+    });
+  }
+});
+
+test("a conflicting row in another Goal lifetime cannot hold the admitted owner", async () => {
+  const root = await fixture({spend:true, writeback:true, goalRef:{goal_id:goalId, goal_instance_id:instanceA}});
+  try {
+    await appendSpendRun(root, {goal_ref:{goal_id:goalId, goal_instance_id:instanceB}, turn_instance_id:"another-turn"});
+    await withSourceAdmission(root, instanceA, instanceA, async binding => {
+      const result = await readQuotaSettlement(request(root, binding));
+      assert.equal((result.identity as any).result.failure, null);
+      assert.equal((result.spend_run as any).goal_ref.goal_instance_id, instanceA);
+    });
+  } finally { await rm(root, {recursive:true, force:true}); }
+});
+
+test("a distinct Turn beside a legacy debit does not prevent receipt repair", async () => {
+  const root = await fixture();
+  try {
+    const otherTurn = "another-turn";
+    const other = settlementIdentity({goal_id:goalId, agent_id:agentId, todo_id:todoId, turn_instance_id:otherTurn});
+    const rows = [
+      {classification:"quota_slot_spent", goal_id:goalId, agent_id:agentId, effect_ref:`${identity.effect_id}#quota_spend`},
+      {classification:"quota_slot_spent", goal_id:goalId, agent_id:agentId, todo_id:todoId, turn_instance_id:otherTurn,
+        effect_ref:`${other.effect_id}#quota_spend`, settlement_identity:other},
+    ];
+    await appendFile(join(root, "goals", goalId, "runs", "index.jsonl"), rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+    const result = await readQuotaSettlement(request(root));
+    assert.equal((result.identity as any).result.failure, null);
+    assert.equal((result.spend_run as any).effect_ref, rows[0].effect_ref);
+    assert.equal((result.spend as any).result.failure.kind, "receipt_missing");
+  } finally { await rm(root, {recursive:true, force:true}); }
+});
+
 test("rejects a writeback run persisted under another goal", async () => {
   const runtimeRoot = await fixture();
   await appendFile(
@@ -1759,7 +1816,7 @@ test("rejects a writeback run persisted under another goal", async () => {
   const result = await readQuotaSettlement(request(runtimeRoot));
 
   assert.equal(result.writeback_run, null);
-  assert.equal((result.writeback as any).result.failure.kind, "writeback_missing");
+  assert.equal((result.writeback as any).result.failure.kind, "identity_mismatch");
 });
 
 test("does not pair a writeback run from another settlement effect", async () => {
@@ -1780,7 +1837,7 @@ test("does not pair a writeback run from another settlement effect", async () =>
   const result = await readQuotaSettlement(request(runtimeRoot));
 
   assert.equal(result.writeback_run, null);
-  assert.equal((result.writeback as any).result.failure.kind, "writeback_missing");
+  assert.equal((result.writeback as any).result.failure.kind, "identity_mismatch");
 });
 
 test("does not pair a spend run from another settlement effect", async () => {
@@ -1800,7 +1857,7 @@ test("does not pair a spend run from another settlement effect", async () => {
   const result = await readQuotaSettlement(request(runtimeRoot));
 
   assert.equal(result.spend_run, null);
-  assert.equal((result.spend as any).result.failure.kind, "receipt_missing");
+  assert.equal((result.spend as any).result.failure.kind, "identity_mismatch");
 });
 
 test("does not pair a spend run when effect identities conflict either way", async () => {
@@ -1830,7 +1887,7 @@ test("does not pair a spend run when effect identities conflict either way", asy
     const result = await readQuotaSettlement(request(runtimeRoot));
 
     assert.equal(result.spend_run, null);
-    assert.equal((result.spend as any).result.failure.kind, "receipt_missing");
+    assert.equal((result.spend as any).result.failure.kind, "identity_mismatch");
   }
 });
 
@@ -1867,7 +1924,7 @@ test("does not pair a spend row with malformed native effect metadata", async ()
   const result = await readQuotaSettlement(request(runtimeRoot));
 
   assert.equal((result.spend as any).payload.ok, false);
-  assert.equal((result.spend as any).result.failure.kind, "receipt_missing");
+  assert.equal((result.spend as any).result.failure.kind, "identity_mismatch");
 });
 
 test("does not pair a spend row with non-object native effect metadata", async () => {
@@ -1878,7 +1935,7 @@ test("does not pair a spend row with non-object native effect metadata", async (
   const result = await readQuotaSettlement(request(runtimeRoot));
 
   assert.equal((result.spend as any).payload.ok, false);
-  assert.equal((result.spend as any).result.failure.kind, "receipt_missing");
+  assert.equal((result.spend as any).result.failure.kind, "identity_mismatch");
 });
 
 test("does not pair a spend row with malformed persisted settlement identity", async () => {
@@ -1900,7 +1957,7 @@ test("does not pair a spend row with malformed persisted settlement identity", a
     const result = await readQuotaSettlement(request(runtimeRoot));
 
     assert.equal(result.spend_run, null);
-    assert.equal((result.spend as any).result.failure.kind, "receipt_missing");
+    assert.equal((result.spend as any).result.failure.kind, "identity_mismatch");
   }
 });
 
@@ -2797,5 +2854,129 @@ test("default verified writeback without boundary or completion enters settlemen
         await rm(runtimeRoot, {recursive: true, force: true});
       }
     });
+  }
+});
+
+test("readQuotaSettlementSnapshot reuses frozen index maps and rebuilds after append", async () => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-settlement-index-"));
+  try {
+    const goalRoot = join(root, "goals", goalId);
+    const runsDir = join(goalRoot, "runs");
+    await mkdir(runsDir, { recursive: true });
+    const rolloutPath = join(goalRoot, "rollout-event-log.jsonl");
+    const runsPath = join(runsDir, "index.jsonl");
+    await writeFile(
+      rolloutPath,
+      JSON.stringify({
+        schema_version: "loopx_rollout_event_v0",
+        goal_id: goalId,
+        agent_id: agentId,
+        run_id: turnId,
+        event_kind: "quota_should_run",
+        details: { todo_id: todoId },
+      }) + "\n",
+    );
+    await writeFile(
+      runsPath,
+      JSON.stringify({
+        goal_id: goalId,
+        agent_id: agentId,
+        turn_instance_id: turnId,
+        effect_ref: identity.effect_id,
+      }) + "\n",
+    );
+    const first = await readQuotaSettlementSnapshot(root, goalId);
+    const second = await readQuotaSettlementSnapshot(root, goalId);
+    assert.equal(second.eventsByTurn, first.eventsByTurn);
+    assert.equal(second.runsByTurn, first.runsByTurn);
+    assert.equal(second.runsByEffectRef, first.runsByEffectRef);
+    assert.equal(second.runPositions, first.runPositions);
+    assert.ok(Object.isFrozen(second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`)));
+
+    await appendFile(
+      runsPath,
+      JSON.stringify({
+        goal_id: goalId,
+        agent_id: agentId,
+        turn_instance_id: "turn-settlement-2",
+        effect_ref: "effect-2",
+      }) + "\n",
+    );
+    const updated = await readQuotaSettlementSnapshot(root, goalId);
+    assert.notEqual(updated.runsByTurn, first.runsByTurn);
+    assert.equal(updated.runs.length, 2);
+    assert.equal(updated.eventsByTurn, first.eventsByTurn);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("shallow-frozen synthetic rolloutSnapshot does not cache stale eventsByTurn across mutation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-settlement-shallow-freeze-"));
+  try {
+    const goalRoot = join(root, "goals", goalId);
+    const runsDir = join(goalRoot, "runs");
+    await mkdir(runsDir, { recursive: true });
+    await writeFile(
+      join(goalRoot, "rollout-event-log.jsonl"),
+      JSON.stringify({
+        schema_version: "loopx_rollout_event_v0",
+        goal_id: goalId,
+        agent_id: agentId,
+        run_id: turnId,
+        event_kind: "quota_should_run",
+        details: { todo_id: todoId },
+      }) + "\n",
+    );
+    await writeFile(
+      join(runsDir, "index.jsonl"),
+      JSON.stringify({
+        goal_id: goalId,
+        agent_id: agentId,
+        turn_instance_id: turnId,
+        effect_ref: identity.effect_id,
+      }) + "\n",
+    );
+
+    const mutableEvent: Record<string, unknown> = {
+      schema_version: "loopx_rollout_event_v0",
+      goal_id: goalId,
+      agent_id: agentId,
+      run_id: turnId,
+      event_kind: "quota_should_run",
+      details: { todo_id: todoId },
+    };
+    const syntheticSnapshot: GoalRolloutEventSnapshot = {
+      runtimeRoot: root,
+      goalId,
+      events: Object.freeze([mutableEvent]),
+      eventLines: Object.freeze([1]),
+      malformedLines: Object.freeze([]),
+      firstStrictErrorLine: null,
+      unterminatedRecordLine: null,
+    };
+    assert.equal(isDeeplyFrozenReceiptLogRecords(syntheticSnapshot.events), false);
+
+    const first = await readQuotaSettlementSnapshot(root, goalId, syntheticSnapshot);
+    assert.deepEqual(first.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`), [mutableEvent]);
+
+    mutableEvent.run_id = "turn-settlement-mutated";
+    const second = await readQuotaSettlementSnapshot(root, goalId, syntheticSnapshot);
+    assert.notEqual(second.eventsByTurn, first.eventsByTurn);
+    assert.equal(second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`), undefined);
+    assert.deepEqual(
+      second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000turn-settlement-mutated`),
+      [mutableEvent],
+    );
+
+    // Real disk snapshot passed explicitly still reuses the WeakMap index.
+    const diskSnapshot = (await readGoalRolloutEventSnapshot(root, goalId))!;
+    assert.equal(isDeeplyFrozenReceiptLogRecords(diskSnapshot.events), true);
+    const diskFirst = await readQuotaSettlementSnapshot(root, goalId, diskSnapshot);
+    const diskSecond = await readQuotaSettlementSnapshot(root, goalId, diskSnapshot);
+    assert.equal(diskSecond.eventsByTurn, diskFirst.eventsByTurn);
+    assert.equal(diskSecond.runsByTurn, diskFirst.runsByTurn);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });

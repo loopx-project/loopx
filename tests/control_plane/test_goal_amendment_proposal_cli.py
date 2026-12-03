@@ -651,7 +651,9 @@ def test_cli_list_path_traversal_sibling_fails_closed(
     assert "gap_victim_001" not in str(payload)
 
 
-def test_cli_list_path_traversal_dotdot_fails_closed(
+@pytest.mark.parametrize("goal_id", ["..", "/victim", "victim/extra"])
+def test_cli_list_rejects_invalid_goal_id(
+    goal_id: str,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -663,51 +665,7 @@ def test_cli_list_path_traversal_dotdot_fails_closed(
         "goal-amendment-proposal",
         "--list",
         "--goal-id",
-        "..",
-        "--format",
-        "json",
-    )
-
-    assert exit_code == 1
-    assert payload["ok"] is False
-    assert "single path segment" in payload["error"]
-
-
-def test_cli_list_absolute_path_fails_closed(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    paths = _write_fixture(tmp_path)
-
-    exit_code, payload, _ = _run_amendment_cli(
-        capsys,
-        paths["registry"],
-        "goal-amendment-proposal",
-        "--list",
-        "--goal-id",
-        "/victim",
-        "--format",
-        "json",
-    )
-
-    assert exit_code == 1
-    assert payload["ok"] is False
-    assert "single path segment" in payload["error"]
-
-
-def test_cli_list_path_separator_fails_closed(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    paths = _write_fixture(tmp_path)
-
-    exit_code, payload, _ = _run_amendment_cli(
-        capsys,
-        paths["registry"],
-        "goal-amendment-proposal",
-        "--list",
-        "--goal-id",
-        "victim/extra",
+        goal_id,
         "--format",
         "json",
     )

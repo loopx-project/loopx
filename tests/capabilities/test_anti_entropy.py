@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -16,6 +20,51 @@ from loopx.capabilities.anti_entropy import (
     verify_delete_first,
 )
 from loopx.capabilities.catalog import BUILTIN_CAPABILITIES
+from loopx.entrypoint import main as entrypoint_main
+
+
+def _run_anti_entropy_cli(
+    args: list[str],
+    *,
+    input_bytes: bytes = b"",
+    via_subprocess: bool = False,
+) -> subprocess.CompletedProcess[bytes]:
+    if via_subprocess:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *args],
+            input=input_bytes,
+            capture_output=True,
+        )
+    stdout, stderr = io.StringIO(), io.StringIO()
+    saved_stdin = sys.stdin
+    sys.stdin = io.TextIOWrapper(io.BytesIO(input_bytes), encoding="utf-8")
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                code = int(entrypoint_main(args))
+            except SystemExit as exc:
+                raw_code = exc.code
+                code = 0 if raw_code is None else (int(raw_code) if isinstance(raw_code, int) else 1)
+    finally:
+        sys.stdin = saved_stdin
+    return subprocess.CompletedProcess(
+        args,
+        code,
+        stdout.getvalue().encode("utf-8"),
+        stderr.getvalue().encode("utf-8"),
+    )
+
+
+def _typescript_api_rename() -> tuple[str, RetirementBasis]:
+    diff = """
+--- a/service.mjs
++++ b/service.mjs
+@@ -1,2 +1,2 @@
+-export function old_api() { return 1; }
++export function new_api() { return 2; }
+"""
+    basis = RetirementBasis(target_symbols=("old_api",))
+    return diff, basis
 
 
 def test_catalog_registration() -> None:
@@ -298,8 +347,6 @@ def test_retirement_basis_type_validation() -> None:
 
 def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
     """Verify CLI returns exit code 1 on rejection, 0 on pass, and 2 on invalid basis JSON."""
-    import subprocess
-    import sys
 
     workspace = _make_workspace(
         tmp_path,
@@ -315,11 +362,8 @@ def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
  def old_api():
      return 1
 """
-    proc_fail = subprocess.run(
+    proc_fail = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -331,8 +375,8 @@ def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
             "--format",
             "json",
         ],
-        input=diff_fail.encode("utf-8"),
-        capture_output=True,
+        input_bytes=diff_fail.encode("utf-8"),
+        via_subprocess=True,
     )
     assert proc_fail.returncode == 1
 
@@ -347,11 +391,8 @@ def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
 +def new_api():
 +    return 2
 """
-    proc_pass = subprocess.run(
+    proc_pass = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -363,17 +404,14 @@ def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
             "--format",
             "json",
         ],
-        input=diff_pass.encode("utf-8"),
-        capture_output=True,
+        input_bytes=diff_pass.encode("utf-8"),
+        via_subprocess=True,
     )
     assert proc_pass.returncode == 0
 
     # 3. Invalid basis JSON array -> exit code 2
-    proc_err = subprocess.run(
+    proc_err = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -383,17 +421,14 @@ def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
             "--format",
             "json",
         ],
-        input=b"",
-        capture_output=True,
+        input_bytes=b"",
+        via_subprocess=True,
     )
     assert proc_err.returncode == 2
 
     # 4. Nonexistent workspace directory -> exit code 2
-    proc_ws = subprocess.run(
+    proc_ws = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -405,17 +440,13 @@ def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
             "--format",
             "json",
         ],
-        input=diff_pass.encode("utf-8"),
-        capture_output=True,
+        input_bytes=diff_pass.encode("utf-8"),
     )
     assert proc_ws.returncode == 2
 
     # 5. verify without any basis -> input error, never a silent pass
-    proc_no_basis = subprocess.run(
+    proc_no_basis = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -423,18 +454,14 @@ def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
             "--format",
             "json",
         ],
-        input=b"",
-        capture_output=True,
+        input_bytes=b"",
     )
     assert proc_no_basis.returncode == 2
     assert b"retirement basis" in proc_no_basis.stderr
 
     # 6. verify with a basis that declares no retirement target -> input error
-    proc_no_target = subprocess.run(
+    proc_no_target = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -444,8 +471,7 @@ def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
             "--format",
             "json",
         ],
-        input=b"",
-        capture_output=True,
+        input_bytes=b"",
     )
     assert proc_no_target.returncode == 2
 
@@ -902,14 +928,7 @@ def test_receipt_without_basis_has_empty_provenance(tmp_path: Path) -> None:
 
 def test_typescript_cross_file_reference_rejects_and_prevents_false_retirement(tmp_path: Path) -> None:
     """Verify cross-file TS/JS member access (api.old_api()) blocks retirement certification."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     ws = _make_workspace(
         tmp_path / "ws_unmigrated",
         {
@@ -1182,14 +1201,7 @@ def test_typescript_static_computed_member_reference_blocks_retirement(
     tmp_path: Path,
 ) -> None:
     """A statically named computed member access is an active reference."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_unmigrated",
         {
@@ -1268,14 +1280,7 @@ def test_typescript_escaped_static_computed_member_blocks_retirement(
     tmp_path: Path, escaped_name: str
 ) -> None:
     """An escaped static member name is the same executable reference."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_escaped_member",
         {
@@ -1298,14 +1303,7 @@ def test_typescript_escaped_bare_identifier_blocks_retirement(
     tmp_path: Path, escaped_name: str
 ) -> None:
     """Escapes in a bare identifier reference are equally executable."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_escaped_identifier",
         {
@@ -1331,14 +1329,7 @@ def test_typescript_malformed_escape_requires_insufficient_evidence(
     tmp_path: Path, malformed: str
 ) -> None:
     """A malformed executable escape cannot be certified as absent evidence."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_malformed_escape",
         {
@@ -1360,14 +1351,7 @@ def test_typescript_escaped_member_migrated_and_harmless_text_pass(
     tmp_path: Path,
 ) -> None:
     """Migrated escaped calls and ordinary escaped strings stay non-blocking."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_escaped_harmless",
         {
@@ -1389,8 +1373,6 @@ def test_typescript_escaped_member_migrated_and_harmless_text_pass(
 
 def test_typescript_escaped_call_real_cli_exit_code(tmp_path: Path) -> None:
     """The real CLI rejects the escaped caller with a non-zero exit code."""
-    import subprocess
-    import sys
 
     diff = """
 --- a/service.mjs
@@ -1409,11 +1391,8 @@ def test_typescript_escaped_call_real_cli_exit_code(tmp_path: Path) -> None:
             ),
         },
     )
-    proc = subprocess.run(
+    proc = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -1425,22 +1404,14 @@ def test_typescript_escaped_call_real_cli_exit_code(tmp_path: Path) -> None:
             "--format",
             "json",
         ],
-        input=diff.encode("utf-8"),
-        capture_output=True,
+        input_bytes=diff.encode("utf-8"),
     )
     assert proc.returncode == 1, proc.stdout + proc.stderr
 
 
 def test_typescript_escaped_regex_pattern_is_not_a_reference(tmp_path: Path) -> None:
     """Escape-like text inside a regex literal is pattern text, not a call."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_regex_pattern",
         {
@@ -1475,14 +1446,7 @@ def test_typescript_static_member_trivia_blocks_retirement(
     tmp_path: Path, before: str, after: str
 ) -> None:
     """Legal JS whitespace/comments between member tokens are not an escape hatch."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_trivia",
         {
@@ -1504,14 +1468,7 @@ def test_typescript_static_member_trivia_blocks_retirement(
 def test_typescript_escaped_key_with_trivia_blocks_retirement(
     tmp_path: Path, trivia: str
 ) -> None:
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_escaped_trivia",
         {
@@ -1547,14 +1504,7 @@ def test_typescript_static_key_expression_blocks_retirement(
     tmp_path: Path, key_expression: str
 ) -> None:
     """A static key expression is the same executable member reference."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_key_expr",
         {
@@ -1575,14 +1525,7 @@ def test_typescript_static_key_expression_blocks_retirement(
 def test_typescript_optional_chain_with_member_trivia_blocks_retirement(
     tmp_path: Path,
 ) -> None:
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_optional_trivia",
         {
@@ -1638,14 +1581,7 @@ def test_typescript_type_level_member_forms_block_retirement(
 def test_typescript_static_member_trivia_migrated_and_harmless_pass(
     tmp_path: Path,
 ) -> None:
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_trivia_harmless",
         {
@@ -1665,14 +1601,7 @@ def test_typescript_static_member_trivia_migrated_and_harmless_pass(
 
 
 def test_typescript_unclosed_member_comment_fails_closed(tmp_path: Path) -> None:
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_unclosed_member_comment",
         {
@@ -1694,14 +1623,7 @@ def test_typescript_multiline_member_preserves_later_direct_reference(
     tmp_path: Path,
 ) -> None:
     """Consuming member newlines must not shift later line mapping."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_line_mapping",
         {
@@ -1722,8 +1644,6 @@ def test_typescript_multiline_member_preserves_later_direct_reference(
 
 def test_typescript_member_trivia_real_cli_exit_code(tmp_path: Path) -> None:
     """Reviewer-shaped real CLI cases: newline, block comment, line comment."""
-    import subprocess
-    import sys
 
     cases = (
         "api[\n'old_api'\n]()",
@@ -1748,11 +1668,8 @@ def test_typescript_member_trivia_real_cli_exit_code(tmp_path: Path) -> None:
                 ),
             },
         )
-        proc = subprocess.run(
+        proc = _run_anti_entropy_cli(
             [
-                sys.executable,
-                "-m",
-                "loopx.cli",
                 "anti-entropy",
                 "verify",
                 "--diff-file",
@@ -1764,8 +1681,7 @@ def test_typescript_member_trivia_real_cli_exit_code(tmp_path: Path) -> None:
                 "--format",
                 "json",
             ],
-            input=diff.encode("utf-8"),
-            capture_output=True,
+            input_bytes=diff.encode("utf-8"),
         )
         assert proc.returncode == 1, (caller, proc.stdout, proc.stderr)
 
@@ -1784,14 +1700,7 @@ def test_typescript_unicode_trivia_static_member_blocks_retirement(
     tmp_path: Path, before: str, after: str
 ) -> None:
     """Legal non-ASCII whitespace/line terminators are trivia, not an escape hatch."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_unicode_trivia",
         {
@@ -1820,14 +1729,7 @@ def test_typescript_string_key_extra_arguments_blocks_retirement(
     tmp_path: Path, key_expression: str
 ) -> None:
     """String() returns its first static argument; extra args do not change the key."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_string_extra_args",
         {
@@ -1846,14 +1748,7 @@ def test_typescript_string_key_extra_arguments_blocks_retirement(
 
 def test_typescript_for_of_array_literal_is_not_member_access(tmp_path: Path) -> None:
     """A contextual keyword before an array literal must not become member access."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_for_of",
         {
@@ -1874,14 +1769,7 @@ def test_typescript_contextual_keyword_identifiers_are_valid_receivers(
     tmp_path: Path,
 ) -> None:
     """`of`/`as`/`satisfies` are legal identifiers when not used as keywords."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_contextual_receivers",
         {
@@ -1912,14 +1800,7 @@ def test_typescript_asi_contextual_identifier_receiver_blocks_retirement(
     tmp_path: Path,
 ) -> None:
     """ASI/no-semicolon identifiers named as/satisfies are still receivers."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_asi_receivers",
         {
@@ -2056,14 +1937,7 @@ def test_typescript_destructuring_static_key_blocks_retirement(
     tmp_path: Path, caller: str
 ) -> None:
     """A static destructuring property read is a reference in every common pattern context."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_destructuring",
         {
@@ -2097,14 +1971,7 @@ def test_typescript_object_literal_static_key_is_not_reference(
     tmp_path: Path, body: str
 ) -> None:
     """A clear object-literal key is a definition, not a destructuring read."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_object_literal",
         {
@@ -2122,14 +1989,7 @@ def test_typescript_ambiguous_static_property_key_reports_ae004(
     tmp_path: Path,
 ) -> None:
     """A target property key the bounded classifier cannot place must fail closed."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_ambiguous_property_key",
         {
@@ -2147,14 +2007,7 @@ def test_typescript_ambiguous_static_property_key_reports_ae004(
 
 def test_typescript_string_import_name_blocks_retirement(tmp_path: Path) -> None:
     """A static string import name is an executable reference to the exported name."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_string_import",
         {
@@ -2202,14 +2055,7 @@ def test_python_nfkc_target_variant_matches_ascii_source(tmp_path: Path) -> None
 
 def test_typescript_dynamic_destructuring_key_reports_ae004(tmp_path: Path) -> None:
     """A computed destructuring key is an executable read we cannot resolve."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_dynamic_destructuring",
         {
@@ -2240,8 +2086,6 @@ def test_typescript_destructuring_real_cli_exit_code(
     tmp_path: Path, caller: str
 ) -> None:
     """Reviewer-shaped real CLI cases: static destructuring reads reject."""
-    import subprocess
-    import sys
 
     diff = """
 --- a/service.mjs
@@ -2257,11 +2101,8 @@ def test_typescript_destructuring_real_cli_exit_code(
             "client.mjs": "import * as api from './service.mjs';\n" + caller + "\n",
         },
     )
-    proc = subprocess.run(
+    proc = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -2273,8 +2114,7 @@ def test_typescript_destructuring_real_cli_exit_code(
             "--format",
             "json",
         ],
-        input=diff.encode("utf-8"),
-        capture_output=True,
+        input_bytes=diff.encode("utf-8"),
     )
     assert proc.returncode == 1, proc.stdout + proc.stderr
 
@@ -2352,14 +2192,7 @@ def test_typescript_template_interpolation_destructuring_blocks_retirement(
     tmp_path: Path,
 ) -> None:
     """Executable ${...} template interpolation must be analyzed, not skipped as text."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     caller = (
         "import * as api from './service.mjs';\n"
         "console.log(`${(() => { const { ['old_api']: invoke } = api; "
@@ -2390,14 +2223,7 @@ def test_typescript_template_interpolation_ordinary_and_migrated_pass(
     tmp_path: Path, caller: str
 ) -> None:
     """Plain template text and migrated interpolation produce no false reference."""
-    diff = """
---- a/service.mjs
-+++ b/service.mjs
-@@ -1,2 +1,2 @@
--export function old_api() { return 1; }
-+export function new_api() { return 2; }
-"""
-    basis = RetirementBasis(target_symbols=("old_api",))
+    diff, basis = _typescript_api_rename()
     workspace = _make_workspace(
         tmp_path / "ws_template_control",
         {
@@ -2423,8 +2249,6 @@ def test_typescript_octal_and_template_real_cli_exit_code(
     tmp_path: Path, caller: str
 ) -> None:
     """Reviewer-shaped real CLI cases for both new P2s reject."""
-    import subprocess
-    import sys
 
     if "service.cjs" in caller:
         ext = ".cjs"
@@ -2457,11 +2281,8 @@ def test_typescript_octal_and_template_real_cli_exit_code(
             "client" + ext: caller,
         },
     )
-    proc = subprocess.run(
+    proc = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -2473,8 +2294,7 @@ def test_typescript_octal_and_template_real_cli_exit_code(
             "--format",
             "json",
         ],
-        input=diff.encode("utf-8"),
-        capture_output=True,
+        input_bytes=diff.encode("utf-8"),
     )
     assert proc.returncode == 1, proc.stdout + proc.stderr
 

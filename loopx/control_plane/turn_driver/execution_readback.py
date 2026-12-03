@@ -1,7 +1,7 @@
 """Public execution readback shared by preview, settlement and recovery paths."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from . import subagent_execution_topology as subagent
@@ -9,11 +9,32 @@ from .epoch_prefetch import project_epoch_prefetch_receipt
 from .host_binding import managed_executor_payload_entry, managed_executor_remediation_projection
 from .host_failure import project_host_failure
 from .lane_fence import turn_lane_in_flight_projection
-from .transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION
+from .transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION, TRANSACTION_PHASES
+from .turn_contract_generated import LoopXTurnResultKind
 
 
 def _mapping(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
+
+
+def deferred_progress_payload(
+    plan: Mapping[str, Any],
+    journal: Mapping[str, Any],
+    effects: Mapping[str, bool],
+    defer_progress_settlement: Callable[[], bool] | None,
+) -> dict[str, Any] | None:
+    if (
+        defer_progress_settlement is None
+        or journal.get("status") != "in_progress"
+        or journal.get("result_kind") != LoopXTurnResultKind.VALIDATED_PROGRESS.value
+        or journal.get("completed_phases") != list(TRANSACTION_PHASES[:3])
+        or _mapping(journal.get("task_validation")).get("status") != "passed"
+        or not defer_progress_settlement()
+    ):
+        return None
+    # The delegation owner completes the bound Todo under the original
+    # Stop and source fences before resuming this validated journal.
+    return execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
 
 
 def execution_payload(

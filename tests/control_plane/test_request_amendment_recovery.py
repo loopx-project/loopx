@@ -12,7 +12,7 @@ from test_goal_amendment_authority import _call as goal_call, _root as goal_root
 from loopx.control_plane.collaboration.peers import request as peer_request
 from loopx.control_plane.collaboration.request_control_source import execute_request_control
 from loopx.control_plane.collaboration.request_amendment import recover_request_amendment, control_request
-from loopx.control_plane.collaboration.inbox import _root, acknowledge
+from loopx.control_plane.collaboration.inbox import _read, _root, acknowledge
 from loopx.cli import main
 from loopx.collaboration_mcp import register_collaboration_tools
 from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
@@ -427,7 +427,7 @@ def test_receiver_cli_reads_assesses_and_returns_the_correct_revision(source_goa
     assert _inbox(f, capsys, "acknowledge", "--request-id", rid, "--decision", "adopt", "--reason", "Original assessment")[0] == 0
     assert _inbox(f, capsys, "report", "--request-id", rid, "--reply-text", "Original result")[0] == 0
     original_decision = (_root(f["runtime"]) / "decisions" / (rid + ".json")).read_bytes()
-    original_result = (_root(f["runtime"]) / "replies" / rid / "conclusion.json").read_bytes()
+    original_result = _read(_root(f["runtime"]) / "replies" / rid / "conclusion.json")
     view = _control(f, rid, "inspect")["view"]
     _control(f, rid, "revise", {"operation_id": "correction-2", **_basis(view),
         "brief": {**BRIEF, "context": "Use the corrected source"}, "reason": "Source correction"})
@@ -449,7 +449,7 @@ def test_receiver_cli_reads_assesses_and_returns_the_correct_revision(source_goa
     code, historical = _inbox(f, capsys, "report", "--request-id", rid, "--reply-text", "Original result")
     assert code == 0 and historical["request_revision"] == 1 and historical["current_request_revision"] == 2, historical
     assert (_root(f["runtime"]) / "decisions" / (rid + ".json")).read_bytes() == original_decision
-    assert (_root(f["runtime"]) / "replies" / rid / "conclusion.json").read_bytes() == original_result
+    assert _read(_root(f["runtime"]) / "replies" / rid / "conclusion.json") == original_result
     assert all(item["request_id"] != rid for item in _inbox(f, capsys, "read")[1]["items"])
     current = _control(f, rid, "inspect")["view"]
     _control(f, rid, "revise", {"operation_id": "correction-3", **_basis(current),
@@ -664,3 +664,140 @@ def test_turn_agenda_follows_current_request_revision_and_cancellation(source_go
     _control(f, rid, "cancel", {"operation_id": "agenda-cancel", **_basis(revised), "reason": "Stop current request"})
     assert agenda("agent-a")["items"] == []
     assert agenda("agent-b")["items"] == []
+
+
+def test_interrupted_receiver_projection_exports_and_replays(source_goal, tmp_path, monkeypatch):
+    from loopx.control_plane.collaboration import inbox
+    from scripts.convert_peer_mailbox import convert
+
+    f = source_goal
+    rid = _request(f)["request_id"]
+    owner = _root(f["runtime"])
+    path, = (owner / "entries").glob(f"*/{rid}.json")
+    view = _control(f, rid, "inspect")["view"]
+    _control(f, rid, "revise", {"operation_id": "previous-revision", **_basis(view),
+        "brief": {**BRIEF, "context": "Previous revision"}, "reason": "First revision"})
+    old = path.read_bytes()
+    view = _control(f, rid, "inspect")["view"]
+    write = inbox._write_file
+
+    def interrupt(target, value):
+        if target == path:
+            raise OSError("projection write interrupted")
+        write(target, value)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(inbox, "_write_file", interrupt)
+        with pytest.raises(OSError, match="projection write interrupted"):
+            _control(f, rid, "revise", {"operation_id": "revise-before-interrupt", **_basis(view),
+                "brief": {**BRIEF, "context": "New evidence"}, "reason": "Update request"})
+    latest = _read(path)
+    assert latest["request_control"]["revisions"][-1]["revision"] == 3 and path.read_bytes() == old
+    output = tmp_path / "file-export"
+    assert convert(owner, output, "file") == (1, 0)
+    assert json.loads((output / path.relative_to(owner)).read_bytes()) == latest
+    assert path.read_bytes() == old
+    assert _request(f)["replayed"] and json.loads(path.read_bytes()) == latest
+
+    conflicting = json.loads(old)
+    conflicting["agent_id"] = "another-agent"
+    path.write_text(json.dumps(conflicting))
+    blocked = tmp_path / "conflict-export"
+    with pytest.raises(ValueError, match="conflicting receiver projection"):
+        convert(owner, blocked, "file")
+    assert not blocked.exists()
+    conflicting = json.loads(old)
+    conflicting["request_control"]["revisions"][-1]["reason"] = "Different history"
+    path.write_text(json.dumps(conflicting))
+    with pytest.raises(ValueError, match="conflicting request control"):
+        convert(owner, blocked, "file")
+    assert not blocked.exists()
+
+
+def test_request_amendment_entrypoints_share_one_effect_runtime_scope(source_goal, monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    f = source_goal
+    rid = _request(f)["request_id"]
+    before = _control(f, rid, "inspect")["view"]
+    fail_rid = _request(f)["request_id"]
+    fail_before = _control(f, fail_rid, "inspect")["view"]
+
+    real_fp = effect_runtime._runtime_fingerprint
+    real_req_fp = effect_runtime._runtime_fingerprint_for_request
+    counts = {"fp": 0, "rpc": 0}
+    fail_on_rpc = None
+
+    def spy_fp():
+        counts["fp"] += 1
+        return real_fp()
+
+    def spy_req_fp():
+        counts["rpc"] += 1
+        if fail_on_rpc is not None and counts["rpc"] == fail_on_rpc:
+            raise RuntimeError("injected rpc failure")
+        return real_req_fp()
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fp)
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint_for_request", spy_req_fp)
+
+    revised = control_request(
+        registry_path=f["registry"], runtime_root=f["runtime"], goal_ref=f["ref"],
+        receiver_agent_id="agent-a", request_id=rid, actor_agent_id="agent-b",
+        operation="revise",
+        parameters={
+            "operation_id": "scope-revise", **_basis(before),
+            "brief": {**BRIEF, "purpose": "Revised scope check"}, "reason": "Scoped check",
+        },
+        execute=True,
+    )
+    assert revised["ok"] is True
+    assert counts["rpc"] >= 2
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    counts["fp"] = 0
+    counts["rpc"] = 0
+    cancelled = control_request(
+        registry_path=f["registry"], runtime_root=f["runtime"], goal_ref=f["ref"],
+        receiver_agent_id="agent-a", request_id=rid, actor_agent_id="agent-b",
+        operation="cancel",
+        parameters={
+            "operation_id": "scope-cancel", **_basis(revised["view"]),
+            "reason": "Scoped cancel check",
+        },
+        execute=True,
+    )
+    assert cancelled["ok"] is True
+    assert counts["rpc"] >= 3
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    counts["fp"] = 0
+    counts["rpc"] = 0
+    recovered = recover_request_amendment(
+        registry_path=f["registry"], runtime_root=f["runtime"], goal_ref=f["ref"],
+        receiver_agent_id="agent-a", request_id=rid, actor_agent_id="agent-b", execute=False,
+    )
+    assert recovered["view"]["request_id"] == rid
+    assert counts["rpc"] >= 1
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    counts["fp"] = 0
+    counts["rpc"] = 0
+    fail_on_rpc = 2
+    with pytest.raises(RuntimeError, match="injected rpc failure"):
+        control_request(
+            registry_path=f["registry"], runtime_root=f["runtime"], goal_ref=f["ref"],
+            receiver_agent_id="agent-a", request_id=fail_rid, actor_agent_id="agent-b",
+            operation="revise",
+            parameters={
+                "operation_id": "scope-fail-revise", **_basis(fail_before),
+                "brief": {**BRIEF, "purpose": "Injected failure check"}, "reason": "Scoped fail",
+            },
+            execute=True,
+        )
+    assert counts["rpc"] == 2
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

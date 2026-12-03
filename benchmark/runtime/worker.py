@@ -20,6 +20,7 @@ from collections.abc import Mapping
 
 from benchmark.runtime.codex import (
     Execution,
+    LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV,
     LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
     claim_ttl_seconds_from_env,
     normalize_semantic_unit_fold_json,
@@ -366,12 +367,14 @@ def pending_turn(
 
     validator = execution.validation_receipt()
     fold_json, fold_sha256 = _resolved_semantic_unit_fold(execution, env)
+    expected_mode = execution.context_strategy_mode if execution.context_strategy_mode != "off" else None
     if not path.exists():
         pending = {
             "turn_instance_id": turn_id,
             **validator,
             "semantic_unit_fold_sha256": fold_sha256,
             **({"semantic_unit_fold_json": fold_json} if fold_json is not None else {}),
+            **({"context_strategy_mode": expected_mode} if expected_mode is not None else {}),
         }
         atomic_write_private_json(path, pending)
         return pending
@@ -381,6 +384,8 @@ def pending_turn(
     # Historical pending records without semantic_unit_fold_sha256 default to omitted (None).
     if pending.get("semantic_unit_fold_sha256") != fold_sha256:
         raise ValueError("Pending Turn requires its original semantic_unit_fold configuration")
+    if pending.get("context_strategy_mode") != expected_mode:
+        raise ValueError("Pending Turn requires its original context_strategy_mode")
     return pending
 
 
@@ -431,6 +436,8 @@ def turn_command(
         json.dumps(execution.validation_command),
         *(["--validation-command-scope", "selected_todo"] if execution.validation_command else []),
         *(["--semantic-unit-fold-json", fold_json] if fold_json is not None else []),
+        "--context-strategy-mode",
+        execution.context_strategy_mode,
         "--available-capability",
         "shell",
         "--available-capability",
@@ -661,6 +668,11 @@ def run_once(env: dict[str, str]) -> dict:
         official_stop_hook=stop_hook == "1",
         official_stop_hook_mode=stop_hook_mode,
         semantic_unit_fold_json=(env.get(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV) or None),
+        context_strategy_mode=(
+            "off"
+            if env.get(LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV) is None
+            else env[LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV].strip()
+        ),
     )
     request_admission = False
     if env.get("LOOPX_PROVIDER_REQUEST_ADMISSION", "off") != "off":
@@ -685,6 +697,7 @@ def run_once(env: dict[str, str]) -> dict:
         home,
         base=env,
         semantic_unit_fold_json=execution.semantic_unit_fold_json,
+        context_strategy_mode=execution.context_strategy_mode,
     )
     if env.get("LOOPX_RUNTIME_ROOT"):
         env["LOOPX_RUNTIME_ROOT"] = _normalize_runtime_root(
@@ -717,6 +730,8 @@ def run_once(env: dict[str, str]) -> dict:
            if observation_producer is not None else {}),
         **({"context_delivery": "on"} if execution.context_delivery != "off" else {}),
         **({"official_stop_hook": True} if execution.official_stop_hook else {}),
+        **({"context_strategy_mode": execution.context_strategy_mode}
+           if execution.context_strategy_mode != "off" else {}),
         **({"official_stop_hook_mode": execution.official_stop_hook_mode}
            if execution.official_stop_hook_mode is not None else {}),
         **({"native_child_limit": execution.native_child_limit}
@@ -1073,8 +1088,75 @@ def run_once(env: dict[str, str]) -> dict:
                         ) from exc
                     receipt["turn_execution"] = result
                     receipt["ok"] = receipt["ok"] and result.get("ok") is True
+                    had_resume_key = bool(pending.get("resume_turn_key"))
+                    effects = result.get("effects") if isinstance(result.get("effects"), Mapping) else {}
+                    validation = result.get("validation") if isinstance(result.get("validation"), Mapping) else {}
+                    frozen_postcondition_failed = (
+                        had_resume_key
+                        and result.get("result_kind") == "validation_failed"
+                        and result.get("validation_stage") == "task_postcondition"
+                        and effects.get("host_invoked") is False
+                        and validation.get("status") == "failed"
+                    )
+                    journal_obs = (
+                        result.get("journal_observation")
+                        if isinstance(result.get("journal_observation"), Mapping)
+                        else {}
+                    )
+                    recovery_section = (
+                        result.get("recovery")
+                        if isinstance(result.get("recovery"), Mapping)
+                        else {}
+                    )
+                    recovery_decision = (
+                        journal_obs.get("recovery_decision")
+                        if isinstance(journal_obs.get("recovery_decision"), Mapping)
+                        else (
+                            result.get("recovery_decision")
+                            if isinstance(result.get("recovery_decision"), Mapping)
+                            else (
+                                recovery_section.get("planned")
+                                if isinstance(recovery_section.get("planned"), Mapping)
+                                else {}
+                            )
+                        )
+                    )
+                    frozen_writeback_failed = had_resume_key and (
+                        (
+                            effects.get("host_invoked") is False
+                            and result.get("result_kind") == "writeback_failed"
+                        )
+                        or (
+                            effects.get("host_invoked") in (False, None)
+                            and result.get("error_code") == "refresh_task_lease_unavailable"
+                            and recovery_decision.get("resume_from") == "durable_writeback"
+                            and recovery_decision.get("reinvoke_host") is False
+                        )
+                    )
                     if receipt["ok"]:
                         pending_path.unlink()
+                    elif frozen_postcondition_failed:
+                        if recovery_decision.get("can_continue") is False:
+                            pending_path.unlink(missing_ok=True)
+                            receipt["pending_turn_retired_reason"] = "frozen_task_postcondition_failed"
+                        else:
+                            # Preserve the original Turn while signaling an unattended
+                            # scheduler stop so identical retries do not spin.
+                            from loopx.control_plane.runtime.document_io import (
+                                atomic_write_private_json,
+                            )
+
+                            pending["resume_turn_key"] = (
+                                result.get("resume_turn_key") or pending["resume_turn_key"]
+                            )
+                            pending["frozen_postcondition_failures"] = (
+                                int(pending.get("frozen_postcondition_failures") or 0) + 1
+                            )
+                            atomic_write_private_json(pending_path, pending)
+                            receipt["frozen_postcondition_paused"] = True
+                    elif frozen_writeback_failed:
+                        pending_path.unlink(missing_ok=True)
+                        receipt["pending_turn_retired_reason"] = "frozen_writeback_failed"
                     elif result.get("resume_turn_key"):
                         # Product recovery owns eligibility and retry limits.
                         # Never disguise a failed transaction as a fresh Turn.
@@ -1197,7 +1279,8 @@ def main() -> int:
     print(json.dumps(receipt))
     if receipt.get("native_goal_outcome") == "cancelled":
         return 130
-    if receipt.get("budget_exhausted") and receipt["mode"] in {"heartbeat", "turn"}:
+    if ((receipt.get("budget_exhausted") or receipt.get("frozen_postcondition_paused"))
+            and receipt["mode"] in {"heartbeat", "turn"}):
         from benchmark.runtime.scheduler import BUDGET_EXHAUSTED_EXIT_CODE
 
         return BUDGET_EXHAUSTED_EXIT_CODE

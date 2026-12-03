@@ -1,0 +1,8 @@
+{
+  "operation": "SELECT body FROM requests WHERE sender_scope=? AND operation=?",
+  "receiver": "SELECT COALESCE(receiver_override, body) AS body, CASE WHEN receiver_override IS NULL THEN delivered_at END AS delivered_at FROM requests WHERE receiver_scope=? AND request_id=?",
+  "result": "SELECT body FROM results WHERE request_id=? AND result_key=?",
+  "consumption": "SELECT consumed AS body FROM results WHERE request_id=? AND result_key=? AND consumed IS NOT NULL",
+  "resultKeys": "SELECT result_key AS id FROM results WHERE request_id=? ORDER BY result_key",
+  "updateReceiver": "UPDATE requests SET receiver_override=? WHERE receiver_scope=? AND request_id=?"
+}

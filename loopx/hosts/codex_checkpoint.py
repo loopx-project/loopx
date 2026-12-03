@@ -669,28 +669,32 @@ def _fork_native_checkpoint(env: dict[str, str], unit: Path, expected_sha256: st
     No model starts and no LoopX binding is registered. Existing session/Goal
     owners must separately admit this new session before useful continuation.
     """
-    from loopx.control_plane.effect_runtime import effect_runtime_result
+    from loopx.control_plane.effect_runtime import (
+        effect_runtime_request_scope,
+        effect_runtime_result,
+    )
 
     deadline = time.monotonic() + timeout
-    effect_runtime_result("runtime.checkpoint_artifacts", {
-        "action": "verify", "root": str(unit), "expected_sha256": expected_sha256,
-    }, timeout=timeout, large_local_snapshot=True)
-    manifest = json.loads((unit / "checkpoint.json").read_text(encoding="utf-8"))
-    native = manifest["point_metadata"]["native_session"]
-    if native.get("interrupted_guard") is not None:
-        component_id = manifest["point_metadata"].get("held_decision_component_id")
-        if component_id not in {entry["id"] for entry in manifest["components"]}:
-            raise ValueError("interrupted checkpoint lacks its held decision participant")
-        raw = (unit / "components" / component_id).read_bytes()
-        if hashlib.sha256(raw).hexdigest() != native["interrupted_guard"]["decision_sha256"]:
-            raise ValueError("interrupted checkpoint held decision digest differs")
-        guard = native["interrupted_guard"]
-        intent = effect_runtime_result("runtime.checkpoint_artifacts", {
-            "action": "select_replan", "quota": json.loads(raw), "goal_id": guard["goal_id"],
-            "agent_id": guard["agent_id"], "turn_instance_id": guard["turn_instance_id"],
-        }, timeout=max(.1, deadline - time.monotonic()), large_local_snapshot=True)
-        if not intent["capture"] or intent != manifest["point_metadata"].get("replan"):
-            raise ValueError("interrupted checkpoint original replan binding differs")
+    with effect_runtime_request_scope():
+        effect_runtime_result("runtime.checkpoint_artifacts", {
+            "action": "verify", "root": str(unit), "expected_sha256": expected_sha256,
+        }, timeout=timeout, large_local_snapshot=True)
+        manifest = json.loads((unit / "checkpoint.json").read_text(encoding="utf-8"))
+        native = manifest["point_metadata"]["native_session"]
+        if native.get("interrupted_guard") is not None:
+            component_id = manifest["point_metadata"].get("held_decision_component_id")
+            if component_id not in {entry["id"] for entry in manifest["components"]}:
+                raise ValueError("interrupted checkpoint lacks its held decision participant")
+            raw = (unit / "components" / component_id).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != native["interrupted_guard"]["decision_sha256"]:
+                raise ValueError("interrupted checkpoint held decision digest differs")
+            guard = native["interrupted_guard"]
+            intent = effect_runtime_result("runtime.checkpoint_artifacts", {
+                "action": "select_replan", "quota": json.loads(raw), "goal_id": guard["goal_id"],
+                "agent_id": guard["agent_id"], "turn_instance_id": guard["turn_instance_id"],
+            }, timeout=max(.1, deadline - time.monotonic()), large_local_snapshot=True)
+            if not intent["capture"] or intent != manifest["point_metadata"].get("replan"):
+                raise ValueError("interrupted checkpoint original replan binding differs")
     home = Path(env["CODEX_HOME"])
     if str(home) != native["guest_home"] or env["LOOPX_PROJECT"] != native["guest_workspace"]:
         raise ValueError("native checkpoint requires its qualified fixed guest paths")

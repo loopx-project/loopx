@@ -314,8 +314,8 @@ def monitor_poll_records(registry_path: Path) -> list[dict]:
     ]
 
 
-def assert_due_monitor_selected(registry_path: Path, *, due_count: int = 1) -> None:
-    quota = run_cli(
+def _check_agent_quota(registry_path):
+    return run_cli(
         registry_path,
         "quota",
         "should-run",
@@ -326,6 +326,10 @@ def assert_due_monitor_selected(registry_path: Path, *, due_count: int = 1) -> N
         "--agent-id",
         AGENT_ID,
     )
+
+
+def assert_due_monitor_selected(registry_path: Path, *, due_count: int = 1) -> None:
+    quota = _check_agent_quota(registry_path)
     assert quota["should_run"] is True, quota
     contract = quota.get("work_lane_contract")
     assert isinstance(contract, dict), quota
@@ -424,17 +428,7 @@ def assert_interleaved_monitor_stalls_replan_blocked_benchmark() -> None:
             primary_no_change_count=28,
             other_no_change_count=28,
         )
-        quota = run_cli(
-            registry_path,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-        )
+        quota = _check_agent_quota(registry_path)
         assert quota["decision"] == "autonomous_replan_required", quota
         assert quota["effective_action"] == "autonomous_replan_required", quota
         assert quota["goal_frontier_projection"]["replan_required"] is True, quota
@@ -445,6 +439,22 @@ def assert_interleaved_monitor_stalls_replan_blocked_benchmark() -> None:
         assert obligation["triggers"][0]["monitor_target_id"], obligation
 
 
+def _check_network_quota(registry_path):
+    return run_cli(
+        registry_path,
+        "quota",
+        "should-run",
+        "--context-delivery",
+        "off",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--available-capability",
+        "network",
+    )
+
+
 def assert_stalled_monitor_does_not_preempt_runnable_advancement() -> None:
     with tempfile.TemporaryDirectory(prefix="loopx-monitor-poll-runnable-advancement-") as tmp:
         registry_path, _ = write_fixture(
@@ -452,19 +462,7 @@ def assert_stalled_monitor_does_not_preempt_runnable_advancement() -> None:
             include_advancement=True,
             primary_no_change_count=28,
         )
-        quota = run_cli(
-            registry_path,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-            "--available-capability",
-            "network",
-        )
+        quota = _check_network_quota(registry_path)
         assert quota["decision"] == "run", quota
         assert quota["effective_action"] == "normal_run", quota
         assert quota["work_lane_contract"]["lane"] == "advancement_task", quota
@@ -723,17 +721,7 @@ def assert_external_material_transition_receipt_correlation() -> None:
 def assert_due_monitor_poll_allowed_with_open_user_gate() -> None:
     with tempfile.TemporaryDirectory(prefix="loopx-monitor-poll-user-gate-") as tmp:
         registry_path, state_file = write_fixture(Path(tmp), include_user_gate=True)
-        quota = run_cli(
-            registry_path,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-        )
+        quota = _check_agent_quota(registry_path)
         assert quota["requires_user_action"] is True, quota
         contract = quota.get("work_lane_contract")
         assert isinstance(contract, dict), quota
@@ -856,19 +844,7 @@ def assert_compacted_auxiliary_due_monitor_can_write_back() -> None:
             include_advancement=True,
             primary_monitor_priority="P1",
         )
-        quota = run_cli(
-            registry_path,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-            "--available-capability",
-            "network",
-        )
+        quota = _check_network_quota(registry_path)
         assert quota["work_lane_contract"]["obligation"] == "advance_one_bounded_segment", quota
         assert quota["agent_todo_summary"]["monitor_due_count"] == 2, quota
         assert len(quota["agent_todo_summary"]["monitor_due_items"]) == 1, quota
@@ -1016,19 +992,7 @@ def assert_should_run_turn_receipt_is_idempotent() -> None:
     with tempfile.TemporaryDirectory(prefix="loopx-heartbeat-receipt-") as tmp:
         registry_path, _ = write_fixture(Path(tmp), include_advancement=True)
         turn_id = "2026-07-23T02:30:00Z"
-        ordinary = run_cli(
-            registry_path,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-            "--available-capability",
-            "network",
-        )
+        ordinary = _check_network_quota(registry_path)
         assert ordinary["decision"] == "run", ordinary
         assert "heartbeat_receipt" not in ordinary, ordinary
         assert "heartbeat_stall_writeback" not in ordinary, ordinary

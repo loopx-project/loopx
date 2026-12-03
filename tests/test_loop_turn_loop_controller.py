@@ -535,19 +535,23 @@ def test_validated_completion_continues_from_fresh_active_goal_frontier() -> Non
     _assert_markers(payload, "run_now")
 
 
+def _continue_after_receipt(receipt):
+    return decide_loop_disposition(
+        turn_receipt=receipt,
+        quota_decision=_envelope(
+            should_run=True,
+            predecessor_turn_key=receipt.turn_key,
+        ),
+    )
+
+
 def test_active_goal_completion_cannot_reselect_completed_todo() -> None:
     receipt = _validated_receipt(
         result_kind=LoopXTurnResultKind.VALIDATED_COMPLETION,
         continuation="active_goal",
     )
     with pytest.raises(ValueError, match="reselected the completed Todo"):
-        decide_loop_disposition(
-            turn_receipt=receipt,
-            quota_decision=_envelope(
-                should_run=True,
-                predecessor_turn_key=receipt.turn_key,
-            ),
-        )
+        _continue_after_receipt(receipt)
 
 
 def test_validated_progress_with_budget_runs_now() -> None:
@@ -593,22 +597,12 @@ def test_validated_progress_without_delivery_decision_waits() -> None:
 def test_validated_progress_without_bounded_budget_raises() -> None:
     receipt = _validated_receipt(result_kind=LoopXTurnResultKind.VALIDATED_PROGRESS)
     with pytest.raises(ValueError, match="bounded turn budget"):
-        decide_loop_disposition(
-            turn_receipt=receipt,
-            quota_decision=_envelope(
-                should_run=True, predecessor_turn_key=receipt.turn_key
-            ),
-        )
+        _continue_after_receipt(receipt)
 
 
 def test_repair_receipt_routes_to_repair() -> None:
     receipt = _validated_receipt(result_kind=LoopXTurnResultKind.REPAIR_REQUIRED)
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True, predecessor_turn_key=receipt.turn_key
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
     _assert_markers(payload, "repair")
 
 
@@ -645,12 +639,7 @@ def test_user_action_from_receipt_wins() -> None:
     receipt = _validated_receipt(
         result_kind=LoopXTurnResultKind.USER_ACTION_REQUIRED
     )
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True, predecessor_turn_key=receipt.turn_key
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
     _assert_markers(payload, "user_action_required")
 
 
@@ -705,23 +694,13 @@ def test_validated_no_followup_wins_over_decision_user_action() -> None:
 
 def test_wait_receipt_waits() -> None:
     receipt = _validated_receipt(result_kind=LoopXTurnResultKind.WAIT)
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True, predecessor_turn_key=receipt.turn_key
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
     _assert_markers(payload, "wait")
 
 
 def test_iteration_failure_stops_without_retry_or_successor() -> None:
     receipt = _validated_receipt(result_kind=LoopXTurnResultKind.ITERATION_FAILED)
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True, predecessor_turn_key=receipt.turn_key
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
 
     _assert_markers(payload, "stop")
     assert payload["stop_scope"] == "iteration"
@@ -738,12 +717,7 @@ def test_iteration_failure_stops_without_retry_or_successor() -> None:
 def test_failure_receipts_route_to_repair(failure_kind: str) -> None:
     kind = LoopXTurnResultKind(failure_kind)
     receipt = _validated_receipt(result_kind=kind)
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True, predecessor_turn_key=receipt.turn_key
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
     _assert_markers(payload, "repair")
     assert failure_kind in str(payload["reason"])
 
@@ -764,12 +738,7 @@ def test_retryable_host_failure_waits_with_same_turn_backoff(
         result_kind=LoopXTurnResultKind.HOST_FAILURE,
         host_failure=build_host_failure_record(failure_kind, attempt=1),
     )
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True, predecessor_turn_key=receipt.turn_key
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
 
     _assert_markers(payload, "wait")
     assert payload["retry_continuation"] == {
@@ -793,12 +762,7 @@ def test_exhausted_host_retry_budget_routes_to_repair(failure_kind: str) -> None
         result_kind=LoopXTurnResultKind.HOST_FAILURE,
         host_failure=build_host_failure_record(failure_kind, attempt=3),
     )
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True, predecessor_turn_key=receipt.turn_key
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
 
     _assert_markers(payload, "repair")
     assert "exhausted" in str(payload["reason"])
@@ -814,12 +778,7 @@ def test_exhausted_quota_failure_routes_to_repair_without_retry_metadata() -> No
             "retryable": False,
         },
     )
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True, predecessor_turn_key=receipt.turn_key
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
 
     _assert_markers(payload, "repair")
     assert "retry_continuation" not in payload
@@ -833,13 +792,7 @@ def test_output_budget_failure_routes_to_repair_without_retry_metadata() -> None
             attempt=1,
         ),
     )
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True,
-            predecessor_turn_key=receipt.turn_key,
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
 
     _assert_markers(payload, "repair")
     assert "retry_continuation" not in payload

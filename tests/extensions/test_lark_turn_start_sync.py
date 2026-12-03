@@ -264,6 +264,15 @@ def _page(*messages: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _sync_first_turn_inbox(project, config, runner):
+    return sync_lark_turn_start_inbox(
+        project=project,
+        config_path=config,
+        runner=runner,
+        now=FIRST_NOW,
+    )
+
+
 def test_turn_start_sync_captures_then_requires_same_turn_agent_read(
     tmp_path: Path,
 ) -> None:
@@ -281,12 +290,7 @@ def test_turn_start_sync_captures_then_requires_same_turn_agent_read(
         ]
     )
 
-    result = sync_lark_turn_start_inbox(
-        project=project,
-        config_path=config,
-        runner=runner,
-        now=FIRST_NOW,
-    )
+    result = _sync_first_turn_inbox(project, config, runner)
 
     assert result["status"] == "observed"
     assert result["observation_count"] == 1
@@ -346,12 +350,7 @@ def test_turn_start_sync_accepts_one_click_addressed_only_inbox(
         ]
     )
 
-    result = sync_lark_turn_start_inbox(
-        project=project,
-        config_path=config,
-        runner=runner,
-        now=FIRST_NOW,
-    )
+    result = _sync_first_turn_inbox(project, config, runner)
 
     assert result["status"] == "observed"
     assert result["observation_count"] == 1
@@ -410,12 +409,7 @@ def test_turn_start_sync_rejects_same_chat_bot_mention_from_another_topic(
         ]
     )
 
-    result = sync_lark_turn_start_inbox(
-        project=project,
-        config_path=config,
-        runner=runner,
-        now=FIRST_NOW,
-    )
+    result = _sync_first_turn_inbox(project, config, runner)
 
     assert result["status"] == "empty"
     assert result["observation_count"] == 0
@@ -453,12 +447,7 @@ def test_turn_start_sync_configured_chat_all_explicitly_accepts_other_topic(
         ]
     )
 
-    result = sync_lark_turn_start_inbox(
-        project=project,
-        config_path=config,
-        runner=runner,
-        now=FIRST_NOW,
-    )
+    result = _sync_first_turn_inbox(project, config, runner)
 
     assert result["observation_count"] == 1
     assert (inbox / "om_chat_wide_message.json").is_file()
@@ -654,12 +643,7 @@ def test_turn_start_sync_acknowledges_message_previously_captured_by_collector(
     )
     runner = ReactionPageRunner([_page(message)])
 
-    result = sync_lark_turn_start_inbox(
-        project=project,
-        config_path=config,
-        runner=runner,
-        now=FIRST_NOW,
-    )
+    result = _sync_first_turn_inbox(project, config, runner)
 
     assert result["status"] == "observed"
     assert result["observation_count"] == 1
@@ -714,12 +698,7 @@ def test_turn_start_sync_respects_explicit_received_reaction_disable(
         ]
     )
 
-    result = sync_lark_turn_start_inbox(
-        project=project,
-        config_path=config,
-        runner=runner,
-        now=FIRST_NOW,
-    )
+    result = _sync_first_turn_inbox(project, config, runner)
 
     assert result["observation_count"] == 1
     assert result["agent_read_required"] is True
@@ -756,12 +735,7 @@ def test_turn_start_sync_collector_capture_still_requires_read_when_reaction_dis
     )
     runner = ReactionPageRunner([_page(message)])
 
-    result = sync_lark_turn_start_inbox(
-        project=project,
-        config_path=config,
-        runner=runner,
-        now=FIRST_NOW,
-    )
+    result = _sync_first_turn_inbox(project, config, runner)
 
     assert result["status"] == "observed"
     assert result["observation_count"] == 1
@@ -788,12 +762,7 @@ def test_turn_start_sync_reports_reaction_write_failure_without_losing_message(
         fail_reaction=True,
     )
 
-    result = sync_lark_turn_start_inbox(
-        project=project,
-        config_path=config,
-        runner=runner,
-        now=FIRST_NOW,
-    )
+    result = _sync_first_turn_inbox(project, config, runner)
 
     assert result["status"] == "partial"
     assert result["observation_count"] == 1
@@ -1047,12 +1016,7 @@ def test_turn_start_sync_shares_budget_and_rotates_routes_across_dispatches(
         fail_reaction=True,
     )
 
-    result = sync_lark_turn_start_inbox(
-        project=project,
-        config_path=config,
-        runner=runner,
-        now=FIRST_NOW,
-    )
+    result = _sync_first_turn_inbox(project, config, runner)
 
     reaction_calls = [call for call in runner.calls if "reactions" in call]
     assert len(reaction_calls) == turn_start_sync_module.TURN_START_REACTION_ATTEMPT_LIMIT
@@ -1109,12 +1073,7 @@ def test_turn_start_sync_excludes_verified_profile_self_message(
         ]
     )
 
-    result = sync_lark_turn_start_inbox(
-        project=project,
-        config_path=config,
-        runner=runner,
-        now=FIRST_NOW,
-    )
+    result = _sync_first_turn_inbox(project, config, runner)
 
     assert result["status"] == "observed"
     assert result["observation_count"] == 1
@@ -1288,12 +1247,7 @@ def test_provider_schema_error_is_distinct_from_a_real_empty_inbox(
     project, config = _project(tmp_path)
     runner = PageRunner([{"items": [], "has_more": False, "page_token": ""}])
 
-    result = sync_lark_turn_start_inbox(
-        project=project,
-        config_path=config,
-        runner=runner,
-        now=FIRST_NOW,
-    )
+    result = _sync_first_turn_inbox(project, config, runner)
 
     assert result["status"] == "unavailable"
     assert result["error_code"] == "provider_contract_error"
@@ -1354,12 +1308,7 @@ def test_inbox_write_still_requires_agent_read_when_cursor_commit_fails(
         raise OSError("fixture cursor write failure")
 
     monkeypatch.setattr(turn_start_sync_module, "_write_cursor", fail_cursor_write)
-    result = sync_lark_turn_start_inbox(
-        project=project,
-        config_path=config,
-        runner=runner,
-        now=FIRST_NOW,
-    )
+    result = _sync_first_turn_inbox(project, config, runner)
 
     assert result["status"] == "partial"
     assert result["observation_count"] == 1
