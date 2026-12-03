@@ -1,4 +1,5 @@
 import {createHash} from "node:crypto";
+import {BARE_SHA256_PATTERN as BARE_SHA256_RE} from "../content_digest.ts";
 export {
   DEFAULT_TODO_FOLD_MAX_OBS_BYTES,
   MAX_TODO_FOLD_MAX_OBS_BYTES,
@@ -21,7 +22,7 @@ export const MAX_TODO_FOLD_FAILURE_FACTS = 32;
 export const MAX_TODO_FOLD_OPEN_OBLIGATIONS = 64;
 export const MAX_TODO_FOLD_FACT_LENGTH = 512;
 
-export const BARE_SHA256_RE = /^[a-f0-9]{64}$/u;
+export {BARE_SHA256_RE};
 
 export const HOST_WIRE_EXCLUDED_PREFETCH_FIELDS: ReadonlySet<string> = new Set([
   "potential_bytes_saved",
