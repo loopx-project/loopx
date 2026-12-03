@@ -367,3 +367,67 @@ def test_captured_acceptance_does_not_replace_current_work_admission(acceptance_
     assert {p: p.read_bytes() for p in capture.rglob("*") if p.is_file()} == before_read
     assert configure("inspect") == cold
     assert (project / "received.txt").read_text() == prompt
+
+
+def test_attach_work_context_reuses_request_runtime_revision_across_calls(tmp_path, monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.work_items.context_readback import attach_work_context
+
+    runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
+    state.write_text("# Goal\n## Objective\nVerify scoped runtime fingerprint reuse.\n")
+    write_fixture_registry(
+        project=tmp_path, runtime_root=runtime, registry_path=registry,
+        goal_id="goal-a", domain="software", adapter_kind="generic_project_goal_v0",
+        state_file=str(state), registered_agents=["agent-a"], quota_allowed_slots=None,
+    )
+
+    fingerprint_calls = 0
+    rpc_methods: list[str] = []
+    real_fingerprint = effect_runtime._runtime_fingerprint
+    real_request = effect_runtime.effect_runtime_request
+
+    def spy_fingerprint():
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return real_fingerprint()
+
+    def spy_request(method, params, **kwargs):
+        rpc_methods.append(method)
+        return real_request(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+
+    base_payload = {
+        "goal_id": "goal-a",
+        "effective_action": "normal_run",
+        "agent_identity": {"agent_id": "agent-a"},
+        "selected_todo": {"todo_id": "todo_a", "text": "Work"},
+        "interaction_contract": {
+            "cli_channel": {"selection_required": False},
+            "agent_channel": {
+                "required_reads": [{"source": "goal_state", "command": "cat state.md"}],
+            },
+        },
+    }
+
+    attach_work_context(
+        deepcopy(base_payload),
+        registry_path=registry,
+        runtime_root=runtime,
+        hook_dispatch=None,
+    )
+    first_call_count = len(rpc_methods)
+    assert first_call_count >= 2
+    assert rpc_methods[0] == "work_item.context.plan"
+    assert rpc_methods[-1] == "work_item.context.project"
+    assert fingerprint_calls == 1
+
+    attach_work_context(
+        deepcopy(base_payload),
+        registry_path=registry,
+        runtime_root=runtime,
+        hook_dispatch=None,
+    )
+    assert len(rpc_methods) == first_call_count * 2
+    assert fingerprint_calls == 2

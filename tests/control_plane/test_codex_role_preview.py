@@ -1,0 +1,198 @@
+"""First-party Controller/Worker preview through the governed Turn CLI."""
+from __future__ import annotations
+
+import json
+import runpy
+import sys
+from pathlib import Path
+
+import pytest
+
+from loopx.cli_commands.turn_rendering import (
+    render_loopx_turn_execution_markdown, render_loopx_turn_journal_inspection_markdown,
+)
+from loopx.control_plane.turn_driver import executor
+from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+from tests.control_plane.host_process_fixture import write_python_host_fixture
+
+
+def _codex_fixture(root: Path, *, marker: str, expected: str, collide: bool, reset_usage: bool) -> Path:
+    source = r'''
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+
+args = sys.argv[1:]
+if args[:2] == ["mcp", "list"]:
+    print("[]")
+    raise SystemExit(0)
+
+prompt = sys.stdin.read()
+worker = prompt.startswith("Prepare the artifact")
+controller_session = "controller-session"
+worker_session = "controller-session" if __COLLIDE__ else "worker-session"
+session = worker_session if worker else controller_session
+with Path(__ACTIVITY__).open("a", encoding="utf-8") as stream:
+    stream.write(json.dumps([session, "resume" in args]) + "\n")
+print(json.dumps({"type": "thread.started", "thread_id": session}), flush=True)
+print(json.dumps({"type": "turn.started"}), flush=True)
+if worker:
+    tokens = {"input_tokens": 30, "output_tokens": 12}
+    assert "turn_key" not in prompt and "Worker return:" not in prompt
+    marker = Path(__MARKER__)
+    marker.write_text(__EXPECTED__, encoding="utf-8")
+    result = {"finding": "The artifact is ready", "artifacts": [marker.as_posix()]}
+elif prompt.startswith("Worker return:"):
+    tokens = {"input_tokens": 20 if __RESET_USAGE__ else 120, "output_tokens": 45, "cached_input_tokens": 5}
+    assert "resume" in args and args[-2] == controller_session
+    packet = json.loads(prompt.rsplit("\n", 1)[1])
+    assert Path(packet["artifacts"][0]).read_text(encoding="utf-8") == __EXPECTED__
+    schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_bytes())
+    final = {key: "" for key in schema["properties"]["result"]["anyOf"][0]["properties"]}
+    final.update(schema_version="loopx_turn_result_v0", turn_key=Path(__TURN_KEY__).read_text(),
+        result_kind="validated_progress", completed_phases=["host_execute", "typed_result"],
+        classification="role_preview_fixture", summary="Read the artifact", recommended_action="Continue",
+        next_action="Read the accepted artifact", path_delta_mode="unchanged",
+        delivery_batch_scale="single_surface", delivery_outcome="outcome_progress",
+        vision_unchanged_reason="The original fixture objective remains",
+        work_evidence=["artifact:marker"], validation_evidence=["check:independent-marker"])
+    result = {"instruction": None, "result": final}
+    home = Path(os.environ["CODEX_HOME"])
+    path = home / "sessions" / "rollout.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    records = [
+        ("session_meta", {"id": session, "cwd": str(Path.cwd()), "source": "exec"}),
+        ("event_msg", {"type": "task_started", "turn_id": "provider-finish", "root_turn_id": "provider-finish",
+            "turn_attribution": {"turn_id": "provider-finish", "root_turn_id": "provider-finish", "turn_trigger": "exec"}}),
+        ("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt}]}),
+        ("event_msg", {"type": "task_complete", "turn_id": "provider-finish", "root_turn_id": "provider-finish",
+            "last_agent_message": json.dumps(result)}),
+    ]
+    path.write_text("".join(json.dumps({"type": kind, "payload": data}) + "\n" for kind, data in records), encoding="utf-8")
+    with sqlite3.connect(home / "state_5.sqlite") as store:
+        store.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INTEGER)")
+        store.execute("INSERT INTO threads VALUES (?, ?, 0)", (session, str(path)))
+else:
+    tokens = {"input_tokens": 60, "output_tokens": 15, "cached_input_tokens": 3}
+    turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
+    Path(__TURN_KEY__).write_text(turn_key)
+    assert "You are the Controller" in prompt
+    result = {"instruction": "Prepare the artifact in the shared workspace.", "result": None}
+
+output = Path(args[args.index("--output-last-message") + 1])
+output.write_text(json.dumps(result), encoding="utf-8")
+print(json.dumps({"type": "turn.completed", "usage": tokens}), flush=True)
+'''
+    replacements = {
+        "__COLLIDE__": collide,
+        "__RESET_USAGE__": reset_usage,
+        "__ACTIVITY__": str(root / "native-actions.jsonl"),
+        "__MARKER__": marker,
+        "__EXPECTED__": expected,
+        "__TURN_KEY__": str(root / "fixture-turn-key.txt"),
+    }
+    for name, value in replacements.items():
+        source = source.replace(name, repr(value))
+    return write_python_host_fixture(root / "codex-fixture", f"#!{sys.executable}\n" + source)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("case", ["accepted", "rejected", "aliased_session", "scope_mismatch", "recovered", "usage_reset"])
+def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider, case):
+    smoke = runpy.run_path(str(Path(__file__).resolve().parents[2] / "examples/loopx-turn-codex-cli-e2e-smoke.py"))
+    project, runtime, workspace, registry = smoke["_write_fixture"](tmp_path, turn_count=1)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "native-profile"))
+    (workspace / "work/docs").mkdir(parents=True)
+    goal, marker = smoke["GOAL_ID"], smoke["MARKER_NAME"]
+    goal_state = project / ".codex/goals" / goal / "ACTIVE_GOAL_STATE.md"
+    todo_scope = "work/docs/**" if case == "scope_mismatch" else "work/**"
+    goal_state.write_text(
+        goal_state.read_text().replace(marker, "work/" + marker)
+        .replace(" priority=P0 -->", f" priority=P0 required_write_scopes={todo_scope} -->")
+    )
+    registry.write_text(registry.read_text().replace('"docs/**"', '"work/**"'))
+    smoke["initialize_canonical_source_fixture"](runtime, goal, state_path=goal_state, provider=provider)
+    native_marker = smoke["_marker_value"](1)
+    executable = _codex_fixture(tmp_path, marker=marker, expected=native_marker, collide=case == "aliased_session",
+        reset_usage=case == "usage_reset")
+    validator_marker = smoke["_marker_value"](2) if case == "rejected" else native_marker
+    argv = smoke["_base_argv"](registry=registry, runtime=runtime, workspace=workspace, codex_bin=executable,
+        model=None, timeout_seconds=25, expected_marker=validator_marker, turn_instance_id="first-party-roles")
+    index = argv.index("--validation-command-json") + 1
+    argv[index] = argv[index].replace(marker, "work/" + marker)
+    preview = ["--iteration-context", "fresh", "--codex-controller-worker-preview", "work"]
+    if case == "recovered":
+        run_host = executor._run_host_runner
+
+        def interrupt_after_host(*args, **kwargs):
+            assert run_host(*args, **kwargs)["ok"]
+            raise SystemExit("Core lost before the original result checkpoint")
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(executor, "_run_host_runner", interrupt_after_host)
+            with pytest.raises(SystemExit, match="before the original result checkpoint"):
+                smoke["_run_cli"]([*argv, *preview, "--execute"])
+        interrupted_journal, = (runtime / "goals" / goal / "turns").glob("*.json")
+        before = json.loads(interrupted_journal.read_bytes())
+        assert before["completed_phases"] == [] and before["host_attempt_count"] == 1
+        assert smoke["_quota_spend_count"](runtime) == 0
+        index = argv.index("--turn-instance-id")
+        code, completed = smoke["_run_cli"]([*argv[:index], *argv[index+2:], *preview,
+            "--resume-turn-key", before["turn_key"], "--execute"])
+        assert completed["recovery"]["planned"]["resume_from"] == "validation"
+        assert not completed["effects"]["host_invoked"]
+    else:
+        code, completed = smoke["_run_cli"]([*argv, *preview, "--execute"])
+    activity = tmp_path / "native-actions.jsonl"
+    if case == "scope_mismatch":
+        assert code == 1 and "must match the admitted task and goal scope" in completed["error"]
+        assert not activity.exists()
+        assert not list((runtime / "goals" / goal / "turns").glob("*.json"))
+        assert smoke["_quota_spend_count"](runtime) == 0
+        return
+
+    key = completed["resume_turn_key"]
+    journal = turn_journal_path(runtime, goal_id=goal, turn_key=key)
+    first = journal.read_bytes()
+    assert "codex_role_observation" in json.loads(first), completed
+    observed = json.loads(first)["codex_role_observation"]
+    scenarios = {"accepted": ("committed", 0, 1), "rejected": ("failed", 1, 0),
+        "aliased_session": ("failed", 1, 0), "recovered": ("committed", 0, 1), "usage_reset": ("committed", 0, 1)}
+    status, exit_code, spent = scenarios[case]
+    assert code == exit_code and completed["status"] == status, completed
+    assert observed["attempt"] == 1 and smoke["_quota_spend_count"](runtime) == spent
+    assert all(native_id not in json.dumps(completed) for native_id in observed["sessions"].values())
+    inspect_code, inspection = smoke["_run_cli"]([*argv[:6], "turn", "inspect-journal", "--goal-id", goal,
+        "--agent-id", smoke["AGENT_ID"], "--turn-key", key, "--retry-failed-turn"])
+    assert inspect_code == 0 and inspection["codex_role_preview"] == completed["codex_role_preview"]
+    assert "host_attempt_usage" not in inspection and "host_attempt_usage" not in json.loads(first)
+    calls = [json.loads(line) for line in activity.read_text().splitlines()]
+    if case == "aliased_session":
+        assert completed["reason"] == "codex_role_session_identity_changed"
+        assert observed["sessions"] == {"controller": "controller-session"}
+        assert len(calls) == 2
+        assert inspection["recovery_decision"]["reason"] == "native_role_attempt_reconciliation_required"
+    else:
+        assert observed["sessions"] == {"controller": "controller-session", "worker": "worker-session"}
+        assert completed["codex_role_preview"]["observed_roles"] == ["controller", "worker"]
+        expected_usage = {"worker": {"input_tokens": 30, "output_tokens": 12}}
+        if case != "usage_reset":
+            expected_usage["controller"] = {"input_tokens": 120, "output_tokens": 45, "cached_input_tokens": 5}
+        assert observed["token_usage"] == completed["codex_role_preview"]["token_usage"] == expected_usage
+        assert completed["codex_role_preview"]["unobserved_usage_roles"] == (["controller"] if case == "usage_reset" else [])
+        for rendered in (render_loopx_turn_execution_markdown(completed),
+                         render_loopx_turn_journal_inspection_markdown(inspection)):
+            assert "- native_roles_observed: controller, worker" in rendered
+            assert '- worker_token_usage: {"input_tokens": 30, "output_tokens": 12}' in rendered
+            if case == "usage_reset":
+                assert "- unobserved_usage_roles: controller" in rendered
+            assert all(native_id not in rendered for native_id in observed["sessions"].values())
+        assert calls == [["controller-session", False], ["worker-session", False], ["controller-session", True]]
+    index = argv.index("--turn-instance-id")
+    replay_code, replay = smoke["_run_cli"]([*argv[:index], *argv[index+2:], "--resume-turn-key", key, "--execute"])
+    assert replay_code == exit_code and replay["status"] == status, replay
+    assert not replay["effects"]["host_invoked"] and journal.read_bytes() == first
+    assert [json.loads(line) for line in activity.read_text().splitlines()] == calls

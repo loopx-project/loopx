@@ -680,7 +680,8 @@ def test_first_work_reads_linked_measurements_without_a_yardstick_decision(tmp_p
     assert len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= 12000
     marker = "/content/graph/work_measurements/0\""
     start = page["content"].index(',"value":', page["content"].index(marker)) + len(',"value":')
-    comparison, _ = json.JSONDecoder().raw_decode(page["content"], start)
+    comparison, end = json.JSONDecoder().raw_decode(page["content"], start)
+    assert "/graph/work_yardstick_capture/guidance" not in page["content"][:end]
     assert comparison["todo_id"] == TODO_ID
     assert "expected accepted-outcome gain" in comparison["guidance"]
     assert "remaining horizon" in comparison["guidance"]

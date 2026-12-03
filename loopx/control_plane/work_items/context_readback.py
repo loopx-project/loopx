@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from ...history import load_registry
-from ..effect_runtime import DEFAULT_REQUEST_TIMEOUT_SECONDS, effect_runtime_result
+from ..effect_runtime import (
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..coordination.local_authority import LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS
 from ..goals.acceptance import inspect_goal_acceptance
 from ..goals.state_resolution import resolve_goal_state
@@ -117,7 +121,7 @@ def _attach_stride_meta_goal_context(
 
     try:
         record = read_todo_stride_meta_goal(runtime_root=runtime_root, goal_id=goal_id,
-            todo_id=todo_id, agent_id=agent, goal_ref=payload.get("goal_ref"))
+            todo_id=todo_id, agent_id=agent, goal_ref=payload.get("goal_ref"), include_evidence="latest_verification")
     except (ValueError, OSError, RuntimeError):
         context["stride_meta_goal"] = {"unavailable": True}
         return
@@ -125,6 +129,7 @@ def _attach_stride_meta_goal_context(
         context["stride_meta_goal"] = record
 
 
+@effect_runtime_request_scope()
 def attach_work_context(payload: dict[str, Any], *, registry_path: Path,
                         runtime_root: Path, hook_dispatch: dict[str, Any] | None,
                         context_navigation: bool = False,

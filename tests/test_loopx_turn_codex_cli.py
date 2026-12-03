@@ -151,6 +151,8 @@ print(json.dumps({
     "raw_trajectory": "must-not-persist",
     "private_material": "must-not-persist"
 }), flush=True)
+for event in json.loads(os.environ.get("FAKE_CODEX_TURN_EVENTS", "[]")):
+    print(json.dumps(event), flush=True)
 if os.environ.get("FAKE_CODEX_FAIL") == "1":
     failure_event = os.environ.get("FAKE_CODEX_FAILURE_EVENT")
     failure_stderr = os.environ.get("FAKE_CODEX_FAILURE_STDERR")
@@ -1691,6 +1693,34 @@ def test_codex_cli_host_discards_missing_resume_session(
     assert codex_cli_session_binding(runtime_root, envelope) is None
 
 
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("session_missing", [False, True])
+def test_codex_return_cannot_replace_or_discard_a_newer_binding(tmp_path, monkeypatch, fresh, session_missing):
+    executable, log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    runtime = tmp_path / "runtime"
+    options = dict(runtime_root=runtime, project=tmp_path, codex_bin=str(executable), timeout_seconds=5)
+    run_codex_cli_host(_request(), **options)
+    [path] = _session_files(runtime)
+    replacement = {**json.loads(path.read_bytes()), "session_id": "session-fixture-0002"}
+
+    def replace_after_selection(request):
+        path.write_text(json.dumps(replacement), encoding="utf-8")
+        return request
+
+    if session_missing:
+        monkeypatch.setenv("FAKE_CODEX_FAIL", "1")
+        monkeypatch.setenv("FAKE_CODEX_FAILURE_CATEGORY", "session")
+    error, reason = ((BuiltInHostError, "codex_cli_session_missing") if session_missing
+                     else (ValueError, "session binding changed"))
+    request = _request(session_action="start_new" if fresh else "resume")
+    if fresh:
+        request["session"]["context_policy"] = {"mode": "fresh"}
+    with pytest.raises(error, match=reason):
+        run_codex_cli_host(request, finalize_request=replace_after_selection, **options)
+    assert json.loads(path.read_bytes()) == replacement
+
+
 def test_native_input_observation_is_opt_in_and_does_not_change_host_result(tmp_path, monkeypatch):
     from loopx.control_plane.turn_driver import codex_input_trace as trajectory_input_capture
 
@@ -1729,10 +1759,8 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
     from contextlib import contextmanager
 
     from loopx.cli import main as cli_main
-    from loopx.control_plane.turn_driver import codex_cli, codex_input_trace
-    from loopx.control_plane.turn_driver.decision_capture import (
-        StagedTurnDecisionCapture, write_decision_capture,
-    )
+    from loopx.control_plane.turn_driver import codex_cli, codex_input_trace, executor
+    from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
     from loopx.control_plane.turn_driver.journal_store import turn_journal_path
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_driver import _write_live_fixture
@@ -1753,11 +1781,10 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
     staged_marker = "staged content from the removed capture"
     capture = tmp_path / "prefetch-source.json"
     digest = write_decision_capture(capture, {"summary": staged_marker, "history": raw_history})
-    original_publish = StagedTurnDecisionCapture.publish_for_host
+    build_request = executor._build_staged_dispatch_request
 
-    def publish(self, request):
-        plan, bound = original_publish(self, request)
-        return plan, {**bound, "exploratory_context": raw_history}
+    def request_with_raw_context(plan):
+        return {**build_request(plan), "exploratory_context": raw_history}
 
     original_transport = codex_cli.run_host_process
 
@@ -1770,7 +1797,7 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
 
         return original_transport(*args, launch_guard=remove_before_delivery, **kwargs)
 
-    monkeypatch.setattr(StagedTurnDecisionCapture, "publish_for_host", publish)
+    monkeypatch.setattr(executor, "_build_staged_dispatch_request", request_with_raw_context)
     monkeypatch.setattr(codex_cli, "run_host_process", remove_source_at_launch)
     prefetch = {
         "enabled": True, "initiator": "turn_driver", "context_epoch": "fixture-native-launch",

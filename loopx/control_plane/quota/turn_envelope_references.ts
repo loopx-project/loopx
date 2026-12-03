@@ -870,9 +870,9 @@ function reviewTodoMetaGoals(payload: JsonObject, entries: unknown): unknown[] |
   return entries.map(value => {
     const entry = jsonObject(value);
     if (!entry || entry === bound || !Array.isArray(entry.evidence)
-      || !entry.evidence.some(row => Object.hasOwn(object(row), "measurement_preview"))) return value;
+      || !entry.evidence.some(row => (object(row).measurement_preview || object(row).verification_result))) return value;
     return {...entry, evidence: entry.evidence.map(value => {
-      const {measurement_preview: _measurements, ...evidence} = object(value);
+      const {measurement_preview: _measurements, verification_result: _verification, ...evidence} = object(value);
       return evidence;
     })};
   });
@@ -1210,7 +1210,8 @@ export function nativeReplanPresentation(request: JsonObject): JsonObject | unde
           Object.hasOwn(source, "contract_binding"))) return undefined;
   }
   // Preserve a bound reversal in the opening, before candidate choice.
-  if (scopedReplanYardstickReversal(source)) return undefined;
+  const question = scopedReplanMetaGoalMeasurements(source);
+  if (scopedReplanYardstickReversal(source) || question?.hasCue || question?.hasResult) return undefined;
   const packet = object(source.replan_action_packet);
   const review = object(object(source.autonomous_replan_obligation).replan_context);
   // Existing staged files are presentation inputs. Do not derive a new source
