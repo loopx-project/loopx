@@ -631,8 +631,10 @@ def test_standalone_project_previews_use_their_declared_runtime_when_defaults_co
     monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", fake_home / ".loopx")
     monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", fake_home / ".codex" / "loopx")
     for root in (paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT):
-        root.mkdir(parents=True, exist_ok=True)
-        paths.global_registry_path(root).write_text('{"goals": []}', encoding="utf-8")
+        destination = paths.global_registry_path(root)
+        assert destination.resolve().is_relative_to(tmp_path.resolve())
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text('{"goals": []}', encoding="utf-8")
     assert paths.default_runtime_route()["status"] == "conflict"
 
     enclosing_checkout = tmp_path / "enclosing-checkout"

@@ -47,6 +47,7 @@ def test_activation_uses_explicit_runtime_for_linked_project_discovery(
     markers = {}
     for root in (paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT):
         marker = root / "owned-state" / "marker.json"
+        assert marker.resolve().is_relative_to(tmp_path.resolve())
         marker.parent.mkdir(parents=True)
         marker.write_text('{"preserved":true}\n', encoding="utf-8")
         markers[marker] = marker.read_bytes()

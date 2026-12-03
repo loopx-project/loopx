@@ -573,12 +573,13 @@ def test_default_route_conflict_tests_preserve_live_home_without_conftest(tmp_pa
     result = subprocess.run(
         [
             sys.executable, "-m", "pytest", "-q", "--noconftest",
-            "-o", f"basetemp={tmp_path / 'pytest-basetemp'}",
-            "tests/test_host_loop_activation.py::test_standalone_project_previews_use_their_declared_runtime_when_defaults_conflict",
-            "tests/test_bootstrap_command_pack_platform.py::test_activation_uses_explicit_runtime_for_linked_project_discovery[bootstrap-command-pack---host-surface-antigravity-app]",
-            "tests/control_plane/test_context_capture_registry_independence.py::test_explicit_capture_and_selected_details_ignore_conflicting_defaults[loopx.cli]",
+            "--basetemp", str(tmp_path / "pytest-basetemp"),
+            str(repository / "tests/test_host_loop_activation.py::test_standalone_project_previews_use_their_declared_runtime_when_defaults_conflict"),
+            str(repository / "tests/test_bootstrap_command_pack_platform.py::test_activation_uses_explicit_runtime_for_linked_project_discovery[bootstrap-command-pack---host-surface-antigravity-app]"),
+            str(repository / "tests/control_plane/test_context_capture_registry_independence.py::test_explicit_capture_and_selected_details_ignore_conflicting_defaults[loopx.cli]"),
+            str(repository / "tests/control_plane/test_progressive_context_entrypoints.py::test_antigravity_goal_reads_and_reuses_a_capture_without_hooks"),
         ],
-        cwd=repository,
+        cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,
