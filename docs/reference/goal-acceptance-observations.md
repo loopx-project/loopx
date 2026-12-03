@@ -495,6 +495,10 @@ failure, not as a stale owner association. Commands, output, local paths and
 arbitrary runner summaries are not projected. Retry under the same Turn and
 current lease after repairing the indicated execution context.
 
+`loopx delegation read` and `wait` return the same failure detail when a fresh
+check rejects an accepted delegation's artifacts. Use the reported criterion
+and validator status to recheck the original delegation.
+
 Terminal observations, including `no_followup`, do not change the work digest:
 finishing a task must not stale the binding that just admitted its completion.
 The v0 binding matcher also accepts a prior digest when the only intervening
@@ -805,6 +809,9 @@ claim、lease/fence、权限和后续工作要求。既有验证回执或已确�
 `goal_acceptance_validation_failure_v0`：验收项 ID、脱敏的验证状态、可得的退出码和有界
 下一步动作。工作区不干净或不匹配会明确归类为工作区失败，而非所有者关联过期；命令、输出、
 本地路径和执行器任意摘要不会投影。修复执行环境后沿原 Turn 和当前 lease 重试。
+
+`loopx delegation read` 和 `wait` 重新校验已验收的委派成果时，校验失败会返回同一结构。
+根据报告的验收项与验证状态，检查原委派的成果。
 
 终态观察不会让刚完成的任务关联过期。对既有 v0 绑定，若差异仅来自可校验的完成验证命令
 修订历史追加、后继任务链接追加，或此前不存在的 `resume_when` 调度条件新增，读出会比对
