@@ -1576,6 +1576,40 @@ def _recover_original_role_result(
     return True
 
 
+def _admit_host_start(
+    admit_start: Callable[[Mapping[str, Any]], dict[str, Any]] | None,
+    *,
+    needs_host: bool,
+    journal: Mapping[str, Any] | None,
+    turn_key: str,
+    plan: Mapping[str, Any],
+    host_projection: Mapping[str, Any],
+    effects: Mapping[str, bool],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if not needs_host or admit_start is None:
+        return None, None
+    admission = admit_start({
+        "turn_key": turn_key,
+        "attempt": int(journal.get("host_attempt_count") or 0) + 1
+        if journal is not None
+        else 1,
+    })
+    if admission.get("admitted") is True:
+        return admission, None
+    waiting = {
+        "status": "interval_wait",
+        "host": host_projection,
+        "completed_phases": [],
+        "reason": str(
+            admission.get("reason") or "automatic start not admitted"
+        ),
+        "admission": admission,
+    }
+    return admission, execution_payload(
+        plan, waiting, execute=True, replayed=False, effects=effects
+    )
+
+
 @single_executor_per_turn_lane(execution_payload)
 def run_loopx_turn_once(
     plan: Mapping[str, Any],
@@ -1807,29 +1841,12 @@ def run_loopx_turn_once(
                 plan, {"status": "unavailable", "host": host_projection, "reason": reason},
                 execute=True, replayed=False, effects=empty_effects,
             )
-        admission = None
-        if needs_host and admit_start is not None:
-            admission = admit_start(
-                {
-                    "turn_key": turn_key,
-                    "attempt": int(journal.get("host_attempt_count") or 0) + 1
-                    if journal is not None
-                    else 1,
-                }
-            )
-            if admission.get("admitted") is not True:
-                waiting = {
-                    "status": "interval_wait",
-                    "host": host_projection,
-                    "completed_phases": [],
-                    "reason": str(
-                        admission.get("reason") or "automatic start not admitted"
-                    ),
-                    "admission": admission,
-                }
-                return execution_payload(
-                    plan, waiting, execute=True, replayed=False, effects=empty_effects
-                )
+        admission, admission_payload = _admit_host_start(
+            admit_start, needs_host=needs_host, journal=journal, turn_key=turn_key,
+            plan=plan, host_projection=host_projection, effects=empty_effects,
+        )
+        if admission_payload is not None:
+            return admission_payload
         if capture is not None:
             plan = capture.publish()
         original_request = request
