@@ -667,7 +667,7 @@ def test_prepare_projection_is_only_for_new_default_managed_threads(
 
 
 def test_prepare_projection_does_not_mutate_existing_collaboration_tool():
-    from loopx.chat_loopx_mode import TOOL
+    from loopx.chat.loopx_mode import TOOL
 
     before = deepcopy(TOOL)
     check_preparation_tool()

@@ -204,6 +204,7 @@ class JournaledRoleHostRunner:
     profile_digest: str | None
     write_scope: str | None
     recover: Callable[[Mapping[str, Any], Mapping[str, Any]], dict[str, Any] | None]
+    prepare: Callable[[Mapping[str, Any]], None] | None = None
 
     def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("native role preview requires a durable Turn journal")
@@ -312,6 +313,8 @@ def _prepare_host_dispatch(
     complete_turn_host_source(
         request, operation="host_dispatch_context", required_write_scope=required_write_scope,
     )
+    if isinstance(runner, JournaledRoleHostRunner) and runner.prepare is not None:
+        runner.prepare(request)
     return capture, request, None
 
 

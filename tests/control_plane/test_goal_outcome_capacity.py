@@ -79,7 +79,7 @@ def test_crowded_cli_review_preserves_snapshot_and_retry(acceptance_goal):
 
 def test_crowded_native_review_uses_same_owner_and_preserves_stop(conversation_check):
     project, cli, controller, sid, _, _, adapter = conversation_check
-    from loopx.chat_loopx_mode import TOOL
+    from loopx.chat.loopx_mode import TOOL
     origins = seed_crowded(project, "coordinator")
     handler = adapter.session.read_tool_handler
     before = handler(TOOL["name"], {"action": "outcomes"})
@@ -128,7 +128,7 @@ def test_saturated_cli_evolution_keeps_real_work_and_recovery(acceptance_goal):
 
 def test_saturated_native_evolution_is_used_by_existing_conversation(conversation_check):
     project, cli, controller, sid, _, _, adapter = conversation_check
-    from loopx.chat_loopx_mode import TOOL
+    from loopx.chat.loopx_mode import TOOL
     seed_crowded(project, "coordinator", saturated=True)
     handler = adapter.session.read_tool_handler
     before = handler(TOOL["name"], {"action": "outcomes"})

@@ -11,6 +11,10 @@ from .active_state_todo_parser import parse_active_state_todos
 from .completion_validation_projection import pending_completion_validation_todo
 
 
+class AccountableCompletionPending(ValueError):
+    """The selected Todo still requires its original durable completion."""
+
+
 def require_accountable_completion_validation(
     state_text: str,
     *,
@@ -49,7 +53,7 @@ def require_accountable_completion_validation(
             progress_writeback, goal_id=goal_id, todo_id=str(pending.get("todo_id")), agent_id=agent_id,
         ):
             return
-        raise ValueError(
+        raise AccountableCompletionPending(
             "accountable refresh is blocked until controller-declared completion "
             f"validation durably completes todo {pending.get('todo_id')}"
         )

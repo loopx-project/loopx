@@ -280,6 +280,8 @@ The reader checks the digest on every read. If the capture is missing or its
 digest differs, restore the original before dependent work. The v1 adapter
 still receives its complete inline `work_contract`, and
 `detail_ref.full_decision` still returns the original JSON for existing readers.
+For a journal-bound `cat` reader, the Windows Host prompt uses a literal
+PowerShell read of that same UTF-8 file.
 
 POSIX 上新建的 generic 与内置 Codex CLI v1 Turn 会在 `detail_ref.captured_decision.sha256` 里
 绑定原始快照的字节摘要。共享模型呈现通过 `detail_ref.context_read` 补读本轮所需
@@ -289,6 +291,8 @@ POSIX 上新建的 generic 与内置 Codex CLI v1 Turn 会在 `detail_ref.captur
 读入口逐页校验摘要。快照丢失或摘要不符时，先恢复原始快照，再推进依赖它的工作。
 v1 适配器继续接收完整的内联 `work_contract`，现有调用方也可通过
 `detail_ref.full_decision` 读取原始 JSON。
+如果日志绑定的是 `cat` 读命令，Windows Host 提示使用按字面路径读取同一
+UTF-8 文件的 PowerShell 命令。
 
 A DeepSeek Harness adapter lives in the `loopx.hosts.dsh` subpackage
 (run with `python -m loopx.hosts.dsh`; the legacy
@@ -547,6 +551,18 @@ regressing reports appear in `unobserved_usage_roles`. The snapshot is
 read-only measurement evidence for the CLI and benchmark worker. Replay and
 recovery reuse it without repricing tokens or booking usage.
 
+For a new Turn, keep the preview workspace and Codex profile and supply
+`--iteration-context resume --codex-controller-worker-continue-from <turn-key>`.
+The predecessor must be committed for the same Goal creation, Agent and session
+scope. Both role histories must still end at their matching native completions.
+The journal records the Worker delivery and the Controller input together
+before sending that input. A recovered Turn can qualify as a predecessor even
+when its final usage snapshot was lost.
+The new Turn passes the normal work, quota and scope checks and settles
+independently. For a resumed pair with an explicit model, the usage snapshot
+counts only requests attributed to the new Turn. A Goal without its original
+canonical creation receipt can still use the fresh preview.
+
 `--codex-controller-worker-preview <subdir>` 是显式选择的隔离源码预览。通过现有
 `turn run-once --host codex-cli` 入口，使用 isolated-headless、fresh、workspace-write、
 有限超时和独立校验。共享子目录须与原准入 Goal 和 Todo 的写入范围一致。Controller 接收
@@ -562,6 +578,14 @@ recovery reuse it without repricing tokens or booking usage.
 回读每个原会话最后一次核验过的累计 token 数。缓存、缓存写入和推理计数依原生报告提供。
 报告不完整或计数回退的角色列在 `unobserved_usage_roles`。CLI 和 benchmark worker
 从原回执读取这份测量。恢复和重放沿用快照，额度结算沿用原路径。
+
+新 Turn 沿用预览工作区和 Codex profile，并提供
+`--iteration-context resume --codex-controller-worker-continue-from <turn-key>`。
+前驱已结算，且须匹配 Goal 原创建回执、Agent 与会话范围。两个会话末尾都须保留匹配的
+原生完成记录。日志在发送 Controller 输入前一并写下 Worker 交接和 Controller 输入的指纹。
+最终用量丢失时，已恢复的 Turn 仍可凭两份完成记录作为前驱。新 Turn 通过原工作、额度和
+范围检查后独立结算。接续时显式指定模型，用量
+快照只计入新 Turn 的请求。缺少原始权威创建回执的 Goal 仍可使用 fresh 预览。
 
 The repository includes an opt-in end-to-end qualification that creates an
 ephemeral LoopX project and workspace. Its default mode uses a no-model Codex

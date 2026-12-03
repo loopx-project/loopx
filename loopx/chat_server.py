@@ -60,7 +60,7 @@ from .extensions.lark.private_conversation_api import PrivateConversationRequest
 from .extensions.lark.conversation_identity import observe_lark_conversation_identity
 from .extensions.lark.private_conversations import (LarkPrivateConversations, PrivateUnsupportedMediaHistory,
     project_private_reply_history)
-from .chat_loopx_mode import DelegationWakeService, handle_loopx_request
+from .chat.loopx_mode import DelegationWakeService, handle_loopx_request
 from .capabilities.manager_context.roundtrip import (
     ReturnService,
     parse_chat_history_selection,

@@ -681,7 +681,7 @@ def test_cli_proposal_rejects_ambiguous_or_mutating_inspection(acceptance_goal, 
 
 def test_native_conversation_exposes_and_executes_revision_loop(conversation_check):
     project, cli, controller, sid, _, _, adapter = conversation_check
-    from loopx.chat_loopx_mode import TOOL, GUIDANCE
+    from loopx.chat.loopx_mode import TOOL, GUIDANCE
     # Ordinary conversation can call the API without a proactive revision nudge.
     assert "prepare_goal_objective" not in GUIDANCE
     assert "new lasting responsibility" in GUIDANCE and "Todo in the same Goal" in GUIDANCE

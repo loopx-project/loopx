@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat_action_store import ChatActionStore
 from loopx.chat_actions import ChatActionService
-from loopx.chat_loopx_mode import TOOL
+from loopx.chat.loopx_mode import TOOL
 from loopx.chat_runtime import ChatRuntimeController
 from loopx.chat_store import ChatSessionStore
 from loopx.control_plane.coordination.runtime_shadow import (

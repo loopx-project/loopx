@@ -14,6 +14,7 @@ from pathlib import Path
 
 from ..content_digest import BARE_SHA256_PATTERN
 from ..runtime.document_io import fsync_state_directory
+from ..runtime.file_paths import sqlite_file_uri
 
 DATABASE = Path("peer-mailbox-v1/messages.sqlite3")
 _QUERIES = json.loads(Path(__file__).with_name("peer_message_queries.json").read_text(encoding="utf-8"))
@@ -74,7 +75,7 @@ def _database(root: Path, *, create: bool = False) -> Path | None:
 def _connection(path: Path, *, write: bool = False):
     mode = "rw" if write else "ro"
     try:
-        with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode={mode}", uri=True)) as db, db:
+        with closing(sqlite3.connect(f"{sqlite_file_uri(path.absolute())}?mode={mode}", uri=True)) as db, db:
             if write:
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA synchronous=FULL")

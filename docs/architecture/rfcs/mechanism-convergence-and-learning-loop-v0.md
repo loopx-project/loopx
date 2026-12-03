@@ -84,8 +84,17 @@ The [opt-in Codex CLI preview](https://github.com/loopx-project/loopx/pull/9941)
 uses two native sessions inside one C1 Turn. After Core exits before recording
 the result, the preview can recover a matching native Controller completion and
 continue independent validation and settlement on the same attempt. An open or
-ambiguous native attempt stays unresolved. Cross-Turn role continuity and
-same-budget product qualification remain open.
+ambiguous native attempt stays unresolved.
+
+The CLI continuation candidate validates the Goal's original canonical creation
+receipt and the latest completed native input in each role before reusing the
+pair in a new admitted Turn. File and SQLite runs with fixed responses verified
+that the new Turn settled once, attributed only its new requests to each role,
+and left the predecessor unchanged. Stale predecessors were refused before
+launch. File and SQLite recovery checks also interrupt Core after the Controller
+completes and before final usage is saved. The original Turn settles with usage
+unobserved, then the next Turn can still qualify the original role pair.
+Installed Workbench use and same-budget product qualification remain open.
 
 The [existing benchmark worker](../../../benchmark/README.md#c1-controllerworker-conformance)
 can select the same C1 preview and carry its original Turn identity through
@@ -776,9 +785,10 @@ The opt-in [native role preview](../../reference/protocols/loopx-turn-v0.md#repe
 now uses the built-in C1 Codex entry. It binds both roles to the original
 attempt in the existing Turn journal and exposes scoped inspection. Independent
 validation and replay use the original result and debit. A failed or unknown
-Host attempt retains its source observations for reconciliation. Automatic
-reconnection of a lost attempt, continuity across new governed Turns, packaged
-Workbench adoption, and complete-cost qualification remain open.
+Host attempt retains its source observations for reconciliation. The CLI
+continuation candidate exercises a new admission with the original role pair on
+canonical Goals. Automatic reconnection of a lost attempt, packaged Workbench
+adoption, and complete-cost qualification remain open.
 
 **Source checkpoint: ordinary execution linkage (2026-11-15).** The existing
 [`work Yardstick reader`](../../../loopx/control_plane/work_items/yardstick_decision.ts)
@@ -924,7 +934,9 @@ keeps the original unknown attempt in both restart directions, holds on a missin
 or changed source, and honors Core Stop. The
 [original-receipt check](../../../tests/control_plane/test_external_worker_replan_cli.py)
 admits successor work only after verifying the exact original settlement and its
-single debit.
+single debit. For a settled Turn, the worker reads its exact identity and verified
+settlement result. The settlement reader supplies original records while recovery
+is pending.
 
 The prepared C1 capture also survives a quiescent File/SQLite provider cutover
 in either direction. On the isolated soft-claim Goal, the linked C4 worker and

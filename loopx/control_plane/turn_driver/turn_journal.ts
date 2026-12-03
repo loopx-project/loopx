@@ -12,7 +12,7 @@ import {
   type EffectTurn,
 } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
-import { BARE_SHA256_PATTERN } from "../content_digest.ts";
+import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import { parseExactGoalRef } from "../goals/goal_instance_identity.ts";
 import { preparedAttemptViolation } from "./turn_journal_attempt_contract.ts";
 import { recordedTurnEffects, type RecordedTurnEffects } from "./turn_journal_effect_readback.ts";
@@ -605,14 +605,26 @@ function validCodexRoleObservation(journal: JsonObject, plan: JsonObject): boole
   if (!Object.hasOwn(host, "codex_role_preview")) return !Object.hasOwn(journal, "codex_role_observation");
   if (host.kind !== "codex-cli" || host.execution_mode !== "isolated-headless"
       || typeof host.codex_role_preview !== "string" || !BARE_SHA256_PATTERN.test(host.codex_role_preview)) return false;
+  const profile = host.codex_role_native_profile;
+  const predecessor = host.codex_role_predecessor;
+  const creation = host.codex_role_creation_binding;
+  if (profile !== undefined && (typeof profile !== "string" || !BARE_SHA256_PATTERN.test(profile))) return false;
+  if (creation !== undefined && (typeof profile !== "string" || typeof creation !== "string"
+      || !BARE_SHA256_PATTERN.test(creation) || plan.goal_ref !== undefined)) return false;
+  if (predecessor !== undefined && (typeof profile !== "string" || typeof predecessor !== "string"
+      || (creation === undefined && plan.goal_ref === undefined)
+      || !ENVELOPED_SHA256_PATTERN.test(predecessor) || predecessor === journal.turn_key)) return false;
   if (!Object.hasOwn(journal, "codex_role_observation")) return true;
   const observation = asObject(journal.codex_role_observation);
   const sessions = asObject(observation.sessions);
   const keys = Object.keys(sessions);
   const hasControllerInput = Object.hasOwn(observation, "controller_input_sha256");
+  const hasWorkerInput = Object.hasOwn(observation, "worker_input_sha256");
   const hasUsage = Object.hasOwn(observation, "token_usage");
-  return Object.keys(observation).length === 2 + Number(hasControllerInput) + Number(hasUsage)
+  return Object.keys(observation).length === 2 + Number(hasControllerInput) + Number(hasWorkerInput) + Number(hasUsage)
     && (!hasUsage || validCodexRoleTokenUsage(observation.token_usage, sessions))
+    && (!hasWorkerInput || (hasControllerInput
+      && typeof observation.worker_input_sha256 === "string" && BARE_SHA256_PATTERN.test(observation.worker_input_sha256)))
     && (!hasControllerInput || (Object.hasOwn(sessions, "worker")
       && typeof observation.controller_input_sha256 === "string"
       && BARE_SHA256_PATTERN.test(observation.controller_input_sha256)))

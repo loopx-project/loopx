@@ -1304,7 +1304,7 @@ def start_runtime_adapter(controller: ChatRuntimeController, *, work_dir: Path, 
                           check_preparation: bool = False, managed_read_default: bool = False) -> CodexAppServerAdapter:
     """Build the native adapter from already-authorized runtime arguments."""
     from ...chat import coordination as _coordination
-    from ...chat_loopx_mode import TOOL as COLLABORATION_TOOL
+    from ...chat.loopx_mode import TOOL as COLLABORATION_TOOL
     from ...chat_manager import MANAGER_AGENT_GOAL_ID
     from ..manager_context.inspection import CONTEXT_READ_TOOL, READ_TOOL
 

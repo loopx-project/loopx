@@ -296,7 +296,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.session_queue_wakeups: set[str] = set()
         self.original_task_action_store = None
         self.closed = threading.Event()
-        from .chat_loopx_mode import ChatLoopXMode
+        from .chat.loopx_mode import ChatLoopXMode
         self.loopx_mode = ChatLoopXMode(self)
         # Optional projection of an admitted steward team preview into the typed
         # action surface. It is injected by the host that owns that surface, so a
@@ -994,7 +994,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                         return
                     execution_context = None
                     if loopx_execution:
-                        from .chat_loopx_mode import execution_guidance
+                        from .chat.loopx_mode import execution_guidance
                         execution_lock = self.loopx_mode.prepare(session_id, turn_id, adapter, adapter.session.read_tool_handler, event_sink)
                         execution_context = execution_guidance(self.store.load_turn(session_id, turn_id)) + "\nFresh scoped evidence:\n" + json.dumps(context, ensure_ascii=False)
                     if execution_ended():
