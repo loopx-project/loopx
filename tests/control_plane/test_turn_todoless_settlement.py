@@ -16,7 +16,9 @@ from loopx.control_plane.todos.active_state_todo_parser import parse_active_stat
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope, turn_envelope_action_signature_document
 from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 from loopx.control_plane.turn_driver.executor import validate_loopx_turn_host_result
-from tests.control_plane.host_process_fixture import assert_host_task_context, write_python_host_fixture
+from tests.control_plane.host_process_fixture import (
+    assert_host_capture_readback, assert_host_task_context, write_python_host_fixture,
+)
 from test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, _classification_count, _configure_autonomous_replan_fixture,
     _initialize_git_checkout, _run_cli, _write_fixture,
@@ -151,8 +153,15 @@ def test_bound_todoless_planning_executes_and_settles_once(tmp_path, monkeypatch
     # Inspect the actual model input, not only the saved complete fixture.
     request = json.loads(prompt.split("Turn request:\n", 1)[1])
     detail = request["detail_ref"]
-    assert journal["plan"]["detail_ref"] == detail
-    # Recover the original signed source from the reader the Host received,
+    reader = assert_host_capture_readback(detail, journal["plan"]["detail_ref"])
+    if reader is not None:
+        pointer = "/interaction_contract/cli_channel/settlement_plan/identity"
+        result_page = subprocess.run([*reader, "--select", pointer], capture_output=True, check=True, timeout=15)
+        assert len(result_page.stdout) <= 12_000
+        page = json.loads(result_page.stdout)
+        assert page["eof"] and page["sha256"] == detail["captured_decision"]["sha256"]
+        assert json.loads(page["content"])["selections"] == [{"pointer": pointer, "value": identity}]
+    # Recover the original signed source from the compatible full reader,
     # without re-entering quota or requiring the model to carry a second copy.
     captured = subprocess.run(shlex.split(detail["full_decision"]), capture_output=True, check=True)
     source = json.loads(captured.stdout)
