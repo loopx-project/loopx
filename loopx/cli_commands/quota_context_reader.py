@@ -8,7 +8,7 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from ..command_invocation import current_loopx_cli_argv, same_context_reader_route
+from ..command_invocation import current_loopx_cli_argv, same_context_reader_route, validate_context_reader_route
 from ..control_plane.content_digest import BARE_SHA256_PATTERN
 from ..control_plane.effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
 from ..control_plane.quota.error_codes import QuotaDecisionTransportError
@@ -17,6 +17,7 @@ from ..control_plane.turn_driver.decision_capture import (
     CONTEXT_CAPTURE_PAGE_GUIDANCE,
     CONTEXT_CAPTURE_READ_GUIDANCE,
     ContextSelectionDigestChanged,
+    private_capture_uid,
     context_capture_read_command,
     context_selection_binding,
     context_selection_view as _context_selection_view,
@@ -274,6 +275,43 @@ def _validate_pinned_selection(selection: dict[str, Any]) -> None:
         raise ValueError("reader selection reference is incomplete or unsupported")
 
 
+def _selection_refusal(payload: dict[str, Any], rejection: dict[str, Any], *,
+                       parent: str, path: Path, digest: str, page_bytes: int,
+                       limit: int | None, next_limit: int | None, reader_argv: list[str] | None) -> dict[str, Any]:
+    recovery_limit = next_limit or limit
+    command = context_capture_read_command(path, digest, select=[parent], list_fields=True,
+        page_bytes=page_bytes, max_page_output_bytes=recovery_limit, reader_argv=reader_argv)
+    diagnostic = {"ok": False, "schema_version": "context_capture_page_v1",
+        "error_kind": "request_rejected", "diagnostic_code": rejection["code"]}
+    failure = {**diagnostic, "reason": rejection["message"], "recovery_command": command,
+        "recovery": "Use recovery_command to --list the nearest verified container in the same capture, "
+            "then retry the corrected batch. No values were delivered and no guard, admission or spend was performed."}
+    if limit is None or _page_output_size(failure) <= limit:
+        return failure
+
+    # A long escaped parent can exceed the host's complete tool output. Pin
+    # its listing exactly as for a normal selected page, on the original route.
+    try:
+        private_capture_uid()
+        route = validate_context_reader_route(reader_argv or current_loopx_cli_argv())
+        validate_compact_recovery_budget(path.with_suffix(".reader.json"), recovery_limit or limit, route)
+        _, _, listing_digest = _context_selection_view(payload, select=[parent], initial_read=False,
+            list_fields=True, list_depth=None, expected_sha256=None)
+        if listing_digest is not None:
+            reference = write_context_read_reference(path, digest, reader_argv=route,
+                selection=context_selection_binding([parent], list_fields=True, list_depth=None, sha256=listing_digest))
+            command = context_capture_read_command(path, digest, reference_file=reference, compact=True,
+                page_bytes=page_bytes, max_page_output_bytes=recovery_limit, reader_argv=route)
+    except (OSError, ValueError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
+        pass  # Read-only captures can still use the explicit parent if it fits.
+    for result in ({**failure, "recovery_command": command}, {**diagnostic, "recovery_command": command},
+                   {**diagnostic, "reason": "Increase the output limit and retry this read on the same capture."},
+                   diagnostic):
+        if _page_output_size(result) <= limit:
+            return result
+    return {"ok": False}
+
+
 def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, Any] | None = None,
                          next_page_bytes: int | None = None,
                          next_page_output_bytes: int | None = None,
@@ -440,15 +478,9 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
                 # the payload again in Python. A failed batch delivers no body.
                 pointer = selectors[rejection["argument_index"] - 1]
                 parent = "/".join(pointer.split("/")[:rejection["parent_token_count"] + 1])
-                command = context_capture_read_command(path, digest, select=[parent], list_fields=True,
-                    page_bytes=next_page_bytes or size,
-                    max_page_output_bytes=next_page_output_bytes or output_limit,
+                return _selection_refusal(payload, rejection, parent=parent, path=path, digest=digest,
+                    page_bytes=next_page_bytes or size, limit=output_limit, next_limit=next_page_output_bytes,
                     reader_argv=reader_argv)
-                return {"ok": False, "schema_version": "context_capture_page_v1",
-                    "error_kind": "request_rejected", "diagnostic_code": rejection["code"],
-                    "reason": rejection["message"], "recovery_command": command,
-                    "recovery": "Use recovery_command to --list the nearest verified container in the same capture, "
-                        "then retry the corrected batch. No values were delivered and no guard, admission or spend was performed."}
             if selected_raw is None or expected is None:
                 raise ValueError("selected view is unavailable")
             raw = selected_raw

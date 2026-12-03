@@ -27,6 +27,7 @@ from ...paths import effective_runtime_root
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
     EffectRuntimeResponseAmbiguous,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from .completion_policy import build_completion_policy_request
@@ -88,6 +89,11 @@ def route_terminal_call(command: str, call: Mapping[str, Any]) -> dict[str, Any]
             goal_id=goal_id,
             role=role,
             max_active_done=max_active_done,
+            todo_id=call.get("todo_id"),
+            operation_id=call.get("operation_id"),
+            expected_provider_revision=call.get("expected_provider_revision"),
+            expected_registry_sha256=call.get("expected_registry_sha256"),
+            routing_registry_witness=call.get("routing_registry_witness"),
             dry_run=bool(call["dry_run"]),
             project=project,
             state_file=state_file,
@@ -216,12 +222,16 @@ def _archive_operation_id(
     role: str,
     max_active_done: int,
     provider_revision: str,
+    todo_id: str | None = None,
 ) -> str:
     """Bind one archive attempt to the canonical snapshot it selected from."""
 
-    digest = hashlib.sha256(
-        f"{goal_id}\0{role}\0{max_active_done}\0{provider_revision}".encode("utf-8")
-    ).hexdigest()
+    payload = (
+        f"{goal_id}\0{role}\0{max_active_done}\0{provider_revision}"
+        if todo_id is None
+        else f"{goal_id}\0{role}\0{max_active_done}\0{todo_id}\0{provider_revision}"
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     return f"todo-archive:{digest[:32]}"
 
 
@@ -316,6 +326,7 @@ def _dispatch_terminal_with_validation(
             ) from error
 
 
+@effect_runtime_request_scope()
 def terminal_canonical_todo_if_promoted(
     *,
     registry_path: Path,
@@ -584,6 +595,7 @@ def terminal_canonical_todo_if_promoted(
     )
 
 
+@effect_runtime_request_scope()
 def archive_canonical_todos_if_promoted(
     *,
     registry_path: Path,
@@ -592,6 +604,11 @@ def archive_canonical_todos_if_promoted(
     role: str,
     max_active_done: int,
     dry_run: bool,
+    todo_id: str | None = None,
+    operation_id: str | None = None,
+    expected_provider_revision: str | None = None,
+    expected_registry_sha256: str | None = None,
+    routing_registry_witness: dict[str, str] | None = None,
     project: Path | None = None,
     state_file: Path | None = None,
 ) -> dict[str, Any] | None:
@@ -606,31 +623,43 @@ def archive_canonical_todos_if_promoted(
         raise
     if authority_read is None:
         return None
-    provider_revision = authority_read.get("provider_revision")
-    if not isinstance(provider_revision, str) or not provider_revision:
+    observed_revision = authority_read.get("provider_revision")
+    if not isinstance(observed_revision, str) or not observed_revision:
         raise LocalCoordinationAuthorityUnavailable(
             "canonical Todo authority omitted provider revision",
             code="local_authority_todo_archive_revision_missing",
             payload=dict(authority_read),
         )
+    effective_expected_revision = expected_provider_revision or observed_revision
+    effective_operation_id = operation_id or _archive_operation_id(
+        goal_id=goal_id,
+        role=role,
+        max_active_done=max_active_done,
+        provider_revision=effective_expected_revision,
+        todo_id=todo_id,
+    )
+    archive_request: dict[str, Any] = {
+        "schema_version": _ARCHIVE_REQUEST_SCHEMA,
+        "runtime_root": str(runtime_root.expanduser().resolve(strict=False)),
+        "goal_id": goal_id,
+        "role": role,
+        "max_active_done": max_active_done,
+        **({"todo_id": todo_id} if todo_id is not None else {}),
+        "operation_id": effective_operation_id,
+        "expected_provider_revision": effective_expected_revision,
+        "dry_run": dry_run,
+        "observed_at": now_local(),
+    }
+    if routing_registry_witness is not None or expected_registry_sha256 is not None:
+        with authority_registry_source(
+            registry_path, routing_registry_witness=routing_registry_witness
+        ) as registry_source:
+            archive_request["registry_source"] = registry_source
+            if expected_registry_sha256 is not None:
+                archive_request["expected_registry_sha256"] = expected_registry_sha256
     result = effect_runtime_result(
         "coordination.local_authority.todo_archive",
-        {
-            "schema_version": _ARCHIVE_REQUEST_SCHEMA,
-            "runtime_root": str(runtime_root.expanduser().resolve(strict=False)),
-            "goal_id": goal_id,
-            "role": role,
-            "max_active_done": max_active_done,
-            "operation_id": _archive_operation_id(
-                goal_id=goal_id,
-                role=role,
-                max_active_done=max_active_done,
-                provider_revision=provider_revision,
-            ),
-            "expected_provider_revision": provider_revision,
-            "dry_run": dry_run,
-            "observed_at": now_local(),
-        },
+        archive_request,
         timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
     )
     if not isinstance(result, Mapping) or result.get("status") not in _ACCEPTED:
@@ -638,7 +667,9 @@ def archive_canonical_todos_if_promoted(
         raise LocalCoordinationAuthorityUnavailable(
             str(payload.get("reason") or "canonical Todo archive transaction failed"),
             code=str(
-                payload.get("reason_code") or "local_authority_todo_archive_failed"
+                payload.get("reason_code")
+                or payload.get("conflict_kind")
+                or "local_authority_todo_archive_failed"
             ),
             payload=payload,
         )

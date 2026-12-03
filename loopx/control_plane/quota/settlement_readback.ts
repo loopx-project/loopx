@@ -3,7 +3,10 @@ import {isDeepStrictEqual} from "node:util";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import {EXECUTION_LOSS_CLOSEOUT_SCHEMA, isExecutionLossCloseout} from "./execution_loss_closeout_record.ts";
 
-import { readReceiptLogSnapshot } from "../runtime/receipt_log_snapshot.ts";
+import {
+  isDeeplyFrozenReceiptLogRecords,
+  readReceiptLogSnapshot,
+} from "../runtime/receipt_log_snapshot.ts";
 import {
   committedGoalRolloutEvents,
   heartbeatReceiptsFromEvents,
@@ -376,16 +379,32 @@ function appendIndexed(
   else index.set(key, [record]);
 }
 
-function indexSettlementSnapshot(
-  runtimeRoot: string,
-  goalId: string,
-  events: readonly JsonObject[],
-  runs: readonly JsonObject[],
-): QuotaSettlementReadbackSnapshot {
+interface CachedRunsIndex {
+  readonly runsByTurn: ReadonlyMap<string, readonly JsonObject[]>;
+  readonly runsByEffectRef: ReadonlyMap<string, readonly JsonObject[]>;
+  readonly runPositions: ReadonlyMap<JsonObject, number>;
+}
+
+const eventsByTurnCache = new WeakMap<
+  readonly JsonObject[],
+  ReadonlyMap<string, readonly JsonObject[]>
+>();
+const runsIndexCache = new WeakMap<
+  readonly JsonObject[],
+  CachedRunsIndex
+>();
+
+function freezeIndexedBuckets(index: Map<string, JsonObject[]>): void {
+  for (const bucket of index.values()) Object.freeze(bucket);
+}
+
+function indexEventsByTurn(events: readonly JsonObject[]): ReadonlyMap<string, readonly JsonObject[]> {
+  const cacheable = isDeeplyFrozenReceiptLogRecords(events);
+  if (cacheable) {
+    const cached = eventsByTurnCache.get(events);
+    if (cached !== undefined) return cached;
+  }
   const eventsByTurn = new Map<string, JsonObject[]>();
-  const runsByTurn = new Map<string, JsonObject[]>();
-  const runsByEffectRef = new Map<string, JsonObject[]>();
-  const runPositions = new Map<JsonObject, number>();
   for (const event of events) {
     appendIndexed(
       eventsByTurn,
@@ -397,6 +416,22 @@ function indexSettlementSnapshot(
       event,
     );
   }
+  if (cacheable) {
+    freezeIndexedBuckets(eventsByTurn);
+    eventsByTurnCache.set(events, eventsByTurn);
+  }
+  return eventsByTurn;
+}
+
+function indexRunsRecords(runs: readonly JsonObject[]): CachedRunsIndex {
+  const cacheable = isDeeplyFrozenReceiptLogRecords(runs);
+  if (cacheable) {
+    const cached = runsIndexCache.get(runs);
+    if (cached !== undefined) return cached;
+  }
+  const runsByTurn = new Map<string, JsonObject[]>();
+  const runsByEffectRef = new Map<string, JsonObject[]>();
+  const runPositions = new Map<JsonObject, number>();
   for (const [position, run] of runs.entries()) {
     runPositions.set(run, position);
     appendIndexed(
@@ -419,6 +454,23 @@ function indexSettlementSnapshot(
       if (debitRef !== ref && debitRef !== nestedRef) appendIndexed(runsByEffectRef, debitRef, run);
     }
   }
+  const result: CachedRunsIndex = { runsByTurn, runsByEffectRef, runPositions };
+  if (cacheable) {
+    freezeIndexedBuckets(runsByTurn);
+    freezeIndexedBuckets(runsByEffectRef);
+    runsIndexCache.set(runs, result);
+  }
+  return result;
+}
+
+function indexSettlementSnapshot(
+  runtimeRoot: string,
+  goalId: string,
+  events: readonly JsonObject[],
+  runs: readonly JsonObject[],
+): QuotaSettlementReadbackSnapshot {
+  const eventsByTurn = indexEventsByTurn(events);
+  const { runsByTurn, runsByEffectRef, runPositions } = indexRunsRecords(runs);
   return {
     runtimeRoot,
     goalId,

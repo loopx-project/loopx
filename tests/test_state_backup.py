@@ -528,3 +528,47 @@ def test_dangling_manifest_is_occupied_and_is_not_replaced(tmp_path):
         execute_state_backup_plan(plan)
     assert manifest.is_symlink() and manifest.readlink() == target
     assert not target.exists() and not Path(plan["archive_path"]).exists()
+
+
+def test_execute_state_backup_plan_pins_runtime_revision_once_per_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    (project / ".loopx").mkdir(parents=True)
+    runtime.mkdir(parents=True)
+    sqlite3.connect(runtime / "sample.sqlite").close()
+    (project / ".loopx" / "registry.json").write_text(json.dumps({
+        "schema_version": "0.1",
+        "common_runtime_root": str(runtime),
+        "goals": [],
+    }), encoding="utf-8")
+
+    original = effect_runtime._runtime_fingerprint
+    calls: list[str] = []
+
+    def counted_fingerprint() -> str:
+        revision = original()
+        calls.append(revision)
+        return revision
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counted_fingerprint)
+
+    for backup_id in ("first", "second"):
+        plan = build_state_backup_plan(
+            project=project, runtime_root=runtime,
+            output_dir=tmp_path / "backups", backup_id=backup_id,
+            include_automations=False, include_skills=False,
+            include_registry_projects=False,
+            registry_path=project / ".loopx" / "registry.json",
+        )
+        payload = execute_state_backup_plan(plan)
+        assert payload["ok"] is True
+        manifest = json.loads(Path(payload["manifest_path"]).read_text(encoding="utf-8"))
+        archive_bytes = Path(payload["archive_path"]).read_bytes()
+        assert manifest["execution"]["configuration_backup"]["ok"] is True
+        assert manifest["execution"]["archive_sha256"] == hashlib.sha256(archive_bytes).hexdigest()
+
+    assert len(calls) == 2

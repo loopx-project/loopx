@@ -8,8 +8,9 @@ roots again, so a missing root or retargeted symlink cannot retain a Session's g
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from ...presentation.answer_instruction import conversation_answer_instruction
@@ -46,9 +47,99 @@ _ISOLATED_WORK_GUIDANCE = (
 )
 
 
+def _is_too_wide_root(canonical: Path) -> bool:
+    if canonical == canonical.parent:
+        return True
+    try:
+        home = Path.home().resolve()
+    except (OSError, RuntimeError):
+        home = None
+    if home is not None and canonical == home:
+        return True
+    return False
+
+
+def load_dynamic_scan_roots(scan_roots_file: Path | None) -> list[tuple[Path, Path]]:
+    """Read Workbench-managed extra project directories from an explicitly configured file.
+
+    Returns (declared, canonical) pairs for existing directories while rejecting
+    relative paths and overly broad roots (filesystem root or home directory).
+    """
+    if scan_roots_file is None or not scan_roots_file.is_file():
+        return []
+    try:
+        parsed = json.loads(scan_roots_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    seen: set[Path] = set()
+    roots: list[tuple[Path, Path]] = []
+    for item in parsed:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        declared = Path(item.strip())
+        if not declared.is_absolute():
+            continue
+        try:
+            canonical = declared.resolve(strict=True)
+            if not canonical.is_dir() or _is_too_wide_root(canonical) or canonical in seen:
+                continue
+        except (OSError, RuntimeError):
+            continue
+        seen.add(canonical)
+        roots.append((declared, canonical))
+    return roots
+
+
+def goal_workspace_labels(directories: Sequence[Path]) -> dict[Path, str]:
+    """Owner-facing names for workspace directories, without checkout paths.
+
+    A directory is named by its own name; parent names are added, one at a
+    time, only while two different directories would otherwise read the same.
+    The filesystem anchor is never shown.
+    """
+
+    unique = list(dict.fromkeys(directories))
+    parts = {path: path.parts[1:] if path.anchor else path.parts for path in unique}
+    depth = dict.fromkeys(unique, 1)
+    while True:
+        labels = {path: "/".join(parts[path][-depth[path]:]) or str(path) for path in unique}
+        readers: dict[str, list[Path]] = {}
+        for path, label in labels.items():
+            readers.setdefault(label, []).append(path)
+        ambiguous = [path for group in readers.values() if len(group) > 1
+                     for path in group if depth[path] < len(parts[path])]
+        if not ambiguous:
+            return labels
+        for path in ambiguous:
+            depth[path] += 1
+
+
+def resolve_workspace_roots(
+    base_roots: Sequence[Path],
+    scan_roots_file: Path | None,
+) -> tuple[Path, ...]:
+    """Merge static workspace roots with dynamically registered Workbench roots."""
+    if scan_roots_file is None:
+        return tuple(base_roots)
+    seen: set[Path] = set()
+    merged: list[Path] = []
+    for root in base_roots:
+        if root not in seen:
+            seen.add(root)
+            merged.append(root)
+    for _declared, canonical in load_dynamic_scan_roots(scan_roots_file):
+        if canonical not in seen:
+            seen.add(canonical)
+            merged.append(canonical)
+    return tuple(merged)
+
+
 class ChatProjectContexts:
     def __init__(self, roots: list[Path], *, workspace_grant: str = "workspace_write",
-                 filesystem_scope: str = "host_default") -> None:
+                 filesystem_scope: str = "host_default",
+                 scan_roots_file: Path | None = None) -> None:
         if workspace_grant not in {"workspace_read", "workspace_write"}:
             raise ValueError("unsupported project workspace grant")
         self.workspace_grant = workspace_grant
@@ -58,12 +149,17 @@ class ChatProjectContexts:
         # Remember the owner's spelling as well as its initial canonical target.
         # A later symlink retarget must not redirect an accepted Session.
         self.roots = [(root.expanduser().absolute(), root.expanduser().resolve()) for root in roots]
+        self.scan_roots_file = scan_roots_file.expanduser().resolve() if scan_roots_file is not None else None
         self.conversation_bindings: Any | None = None
 
     def available(self) -> list[dict[str, str]]:
         contexts = {}
-        for declared, canonical in self.roots:
-            if not declared.is_dir() or declared.resolve() != canonical:
+        all_roots = [*self.roots, *load_dynamic_scan_roots(self.scan_roots_file)]
+        for declared, canonical in all_roots:
+            try:
+                if not declared.is_dir() or declared.resolve() != canonical:
+                    continue
+            except (OSError, RuntimeError):
                 continue
             ref = hashlib.sha256(str(canonical).encode("utf-8")).hexdigest()[:24]
             contexts[ref] = {"kind": "project_workspace", "project_ref": ref,

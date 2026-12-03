@@ -52,9 +52,17 @@ from ..registry import registry_goals, resolve_state_file
 from ..state_projection import build_active_state_structured_projection
 from ..status import collect_status
 from ..status_server import (
+    DEFAULT_CONFIGURE_GOAL_APPLY_PATH,
+    DEFAULT_CONFIGURE_GOAL_DRY_RUN_PATH,
     DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH,
     DEFAULT_EXTENSION_PROJECTION_PATH,
-    ExtensionPresentationRequestMixin,
+    DEFAULT_PERIODIC_REPORT_INDEX_PATH,
+    DEFAULT_PERIODIC_REPORT_PROJECTION_PATH,
+    DEFAULT_REVIEW_MATERIAL_PATH,
+    DEFAULT_REWARD_APPEND_PATH,
+    DEFAULT_REWARD_DRY_RUN_PATH,
+    DEFAULT_SSH_HOSTS_PATH,
+    StatusSurfaceRequestMixin,
     parse_goal_activation_filter,
 )
 from ..control_plane.todos.list_readback import list_goal_todos
@@ -169,7 +177,7 @@ def _status_access_denied(error: BaseException) -> bool:
     return False
 
 
-class ChatStatusRequestMixin(ExtensionPresentationRequestMixin):
+class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
     """Serve the full dashboard status contract through the Chat origin."""
 
     server: Any
@@ -290,12 +298,24 @@ class ChatStatusRequestMixin(ExtensionPresentationRequestMixin):
                     "registry_revision"
                 ]
             if not delivery_review:
+                reward_write_enabled = bool(getattr(self.server, "reward_write_enabled", False))
+                control_plane_write_enabled = bool(getattr(self.server, "control_plane_write_enabled", False))
                 projection["local_dashboard_api"] = {
                     **(projection.get("local_dashboard_api") or {}),
                     "source": "chat",
                     "status_url": "/status.json",
+                    "review_material_url": DEFAULT_REVIEW_MATERIAL_PATH,
                     "presentation_surfaces_url": DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH,
                     "presentation_detail_url": DEFAULT_EXTENSION_PROJECTION_PATH,
+                    "periodic_report_index_url": DEFAULT_PERIODIC_REPORT_INDEX_PATH,
+                    "periodic_report_detail_url": DEFAULT_PERIODIC_REPORT_PROJECTION_PATH,
+                    "ssh_hosts_url": DEFAULT_SSH_HOSTS_PATH,
+                    "reward_dry_run_url": DEFAULT_REWARD_DRY_RUN_PATH,
+                    "reward_append_url": DEFAULT_REWARD_APPEND_PATH if reward_write_enabled else None,
+                    "reward_write_enabled": reward_write_enabled,
+                    "configure_goal_dry_run_url": DEFAULT_CONFIGURE_GOAL_DRY_RUN_PATH,
+                    "configure_goal_apply_url": DEFAULT_CONFIGURE_GOAL_APPLY_PATH if control_plane_write_enabled else None,
+                    "control_plane_write_enabled": control_plane_write_enabled,
                 }
                 if linked is None:
                     from collections.abc import Mapping

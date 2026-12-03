@@ -35,18 +35,26 @@ def test_read_or_stop_absent_does_not_create_configuration(tmp_path, action):
     code, report = cli(state, action)
     assert (code, report["state"]) == (0, "stopped")
     assert not state.exists()
+    if action == "status":
+        assert isinstance(report["core"]["url"], str)
+        assert isinstance(report["core"]["reachable"], bool)
+        assert report["core"]["managed"] is False
 
 
 def test_complete_and_selected_parsers_accept_the_same_operations(tmp_path):
     from loopx.cli import build_parser
     from loopx.cli_runtime import _build_selected_parser
-    for action, flags in (("start", ["--autostart"]), ("status", []), ("stop", ["--disable-autostart", "--force"])):
+    for action, flags in (
+        ("start", ["--autostart", "--with-core", "--core-port", "8767"]),
+        ("status", []),
+        ("stop", ["--disable-autostart", "--force"]),
+    ):
         argv = ["workbench", action, *flags, "--state-dir", str(tmp_path), "--format", "json"]
         full = build_parser().parse_args(argv)
         selected = _build_selected_parser("workbench").parse_args(argv)
         assert (full.workbench_action, full.state_dir, full.subcommand_format) == (
             selected.workbench_action, selected.state_dir, selected.subcommand_format)
-        for name in ("autostart", "disable_autostart", "force"):
+        for name in ("autostart", "with_core", "core_port", "disable_autostart", "force"):
             assert getattr(full, name, None) == getattr(selected, name, None)
 
 
@@ -58,7 +66,8 @@ def test_missing_install_does_not_create_state(tmp_path):
     assert not state.exists()
 
 
-def test_legacy_listener_is_never_replaced_or_stopped(tmp_path):
+def test_legacy_listener_is_never_replaced_or_stopped(workbench_tmp_path):
+    tmp_path = workbench_tmp_path
     sock = socket.socket(socket.AF_UNIX)
     sock.bind(str(tmp_path / "daemon.sock"))
     sock.listen(8)
@@ -202,6 +211,211 @@ def test_packaged_cli_restart_preserves_conversation_and_external_core(workbench
         core.server_close()
 
 
+@pytest.mark.skipif(not (APP / "packages/daemon/dist/workbench-lifecycle.js").exists(), reason="Build Workbench before the real CLI integration check")
+def test_workbench_with_core_manages_owned_core_and_preserves_external_core(workbench_tmp_path):
+    tmp_path = workbench_tmp_path
+    state = tmp_path / "state"
+    state.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    project = tmp_path / "example-project"
+    project.mkdir()
+    wb_port = free_port()
+    managed_core_port = free_port()
+    token = "test-only-with-core-secret"
+    agents = json.dumps({"agents": [{"id": "pi", "adapter": "pi", "command": [shutil.which("node"), str(APP / "packages/daemon/test/fixtures/fake-pi.mjs")]}]})
+    (state / ".env").write_text(
+        f"LOOCHAT_HOST=127.0.0.1\nLOOCHAT_TOKEN={token}\nCALLI_AGENTS_JSON={agents}\nLOOCHAT_AUTO_JOIN=off\n"
+        f"LOOCHAT_WORKDIRS={project}\n"
+        "LOOCHAT_CLAUDE_COMMAND=false\nLOOCHAT_CODEX_BIN=/nonexistent\n"
+        "LOOCHAT_PI_BIN=/nonexistent\nLOOCHAT_AGY_BIN=/nonexistent\n"
+        "LOOCHAT_TRAEX_BIN=/nonexistent\nLOOCHAT_DSH_BIN=/nonexistent\n",
+        encoding="utf-8",
+    )
+    env = {"HOME": str(home)}
+    external_core = None
+    try:
+        # 1. --with-core launches a managed Core when nothing listens on --core-port.
+        code, started = cli(state, "start", "--port", str(wb_port), "--with-core", "--core-port", str(managed_core_port), env=env)
+        assert code == 0, started
+        assert started["core"] == {"url": f"http://127.0.0.1:{managed_core_port}", "reachable": True, "managed": True}
+        assert (state / "core.json").is_file()
+        assert api(started["url"], "/api/loopx/healthz", token)[0] == 200
+        # Managed Core receives LOOCHAT_WORKDIRS as --scan-path, and the Workbench proxy rejects out-of-bounds paths.
+        from loopx.chat_actions import goal_workspace_ref
+        proj_status, proj_raw = api(started["url"], "/api/loopx/api/chat/projects", token)
+        proj_payload = json.loads(proj_raw.decode("utf-8"))
+        assert proj_status == 200
+        assert any(p.get("goal_workspace_ref") == goal_workspace_ref(project.resolve()) for p in proj_payload.get("projects", []))
+        outside = tmp_path / "outside-project"
+        outside.mkdir()
+        with pytest.raises(HTTPError) as denied:
+            api(
+                started["url"],
+                "/api/loopx/api/actions/preview",
+                token,
+                {
+                    "action_kind": "goal.create",
+                    "context": {"kind": "manager", "goal_id": None},
+                    "idempotency_key": "cli-outside-deny",
+                    "summary": "Outside preview",
+                    "normalized_parameters": {
+                        "goal_id": "outside-goal",
+                        "title": "Outside",
+                        "agent_id": "codex",
+                        "open_session": False,
+                        "workspace_path": str(outside),
+                    },
+                },
+            )
+        assert denied.value.code == 403
+        deny_payload = json.loads(denied.value.read().decode("utf-8"))
+        assert deny_payload.get("error_code") == "workspace_not_allowed"
+        code, st = cli(state, "status", env=env)
+        assert code == 0 and st["core"] == {"url": f"http://127.0.0.1:{managed_core_port}", "reachable": True, "managed": True}
+
+        # 2. stop gracefully stops both Workbench and the managed Core, reporting the original target Core URL
+        #    (never falling back to default 8767 if another listener happens to exist).
+        code, stopped = cli(state, "stop", env=env)
+        assert code == 0, stopped
+        assert not (state / "core.json").exists()
+        assert stopped["core"]["url"] == f"http://127.0.0.1:{managed_core_port}"
+        assert stopped["core"]["reachable"] is False and stopped["core"]["managed"] is False
+
+        # 2b. Crash recovery + dynamic workdir sync:
+        #     - Adding a compliant directory via POST /api/workdirs makes it immediately visible to managed Core
+        #       for Goal creation without restarting Core, and DELETE /api/workdirs revokes it immediately.
+        #     - If Workbench crashes while its managed Core stays healthy, restarting with a different --core-port
+        #       refuses to spawn a second Core and preserves core.json ownership; omitting --core-port reuses it,
+        #       and stop cleanly shuts down the original Core.
+        import signal
+        managed_core_port2 = free_port()
+        other_core_port = free_port()
+        extra_project = tmp_path / "second-project"
+        extra_project.mkdir()
+        code, live2 = cli(state, "start", "--port", str(wb_port), "--with-core", "--core-port", str(managed_core_port2), env=env)
+        assert code == 0, live2
+        assert live2["core"] == {"url": f"http://127.0.0.1:{managed_core_port2}", "reachable": True, "managed": True}
+        extra_ref = goal_workspace_ref(extra_project.resolve())
+        before_proj = json.loads(api(live2["url"], "/api/loopx/api/chat/projects", token)[1].decode("utf-8"))
+        assert not any(p.get("goal_workspace_ref") == extra_ref for p in before_proj.get("projects", []))
+
+        add_status, _ = api(live2["url"], "/api/workdirs", token, {"path": str(extra_project)})
+        assert add_status == 200
+        after_add = json.loads(api(live2["url"], "/api/loopx/api/chat/projects", token)[1].decode("utf-8"))
+        assert any(p.get("goal_workspace_ref") == extra_ref for p in after_add.get("projects", []))
+
+        # Revoking the added workdir removes it from managed Core immediately (default-deny preserved).
+        del_req = Request(
+            live2["url"] + f"/api/workdirs?path={str(extra_project)}",
+            headers={"Authorization": f"Bearer {token}"},
+            method="DELETE",
+        )
+        with urlopen(del_req, timeout=10) as del_resp:
+            assert del_resp.status == 200
+        after_del = json.loads(api(live2["url"], "/api/loopx/api/chat/projects", token)[1].decode("utf-8"))
+        assert not any(p.get("goal_workspace_ref") == extra_ref for p in after_del.get("projects", []))
+
+        # Adding a symlinked directory that later breaks into a symlink loop must isolate the broken root
+        # (Python 3.11/3.12 raise RuntimeError on Path.resolve(strict=True) for symlink loops) while keeping
+        # fixed roots visible, and deleting the broken entry recovers cleanly without restarting Core.
+        sym_target = tmp_path / "symlink-target-project"
+        sym_target.mkdir()
+        sym_dir = tmp_path / "symlink-project"
+        sym_loop_peer = tmp_path / "symlink-project-peer"
+        sym_dir.symlink_to(sym_target)
+        sym_ref = goal_workspace_ref(sym_target.resolve())
+        fixed_ref = goal_workspace_ref(project.resolve())
+
+        add_sym_status, _ = api(live2["url"], "/api/workdirs", token, {"path": str(sym_dir)})
+        assert add_sym_status == 200
+        before_break = json.loads(api(live2["url"], "/api/loopx/api/chat/projects", token)[1].decode("utf-8"))
+        assert any(p.get("goal_workspace_ref") == fixed_ref for p in before_break.get("projects", []))
+        assert any(p.get("goal_workspace_ref") == sym_ref for p in before_break.get("projects", []))
+
+        # Turn the registered symlink into a real symlink loop: sym_dir -> sym_loop_peer -> sym_dir.
+        sym_dir.unlink()
+        sym_dir.symlink_to(sym_loop_peer)
+        sym_loop_peer.symlink_to(sym_dir)
+        broken_status, broken_raw = api(live2["url"], "/api/loopx/api/chat/projects", token)
+        assert broken_status == 200
+        after_break = json.loads(broken_raw.decode("utf-8"))
+        assert any(p.get("goal_workspace_ref") == fixed_ref for p in after_break.get("projects", []))
+        assert not any(p.get("goal_workspace_ref") == sym_ref for p in after_break.get("projects", []))
+
+        # Deleting the broken dynamic root keeps fixed roots readable with HTTP 200.
+        del_sym_req = Request(
+            live2["url"] + f"/api/workdirs?path={str(sym_dir)}",
+            headers={"Authorization": f"Bearer {token}"},
+            method="DELETE",
+        )
+        with urlopen(del_sym_req, timeout=10) as del_sym_resp:
+            assert del_sym_resp.status == 200
+        recovered_status, recovered_raw = api(live2["url"], "/api/loopx/api/chat/projects", token)
+        assert recovered_status == 200
+        after_recover = json.loads(recovered_raw.decode("utf-8"))
+        assert any(p.get("goal_workspace_ref") == fixed_ref for p in after_recover.get("projects", []))
+
+        # Simulate Workbench daemon crash while leaving its managed Core healthy.
+        os.kill(live2["pid"], signal.SIGKILL)
+        for _ in range(30):
+            try:
+                os.kill(live2["pid"], 0)
+            except OSError:
+                break
+            time.sleep(0.1)
+        assert api(f"http://127.0.0.1:{managed_core_port2}", "/healthz")[0] == 200
+        original_core_record = json.loads((state / "core.json").read_text(encoding="utf-8"))
+
+        # Restarting with a different --core-port must refuse without spawning a second Core or overwriting core.json.
+        code, conflict_port = cli(state, "start", "--port", str(wb_port), "--with-core", "--core-port", str(other_core_port), env=env)
+        assert code == 1
+        assert "already running" in conflict_port.get("error", "")
+        assert json.loads((state / "core.json").read_text(encoding="utf-8")) == original_core_record
+        with pytest.raises(Exception):
+            api(f"http://127.0.0.1:{other_core_port}", "/healthz")
+
+        # Restarting without changing --core-port reuses the healthy managed Core, and stop terminates it cleanly.
+        code, recovered2 = cli(state, "start", "--port", str(wb_port), "--with-core", env=env)
+        assert code == 0, recovered2
+        assert recovered2["core"] == {"url": f"http://127.0.0.1:{managed_core_port2}", "reachable": True, "managed": True}
+        code, stopped2 = cli(state, "stop", env=env)
+        assert code == 0, stopped2
+        assert not (state / "core.json").exists()
+        assert stopped2["core"]["url"] == f"http://127.0.0.1:{managed_core_port2}"
+        assert stopped2["core"]["reachable"] is False and stopped2["core"]["managed"] is False
+        with pytest.raises(Exception):
+            api(f"http://127.0.0.1:{managed_core_port2}", "/healthz")
+
+        # 3. When an external Core is already running, --with-core reuses it without taking ownership,
+        #    and stop never kills it.
+        class ExternalCore(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def log_message(self, *_):
+                pass
+
+        external_core = ThreadingHTTPServer(("127.0.0.1", 0), ExternalCore)
+        threading.Thread(target=external_core.serve_forever, daemon=True).start()
+        ext_port = external_core.server_port
+
+        code, attached = cli(state, "start", "--port", str(wb_port), "--with-core", "--core-port", str(ext_port), env=env)
+        assert code == 0, attached
+        assert attached["core"] == {"url": f"http://127.0.0.1:{ext_port}", "reachable": True, "managed": False}
+        assert not (state / "core.json").exists()
+        code, stopped_ext = cli(state, "stop", env=env)
+        assert code == 0, stopped_ext
+        assert api(f"http://127.0.0.1:{ext_port}", "/healthz")[0] == 200
+    finally:
+        cli(state, "stop", "--force", env=env)
+        if external_core is not None:
+            external_core.shutdown()
+            external_core.server_close()
+
+
 def capture_workbench(access_url: str, directory: Path):
     """Optional public-safe first viewport, using this test's real isolated backend."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -323,3 +537,47 @@ def test_native_autostart_recovery_and_disable(workbench_tmp_path):
         assert code == 0, cleanup
         if native_file:
             assert not native_file.exists()
+
+
+def test_dynamic_scan_roots_isolates_runtime_error_and_symlink_loop(tmp_path: Path, monkeypatch):
+    from loopx.capabilities.native_chat.project_context import (
+        ChatProjectContexts,
+        load_dynamic_scan_roots,
+        resolve_workspace_roots,
+    )
+
+    fixed = tmp_path / "fixed-project"
+    fixed.mkdir()
+    good_dyn = tmp_path / "good-dyn"
+    good_dyn.mkdir()
+    loop_a = tmp_path / "loop-a"
+    loop_b = tmp_path / "loop-b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+
+    roots_file = tmp_path / "workdirs.json"
+    roots_file.write_text(json.dumps([str(loop_a), str(good_dyn)]), encoding="utf-8")
+
+    # 1. Real symlink loop on any Python version is skipped while valid dynamic & fixed roots survive.
+    loaded = load_dynamic_scan_roots(roots_file)
+    assert [c for _d, c in loaded] == [good_dyn.resolve()]
+    merged = resolve_workspace_roots([fixed.resolve()], roots_file)
+    assert merged == (fixed.resolve(), good_dyn.resolve())
+    available_paths = {item["workspace_path"] for item in ChatProjectContexts([fixed], scan_roots_file=roots_file).available()}
+    assert available_paths == {str(fixed.resolve()), str(good_dyn.resolve())}
+
+    # 2. Explicitly simulate Python 3.11/3.12 Path.resolve(strict=True) raising RuntimeError on symlink loops.
+    orig_resolve = Path.resolve
+
+    def py311_resolve(self: Path, strict: bool = False) -> Path:
+        if self == loop_a:
+            raise RuntimeError(f"Symlink loop from {self}")
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", py311_resolve)
+    loaded_311 = load_dynamic_scan_roots(roots_file)
+    assert [c for _d, c in loaded_311] == [good_dyn.resolve()]
+    merged_311 = resolve_workspace_roots([fixed.resolve()], roots_file)
+    assert merged_311 == (fixed.resolve(), good_dyn.resolve())
+    available_311 = {item["workspace_path"] for item in ChatProjectContexts([fixed], scan_roots_file=roots_file).available()}
+    assert available_311 == {str(fixed.resolve()), str(good_dyn.resolve())}
