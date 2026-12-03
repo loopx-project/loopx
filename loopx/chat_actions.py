@@ -154,34 +154,13 @@ def _receipt_id(payload: object) -> str:
     return _digest(payload)[:32]
 
 
+from .capabilities.native_chat.project_context import goal_workspace_labels, resolve_workspace_roots
+
+
 def goal_workspace_ref(root: Path) -> str:
     """The Goal-creation token for one server-configured workspace root."""
 
     return f"workspace-{hashlib.sha256(str(root).encode('utf-8')).hexdigest()[:12]}"
-
-
-def goal_workspace_labels(directories: Sequence[Path]) -> dict[Path, str]:
-    """Owner-facing names for workspace directories, without checkout paths.
-
-    A directory is named by its own name; parent names are added, one at a
-    time, only while two different directories would otherwise read the same.
-    The filesystem anchor is never shown.
-    """
-
-    unique = list(dict.fromkeys(directories))
-    parts = {path: path.parts[1:] if path.anchor else path.parts for path in unique}
-    depth = dict.fromkeys(unique, 1)
-    while True:
-        labels = {path: "/".join(parts[path][-depth[path]:]) or str(path) for path in unique}
-        readers: dict[str, list[Path]] = {}
-        for path, label in labels.items():
-            readers.setdefault(label, []).append(path)
-        ambiguous = [path for group in readers.values() if len(group) > 1
-                     for path in group if depth[path] < len(parts[path])]
-        if not ambiguous:
-            return labels
-        for path in ambiguous:
-            depth[path] += 1
 
 
 def _normalize_cadence(value: object) -> str:
@@ -283,36 +262,18 @@ class ChatActionService(
         self.runtime_root_override = (
             str(runtime_root_override) if runtime_root_override else None
         )
-        self._base_workspace_roots = tuple(
-            Path(root).expanduser().resolve() for root in workspace_roots
-        )
+        self._base_workspace_roots = tuple(Path(r).expanduser().resolve() for r in workspace_roots)
         self._workspace_roots_file = (
-            Path(workspace_roots_file).expanduser().resolve()
-            if workspace_roots_file is not None else None
+            Path(workspace_roots_file).expanduser().resolve() if workspace_roots_file is not None else None
         )
 
     @property
     def workspace_roots(self) -> tuple[Path, ...]:
-        if self._workspace_roots_file is None:
-            return self._base_workspace_roots
-        from .capabilities.native_chat.project_context import load_dynamic_scan_roots
-        seen: set[Path] = set()
-        merged: list[Path] = []
-        for root in self._base_workspace_roots:
-            if root not in seen:
-                seen.add(root)
-                merged.append(root)
-        for _declared, canonical in load_dynamic_scan_roots(self._workspace_roots_file):
-            if canonical not in seen:
-                seen.add(canonical)
-                merged.append(canonical)
-        return tuple(merged)
+        return resolve_workspace_roots(self._base_workspace_roots, self._workspace_roots_file)
 
     @workspace_roots.setter
     def workspace_roots(self, value: Sequence[Path]) -> None:
-        self._base_workspace_roots = tuple(
-            Path(root).expanduser().resolve() for root in value
-        )
+        self._base_workspace_roots = tuple(Path(r).expanduser().resolve() for r in value)
 
     def _turn_store(self) -> ChatSessionStore | None:
         if self.chat_store is not None:

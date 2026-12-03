@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from ...presentation.answer_instruction import conversation_answer_instruction
@@ -52,7 +52,7 @@ def _is_too_wide_root(canonical: Path) -> bool:
         return True
     try:
         home = Path.home().resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         home = None
     if home is not None and canonical == home:
         return True
@@ -83,13 +83,57 @@ def load_dynamic_scan_roots(scan_roots_file: Path | None) -> list[tuple[Path, Pa
             continue
         try:
             canonical = declared.resolve(strict=True)
-        except OSError:
-            continue
-        if not canonical.is_dir() or _is_too_wide_root(canonical) or canonical in seen:
+            if not canonical.is_dir() or _is_too_wide_root(canonical) or canonical in seen:
+                continue
+        except (OSError, RuntimeError):
             continue
         seen.add(canonical)
         roots.append((declared, canonical))
     return roots
+
+
+def goal_workspace_labels(directories: Sequence[Path]) -> dict[Path, str]:
+    """Owner-facing names for workspace directories, without checkout paths.
+
+    A directory is named by its own name; parent names are added, one at a
+    time, only while two different directories would otherwise read the same.
+    The filesystem anchor is never shown.
+    """
+
+    unique = list(dict.fromkeys(directories))
+    parts = {path: path.parts[1:] if path.anchor else path.parts for path in unique}
+    depth = dict.fromkeys(unique, 1)
+    while True:
+        labels = {path: "/".join(parts[path][-depth[path]:]) or str(path) for path in unique}
+        readers: dict[str, list[Path]] = {}
+        for path, label in labels.items():
+            readers.setdefault(label, []).append(path)
+        ambiguous = [path for group in readers.values() if len(group) > 1
+                     for path in group if depth[path] < len(parts[path])]
+        if not ambiguous:
+            return labels
+        for path in ambiguous:
+            depth[path] += 1
+
+
+def resolve_workspace_roots(
+    base_roots: Sequence[Path],
+    scan_roots_file: Path | None,
+) -> tuple[Path, ...]:
+    """Merge static workspace roots with dynamically registered Workbench roots."""
+    if scan_roots_file is None:
+        return tuple(base_roots)
+    seen: set[Path] = set()
+    merged: list[Path] = []
+    for root in base_roots:
+        if root not in seen:
+            seen.add(root)
+            merged.append(root)
+    for _declared, canonical in load_dynamic_scan_roots(scan_roots_file):
+        if canonical not in seen:
+            seen.add(canonical)
+            merged.append(canonical)
+    return tuple(merged)
 
 
 class ChatProjectContexts:
@@ -112,7 +156,10 @@ class ChatProjectContexts:
         contexts = {}
         all_roots = [*self.roots, *load_dynamic_scan_roots(self.scan_roots_file)]
         for declared, canonical in all_roots:
-            if not declared.is_dir() or declared.resolve() != canonical:
+            try:
+                if not declared.is_dir() or declared.resolve() != canonical:
+                    continue
+            except (OSError, RuntimeError):
                 continue
             ref = hashlib.sha256(str(canonical).encode("utf-8")).hexdigest()[:24]
             contexts[ref] = {"kind": "project_workspace", "project_ref": ref,

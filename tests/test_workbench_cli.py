@@ -315,6 +315,46 @@ def test_workbench_with_core_manages_owned_core_and_preserves_external_core(work
         after_del = json.loads(api(live2["url"], "/api/loopx/api/chat/projects", token)[1].decode("utf-8"))
         assert not any(p.get("goal_workspace_ref") == extra_ref for p in after_del.get("projects", []))
 
+        # Adding a symlinked directory that later breaks into a symlink loop must isolate the broken root
+        # (Python 3.11/3.12 raise RuntimeError on Path.resolve(strict=True) for symlink loops) while keeping
+        # fixed roots visible, and deleting the broken entry recovers cleanly without restarting Core.
+        sym_target = tmp_path / "symlink-target-project"
+        sym_target.mkdir()
+        sym_dir = tmp_path / "symlink-project"
+        sym_loop_peer = tmp_path / "symlink-project-peer"
+        sym_dir.symlink_to(sym_target)
+        sym_ref = goal_workspace_ref(sym_target.resolve())
+        fixed_ref = goal_workspace_ref(project.resolve())
+
+        add_sym_status, _ = api(live2["url"], "/api/workdirs", token, {"path": str(sym_dir)})
+        assert add_sym_status == 200
+        before_break = json.loads(api(live2["url"], "/api/loopx/api/chat/projects", token)[1].decode("utf-8"))
+        assert any(p.get("goal_workspace_ref") == fixed_ref for p in before_break.get("projects", []))
+        assert any(p.get("goal_workspace_ref") == sym_ref for p in before_break.get("projects", []))
+
+        # Turn the registered symlink into a real symlink loop: sym_dir -> sym_loop_peer -> sym_dir.
+        sym_dir.unlink()
+        sym_dir.symlink_to(sym_loop_peer)
+        sym_loop_peer.symlink_to(sym_dir)
+        broken_status, broken_raw = api(live2["url"], "/api/loopx/api/chat/projects", token)
+        assert broken_status == 200
+        after_break = json.loads(broken_raw.decode("utf-8"))
+        assert any(p.get("goal_workspace_ref") == fixed_ref for p in after_break.get("projects", []))
+        assert not any(p.get("goal_workspace_ref") == sym_ref for p in after_break.get("projects", []))
+
+        # Deleting the broken dynamic root keeps fixed roots readable with HTTP 200.
+        del_sym_req = Request(
+            live2["url"] + f"/api/workdirs?path={str(sym_dir)}",
+            headers={"Authorization": f"Bearer {token}"},
+            method="DELETE",
+        )
+        with urlopen(del_sym_req, timeout=10) as del_sym_resp:
+            assert del_sym_resp.status == 200
+        recovered_status, recovered_raw = api(live2["url"], "/api/loopx/api/chat/projects", token)
+        assert recovered_status == 200
+        after_recover = json.loads(recovered_raw.decode("utf-8"))
+        assert any(p.get("goal_workspace_ref") == fixed_ref for p in after_recover.get("projects", []))
+
         # Simulate Workbench daemon crash while leaving its managed Core healthy.
         os.kill(live2["pid"], signal.SIGKILL)
         for _ in range(30):
@@ -496,3 +536,47 @@ def test_native_autostart_recovery_and_disable(workbench_tmp_path):
         assert code == 0, cleanup
         if native_file:
             assert not native_file.exists()
+
+
+def test_dynamic_scan_roots_isolates_runtime_error_and_symlink_loop(tmp_path: Path, monkeypatch):
+    from loopx.capabilities.native_chat.project_context import (
+        ChatProjectContexts,
+        load_dynamic_scan_roots,
+        resolve_workspace_roots,
+    )
+
+    fixed = tmp_path / "fixed-project"
+    fixed.mkdir()
+    good_dyn = tmp_path / "good-dyn"
+    good_dyn.mkdir()
+    loop_a = tmp_path / "loop-a"
+    loop_b = tmp_path / "loop-b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+
+    roots_file = tmp_path / "workdirs.json"
+    roots_file.write_text(json.dumps([str(loop_a), str(good_dyn)]), encoding="utf-8")
+
+    # 1. Real symlink loop on any Python version is skipped while valid dynamic & fixed roots survive.
+    loaded = load_dynamic_scan_roots(roots_file)
+    assert [c for _d, c in loaded] == [good_dyn.resolve()]
+    merged = resolve_workspace_roots([fixed.resolve()], roots_file)
+    assert merged == (fixed.resolve(), good_dyn.resolve())
+    available_paths = {item["workspace_path"] for item in ChatProjectContexts([fixed], scan_roots_file=roots_file).available()}
+    assert available_paths == {str(fixed.resolve()), str(good_dyn.resolve())}
+
+    # 2. Explicitly simulate Python 3.11/3.12 Path.resolve(strict=True) raising RuntimeError on symlink loops.
+    orig_resolve = Path.resolve
+
+    def py311_resolve(self: Path, strict: bool = False) -> Path:
+        if self == loop_a:
+            raise RuntimeError(f"Symlink loop from {self}")
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", py311_resolve)
+    loaded_311 = load_dynamic_scan_roots(roots_file)
+    assert [c for _d, c in loaded_311] == [good_dyn.resolve()]
+    merged_311 = resolve_workspace_roots([fixed.resolve()], roots_file)
+    assert merged_311 == (fixed.resolve(), good_dyn.resolve())
+    available_311 = {item["workspace_path"] for item in ChatProjectContexts([fixed], scan_roots_file=roots_file).available()}
+    assert available_311 == {str(fixed.resolve()), str(good_dyn.resolve())}
