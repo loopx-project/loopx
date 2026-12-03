@@ -118,7 +118,7 @@ def test_runtime_routes_one_turn_to_both_without_a_relay_or_second_model(tmp_pat
     monkeypatch.setattr(controller, "capabilities", lambda: [{"agent_id": "codex", "available": True,
         "adapter_kind": "codex_app_server"}])
     monkeypatch.setattr(controller, "_start_adapter", lambda **_: Model())
-    monkeypatch.setattr("loopx.chat_manager_context.collect_manager_turn_context", lambda *_, **__: {"goals": [], "coverage": {}})
+    monkeypatch.setattr("loopx.chat.manager_context.collect_manager_turn_context", lambda *_, **__: {"goals": [], "coverage": {}})
     try:
         session, _ = controller.open_session(goal_id="research", agent_id="codex", work_dir=tmp_path,
             objective="Independent findings", mode="new", channel_id="manager")

@@ -535,8 +535,8 @@ def assert_external_dirty_worktree_uses_caller_repo() -> None:
         assert all(check["ok"] for check in passed_payload["direct_checks"]), passed_payload
 
 
-def assert_inherited_maintainability_red_is_advisory_only() -> None:
-    inherited_run = {
+def _failed_canary():
+    return {
         "ok": False,
         "warning_count": 0,
         "selected_checks": [
@@ -553,6 +553,10 @@ def assert_inherited_maintainability_red_is_advisory_only() -> None:
             }
         ],
     }
+
+
+def assert_inherited_maintainability_red_is_advisory_only() -> None:
+    inherited_run = _failed_canary()
     downgraded = downgrade_inherited_baseline_failures(
         inherited_run,
         changed_files=["loopx/canary/premerge.py"],
@@ -562,23 +566,7 @@ def assert_inherited_maintainability_red_is_advisory_only() -> None:
     assert downgraded["advisory_failure_count"] == 1, downgraded
     assert downgraded["selected_checks"][0]["status"] == "advisory_inherited_failure", downgraded
 
-    extensionless_path_run = {
-        "ok": False,
-        "warning_count": 0,
-        "selected_checks": [
-            {
-                "ok": False,
-                "status": "failed",
-                "returncode": 1,
-                "normalized": {"script": "examples/control_plane/control-plane-maintainability-ratchet-smoke.py"},
-                "maintainability_failure_paths": ["loopx/status.py"],
-                "stdout_tail": (
-                    "- unreviewed finding: dependency_debt:loopx.status->"
-                    "loopx.presentation path=loopx/status.py"
-                ),
-            }
-        ],
-    }
+    extensionless_path_run = _failed_canary()
     extensionless_path_downgraded = downgrade_inherited_baseline_failures(
         extensionless_path_run,
         changed_files=["scripts/loopx"],

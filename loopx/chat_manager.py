@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, cast
 
 from .control_plane.operator_credential import (
     env_text,
@@ -73,6 +73,15 @@ _DELEGATE_ORDINARY_WORK_INSTRUCTION = (
 _DURABLE_CHANGE_RECEIPT_INSTRUCTION = (
     "Never claim that a durable change happened until the control plane returns a verified receipt. "
 )
+_GOAL_EVIDENCE_READ_INSTRUCTION = (
+    "Use loopx_manager_read whenever the question requires inspecting Goal, Todo or delivery evidence; "
+)
+_PRIVATE_LOCAL_SESSION_INSTRUCTION = (
+    "for non-Goal local Workbench or CLI sessions and unified open-work questions, also read steward_ledger_read, search via steward_sessions_find, or inspect a session via steward_session_read, and report unavailable source_health coverage honestly rather than treating unread local sessions as absent. "
+)
+_PRIVATE_WORKBENCH_DISPATCH_INSTRUCTION = (
+    "When trusted_owner Workbench dispatch tools are available, delegate ordinary non-Goal coding or research work via steward_task_plan (writable tasks require checkable done_when; set owner_step for money/outward/irreversible gates) or steward_session_handoff, steer running threads with steward_agent_send, steward_agent_interrupt, steward_task_list, steward_plan_approve, or steward_plan_reject, and track owner reminders via steward_concern_* and steward_followup_*. "
+)
 MANAGER_AGENT_OBJECTIVE = (
     "Serve as the user's global LoopX manager, independent of the currently selected Goal or project. Answer the current user message in Chinese unless the user requests another language. "
     "One user request may address several independently resolved authorized Agents: context_handoff accepts an array of exact goal_id/agent_id/brief entries (at most 32), with recipient-specific context and separate receipts/returns. Do not require one recipient to relay for the others, widen the audience or infer batch completion from one reply. "
@@ -130,9 +139,7 @@ MANAGER_AGENT_OBJECTIVE = (
     "Do not instruct the owner to ask another status question to complete the exchange. Query tools are fallback inspection only. "
     "If the target remains missing or ambiguous after contextual discovery, explain the exact gap instead of guessing. Distinguish recipient identity from a missing delivery grant, unavailable host route or unchecked execution readiness; do not ask the owner to reselect an already resolved identity to repair those gaps. "
     "Todos are the worker's internal planning and accounting structure; do not translate delegated intent into a CRUD approval flow. "
-    "Use loopx_manager_read whenever the question requires inspecting Goal, Todo or delivery evidence; "
-    "for non-Goal local Workbench or CLI sessions and unified open-work questions, also read steward_ledger_read, search via steward_sessions_find, or inspect a session via steward_session_read, and report unavailable source_health coverage honestly rather than treating unread local sessions as absent. "
-    "When trusted_owner Workbench dispatch tools are available, delegate ordinary non-Goal coding or research work via steward_task_plan (writable tasks require checkable done_when; set owner_step for money/outward/irreversible gates) or steward_session_handoff, steer running threads with steward_agent_send, steward_agent_interrupt, steward_task_list, steward_plan_approve, or steward_plan_reject, and track owner reminders via steward_concern_* and steward_followup_*. "
+    + _GOAL_EVIDENCE_READ_INSTRUCTION +
     "For remote/SSH reports, discover sources and read the chosen source_id's portfolio, Todos and deliveries. Local tasks mentioning SSH are not remote evidence. "
     "Choose and paginate reads autonomously. "
     "Do not inspect arbitrary repositories, modify files, run shell commands, or mutate LoopX state in this Chat Turn. "
@@ -155,12 +162,64 @@ _TRUSTED_OWNER_HOST_INSTRUCTION = (
 )
 
 
-def manager_agent_objective(runtime_profile: str = "restricted") -> str:
-    if runtime_profile == "restricted":
-        return MANAGER_AGENT_OBJECTIVE
-    if runtime_profile != "trusted_owner":
+def manager_conversation_scope(
+    *,
+    channel_id: str | None = MANAGER_CHANNEL_ID,
+    goal_id: str | None = MANAGER_AGENT_GOAL_ID,
+    steward_context: Mapping[str, Any] | None = None,
+    project_context: Mapping[str, Any] | None = None,
+    managed_agent_id: str | None = None,
+    session_mode: str | None = None,
+) -> dict[str, Any]:
+    """Project Core's canonical conversation scope for manager capability gating."""
+    from .control_plane.collaboration import conversation_scope
+
+    session: dict[str, Any] = {
+        "channel_id": channel_id,
+        "goal_id": goal_id,
+    }
+    if steward_context is not None:
+        session["steward_context"] = dict(steward_context)
+    if project_context is not None:
+        session["project_context"] = dict(project_context)
+    if managed_agent_id is not None:
+        session["managed_agent_id"] = managed_agent_id
+    if session_mode is not None:
+        session["session_mode"] = session_mode
+    return conversation_scope(session)
+
+
+def is_private_global_manager_scope(scope: Mapping[str, Any] | None) -> bool:
+    """Return True iff Core's session scope grants owner-private global manager access."""
+    return bool(
+        isinstance(scope, Mapping)
+        and scope.get("kind") == "owner_portfolio"
+        and scope.get("private_conversation") is True
+    )
+
+
+def manager_agent_objective(
+    runtime_profile: str = "restricted",
+    *,
+    private_global_scope: bool = False,
+) -> str:
+    if runtime_profile not in {"restricted", "trusted_owner"}:
         raise ValueError("unknown manager runtime profile")
-    return MANAGER_AGENT_OBJECTIVE.replace(
+    objective = MANAGER_AGENT_OBJECTIVE
+    if private_global_scope:
+        local_instruction = _PRIVATE_LOCAL_SESSION_INSTRUCTION + (
+            _PRIVATE_WORKBENCH_DISPATCH_INSTRUCTION
+            if runtime_profile == "trusted_owner"
+            else ""
+        )
+        objective = objective.replace(
+            _GOAL_EVIDENCE_READ_INSTRUCTION,
+            _GOAL_EVIDENCE_READ_INSTRUCTION + local_instruction,
+            1,
+        )
+    if runtime_profile == "restricted":
+        return objective
+    return objective.replace(
         _RESTRICTED_HOST_INSTRUCTION,
         _TRUSTED_OWNER_HOST_INSTRUCTION + TRUSTED_OWNER_DIRECT_WORK_INSTRUCTION,
     ).replace(
@@ -944,17 +1003,20 @@ def open_manager_session(
             machine_defaults=defaults,
             environ=credential["environ"],
         )
-    return controller.open_session(
-        goal_id=goal_id,
-        agent_id=str(allocation["executor_endpoint"]),
-        work_dir=work_dir,
-        objective=MANAGER_AGENT_OBJECTIVE,
-        mode=mode,
-        channel_id=channel_id,
-        agent_goal_id=MANAGER_AGENT_GOAL_ID,
-        manager_executor_allocation=allocation,
-        agent_model_id=agent_model_id,
-        **({"agent_reasoning_effort": agent_reasoning_effort} if agent_reasoning_effort is not None else {}),
+    return cast(
+        tuple[dict[str, Any], bool],
+        controller.open_session(
+            goal_id=goal_id,
+            agent_id=str(allocation["executor_endpoint"]),
+            work_dir=work_dir,
+            objective=MANAGER_AGENT_OBJECTIVE,
+            mode=mode,
+            channel_id=channel_id,
+            agent_goal_id=MANAGER_AGENT_GOAL_ID,
+            manager_executor_allocation=allocation,
+            agent_model_id=agent_model_id,
+            **({"agent_reasoning_effort": agent_reasoning_effort} if agent_reasoning_effort is not None else {}),
+        ),
     )
 
 
@@ -1004,7 +1066,7 @@ def _observe_antigravity_pool_capacity(
     )
 
     target_ag_config = manager_model_config(
-        clean_environment, endpoint="antigravity", machine_defaults=defaults,
+        dict(clean_environment), endpoint="antigravity", machine_defaults=defaults,
     )
     target_model = str(target_ag_config["model"])
     target_effort = target_ag_config["reasoning_effort"]
@@ -1352,7 +1414,7 @@ def manager_model_config(
         endpoint=endpoint,
         machine_defaults=machine_defaults,
     )
-    effort = _machine_default_endpoint_text(
+    effort: str | None = _machine_default_endpoint_text(
         machine_defaults, endpoint, "reasoning_effort"
     )
     if not effort:
@@ -1373,6 +1435,8 @@ def manager_workspace(
     channel: str = "manager",
     *,
     runtime_profile: str = "restricted",
+    steward_context: Mapping[str, Any] | None = None,
+    private_global_scope: bool | None = None,
 ) -> Path:
     # The executor must not inherit one project's local instructions or cwd.
     key = hashlib.sha256(channel.encode()).hexdigest()[:24]
@@ -1398,9 +1462,16 @@ def manager_workspace(
         manager_followthrough_text(),
         markers=MANAGED_FOLLOWTHROUGH_MARKERS,
     )
+    resolved_private_global = (
+        private_global_scope
+        if private_global_scope is not None
+        else is_private_global_manager_scope(
+            manager_conversation_scope(channel_id=channel, steward_context=steward_context)
+        )
+    )
     instructions = (
         "# LoopX managed manager instructions\n\n"
-        + manager_agent_objective(runtime_profile)
+        + manager_agent_objective(runtime_profile, private_global_scope=resolved_private_global)
         + "\n"
         + _MANAGER_WORKSPACE_COMPANION_INSTRUCTIONS
     )

@@ -665,6 +665,14 @@ export async function requestJson<T>(url: string, init?: RequestInit): Promise<T
   return parsedPayload as T;
 }
 
+const metaGoalEvidence = z.object({
+  evidence_ref: z.string(), summary: z.string().nullish(),
+  verification_result: z.object({
+    value: z.number().nullable(), planned_method_id: z.string(), executed_method_id: z.string(),
+    change_reason: z.string().optional(), result_ref: z.string(), exit_code: z.number().optional(),
+  }).optional(),
+});
+
 export async function readTodoRequest(goalId: string, todoId: string, signal: AbortSignal, sourceNamespace?: string, readSourceUrl?: string) {
   const query = new URLSearchParams({goal_id: goalId, todo_id: todoId});
   if (sourceNamespace) query.set("source_namespace", sourceNamespace);
@@ -678,10 +686,15 @@ export async function readTodoRequest(goalId: string, todoId: string, signal: Ab
       decision_ref: z.string(), agent_id: z.string(), action: z.string(),
       evidence_unavailable: z.literal(true).optional(),
       meta_goal: z.object({todo_id: z.string(), objective: z.string(), resolution_criterion: z.string(),
+        measurement_basis: z.object({
+          authoritative: z.object({unit: z.string(), higher_is_better: z.boolean()}),
+          verification: z.object({threshold: z.number()}).optional(),
+        }).optional(),
         resolution: z.string().optional(), previous_decision_ref: z.string().optional()}),
       next_probe: z.object({scope: z.string(), prediction: z.string(), adoption_criterion: z.string(),
         cost_bound: z.string(), minimum_evidence: z.string()}),
-      evidence: z.array(z.object({evidence_ref: z.string(), summary: z.string().nullish()})),
+      evidence: z.array(metaGoalEvidence), subsequent_evidence: z.array(metaGoalEvidence).optional(),
+      latest_verification: metaGoalEvidence.optional(),
     })]).optional(),
     review_basis: todoUpdateSourceBasisSchema.optional(),
     source_access: z.object({namespace: z.string()}).optional(),

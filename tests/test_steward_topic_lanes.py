@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import threading
 import time
@@ -21,7 +22,7 @@ def _wait_turn_running(store: Any, session_id: str, turn_id: str, timeout: float
 
 def test_steward_explicit_topic_runs_concurrently_without_waiting_on_busy_lobby(steward):  # noqa: F811
     store, runtime, provider, transport, binding, _, _ = steward
-    try:
+    with closing(runtime):
         lobby_event = provider.event("steward-app", "lobby-slow", "wait for interrupt")
         assert transport.admit("steward-app", lobby_event)["status"] == "durably_accepted"
         lobby_ref = identity_ref(binding["provider_ref"], lobby_event["message_id"])
@@ -61,13 +62,11 @@ def test_steward_explicit_topic_runs_concurrently_without_waiting_on_busy_lobby(
         stop_lobby = provider.event("steward-app", "stop-lobby", "/stop")
         assert transport.admit("steward-app", stop_lobby)["status"] == "command_recorded"
         assert finish(runtime, lobby_req)["status"] == "interrupted"
-    finally:
-        runtime.close()
 
 
 def test_busy_lobby_auto_forks_new_topic_lane_and_preserves_followup_continuity(steward):  # noqa: F811
     store, runtime, provider, transport, binding, _, _ = steward
-    try:
+    with closing(runtime):
         # Select App steward so we can verify Desktop App stays pinned to Lobby.
         transport.bindings.select_app_steward(
             binding["binding_id"], expected_revision=transport.bindings.read()["revision"]
@@ -121,8 +120,6 @@ def test_busy_lobby_auto_forks_new_topic_lane_and_preserves_followup_continuity(
         # Stop Lobby cleanly.
         transport.admit("steward-app", provider.event("steward-app", "stop-lobby-2", "/stop"))
         assert finish(runtime, lobby_req)["status"] == "interrupted"
-    finally:
-        runtime.close()
 
 
 def test_steward_topic_lanes_enforce_bounded_concurrency_limit(steward, monkeypatch):  # noqa: F811
@@ -186,7 +183,7 @@ def test_steward_topic_lanes_enforce_bounded_concurrency_limit(steward, monkeypa
 
 def test_topic_lane_stop_and_status_are_lane_scoped_without_stopping_lobby(steward):  # noqa: F811
     store, runtime, provider, transport, binding, _, _ = steward
-    try:
+    with closing(runtime):
         # Start a slow turn in Lobby.
         lobby_ev = provider.event("steward-app", "lobby-keep-alive", "wait for interrupt")
         assert transport.admit("steward-app", lobby_ev)["status"] == "durably_accepted"
@@ -229,13 +226,11 @@ def test_topic_lane_stop_and_status_are_lane_scoped_without_stopping_lobby(stewa
         # Now stop Lobby cleanly.
         assert transport.admit("steward-app", provider.event("steward-app", "stop-lobby-final", "/stop"))["status"] == "command_recorded"
         assert finish(runtime, lobby_req)["status"] == "interrupted"
-    finally:
-        runtime.close()
 
 
 def test_stop_in_unopened_topic_thread_does_not_interrupt_running_lobby(steward):  # noqa: F811
     store, runtime, provider, transport, binding, _, _ = steward
-    try:
+    with closing(runtime):
         lobby_ev = provider.event("steward-app", "lobby-running-unopened", "wait for interrupt")
         assert transport.admit("steward-app", lobby_ev)["status"] == "durably_accepted"
         lobby_req = transport.core.read_request(identity_ref(binding["provider_ref"], lobby_ev["message_id"]))
@@ -268,8 +263,6 @@ def test_stop_in_unopened_topic_thread_does_not_interrupt_running_lobby(steward)
         # Cleanly stop Lobby via top-level /stop.
         assert transport.admit("steward-app", provider.event("steward-app", "stop-lobby-clean", "/stop"))["status"] == "command_recorded"
         assert finish(runtime, lobby_req)["status"] == "interrupted"
-    finally:
-        runtime.close()
 
 
 def test_auto_forked_topic_recovers_delayed_readback_progress_edit_and_worker_return_in_thread(steward, monkeypatch):  # noqa: F811
@@ -277,7 +270,7 @@ def test_auto_forked_topic_recovers_delayed_readback_progress_edit_and_worker_re
     from loopx.extensions.lark.manager_returns import send_return, verify_return
 
     store, runtime, provider, transport, binding, _, _ = steward
-    try:
+    with closing(runtime):
         # 0. Create one authorized Goal under this steward binding so worker returns have a valid goal_id.
         transport.admit("steward-app", provider.event("steward-app", "delegate-ret", "/delegate --tokens 12000 Inspect README"))
         transport.reconcile()
@@ -419,11 +412,9 @@ def test_auto_forked_topic_recovers_delayed_readback_progress_edit_and_worker_re
 
         assert transport.admit("steward-app", provider.event("steward-app", "stop-lobby-ret", "/stop"))["status"] == "command_recorded"
         assert finish(runtime, lobby_req)["status"] == "interrupted"
-    finally:
-        runtime.close()
 
 
-def test_auto_forked_source_thread_recovers_real_lark_cli_thread_readback_without_parent_or_root_ids(  # noqa: F811
+def test_auto_forked_source_thread_recovers_using_original_message_readback(  # noqa: F811
     steward, monkeypatch  # noqa: F811
 ):
     from pathlib import Path
@@ -435,7 +426,7 @@ def test_auto_forked_source_thread_recovers_real_lark_cli_thread_readback_withou
     )
 
     store, runtime, provider, transport, binding, _, _ = steward
-    try:
+    with closing(runtime):
         transport.admit("steward-app", provider.event("steward-app", "delegate-real", "/delegate --tokens 12000 Inspect README"))
         transport.reconcile()
         proposal = transport.core.actions.store.list()[0]
@@ -461,7 +452,7 @@ def test_auto_forked_source_thread_recovers_real_lark_cli_thread_readback_withou
 
         fail_first_out_mget = {"armed": True}
         omit_thread_replies = {"active": False}
-        fail_root_lookup = {"active": False}
+        fail_raw_lookup = {"active": False}
         orig_reply_runner = transport._reply_runner
 
         def _cli_formatted_mget_item(ref: str) -> dict[str, Any]:
@@ -499,8 +490,6 @@ def test_auto_forked_source_thread_recovers_real_lark_cli_thread_readback_withou
                 if fail_first_out_mget["armed"] and any(r.startswith("om_out_") for r in refs):
                     fail_first_out_mget["armed"] = False
                     return {"returncode": 1, "stdout": '{"ok":false}', "stderr": "temporary lag"}
-                if fail_root_lookup["active"] and fork_ev["message_id"] in refs:
-                    return {"returncode": 1, "stdout": '{"ok":false}', "stderr": "temporary root lag"}
                 return {
                     "returncode": 0,
                     "stdout": json.dumps(
@@ -508,6 +497,10 @@ def test_auto_forked_source_thread_recovers_real_lark_cli_thread_readback_withou
                     ),
                     "stderr": "",
                 }
+            if fail_raw_lookup["active"] and "api" in args:
+                path = args[args.index("api") + 2]
+                if path.startswith("/open-apis/im/v1/messages/om_out_"):
+                    return {"returncode": 1, "stdout": '{"ok":false}', "stderr": "temporary raw readback lag"}
             return orig_reply_runner(args)
 
         monkeypatch.setattr(transport, "_reply_runner", real_cli_shape_runner)
@@ -524,13 +517,12 @@ def test_auto_forked_source_thread_recovers_real_lark_cli_thread_readback_withou
         ) is True
         assert len(provider.writes) == writes_after_first
 
-        # 2. Truncated `thread_replies` fallback: root mget transient error yields provider_verification_unavailable;
-        # once root mget succeeds with matching `thread_id`, verify passes cleanly without re-sending.
+        # 2. Recovery waits for the raw direct-parent evidence while the formatted message is already visible.
         inbox_cfg = transport._inbox(raw_record)
         cfg_path = inbox_cfg if isinstance(inbox_cfg, Path) else Path(str(inbox_cfg))
         progress_attempt = json.loads(fork_path.read_text(encoding="utf-8"))["deliveries"]["progress"]["attempt"]
         omit_thread_replies["active"] = True
-        fail_root_lookup["active"] = True
+        fail_raw_lookup["active"] = True
         unavailable = verify_lark_inbox_reply(
             project=transport.runtime_root,
             config_path=cfg_path,
@@ -546,7 +538,7 @@ def test_auto_forked_source_thread_recovers_real_lark_cli_thread_readback_withou
         assert unavailable["verification_performed"] is False
         assert unavailable["blocker"] == "provider_verification_unavailable"
 
-        fail_root_lookup["active"] = False
+        fail_raw_lookup["active"] = False
         recovered_truncated = verify_lark_inbox_reply(
             project=transport.runtime_root,
             config_path=cfg_path,
@@ -561,10 +553,9 @@ def test_auto_forked_source_thread_recovers_real_lark_cli_thread_readback_withou
         assert recovered_truncated["reply_verified"] is True
         omit_thread_replies["active"] = False
 
-        # Direct update_lark_inbox_reply check: truncated thread_replies + transient root failure
-        # returns provider_verification_unavailable rather than provider_delivery_intent_conflict.
+        # A pending edit also waits for the raw readback before sending.
         omit_thread_replies["active"] = True
-        fail_root_lookup["active"] = True
+        fail_raw_lookup["active"] = True
         update_unavailable = update_lark_inbox_reply(
             project=transport.runtime_root,
             config_path=cfg_path,
@@ -581,7 +572,7 @@ def test_auto_forked_source_thread_recovers_real_lark_cli_thread_readback_withou
         assert update_unavailable["reply_verified"] is False
         assert update_unavailable["blocker"] == "provider_verification_unavailable"
         omit_thread_replies["active"] = False
-        fail_root_lookup["active"] = False
+        fail_raw_lookup["active"] = False
 
         # 3. Complete Turn -> terminal edit in-place via update_lark_inbox_reply succeeds on real CLI mget shape!
         assert finish(runtime, fork_req)["status"] == "completed"
@@ -631,8 +622,6 @@ def test_auto_forked_source_thread_recovers_real_lark_cli_thread_readback_withou
 
         assert transport.admit("steward-app", provider.event("steward-app", "stop-lobby-real", "/stop"))["status"] == "command_recorded"
         assert finish(runtime, lobby_req)["status"] == "interrupted"
-    finally:
-        runtime.close()
 
 
 def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_thread_shapes():
@@ -648,7 +637,7 @@ def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_threa
     thread_id = "omt_expected"
 
     # chat_root accepts unthreaded root and a root message promoted to thread_message_position="-1",
-    # and rejects threaded replies (thread_id with position="0" or omitted position).
+    # A child position is a conflict and an omitted position leaves the placement unknown.
     assert _private_root_readback_matches({"chat_id": chat_id, "message_id": "om_top"}, chat_id) is True
     assert _private_root_readback_matches(
         {"chat_id": chat_id, "message_id": src_id, "thread_id": thread_id, "thread_message_position": "-1"},
@@ -661,7 +650,7 @@ def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_threa
     assert _private_root_readback_matches(
         {"chat_id": chat_id, "message_id": "om_child", "thread_id": thread_id},
         chat_id,
-    ) is False
+    ) is None
 
     # source_thread fails closed on top-level chat_root leak (no thread_id), root self-reference,
     # non-numeric position, foreign thread_id, and explicit parent_id/root_id mismatch.
@@ -703,27 +692,14 @@ def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_threa
         },
         chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id, source_event=None,
     ) is False
-    # Fallback root mget rejects unthreaded or mismatched-thread root and accepts matching root.
-    def unthreaded_runner(_args):
-        return {
-            "returncode": 0,
-            "stdout": json.dumps({"ok": True, "data": {"messages": [{"chat_id": chat_id, "message_id": src_id}]}}),
-        }
+    # Thread and root membership do not identify the direct parent.
+    assert _verify_explicit_placement_readback(
+        {"chat_id": chat_id, "message_id": "om_reply", "root_id": src_id, "thread_id": thread_id},
+        chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id,
+        source_event={"root_id": src_id, "thread_id": thread_id},
+    ) is None
 
     assert _verify_explicit_placement_readback(
-        {"chat_id": chat_id, "message_id": "om_reply", "thread_id": thread_id, "thread_message_position": "2", "thread_replies": []},
+        {"chat_id": chat_id, "message_id": "om_reply", "root_id": src_id, "thread_id": thread_id, "parent_id": src_id},
         chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id, source_event=None,
-        runner=unthreaded_runner, base=["lark-cli", "--profile", "p"],
-    ) is False
-
-    def matched_runner(_args):
-        return {
-            "returncode": 0,
-            "stdout": json.dumps({"ok": True, "data": {"messages": [{"chat_id": chat_id, "message_id": src_id, "thread_id": thread_id}]}}),
-        }
-
-    assert _verify_explicit_placement_readback(
-        {"chat_id": chat_id, "message_id": "om_reply", "thread_id": thread_id, "thread_message_position": "2", "thread_replies": []},
-        chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id, source_event=None,
-        runner=matched_runner, base=["lark-cli", "--profile", "p"],
     ) is True

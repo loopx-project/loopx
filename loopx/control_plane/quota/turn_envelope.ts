@@ -28,6 +28,11 @@ import {
   recordSemanticUnitAnchor,
 } from "./stage_then_swap.ts";
 import {
+  adjudicateContextStrategyAdoption,
+  parseContextStrategyProposal,
+  resolveHostContextStrategyExecution,
+} from "./context_strategy_decision.ts";
+import {
   contextProjectionChanges, contextSourceIdentity, omitEmptyTaskTodoLanes, projectQuotaDiagnostics,
   referenceQuotaSummaryLanes, resolveQuotaSummaryLanes,
 } from "./diagnostic_projection.ts";
@@ -1080,10 +1085,13 @@ function legacyRecommendationFallbackReferences(payload: JsonObject): JsonObject
 }
 
 function presentationDetailFlags(request: JsonObject): {
+  includeVisionDetail: boolean;
   includeGoalAcceptanceDetail: boolean;
   includeAgentTodosDetail: boolean;
 } {
   return {
+    includeVisionDetail: request.include_vision_detail === undefined ? false
+      : requireBoolean(request.include_vision_detail, "include_vision_detail"),
     includeGoalAcceptanceDetail: request.include_goal_acceptance_detail === undefined ? false
       : requireBoolean(request.include_goal_acceptance_detail, "include_goal_acceptance_detail"),
     includeAgentTodosDetail: request.include_agent_todos_detail === undefined ? false
@@ -1094,18 +1102,24 @@ function presentationDetailFlags(request: JsonObject): {
 function buildContextPresentationPlan(
   payload: JsonObject,
   surface: unknown,
-  flags: {includeGoalAcceptanceDetail: boolean; includeAgentTodosDetail: boolean},
+  flags: ReturnType<typeof presentationDetailFlags>,
 ): JsonObject {
   return progressiveContextPlan(
     {
       payload,
       surface,
+      ...(flags.includeVisionDetail ? {include_vision_detail: true} : {}),
       ...(flags.includeGoalAcceptanceDetail ? {include_goal_acceptance_detail: true} : {}),
       ...(flags.includeAgentTodosDetail ? {include_agent_todos_detail: true} : {}),
     },
     progressivePreparationScopes(payload),
     flags.includeAgentTodosDetail ? [] : legacyRecommendationFallbackReferences(payload),
   );
+}
+
+function hasBoundVisionDetail(context: JsonObject): boolean {
+  return context.schema_version === COMPLETE_TURN_DECISION_VERSION
+    && object(context.contract_binding).include_vision_detail === true;
 }
 
 /** The unsigned root is used for path selection; edits and recovery still
@@ -1115,10 +1129,12 @@ function checkedContextPresentationPlan(request: JsonObject): JsonObject {
   const context = checkedContextPresentationSource(request);
   if (request.surface !== "complete_turn")
     return nativeReplanPresentation(request) ?? contextPresentationPlan(request, flags);
+  const effectiveFlags = hasBoundVisionDetail(context) && !flags.includeVisionDetail
+    ? {...flags, includeVisionDetail: true} : flags;
   const source = {...context};
   delete source.schema_version;
   delete source.contract_binding;
-  return nativeReplanPresentation(request) ?? buildContextPresentationPlan(source, "quota_packet", flags);
+  return nativeReplanPresentation(request) ?? buildContextPresentationPlan(source, "quota_packet", effectiveFlags);
 }
 
 function completeWorkIdentity(decision: JsonObject): JsonObject {
@@ -1177,10 +1193,12 @@ function sealCompleteTurnDecision(
   source: JsonObject,
   schedulerExecutionArgs: string,
   identity: ReturnType<typeof contextSourceIdentity>,
+  includeVisionDetail = false,
 ): JsonObject {
   requireCompleteDecisionSource(source);
   const result: JsonObject = {...source, schema_version: COMPLETE_TURN_DECISION_VERSION,
     contract_binding: {scheduler_execution_args: schedulerExecutionArgs,
+      ...(includeVisionDetail ? {include_vision_detail: true} : {}),
       hash_codec: COMPLETE_TURN_HASH_CODEC,
       source_decision_hash: completeSourceHash(source, identity)}};
   result.contract_binding = {...object(result.contract_binding), content_hash: completeSourceHash(result, identity)};
@@ -1196,6 +1214,8 @@ export function composeCompleteTurnDecision(value: unknown): JsonObject {
     : requireBoolean(request.include_goal_acceptance_detail, "include_goal_acceptance_detail");
   const includeVisionDetail = request.include_vision_detail === undefined ? false
     : requireBoolean(request.include_vision_detail, "include_vision_detail");
+  const explicitVisionDetail = request.explicit_vision_detail === undefined ? false
+    : requireBoolean(request.explicit_vision_detail, "explicit_vision_detail");
   if (typeof request.scheduler_execution_args !== "string") {
     throw new EffectRuntimeRequestError("Turn scheduler execution binding must be a string");
   }
@@ -1285,7 +1305,7 @@ export function composeCompleteTurnDecision(value: unknown): JsonObject {
   source = referenceCurrentTaskTitle(source);
   source = referenceVisionContinuation(source, sourceIdentity, true);
   source = referenceQuotaSummaryLanes(source, sourceIdentity);
-  return sealCompleteTurnDecision(source, request.scheduler_execution_args, sourceIdentity);
+  return sealCompleteTurnDecision(source, request.scheduler_execution_args, sourceIdentity, explicitVisionDetail);
 }
 
 const CONTEXT_ADDITION_FIELD_PATTERN = /^(?:turn_context_contributions|turn_context_hook_failures|[a-z][a-z0-9_]{2,95})$/;
@@ -1293,10 +1313,12 @@ const CONTEXT_ADDITION_FIELD_PATTERN = /^(?:turn_context_contributions|turn_cont
 export function attachCompleteTurnContext(value: unknown): JsonObject {
   const request = requireJsonObject(value, "complete Turn context request");
   const decision = requireCompleteTurnDecision(request.payload, request.source_number_tokens);
-  const schedulerExecutionArgs = object(decision.contract_binding).scheduler_execution_args;
+  const binding = object(decision.contract_binding);
+  const schedulerExecutionArgs = binding.scheduler_execution_args;
   if (typeof schedulerExecutionArgs !== "string") {
     throw new EffectRuntimeRequestError("Turn scheduler execution binding must be a string");
   }
+  const includeVisionDetail = binding.include_vision_detail === true;
   const additions = requireJsonObject(request.context_additions, "complete Turn context additions");
   const additionTokens = Array.isArray(request.context_addition_tokens)
     ? request.context_addition_tokens : [];
@@ -1316,7 +1338,7 @@ export function attachCompleteTurnContext(value: unknown): JsonObject {
     ...additionTokens,
   ];
   const sourceIdentity = contextSourceIdentity(source, combinedTokens);
-  return sealCompleteTurnDecision(source, schedulerExecutionArgs, sourceIdentity);
+  return sealCompleteTurnDecision(source, schedulerExecutionArgs, sourceIdentity, includeVisionDetail);
 }
 
 export function buildTurnEnvelope(value: unknown): JsonObject {
@@ -1596,8 +1618,13 @@ function capturedDecisionSelection(request: JsonObject): JsonObject {
     ? {...request, include_initial_read_plan: false} : request;
   const initial = request.initial_read === true || request.list_fields === true
     && Array.isArray(request.select) && request.select.length === 1 && request.select[0] === "";
-  const selection = capturedContextSelection(scoped, initial ? initialContextReadPointers(
-    context ?? requireJsonObject(request.context, "captured context"), INITIAL_CONTEXT_DECISION_FIELDS) : []);
+  const selection = capturedContextSelection(scoped, initial ? (() => {
+    const target = context ?? requireJsonObject(request.context, "captured context");
+    return initialContextReadPointers(
+      target, INITIAL_CONTEXT_DECISION_FIELDS,
+      request.include_vision_detail === true || hasBoundVisionDetail(target),
+    );
+  })() : []);
   const opening = context && selection.initial_read_plan ? readyWorkOpening(context) : undefined;
   return opening ? {...selection, inline_opening: opening} : selection;
 }
@@ -1924,9 +1951,11 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
       return prepareContextDelivery(request, LEGACY_QUOTA_CONTEXT_FIELDS);
     }
     const context = requireJsonObject(request.context, "current projection");
-    return prepareProgressiveContextDelivery(request, LEGACY_QUOTA_CONTEXT_FIELDS, INITIAL_CONTEXT_DECISION_FIELDS,
-      checkedContextPresentationPlan(request), readyWriteScope(context),
-      request.include_initial_read_plan === true ? readyWorkOpening(context) : undefined);
+    const effectiveRequest = request.surface === "complete_turn" && hasBoundVisionDetail(context)
+      && request.include_vision_detail === undefined ? {...request, include_vision_detail: true} : request;
+    return prepareProgressiveContextDelivery(effectiveRequest, LEGACY_QUOTA_CONTEXT_FIELDS, INITIAL_CONTEXT_DECISION_FIELDS,
+      checkedContextPresentationPlan(effectiveRequest), readyWriteScope(context),
+      effectiveRequest.include_initial_read_plan === true ? readyWorkOpening(context) : undefined);
   }
   if (operation === "native_context_lifecycle") {
     const journal = updateNativeContextLifecycle(request);
@@ -1941,6 +1970,9 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
   if (operation === "semantic_unit_fold_swap") return buildSemanticUnitFoldSwap(request);
   if (operation === "quiet_turn_evaluate") return evaluateQuietTurn(request);
   if (operation === "quiet_turn_state_digest") return computeQuietTurnStateDigest(request);
+  if (operation === "context_strategy_parse_proposal") return parseContextStrategyProposal(request);
+  if (operation === "context_strategy_host_execution") return resolveHostContextStrategyExecution(request);
+  if (operation === "context_strategy_adjudicate") return adjudicateContextStrategyAdoption(request);
   if (operation === "context_recovery") return restoreContextDelivery(request, LEGACY_QUOTA_CONTEXT_FIELDS);
   if (operation === "bind_capture") return bindTurnDecisionCapture(request);
   if (operation === "scoped_settlement_identity") return {identity: turnEnvelopeScopedSettlementIdentity(

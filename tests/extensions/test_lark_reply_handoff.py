@@ -12,7 +12,7 @@ from loopx.capabilities.manager_context import (
 )
 from loopx.capabilities.manager_context.roundtrip import drain, report, reply_status
 from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_manager_context import manager_authorization_scope_id_for_registry
+from loopx.chat.manager_context import manager_authorization_scope_id_for_registry
 from loopx.chat_store import ChatSessionStore
 from loopx.extensions.lark.goal_topic_runtime import answer_lark_goal_topic
 
@@ -68,7 +68,7 @@ def test_short_reply_handoff_preserves_source_and_returns_once(
             channel_id=session["channel_id"],
         )
         assert scope_id is not None
-        monkeypatch.setattr("loopx.chat_manager_context.collect_manager_turn_context",
+        monkeypatch.setattr("loopx.chat.manager_context.collect_manager_turn_context",
                             lambda *_args, **_kwargs: {
                                 "coverage": {}, "goals": [], "authorization_scope_id": scope_id,
                             })

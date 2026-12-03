@@ -170,6 +170,23 @@ def assert_next_action(payload: dict[str, Any], expected_todo_id: str) -> None:
     assert next_action.get("todo_id") == expected_todo_id, payload
 
 
+def _check_cached_shell_quota(registry_path):
+    return run_cli(
+        registry_path,
+        "quota",
+        "should-run",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--available-capability",
+        "shell",
+        "--limit",
+        "5",
+        "--use-projection-cache",
+    )
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="loopx-status-projection-cache-") as tmp:
         registry_path, runtime, public_doc = write_fixture(Path(tmp))
@@ -228,20 +245,7 @@ def main() -> int:
         assert quota_write.get("should_run") is True, quota_write
         assert_cache_written(quota_write)
 
-        quota_cached = run_cli(
-            registry_path,
-            "quota",
-            "should-run",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-            "--available-capability",
-            "shell",
-            "--limit",
-            "5",
-            "--use-projection-cache",
-        )
+        quota_cached = _check_cached_shell_quota(registry_path)
         assert quota_cached.get("ok") is True, quota_cached
         assert quota_cached.get("should_run") is True, quota_cached
         assert_cache_hit(quota_cached)
@@ -314,20 +318,7 @@ def main() -> int:
         assert initial_todo_id in stale_status_text, stale_status
         assert successor_id not in stale_status_text, stale_status
 
-        stale_quota = run_cli(
-            registry_path,
-            "quota",
-            "should-run",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-            "--available-capability",
-            "shell",
-            "--limit",
-            "5",
-            "--use-projection-cache",
-        )
+        stale_quota = _check_cached_shell_quota(registry_path)
         assert stale_quota.get("ok") is True, stale_quota
         # Read-only status may display an opted-in stale snapshot; scheduling
         # must invalidate changed authoritative Todos before selecting work.
@@ -349,20 +340,7 @@ def main() -> int:
         assert_cache_expired(expired_status)
         assert successor_id in json.dumps(expired_status, sort_keys=True), expired_status
 
-        expired_quota = run_cli(
-            registry_path,
-            "quota",
-            "should-run",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-            "--available-capability",
-            "shell",
-            "--limit",
-            "5",
-            "--use-projection-cache",
-        )
+        expired_quota = _check_cached_shell_quota(registry_path)
         assert expired_quota.get("ok") is True, expired_quota
         assert_cache_expired(expired_quota)
         assert_next_action(expired_quota, successor_id)

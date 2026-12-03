@@ -3,6 +3,7 @@ import {createHash} from "node:crypto";
 import {readFile} from "node:fs/promises";
 import {join} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
+import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {durableWriteJson, withFileMutationLock} from "../effect_runtime_io.ts";
 import {requireBoolean, requireJsonObject, requireNonEmptyString, requireStringArray} from "../runtime_decode.ts";
 import {OBSERVABLE_RUNTIME_CAPABILITIES} from "./capability_gate.ts";
@@ -16,7 +17,7 @@ const sortedEntries = (value: JsonObject) =>
 
 export async function agentCapabilityMemory(request: JsonObject): Promise<JsonObject> {
   if (request.schema_version !== "agent_runtime_capability_request_v0") {
-    throw new TypeError("agent runtime capability request schema mismatch");
+    throw new EffectRuntimeRequestError("agent runtime capability request schema mismatch");
   }
   const root = requireNonEmptyString(request.runtime_root, "runtime_root");
   const scope = {
@@ -29,16 +30,16 @@ export async function agentCapabilityMemory(request: JsonObject): Promise<JsonOb
   const preserveUnavailable = request.preserve_unavailable === undefined
     ? false : requireBoolean(request.preserve_unavailable, "preserve_unavailable");
   const registered = requireStringArray(request.registered_agents, "registered_agents");
-  if (!registered.includes(scope.agent_id)) throw new TypeError("agent must be registered for this Goal");
+  if (!registered.includes(scope.agent_id)) throw new EffectRuntimeRequestError("agent must be registered for this Goal");
   const supplied = unique(requireStringArray(request.available ?? [], "available"));
   const available = supplied.filter(observable);
   const unavailable = unique(requireStringArray(request.unavailable ?? [], "unavailable"));
   const forget = unique(requireStringArray(request.forget ?? [], "forget"));
   if ([...unavailable, ...forget].some(c => !observable(c))) {
-    throw new TypeError("only observable runtime capabilities can be marked unavailable or forgotten");
+    throw new EffectRuntimeRequestError("only observable runtime capabilities can be marked unavailable or forgotten");
   }
   if (available.some(c => unavailable.includes(c) || forget.includes(c)) || unavailable.some(c => forget.includes(c))) {
-    throw new TypeError("capability updates must not contradict each other");
+    throw new EffectRuntimeRequestError("capability updates must not contradict each other");
   }
   const execute = requireBoolean(request.execute, "execute");
   const scopePath = (targetScope: typeof scope) => {

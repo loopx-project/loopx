@@ -18,6 +18,7 @@ from ...chat_store import scheduled_task_completion_request
 from ...control_plane.projects.registry_codec import load_registry
 from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due, monitor_todo_next_due_at
 from ...registry import registry_goals
+from .steward_commands import native_goal_source
 from .steward_monitor_turns import (
     FOLLOWUP_TARGET_PREFIX,
     StewardControllerProtocol,
@@ -340,7 +341,8 @@ def clear_steward_monitor_check_hints(
 
 
 def _report_config_for_goal(controller: StewardControllerProtocol, goal_id: str) -> Mapping[str, object]:
-    goal = load_goal_from_registry(controller.registry_path, goal_id)
+    registry_path, _ = native_goal_source(controller, goal_id)
+    goal = load_goal_from_registry(registry_path, goal_id)
     control_plane = goal.get("control_plane") if isinstance(goal, Mapping) else None
     report_config = control_plane.get("periodic_report") if isinstance(control_plane, Mapping) else None
     return report_config if isinstance(report_config, Mapping) else {}
