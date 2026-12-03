@@ -120,7 +120,7 @@ def test_native_conversation_b_read_cannot_retire_a_origin_intent(service, monke
     assert result["status"] == "accepted"
     after = _read(path)["wake"]
     calls.clear()
-    from loopx.chat_loopx_mode import pump_delegation_wakes
+    from loopx.chat.loopx_mode import pump_delegation_wakes
 
     receipts = pump_delegation_wakes(
         controller,
@@ -198,7 +198,7 @@ def test_origin_conversation_read_retires_only_its_own_pending_intent(
         a, active_turn_id=None, native_goal={"status": "paused", "tokensUsed": 0}
     )
     calls.clear()
-    from loopx.chat_loopx_mode import pump_delegation_wakes
+    from loopx.chat.loopx_mode import pump_delegation_wakes
 
     assert (
         pump_delegation_wakes(
