@@ -42,6 +42,7 @@ def handle_delegation(
 ) -> int:
     # The shared host is importable without the optional MCP server dependency.
     from ..collaboration_mcp import Delegations
+    from ..control_plane.collaboration.delegation_validation import DelegationValidationRejected
 
     action = args.delegation_action
     try:
@@ -95,5 +96,7 @@ def handle_delegation(
         payload = {"ok": True, **result}
     except (OSError, ValueError, KeyError, EffectRuntimeRemoteError) as exc:
         payload = {"ok": False, "error": str(exc)}
+        if isinstance(exc, DelegationValidationRejected):
+            payload["goal_acceptance_validation_failure"] = exc.failure
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0 if payload["ok"] else 1
