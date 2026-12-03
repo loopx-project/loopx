@@ -792,6 +792,8 @@ def read_inbox(
         if receipt is not None:
             item["request_read_receipt"] = receipt
         item["receiver_followthrough"] = advice
+        if "next_action" in advice:
+            item["next_action"] = advice["next_action"]
     if turn_instance_id:
         read_tokens = final.get("peer_read_tokens", {})
         for peer_result in result.get("peer_returns", {}).get("items", []):
