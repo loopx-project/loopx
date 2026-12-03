@@ -6,6 +6,7 @@ This module owns bounded subprocess execution and durable File + SQLite replay I
 """
 from __future__ import annotations
 
+import codecs
 from collections.abc import Callable, Mapping
 from contextlib import closing
 import hashlib
@@ -171,14 +172,15 @@ def _measure_source_tokens(
     return len(raw_bytes), tokens, tokenizer_meta
 
 
-def _utf8_prefix(data: bytes, max_bytes: int) -> tuple[str, bool]:
-    if len(data) <= max_bytes:
-        return data.decode("utf-8", errors="replace"), False
-    clipped = data[:max_bytes]
-    # Back off past any split UTF-8 continuation bytes so output stays valid text.
-    while clipped and (clipped[-1] & 0xC0) == 0x80:
-        clipped = clipped[:-1]
-    return clipped.decode("utf-8", errors="replace"), True
+def _decode_prefetch_output(data: bytearray, max_bytes: int, *, truncated: bool) -> tuple[str, bool]:
+    # The pipe reader already capped the raw bytes. A cut code point is not malformed input.
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    text = decoder.decode(data, final=not truncated)
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text, truncated
+    # Replacing malformed input can expand the rendered text beyond the original byte cap.
+    return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
 
 
 def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
@@ -285,8 +287,7 @@ def run_bounded_prefetch_subprocess(
         process.stderr.close()
 
     latency_ms = max(0, int(round((time.monotonic() - start) * 1000)))
-    output_text, utf8_truncated = _utf8_prefix(bytes(stdout_kept), max_output_bytes)
-    truncated = truncated or utf8_truncated
+    output_text, truncated = _decode_prefetch_output(stdout_kept, max_output_bytes, truncated=truncated)
     stderr_text = stderr_kept.decode("utf-8", errors="replace").strip()
     error_observation = None
     if timed_out:
