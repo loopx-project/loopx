@@ -2901,4 +2901,6 @@ def test_builtin_dsh_todoless_autonomous_replan_session_selection_and_restrictio
     created.store_created("native-assigned-session")
     agent_req["session"]["action"] = "resume"
     restored = turn_dsh_host._prepare_dsh_session(runtime, None, agent_req, dsh_identity, dsh_profile)
-    assert restored is not None and restored.resume_session_id == "native-assigned-session"
+    assert restored is not None and restored.session_id == "native-assigned-session"
+    assert restored.confirm_resume is not None
+    restored.confirm_resume()

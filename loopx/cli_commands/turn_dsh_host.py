@@ -88,10 +88,13 @@ def _prepare_dsh_session(
         checked_lineage={key: str(identity.get(key) or "") for key in ("goal_id", "agent_id", "todo_id")},
     )
     if action == "resume":
-        original = select_codex_cli_session(
-            runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
-            goal_admission=goal_admission, ordinary_dsh=True,
-        )
+        def selected_binding() -> dict[str, Any] | None:
+            return select_codex_cli_session(
+                runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
+                goal_admission=goal_admission, ordinary_dsh=True,
+            )
+
+        original = selected_binding()
         if original is None:
             if profile_digest is None:
                 return None
@@ -99,7 +102,12 @@ def _prepare_dsh_session(
         if (original["session_profile_digest"] != profile_digest
                 or original.get("goal_ref") != request.get("goal_ref")):
             raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
-        return DshSession(resume_session_id=original["session_id"])
+
+        def confirm_resume() -> None:
+            if selected_binding() != original:
+                raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
+
+        return DshSession(session_id=original["session_id"], confirm_resume=confirm_resume)
 
     binding_path = _session_path(runtime_root, lineage, session_scope=session_scope, ordinary_dsh=True)
     if binding_path.exists() or binding_path.is_symlink():

@@ -1937,7 +1937,13 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch)
     assert session_action() == "resume"
     request["session"]["action"] = "resume"
     restored = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
-    assert restored is not None and restored.resume_session_id == "native-assigned-session"
+    assert restored is not None and restored.session_id == "native-assigned-session"
+    assert restored.confirm_resume is not None
+    restored.confirm_resume()
+    ordinary_path = _session_path(runtime, lineage, ordinary_dsh=True)
+    ordinary_path.unlink()
+    with pytest.raises(turn_dsh_host.BuiltInHostError, match="dsh_session_binding_changed"):
+        restored.confirm_resume()
     assert session_action("--iteration-context", "fresh") == "start_new"
     assert operation_path.read_bytes() == original_operation
     assert load_codex_cli_session(runtime, lineage=lineage, host="dsh")["session_id"] == "operation-session"
@@ -2001,31 +2007,28 @@ def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider
     interrupted = outcome != "typed-stop"
     submissions = []
 
-    class FixtureHarness:
-        def __init__(self, _config):
-            pass
+    from unittest.mock import Mock
 
-        def __enter__(self):
-            return self
+    from loopx.hosts.dsh import turn_host_adapter
+    from loopx.hosts.oar_client import OarSessionClient
 
-        def __exit__(self, *_):
-            pass
+    def prompt(payload, *, timeout):
+        submissions.append(payload["input"])
+        if interrupted:
+            raise KeyboardInterrupt
+        return {"text": json.dumps({
+            "result_kind": "iteration_failed",
+            "classification": "fixture_iteration_failed",
+            "summary": "The fixture iteration did not complete.",
+            "next_action": "Await a new controller decision.",
+        })}
 
-        def run(self, prompt, **_kwargs):
-            submissions.append(prompt)
-            if interrupted:
-                raise KeyboardInterrupt
-            return json.dumps({
-                "result_kind": "iteration_failed",
-                "classification": "fixture_iteration_failed",
-                "summary": "The fixture iteration did not complete.",
-                "next_action": "Await a new controller decision.",
-            })
-
+    client = Mock(spec=OarSessionClient)
+    client.open_session.return_value = {"session_key": "fixture", "native_session_id": "fixture-native"}
+    client.prompt.side_effect = prompt
+    monkeypatch.setattr(turn_host_adapter, "default_oar_client", lambda: client)
     monkeypatch.setitem(sys.modules, "deepseek_harness", SimpleNamespace(
         __spec__=ModuleSpec("deepseek_harness", loader=None),
-        DeepSeekHarness=FixtureHarness,
-        DeepSeekHarnessConfig=dict,
     ))
     cli = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     lineage = ["--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture"]

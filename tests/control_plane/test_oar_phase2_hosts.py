@@ -297,3 +297,40 @@ def test_bound_dsh_turn_rejects_unusable_open_before_prompt(tmp_path, returned_i
     client.prompt.assert_not_called()
     client.close_session.assert_called_once_with("opened")
     assert stored == []
+
+
+def test_cancelled_resume_closes_open_handle_before_dispatch(tmp_path):
+    from unittest.mock import Mock
+
+    client = Mock(spec=OarSessionClient)
+    client.open_session.return_value = {"session_key": "handle", "native_session_id": "selected"}
+    before_prompt = Mock()
+
+    def confirm_resume():
+        client.open_session.assert_called_once()
+        raise host_failure.BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
+
+    with pytest.raises(host_failure.BuiltInHostError, match="dsh_session_binding_changed"):
+        turn_host_adapter.run_dsh_turn(
+            prompt="Continue", session_id="selected", workspace=tmp_path, session_root=tmp_path,
+            provider="deepseek-official", model="fixture-model", reasoning_effort="high",
+            max_tokens=2048, cordis=None, runtime_bin=None, request_timeout_seconds=5,
+            resume_existing=True, confirm_resume=confirm_resume, before_prompt=before_prompt, oar_client=client,
+        )
+    before_prompt.assert_not_called()
+    client.prompt.assert_not_called()
+    client.close_session.assert_called_once_with("handle")
+
+
+def test_resume_without_identity_rejects_before_open(tmp_path):
+    from unittest.mock import Mock
+
+    client = Mock(spec=OarSessionClient)
+    with pytest.raises(host_failure.BuiltInHostError, match="dsh_session_binding_missing"):
+        turn_host_adapter.run_dsh_turn(
+            prompt="Continue", session_id=None, workspace=tmp_path, session_root=tmp_path,
+            provider="deepseek-official", model="fixture-model", reasoning_effort=None,
+            max_tokens=None, cordis=None, runtime_bin=None, request_timeout_seconds=5,
+            resume_existing=True, oar_client=client,
+        )
+    client.open_session.assert_not_called()
