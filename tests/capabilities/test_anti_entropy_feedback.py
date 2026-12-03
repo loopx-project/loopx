@@ -481,9 +481,11 @@ def test_attach_turn_context_integration(
         **intent,
     }
 
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"common_runtime_root": str(tmp_path / "runtime"), "goals": []}), encoding="utf-8")
     attach_turn_context(
         payload,
-        registry_path=tmp_path,
+        registry_path=registry,
         goal_id="g-1",
         agent_id="a-1",
         decision={},
