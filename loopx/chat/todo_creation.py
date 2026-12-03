@@ -128,7 +128,7 @@ class ChatTodoCreationMixin:
         from ..capabilities.native_chat.steward_monitor import (
             normalize_steward_monitor_scope,
             read_steward_monitor_scope,
-            write_steward_monitor_scope,
+            write_steward_monitor_scope_if,
         )
 
         requested_scope = normalize_steward_monitor_scope(_as_dict(signal_scope))
@@ -149,43 +149,75 @@ class ChatTodoCreationMixin:
                 return "not_applied", None
             return ("matched_existing" if current_scope == requested_scope else "preserved_current"), current_scope
         commit_revision = result.get("provider_revision")
-        if result.get("status") == "applied":
-            written = write_steward_monitor_scope(source.runtime_root, goal_id, target_key, requested_scope)
-            self.store.save_checkpoint(
-                proposal_id,
-                step="monitor_scope_written",
-                once=True,
-                receipt={
-                    "todo_id": todo_id,
-                    "target_key": target_key,
-                    "signal_scope": written,
-                    **({"provider_revision": commit_revision} if isinstance(commit_revision, str) and commit_revision else {}),
-                },
-            )
-            return "applied", written
-        # A replayed/recovered creation only proves the original Todo commit.
-        # Backfill the initial scope only if no scope exists yet and the
-        # canonical authority still stands at the exact committed revision.
-        current_scope = read_steward_monitor_scope(source.runtime_root, goal_id, target_key)
-        current_authority = read_canonical_todos_if_promoted(runtime_root=source.runtime_root, goal_id=goal_id)
-        current_revision = current_authority.get("provider_revision") if isinstance(current_authority, dict) else None
-        current_todos = current_authority.get("todos") if isinstance(current_authority, dict) else None
-        current_todo = (
-            next((item for item in current_todos if isinstance(item, dict) and item.get("todo_id") == todo_id), None)
-            if isinstance(current_todos, list)
-            else None
-        )
         created_todo = result.get("todo") if isinstance(result.get("todo"), dict) else None
-        at_commit_revision = (
-            isinstance(commit_revision, str)
-            and bool(commit_revision)
-            and current_revision == commit_revision
-            and current_todo is not None
-            and created_todo is not None
-            and current_todo == created_todo
+
+        def _at_commit_revision() -> bool:
+            if not isinstance(commit_revision, str) or not commit_revision or created_todo is None:
+                return False
+            current_authority = read_canonical_todos_if_promoted(
+                runtime_root=source.runtime_root, goal_id=goal_id
+            )
+            if not isinstance(current_authority, dict):
+                return False
+            if current_authority.get("provider_revision") != commit_revision:
+                return False
+            current_todos = current_authority.get("todos")
+            if not isinstance(current_todos, list):
+                return False
+            current_todo = next(
+                (item for item in current_todos if isinstance(item, dict) and item.get("todo_id") == todo_id),
+                None,
+            )
+            return current_todo is not None and current_todo == created_todo
+
+        if result.get("status") == "applied":
+            has_commit_witness = (
+                isinstance(commit_revision, str) and bool(commit_revision) and created_todo is not None
+            )
+            wrote, persisted_scope = write_steward_monitor_scope_if(
+                source.runtime_root,
+                goal_id,
+                target_key,
+                requested_scope,
+                predicate=(lambda _current: _at_commit_revision()) if has_commit_witness else (lambda _current: True),
+                operation="monitor_create_write_scope",
+            )
+            if wrote and persisted_scope is not None:
+                self.store.save_checkpoint(
+                    proposal_id,
+                    step="monitor_scope_written",
+                    once=True,
+                    receipt={
+                        "todo_id": todo_id,
+                        "target_key": target_key,
+                        "signal_scope": persisted_scope,
+                        **({"provider_revision": commit_revision} if isinstance(commit_revision, str) and commit_revision else {}),
+                    },
+                )
+                return "applied", persisted_scope
+            if persisted_scope is not None:
+                return "preserved_current", persisted_scope
+            return "unverified", None
+        # A replayed/recovered creation only proves the original Todo commit.
+        # Backfill the initial scope atomically under the per-target scope lock
+        # only if no scope exists yet and canonical authority still stands at
+        # the exact committed revision and Todo payload.
+        at_commit_in_lock = False
+
+        def _should_backfill(current_scope: dict[str, object] | None) -> bool:
+            nonlocal at_commit_in_lock
+            at_commit_in_lock = _at_commit_revision()
+            return current_scope is None and at_commit_in_lock
+
+        wrote, persisted_scope = write_steward_monitor_scope_if(
+            source.runtime_root,
+            goal_id,
+            target_key,
+            requested_scope,
+            predicate=_should_backfill,
+            operation="monitor_create_backfill_scope",
         )
-        if current_scope is None and at_commit_revision:
-            written = write_steward_monitor_scope(source.runtime_root, goal_id, target_key, requested_scope)
+        if wrote and persisted_scope is not None:
             self.store.save_checkpoint(
                 proposal_id,
                 step="monitor_scope_written",
@@ -194,11 +226,11 @@ class ChatTodoCreationMixin:
                     "todo_id": todo_id,
                     "target_key": target_key,
                     "provider_revision": commit_revision,
-                    "signal_scope": written,
+                    "signal_scope": persisted_scope,
                 },
             )
-            return "applied", written
-        if current_scope == requested_scope and at_commit_revision:
+            return "applied", persisted_scope
+        if persisted_scope == requested_scope and at_commit_in_lock:
             self.store.save_checkpoint(
                 proposal_id,
                 step="monitor_scope_written",
@@ -207,12 +239,12 @@ class ChatTodoCreationMixin:
                     "todo_id": todo_id,
                     "target_key": target_key,
                     "provider_revision": commit_revision,
-                    "signal_scope": current_scope,
+                    "signal_scope": persisted_scope,
                 },
             )
-            return "applied", current_scope
-        if current_scope is not None:
-            return "preserved_current", current_scope
+            return "applied", persisted_scope
+        if persisted_scope is not None:
+            return "preserved_current", persisted_scope
         return "unverified", None
 
     def _apply_monitor_create(

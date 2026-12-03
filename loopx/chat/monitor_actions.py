@@ -118,15 +118,18 @@ class ChatMonitorActionMixin:
                     )
             result = update_goal_todo(**kwargs)
             if not dry_run and parameters.get("signal_scope") is not None:
-                from ..capabilities.native_chat.steward_monitor import write_steward_monitor_scope
+                from ..capabilities.native_chat.steward_monitor import write_steward_monitor_scope_if
                 target_key = str(
                     parameters.get("target_key") or (result.get("todo") or {}).get("target_key") or ""
                 ).strip()
                 if not target_key:
                     raise ValueError("signal_scope update requires target_key")
-                should_write_scope = True
-                if result.get("status") in {"replayed", "recovered"}:
-                    commit_revision = result.get("provider_revision")
+                commit_revision = result.get("provider_revision")
+                require_commit_revision = result.get("status") in {"replayed", "recovered"}
+
+                def _should_write_update_scope(_current: dict[str, object] | None) -> bool:
+                    if not isinstance(commit_revision, str) or not commit_revision:
+                        return not require_commit_revision
                     current_authority = read_canonical_todos_if_promoted(
                         runtime_root=source.runtime_root, goal_id=goal_id
                     )
@@ -135,13 +138,16 @@ class ChatMonitorActionMixin:
                         if isinstance(current_authority, dict)
                         else None
                     )
-                    should_write_scope = (
-                        isinstance(commit_revision, str)
-                        and bool(commit_revision)
-                        and current_revision == commit_revision
-                    )
-                if should_write_scope:
-                    write_steward_monitor_scope(source.runtime_root, goal_id, target_key, parameters["signal_scope"])
+                    return current_revision == commit_revision
+
+                write_steward_monitor_scope_if(
+                    source.runtime_root,
+                    goal_id,
+                    target_key,
+                    parameters["signal_scope"],
+                    predicate=_should_write_update_scope,
+                    operation="monitor_update_write_scope",
+                )
         return result
 
     def _apply_monitor_update(

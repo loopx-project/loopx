@@ -58,9 +58,11 @@ from .steward_monitor_turns import (
     steward_background_channel_id as steward_background_channel_id,
     steward_background_session_id as steward_background_session_id,
     steward_monitor_delivery_dir as steward_monitor_delivery_dir,
+    steward_monitor_scope_lock as steward_monitor_scope_lock,
     steward_monitor_scope_path as steward_monitor_scope_path,
     steward_monitor_snapshot_path as steward_monitor_snapshot_path,
     write_steward_monitor_scope as write_steward_monitor_scope,
+    write_steward_monitor_scope_if as write_steward_monitor_scope_if,
 )
 
 

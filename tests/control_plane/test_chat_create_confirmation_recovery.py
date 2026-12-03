@@ -1,15 +1,17 @@
 """Recover the original Chat confirmation against the real Todo providers."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from http.client import HTTPConnection
 import json
-from threading import Event
+from threading import Event, Thread
 
 import pytest
 
 from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
-from loopx.capabilities.native_chat import steward_monitor
+from loopx.capabilities.native_chat import steward_monitor, steward_monitor_scope
 from loopx.chat import todo_action_create
 from loopx.chat_action_store import ActionConflictError, ChatActionStore
 from loopx.chat_actions import ChatActionService
@@ -395,7 +397,7 @@ def test_monitor_replay_preserves_later_confirmed_signal_scope_edit(
             def fail_scope_write(*args, **kwargs):
                 raise OSError("interrupted before monitor scope write")
 
-            faults.setattr(steward_monitor, "write_steward_monitor_scope", fail_scope_write)
+            faults.setattr(steward_monitor, "write_steward_monitor_scope_if", fail_scope_write)
 
         with pytest.raises(OSError, match="interrupted"):
             service.apply(create_id)
@@ -439,7 +441,7 @@ def test_monitor_replay_backfills_missing_initial_scope_when_unchanged(confirmat
         def fail_scope_write(*args, **kwargs):
             raise OSError("interrupted before initial scope write")
 
-        faults.setattr(steward_monitor, "write_steward_monitor_scope", fail_scope_write)
+        faults.setattr(steward_monitor, "write_steward_monitor_scope_if", fail_scope_write)
         with pytest.raises(OSError, match="before initial scope write"):
             service.apply(create_id)
 
@@ -490,3 +492,248 @@ def test_monitor_replay_preserves_scope_only_edit_at_same_revision(confirmation,
     assert first_replay["receipt"]["current_signal_scope"] == expected_scope
     assert second_replay["receipt"] == first_replay["receipt"]
     assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health") == expected_scope
+
+
+@contextmanager
+def _chat_http_server(service: ChatActionService):
+    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.verbose = False
+    server.assets_dir = default_chat_assets_dir()
+    server.action_store = service.store
+    server.action_service = service
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def _http_post_json(port: int, path: str, payload: dict | None = None) -> tuple[int, dict]:
+    connection = HTTPConnection("127.0.0.1", port, timeout=45)
+    try:
+        body = json.dumps(payload if payload is not None else {})
+        connection.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        return response.status, json.loads(response.read().decode("utf-8"))
+    finally:
+        connection.close()
+
+
+def _scoped_monitor_create_payload(key: str, *, include_inbox: bool = True, cadence: str = "2h") -> dict:
+    return {
+        "action_kind": "monitor.create",
+        "summary": "Review service availability",
+        "normalized_parameters": {
+            "goal_id": "goal-a",
+            "agent_id": "agent-a",
+            "target": "Review service availability",
+            "target_key": "service-health",
+            "cadence": cadence,
+            "timezone": "UTC",
+            "stop_condition": "watch_only",
+            "signal_scope": {
+                "schema_version": "steward_signal_monitor_scope_v0",
+                "include_portfolio": True,
+                "include_inbox": include_inbox,
+            },
+        },
+        "context": {"kind": "goal", "goal_id": "goal-a"},
+        "idempotency_key": key,
+    }
+
+
+def _scoped_monitor_edit_payload(
+    todo_id: str, key: str, *, cadence: str = "3h", include_inbox: bool = False
+) -> dict:
+    return {
+        "action_kind": "monitor.update",
+        "summary": "Update monitor schedule and scope",
+        "normalized_parameters": {
+            "goal_id": "goal-a",
+            "todo_id": todo_id,
+            "agent_id": "agent-a",
+            "operation": "edit",
+            "target": "Review service availability",
+            "target_key": "service-health",
+            "cadence": cadence,
+            "stop_condition": "watch_only",
+            "signal_scope": {
+                "schema_version": "steward_signal_monitor_scope_v0",
+                "include_portfolio": True,
+                "include_inbox": include_inbox,
+            },
+        },
+        "context": {"kind": "goal", "goal_id": "goal-a"},
+        "idempotency_key": key,
+    }
+
+
+def test_real_chat_http_monitor_create_replay_interleaving_preserves_later_edit(
+    confirmation, monkeypatch
+):
+    service, _registry, runtime, provider = confirmation
+    with _chat_http_server(service) as port:
+        status, preview = _http_post_json(
+            port, "/api/actions/preview", _scoped_monitor_create_payload(f"http-interleave-create-{provider}")
+        )
+        assert status == 201, preview
+        create_id = preview["proposal"]["proposal_id"]
+
+        with monkeypatch.context() as faults:
+            def fail_initial_scope_write(*args, **kwargs):
+                raise OSError("interrupted before initial monitor scope write")
+
+            faults.setattr(steward_monitor_scope, "_write_steward_monitor_scope_file", fail_initial_scope_write)
+            fail_status, failed = _http_post_json(port, f"/api/actions/{create_id}/apply")
+            assert fail_status == 424, failed
+
+        after_create = _snapshot(runtime)
+        assert len(after_create["todos"]) == 1
+        todo_id = after_create["todos"][0]["todo_id"]
+        commit_revision = after_create["provider_revision"]
+        assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health") is None
+
+        edit_status, edit_preview = _http_post_json(
+            port,
+            "/api/actions/preview",
+            _scoped_monitor_edit_payload(todo_id, f"http-interleave-edit-{provider}", cadence="3h", include_inbox=False),
+        )
+        assert edit_status == 201, edit_preview
+        edit_id = edit_preview["proposal"]["proposal_id"]
+
+        create_paused, edit_done = Event(), Event()
+        observed_pre_lock: dict[str, object] = {}
+        original_write_if = steward_monitor.write_steward_monitor_scope_if
+
+        def pause_before_backfill_lock(*args, **kwargs):
+            if kwargs.get("operation") == "monitor_create_backfill_scope":
+                # Reproduce the exact TOCTOU window: old create retry observes
+                # missing scope and the original commit revision, then pauses
+                # while a different proposal edits the monitor.
+                observed_pre_lock["scope"] = steward_monitor.read_steward_monitor_scope(
+                    runtime, "goal-a", "service-health"
+                )
+                observed_pre_lock["revision"] = _snapshot(runtime)["provider_revision"]
+                create_paused.set()
+                assert edit_done.wait(15), "concurrent monitor edit did not finish"
+            return original_write_if(*args, **kwargs)
+
+        monkeypatch.setattr(steward_monitor, "write_steward_monitor_scope_if", pause_before_backfill_lock)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending_replay = pool.submit(_http_post_json, port, f"/api/actions/{create_id}/apply")
+            try:
+                assert create_paused.wait(15), "old create replay did not reach backfill pause point"
+                assert observed_pre_lock == {"scope": None, "revision": commit_revision}
+                apply_edit_status, edited = _http_post_json(port, f"/api/actions/{edit_id}/apply")
+                assert apply_edit_status == 200, edited
+                assert edited["proposal"]["status"] == "applied"
+                after_edit = _snapshot(runtime)
+                assert len(after_edit["todos"]) == 1
+                assert after_edit["todos"][0]["cadence"] == "3h"
+                expected_scope = steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")
+                assert expected_scope is not None and expected_scope["include_inbox"] is False
+            finally:
+                edit_done.set()
+            replay_status, replayed = pending_replay.result(timeout=30)
+
+        assert replay_status == 200, replayed
+        proposal = replayed["proposal"]
+        assert proposal["status"] == "applied"
+        assert proposal["receipt"]["outcome"] == "monitor_created"
+        assert proposal["receipt"]["resource_ids"]["todo_id"] == todo_id
+        assert proposal["receipt"]["signal_scope_status"] == "preserved_current"
+        assert proposal["receipt"]["current_signal_scope"] == expected_scope
+        assert _snapshot(runtime) == after_edit
+        assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health") == expected_scope
+
+        second_status, second_replay = _http_post_json(port, f"/api/actions/{create_id}/apply")
+        assert second_status == 200, second_replay
+        assert second_replay["proposal"]["receipt"] == proposal["receipt"]
+
+
+def test_real_chat_http_monitor_scope_lock_serializes_backfill_and_concurrent_edit(
+    confirmation, monkeypatch
+):
+    service, _registry, runtime, provider = confirmation
+    with _chat_http_server(service) as port:
+        status, preview = _http_post_json(
+            port, "/api/actions/preview", _scoped_monitor_create_payload(f"http-lock-create-{provider}")
+        )
+        assert status == 201, preview
+        create_id = preview["proposal"]["proposal_id"]
+
+        with monkeypatch.context() as faults:
+            def fail_initial_scope_write(*args, **kwargs):
+                raise OSError("interrupted before initial monitor scope write")
+
+            faults.setattr(steward_monitor_scope, "_write_steward_monitor_scope_file", fail_initial_scope_write)
+            fail_status, failed = _http_post_json(port, f"/api/actions/{create_id}/apply")
+            assert fail_status == 424, failed
+
+        after_create = _snapshot(runtime)
+        todo_id = after_create["todos"][0]["todo_id"]
+        assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health") is None
+
+        edit_status, edit_preview = _http_post_json(
+            port,
+            "/api/actions/preview",
+            _scoped_monitor_edit_payload(todo_id, f"http-lock-edit-{provider}", cadence="3h", include_inbox=False),
+        )
+        assert edit_status == 201, edit_preview
+        edit_id = edit_preview["proposal"]["proposal_id"]
+
+        backfill_holding_lock = Event()
+        edit_waiting_on_lock = Event()
+        edit_entered_predicate = Event()
+        write_order: list[bool] = []
+        original_write_file = steward_monitor_scope._write_steward_monitor_scope_file
+        original_write_if = steward_monitor.write_steward_monitor_scope_if
+
+        def tracked_write_file(path, normalized):
+            include_inbox = bool(normalized.get("include_inbox"))
+            if include_inbox:
+                backfill_holding_lock.set()
+                assert edit_waiting_on_lock.wait(15), "concurrent edit did not reach shared scope lock"
+                # While backfill holds the exclusive scope lock, the concurrent
+                # edit must not enter its locked predicate.
+                assert not edit_entered_predicate.wait(0.1)
+            write_order.append(include_inbox)
+            return original_write_file(path, normalized)
+
+        def tracked_write_if(*args, **kwargs):
+            if kwargs.get("operation") == "monitor_update_write_scope":
+                edit_waiting_on_lock.set()
+                inner_predicate = kwargs["predicate"]
+
+                def marked_predicate(current_scope):
+                    edit_entered_predicate.set()
+                    return inner_predicate(current_scope)
+
+                kwargs = {**kwargs, "predicate": marked_predicate}
+            return original_write_if(*args, **kwargs)
+
+        monkeypatch.setattr(steward_monitor_scope, "_write_steward_monitor_scope_file", tracked_write_file)
+        monkeypatch.setattr(steward_monitor, "write_steward_monitor_scope_if", tracked_write_if)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending_replay = pool.submit(_http_post_json, port, f"/api/actions/{create_id}/apply")
+            assert backfill_holding_lock.wait(15), "create backfill did not enter shared scope lock"
+            pending_edit = pool.submit(_http_post_json, port, f"/api/actions/{edit_id}/apply")
+            replay_status, replayed = pending_replay.result(timeout=30)
+            edit_apply_status, edited = pending_edit.result(timeout=30)
+
+        assert replay_status == 200, replayed
+        assert edit_apply_status == 200, edited
+        assert replayed["proposal"]["status"] == "applied"
+        assert edited["proposal"]["status"] == "applied"
+        assert write_order == [True, False]
+        final_snapshot = _snapshot(runtime)
+        assert len(final_snapshot["todos"]) == 1
+        assert final_snapshot["todos"][0]["cadence"] == "3h"
+        final_scope = steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")
+        assert final_scope is not None and final_scope["include_inbox"] is False
