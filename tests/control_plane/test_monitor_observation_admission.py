@@ -384,9 +384,9 @@ def test_completed_advancement_retains_auxiliary_monitor_admission(
     assert resume["identity"]["turn_instance_id"] == turn
     assert resume["grants_new_delivery"] is False
     assert resume["progress_ref"] == "$.settlement_progress"
-    # The complete current contract emits 8,642 writeback characters on both
-    # providers, including Vision bounds and continuation/cost review. Retain
-    # the historical 7,500 failure and the original 694 chars of headroom.
+    # The earlier fixture emitted 8,642 writeback characters on both providers.
+    # Keep the calibrated ceiling and the original 7,500-character failure.
+    # The scoped step still includes Vision bounds and continuation/cost review.
     # Spend (1,432) and settled (572) retain their 2,000-character ceiling.
     resume_budget = (
         9_336 if (resume["next_step"] or {}).get("kind") == "durable_writeback"
@@ -401,6 +401,7 @@ def test_completed_advancement_retains_auxiliary_monitor_admission(
 
         original_writeback = first["interaction_contract"]["cli_channel"]["settlement_plan"]["ordered_steps"][1]
         assert resume["next_step"]["vision_authoring"] == original_writeback["vision_authoring"]
+        assert "An already committed Monitor poll" not in resume["next_step"]["precondition"]
 
         def parsed_closeout(step):
             command = step["semantic_closeout_command_template"].replace(

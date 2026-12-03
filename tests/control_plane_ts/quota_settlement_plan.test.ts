@@ -19,6 +19,21 @@ const input = {
   },
 };
 
+test("known advancement settlement carries only guidance for its own work", () => {
+  const request = {...input, composed_settlement: true,
+    command_templates: {...input.command_templates, semantic_closeout: "semantic writeback"}};
+  const general = turnScopedCliSettlementPlanPayload(request);
+  const advancement = turnScopedCliSettlementPlanPayload({...request, todo_task_class: "advancement_task"});
+  const steps = general.ordered_steps as Record<string, unknown>[];
+  const writeback = steps[1];
+  const monitorGuidance = / For an admitted open continuous Monitor.*?An already committed Monitor poll needs neither refresh nor spend\./u;
+  assert.match(String(writeback.precondition), monitorGuidance);
+  assert.deepEqual(advancement, {...general, ordered_steps: steps.map(step => step === writeback
+    ? {...step, precondition: String(step.precondition).replace(monitorGuidance, "")}
+    : step)});
+  assert.deepEqual(turnScopedCliSettlementPlanPayload({...request, todo_task_class: "continuous_monitor"}), general);
+});
+
 test("current Todo continuation composes the same plan and preserves historical rendering", () => {
   const original = settlementPlanPayload(turnScopedCliSettlementPlan(input));
   assert.deepEqual(turnScopedCliSettlementPlanPayload(input), original);
