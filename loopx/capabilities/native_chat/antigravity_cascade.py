@@ -42,6 +42,15 @@ from .manager_input import manager_input_matches
 ANTIGRAVITY_IDLE_TIMEOUT_SEC = 300.0
 ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD = 200
 ANTIGRAVITY_MAX_CASCADE_STEPS = 500
+ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES = 2
+ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC = 1.0
+ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT = (
+    "[LoopX internal transient-network continuation] "
+    "The previous model response stream disconnected due to a transient network error "
+    "before completing the final response. Continue from the current workspace and "
+    "conversation state without repeating already-completed actions, and finish with "
+    "any required response envelope."
+)
 _SETTLED_STEP_STATUSES = {
     "CORTEX_STEP_STATUS_DONE",
     "CORTEX_STEP_STATUS_ERROR",
@@ -114,6 +123,33 @@ def _start_cascade(
     return cascade_id
 
 
+def _is_transient_continue_input(step: JsonMap) -> bool:
+    return (
+        step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"
+        and _native_user_input_text(step) == ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT
+    )
+
+
+def _split_turn_segments(current_steps: Sequence[IndexedStep]) -> list[list[IndexedStep]] | None:
+    """Split a turn across bounded transient-continuation USER_INPUT boundaries."""
+    if not current_steps:
+        return []
+    segments: list[list[IndexedStep]] = [[]]
+    for pos, (idx, step) in enumerate(current_steps):
+        if pos > 0 and step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT":
+            if (
+                not _is_transient_continue_input(step)
+                or len(segments) > ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES
+                or not segments[-1]
+                or segments[-1][-1][1].get("type") != "CORTEX_STEP_TYPE_ERROR_MESSAGE"
+            ):
+                return None
+            segments.append([(idx, step)])
+        else:
+            segments[-1].append((idx, step))
+    return segments
+
+
 def _step_allows_completed_turn(step: JsonMap, *, final: JsonMap) -> bool:
     """Only a settled intermediate step may precede a final planner answer."""
     error = step.get("errorMessage") or {}
@@ -133,27 +169,55 @@ def _turn_steps_allow_completion(
     final: JsonMap,
     require_execution_id: str | None = None,
 ) -> bool:
-    """Verify settled steps, tolerating pre-error aborted PENDING placeholders."""
-    last_error_idx = max(
-        (idx for idx, step in current_steps if step.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"),
-        default=None,
-    )
-    for idx, step in current_steps:
-        if (
-            step is not final
-            and last_error_idx is not None
-            and idx < last_error_idx
-            and step.get("status") == "CORTEX_STEP_STATUS_PENDING"
-            and step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
-        ):
-            continue
-        if not _step_allows_completed_turn(step, final=final):
-            return False
-        if (
-            require_execution_id is not None
-            and _subdict(step, "metadata").get("executionId") != require_execution_id
-        ):
-            return False
+    """Verify settled steps across bounded transient continuations."""
+    segments = _split_turn_segments(current_steps)
+    if segments is None or not segments:
+        return False
+    for seg_idx, seg in enumerate(segments):
+        is_final_seg = seg_idx == len(segments) - 1
+        seg_exec: str | None = None
+        if require_execution_id is not None:
+            if seg_idx == 0:
+                seg_exec = require_execution_id
+            else:
+                cont_user = seg[0][1]
+                raw_exec = _subdict(cont_user, "metadata").get("executionId")
+                if (
+                    cont_user.get("status") != "CORTEX_STEP_STATUS_DONE"
+                    or not isinstance(raw_exec, str)
+                    or not raw_exec
+                ):
+                    return False
+                seg_exec = raw_exec
+        last_error_idx = max(
+            (idx for idx, step in seg if step.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"),
+            default=None,
+        )
+        for idx, step in seg:
+            if (
+                step is not final
+                and last_error_idx is not None
+                and idx < last_error_idx
+                and step.get("status") == "CORTEX_STEP_STATUS_PENDING"
+                and step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
+            ):
+                continue
+            if is_final_seg:
+                if not _step_allows_completed_turn(step, final=final):
+                    return False
+            elif step.get("status") not in _SETTLED_STEP_STATUSES or (
+                step is seg[0][1] and step.get("status") != "CORTEX_STEP_STATUS_DONE"
+            ):
+                return False
+            if seg_exec is not None:
+                step_exec = _subdict(step, "metadata").get("executionId")
+                allow_none = not is_final_seg and step.get("type") in {
+                    "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+                    "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+                    "CORTEX_STEP_TYPE_CHECKPOINT",
+                }
+                if step_exec != seg_exec and not (allow_none and step_exec is None):
+                    return False
     return True
 
 
@@ -294,6 +358,7 @@ def _running_snapshot_steps(
         if (
             first.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
             or _native_user_input_text(first) != sent_prompt
+            or _split_turn_segments(indexed) is None
         ):
             return None
         for _, step in indexed:
@@ -334,7 +399,9 @@ def _turn_progress_snapshot(
         planner = step.get("plannerResponse")
         planner_dict = planner if _is_dict(planner) else {}
         response_text = planner_dict.get("modifiedResponse") or planner_dict.get("response")
-        if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+        if step_type == "CORTEX_STEP_TYPE_USER_INPUT":
+            error_fence_active, settled_thinking_only_retries = False, 0
+        elif step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
             if (isinstance(response_text, str) and response_text.strip()) or planner_dict.get("toolCalls"):
                 error_fence_active, settled_thinking_only_retries = False, 0
             elif error_fence_active:
@@ -344,11 +411,7 @@ def _turn_progress_snapshot(
                     settled_thinking_only_retries += 1
         elif step_type not in _NON_TOOL_STEP_TYPES:
             error_fence_active, settled_thinking_only_retries = False, 0
-        elif (
-            error_fence_active
-            and settled_thinking_only_retries >= 1
-            and step_type != "CORTEX_STEP_TYPE_USER_INPUT"
-        ):
+        elif error_fence_active and settled_thinking_only_retries >= 1:
             continue
         run_cmd = step.get("runCommand")
         cmd_dict = run_cmd if _is_dict(run_cmd) else {}
@@ -628,13 +691,17 @@ def _process_turn_steps(
     on_retire_active_turn: Callable[[], None],
 ) -> tuple[str, bool]:
     """Validate observed steps and emit bounded activity/delta events."""
-    if sum(step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT" for _, step in current_steps) > 1:
+    segments = None if read_only_review else _split_turn_segments(current_steps)
+    if segments is None or (
+        segments and sum(s.get("type") == "CORTEX_STEP_TYPE_USER_INPUT" for _, s in segments[0]) > 1
+    ):
         on_retire_active_turn()
         raise CodexChatAgentError(
             "The native Antigravity input changed; no result was adopted or invocation cancelled.",
             gate=None,
             error_code="upstream_transport_failure",
         )
+    active_segment_start = segments[-1][0][0] if segments and segments[-1] else 0
     latest_response_text = ""
     emitted_visible_delta = False
     for step_idx, step in current_steps:
@@ -679,7 +746,7 @@ def _process_turn_steps(
                     if _is_dict(phase):
                         event_sink("agent.phase", phase)
         if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
-            if not _is_dict(pr):
+            if not _is_dict(pr) or step_idx < active_segment_start:
                 continue
             text = str(pr.get("modifiedResponse") or pr.get("response") or "")
             if text:
