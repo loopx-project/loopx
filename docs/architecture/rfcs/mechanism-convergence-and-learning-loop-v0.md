@@ -560,6 +560,90 @@ pair. The cold pair above measured higher time and token use. These are
 fixed-order observations. Interruption after writeback remains a separate case.
 [Recompute both interrupted runs, original receipts and usage](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7299508121).
 
+### C3/C4 native role recovery within one C1 Turn
+
+File and SQLite each ran one isolated `turn run-once` through the existing
+`generic-cli` seam with a Complete Turn v1 Host request. The trial used two
+real Codex app-server 0.172.0 sessions and scripted model responses on loopback.
+The source tree included the [native binding persistence change](https://github.com/loopx-project/loopx/pull/9914)
+at `7ba31aaacd`. The Controller read the complete context. The Worker received
+only the scoped instruction, wrote a provisional artifact with its ordinary
+workspace tool, and reported the measured value. The Controller then issued
+a correction based on the observed artifact.
+
+The trial disconnected the Controller and interrupted an in-flight Worker
+Turn. Native readback confirmed the interruption, and the delayed reply had
+no effect on the artifact or the returned result. Both sessions reopened
+under their original IDs. The Worker applied the correction, and the original
+Controller returned a typed result. The Worker had workspace-only permission.
+Its native tool was able to write the allowed artifact and was denied read and
+write access to a synthetic Core file outside the allowed directory. The trial
+pinned the native executable so the restricted environment did not depend on
+the package manager's Node launcher.
+
+Both Core validators accepted the corrected artifact and the same admitted
+Turn settled once per backend. Replay used the original receipt and invoked
+neither Host nor another debit.
+
+A follow-up trial closed both native sessions after the confirmed interruption
+and exited the adapter. File and SQLite each recorded one failed attempt with
+zero debit. Plain replay returned that failure without launching a Host.
+On explicit retry a new adapter checked the recorded Turn, the original C1
+input and the provisional artifact digest. It verified the old interruption
+from native history and resumed both original native sessions. The independent
+validator accepted the corrected artifact under the same Turn and settlement
+identity. Each backend recorded two Host attempts and one debit. A changed
+provisional artifact on File and a mismatched Turn on SQLite were refused
+before either native session reopened, with zero debit.
+
+A separate crash trial terminated the Core CLI after dispatch and before
+it recorded a Host outcome. On both backends the original journal returned
+`host_outcome_unknown` on explicit retry and preserved the original attempt
+and settlement identity. No new Host started and no quota was spent. This
+qualifies the exercised source CLI, native transport and recovery boundaries
+with a trial adapter. Durable product role generations, product adapter
+recovery, Workbench integration, and comparable outcome and full-cost
+evidence remain open.
+
+The headless variant ran Codex CLI 0.172.0 `exec` and `exec resume` through the
+same `generic-cli` trial boundary. Each File and SQLite case used five native
+processes, with separate Controller and Worker session IDs and three resumes.
+The Controller received the C1 input, read the provisional artifact, requested
+a correction, and read the revised artifact. The Worker used the same working
+directory with workspace-only permissions. Its tools could update the artifact
+and were denied read and write access to a synthetic file outside that directory.
+An independent Core validator accepted the corrected artifact with one debit
+per backend. Replay returned the original receipt without launching a Host.
+A counterfactual validator rejected the same artifact on both backends with
+zero debit. The native processes used deterministic loopback model responses.
+The [trial receipt summary](#c3c4-trial-receipt-summary) records the evidence
+for the app-server and headless observations. The product adapter still needs
+to own role selection, durable binding, and recovery.
+
+#### C3/C4 trial receipt summary
+
+These synthetic-source trials used Codex 0.172.0 and deterministic loopback
+responses. The initial app-server confirmation records repository revision
+`7ba31aaacdcb98e604e7b0bd733f644c9a199775` and request contract
+`loopx_turn_host_request_v1`. The input exercised provisional work, an
+artifact-based correction and a scoped workspace write. The headless runner
+also asserted the same Turn key before and after replay and checked that
+replay did not invoke a Host.
+
+| Trial | Observation per backend | File observation SHA-256 | SQLite observation SHA-256 |
+| --- | --- | --- | --- |
+| App-server recovery | Both roles reopened under their original bindings. Independent validation passed. Replay kept quota at 1 with zero new Host invocations. | `f2237734e077ea4de6af723766dc53009dacf28def07bfc795bc334c31bc14cc` | `e38c27915517f4ddb09d24752ba85f4cd796a6e0ada0c5c879d848d07447205c` |
+| Adapter exit and explicit retry | The first attempt spent 0. Explicit retry reused the same Turn and effect and reopened both sessions. Independent validation passed. Two attempts and 1 total debit after replay. | `6f420d2ab9822d6f1cd3c66c24290d63f788be5247ea4c0886c54489267efcf9` | `baca03171f607aae42bd4c1a76d9e64dbc4f7827b115cae7c6ed298532cc9f09` |
+| Core crashes before recording Host outcome | Explicit retry returned `host_outcome_unknown`. The effect identity stayed the same. Zero new Host calls and zero debit. | `c1d7cf69229a30875f07db17f11d03c3724e71dfcdef61809177def681e39e65` | `f0e68c854e7c4d773f3fb6fe2b83210f942c4a62aafd039a258785e05f0b2353` |
+| Headless C1 trial | Independent validation passed. Two fresh and three resume processes. Replay used the original Turn with zero new Hosts and 1 total debit. | `fa250d6cdb4361d9776e258b7daf00e21601b58460e737826b9efcc91c2e979c` | `89c1d85eb4f91f714468b3620693f78e4676eb68b6e1ebce5fea86e39ac07084` |
+| Headless validation rejection | Independent validation rejected the trial. Zero debit. | `42a81e73697d0285f3d536374caa27a0231cfbfde43e2e8667c2bcadbbf0c892` | `ab7bbd9af10bb03f9b400748a9de92cc42d17d03d82aea51ddf2cebe83c3ea79` |
+
+The digests identify the retained local observations. The summaries record
+same-Turn and same-effect comparisons as booleans. An exact source-tree and
+input commitment for every variant, plus anonymized Turn keys, are still
+needed for independently replayable acceptance. Those gaps remain open in
+the C3/C4 acceptance ledger.
+
 ### C1 same-session warm continuation
 
 Four File arms used the native Codex App server 0.172.0 with GPT-5.6-Sol at
