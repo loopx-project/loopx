@@ -65,6 +65,7 @@ jobs:
           git -c user.name='LoopX Qualification' -c user.email='loopx-qualification@users.noreply.github.com' \
             -c commit.gpgsign=false commit -s -m 'Apply the Workspace quota display change for paired qualification'
           python -B scripts/chat_bundle.py build --install
+          npm ci --ignore-scripts --no-audit --no-fund
           npm --prefix apps/presentation/dashboard run smoke:goal-created-session
           python -B packages/loopx-core/prepare.py --distribution loopx-workspace --output "$work/workspace-source"
           uv build --wheel --out-dir "$work/workspace-dist" "$work/workspace-source"
