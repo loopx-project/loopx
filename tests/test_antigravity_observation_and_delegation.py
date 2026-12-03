@@ -69,6 +69,55 @@ def _write_transcript(
     return transcript
 
 
+def test_watchdog_finds_pending_request_behind_an_adopted_inbox_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.control_plane.collaboration.inbox import _root, acknowledge
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import request
+    from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
+
+    _isolate_env(tmp_path, monkeypatch)
+    registry = tmp_path / "registry.json"
+    runtime = tmp_path / "runtime"
+    goal, sender, receiver = "review", "requester", "reviewer"
+    with source_session_registry_transaction(registry, operation="setup_watchdog_inbox", create=lambda: {
+        "profile_id": "source_session_v1",
+        "goals": [{"id": goal, "repo": str(tmp_path), "status": "active",
+                   "goal_instance_id": "ginst_" + "a" * 32,
+                   "coordination": {"registered_agents": [sender, receiver]}}],
+        "session_bindings": [], "session_receipts": [], "lifetime_receipts": [],
+    }) as transaction:
+        transaction.commit(transaction.payload_copy())
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Review an independent artifact",
+             "context": "Verify the supplied facts", "constraints": [], "inputs": [],
+             "acceptance": ["Check the artifact"], "return_requirement": "Report the finding"}
+    ids = sorted(request(runtime, registry, goal, sender, receiver, f"review-{index}", brief)["request_id"]
+                 for index in range(24))
+    for request_id in ids[:-1]:
+        acknowledge(runtime, goal, receiver, request_id, "adopt", "Adopt the request", registry=registry)
+
+    def probe() -> PendingInboxAttentionProbe:
+        return probe_pending_inbox_attention(runtime_root=runtime, registry_path=registry,
+                                             goal_id=goal, agent_id=receiver)
+
+    database = _root(runtime) / DATABASE
+    certified = database.read_bytes()
+    pending = probe()
+    assert pending.status == "pending" and pending.digest
+    assert probe() == pending and database.read_bytes() == certified
+    assert not (_root(runtime) / "reads").exists()
+
+    acknowledge(runtime, goal, receiver, ids[-1], "adopt", "Adopt the last request", registry=registry)
+    assert probe().status == "empty"
+    with closing(sqlite3.connect(database)) as db, db:
+        assert db.execute("UPDATE requests SET body=? WHERE request_id=?", ("{damaged", ids[-1])).rowcount == 1
+    assert probe().status == "unavailable"
+
+
 def test_observe_antigravity_threads_local_transcript_and_ls_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

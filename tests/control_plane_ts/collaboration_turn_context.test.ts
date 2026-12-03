@@ -58,6 +58,26 @@ test("a returned peer result stays in bounded turn attention even beyond the vis
   assert.equal(attention.items[0].step, "consume_peer_result");
 });
 
+test("watchdog agenda retains an assessment from a later batch without changing the ordinary agenda", () => {
+  const adopted = Array.from({length: 150}, (_, index) =>
+    observation({request: {...request, request_id: index.toString(16).padStart(64, "0")}}));
+  const pending = observation({receipt: {kind: "pending", recorded_decision: null}});
+  const agenda = (prioritize: boolean) => projectDelegationTurnContext({
+    batches: [adopted.slice(0, 128), [...adopted.slice(128), pending]].map(observations =>
+      projectDelegationTurnItems({observations, prioritize_assessments: prioritize})),
+    scan_complete: true, unavailable_count: 0, prioritize_assessments: prioritize,
+    read_command: "loopx manager-inbox read", observed_at: "2026-01-01T00:00:00Z",
+  }).unfinished_delegations as {items: {request_id: string; step: string}[]; incoming_count: number};
+
+  const ordinary = agenda(false), watchdog = agenda(true);
+  assert.equal(ordinary.items[0].step, "review_request_work");
+  assert.equal(ordinary.items.some(row => row.request_id === request.request_id), false);
+  assert.equal(watchdog.items[0].request_id, request.request_id);
+  assert.equal(watchdog.items[0].step, "assess_request");
+  assert.equal(watchdog.items.length, ordinary.items.length);
+  assert.equal(watchdog.incoming_count, 151);
+});
+
 test("an original conversation retains its typed address instead of inventing a Goal receiver", () => {
   const recipient = {schema_version: "collaboration_original_conversation_recipient_v0",
     binding_id: "b".repeat(24), session_id: "original-session", identity_sha256: "c".repeat(64)};

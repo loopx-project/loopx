@@ -541,7 +541,13 @@ async function outgoingSummaryPage(source: InboxSource, scope: string, after: st
 async function turnContext(source: InboxSource, params: JsonObject): Promise<JsonObject> {
   let complete = true, unavailable = 0;
   const batches: JsonObject[] = [], observations: JsonObject[] = [];
-  const flush = () => { if (observations.length) batches.push(projectDelegationTurnItems({observations: observations.splice(0)})); };
+  // The watchdog needs new assessments even when adopted requests fill the ordinary display.
+  const prioritizeAssessments = params.operation === "turn_start" && params.attention_only === true;
+  const flush = () => {
+    if (observations.length) batches.push(projectDelegationTurnItems({
+      observations: observations.splice(0), prioritize_assessments: prioritizeAssessments,
+    }));
+  };
   for (const direction of ["incoming", "outgoing"] as const) {
     const folder = join(source.root, direction === "incoming" ? "entries" : "peer-operations", digest(target(source)));
     const paths = names(folder).filter(name => name.endsWith(".json") && BARE_SHA256_PATTERN.test(name.slice(0, -5)));
@@ -558,7 +564,8 @@ async function turnContext(source: InboxSource, params: JsonObject): Promise<Jso
   }
   flush();
   return projectDelegationTurnContext({batches, scan_complete: complete, unavailable_count: unavailable,
-    observed_at: params.observed_at, read_command: params.read_command});
+    observed_at: params.observed_at, read_command: params.read_command,
+    prioritize_assessments: prioritizeAssessments});
 }
 async function recordReads(source: InboxSource, params: JsonObject): Promise<JsonObject> {
   const nativeResultIds = params.native_child_result_ids ?? [];

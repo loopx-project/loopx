@@ -1229,7 +1229,8 @@ def probe_pending_inbox_attention(
                 f"ret:{ret['request_id']}:{ret.get('result_key', 'conclusion')}:{ret.get('request_revision', 1)}"
             )
 
-    for child in inbox.get("native_child_results", {}).get("items", []):
+    native_results = inbox.get("native_child_results", {})
+    for child in native_results.get("items", []):
         if isinstance(child, dict) and isinstance(child.get("turn_instance_id"), str):
             signals.append(f"child:{child['turn_instance_id']}")
 
@@ -1238,7 +1239,13 @@ def probe_pending_inbox_attention(
             signals.append(f"op:{op['operation_id']}")
 
     if not signals:
-        return PendingInboxAttentionProbe(status="empty", digest=None)
+        complete = (
+            isinstance(agenda, dict)
+            and agenda.get("scan_complete") is True
+            and not inbox.get("unavailable_count")
+            and native_results.get("scan_complete") is not False
+        )
+        return PendingInboxAttentionProbe(status="empty" if complete else "unavailable")
     digest_hex = hashlib.sha256(
         json.dumps(sorted(set(signals)), separators=(",", ":")).encode("utf-8")
     ).hexdigest()
