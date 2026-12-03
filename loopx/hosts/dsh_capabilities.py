@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from .capabilities import HostHarnessCapabilities, NativeSessionFile, _register_builtin_host_capabilities
+from .capabilities import (
+    MANAGED_CLI_SESSION_SCHEMA_VERSION,
+    HostHarnessCapabilities,
+    NativeSessionFile,
+    _register_builtin_host_capabilities,
+)
 
 # The SDK shell can clip longer command results. This caps the encoded
 # recovery response, including JSON escaping and the next-page command.
@@ -15,6 +20,7 @@ DSH_SDK_SESSION_FILE = NativeSessionFile(".dsh-sdk.json", profile_host="dsh")
 DSH_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabilities(
     HostHarnessCapabilities(
         host_id="dsh",
+        native_session_schema=MANAGED_CLI_SESSION_SCHEMA_VERSION,
         ordinary_session_file=DSH_SDK_SESSION_FILE,
         integration_tier="in_tree_codesigned",
         adapter_module="loopx.hosts.dsh",

@@ -340,6 +340,8 @@ class NativeSessionFile:
 
 
 DEFAULT_NATIVE_SESSION_FILE = NativeSessionFile(".json")
+CODEX_CLI_SESSION_SCHEMA_VERSION = "loopx_codex_cli_session_v1"
+MANAGED_CLI_SESSION_SCHEMA_VERSION = "loopx_managed_cli_session_v1"
 
 
 @dataclass(frozen=True)
@@ -359,7 +361,8 @@ class HostHarnessCapabilities:
         HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION
     )
 
-    # Local built-in adapter layout. The portable descriptor excludes filesystem details.
+    # Local built-in storage contracts. Portable descriptors do not grant access to these records.
+    native_session_schema: str | None = field(default=None, kw_only=True, repr=False, compare=False)
     ordinary_session_file: NativeSessionFile = field(
         default=DEFAULT_NATIVE_SESSION_FILE, kw_only=True, repr=False, compare=False,
     )
@@ -659,7 +662,9 @@ def _register_builtin_host_capabilities(
         with _BUILTIN_DESCRIPTORS_LOCK:
             existing = _BUILTIN_DESCRIPTORS.get(validated.host_id)
             if existing is not None and (
-                existing != validated or existing.ordinary_session_file != validated.ordinary_session_file
+                existing != validated
+                or existing.ordinary_session_file != validated.ordinary_session_file
+                or existing.native_session_schema != validated.native_session_schema
             ):
                 raise ValueError(
                     f"conflicting host capabilities registration for {validated.host_id}"
@@ -698,6 +703,12 @@ def get_builtin_host_capabilities(host_id: str) -> HostHarnessCapabilities | Non
     if module is None:
         return None
     return _resolve_loaded_builtin_descriptor(host_id, importlib.import_module(module))
+
+
+def builtin_native_session_schema(host: str) -> str | None:
+    """Return the record schema owned by this exact built-in Turn adapter, if any."""
+    descriptor = get_builtin_host_capabilities(host)
+    return descriptor.native_session_schema if descriptor is not None else None
 
 
 def builtin_native_session_file(host: str, *, managed_operation: bool = False) -> NativeSessionFile:

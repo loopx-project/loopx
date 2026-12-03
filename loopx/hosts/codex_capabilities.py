@@ -8,6 +8,7 @@ free of subprocess, sqlite, CLI, or chat transport dependencies.
 from __future__ import annotations
 
 from .capabilities import (
+    CODEX_CLI_SESSION_SCHEMA_VERSION,
     HostHarnessCapabilities,
     _register_builtin_host_capabilities,
 )
@@ -62,6 +63,7 @@ CODEX_CLI_HOST_CAPABILITIES: HostHarnessCapabilities = (
     _register_builtin_host_capabilities(
         HostHarnessCapabilities(
             host_id="codex-cli",
+            native_session_schema=CODEX_CLI_SESSION_SCHEMA_VERSION,
             integration_tier="boundary_cli",
             adapter_module="loopx.control_plane.turn_driver.codex_cli",
             supported_capabilities=(

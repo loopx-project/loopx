@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -20,6 +21,7 @@ from loopx.capabilities.context_strategy.turn_hooks import (
     context_strategy_settlement_registration,
     context_strategy_turn_registration,
     evaluate_and_commit_turn_context_strategy,
+    verify_staged_handoff_provenance,
 )
 from loopx.control_plane.projects.registry_codec import (
     SOURCE_SESSION_PROFILE_ID,
@@ -58,6 +60,99 @@ def _proposal_json(
     if next_command is not None:
         payload["next_command"] = next_command
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _staged_session_handoff(source: Path, session_id: str) -> dict[str, object]:
+    source.write_bytes(b"checkpoint")
+    return {
+        "adopted_operator": "EpochReset",
+        "status": "staged_for_next_turn",
+        "active_epoch": "epoch:goal:1",
+        "source_ref": {"path": str(source), "sha256": sha256(source.read_bytes()).hexdigest()},
+        "staged_provenance": {"had_native_session": True, "native_session_id": session_id},
+    }
+
+
+def test_handoff_checks_live_binding_only_for_its_storage_owner(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    lineage = {"goal_id": "goal", "agent_id": "agent", "todo_id": "todo"}
+    _store_codex_cli_session(tmp_path, lineage=lineage, session_id="codex-session")
+    handoff = _staged_session_handoff(source, "previous-session")
+
+    def verify(host: str) -> tuple[bool, str | None]:
+        return verify_staged_handoff_provenance(
+            handoff, runtime_root=tmp_path, **lineage, session_scope="todo", host_id=host,
+        )
+
+    assert verify("codex-cli") == (False, "native_session_binding_changed")
+    assert verify("trae") == (True, None)
+    source.write_bytes(b"changed checkpoint")
+    assert verify("trae") == (False, "source_ref_digest_mismatch")
+
+
+@pytest.mark.parametrize("scope", ["agent", "todo"])
+def test_handoff_rejects_another_hosts_record_in_the_shared_file(tmp_path: Path, scope: str) -> None:
+    lineage = {"goal_id": "goal", "agent_id": "agent", "todo_id": "todo"}
+    _store_codex_cli_session(
+        tmp_path, lineage=lineage, session_scope=scope, host="dsh",
+        session_id="managed-conversation", operation_profile_digest="1" * 64,
+    )
+    source = tmp_path / "checkpoint"
+    handoff = _staged_session_handoff(source, "managed-conversation")
+
+    assert verify_staged_handoff_provenance(
+        handoff, runtime_root=tmp_path, **lineage, session_scope=scope, host_id="codex-cli",
+    ) == (False, "native_session_malformed")
+
+
+def test_binding_replaced_before_backup_keeps_requested_session(tmp_path: Path, monkeypatch) -> None:
+    from loopx.capabilities.context_strategy import turn_hooks
+
+    lineage = {"goal_id": "goal", "agent_id": "agent", "todo_id": "todo"}
+    _store_codex_cli_session(tmp_path, lineage=lineage, session_id="original")
+    source = tmp_path / "checkpoint"
+    pending = _staged_session_handoff(source, "original")
+    turn_hooks._save_context_strategy_state(
+        tmp_path, goal_id="goal", scope_key=turn_hooks._scope_key("goal", "agent", "todo"),
+        state={"pending_handoff": pending},
+    )
+    lock = turn_hooks.exclusive_file_lock
+    session_path = turn_hooks._session_path(tmp_path, lineage, "todo")
+
+    def replace_before_lock(path, **kwargs):
+        if path == session_path:
+            _store_codex_cli_session(tmp_path, lineage=lineage, session_id="newer")
+        return lock(path, **kwargs)
+
+    monkeypatch.setattr(turn_hooks, "exclusive_file_lock", replace_before_lock)
+    assert prepare_planned_iteration_context_for_strategy(
+        runtime_root=tmp_path, **lineage, host="codex-cli", session_scope="todo",
+        requested_iteration_context="resume", strategy_config={"mode": "auto"},
+    ) == ("resume", None)
+    state = read_context_strategy_state(tmp_path, goal_id="goal", agent_id="agent", session_scope="todo")
+    assert "prior_session_binding_backup" not in state
+    assert json.loads(session_path.read_bytes())["session_id"] == "newer"
+
+
+@pytest.mark.parametrize(("host", "expected_tokens"), [("codex-cli", 73), ("dsh", None)])
+def test_settlement_attributes_codex_usage_only_to_codex(tmp_path, monkeypatch, host, expected_tokens):
+    from loopx.hosts.capabilities import builtin_native_session_file
+
+    sessions = tmp_path / "codex" / "sessions"
+    sessions.mkdir(parents=True)
+    monkeypatch.setenv("CODEX_HOME", str(sessions.parent))
+    (sessions / "rollout-same-local-id.jsonl").write_text(json.dumps({"usage": {"input_tokens": 73}}))
+    lineage = {"goal_id": "goal", "agent_id": "agent", "todo_id": "todo"}
+    _store_codex_cli_session(
+        tmp_path, lineage=lineage, session_scope="agent", host=host, session_id="same-local-id",
+        session_file=builtin_native_session_file(host), session_profile_digest="a" * 64,
+    )
+    receipt = evaluate_and_commit_turn_context_strategy(
+        plan={"host": {"kind": host}}, result={"result_kind": "validated_progress", "turn_key": "settled"},
+        evidence={}, runtime_root=tmp_path, goal_id="goal", agent_id="agent",
+        project=None, strategy_config={"mode": "auto"},
+    )
+    assert receipt["source_telemetry"]["provider_input_tokens"] == expected_tokens
 
 
 def test_default_off_and_explicit_off_override_goal_policy(tmp_path: Path) -> None:
