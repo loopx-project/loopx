@@ -205,6 +205,52 @@ payload. Inbox and cursor directories are restricted to the owner, and their
 state files are written with mode `0600`. Product-specific URL classification
 and field-enrichment policy remain with the consuming product or private skill.
 
+### Check the current source of a captured message
+
+A forward history window follows message creation time. An author can edit a
+message from an earlier window without adding a new inbox item. When a page
+returns the same message again with different normalized text, execution keeps
+the original snapshot and holds the cursor. The failure receipt reports
+`group_history_inbox_readback_failed`. Its optional
+`readback.conflicting_message_ref` identifies the first content conflict on
+that route. A missing file or a different stored route still requires a local
+inbox integrity check.
+
+To resolve the reference locally, set `INBOX_DIR` to the route's configured
+inbox and `CONFLICTING_MESSAGE_REF` to the value in the receipt.
+
+```sh
+MESSAGE_ID=$(python3 - "$INBOX_DIR" "$CONFLICTING_MESSAGE_REF" <<'PYREF'
+import hashlib
+from pathlib import Path
+import sys
+
+directory, reference = sys.argv[1:]
+matches = [
+    p.stem for p in Path(directory).glob("om_*.json")
+    if "sha256:" + hashlib.sha256(p.stem.encode()).hexdigest()[:24] == reference
+]
+if len(matches) != 1:
+    raise SystemExit("Expected one matching message in the configured route inbox")
+print(matches[0])
+PYREF
+)
+```
+
+Read the current message using the configured Bot profile. If you already have
+the source message ID, this is the only command needed.
+
+```sh
+lark-cli --profile "$PROFILE" im +messages-mget --as bot \
+  --message-ids "$MESSAGE_ID" --no-reactions --format json
+```
+
+Check the Bot readback's message and chat IDs against the source route before
+using its content. The provider's `updated` flag and `update_time` describe
+the source as observed. A text difference alone cannot establish who edited it.
+The read-only lookup preserves earlier acknowledgements and effects. A retry
+can advance the held page once its contents verify against the retained inbox.
+
 The cursor binding includes the route key, Bot profile, chat, inbox config,
 resolved inbox destination, and capture scope. If any of those inputs changes,
 catch-up fails closed with `Lark group-history cursor source binding changed`
