@@ -15,17 +15,20 @@ from ..control_plane.coordination.local_authority import (
     check_canonical_todo_commit_current,
 )
 from ..control_plane.todos.mutation_api import add_goal_todo
+from ..control_plane.todos.provider_projection import projection_delivery_requires_ack
 from ..file_lock import LOCK_HOLDER_DEAD, LOCK_HOLDER_RELEASED, lock_holder_liveness, try_exclusive_file_lock
 from .todo_action_contracts import ChatTodoActionHost
 from .todo_action_create import (
     ReviewedCreateAuthority,
     create_confirmation_conflict,
     create_no_write,
+    pending_create_projection,
     prepared_create_arguments,
     read_reviewed_create_authority,
+    recover_create_display,
     save_create_plan,
 )
-from .todo_source import ChatTodoSource, resolve_chat_todo_source
+from .todo_source import ChatTodoSource, ChatTodoSourceChanged, resolve_chat_todo_source
 
 
 class ChatTodoCreationMixin:
@@ -292,35 +295,101 @@ class ChatTodoCreationMixin:
                 metadata={"resume_when": resume_when, "monitor_metadata": metadata},
             )
         arguments = prepared_create_arguments(proposal, source)
-        raw_plan = action_checkpoint_steps(proposal).get("todo_create_prepared")
-        if not isinstance(raw_plan, Mapping):
-            raise ValueError("The original confirmation has no complete create plan")
-        plan_resume_when = raw_plan.get("resume_when")
-        plan_monitor_metadata = raw_plan.get("monitor_metadata")
-        try:
-            result = add_goal_todo(
-                registry_path=source.registry_path,
-                runtime_root_arg=str(source.runtime_root),
+        operation_id = arguments["operation_id"]
+        steps = action_checkpoint_steps(proposal)
+        created = steps.get("todo_created")
+        if isinstance(created, dict):
+            binding = created.get("source")
+            if not isinstance(binding, dict) or binding.get("operation_id") != operation_id:
+                raise ChatTodoSourceChanged("Restore the original Goal source to recover this Monitor confirmation.")
+            source.require_review(binding)
+            todo_id = _opaque(created.get("todo_id"), field="todo_id")
+            duplicate = created.get("already_exists") is True
+            delivery, op_result = recover_create_display(
+                source,
                 goal_id=goal_id,
-                role="agent",
-                routing_registry_witness=source.routing_registry_witness,
-                text=_monitor_text(parameters) or str(parameters["target"]),
-                task_class="continuous_monitor",
-                action_kind="observe",
-                task_repository=str(parameters["task_repository"]) if parameters.get("task_repository") else None,
-                claimed_by=agent_id,
-                agent_id=agent_id,
-                resume_when=str(plan_resume_when) if isinstance(plan_resume_when, str) else None,
-                monitor_metadata=dict(plan_monitor_metadata) if isinstance(plan_monitor_metadata, Mapping) else None,
-                dry_run=False,
-                operation_id=arguments["operation_id"],
-                expected_provider_revision=arguments["expected_provider_revision"],
-                expected_registry_sha256=arguments["expected_registry_sha256"],
-                expected_store_identity=arguments["expected_store_identity"],
+                todo_id=todo_id,
+                operation_id=operation_id,
+                binding=binding,
+                duplicate=duplicate,
             )
-        except LocalCoordinationAuthorityUnavailable as error:
-            return create_confirmation_conflict(self, proposal, error)
-        todo_id = _opaque(result.get("todo_id"), field="todo_id")
+            op_receipts = op_result.get("receipts") if isinstance(op_result, dict) else None
+            op_original_receipt = (
+                op_receipts[0]
+                if isinstance(op_receipts, list) and len(op_receipts) == 1 and isinstance(op_receipts[0], dict)
+                else None
+            )
+            op_created_todo = (
+                op_original_receipt.get("todo")
+                if isinstance(op_original_receipt, dict)
+                else None
+            )
+            result: dict[str, Any] = {
+                "status": "replayed",
+                "already_exists": duplicate,
+                "todo_id": todo_id,
+                "operation_id": operation_id,
+                **(
+                    {"provider_revision": op_result["provider_revision"]}
+                    if isinstance(op_result, dict) and isinstance(op_result.get("provider_revision"), str)
+                    else {}
+                ),
+                **(
+                    {"cursor": op_result["cursor"]}
+                    if isinstance(op_result, dict) and isinstance(op_result.get("cursor"), str)
+                    else {}
+                ),
+                **({"original_receipt": op_original_receipt} if isinstance(op_original_receipt, dict) else {}),
+                **({"todo": op_created_todo} if isinstance(op_created_todo, dict) else {}),
+            }
+        else:
+            raw_plan = steps.get("todo_create_prepared")
+            if not isinstance(raw_plan, Mapping):
+                raise ValueError("The original confirmation has no complete create plan")
+            plan_resume_when = raw_plan.get("resume_when")
+            plan_monitor_metadata = raw_plan.get("monitor_metadata")
+            try:
+                result = add_goal_todo(
+                    registry_path=source.registry_path,
+                    runtime_root_arg=str(source.runtime_root),
+                    goal_id=goal_id,
+                    role="agent",
+                    routing_registry_witness=source.routing_registry_witness,
+                    text=_monitor_text(parameters) or str(parameters["target"]),
+                    task_class="continuous_monitor",
+                    action_kind="observe",
+                    task_repository=str(parameters["task_repository"]) if parameters.get("task_repository") else None,
+                    claimed_by=agent_id,
+                    agent_id=agent_id,
+                    resume_when=str(plan_resume_when) if isinstance(plan_resume_when, str) else None,
+                    monitor_metadata=dict(plan_monitor_metadata) if isinstance(plan_monitor_metadata, Mapping) else None,
+                    dry_run=False,
+                    operation_id=arguments["operation_id"],
+                    expected_provider_revision=arguments["expected_provider_revision"],
+                    expected_registry_sha256=arguments["expected_registry_sha256"],
+                    expected_store_identity=arguments["expected_store_identity"],
+                )
+            except LocalCoordinationAuthorityUnavailable as error:
+                return create_confirmation_conflict(self, proposal, error)
+            todo_id = _opaque(result.get("todo_id"), field="todo_id")
+            duplicate = todo_create_was_duplicate(result)
+            delivery = str(result["projection_delivery"])
+            proposal = self.store.save_checkpoint(
+                proposal_id,
+                step="todo_created",
+                once=True,
+                receipt={
+                    "todo_id": todo_id,
+                    "already_exists": duplicate,
+                    "projection_delivery": delivery,
+                    "source": {
+                        "source_identity": source.source_identity,
+                        "source_authority": result["source_authority"],
+                        "store_identity": arguments["expected_store_identity"],
+                        "operation_id": operation_id,
+                    },
+                },
+            )
         signal_scope_status, current_signal_scope = ChatTodoCreationMixin._reconcile_monitor_create_scope(
             self,
             proposal_id=proposal_id,
@@ -331,6 +400,8 @@ class ChatTodoCreationMixin:
             parameters=parameters,
             result=result,
         )
+        if not projection_delivery_requires_ack(delivery):
+            return pending_create_projection(self.store, proposal_id, todo_id=todo_id, operation_id=operation_id)
         if signal_scope_status == "unverified":
             failed = self.store.mark_failed(
                 proposal_id,
@@ -340,7 +411,7 @@ class ChatTodoCreationMixin:
                     "Retry this proposal to apply or read back the current signal scope."
                 ),
                 details={
-                    "operation_id": arguments["operation_id"],
+                    "operation_id": operation_id,
                     "todo_id": todo_id,
                     "canonical_committed": True,
                     "signal_scope_status": "unverified",
@@ -349,8 +420,9 @@ class ChatTodoCreationMixin:
             return {"proposal": failed, "turn": None}
         receipt: dict[str, Any] = {
             "receipt_id": _receipt_id({"proposal_id": proposal_id, "goal_id": goal_id, "todo_id": todo_id}),
-            "outcome": "monitor_already_exists" if todo_create_was_duplicate(result) else "monitor_created",
+            "outcome": "monitor_already_exists" if duplicate else "monitor_created",
             "projection_verified": True,
+            "projection_delivery": delivery,
             "resource_ids": {"goal_id": goal_id, "todo_id": todo_id, "agent_id": agent_id},
         }
         if signal_scope_status is not None:

@@ -83,6 +83,7 @@ def project_current_canonical_todos(
     execute: bool = True,
     registry_data: Mapping[str, object] | None = None,
     canonical_snapshot: Mapping[str, object] | None = None,
+    expected_store_identity: str | None = None,
 ) -> dict[str, object]:
     """Render one exact canonical head into machine-owned Markdown regions."""
 
@@ -119,6 +120,11 @@ def project_current_canonical_todos(
         attempt = 0
         while True:
             attempt += 1
+            if (
+                expected_store_identity is not None
+                and authority_read.get("store_identity") != expected_store_identity
+            ):
+                raise ValueError("canonical Todo projection store identity changed")
             provider_revision = authority_read.get("provider_revision")
             if not isinstance(provider_revision, str) or not provider_revision:
                 raise ValueError("canonical Todo authority omitted provider revision")
@@ -190,6 +196,12 @@ def project_current_canonical_todos(
             raw_readback = confirmed.get("projection_readback") if isinstance(confirmed, Mapping) else None
             if not isinstance(raw_readback, Mapping):
                 raise ValueError("canonical projection confirmation is missing")
+            if (
+                expected_store_identity is not None
+                and isinstance(confirmed, Mapping)
+                and confirmed.get("store_identity") != expected_store_identity
+            ):
+                raise ValueError("canonical Todo projection store identity changed during readback")
             confirmation = dict(raw_readback)
             if confirmation.get("next_action") == "finish":
                 break
@@ -234,6 +246,7 @@ def settle_canonical_todo_projection(
     only_if_promoted: bool = False,
     canonical_snapshot: Mapping[str, object] | None = None,
     registry_data: Mapping[str, object] | None = None,
+    expected_store_identity: str | None = None,
 ) -> dict[str, object]:
     """Drain the committed provider head, preserving a successful mutation."""
 
@@ -260,6 +273,7 @@ def settle_canonical_todo_projection(
                 execute=True,
                 registry_data=registry_data,
                 canonical_snapshot=canonical_snapshot,
+                expected_store_identity=expected_store_identity,
             )
         else:
             delivery = project_current_canonical_todos(
@@ -270,6 +284,7 @@ def settle_canonical_todo_projection(
                 state_file=state_file,
                 execute=True,
                 canonical_snapshot=canonical_snapshot,
+                expected_store_identity=expected_store_identity,
             )
     except Exception as error:  # noqa: BLE001 - canonical commit already landed
         if isinstance(error, LocalCoordinationAuthorityUnavailable):
