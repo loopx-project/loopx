@@ -2,10 +2,10 @@
 
 - **RFC status:** Accepted
 - **Supersedes / closes:** none
-- **Delivery maturity:** Proposal (candidate Core peer mailbox implementation is under review in open PR [#9880](https://github.com/loopx-project/loopx/pull/9880) and not yet merged to `main`)
+- **Delivery maturity:** Core peer mailbox storage merged in [#9880](https://github.com/loopx-project/loopx/pull/9880). Atomic routing, indexed read receipts and team-load improvements have separate follow-ups.
 - **Language mirror:** [中文版](sqlite-collaboration-mailbox-v0.zh-CN.md) is the semantic mirror.
 
-The lifecycle header takes effect on merge of this RFC, while implementation maturity is recorded independently. The schema, rollout and performance thresholds below are design choices awaiting agreement.
+The lifecycle header records the design decision. The implementation and qualification sections record what has shipped and which measurements remain open.
 
 ## Problem
 
@@ -27,9 +27,9 @@ The existing two-round review uses real CLI subprocesses and local conversation 
 
 A's outbox and B's inbox share one request. B's outbox and A's inbox share one result. The CLI retains request, read, acknowledge, report and acknowledge-return. MCP retains request_peer, read_context, return_result, read_peer_returns and consume_peer_result. B can send subsequent updates with distinct update IDs. A acknowledges each result individually and may defer it to another turn.
 
-The candidate stores SQLite in the local runtime's private peer-mailbox-v1 directory. After validating the frozen return route, one transaction commits the request body, sender, recipient and timestamp. The receiver can read the committed message even if the publisher exits before materializing its file view. Controlled changes update the receiver view of the same row. B's result takes its recipient from the original request. The request ID and result key identify a single result. A terminal acknowledgement and removal from the unconsumed-result index commit together. The delegated executor checks the same result store on reconnect before attempting to publish a conclusion.
+New Core peer messages use SQLite by default in the local runtime's private peer-mailbox-v1 directory, independently of the Goal provider. After validating the frozen return route, one transaction commits the request body, sender, recipient and timestamp. The receiver can read the committed message even if the publisher exits before materializing its file view. Controlled changes update the receiver view of the same row. B's result takes its recipient from the original request. The request ID and result key identify a single result. A terminal acknowledgement and removal from the unconsumed-result index commit together. The delegated executor checks the same result store on reconnect before attempting to publish a conclusion.
 
-The first implementation retains file-backed authorization routes, adoption decisions and turn-bound read receipts, and materializes a receiver entry for compatibility. Existing file operations can replay and finish under their original IDs. Upgrade all CLI, MCP and hosted processes sharing a runtime together. Older binaries require a reverse export to read new traffic. Production-scale historical migration remains unqualified. External-channel delivery and wake retain their existing mechanisms. The candidate uses rollback journaling and FULL synchronization. Enabling WAL requires qualifying the SQLite versions used by every participating process under concurrent recovery.
+The first implementation retains file-backed authorization routes, adoption decisions and turn-bound read receipts, and materializes a receiver entry for compatibility. Existing file operations can replay and finish under their original IDs. Upgrade all CLI, MCP and hosted processes sharing a runtime together. Older binaries require a reverse export to read new traffic. Production-scale historical migration remains unqualified. External-channel delivery and wake retain their existing mechanisms. The default uses rollback journaling and FULL synchronization. Enabling WAL requires qualifying the SQLite versions used by every participating process under concurrent recovery.
 
 ### Local peer return route
 
@@ -41,7 +41,7 @@ A process-kill rehearsal used the ordinary CLI with a local rollback-journal dat
 
 ## Proposed transaction boundaries
 
-Keep a dedicated database in each local runtime's private manager-context directory, with foreign keys, WAL, FULL synchronization and the existing directory permissions. Place a storage adapter alongside the TypeScript collaboration owner. Python peers and roundtrip callers use the same transaction entry point. Reuse the identity checks, planners, public states, cursor formats and command contracts. File, SQLite and PostgreSQL Goal backends supply the existing scope and authority. This design covers a single-host runtime.
+Keep a dedicated database in each local runtime's private manager-context directory, with foreign keys, FULL synchronization and the existing directory permissions. Place a storage adapter alongside the TypeScript collaboration owner. Python peers and roundtrip callers use the same transaction entry point. Reuse the identity checks, planners, public states, cursor formats and command contracts. File, SQLite and PostgreSQL Goal backends supply the existing scope and authority. This design covers a single-host runtime.
 
 | Durable facts | Keys, indexes and commit points |
 |---|---|

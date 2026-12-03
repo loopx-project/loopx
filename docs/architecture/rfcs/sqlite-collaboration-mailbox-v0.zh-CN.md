@@ -2,10 +2,10 @@
 
 - **RFC 状态：** 已接受
 - **替代 / 关闭：** 无
-- **交付成熟度：** 提案（候选 Core peer mailbox 实现仍在开放 PR [#9880](https://github.com/loopx-project/loopx/pull/9880) 评审中，尚未合入 `main`）
+- **交付成熟度：** Core peer mailbox 存储已随 [#9880](https://github.com/loopx-project/loopx/pull/9880) 合入。回程路由原子化、读取回执索引和团队负载优化各有后续改动。
 - **语言镜像：** 本文与 [English](sqlite-collaboration-mailbox-v0.md) 互为语义镜像。
 
-本 RFC 合并后生效生命周期状态头，实现成熟度单独记录。本文的表结构、切换策略和性能门槛均为设计建议。
+设计状态见文档开头。已交付行为和待验证项目记录在实现范围与验收章节。
 
 ## 要解决的问题
 
@@ -27,9 +27,9 @@ Core 今天就有持久化。peer 请求在请求锁内依次写操作记录、�
 
 A 的 outbox 与 B 的 inbox 共享一条请求，B 的 outbox 与 A 的 inbox 共享一条结果。CLI 沿用 request、read、acknowledge、report、acknowledge-return；MCP 沿用 request_peer、read_context、return_result、read_peer_returns、consume_peer_result。B 可以返回多次带独立 update_id 的更新。A 按结果逐条确认，deferred 留给后续轮次。
 
-候选实现在同机 runtime 的私有目录 peer-mailbox-v1 中保存 SQLite。发布方先校验已冻结的原回程路由，再在一个数据库事务里提交请求正文、发起方、接收方及时间。即使进程在补写文件视图前退出，接收方也能从 SQLite 读到同一条消息。受控请求的修改保存在同一行的接收方视图。B 交回结果时从原请求确定接收者，以 request_id 和 result_key 去重。A 的终态消费回执与未消费结果索引在同一事务更新。后台执行器也从同一存储确认已有结果，避免断线接续时再提交另一份结论。
+Core 新的 peer 消息默认用 SQLite，保存在同机 runtime 的私有目录 peer-mailbox-v1，独立于 Goal provider。发布方先校验已冻结的原回程路由，再在一个数据库事务里提交请求正文、发起方、接收方及时间。即使进程在补写文件视图前退出，接收方也能从 SQLite 读到同一条消息。受控请求的修改保存在同一行的接收方视图。B 交回结果时从原请求确定接收者，以 request_id 和 result_key 去重。A 的终态消费回执与未消费结果索引在同一事务更新。后台执行器也从同一存储确认已有结果，避免断线接续时再提交另一份结论。
 
-初版沿用文件里的授权路由、采纳决定和轮次读取凭证，同时保留接收条目的兼容视图。已存在的文件操作可按原 ID 重试和完成。切换期间需要统一升级同一 runtime 的 CLI、MCP 和常驻进程；旧版本接手新消息前需要反向导出。生产规模的历史迁移尚待验证。外部渠道的投递和唤醒继续按原机制运行。候选库使用 SQLite 回滚日志与 FULL 同步。在所有参与进程的 SQLite 版本完成 WAL 并发恢复验证后，再决定是否采用 WAL。
+初版沿用文件里的授权路由、采纳决定和轮次读取凭证，同时保留接收条目的兼容视图。已存在的文件操作可按原 ID 重试和完成。切换期间需要统一升级同一 runtime 的 CLI、MCP 和常驻进程。旧版本接手新消息前需要反向导出。生产规模的历史迁移尚待验证。外部渠道的投递和唤醒继续按原机制运行。SQLite 默认使用回滚日志与 FULL 同步。在所有参与进程的 SQLite 版本完成 WAL 并发恢复验证后，再决定是否采用 WAL。
 
 ### 同机 peer 回程路由
 
@@ -41,7 +41,7 @@ SQLite 的不可变请求已包含回程所需的原发送者、接收者和作�
 
 ## 建议的事务边界
 
-在每个本地 runtime 的私有 manager-context 目录放一个专用 SQLite 数据库，启用外键、WAL 和 FULL 同步，复用现有目录权限。建议在现有 TypeScript collaboration owner 旁增加存储适配层；Python 的 peers 和 roundtrip 调用同一事务入口。沿用现有身份校验、投递规划器、公开状态、分页游标和命令契约。Goal SQLite、File 和 PostgreSQL 后端只提供既有作用域与权限；本提案限定同机 runtime。
+在每个本地 runtime 的私有 manager-context 目录放一个专用 SQLite 数据库，启用外键和 FULL 同步，复用现有目录权限。建议在现有 TypeScript collaboration owner 旁增加存储适配层，Python 的 peers 和 roundtrip 调用同一事务入口。沿用现有身份校验、投递规划器、公开状态、分页游标和命令契约。Goal SQLite、File 和 PostgreSQL 后端提供既有作用域与权限。本提案限定同机 runtime。
 
 | 持久事实 | 主键、索引与写入时机 |
 |---|---|
