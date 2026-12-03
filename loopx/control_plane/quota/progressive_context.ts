@@ -649,7 +649,7 @@ export function progressiveContextPlan(request: JsonObject,
       carriers.push({path: [...sourcePath, i, "content", "goal_acceptance_contract"], suggestedIds: suggested});
     }
     const agenda = requiredManagerAgenda(value, agentRequiredReads);
-    if (agenda && Buffer.byteLength(JSON.stringify(agenda.items), "utf8") >= 2048) {
+    if (managerAgendaOpeningFields(agenda)) {
       const agendaPath = [...sourcePath, i, "content", "unfinished_delegations"];
       deferred.push({
         path: [...agendaPath, "items"],
@@ -1247,7 +1247,7 @@ export function scopedReplanYardstickReversal(decision: JsonObject) {
   return {cue, fields, path: [...REPLAN_CONTEXT_PATH, "explore_basis", "work_yardsticks", index]};
 }
 
-function requiredManagerAgenda(value: unknown, requiredReads: unknown[]): JsonObject | undefined {
+function requiredManagerAgenda(value: unknown, requiredReads: unknown[], deferredPointer?: string): JsonObject | undefined {
   const {content, ...read} = jsonObject(value) ?? {};
   const source = jsonObject(content), agenda = jsonObject(source?.unfinished_delegations);
   if (read.source !== "turn_start_capability_hook" || read.kind !== "operator_inbox"
@@ -1256,24 +1256,29 @@ function requiredManagerAgenda(value: unknown, requiredReads: unknown[]): JsonOb
       || source?.ok !== true || source.read_complete !== false
       || !agenda || agenda.read_command !== read.command || agenda.count_unit !== "request"
       || agenda.scan_complete !== true || agenda.unavailable_count !== 0
-      || !Array.isArray(agenda.items)
-      || !known(agenda, ["count_unit", "items", "incoming_count", "outgoing_count", "omitted_count",
-        "return_attention", "scan_complete", "unavailable_count", "observed_at", "read_command", "instruction"])
       || !requiredReads.some(required => isDeepStrictEqual(required, read))) return undefined;
+  // A projected agenda keeps its counts and return cues at this exact source;
+  // only its rows move to the pinned detail capture.
+  const deferred = deferredPointer !== undefined && agenda.supporting_material_pointer === deferredPointer
+    && !Object.hasOwn(agenda, "items");
+  if ((!deferred && !Array.isArray(agenda.items))
+      || !known(agenda, ["count_unit", deferred ? "supporting_material_pointer" : "items", "incoming_count", "outgoing_count", "omitted_count",
+        "return_attention", "scan_complete", "unavailable_count", "observed_at", "read_command", "instruction"])) return undefined;
   return agenda;
 }
 
 /** A pending Manager Inbox read already delivers these scoped request rows. */
-function managerAgendaOpeningFields(value: unknown, requiredReads: unknown[]): string[] | undefined {
-  const agenda = requiredManagerAgenda(value, requiredReads);
+function managerAgendaOpeningFields(agenda: JsonObject | undefined): string[] | undefined {
   if (!agenda) return undefined;
+  if (agenda.return_attention !== undefined && !managerReturnAttention(agenda)
+      && !isDeepStrictEqual(agenda.return_attention, {count: 0, items: [], omitted_count: 0})) return undefined;
   const {incoming_count: incoming, outgoing_count: outgoing, omitted_count: omitted, items} = agenda;
   if (typeof incoming !== "number" || !Number.isSafeInteger(incoming) || incoming < 0
       || typeof outgoing !== "number" || !Number.isSafeInteger(outgoing) || outgoing < 0
       || typeof omitted !== "number" || !Number.isSafeInteger(omitted) || omitted < 0
-      || !Array.isArray(items)
-      || !Number.isSafeInteger(incoming + outgoing) || incoming + outgoing !== items.length + omitted
-      || Buffer.byteLength(JSON.stringify(items), "utf8") < 2048) return undefined;
+      || !Number.isSafeInteger(incoming + outgoing) || omitted > incoming + outgoing
+      || (Array.isArray(items) && (incoming + outgoing !== items.length + omitted
+        || Buffer.byteLength(JSON.stringify(items), "utf8") < 2048))) return undefined;
   const fields = ["incoming_count", "outgoing_count", "scan_complete"];
   if (omitted === 0) return fields;
   // A complete scan can have a bounded display. Preserve the omission count
@@ -1285,8 +1290,7 @@ function managerAgendaOpeningFields(value: unknown, requiredReads: unknown[]): s
 }
 
 /** Keep only returned-result identities in the first page; full Inbox text stays on its owner read. */
-function managerReturnAttention(value: unknown, requiredReads: unknown[]): JsonObject | undefined {
-  const agenda = requiredManagerAgenda(value, requiredReads);
+function managerReturnAttention(agenda: JsonObject | undefined): JsonObject | undefined {
   const attention = jsonObject(agenda?.return_attention);
   if (!attention || !known(attention, ["count", "items", "omitted_count"])
       || typeof attention.count !== "number" || !Number.isSafeInteger(attention.count) || attention.count <= 0
@@ -1399,12 +1403,16 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   const requiredInboxReads = ((normalWork || replanningBeforeWork) && channel?.must_attempt === true || recoveryReads)
     && Array.isArray(channel?.required_reads)
     ? channel.required_reads : [];
+  const work = ["interaction_contract", "agent_channel", "work_context"];
   const sources = object(channel?.work_context)?.sources;
-  const sourceRows = Array.isArray(sources) ? sources.map((source, index) => ({source, index})) : [];
-  const attentionSources = sourceRows.filter(({source}) => managerReturnAttention(source, requiredInboxReads));
+  const sourceRows = Array.isArray(sources) ? sources.map((source, index) => ({
+    source, index, agenda: requiredManagerAgenda(source, requiredInboxReads,
+      supportingSource && details && details.path === supportingSource.path && details.sha256 === supportingSource.sha256
+        ? pointer([...work, "sources", index, "content", "unfinished_delegations"]) : undefined),
+  })) : [];
+  const attentionSources = sourceRows.filter(({agenda}) => managerReturnAttention(agenda));
   const requiredReadsPath = ["interaction_contract", "agent_channel", "required_reads"];
   if (!attentionSources.length) include(...requiredReadsPath);
-  const work = ["interaction_contract", "agent_channel", "work_context"];
   const workQuestion = object(object(channel?.work_context)?.stride_meta_goal);
   const measuredQuestion = object(workQuestion?.meta_goal)?.measurement_basis !== undefined;
   include(...work, "instruction");
@@ -1500,7 +1508,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   const hasText = (source: unknown): boolean => typeof object(object(source)?.content)?.text === "string";
   const deferredSuggestedOutcomes: string[] = [];
   sourceRows.sort((left, right) => Number(hasText(right.source)) - Number(hasText(left.source)));
-  sourceRows.forEach(({source: _source, index}) => {
+  sourceRows.forEach(({source: _source, index, agenda}) => {
     const source = [...work, "sources", index];
     for (const field of ["source", "kind", "reason", "ordering", "command"])
       include(...source, field);
@@ -1513,7 +1521,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       include(...source, "content", field);
     include(...source, "content", "read_complete");
     const agendaPath = [...source, "content", "unfinished_delegations"];
-    const agendaFields = managerAgendaOpeningFields(_source, requiredInboxReads);
+    const agendaFields = managerAgendaOpeningFields(agenda);
     if (agendaFields) {
       for (const field of agendaFields) include(...agendaPath, field);
     } else include(...agendaPath);
