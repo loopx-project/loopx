@@ -62,6 +62,7 @@ def main() -> None:
     classify = sub.add_parser("classify")
     classify.add_argument("--base", required=True)
     classify.add_argument("--head", required=True)
+    classify.add_argument("--tested-merge")
     classify.add_argument("--plan")
     classify.add_argument("--non-pr", action="store_true")
     classify.add_argument("--force-full", action="store_true")
@@ -69,7 +70,8 @@ def main() -> None:
     sub.add_parser("verify-core")
     args = parser.parse_args()
     if args.command == "classify":
-        packet = plan(args.base, args.head, pull_request=not args.non_pr, force_full=args.force_full)
+        packet = plan(args.base, args.head, pull_request=not args.non_pr, force_full=args.force_full,
+                      tested_merge=args.tested_merge)
         if args.plan:
             write_plan(packet, args.plan)
             print(f"change_kind={packet['change_kind']}")
