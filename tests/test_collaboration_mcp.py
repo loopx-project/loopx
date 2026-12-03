@@ -422,6 +422,7 @@ def test_bound_peer_read_preserves_result_without_resupplying_inbox(tmp_path, mo
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_bound_peer_return_pages_keep_deferred_results_for_the_next_turn(tmp_path, monkeypatch, provider):
     from loopx.control_plane.collaboration.inbox import _root, acknowledge
+    from loopx.file_lock import exclusive_cross_runtime_file_lock
     from loopx.control_plane.collaboration.peers import request, return_result
     from loopx.control_plane.collaboration.peer_mailbox import DATABASE, delivery_receipt
     from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
@@ -583,8 +584,22 @@ def test_bound_peer_return_pages_keep_deferred_results_for_the_next_turn(tmp_pat
 
         async with stdio_client(launch(later_turn)) as (read, write), ClientSession(read, write) as session:
             await session.initialize()
-            replay = await session.call_tool("consume_peer_result", accepted_args)
-            assert not replay.isError and json.loads(replay.content[0].text)["replay"] is True
+            owner = _root(root)
+            projection = owner / "replies" / contested_id[0] / (contested_id[1] + ".consumed.json")
+            committed = projection.read_bytes()
+            with exclusive_cross_runtime_file_lock(owner / "request-locks" / contested_id[0]):
+                replay = await session.call_tool("consume_peer_result", accepted_args)
+                assert not replay.isError, replay
+                assert json.loads(replay.content[0].text)["replay"] is True
+                wrong_token = await session.call_tool("consume_peer_result", {
+                    **accepted_args, "read_token": prior_read["read_token"],
+                })
+                assert wrong_token.isError and "read_token" in wrong_token.content[0].text
+            assert projection.read_bytes() == committed
+            projection.unlink()
+            repair = await session.call_tool("consume_peer_result", accepted_args)
+            assert not repair.isError and json.loads(repair.content[0].text)["replay"] is True
+            assert projection.read_bytes() == committed
         with closing(sqlite3.connect(database)) as db:
             terminal, = db.execute(select, contested_id).fetchone()
             receipt = json.loads(terminal)

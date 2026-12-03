@@ -467,6 +467,27 @@ def _record_return_disposition_locked(
     return False
 
 
+def _terminal_replay_delivery(path: Path, acknowledgement: dict[str, Any]) -> dict | None:
+    """Reuse a terminal receipt only when the canonical record and File view agree."""
+    try:
+        projected = _read_file(path.with_suffix(".consumed.json"))
+        receipts = peer_mailbox.terminal_replay_receipts(path)
+    except (OSError, ValueError):
+        return None  # The guarded path diagnoses damaged records and repairs missing copies.
+    if receipts is None:
+        return None
+    delivery, consumed = receipts
+    turn = delivery.get("model_turn")
+    if (
+        consumed == projected
+        and all(consumed.get(key) == value for key, value in acknowledgement.items())
+        and isinstance(consumed.get("consumed_at"), str) and consumed["consumed_at"]
+        and isinstance(turn, dict) and "read_token" in turn
+    ):
+        return delivery
+    return None
+
+
 def _require_peer_result_readback(delivery, turn_instance_id, read_token, *, conclusion):
     visible = delivery.get("model_turn")
     if not isinstance(visible, dict) or visible.get("turn_instance_id") != turn_instance_id:
@@ -612,9 +633,13 @@ def consume_return(
         **({"goal_ref": row["goal_ref"]} if "goal_ref" in row else {}),
     }
     mutation_lock = folder / (result_key + ".acknowledgement.lock")
-    with _request_lock(root, request_id, scope, mutation_lock):
+    replay_delivery = None
+    if scope is not None and scope.exact and disposition != "deferred" and "request_control" not in row:
+        replay_delivery = _terminal_replay_delivery(result_path, acknowledgement)
+    guard = nullcontext() if replay_delivery is not None else _request_lock(root, request_id, scope, mutation_lock)
+    with guard:
         try:
-            delivery = _read(delivery_path)
+            delivery = replay_delivery if replay_delivery is not None else _read(delivery_path)
         except FileNotFoundError as exc:
             raise ValueError("read the peer conclusion before acknowledging it") from exc
         bound = "request_id" in delivery
@@ -631,7 +656,9 @@ def consume_return(
                 record=row,
                 route=route,
             )
-        replay = _record_return_disposition_locked(folder, result_key, acknowledgement, delivery=delivery)
+        replay = replay_delivery is not None or _record_return_disposition_locked(
+            folder, result_key, acknowledgement, delivery=delivery,
+        )
     return {
         "ok": True,
         "request_id": request_id,

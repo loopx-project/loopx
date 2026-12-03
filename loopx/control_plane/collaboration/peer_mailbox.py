@@ -350,6 +350,21 @@ def delivery_receipt(path: Path) -> dict | None:
         return _decode(row[0]) if row else None
 
 
+def terminal_replay_receipts(path: Path) -> tuple[dict, dict] | None:
+    """Read the delivery and terminal consumption of one v3 result together."""
+    database = _database(path.parents[2])
+    if database is None:
+        return None
+    with _connection(database) as db:
+        if db.execute("PRAGMA user_version").fetchone()[0] < 3:
+            return None
+        row = db.execute("""
+            SELECT delivery, consumed FROM results
+            WHERE request_id=? AND result_key=? AND delivery IS NOT NULL AND consumed IS NOT NULL
+        """, (path.parent.name, path.stem)).fetchone()
+        return (_decode(row[0]), _decode(row[1])) if row else None
+
+
 def publish_result(path: Path, value: dict, *, receiver_decision: dict | None = None) -> bool:
     root = path.parents[2]
     database = _database(root)
