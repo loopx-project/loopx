@@ -17,6 +17,7 @@ export interface CoordinationTodoArchiveSelectionInput {
   readonly role: CoordinationTodoArchiveRole;
   readonly max_active_done: number;
   readonly todos: readonly JsonObject[];
+  readonly todo_id?: string;
 }
 
 export type CoordinationTodoArchiveSelectionResult = JsonObject & {
@@ -54,6 +55,9 @@ export function selectCoordinationTodoArchive(
 ): CoordinationTodoArchiveSelectionResult {
   const role = archiveRole(input.role);
   const maxActiveDone = archiveLimit(input.max_active_done);
+  const targetTodoId = input.todo_id === undefined
+    ? undefined
+    : requireAuthorityStoreId(input.todo_id, "archive Todo id");
   const completed = input.todos
     .filter((todo) => todo.role === role && todo.archive_state === "active" &&
       todo.status === "done")
@@ -70,11 +74,10 @@ export function selectCoordinationTodoArchive(
     ? completed.filter(isStandingDecisionReceipt) : [];
   const retainedIds = new Set(retainedStanding.map((todo) => String(todo.todo_id)));
   const movable = completed.filter((todo) => !retainedIds.has(String(todo.todo_id)));
-  const moveCount = Math.min(
-    movable.length,
-    Math.max(0, completed.length - maxActiveDone),
-  );
-  const movedTodoIds = movable.slice(0, moveCount).map((todo) => String(todo.todo_id));
+  const movedTodoIds = targetTodoId !== undefined
+    ? (movable.some((todo) => String(todo.todo_id) === targetTodoId) ? [targetTodoId] : [])
+    : movable.slice(0, Math.min(movable.length, Math.max(0, completed.length - maxActiveDone)))
+      .map((todo) => String(todo.todo_id));
   return {
     schema_version: COORDINATION_TODO_ARCHIVE_SELECTION_SCHEMA,
     role,
@@ -98,6 +101,9 @@ export function evaluateCoordinationTodoArchiveSelection(
   return selectCoordinationTodoArchive({
     role: archiveRole(request.role),
     max_active_done: archiveLimit(request.max_active_done),
+    ...(request.todo_id === undefined ? {} : {
+      todo_id: requireAuthorityStoreId(request.todo_id, "archive Todo id"),
+    }),
     todos: request.todos.map((todo, index) =>
       canonicalAuthorityObject(todo, `todos[${index}]`)),
   });

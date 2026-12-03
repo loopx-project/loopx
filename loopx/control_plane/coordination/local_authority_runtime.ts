@@ -1508,9 +1508,15 @@ export async function archiveLocalCoordinationTodos(
       "max_active_done",
     );
     const role = archiveRole(input.role);
+    const todoId = input.todo_id === undefined || input.todo_id === null ? undefined :
+      requireAuthorityStoreId(input.todo_id, "archive Todo id");
     const operationId = requireAuthorityStoreId(input.operation_id, "operation id");
     const expectedRevision = input.expected_provider_revision === undefined ? undefined :
       requireAuthorityStoreId(input.expected_provider_revision, "expected provider revision");
+    const witnessed = Object.hasOwn(input, "registry_source") || Object.hasOwn(input, "expected_registry_sha256");
+    const authoritySourcesCurrent = registryAuthoritySourceCheck(
+      input, witnessed, input.expected_registry_sha256,
+    );
     if (typeof input.dry_run !== "boolean") throw new TypeError("dry_run must be a boolean");
     const now = claimObservedAt(input.observed_at);
     return await withCanonicalWriter(root, goalId, input.dry_run === true, async () => {
@@ -1521,11 +1527,12 @@ export async function archiveLocalCoordinationTodos(
         goal_id: goalId,
         role,
         max_active_done: maxActiveDone,
+        ...(todoId === undefined ? {} : {todo_id: todoId}),
         operation_id: operationId,
         expected_provider_revision: expectedRevision,
         dry_run: input.dry_run as boolean,
         now,
-      }), ...providerEvidence};
+      }, authoritySourcesCurrent), ...providerEvidence};
     }, {businessWrite: "todo_archive"});
   } catch (error) {
     return {schema_version: COORDINATION_TODO_ARCHIVE_RESULT_SCHEMA,
