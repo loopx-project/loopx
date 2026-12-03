@@ -1,18 +1,21 @@
 """Durable queued inputs and ingress receipts for the existing Chat store."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections import OrderedDict
+from collections.abc import Callable, Collection, Iterator
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
 import os
 import json
 from pathlib import Path
+import re
+from threading import Lock
 import uuid
 from typing import TYPE_CHECKING, Any
 from ..chat import require_matching_message_replay, require_matching_replay
 from ..file_lock import exclusive_file_lock
-from ..capabilities.native_chat.file_discovery import FileChatDiscovery
+from ..capabilities.native_chat.file_discovery import FileChatDiscovery, iter_directory_entries
 from ..control_plane.runtime.time import chronology_key
 
 if TYPE_CHECKING:
@@ -151,6 +154,58 @@ def chat_runtime_activation_state(
     return counts
 
 
+_CLIENT_TURN_HINT_MAX_SESSIONS = 64
+_CLIENT_TURN_HINT_MAX_PER_SESSION = 2048
+_LARGE_TERMINAL_TURN_PROBE_MIN_BYTES = 4096
+_LARGE_TERMINAL_TURN_PREFIX_RE = re.compile(
+    rb'^\{\s*"schema_version"\s*:\s*"loopx_chat_turn_state_v1"\s*,'
+    rb'\s*"turn_id"\s*:\s*"([A-Za-z0-9._-]+)"\s*,'
+    rb'\s*"session_id"\s*:\s*"([A-Za-z0-9._-]+)"\s*,'
+    rb'(?:\s*"goal_instance_id"\s*:\s*(?:"[^"\\]*"|null)\s*,)?'
+    rb'\s*"client_turn_id"\s*:\s*(?:"([^"\\]*)"|(null))\s*,'
+    rb'\s*"status"\s*:\s*"([a-z_]+)"\s*,'
+)
+
+
+def _probe_large_terminal_turn_header(
+    path: Path, session_id: str, size: int, terminal_statuses: Collection[str],
+) -> dict[str, Any] | None:
+    """Fast-path terminal metadata read for large turn JSON files without parsing MB attachments."""
+    if size <= _LARGE_TERMINAL_TURN_PROBE_MIN_BYTES:
+        return None
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(1024)
+            handle.seek(max(0, size - 16))
+            tail = handle.read(16)
+    except OSError:
+        return None
+    if not tail.rstrip().endswith(b"}"):
+        return None
+    match = _LARGE_TERMINAL_TURN_PREFIX_RE.match(head)
+    if match is None:
+        return None
+    turn_id_bytes, sess_bytes, client_str_bytes, client_null_bytes, status_bytes = match.groups()
+    try:
+        turn_id = turn_id_bytes.decode("utf-8")
+        sess_id = sess_bytes.decode("utf-8")
+        status = status_bytes.decode("utf-8")
+        client_id = None if client_null_bytes is not None else (
+            client_str_bytes.decode("utf-8") if client_str_bytes is not None else None
+        )
+    except UnicodeDecodeError:
+        return None
+    if turn_id != path.stem or sess_id != session_id or status not in terminal_statuses:
+        return None
+    return {
+        "schema_version": "loopx_chat_turn_state_v1",
+        "turn_id": turn_id,
+        "session_id": session_id,
+        "client_turn_id": client_id,
+        "status": status,
+    }
+
+
 class ChatIngressStore:
     @cached_property
     def _terminal_turn_discovery(self) -> FileChatDiscovery:
@@ -158,10 +213,82 @@ class ChatIngressStore:
         # may build two empty observers.
         return FileChatDiscovery()
 
+    @cached_property
+    def _strict_terminal_turn_discovery(self) -> FileChatDiscovery:
+        # Strict validation reads cannot reuse header-probed observations; isolate
+        # them in a dedicated observer while keeping warm reuse across strict passes.
+        return FileChatDiscovery()
+
+    @cached_property
+    def _client_turn_hints_lock(self) -> Lock:
+        return Lock()
+
+    @cached_property
+    def _client_turn_hints(self) -> OrderedDict[str, OrderedDict[str, Path]]:
+        return OrderedDict()
+
+    def _remember_client_turn_hint(self, session_id: str, client_turn_id: str, path: Path) -> None:
+        if not client_turn_id:
+            return
+        with self._client_turn_hints_lock:
+            per_session = self._client_turn_hints.get(session_id)
+            if per_session is None:
+                per_session = OrderedDict()
+                self._client_turn_hints[session_id] = per_session
+            per_session[client_turn_id] = path
+            per_session.move_to_end(client_turn_id)
+            while len(per_session) > _CLIENT_TURN_HINT_MAX_PER_SESSION:
+                per_session.popitem(last=False)
+            self._client_turn_hints.move_to_end(session_id)
+            while len(self._client_turn_hints) > _CLIENT_TURN_HINT_MAX_SESSIONS:
+                self._client_turn_hints.popitem(last=False)
+
+    def _lookup_client_turn_hint(self, session_id: str, client_turn_id: str) -> Path | None:
+        if not client_turn_id:
+            return None
+        with self._client_turn_hints_lock:
+            per_session = self._client_turn_hints.get(session_id)
+            if per_session is None:
+                return None
+            self._client_turn_hints.move_to_end(session_id)
+            hint = per_session.get(client_turn_id)
+            if hint is not None:
+                per_session.move_to_end(client_turn_id)
+            return hint
+
+    def _forget_client_turn_hint(self, session_id: str, client_turn_id: str) -> None:
+        if not client_turn_id:
+            return
+        with self._client_turn_hints_lock:
+            per_session = self._client_turn_hints.get(session_id)
+            if per_session is not None:
+                per_session.pop(client_turn_id, None)
+
+    def _read_verified_client_hint(self, session_id: str, client_turn_id: str) -> dict[str, Any] | None:
+        from ..chat_store import CHAT_TURN_SCHEMA_VERSION, _read_json
+
+        hint_path = self._lookup_client_turn_hint(session_id, client_turn_id)
+        if hint_path is None:
+            return None
+        try:
+            payload = _read_json(hint_path)
+        except (OSError, ValueError):
+            self._forget_client_turn_hint(session_id, client_turn_id)
+            return None
+        if (
+            payload.get("schema_version") == CHAT_TURN_SCHEMA_VERSION
+            and payload.get("session_id") == session_id
+            and payload.get("turn_id") == hint_path.stem
+            and payload.get("client_turn_id") == client_turn_id
+        ):
+            return payload
+        self._forget_client_turn_hint(session_id, client_turn_id)
+        return None
+
     def _turn_discovery_rows(
         self, session_id: str, turns_dir: Path, read: Callable[[Path], dict[str, Any]],
     ) -> Iterator[tuple[Path, dict[str, Any], dict[str, Any] | None]]:
-        from ..chat_store import CHAT_TURN_SCHEMA_VERSION, TERMINAL_TURN_STATES
+        from ..chat_store import CHAT_TURN_SCHEMA_VERSION, TERMINAL_TURN_STATES, _read_json
 
         def terminal(path: Path, payload: dict[str, Any]) -> dict[str, Any] | None:
             status = payload.get("status")
@@ -179,10 +306,20 @@ class ChatIngressStore:
         failed = getattr(self, "_last_read_error_paths", None)
         if isinstance(failed, dict):
             failed.pop(session_id, None)
-        paths = (path for path in turns_dir.glob("*.json") if not path.name.endswith(".events.json"))
+        paths, known_fingerprints = iter_directory_entries(
+            turns_dir,
+            match=lambda name: name.endswith(".json") and not name.endswith(".events.json"),
+        )
         fresh: dict[Path, dict[str, Any]] = {}
+        allow_header_probe = read is _read_json
 
         def read_current(path: Path) -> dict[str, Any]:
+            if allow_header_probe:
+                fp = known_fingerprints.get(path)
+                if fp is not None and len(fp) >= 5 and fp[4] > _LARGE_TERMINAL_TURN_PROBE_MIN_BYTES:
+                    probed = _probe_large_terminal_turn_header(path, session_id, fp[4], TERMINAL_TURN_STATES)
+                    if probed is not None:
+                        return probed
             try:
                 payload = read(path)
             except Exception:
@@ -195,8 +332,10 @@ class ChatIngressStore:
             fresh[path] = payload
             return payload
 
-        for path, observation in self._terminal_turn_discovery.rows(
+        discovery = self._terminal_turn_discovery if allow_header_probe else self._strict_terminal_turn_discovery
+        for path, observation, _ in discovery.rows_with_fingerprints(
             turns_dir, paths, read=read_current, project=terminal,
+            known_fingerprints=known_fingerprints, copy_cached=False,
         ):
             # Retain only the current iteration's complete read, never a body
             # in the discovery cache or a second read on the cold path.
@@ -217,6 +356,9 @@ class ChatIngressStore:
     def turn_for_client(self, session_id: str, client_turn_id: str) -> dict[str, Any] | None:
         from ..chat_store import _read_json
 
+        hinted = self._read_verified_client_hint(session_id, client_turn_id)
+        if hinted is not None:
+            return hinted
         turns_dir = self._session_dir(session_id) / "turns"
         if not turns_dir.is_dir():
             return None
@@ -225,7 +367,9 @@ class ChatIngressStore:
                 continue
             # Replay validation needs the complete current record, including
             # the original request body and the latest persisted result.
-            return self._matched_discovered_turn(session_id, client_turn_id, path, fresh)
+            matched = self._matched_discovered_turn(session_id, client_turn_id, path, fresh)
+            self._remember_client_turn_hint(session_id, client_turn_id, path)
+            return matched
         return None
 
     def runtime_activation_lock(self):
@@ -474,7 +618,8 @@ class ChatIngressStore:
         source revalidation and Stop remain independent bounds.
         """
 
-        from ..chat_store import _opaque_id, _atomic_write_json, utc_now, CHAT_TURN_SCHEMA_VERSION
+        from ..chat_store import _opaque_id, _atomic_write_json, _read_json, utc_now, CHAT_TURN_SCHEMA_VERSION
+        from ..control_plane.chat_turn_acceptance import queued_chat_turn_ids
 
         client_id = _opaque_id(client_turn_id, field="client_turn_id")
         from .attachments import normalize_chat_attachments, validate_chat_turn_envelope
@@ -488,7 +633,26 @@ class ChatIngressStore:
                 agent_id="loopx-chat",
                 operation="create_chat_queued_turn",
             ):
-                existing = self.turn_for_client(session_id, client_id)
+                existing = self._read_verified_client_hint(session_id, client_id)
+                queued_candidates: list[dict[str, Any]] = []
+                if existing is None:
+                    turns_dir = self._session_dir(session_id) / "turns"
+                    if turns_dir.is_dir():
+                        for path, observation, fresh in self._turn_discovery_rows(session_id, turns_dir, _read_json):
+                            if observation.get("client_turn_id") == client_id:
+                                existing = self._matched_discovered_turn(session_id, client_id, path, fresh)
+                                self._remember_client_turn_hint(session_id, client_id, path)
+                                break
+                            if (
+                                observation.get("schema_version") == CHAT_TURN_SCHEMA_VERSION
+                                and observation.get("status") == "queued"
+                            ):
+                                body = fresh if fresh is not None else _read_json(path)
+                                if (
+                                    body.get("schema_version") == CHAT_TURN_SCHEMA_VERSION
+                                    and body.get("status") == "queued"
+                                ):
+                                    queued_candidates.append(body)
                 if existing is not None:
                     require_matching_replay(
                         {**existing, "message": existing.get("_queue_original_message", existing.get("message"))},
@@ -511,8 +675,23 @@ class ChatIngressStore:
                 if session is None or session.get("status") == "closed":
                     raise KeyError("chat session was not found")
                 now = datetime.now(timezone.utc)
-                queued = self.queued_turns(session_id, include_reserved=True, capacity_at=now.isoformat())
-                if len(queued) >= SESSION_QUEUE_MAX_PENDING:
+                active_turn_id = str(session.get("active_turn_id") or "")
+                filtered_candidates = [
+                    row for row in queued_candidates if str(row.get("turn_id") or "") != active_turn_id
+                ]
+                if filtered_candidates:
+                    selected = set(
+                        queued_chat_turn_ids(
+                            filtered_candidates,
+                            active_turn_id,
+                            include_reserved=True,
+                            capacity_at=now.isoformat(),
+                        )
+                    )
+                    queued_count = sum(1 for row in filtered_candidates if row["turn_id"] in selected)
+                else:
+                    queued_count = 0
+                if queued_count >= SESSION_QUEUE_MAX_PENDING:
                     raise RuntimeError("session_queue_full")
                 turn_id = uuid.uuid4().hex
                 now_text = now.isoformat().replace("+00:00", "Z")
@@ -554,6 +733,7 @@ class ChatIngressStore:
                 path = self._turn_path(session_id, turn_id)
                 _atomic_write_json(path, payload)
                 os.chmod(path, 0o600)
+                self._remember_client_turn_hint(session_id, client_id, path)
                 session.update(
                     {
                         "last_activity_at": now_text,

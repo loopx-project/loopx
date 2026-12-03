@@ -12,7 +12,11 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from ...capabilities.native_chat.conversation_bindings import ChatConversationBindings
-from ...capabilities.native_chat.file_discovery import FileChatDiscovery, file_change_fingerprint
+from ...capabilities.native_chat.file_discovery import (
+    FileChatDiscovery,
+    file_change_fingerprint,
+    iter_directory_entries,
+)
 from ...chat_store import CHAT_MESSAGE_SCHEMA_VERSION, ChatSessionStore, TERMINAL_TURN_STATES, _atomic_write_json
 from ...file_lock import exclusive_file_lock, try_exclusive_file_lock
 from ...presentation.markdown import markdown_scalar
@@ -28,6 +32,7 @@ if TYPE_CHECKING:
 
 _UNSUPPORTED_MEDIA_LABELS = {"audio": "音频", "file": "文件", "media": "视频"}
 _PROJECTION_SOURCE_KEYS = ("request_ref", "binding_id", "profile", "source", "event", "session_id")
+_HEX24_STEM_RE = re.compile(r"[a-f0-9]{24}")
 
 
 def _pc() -> Any:
@@ -98,9 +103,19 @@ class PrivateUnsupportedMediaHistory:
             cached = self._location_cache
             if stamp is not None and cached is not None and cached[:2] == (root, stamp):
                 return cached[2].get(sid, [])
-            paths = (path for path in root.glob("*.json") if re.fullmatch(r"[a-f0-9]{24}", path.stem))
+            paths, known_fingerprints = iter_directory_entries(
+                root,
+                match=lambda name: len(name) == 29 and name.endswith(".json") and bool(_HEX24_STEM_RE.fullmatch(name[:-5])),
+            )
             locations: dict[str, list[Path]] = {}
-            for path, view in self._discovery.rows(root, paths, read=read_receipt, project=locate):
+            for path, view, _ in self._discovery.rows_with_fingerprints(
+                root,
+                paths,
+                read=read_receipt,
+                project=locate,
+                known_fingerprints=known_fingerprints,
+                copy_cached=False,
+            ):
                 session_id = view.get("media_session")
                 if isinstance(session_id, str):
                     locations.setdefault(session_id, []).append(path)
