@@ -176,6 +176,7 @@ class Execution:
     official_stop_hook_mode: str | None = None
     semantic_unit_fold_json: str | None = None
     context_strategy_mode: str = "off"
+    codex_controller_worker_preview: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.context_strategy_mode) is not str or self.context_strategy_mode not in CONTEXT_STRATEGY_MODES:
@@ -237,6 +238,12 @@ class Execution:
         object.__setattr__(self, "semantic_unit_fold_json", normalized_fold)
         if normalized_fold is not None and self.mode != "turn":
             raise ValueError("semantic_unit_fold_json requires mode=turn")
+        if self.codex_controller_worker_preview is not None and (
+            not self.codex_controller_worker_preview
+            or self.mode != "turn" or self.context != "fresh" or self.sandbox != "workspace-write"
+            or normalized_fold is not None or self.context_strategy_mode != "off"
+        ):
+            raise ValueError("Controller/Worker preview requires turn mode, fresh context and workspace-write, with context strategies disabled")
 
     def validation_receipt(self) -> dict[str, str]:
         if self.mode != "turn":

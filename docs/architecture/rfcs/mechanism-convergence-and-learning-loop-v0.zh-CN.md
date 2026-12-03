@@ -80,6 +80,19 @@
 | [Turn #8484，已关闭](https://github.com/loopx-project/loopx/pull/8484#issuecomment-7077914928) · `b7e4e01cc423` | [批量计划](https://github.com/loopx-project/loopx/pull/9090)和[受管 Codex Worker 写回隔离](https://github.com/loopx-project/loopx/pull/9129)支撑单 Worker 路径。 | 通过真实调用方验证显式启用的 Controller/Worker 双会话生命周期，晋升前比较同预算成果。 |
 | [方法算子 #8516，已关闭](https://github.com/loopx-project/loopx/pull/8516#issuecomment-7077915849) · `92c3d38d7adc` | [Todo meta-goal 定义](https://github.com/loopx-project/loopx/pull/9209)与[持久化](https://github.com/loopx-project/loopx/pull/9214)、[verifier hook 契约](https://github.com/loopx-project/loopx/pull/9262)和[显式启用的分阶段预取](https://github.com/loopx-project/loopx/pull/9213)已按各自归属合入。 | 沿各自真实调用方验证采用和成果。执行权由 Turn 生命周期管理。 |
 
+[显式启用的 Codex CLI 预览](https://github.com/loopx-project/loopx/pull/9941)
+在一个 C1 Turn 内使用两个原生会话。Core 在保存结果前退出时，可读回与原尝试匹配的
+Controller 完成记录，沿用原尝试继续独立校验和结算。原生尝试未结束或归属不明时继续
+挂起。跨 Turn 的角色连续性与同预算产品验收仍待完成。
+
+[既有 benchmark worker](../../../benchmark/README.md#c1-controllerworker-conformance)
+可选用同一 C1 双角色预览，恢复沿用原 Turn 身份。File 和 SQLite 的本地 Codex 演练采用
+固定模型响应，验证了独立拒绝、成功仅扣额一次，以及零新增模型请求的回执重放。SQLite 上
+还在 Core 写入结果前终止进程，worker 用原实例 ID 找回原 Turn，从独立校验继续，新增模型
+请求为零。共享入口已通过源码验收。原 Turn 保留各角色的累计 token 报告，独立校验成功、
+拒绝及恢复均保留归因，缺失报告的角色保留为未观测。可比预算下的验收成果和完整成本
+仍待测量。
+
 ### 4.4 本次设计要补的组合边界
 
 执行统一已有 C1/C4/C9 归属；Stride 已有 `next_probe` 的预测/采用条件及 `previous_review`，局部选择、执行观察和后续读回也已有实现。缺口不能一概描述为“没有闭环”。需要在真实调用方上核对：当时的预期是否进入工作、反馈是否检验它、下一决定是否消费结果，以及重复解释是否仍由多个模块维护。
@@ -603,6 +616,11 @@ Goal、Agent、Todo 与原启动配置，再建立绑定。需用安装版 CLI �
 | 匹配成果与预测校准 | 原研究实验 owner 先按既有 pilot 比较完整预算成果；有合格事前预测时分别检验耗时/结果等子预测。 | 冻结条件、缺失处理与留出边界；没有收益证据时改进方案，不把更准的预测称作更好的分配。 |
 | 有证据支持的跨任务改进 | Reward Memory 传递条件性经验，原策略 owner 决定是否采用校准/学习值；Skill 另行资格化。 | 新任务中的真实选择、执行与结果，包含失配/反例/撤销及完整成本；application 扩展仅为缺失关联的 caller 实施。 |
 | 执行融合 | 从已交付的 [C1 工作契约](https://github.com/loopx-project/loopx/pull/8956)、[Complete Turn 默认路径](https://github.com/loopx-project/loopx/pull/9176)及[原 Turn 执行丢失收口](https://github.com/loopx-project/loopx/pull/9246)继续迁移 C1/C4/C9 调用方。 | 对照原单会话的语义、成果、成本和恢复。退役重复正常路径，双角色独立验收。 |
+
+[原生双角色预览](../../reference/protocols/loopx-turn-v0.md#repeatable-codex-cli-qualification)
+已接入 C1 内置 Codex 入口。两个角色沿用原 Turn 日志和 Host 尝试绑定，可按原作用域读回。
+独立校验、回执与扣额沿用原 Turn，失败或状态不明时保留原生观察供核对。失去尝试后的自动
+重连、跨新准入 Turn 的角色连续性、Workbench 安装版接入和完整成本对照仍待验证。
 
 **源码 checkpoint：普通执行关联（2026-11-15）。** 既有
 [`work Yardstick 读取模块`](../../../loopx/control_plane/work_items/yardstick_decision.ts)

@@ -6,13 +6,17 @@ The Turn driver retains admission, effects and settlement.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
+import os
+import shutil
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, cast
 
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
-from ..control_plane.turn_driver.executor import LaunchFinalizingHostRunner
+from ..control_plane.turn_driver.executor import JournaledRoleHostRunner, LaunchFinalizingHostRunner
 from ..control_plane.turn_driver.host_process_transport import HostRequestFinalizer
 
 
@@ -94,6 +98,74 @@ def prepare_turn_host_request(
     from ..control_plane.turn_driver.driver import read_turn_execution_context
 
     return project, raw_argv, task_validator, read_turn_execution_context(payload)
+
+
+def bind_codex_role_preview(
+    args: argparse.Namespace, plan: dict[str, Any], *, project: Path,
+    runtime_root: Path, registry_path: Path, has_validator: bool,
+) -> dict[str, Any] | None:
+    host = plan["host"]
+    pinned = host.get("codex_role_preview")
+    directory = getattr(args, "codex_controller_worker_preview", None)
+    if directory is None:
+        return {"digest": None} if pinned is not None else None
+    if getattr(args, "resume_turn_key", None) and pinned is None:
+        raise ValueError("cannot change the original Turn to the native role preview")
+    timeout = args.timeout_seconds
+    if (args.host != "codex-cli" or args.execution_mode != "isolated-headless"
+            or args.iteration_context != "fresh" or args.codex_sandbox != "workspace-write"
+            or timeout is None or not math.isfinite(timeout) or timeout <= 0
+            or not has_validator):
+        raise ValueError("Codex role preview requires isolated-headless, fresh, workspace-write, a positive deadline and a validator")
+    if any(getattr(args, key, None) for key in (
+        "codex_operation_tools", "codex_mcp_server_json", "quiet_turn", "epoch_prefetch_json", "semantic_unit_fold_json",
+    )):
+        raise ValueError("Codex role preview cannot combine with another native tool or context strategy")
+    from ..control_plane.turn_driver.codex_cli import codex_project_write_scope
+    from ..control_plane.turn_driver.codex_sessions import codex_session_profile_digest
+
+    workspace, scope = codex_project_write_scope(project, directory, runtime_root)
+    home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
+    registry = registry_path.resolve()
+    if (not workspace.is_dir() or registry.is_relative_to(workspace)
+            or home.is_relative_to(workspace) or workspace.is_relative_to(home)):
+        raise ValueError("native role workspace must exist outside Core and native profile state")
+    executable = shutil.which(args.codex_bin)
+    if executable is None:
+        raise ValueError("Codex CLI executable is unavailable")
+    executable = str(Path(executable).resolve())
+    from ..registry import find_registry_goal, load_registry, resolve_state_file
+
+    goal = find_registry_goal(load_registry(registry_path), args.goal_id)
+    if goal is None:
+        raise ValueError("native role preview requires the original registered Goal")
+    state = resolve_state_file(Path(goal["repo"]), goal.get("state_file"))
+    if state is not None and state.resolve().is_relative_to(workspace):
+        raise ValueError("native role workspace overlaps the original Goal state")
+    native_profile = codex_session_profile_digest(project=workspace, codex_bin=executable, home=home,
+        model=args.codex_model, reasoning_effort=args.codex_reasoning_effort, sandbox="workspace_only")
+    options = {"workspace": workspace, "write_scope": scope, "codex_bin": executable, "model": args.codex_model,
+        "profile_digest": native_profile,
+        "reasoning_effort": args.codex_reasoning_effort, "timeout_seconds": timeout}
+    digest = hashlib.sha256(f"{native_profile}:{timeout}".encode()).hexdigest()
+    if pinned is not None and digest != pinned:
+        raise ValueError("native role preview options differ from the original Turn")
+    plan["host"] = {**host, "codex_role_preview": digest}
+    return {"digest": digest, **options}
+
+
+def build_codex_role_host_runner(options: dict[str, Any], admission: FirstPartyHostGoalAdmission) -> JournaledRoleHostRunner:
+    from ..control_plane.turn_driver.codex_roles import recover_codex_role_result, run_codex_roles
+
+    def run(request, record_observation):
+        return run_codex_roles(request, admission=admission, record_observation=record_observation,
+            **{key: value for key, value in options.items() if key != "digest"})
+
+    def recover(request, observation):
+        home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
+        return recover_codex_role_result(request, observation, workspace=options["workspace"], home=home)
+
+    return JournaledRoleHostRunner(run, options["digest"], options.get("write_scope"), recover)
 
 
 def build_codex_cli_host_runner(

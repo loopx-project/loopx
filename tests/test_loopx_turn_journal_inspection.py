@@ -14,7 +14,7 @@ from loopx.cli_commands import turn as turn_command
 from loopx.cli_commands import turn_decision
 from loopx.cli_commands import turn_inspection
 from loopx.cli_commands import turn_rendering, turn_run_once, turn_todo_writeback
-from loopx.control_plane.turn_driver import executor
+from loopx.control_plane.turn_driver import executor, recovery
 from loopx.control_plane.turn_driver import turn_journal_runtime
 from loopx.file_lock import exclusive_file_lock
 
@@ -543,8 +543,8 @@ def test_inspection_rejects_goal_path_traversal_before_lock_or_file_access(
     def unexpected_access(*args: object, **kwargs: object) -> None:
         raise AssertionError("filesystem access must not occur")
 
-    monkeypatch.setattr(executor, "exclusive_file_lock", unexpected_access)
-    monkeypatch.setattr(executor, "_load_journal", unexpected_access)
+    monkeypatch.setattr(recovery, "exclusive_file_lock", unexpected_access)
+    monkeypatch.setattr(recovery, "load_turn_journal", unexpected_access)
 
     with pytest.raises(ValueError, match="single path segment"):
         executor.inspect_loopx_turn_journal(
@@ -564,8 +564,8 @@ def test_inspection_rejects_invalid_agent_identity_before_file_access(
     def unexpected_access(*args: object, **kwargs: object) -> None:
         raise AssertionError("filesystem access must not occur")
 
-    monkeypatch.setattr(executor, "exclusive_file_lock", unexpected_access)
-    monkeypatch.setattr(executor, "_load_journal", unexpected_access)
+    monkeypatch.setattr(recovery, "exclusive_file_lock", unexpected_access)
+    monkeypatch.setattr(recovery, "load_turn_journal", unexpected_access)
 
     with pytest.raises(ValueError, match="non-empty exact identity"):
         executor.inspect_loopx_turn_journal(
@@ -765,7 +765,7 @@ def test_inspect_journal_cli_does_not_expose_path_on_read_failure(
     def denied_read(path: Path) -> None:
         raise OSError(13, "permission denied", str(path))
 
-    monkeypatch.setattr(executor, "_load_journal", denied_read)
+    monkeypatch.setattr(recovery, "load_turn_journal", denied_read)
 
     exit_code, raw_output = _run_inspection_cli(tmp_path, output_format="json")
 

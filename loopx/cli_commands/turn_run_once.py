@@ -53,7 +53,9 @@ from ..quota import spend_quota_slot
 from ..state_refresh import refresh_state_run
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
 from .turn_cadence import managed_cadence_start, uses_effect_bound_start_identity
-from .turn_host_request import build_codex_cli_host_runner, prepare_turn_host_request
+from .turn_host_request import (
+    bind_codex_role_preview, build_codex_cli_host_runner, build_codex_role_host_runner, prepare_turn_host_request,
+)
 from .turn_decision import collect_turn_status_payload, current_turn_host_launch_decision
 from .turn_rendering import build_turn_error_payload
 from .turn_post_writeback import drain_committed_turn_post_writeback_hooks
@@ -132,6 +134,8 @@ def execute_turn_run_once(
             native_task_validator=native_task_validator,
             validator_builder=build_loopx_turn_command_validator,
         )
+        role_preview = bind_codex_role_preview(args, payload, project=project,
+            runtime_root=runtime_root, registry_path=registry_path, has_validator=task_validator is not None)
         selected_todo = execution_context["selected_todo"]
         expected_todo_text_sha256 = execution_context["sha256"]
         initial_lease_proof = execution_context.get("task_lease_proof") or None
@@ -884,7 +888,10 @@ def execute_turn_run_once(
             nonlocal observed_host_usage
             observed_host_usage = measurement
 
-        observe_codex_usage = args.host == "codex-cli" and not getattr(args, "codex_operation_tools", False)
+        observe_codex_usage = (
+            args.host == "codex-cli" and role_preview is None
+            and not getattr(args, "codex_operation_tools", False)
+        )
 
         def read_host_usage() -> Mapping[str, Any] | None:
             return observed_host_usage
@@ -901,15 +908,23 @@ def execute_turn_run_once(
             host_runner = run_native_host
             session_binding_resolver = native_session_binding_resolver
         elif args.host == "codex-cli":
-            host_runner = build_codex_cli_host_runner(
-                args, runtime_root=runtime_root, project=project,
-                registry_path=registry_path, goal_ref=goal_ref,
-                goal_admission=goal_admission,
-                current_launch_decision=current_launch_decision,
-                run_codex_cli_host=run_codex_cli_host,
-                on_session_stored=on_candidate_session_stored,
-                on_usage_observed=observe_usage if observe_codex_usage else None,
-            )
+            if role_preview is not None:
+                if role_preview["digest"] is not None and strategy_config.get("mode") != "off":
+                    raise ValueError("Codex role preview cannot adopt an automatic context strategy")
+                preview_admission = (goal_admission or FirstPartyHostGoalAdmission.for_plan(
+                    registry_path=registry_path, goal_id=args.goal_id, planned_goal_ref=goal_ref, agent_id=args.agent_id,
+                )).with_launch_decision(current_launch_decision)
+                host_runner = build_codex_role_host_runner(role_preview, preview_admission)
+            else:
+                host_runner = build_codex_cli_host_runner(
+                    args, runtime_root=runtime_root, project=project,
+                    registry_path=registry_path, goal_ref=goal_ref,
+                    goal_admission=goal_admission,
+                    current_launch_decision=current_launch_decision,
+                    run_codex_cli_host=run_codex_cli_host,
+                    on_session_stored=on_candidate_session_stored,
+                    on_usage_observed=observe_usage if observe_codex_usage else None,
+                )
 
             def resolve_built_in_session_binding(
                 turn_envelope: Mapping[str, Any],
@@ -1066,7 +1081,8 @@ def execute_turn_run_once(
             timeout_seconds=args.timeout_seconds,
             execute=bool(args.execute),
             retry_failed=bool(args.retry_failed_turn),
-            resume_existing_turn=args.host == "generic-cli" and bool(getattr(args, "resume_turn_key", None)),
+            resume_existing_turn=(args.host == "generic-cli" or role_preview is not None)
+            and bool(getattr(args, "resume_turn_key", None)),
             task_validator=task_validator,
             settlement_admission=settlement_admission,
             defer_progress_settlement=defer_progress_settlement,

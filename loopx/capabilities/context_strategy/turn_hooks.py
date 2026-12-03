@@ -19,7 +19,7 @@ import sqlite3
 from typing import Any
 
 from ...control_plane.capability_hooks import TurnContextHookRegistration
-from ...control_plane.projects.registry_codec import load_project_registry
+from ...control_plane.projects.registry_codec import ProjectRegistryProtocolError, load_registry
 from ...control_plane.quota.turn_envelope import (
     adjudicate_context_strategy_adoption,
     parse_context_strategy_proposal,
@@ -131,7 +131,7 @@ def resolve_context_strategy_config(
     # Check Goal policy in registry when CLI flags are omitted.
     if registry_path is not None and goal_id and registry_path.is_file():
         try:
-            registry = load_project_registry(registry_path)
+            registry = load_registry(registry_path)
             goal = next(
                 (g for g in registry.get("goals", []) if isinstance(g, Mapping) and g.get("id") == goal_id),
                 None,
@@ -142,7 +142,10 @@ def resolve_context_strategy_config(
                 return {"mode": "off", "enabled": False}
             if goal_cs.get("mode") == "auto" or goal_cs.get("enabled") is True:
                 return {**goal_cs, "mode": "auto", "enabled": True}
-        except Exception:  # noqa: BLE001 - registry read failure fails closed to off
+        except ProjectRegistryProtocolError:
+            return {"mode": "off", "enabled": False}
+        except (OSError, TypeError, ValueError):
+            # Preserve the decision fallback when optional Goal policy cannot be read.
             pass
 
     if isinstance(decision, Mapping):
