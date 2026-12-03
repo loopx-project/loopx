@@ -30,6 +30,7 @@ from loopx.capabilities.manager_context.roundtrip import (
     report,
     reply_status,
 )
+from loopx.chat_action_store import ChatActionStore
 from loopx.chat_store import ChatSessionStore
 from loopx.control_plane.collaboration import conversation_scope
 
@@ -470,7 +471,7 @@ def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_data
         if exact:
             # With a Chat action store, the CLI records the read in a second
             # runtime call after checking the receiver's linked work.
-            _write(store.root / "actions" / "actions.json", {})
+            ChatActionStore(store.root / "actions")
         [offered] = read_inbox(root, registry, "research", "worker", request_id=unopened_id)["items"]
         assert offered["request_id"] == unopened_id
         assert acknowledge(root, "research", "worker", unopened_id, "adopt",
