@@ -84,6 +84,8 @@ export interface GeneralSettings {
   autoImportLocal: boolean;
   /** Include non-Goal Workbench threads and local sessions in the Steward read-only open-work ledger. */
   ledgerCapture: boolean;
+  /** Enable automatic Steward supervision (transient retries and automatic review/rework) for explicitly granted tasks. Defaults to false. */
+  supervisionEnabled: boolean;
 }
 
 function storedAutoArchiveDays(value: unknown): AutoArchiveDays {
@@ -1482,6 +1484,7 @@ export class ThreadManager {
       autoArchiveDays: storedAutoArchiveDays(value?.autoArchiveDays),
       autoImportLocal: value?.autoImportLocal !== false,
       ledgerCapture: value?.ledgerCapture !== false,
+      supervisionEnabled: value?.supervisionEnabled === true,
     };
   }
 
@@ -1496,7 +1499,9 @@ export class ThreadManager {
     const autoImportLocal = Object.hasOwn(raw, 'autoImportLocal') ? raw.autoImportLocal === true : current.autoImportLocal;
     if (Object.hasOwn(raw, 'ledgerCapture') && typeof raw.ledgerCapture !== 'boolean') throw new HttpError(400, 'invalid ledger-capture setting');
     const ledgerCapture = Object.hasOwn(raw, 'ledgerCapture') ? raw.ledgerCapture === true : current.ledgerCapture;
-    const value: GeneralSettings = { startupPage, autoArchiveDays, autoImportLocal, ledgerCapture };
+    if (Object.hasOwn(raw, 'supervisionEnabled') && typeof raw.supervisionEnabled !== 'boolean') throw new HttpError(400, 'invalid supervision-enabled setting');
+    const supervisionEnabled = Object.hasOwn(raw, 'supervisionEnabled') ? raw.supervisionEnabled === true : current.supervisionEnabled;
+    const value: GeneralSettings = { startupPage, autoArchiveDays, autoImportLocal, ledgerCapture, supervisionEnabled };
     this.store.saveHubSetting('general.settings', value);
     return value;
   }

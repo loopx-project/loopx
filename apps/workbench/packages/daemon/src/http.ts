@@ -381,7 +381,11 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     if (path === '/api/general-settings') {
       if (method === 'GET') return sendJson(res, 200, manager.generalSettings());
-      if (method === 'PUT') return sendJson(res, 200, manager.saveGeneralSettings(await readJson(req)));
+      if (method === 'PUT') {
+        const saved = manager.saveGeneralSettings(await readJson(req));
+        deps.stewardLedger?.supervision.syncTimer();
+        return sendJson(res, 200, saved);
+      }
     }
     if (path === '/api/draft-model-preferences') {
       if (method === 'GET') return sendJson(res, 200, await manager.draftModelPreferences());
@@ -1136,6 +1140,40 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (method === 'GET' && path === '/api/steward/supervision') {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
       return sendJson(res, 200, deps.stewardLedger.supervision.status());
+    }
+
+    if (method === 'GET' && path === '/api/steward/supervision/grants') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      return sendJson(res, 200, {
+        grants: deps.stewardLedger.supervision.listTaskGrants({
+          activeOnly: url.searchParams.get('activeOnly') === 'true',
+        }),
+      });
+    }
+
+    const stewardSupervisionGrantMatch = /^\/api\/steward\/tasks\/([^/]+)\/supervision\/(grant|revoke)$/.exec(path);
+    if (method === 'POST' && stewardSupervisionGrantMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      const taskId = decodeURIComponent(stewardSupervisionGrantMatch[1]!);
+      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+      if (stewardSupervisionGrantMatch[2] === 'revoke') {
+        return sendJson(
+          res,
+          200,
+          deps.stewardLedger.supervision.revokeTaskSupervision(
+            taskId,
+            typeof body.reason === 'string' ? body.reason : undefined,
+          ),
+        );
+      }
+      return sendJson(
+        res,
+        200,
+        deps.stewardLedger.supervision.grantTaskSupervision(taskId, {
+          actions: Array.isArray(body.actions) ? body.actions : undefined,
+          scopeCwd: typeof body.scopeCwd === 'string' ? body.scopeCwd : undefined,
+        }),
+      );
     }
 
     if (method === 'POST' && path === '/api/steward/supervision/tick') {

@@ -153,7 +153,7 @@ export interface StewardLedgerDeps {
   localSessions?: LocalSessions;
   adapters?: Map<string, AgentAdapter>;
   dataDir: string;
-  supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'autoReviewOnIdle' | 'noProgressThreshold' | 'now' | 'independentReviewer'>>;
+  supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'autoReviewOnIdle' | 'noProgressThreshold' | 'now' | 'independentReviewer'>>;
 }
 
 const PHASE_PRIORITY: Record<StewardLedgerPhase, number> = {
@@ -1277,6 +1277,21 @@ export function stewardServer(service: StewardLedgerService): Server {
         result = service.supervision.status();
       } else if (method === 'steward_supervision_tick') {
         result = await service.supervision.tick();
+      } else if (method === 'steward_supervision_grant') {
+        result = service.supervision.grantTaskSupervision(
+          String(params.taskId ?? params.task_id ?? params.id ?? ''),
+          {
+            actions: Array.isArray(params.actions) ? params.actions : undefined,
+            scopeCwd: typeof (params.scopeCwd ?? params.scope_cwd) === 'string'
+              ? String(params.scopeCwd ?? params.scope_cwd)
+              : undefined,
+          },
+        );
+      } else if (method === 'steward_supervision_revoke') {
+        result = service.supervision.revokeTaskSupervision(
+          String(params.taskId ?? params.task_id ?? params.id ?? ''),
+          typeof params.reason === 'string' ? params.reason : undefined,
+        );
       } else if (method === 'steward_task_review') {
         const rawVerdict = params.verdict;
         const verdict = rawVerdict === 'accepted' || rawVerdict === 'rework' ? rawVerdict : undefined;

@@ -14,6 +14,8 @@ export interface GeneralSettings {
   autoImportLocal: boolean;
   /** Let Steward read and search local Workbench and CLI sessions on demand (read-only). Defaults to true. */
   ledgerCapture?: boolean;
+  /** Enable automatic Steward supervision for explicitly granted tasks. Defaults to false. */
+  supervisionEnabled?: boolean;
 }
 
 export type StewardLedgerPhase = 'running' | 'needs_user' | 'blocked' | 'idle_open' | 'done_recent';
