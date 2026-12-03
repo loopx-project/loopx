@@ -1826,6 +1826,23 @@ Candidate measurements must still pass.
 逐字段比较完整 authoring 约束与解析后的 semantic-closeout 命令参数；恢复步骤保留
 已完成 Task 所需的具体结算边界。spend 和 settled 恢复仍受 2,000 字符上限约束。候选版仍须重新测量并通过检查。
 
+At `42821fe60d`, the same recovery fixture emits 9,466 characters on both
+providers. The original advancement Todo's resume included 527 characters
+covering an admitted Monitor's own observation settlement. The CLI now supplies
+the original Todo's class from the existing lifecycle readback, matched to the
+original settlement identity. For a known advancement Todo the recovery step
+omits only those Monitor-specific clauses. The same fixture emits 8,939
+characters, leaving 397 under the 9,336 ceiling. Original identity, parsed
+commands, full Vision authoring and one settlement are verified. Ordinary
+Monitor plans and callers without a known Todo class still receive those clauses.
+
+在 `42821fe60d` 上，同一恢复夹具在两种后端都输出 9,466 字符。原推进 Todo 的恢复
+步骤带有 527 字符用于已准入 Monitor 自身的观察结算。CLI 从既有生命周期读回取得
+原 Todo 类型，并对照原结算身份。已知为推进 Todo 时，恢复步骤仅省去这段 Monitor
+专属说明。相同夹具输出 8,939 字符，距 9,336 上限有 397 字符余量。验证覆盖原身份、
+解析后的命令、完整 Vision 编写约束和一次结算。普通 Monitor 计划和 Todo 类型未知的
+调用仍收到这段说明。
+
 Native progressive-context qualification found an existing default-output
 budget failure: immutable base `fb331f45c` and candidate `edbd56b14` both emit
 25,836 JSON characters for `quota_should_run/multi_agent` with the unchanged

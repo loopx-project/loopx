@@ -1042,11 +1042,11 @@ function admittedDriverLineage(work: JsonObject, decision: JsonObject | null,
 }
 
 export function completePlanningFacts(request: JsonObject): JsonObject {
-  // An explicitly supplied old carrier retains its consistency proof. New
-  // producers start from the complete source and never construct that view.
-  const checked = Object.hasOwn(request, "envelope") ? completeHostSource(request) : null;
-  const decision = checked?.decision ?? requireCompleteTurnDecision(request.payload, request.source_number_tokens);
-  const work = {goal_id: decision.goal_id ?? null, ...(checked?.projection ?? turnActionProjection(decision))};
+  if (Object.hasOwn(request, "envelope")) {
+    throw new EffectRuntimeRequestError("complete planning requires one source without an executor adapter");
+  }
+  const decision = requireCompleteTurnDecision(request.payload, request.source_number_tokens);
+  const work = {goal_id: decision.goal_id ?? null, ...turnActionProjection(decision)};
   const lineage = admittedDriverLineage(work, decision, true);
   let scopedIdentity: JsonObject | null = null, identityError: string | null = null;
   if (lineage.route === "replan_required" || lineage.route === "ready_for_host" && !lineage.todo_id) {
@@ -1624,7 +1624,9 @@ function capturedDecisionSelection(request: JsonObject): JsonObject {
   const normalOnly = request.normal_work_initial_read === undefined ? false
     : requireBoolean(request.normal_work_initial_read, "normal_work_initial_read");
   const context = normalOnly ? requireJsonObject(request.context, "captured context") : undefined;
-  const scoped = context && !normalWorkReadContext(context)
+  const explicitVisionReplan = request.include_vision_detail === true
+    && context?.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED;
+  const scoped = context && !normalWorkReadContext(context) && !explicitVisionReplan
     ? {...request, include_initial_read_plan: false} : request;
   const initial = request.initial_read === true || request.list_fields === true
     && Array.isArray(request.select) && request.select.length === 1 && request.select[0] === "";

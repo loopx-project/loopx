@@ -239,6 +239,7 @@ def build_turn_scoped_cli_settlement_plan(
     autonomous_replan: bool = False,
     handoff_mode: str | None = None,
     composed_settlement: bool = False,
+    todo_task_class: str | None = None,
 ) -> SettlementPlan:
     if sum(bool(value) for value in (todo_id, replan_obligation_id, request_subject)) != 1:
         raise ValueError(
@@ -329,6 +330,7 @@ def build_turn_scoped_cli_settlement_plan(
         "completion_proof_supplied": completion_proof_supplied,
         "delivery_batch_scale_choices": list(DELIVERY_BATCH_SCALE_INPUT_CHOICES),
         **({"goal_ref": normalized_goal_ref} if normalized_goal_ref is not None else {}),
+        **({"todo_task_class": todo_task_class} if todo_task_class is not None else {}),
         "command_templates": {
             **({"todo_claim": task_claim} if todo_id else {}),
             "todo_completion": ordinary_completion, "durable_writeback": writeback,

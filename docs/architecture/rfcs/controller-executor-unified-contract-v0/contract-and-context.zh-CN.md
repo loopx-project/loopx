@@ -444,6 +444,11 @@ Draft，不是仅等待评审。尚无模型或成本收益证据。历史 effec
 此路径，因此退役旧 envelope 专用指令和额外提示词预算。已有 capture 中的工作
 继续由记录的恢复 reader 读取。
 
+普通 quota 和 Turn producer 现在都调用 `compose_turn_decision`。
+[File/SQLite 旧 packet 退役回归](../../../../tests/control_plane/test_protocol_packet_retirement_cli.py)
+从默认 quota 输出补读原 Complete Turn，再交给生产 Host 请求与提示组装器，
+覆盖首次输出与沿用原结算身份的重放。旧 envelope 继续服务历史恢复和模型行为语料的旧版对照组。
+
 替换任一接缝前，实现 PR 记录源路径、字段或指令条款、当前 reader、目标 owner、表示、
 恢复与退役条件。字段搬迁须包含引用解析；删除诊断须证明其中不含动作、权限、必读或
 验收义务。未知数据不得静默消失；未知的必需执行语义也不能靠转发 JSON 就变安全，

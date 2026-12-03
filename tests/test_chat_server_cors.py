@@ -5,7 +5,6 @@ import http.client
 import json
 import tempfile
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -135,14 +134,12 @@ def test_readiness_is_independent_of_blocked_capability_discovery(monkeypatch):
     reader.start()
     try:
         assert entered.wait(3)
-        start = time.monotonic()
         assert _probe_existing_chat("127.0.0.1", server.server_port) == "matching"
-        assert time.monotonic() - start < 0.5
         response = _request(server.server_port, method="GET", origin=None, path="/api/chat/readiness")
         payload = json.loads(response.read())
         assert payload == {"ok": True, "schema_version": "loopx_chat_readiness_v1",
             "state": "ready", "runtime_identity": server.runtime_identity}
-        assert requests == ["capabilities"] and not results
+        assert requests == ["capabilities"] and reader.is_alive() and not results
         denied = _request(server.server_port, method="GET", origin="https://foreign.example", path="/api/chat/readiness")
         assert denied.status == 403
         denied.read()
