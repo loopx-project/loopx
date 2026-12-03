@@ -74,6 +74,124 @@ def _read_todo_turn_settlement(
     return readback
 
 
+def _unsettled_turn_holding_todo(
+    args: argparse.Namespace,
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+) -> tuple[str, str, list[str]] | None:
+    """Name the agent's open Turn whose prepared lease an unscoped completion would release.
+
+    An unscoped `todo complete` releases the hard lease without writing a
+    Turn-scoped completion receipt, so the Turn that prepared that lease can no
+    longer settle. Return `(turn_instance_id, agent_id, missing_receipts)` only
+    when all of these hold:
+    - the agent holds the Todo's live hard lease;
+    - the two-stage closeout owner names the agent's newest unsettled Turn,
+      bound to this advancement Todo (a monitor cycle closes by its lifecycle,
+      so completing it does not strand the Turn);
+    - that Turn has no completion, supersede, or writeback receipt yet;
+    - the live lease is exactly that Turn's prepared lease, so completing inside
+      the Turn passes its first-writeback lease check. A later generation is
+      left alone: whether the Turn can take it over depends on the full
+      completed-lease takeover rule, which this check does not duplicate;
+    - the Todo declares no `task_repository`. Before the first writeback,
+      Turn-scoped completion validation of such a Todo requires an independent
+      git worktree, so the retry could fail where an unscoped completion would not;
+    - the Goal is not stopped (a stopped Goal owes no prior-Turn closeout, and
+      its Turns can no longer write back), the request targets an agent Todo,
+      and it does not hand the claim to another agent (the Turn's first
+      writeback then finds no retired lease proof).
+    The check is best effort: its queries are read-only and run before any
+    write, so a query that is unavailable, times out, or finds unreadable or
+    conflicting history fails open. The completion then proceeds as it would
+    without the check, and the Turn's own closeout still reports that history.
+    """
+    from ..agent_registry import load_goal_from_registry
+    from ..control_plane.goals.activation import goal_is_stopped
+    from ..control_plane.quota.execution_preparation import (
+        active_task_lease_matches_prepared_receipt,
+        agent_holds_live_hard_lease,
+    )
+    from ..control_plane.quota.unsettled_host_turn import owed_host_turn_recovery
+    from ..control_plane.todos.contract import normalize_todo_claimed_by
+    from ..control_plane.todos.list_readback import list_goal_todos
+
+    # The completion owner lowercases the actor but takes the Todo id as given,
+    # rejecting one that is not already trimmed; leave that error to it.
+    agent_id = normalize_todo_claimed_by(args.agent_id)
+    todo_id = args.todo_id if isinstance(args.todo_id, str) else ""
+    if not agent_id or not todo_id or todo_id != todo_id.strip():
+        return None
+    if getattr(args, "role", None) not in (None, "agent"):
+        return None
+    handoff = getattr(args, "claimed_by", None)
+    if handoff and not getattr(args, "clear_claim", False) and normalize_todo_claimed_by(handoff) != agent_id:
+        return None
+    try:
+        goal = load_goal_from_registry(registry_path, args.goal_id)
+        if goal is None or goal_is_stopped(goal):
+            return None
+        if not agent_holds_live_hard_lease(
+            runtime_root=runtime_root, goal_id=args.goal_id, todo_id=todo_id, agent_id=agent_id,
+        ):
+            return None
+        todo = list_goal_todos(
+            registry_path=registry_path,
+            goal_id=args.goal_id,
+            todo_id=todo_id,
+            project=Path(args.project).expanduser() if getattr(args, "project", None) else None,
+            state_file=Path(args.state_file).expanduser() if getattr(args, "state_file", None) else None,
+            runtime_root_arg=str(runtime_root),
+        ).get("todo")
+        if not isinstance(todo, dict) or todo.get("task_repository"):
+            return None
+        recovery = owed_host_turn_recovery(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=args.goal_id,
+            agent_id=agent_id,
+        )
+        if (
+            recovery is None
+            or recovery.get("binding_kind") != "todo"
+            or recovery.get("binding_id") != todo_id
+            or recovery.get("binding_task_class") != "advancement_task"
+        ):
+            return None
+        turn_instance_id = recovery.get("prior_turn_instance_id")
+        if not isinstance(turn_instance_id, str) or not turn_instance_id:
+            return None
+        readback = read_heartbeat_settlement(
+            runtime_root,
+            goal_id=args.goal_id,
+            agent_id=agent_id,
+            todo_id=todo_id,
+            turn_instance_id=turn_instance_id,
+            registry_path=registry_path,
+        )
+        if (
+            readback is None
+            or readback.completion_event is not None
+            or readback.supersede_event is not None
+            or readback.writeback_run is not None
+            or readback.writeback_event is not None
+            or not active_task_lease_matches_prepared_receipt(
+                runtime_root=runtime_root,
+                goal_id=args.goal_id,
+                todo_id=todo_id,
+                agent_id=agent_id,
+                prepared_lease=readback.prepared_lease,
+            )
+        ):
+            return None
+    except (OSError, RuntimeError, TypeError, ValueError):
+        # Read-only and before any write, as in the execution-preparation read.
+        return None
+    missing = recovery.get("missing_receipts")
+    return turn_instance_id, agent_id, [str(name) for name in missing] if isinstance(missing, list) else []
+
+
 def _completion_settlement_error(
     settlement_readback: QuotaSettlementReadback,
     *,

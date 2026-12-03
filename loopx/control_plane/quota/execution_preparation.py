@@ -328,6 +328,17 @@ def _clamp_admitted_lease_version(
         fields["prepared_lease_version"] = admitted_version
 
 
+def agent_holds_live_hard_lease(
+    *, runtime_root: Path, goal_id: str, todo_id: str, agent_id: str,
+) -> bool:
+    """Whether the agent currently holds the Todo's live hard lease."""
+    snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id)
+    if snapshot is None or snapshot.get("handoff_mode") != "hard_lease":
+        return False
+    current = _project_execution_facts(_execution_facts(snapshot, goal_id, todo_id, agent_id))
+    return current.get("state") == "ready"
+
+
 def active_task_lease_matches_prepared_receipt(
     *,
     runtime_root: Path,

@@ -86,6 +86,7 @@ from .todo_settlement import (
     _completion_settlement_error as _completion_settlement_error,
     _read_todo_turn_settlement as _read_todo_turn_settlement,
     _todo_settlement_plan as _todo_settlement_plan,
+    _unsettled_turn_holding_todo as _unsettled_turn_holding_todo,
     _validated_replan_successor_obligation as _validated_replan_successor_obligation,
     dispatch_todo_complete_post_writeback,
     reconcile_todo_complete_settlement,
@@ -749,6 +750,35 @@ def handle_todo_command(
             elif getattr(args, "completion_identity_key", None):
                 completion_turn_key = str(args.completion_identity_key)
                 completion_identity_source = "lifecycle_reentry"
+            elif args.agent_id and not args.dry_run and (
+                turn_runtime_root := resolve_runtime_root(
+                    load_registry(registry_path), runtime_root_arg
+                )
+            ).is_absolute():
+                # Check only where the `--turn-instance-id` retry it names can
+                # resolve the same runtime; a relative root fails that path.
+                holding = _unsettled_turn_holding_todo(
+                    args,
+                    registry_path=registry_path,
+                    runtime_root=turn_runtime_root,
+                )
+                if holding is not None:
+                    holding_turn, holding_agent, missing_receipts = holding
+                    raise ValueError(
+                        f"Todo {args.todo_id} is held by the prepared lease of Turn "
+                        f"{holding_turn}, which has not closed out (missing "
+                        f"{', '.join(missing_receipts) or 'closeout receipts'}). "
+                        "Completing it without that Turn would release the lease "
+                        "without the completion receipt the Turn's closeout needs. "
+                        "Complete it inside that Turn: rerun with "
+                        f"--agent-id {holding_agent} --turn-instance-id {holding_turn}"
+                        + (
+                            ", without --no-follow-up; once the Turn has settled, rerun "
+                            "that same command with --no-follow-up for its terminal closeout"
+                            if args.no_follow_up
+                            else ""
+                        )
+                    )
             if completion_error is None:
                 complete_operation = partial(
                     complete_goal_todo,
