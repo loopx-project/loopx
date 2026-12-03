@@ -1013,19 +1013,18 @@ def _attach_auxiliary_monitor_settlement_resume(
         cast(Path, runtime_root), goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
         turn_instance_id=turn_instance_id, registry_path=registry_path, goal_ref=goal_ref,
     )
-    if readback is None or readback.identity.value is None:
+    if readback is None or readback.identity.value is None or readback.progress is None:
         raise RuntimeError("auxiliary monitor receipt lost its original settlement readback")
     attach_settlement_progress(
         result, readback, registry_path=registry_path, runtime_root=runtime_root, goal_ref=goal_ref,
     )
-    identity = readback.identity.value
+    identity, progress = readback.identity.value, readback.progress
     prefix = "loopx" + (f" --registry {shlex.quote(str(registry_path))}" if registry_path is not None else "")
     prefix += f" --runtime-root {shlex.quote(str(runtime_root))}"
     scoped_args = "".join(
         f" --available-capability {shlex.quote(capability)}"
         for capability in runtime_capabilities_for_cli_projection(available_capabilities)
     )
-    progress = _as_dict(readback.progress)
     plan = build_turn_scoped_cli_settlement_plan(
         goal_id=identity.goal_id, agent_id=identity.agent_id, todo_id=identity.todo_id,
         turn_instance_id=identity.turn_instance_id, replan_obligation_id=identity.replan_obligation_id,
