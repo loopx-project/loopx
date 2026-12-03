@@ -739,7 +739,10 @@ def test_native_projection_never_layers_host_projection(tmp_path, monkeypatch, n
     def unavailable_directory(**kwargs):
         raise OSError("native directory unavailable")
 
-    def unavailable_reference(*args, **kwargs):
+    attempted_references = []
+
+    def unavailable_reference(path, *args, **kwargs):
+        attempted_references.append(path)
         raise OSError("synthetic reader metadata unavailable")
 
     monkeypatch.setattr(quota_result_delivery, "project_captured_context", competing)
@@ -749,20 +752,29 @@ def test_native_projection_never_layers_host_projection(tmp_path, monkeypatch, n
     elif native_failure == "reader_reference":
         monkeypatch.setattr(quota_context_reader, "write_context_read_reference", unavailable_reference)
     printed = []
+    terminal_failure = native_failure in {"projection", "directory"}
     assert quota._emit_quota_result(original, args, context=None, registry_path=tmp_path / "absent.json",
         heartbeat_turn_id=None, usage_quota_started=0, capture_directory=tmp_path,
-        detail_sections=frozenset(), print_payload=lambda value, *args: printed.append(value)) == (1 if native_failure else 0)
-    if native_failure:
-        assert len(printed) == 1 and printed[0]["ok"] is False
+        detail_sections=frozenset(), print_payload=lambda value, *args: printed.append(value)) == int(terminal_failure)
+    assert len(printed) == 1
+    if terminal_failure:
+        assert printed[0]["ok"] is False
         assert printed[0]["error_code"] == "quota_decision_transport_failed"
         assert printed[0]["heartbeat_receipt"] == original["heartbeat_receipt"]
         saved = tmp_path / "decision.json"
         assert printed[0]["captured_decision"]["path"] == str(saved)
         assert printed[0]["captured_decision"]["sha256"] == sha256(saved.read_bytes()).hexdigest()
     else:
-        assert len(printed) == 1 and "content" not in printed[0]
-        reference = read_context_read_reference(printed[0]["reference_file"])[1]
-        assert json.loads(Path(reference["path"]).read_text()) == {"native_projection": original}
+        view = printed[0]
+        assert view["ok"] and "content" not in view
+        if native_failure == "reader_reference":
+            assert attempted_references == [tmp_path / "delivery.json"]
+            assert "reference_file" not in view
+        else:
+            assert read_context_read_reference(view["reference_file"])[1]["path"] == str(tmp_path / "delivery.json")
+        page = quota_context_reader.read_context_capture(_native_reader_args(view["command"]))
+        assert page["ok"] and page["eof"]
+        assert json.loads(page["content"]) == {"native_projection": original}
     assert json.loads((tmp_path / "decision.json").read_text()) == original
 
 
