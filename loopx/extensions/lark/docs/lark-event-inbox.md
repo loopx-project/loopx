@@ -457,7 +457,10 @@ realtime collection and bounded history sync both compare a provider-typed
 `app` sender with the exact app identity verified for the configured profile.
 An exact self match is counted and skipped; other apps and unresolved
 identities remain visible so an identity lookup failure cannot silently lose a
-message. When the Bot list-messages history path reports provider error `230027`,
+message. On list-messages error `230002`, history catch-up reports
+`group_history_bot_membership_required`. Add the bot for the configured
+collector profile to the route's chat and retry with the same cursor.
+When the Bot list-messages history path reports provider error `230027`,
 LoopX must surface both scopes
 and an official API page bound to the selected App id. The operator enables
 the application scopes and publishes a new App

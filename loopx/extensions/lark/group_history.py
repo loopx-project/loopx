@@ -145,20 +145,38 @@ def _provider_failure(
             payloads.append(json.loads(raw))
         except (json.JSONDecodeError, TypeError):
             continue
+    # lark-cli can include notices alongside the actual API error.
+    api_errors = [
+        payload.get("error", payload)
+        for payload in payloads
+        if isinstance(payload, Mapping) and payload.get("ok") is not True
+    ]
+    membership_required = any(
+        isinstance(error, Mapping) and str(error.get("code")) == "230002"
+        for error in api_errors
+    )
     codes = {str(_find_nested(payload, "code") or "") for payload in payloads}
     error_types = {str(_find_nested(payload, "type") or "") for payload in payloads}
-    if "230027" in codes:
+    if membership_required:
+        status = "group_history_bot_membership_required"
+    elif "230027" in codes:
         status = "group_history_permission_required"
     elif "auth" in error_types or "authentication" in error_types:
         status = "group_history_authorization_required"
     else:
         status = "group_history_provider_failed"
-    return _failed_receipt(
+    receipt = _failed_receipt(
         route_key=route_key,
         status=status,
         external_read_performed=True,
         provider_exit_code=result.returncode,
     )
+    if membership_required:
+        receipt["recommended_action"] = (
+            "Add the bot for the configured collector profile to this route's chat, "
+            "then retry the same history request."
+        )
+    return receipt
 
 
 def _provider_page(payload: object) -> tuple[list[Mapping[str, Any]], bool, str | None]:

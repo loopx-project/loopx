@@ -547,6 +547,11 @@ def _disabled_inbox_projection() -> dict[str, object]:
 
 
 def _render(payload: dict[str, object]) -> str:
+    if payload.get("schema_version") == "lark_group_history_catch_up_v0" and not payload["ok"]:
+        lines = ["# Lark Group History", "", f"- status: {payload['status']}"]
+        if action := payload.get("recommended_action"):
+            lines.append(f"- {action}")
+        return "\n".join(lines) + "\n"
     lines = [
         "# Lark Event Inbox",
         "",
