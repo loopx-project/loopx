@@ -51,19 +51,19 @@ def expression(value: str | bool, context: dict) -> str | bool:
         return value
 
     def evaluate(source: str):
-        source = source.replace("needs.chat-bundle", "needs.chat_bundle")
+        source = " ".join(source.split()).replace("needs.chat-bundle", "needs.chat_bundle")
         return eval(  # noqa: S307 - repository-owned expressions, no builtins.
             re.sub(r"!(?!=)", " not ", source.strip()).replace("&&", " and ").replace("||", " or "),
             {"__builtins__": {}, "format": lambda template, *args: template.format(*args)},
             context,
         )
 
-    match = re.fullmatch(r"\$\{\{(.*?)\}\}", value)
+    match = re.fullmatch(r"\$\{\{(.*?)\}\}", value, flags=re.DOTALL)
     if match:
         return evaluate(match[1])
     if "${{" not in value:
         return evaluate(value)
-    return re.sub(r"\$\{\{(.*?)\}\}", lambda item: str(evaluate(item[1])), value)
+    return re.sub(r"\$\{\{(.*?)\}\}", lambda item: str(evaluate(item[1])), value, flags=re.DOTALL)
 
 
 @pytest.mark.parametrize("name", ["dco", "ark-turn", "release-artifacts", "desktop-release-artifacts", "desktop-updater"])
@@ -102,7 +102,7 @@ def test_main_finishes_active_qualification_and_keeps_only_the_latest_pending_su
     assert concurrency["queue"] == "single"
 
 
-@pytest.mark.parametrize("job_id", ["checks", "pytest", "stage2c-correctness-e2e", "merge-gate"])
+@pytest.mark.parametrize("job_id", ["checks", "pytest", "stage2c-correctness-e2e", "merge-qualification"])
 @pytest.mark.parametrize("name", ["push", "pull_request", "pull_request_target", "schedule", "workflow_dispatch", "merge_group"])
 @pytest.mark.parametrize("cancelled", [False, True])
 @pytest.mark.parametrize("planned", [False, True])
@@ -113,7 +113,7 @@ def test_cancelled_main_aggregates_stop_while_other_event_gates_remain_required(
     # always() also models failed upstream work: these jobs must still run
     # their real rejection commands unless the main push itself is cancelled.
     context.update(always=lambda: True, cancelled=lambda: cancelled)
-    expected = planned if job_id != "merge-gate" else name != "pull_request_target"
+    expected = planned if job_id != "merge-qualification" else name != "pull_request_target"
     if name == "push" and cancelled:
         expected = False
     assert expression(workflow("python-tests")["jobs"][job_id]["if"], context) is expected

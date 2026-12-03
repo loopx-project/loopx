@@ -33,7 +33,13 @@ permissions:
 
 concurrency:
   # A merged PR's closed event uses main as github.ref; keep its original PR lane.
-  group: python-tests-${{ github.event_name }}-${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && format('pr-{0}', github.event.number) || github.ref }}
+  # Only ci:full changes qualification. Other labels have their own pending slot.
+  group: >-
+    python-tests-${{ github.event_name }}-${{
+      (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') &&
+      format('pr-{0}{1}', github.event.number,
+        (github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
+        github.event.label.name != 'ci:full' && '-labels' || '') || github.ref }}
   # Let active main qualification finish; the default single pending slot keeps
   # only its latest successor. PR updates still retire that PR's obsolete head.
   queue: single
@@ -45,7 +51,12 @@ env:
 jobs:
   changes:
     # Closed events cancel the old lane without starting another qualification.
-    if: github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.action != 'closed')
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+        (github.event.action != 'closed' &&
+          ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+            github.event.label.name == 'ci:full')))
     runs-on: ubuntu-latest
     timeout-minutes: 3
     outputs:
@@ -1363,12 +1374,24 @@ jobs:
       - name: Verify the source-bound Dashboard artifact
         run: python scripts/chat_bundle.py verify --source
 
-  merge-gate:
+  merge-qualification:
+    # GitHub treats skipped jobs as successful. Keep both the label check name
+    # and the fallback job ID distinct from the required qualification check.
+    name: >-
+      ${{ github.event_name == 'pull_request' &&
+        (github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
+        github.event.label.name != 'ci:full' && 'PR label update' || 'merge-gate' }}
     permissions:
       contents: read
       actions: read
-    # Open PRs always receive an outcome; closed PRs only cancel their old lane.
-    if: always() && github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.action != 'closed') && (github.event_name != 'push' || !cancelled())
+    # A qualification event always gets a verdict, including when changes fails.
+    if: >-
+      always() && github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+        (github.event.action != 'closed' &&
+          ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+            github.event.label.name == 'ci:full'))) &&
+      (github.event_name != 'push' || !cancelled())
     needs: [changes, checks, pytest, node-minimum-compatibility, stage2c-correctness-e2e, windows-powershell, presentation]
     runs-on: ubuntu-latest
     timeout-minutes: 3
