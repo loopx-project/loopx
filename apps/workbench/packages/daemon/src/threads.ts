@@ -3341,6 +3341,7 @@ export class ThreadManager {
     const queue = this.queues.get(threadId) ?? [];
     const chosen = queue.find((q) => q.id === queuedId);
     if (!chosen) throw new HttpError(404, 'no such waiting message');
+    this.assertExpectedLastTurn(threadId, chosen.expectedLastTurnId);
     delete chosen.error;
     this.setQueue(threadId, [chosen, ...queue.filter((q) => q !== chosen)]);
     const handover = this.autoHandover.view(threadId);
