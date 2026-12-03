@@ -390,6 +390,14 @@ seconds of execution and independent validation. Removing any one pair from the
 six scheduled pairs still leaves 65.490–148.036 additional seconds for planning.
 The registered comparison retains all six pairs and the failed Turn.
 
+Across the five jointly settled pairs, the original usage records also show
+40,040 additional uncached input tokens, 81,024 additional cached input tokens,
+and 3,941 additional output tokens for planning. Removing any one of these five
+pairs leaves all three token differences and the measured time difference
+positive. At common nonnegative rates for the recorded token categories, any
+positive rate yields higher usage-based cost for planning on these pairs.
+Actual billing and shared human effort remain unmeasured.
+
 The original Host events show about 143 more native seconds for the planning
 arm across the six pairs. About 51 seconds accumulated before the first
 visible check, 22 from that check to the first visible pass, and 70 after it.
