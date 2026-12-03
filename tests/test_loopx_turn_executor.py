@@ -547,17 +547,21 @@ def _passing_validator(
     }
 
 
+def _admit_fixture_plan(registry, plan):
+    return FirstPartyHostGoalAdmission.for_plan(
+        registry_path=registry,
+        goal_id="fixture-goal",
+        planned_goal_ref=plan["goal_ref"],
+    )
+
+
 def test_late_host_result_cannot_enter_a_recreated_goal(
     tmp_path: Path,
 ) -> None:
     registry = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
     calls = {"writeback": 0, "spend": 0, "scheduler": 0}
     writeback, spend, scheduler = _callbacks(calls)
     runtime_root = tmp_path / "runtime"
@@ -595,11 +599,7 @@ def test_stale_source_plan_is_rejected_before_host_start(
     registry = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
     _replace_source_goal(registry, INSTANCE_B)
     calls = {"host": 0, "writeback": 0, "spend": 0, "scheduler": 0}
     writeback, spend, scheduler = _callbacks(calls)
@@ -662,11 +662,7 @@ def test_cached_host_result_cannot_resume_after_goal_recreation(
         "completed_phases": [],
         "plan": plan,
     }
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
 
     def write_source_journal() -> None:
         with admission.source_journal_admission(
@@ -1645,6 +1641,20 @@ def test_invalid_host_result_reinvocation_reenters_admission(tmp_path: Path) -> 
     assert calls == {"host": 2, "admit": 3, "writeback": 1, "spend": 1, "scheduler": 1}
 
 
+def _host_execution_args(host, tmp_path, writeback, spend, scheduler):
+    return {
+        "host_runner": host,
+        "project": tmp_path,
+        "runtime_root": tmp_path / "runtime",
+        "goal_id": "fixture-goal",
+        "timeout_seconds": 5,
+        "execute": True,
+        "writeback": writeback,
+        "spend": spend,
+        "scheduler": scheduler,
+    }
+
+
 def test_run_once_bounds_provider_capacity_retries_without_spending_quota(
     tmp_path: Path,
 ) -> None:
@@ -1659,17 +1669,7 @@ def test_run_once_bounds_provider_capacity_retries_without_spending_quota(
             failure_kind="provider_capacity",
         )
 
-    common = {
-        "host_runner": host,
-        "project": tmp_path,
-        "runtime_root": tmp_path / "runtime",
-        "goal_id": "fixture-goal",
-        "timeout_seconds": 5,
-        "execute": True,
-        "writeback": writeback,
-        "spend": spend,
-        "scheduler": scheduler,
-    }
+    common = _host_execution_args(host, tmp_path, writeback, spend, scheduler)
 
     first = run_loopx_turn_once(plan, **common)
     second = run_loopx_turn_once(plan, retry_failed=True, **common)
@@ -1701,17 +1701,7 @@ def test_run_once_never_blindly_retries_output_budget_exhaustion(
             failure_kind="output_budget_exhausted",
         )
 
-    common = {
-        "host_runner": host,
-        "project": tmp_path,
-        "runtime_root": tmp_path / "runtime",
-        "goal_id": "fixture-goal",
-        "timeout_seconds": 5,
-        "execute": True,
-        "writeback": writeback,
-        "spend": spend,
-        "scheduler": scheduler,
-    }
+    common = _host_execution_args(host, tmp_path, writeback, spend, scheduler)
 
     failed = run_loopx_turn_once(plan, **common)
 
@@ -2092,6 +2082,15 @@ def test_provider_can_commit_before_its_journal_checkpoint(
     assert _journal(tmp_path / "runtime")["host_result"]["delivery_outcome"] == saved_outcome
 
 
+def _recreate_after_commit(registry, *, goal_instance_id, operation_id):
+    return RecreateGoalRequest(
+        registry_path=registry,
+        goal_id="fixture-goal",
+        goal_instance_id=goal_instance_id,
+        operation_id=operation_id,
+    )
+
+
 def test_recreation_waits_for_admitted_provider_checkpoint(
     tmp_path: Path,
 ) -> None:
@@ -2099,11 +2098,7 @@ def test_recreation_waits_for_admitted_provider_checkpoint(
     runtime_root = registry.parent
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
     provider_committed = threading.Event()
     allow_provider_return = threading.Event()
     turn_finished = threading.Event()
@@ -2150,9 +2145,8 @@ def test_recreation_waits_for_admitted_provider_checkpoint(
     turn_thread.start()
     assert provider_committed.wait(timeout=5), turn_errors
 
-    request = RecreateGoalRequest(
-        registry_path=registry,
-        goal_id="fixture-goal",
+    request = _recreate_after_commit(
+        registry,
         goal_instance_id=INSTANCE_A,
         operation_id="recreate-after-provider-commit",
     )
@@ -2202,11 +2196,7 @@ def test_source_provider_cannot_change_admitted_effect_ref(
     runtime_root = registry.parent
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
 
     failed = run_loopx_turn_once(
         plan,
@@ -2232,9 +2222,8 @@ def test_source_provider_cannot_change_admitted_effect_ref(
     assert failed["settlement_result"]["failure"]["kind"] == "identity_mismatch"
 
     blocked = recreate_goal_instance(
-        RecreateGoalRequest(
-            registry_path=registry,
-            goal_id="fixture-goal",
+        _recreate_after_commit(
+            registry,
             goal_instance_id=INSTANCE_A,
             operation_id="recreate-after-provider-identity-drift",
         )
@@ -2250,14 +2239,9 @@ def test_recreation_waits_for_scheduler_and_post_settlement(
     runtime_root = registry.parent
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
-    request = RecreateGoalRequest(
-        registry_path=registry,
-        goal_id="fixture-goal",
+    admission = _admit_fixture_plan(registry, plan)
+    request = _recreate_after_commit(
+        registry,
         goal_instance_id=INSTANCE_A,
         operation_id="recreate-during-settlement-tail",
     )
@@ -2318,11 +2302,7 @@ def test_recreation_cannot_publish_before_tail_hold_checkpoint(
     runtime_root = registry.parent
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
     hold_started = threading.Event()
     allow_hold = threading.Event()
     turn_finished = threading.Event()
@@ -2378,12 +2358,7 @@ def test_recreation_cannot_publish_before_tail_hold_checkpoint(
     turn_thread = threading.Thread(target=run_turn)
     turn_thread.start()
     assert hold_started.wait(timeout=5), turn_errors
-    request = RecreateGoalRequest(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        goal_instance_id=INSTANCE_A,
-        operation_id="recreate-before-tail-hold",
-    )
+    request = _recreate_after_commit(registry, goal_instance_id=INSTANCE_A, operation_id="recreate-before-tail-hold")
 
     blocked = recreate_goal_instance(request)
 
@@ -2394,6 +2369,17 @@ def test_recreation_cannot_publish_before_tail_hold_checkpoint(
     turn_thread.join(timeout=5)
     assert turn_errors == []
     assert recreate_goal_instance(request)["ok"] is True
+
+
+def _no_followup_completion():
+    return {
+        "ok": True,
+        "appended": True,
+        "completion": {
+            "todo_id": "todo_fixture0001",
+            "continuation": "no_followup",
+        },
+    }
 
 
 @pytest.mark.parametrize(
@@ -2413,11 +2399,7 @@ def test_final_provider_checkpoint_persists_tail_hold_before_confirmation(
     runtime_root = registry.parent
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
 
     def crash_before_tail_confirmation(
         _self: object,
@@ -2440,14 +2422,7 @@ def test_final_provider_checkpoint_persists_tail_hold_before_confirmation(
                 "todo_id": "todo_fixture0001",
                 "continuation": "no_followup",
             },
-            "terminal_closeout": lambda _result: {
-                "ok": True,
-                "appended": True,
-                "completion": {
-                    "todo_id": "todo_fixture0001",
-                    "continuation": "no_followup",
-                },
-            },
+            "terminal_closeout": lambda _result: _no_followup_completion(),
         }
         if result_kind == "validated_completion"
         else {}
@@ -2482,9 +2457,8 @@ def test_final_provider_checkpoint_persists_tail_hold_before_confirmation(
     assert "effect_attempts" not in journal
 
     blocked = recreate_goal_instance(
-        RecreateGoalRequest(
-            registry_path=registry,
-            goal_id="fixture-goal",
+        _recreate_after_commit(
+            registry,
             goal_instance_id=INSTANCE_A,
             operation_id=f"recreate-after-{tail_step}-checkpoint",
         )
@@ -2512,9 +2486,8 @@ def test_final_provider_checkpoint_persists_tail_hold_before_confirmation(
     journal_path.write_text(json.dumps(journal), encoding="utf-8")
 
     conflicted = recreate_goal_instance(
-        RecreateGoalRequest(
-            registry_path=registry,
-            goal_id="fixture-goal",
+        _recreate_after_commit(
+            registry,
             goal_instance_id=INSTANCE_A,
             operation_id=f"recreate-after-{tail_step}-checkpoint",
         )
@@ -2533,11 +2506,7 @@ def test_recreation_waits_for_tail_recovery(
     runtime_root = registry.parent
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
     calls = {"host": 0, "writeback": 0, "spend": 0, "scheduler": 0}
 
     def host(_request: Mapping[str, object]) -> dict[str, object]:
@@ -2577,9 +2546,8 @@ def test_recreation_waits_for_tail_recovery(
         first = run_loopx_turn_once(plan, scheduler=first_scheduler, **common)
         assert first["status"] == "scheduler_action_required"
 
-    request = RecreateGoalRequest(
-        registry_path=registry,
-        goal_id="fixture-goal",
+    request = _recreate_after_commit(
+        registry,
         goal_instance_id=INSTANCE_A,
         operation_id=f"recreate-after-tail-{first_scheduler_result}",
     )
@@ -2615,11 +2583,7 @@ def test_recreation_reconciles_crashed_source_provider_without_reexecution(
     runtime_root = registry.parent
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
     calls = {"writeback": 0, "spend": 0, "scheduler": 0}
     provider_records: dict[str, dict[str, object]] = {}
 
@@ -2667,9 +2631,8 @@ def test_recreation_reconciles_crashed_source_provider_without_reexecution(
         )
     monkeypatch.setattr(turn_executor, "_write_journal", write_journal)
 
-    request = RecreateGoalRequest(
-        registry_path=registry,
-        goal_id="fixture-goal",
+    request = _recreate_after_commit(
+        registry,
         goal_instance_id=INSTANCE_A,
         operation_id=f"recreate-after-{readback_kind}-readback",
     )
@@ -2751,11 +2714,7 @@ def test_recreation_repairs_partial_source_effect_admission(
     runtime_root = registry.parent
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
     calls = {"writeback": 0}
     write_journal = turn_executor._write_journal
     remove_admission = source_session_turn_effects._remove_admission
@@ -2821,12 +2780,7 @@ def test_recreation_repairs_partial_source_effect_admission(
         remove_admission,
     )
     recreated = recreate_goal_instance(
-        RecreateGoalRequest(
-            registry_path=registry,
-            goal_id="fixture-goal",
-            goal_instance_id=INSTANCE_A,
-            operation_id=f"recreate-after-{failure_point}",
-        )
+        _recreate_after_commit(registry, goal_instance_id=INSTANCE_A, operation_id=f"recreate-after-{failure_point}")
     )
 
     assert calls["writeback"] == provider_calls
@@ -2840,12 +2794,7 @@ def test_recreation_replay_repairs_gate_after_registry_publication(
 ) -> None:
     registry = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry, INSTANCE_A)
-    request = RecreateGoalRequest(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        goal_instance_id=INSTANCE_A,
-        operation_id="recreate-before-gate-reopen",
-    )
+    request = _recreate_after_commit(registry, goal_instance_id=INSTANCE_A, operation_id="recreate-before-gate-reopen")
     write_sidecar = source_session_turn_effects.write_journal
     failed_once = False
 
@@ -2883,21 +2832,11 @@ def test_historical_recreation_replay_preserves_later_goal_gate(
 ) -> None:
     registry = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry, INSTANCE_A)
-    first_request = RecreateGoalRequest(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        goal_instance_id=INSTANCE_A,
-        operation_id="recreate-a-to-b",
-    )
+    first_request = _recreate_after_commit(registry, goal_instance_id=INSTANCE_A, operation_id="recreate-a-to-b")
     first = recreate_goal_instance(first_request)
     instance_b = str(first["goal_ref"]["goal_instance_id"])
     second = recreate_goal_instance(
-        RecreateGoalRequest(
-            registry_path=registry,
-            goal_id="fixture-goal",
-            goal_instance_id=instance_b,
-            operation_id="recreate-b-to-c",
-        )
+        _recreate_after_commit(registry, goal_instance_id=instance_b, operation_id="recreate-b-to-c")
     )
     instance_c = str(second["goal_ref"]["goal_instance_id"])
 
@@ -2954,6 +2893,17 @@ def test_run_once_legacy_plan_without_settlement_plan_is_upgraded(
     assert calls == {"writeback": 1, "spend": 1, "scheduler": 1}
 
 
+def _active_goal_completion():
+    return {
+        "ok": True,
+        "appended": True,
+        "completion": {
+            "todo_id": "todo_fixture0001",
+            "continuation": "active_goal",
+        },
+    }
+
+
 def test_adaptive_completion_upgrades_legacy_plan_with_primary_todo_identity(
     tmp_path: Path,
 ) -> None:
@@ -2965,14 +2915,7 @@ def test_adaptive_completion_upgrades_legacy_plan_with_primary_todo_identity(
 
     def completion_writeback(_result: dict[str, object]) -> dict[str, object]:
         calls["completion"] += 1
-        return {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "active_goal",
-            },
-        }
+        return _active_goal_completion()
 
     committed = run_loopx_turn_once(
         plan,
@@ -2992,14 +2935,7 @@ def test_adaptive_completion_upgrades_legacy_plan_with_primary_todo_identity(
             "todo_id": "todo_fixture0001",
             "continuation": "active_goal",
         },
-        terminal_closeout=lambda _result: {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "no_followup",
-            },
-        },
+        terminal_closeout=lambda _result: _no_followup_completion(),
         spend=lambda: (
             calls.__setitem__("spend", calls["spend"] + 1)
             or {"ok": True, "appended": True}
@@ -3071,14 +3007,7 @@ def test_validated_completion_commits_once_with_lifecycle_outcome(
 
     def completion_writeback(_result: dict[str, object]) -> dict[str, object]:
         calls["completion"] += 1
-        return {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "active_goal",
-            },
-        }
+        return _active_goal_completion()
 
     kwargs = {
         "host_argv": _host_argv(result_path, tmp_path / "host-count"),
@@ -3094,14 +3023,7 @@ def test_validated_completion_commits_once_with_lifecycle_outcome(
             "todo_id": "todo_fixture0001",
             "continuation": "active_goal",
         },
-        "terminal_closeout": lambda _result: {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "no_followup",
-            },
-        },
+        "terminal_closeout": lambda _result: _no_followup_completion(),
         "spend": spend,
         "scheduler": scheduler,
     }
@@ -3150,14 +3072,7 @@ def test_invalid_completion_outcome_fails_closed_without_spending(
             "todo_id": "todo_other",
             "continuation": "active_goal",
         },
-        terminal_closeout=lambda _result: {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "no_followup",
-            },
-        },
+        terminal_closeout=lambda _result: _no_followup_completion(),
         spend=lambda: (
             calls.__setitem__("spend", calls["spend"] + 1)
             or {
@@ -3209,14 +3124,7 @@ def test_terminal_closeout_runs_only_after_matching_spend_receipt(
         spend=lambda: events.append("spend") or {"ok": True, "appended": True},
         terminal_closeout=lambda _result: (
             events.append("terminal_closeout")
-            or {
-                "ok": True,
-                "appended": True,
-                "completion": {
-                    "todo_id": "todo_fixture0001",
-                    "continuation": "no_followup",
-                },
-            }
+            or _no_followup_completion()
         ),
         scheduler=lambda _spend: (
             events.append("scheduler") or {"completed": True, "acknowledged": True}
@@ -3258,14 +3166,7 @@ def test_terminal_closeout_lost_receipt_retries_without_repeating_effects(
                 "appended": False,
                 "reason": "terminal closeout receipt was interrupted",
             }
-        return {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "no_followup",
-            },
-        }
+        return _no_followup_completion()
 
     common = {
         "host_runner": lambda _request: _host_result(
@@ -3324,14 +3225,7 @@ def test_validated_completion_recovers_after_writeback_without_repeating_complet
 
     def completion_writeback(_result: dict[str, object]) -> dict[str, object]:
         calls["completion"] += 1
-        return {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "active_goal",
-            },
-        }
+        return _active_goal_completion()
 
     def interrupted_spend() -> dict[str, object]:
         calls["spend"] += 1
@@ -3362,14 +3256,7 @@ def test_validated_completion_recovers_after_writeback_without_repeating_complet
             "todo_id": "todo_fixture0001",
             "continuation": "active_goal",
         },
-        "terminal_closeout": lambda _result: {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "no_followup",
-            },
-        },
+        "terminal_closeout": lambda _result: _no_followup_completion(),
         "scheduler": scheduler,
     }
     with pytest.raises(SystemExit):
@@ -3575,17 +3462,7 @@ def test_run_once_recovers_saved_host_result_from_validation_without_host_retry(
         calls["validation"] += 1
         raise SystemExit(9)
 
-    common = {
-        "host_runner": host,
-        "project": tmp_path,
-        "runtime_root": tmp_path / "runtime",
-        "goal_id": "fixture-goal",
-        "timeout_seconds": 5,
-        "execute": True,
-        "writeback": writeback,
-        "spend": spend,
-        "scheduler": scheduler,
-    }
+    common = _host_execution_args(host, tmp_path, writeback, spend, scheduler)
     with pytest.raises(SystemExit):
         run_loopx_turn_once(
             plan,
@@ -4087,17 +3964,7 @@ def test_run_once_retries_task_validation_without_reinvoking_host(
             "recovery_kind": "replan_required",
         }
 
-    common = {
-        "host_runner": host,
-        "project": tmp_path,
-        "runtime_root": tmp_path / "runtime",
-        "goal_id": "fixture-goal",
-        "timeout_seconds": 5,
-        "execute": True,
-        "writeback": writeback,
-        "spend": spend,
-        "scheduler": scheduler,
-    }
+    common = _host_execution_args(host, tmp_path, writeback, spend, scheduler)
     failed = run_loopx_turn_once(plan, task_validator=reject, **common)
     recovered = run_loopx_turn_once(
         plan,

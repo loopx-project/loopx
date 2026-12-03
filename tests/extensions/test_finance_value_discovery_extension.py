@@ -354,6 +354,19 @@ def _research_dashboard_input() -> dict[str, object]:
     }
 
 
+def _write_provider_manifest(provider, tmp_path):
+    provider.chmod(0o755)
+    manifest = tmp_path / "extension.toml"
+    manifest.write_text(
+        MANIFEST.read_text(encoding="utf-8").replace(
+            'entrypoint = "loopx-finance-value-discovery"',
+            f"entrypoint = {json.dumps(str(provider))}",
+        ),
+        encoding="utf-8",
+    )
+    return manifest
+
+
 def _installed_manifest(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -381,15 +394,7 @@ def _installed_manifest(
         "raise SystemExit(main())\n",
         encoding="utf-8",
     )
-    provider.chmod(0o755)
-    manifest = tmp_path / "extension.toml"
-    manifest.write_text(
-        MANIFEST.read_text(encoding="utf-8").replace(
-            'entrypoint = "loopx-finance-value-discovery"',
-            f"entrypoint = {json.dumps(str(provider))}",
-        ),
-        encoding="utf-8",
-    )
+    manifest = _write_provider_manifest(provider, tmp_path)
     existing = os.environ.get("PYTHONPATH")
     monkeypatch.setenv(
         "PYTHONPATH",
@@ -917,15 +922,7 @@ json.dump({invalid_packet!r}, sys.stdout)
 """,
         encoding="utf-8",
     )
-    provider.chmod(0o755)
-    manifest = tmp_path / "extension.toml"
-    manifest.write_text(
-        MANIFEST.read_text(encoding="utf-8").replace(
-            'entrypoint = "loopx-finance-value-discovery"',
-            f"entrypoint = {json.dumps(str(provider))}",
-        ),
-        encoding="utf-8",
-    )
+    manifest = _write_provider_manifest(provider, tmp_path)
     monkeypatch.delenv("PYTHONPATH", raising=False)
     monkeypatch.syspath_prepend(str(EXTENSION_SRC))
     sys.modules.pop("loopx_finance_value_discovery.presentation_view", None)
@@ -989,15 +986,7 @@ json.dump({packet!r}, sys.stdout)
 """,
         encoding="utf-8",
     )
-    provider.chmod(0o755)
-    manifest = tmp_path / "extension.toml"
-    manifest.write_text(
-        MANIFEST.read_text(encoding="utf-8").replace(
-            'entrypoint = "loopx-finance-value-discovery"',
-            f"entrypoint = {json.dumps(str(provider))}",
-        ),
-        encoding="utf-8",
-    )
+    manifest = _write_provider_manifest(provider, tmp_path)
     monkeypatch.delenv("PYTHONPATH", raising=False)
     state_file = default_extension_state_file(tmp_path / "runtime")
     install_extension(manifest, state_file=state_file, execute=True)
@@ -1227,7 +1216,7 @@ def test_declared_minimum_core_without_presentation_api_can_import_and_doctor(
     )
 
 
-def test_dashboard_requires_only_public_presentation_api(
+def test_renderers_require_only_public_presentation_api(
     tmp_path: Path,
 ) -> None:
     """A Core with the public resolver need not preserve Core-private helpers."""
@@ -1245,13 +1234,15 @@ def test_dashboard_requires_only_public_presentation_api(
         (str(EXTENSION_SRC), str(core_package.parents[1]))
     )
 
-    dashboard_import = subprocess.run(
+    presentation_import = subprocess.run(
         [
             sys.executable,
             "-S",
             "-c",
             "from loopx_finance_value_discovery.dashboard import "
-            "build_finance_research_dashboard_packet",
+            "build_finance_research_dashboard_packet\n"
+            "from loopx_finance_value_discovery.lark_projection import "
+            "build_decision_research_lark_card",
         ],
         cwd=tmp_path,
         env=environment,
@@ -1259,7 +1250,7 @@ def test_dashboard_requires_only_public_presentation_api(
         text=True,
         check=False,
     )
-    assert dashboard_import.returncode == 0, dashboard_import.stderr
+    assert presentation_import.returncode == 0, presentation_import.stderr
 
 
 def test_provider_doctor_is_side_effect_free() -> None:

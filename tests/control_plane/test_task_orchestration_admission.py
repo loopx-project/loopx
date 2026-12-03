@@ -258,6 +258,14 @@ def test_admission_serializes_overlapping_write_scopes() -> None:
     assert contract["blocked_lanes"] == []
 
 
+def _multi_agent_policy(*, max_children):
+    return {
+        "mode": "multi_subagent",
+        "spawn_allowed": True,
+        "max_children": max_children,
+    }
+
+
 def _scope_contract(
     items: list[dict[str, Any]],
     *,
@@ -268,11 +276,7 @@ def _scope_contract(
         fallback_work_lane_contract={"lane": "advancement_task"},
         goal_boundary={
             "write_scope": goal_write_scope,
-            "orchestration": {
-                "mode": "multi_subagent",
-                "spawn_allowed": True,
-                "max_children": 2,
-            },
+            "orchestration": _multi_agent_policy(max_children=2),
         },
         agent_identity={
             "agent_id": AGENT_ID,
@@ -366,11 +370,7 @@ def test_admission_serializes_implicit_and_explicit_goal_repository_scopes() -> 
         goal_boundary={
             "task_repository": "git:github.com/owner/loopx",
             "write_scope": ["loopx/**", "tests/**"],
-            "orchestration": {
-                "mode": "multi_subagent",
-                "spawn_allowed": True,
-                "max_children": 2,
-            },
+            "orchestration": _multi_agent_policy(max_children=2),
         },
         agent_identity={
             "agent_id": AGENT_ID,
@@ -415,11 +415,7 @@ def test_admission_fails_closed_when_write_scope_is_not_goal_authorized() -> Non
     contract, _work_lane = apply_task_orchestration_contract(
         fallback_work_lane_contract={"lane": "advancement_task"},
         goal_boundary={
-            "orchestration": {
-                "mode": "multi_subagent",
-                "spawn_allowed": True,
-                "max_children": 2,
-            }
+            "orchestration": _multi_agent_policy(max_children=2)
         },
         agent_identity={
             "agent_id": AGENT_ID,
@@ -459,6 +455,14 @@ def test_admission_blocks_excluded_coordinator_and_open_agent_dependency() -> No
     assert blocked["todo_dependent"] == ["dependency_not_ready"]
 
 
+def _blocked_child(*, todo_id, reason_codes):
+    return {
+        "todo_id": todo_id,
+        "task_domain": "code",
+        "reason_codes": reason_codes,
+    }
+
+
 def test_admission_uses_untruncated_todo_and_user_blocker_authority() -> None:
     primary = _todo("todo_primary")
     blocked_child = _todo("todo_blocked_child")
@@ -469,11 +473,7 @@ def test_admission_uses_untruncated_todo_and_user_blocker_authority() -> None:
         fallback_work_lane_contract={"lane": "advancement_task"},
         goal_boundary={
             "write_scope": ["loopx/**"],
-            "orchestration": {
-                "mode": "multi_subagent",
-                "spawn_allowed": True,
-                "max_children": 2,
-            },
+            "orchestration": _multi_agent_policy(max_children=2),
         },
         agent_identity={
             "agent_id": AGENT_ID,
@@ -504,11 +504,7 @@ def test_admission_uses_untruncated_todo_and_user_blocker_authority() -> None:
         "todo_independent_child"
     ]
     assert contract["blocked_lanes"] == [
-        {
-            "todo_id": "todo_blocked_child",
-            "task_domain": "code",
-            "reason_codes": ["dependency_not_ready"],
-        }
+        _blocked_child(todo_id="todo_blocked_child", reason_codes=["dependency_not_ready"])
     ]
 
 
@@ -525,11 +521,7 @@ def test_admission_reports_ready_lanes_deferred_by_capacity() -> None:
         fallback_work_lane_contract={"lane": "advancement_task"},
         goal_boundary={
             "write_scope": ["loopx/**"],
-            "orchestration": {
-                "mode": "multi_subagent",
-                "spawn_allowed": True,
-                "max_children": 1,
-            },
+            "orchestration": _multi_agent_policy(max_children=1),
         },
         agent_identity={
             "agent_id": AGENT_ID,
@@ -545,11 +537,7 @@ def test_admission_reports_ready_lanes_deferred_by_capacity() -> None:
         "todo_child_one"
     ]
     assert contract["blocked_lanes"] == [
-        {
-            "todo_id": "todo_child_two",
-            "task_domain": "code",
-            "reason_codes": ["capacity_deferred"],
-        }
+        _blocked_child(todo_id="todo_child_two", reason_codes=["capacity_deferred"])
     ]
 
 
@@ -568,11 +556,7 @@ def test_registered_peer_bundle_does_not_auto_elect_coordinator() -> None:
             fallback_work_lane_contract={"lane": "advancement_task"},
             goal_boundary={
                 "write_scope": ["loopx/**"],
-                "orchestration": {
-                    "mode": "multi_subagent",
-                    "spawn_allowed": True,
-                    "max_children": 2,
-                },
+                "orchestration": _multi_agent_policy(max_children=2),
             },
             agent_identity={
                 "agent_id": agent_id,
@@ -724,11 +708,7 @@ def test_claimed_primary_agent_coordinates_unclaimed_child_work() -> None:
             fallback_work_lane_contract={"lane": "advancement_task"},
             goal_boundary={
                 "write_scope": ["loopx/**"],
-                "orchestration": {
-                    "mode": "multi_subagent",
-                    "spawn_allowed": True,
-                    "max_children": 1,
-                },
+                "orchestration": _multi_agent_policy(max_children=1),
             },
             agent_identity={
                 "agent_id": agent_id,
@@ -761,11 +741,7 @@ def test_admission_rejects_explicit_repository_without_goal_authority() -> None:
     contract, _work_lane = apply_task_orchestration_contract(
         fallback_work_lane_contract={"lane": "advancement_task"},
         goal_boundary={
-            "orchestration": {
-                "mode": "multi_subagent",
-                "spawn_allowed": True,
-                "max_children": 1,
-            },
+            "orchestration": _multi_agent_policy(max_children=1),
         },
         agent_identity={
             "agent_id": AGENT_ID,
@@ -798,11 +774,7 @@ def test_admission_accepts_only_goal_repository_identity() -> None:
         fallback_work_lane_contract={"lane": "advancement_task"},
         goal_boundary={
             "task_repository": "git:github.com/owner/loopx",
-            "orchestration": {
-                "mode": "multi_subagent",
-                "spawn_allowed": True,
-                "max_children": 2,
-            },
+            "orchestration": _multi_agent_policy(max_children=2),
         },
         agent_identity={
             "agent_id": AGENT_ID,
@@ -818,11 +790,7 @@ def test_admission_accepts_only_goal_repository_identity() -> None:
         "todo_same_repo"
     ]
     assert contract["blocked_lanes"] == [
-        {
-            "todo_id": "todo_other_repo",
-            "task_domain": "code",
-            "reason_codes": ["task_repository_not_allowed"],
-        }
+        _blocked_child(todo_id="todo_other_repo", reason_codes=["task_repository_not_allowed"])
     ]
 
 
@@ -839,11 +807,7 @@ def test_admission_requires_scope_for_mutating_child_work() -> None:
         fallback_work_lane_contract={"lane": "advancement_task"},
         goal_boundary={
             "write_scope": ["loopx/**"],
-            "orchestration": {
-                "mode": "multi_subagent",
-                "spawn_allowed": True,
-                "max_children": 2,
-            },
+            "orchestration": _multi_agent_policy(max_children=2),
         },
         agent_identity={
             "agent_id": AGENT_ID,
@@ -859,11 +823,7 @@ def test_admission_requires_scope_for_mutating_child_work() -> None:
         "todo_read_only"
     ]
     assert contract["blocked_lanes"] == [
-        {
-            "todo_id": "todo_mutating",
-            "task_domain": "code",
-            "reason_codes": ["write_scope_missing"],
-        }
+        _blocked_child(todo_id="todo_mutating", reason_codes=["write_scope_missing"])
     ]
 
 
@@ -886,11 +846,7 @@ def test_admission_requires_scope_for_unknown_child_action() -> None:
         "todo_review"
     ]
     assert contract["blocked_lanes"] == [
-        {
-            "todo_id": "todo_unknown",
-            "task_domain": "code",
-            "reason_codes": ["write_scope_missing"],
-        }
+        _blocked_child(todo_id="todo_unknown", reason_codes=["write_scope_missing"])
     ]
 
 

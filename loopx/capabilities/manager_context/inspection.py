@@ -874,7 +874,7 @@ class ManagerInspection:
 
     def _portfolio(self, ids, goal_id, include_stopped, offset, limit):
         from ...control_plane.goals.activation import goal_activation_state
-        from ...chat_manager_context import manager_turn_context
+        from ...chat.manager_context import manager_turn_context
         try:
             inventory_bytes = self.registry_path.read_bytes()
             inventory = self._registered_goals()
@@ -959,7 +959,7 @@ class ManagerInspection:
             }
         if not self.scope_valid():
             return {"ok": False, "error": "authorization_changed"}
-        if not self.owner_scope or self.context.get("scope") == "owner_goal":
+        if not self.owner_scope or self.context.get("scope") not in {"owner_global", "owner_portfolio"}:
             return {"ok": False, "error": "workbench_sessions_require_private_owner_scope"}
         from .workbench_ledger import call_workbench_steward_rpc
 

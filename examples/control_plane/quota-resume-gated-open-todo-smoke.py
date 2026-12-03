@@ -41,6 +41,17 @@ APP_SCHEDULER_CONTEXT = scheduler_execution_context_for_runtime_profile(
 )
 
 
+def _fallback_shell_todo():
+    return quota_todo_item(
+        todo_id=FALLBACK_TODO_ID,
+        index=3,
+        priority="P1",
+        text=FALLBACK_ACTION,
+        claimed_by=AGENT_ID,
+        required_capabilities=["shell"],
+    )
+
+
 def build_agent_todos(*, prerequisite_status: str) -> dict:
     agent_todos = quota_todo_summary(
         [
@@ -60,14 +71,7 @@ def build_agent_todos(*, prerequisite_status: str) -> dict:
                 required_capabilities=["shell"],
                 resume_when=f"todo_done:{BLOCKING_TODO_ID}",
             ),
-            quota_todo_item(
-                todo_id=FALLBACK_TODO_ID,
-                index=3,
-                priority="P1",
-                text=FALLBACK_ACTION,
-                claimed_by=AGENT_ID,
-                required_capabilities=["shell"],
-            ),
+            _fallback_shell_todo(),
         ],
         role="agent",
     )
@@ -175,14 +179,7 @@ def assert_monitor_generation_resumes_without_boolean_or_replay_drift() -> None:
                     resume_when=f"monitor_changed:{MATERIAL_MONITOR_ID}",
                     resume_monitor_generation=4,
                 ),
-                quota_todo_item(
-                    todo_id=FALLBACK_TODO_ID,
-                    index=3,
-                    priority="P1",
-                    text=FALLBACK_ACTION,
-                    claimed_by=AGENT_ID,
-                    required_capabilities=["shell"],
-                ),
+                _fallback_shell_todo(),
             ],
             role="agent",
         )
@@ -247,14 +244,7 @@ def assert_scoped_monitor_generation_ignores_unrelated_case_changes() -> None:
                     resume_when=f"monitor_changed:{MATERIAL_MONITOR_ID}@{scope}",
                     resume_monitor_generation=4,
                 ),
-                quota_todo_item(
-                    todo_id=FALLBACK_TODO_ID,
-                    index=3,
-                    priority="P1",
-                    text=FALLBACK_ACTION,
-                    claimed_by=AGENT_ID,
-                    required_capabilities=["shell"],
-                ),
+                _fallback_shell_todo(),
             ],
             role="agent",
         )
@@ -307,14 +297,7 @@ def assert_ready_deferred_p0_preempts_open_p1_for_successor_replan() -> None:
                 claimed_by=AGENT_ID,
                 resume_when=f"todo_done:{BLOCKING_TODO_ID}",
             ),
-            quota_todo_item(
-                todo_id=FALLBACK_TODO_ID,
-                index=3,
-                priority="P1",
-                text=FALLBACK_ACTION,
-                claimed_by=AGENT_ID,
-                required_capabilities=["shell"],
-            ),
+            _fallback_shell_todo(),
         ],
         role="agent",
     )

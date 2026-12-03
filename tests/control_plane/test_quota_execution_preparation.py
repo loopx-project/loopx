@@ -18,6 +18,7 @@ from loopx.control_plane.runtime.time import now_utc, utc_isoformat
 from loopx.control_plane.testing.canary_harness import write_fixture_registry, run_json_cli_result
 from loopx.control_plane.quota.execution_preparation import (
     RefreshTaskLeaseUnavailable,
+    active_task_lease_matches_prepared_receipt,
     apply_selected_todo_execution_preparation,
     guard_first_writeback_execution,
     prepared_lease_receipt_fields,
@@ -1022,6 +1023,20 @@ raise SystemExit(main(projection[projection.index("--registry"):]))
     assert _spend_run_count(runtime, goal_id=GOAL) == 0
 
 
+def _check_ssh_goal_quota(turn, tmp_path):
+    return run_json_cli_result(
+        "quota", "should-run",
+        "--runtime-profile", "codex_app_ssh_goal",
+        "--context-delivery", "off",
+        "--goal-id", GOAL,
+        "--agent-id", AGENT,
+        "--turn-instance-id", turn,
+        "--todo-id", TODO,
+        registry_path=tmp_path / "registry.json",
+        runtime_root=tmp_path / "runtime",
+    )
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("multiple_candidates", [False, True])
 def test_projected_claim_prepares_the_same_receipt_bound_turn(
@@ -1046,17 +1061,7 @@ def test_projected_claim_prepares_the_same_receipt_bound_turn(
     turn = unbound["heartbeat_receipt"]["turn_instance_id"]
     if multiple_candidates:
         assert unbound["interaction_contract"]["cli_channel"]["selection_required"] is True
-    guard_code, before = run_json_cli_result(
-        "quota", "should-run",
-        "--runtime-profile", "codex_app_ssh_goal",
-        "--context-delivery", "off",
-        "--goal-id", GOAL,
-        "--agent-id", AGENT,
-        "--turn-instance-id", turn,
-        "--todo-id", TODO,
-        registry_path=tmp_path / "registry.json",
-        runtime_root=tmp_path / "runtime",
-    )
+    guard_code, before = _check_ssh_goal_quota(turn, tmp_path)
     assert guard_code == 0, json.dumps(before, ensure_ascii=False, indent=2)
     assert before["execution_preparation"]["state"] == "claim_required"
     assert before["heartbeat_receipt"]["turn_instance_id"] == turn
@@ -1133,17 +1138,7 @@ def test_projected_claim_prepares_the_same_receipt_bound_turn(
     )
     assert claim_code == 0, json.dumps(claim, ensure_ascii=False, indent=2)
 
-    guard_code, after = run_json_cli_result(
-        "quota", "should-run",
-        "--runtime-profile", "codex_app_ssh_goal",
-        "--context-delivery", "off",
-        "--goal-id", GOAL,
-        "--agent-id", AGENT,
-        "--turn-instance-id", turn,
-        "--todo-id", TODO,
-        registry_path=tmp_path / "registry.json",
-        runtime_root=tmp_path / "runtime",
-    )
+    guard_code, after = _check_ssh_goal_quota(turn, tmp_path)
     assert guard_code == 0, json.dumps(after, ensure_ascii=False, indent=2)
     assert after["heartbeat_receipt"]["turn_instance_id"] == turn
     assert after["selected_todo"]["todo_id"] == TODO
@@ -1259,17 +1254,7 @@ def test_codex_lifecycle_hook_uses_captured_authority_from_another_project(
     )
     assert child.returncode == 0, child.stderr
     assert json.loads(child.stdout) == {}
-    child_guard_code, child_guard = run_json_cli_result(
-        "quota", "should-run",
-        "--runtime-profile", "codex_app_ssh_goal",
-        "--context-delivery", "off",
-        "--goal-id", GOAL,
-        "--agent-id", AGENT,
-        "--turn-instance-id", turn,
-        "--todo-id", TODO,
-        registry_path=tmp_path / "registry.json",
-        runtime_root=tmp_path / "runtime",
-    )
+    child_guard_code, child_guard = _check_ssh_goal_quota(turn, tmp_path)
     assert child_guard_code == 0
     assert child_guard["execution_preparation"]["state"] == "claim_required"
 
@@ -1289,17 +1274,7 @@ def test_codex_lifecycle_hook_uses_captured_authority_from_another_project(
     assert '"state":"ready"' in additional
     assert turn in additional
 
-    guard_code, after = run_json_cli_result(
-        "quota", "should-run",
-        "--runtime-profile", "codex_app_ssh_goal",
-        "--context-delivery", "off",
-        "--goal-id", GOAL,
-        "--agent-id", AGENT,
-        "--turn-instance-id", turn,
-        "--todo-id", TODO,
-        registry_path=tmp_path / "registry.json",
-        runtime_root=tmp_path / "runtime",
-    )
+    guard_code, after = _check_ssh_goal_quota(turn, tmp_path)
     assert guard_code == 0
     assert after["execution_preparation"]["state"] == "ready"
 
@@ -1489,6 +1464,12 @@ def test_same_generation_lease_renewal_admits_open_todo_writeback_and_rejects_mi
     settlement = make_settlement(prepared_lease=prepared, prepared_lease_required=True)
     stale_proof = {"idempotency_key": f"{AGENT}-execution", "expected_version": 1}
     renewed_proof = {"idempotency_key": f"{AGENT}-execution", "expected_version": 3}
+    validator_lease = dict(
+        runtime_root=tmp_path / "runtime", goal_id=GOAL, todo_id=TODO,
+        agent_id=AGENT, prepared_lease=prepared,
+    )
+    assert active_task_lease_matches_prepared_receipt(**validator_lease, allow_same_generation_lease_renewal=True)
+    assert not active_task_lease_matches_prepared_receipt(**validator_lease, allow_same_generation_lease_renewal=False)
 
     assert run_guard(
         requested_proof=stale_proof,

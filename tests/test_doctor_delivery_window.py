@@ -373,6 +373,19 @@ def test_a_manual_retelling_of_the_envelope_is_not_a_scheduled_delivery(
     assert "delivery_evidence_at" not in lane
 
 
+def _completed_turn_proof(tmp_path, old, recent, envelope):
+    return _proof(
+        tmp_path,
+        [
+            _event(_ts(old), "task_complete"),
+            _task_started(_ts(recent)),
+            _user_message(_ts(recent), envelope),
+            _event(_ts(recent + timedelta(seconds=30)), "task_complete"),
+        ],
+        now=recent + timedelta(minutes=1),
+    )
+
+
 def test_a_heartbeat_turn_carrying_another_automations_envelope_is_unverified(
     tmp_path: Path,
 ) -> None:
@@ -386,16 +399,7 @@ def test_a_heartbeat_turn_carrying_another_automations_envelope_is_unverified(
         "<automation_id>nightly</automation_id>",
         "<automation_id>sidecar</automation_id>",
     )
-    _home, diagnosis = _proof(
-        tmp_path,
-        [
-            _event(_ts(old), "task_complete"),
-            _task_started(_ts(recent)),
-            _user_message(_ts(recent), envelope),
-            _event(_ts(recent + timedelta(seconds=30)), "task_complete"),
-        ],
-        now=recent + timedelta(minutes=1),
-    )
+    _home, diagnosis = _completed_turn_proof(tmp_path, old, recent, envelope)
 
     [lane] = diagnosis["lanes"]
     assert lane["window_state"] == "unknown"
@@ -458,16 +462,7 @@ def test_an_envelope_without_an_automation_id_falls_back_to_the_body(
     envelope = _heartbeat_envelope(
         _automation_prompt("release-work", "operations")
     ).replace("  <automation_id>nightly</automation_id>\n", "")
-    _home, diagnosis = _proof(
-        tmp_path,
-        [
-            _event(_ts(old), "task_complete"),
-            _task_started(_ts(recent)),
-            _user_message(_ts(recent), envelope),
-            _event(_ts(recent + timedelta(seconds=30)), "task_complete"),
-        ],
-        now=recent + timedelta(minutes=1),
-    )
+    _home, diagnosis = _completed_turn_proof(tmp_path, old, recent, envelope)
 
     assert diagnosis["status"] == "fresh"
     assert diagnosis["lanes"][0]["window_state"] == "fresh"
@@ -483,16 +478,7 @@ def test_an_envelope_with_an_unreadable_automation_id_is_unverified(
     envelope = _heartbeat_envelope(
         _automation_prompt("release-work", "operations")
     ).replace("<automation_id>nightly</automation_id>", "<automation_id> </automation_id>")
-    _home, diagnosis = _proof(
-        tmp_path,
-        [
-            _event(_ts(old), "task_complete"),
-            _task_started(_ts(recent)),
-            _user_message(_ts(recent), envelope),
-            _event(_ts(recent + timedelta(seconds=30)), "task_complete"),
-        ],
-        now=recent + timedelta(minutes=1),
-    )
+    _home, diagnosis = _completed_turn_proof(tmp_path, old, recent, envelope)
 
     [lane] = diagnosis["lanes"]
     assert lane["window_state"] == "unknown"

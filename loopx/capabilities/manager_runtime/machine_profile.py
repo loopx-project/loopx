@@ -153,8 +153,10 @@ def load_effective_manager_runtime_profile(
     Other external audiences always remain restricted.
     """
 
+    from ...chat_manager import manager_conversation_scope
     from ..machine_configuration.store import read_stored_machine_configuration
 
+    scope = manager_conversation_scope(channel_id=channel_id)
     try:
         # Each namespace owns its runtime effect. A malformed sibling can make
         # whole-document editing unavailable, but it must not silently rewrite
@@ -163,6 +165,7 @@ def load_effective_manager_runtime_profile(
         effective = {
             **effective_manager_runtime_profile(configuration),
             "status": "ready",
+            "conversation_scope": scope,
         }
         if (
             channel_id != "manager"
@@ -177,6 +180,7 @@ def load_effective_manager_runtime_profile(
                 ),
                 "status": "external_audience_restricted",
                 "configured_runtime_profile": TRUSTED_OWNER_PROFILE,
+                "conversation_scope": scope,
             }
         return effective
     except (OSError, TypeError, ValueError):
@@ -188,6 +192,7 @@ def load_effective_manager_runtime_profile(
             ),
             "status": "configuration_invalid",
             "repair": "Open machine capability settings and repair Manager runtime.",
+            "conversation_scope": scope,
         }
 
 
@@ -200,15 +205,24 @@ def load_bound_manager_runtime_profile(
 ) -> dict[str, Any]:
     """Compose fresh Core audience authority with the machine-owned host grant."""
 
+    from ...chat_manager import manager_conversation_scope
+
     owner_manager_audience = False
     if steward_context is not None:
         if bindings is None:
             raise ValueError("bound manager authority is unavailable")
         owner_manager_audience = bindings.manager_runtime_owner(steward_context, channel_id)
-    return load_effective_manager_runtime_profile(
+    profile = load_effective_manager_runtime_profile(
         runtime_root, channel_id=channel_id,
         owner_manager_audience=owner_manager_audience,
     )
+    return {
+        **profile,
+        "conversation_scope": manager_conversation_scope(
+            channel_id=channel_id,
+            steward_context=steward_context,
+        ),
+    }
 
 
 def manager_runtime_session_fields(profile: Mapping[str, Any]) -> dict[str, Any]:

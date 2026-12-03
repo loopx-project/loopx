@@ -250,26 +250,24 @@ def test_typed_admission_rejects_non_owner_goal_execution(field, value):
         )
 
 
+def _apply_corrected_message(mode, *, operation_id, delivery_mode, message):
+    return apply(
+        mode,
+        "message",
+        operation_id=operation_id,
+        delivery_mode=delivery_mode,
+        message=message,
+    )
+
+
 def test_queue_inbox_are_durable_distinct_and_steer_failure_is_not_downgraded(
     mode, monkeypatch
 ):
     service, sid, _, settings, _ = mode
     apply(mode, "start", settings=settings)
     for delivery in ("queue", "inbox"):
-        apply(
-            mode,
-            "message",
-            operation_id=delivery,
-            delivery_mode=delivery,
-            message="Use the corrected filing",
-        )
-        apply(
-            mode,
-            "message",
-            operation_id=delivery,
-            delivery_mode=delivery,
-            message="Use the corrected filing",
-        )
+        _apply_corrected_message(mode, operation_id=delivery, delivery_mode=delivery, message="Use the corrected filing")
+        _apply_corrected_message(mode, operation_id=delivery, delivery_mode=delivery, message="Use the corrected filing")
     assert len(service.store.loopx_ingress(sid)) == 2
     assert (
         len(
@@ -282,13 +280,7 @@ def test_queue_inbox_are_durable_distinct_and_steer_failure_is_not_downgraded(
         == 2
     )
     with pytest.raises(ValueError):
-        apply(
-            mode,
-            "message",
-            operation_id="queue",
-            delivery_mode="queue",
-            message="Changed content",
-        )
+        _apply_corrected_message(mode, operation_id="queue", delivery_mode="queue", message="Changed content")
     calls = []
     adapter = SimpleNamespace(
         session=SimpleNamespace(steer=lambda message, **kw: calls.append((message, kw)))
@@ -307,13 +299,7 @@ def test_queue_inbox_are_durable_distinct_and_steer_failure_is_not_downgraded(
 
     monkeypatch.setattr(service.controller, "steer_active_turn", rejected)
     with pytest.raises(RuntimeError, match="provider rejected"):
-        apply(
-            mode,
-            "message",
-            operation_id="steer",
-            delivery_mode="steer",
-            message="Correction",
-        )
+        _apply_corrected_message(mode, operation_id="steer", delivery_mode="steer", message="Correction")
     assert len(service.store.loopx_ingress(sid)) == 2
 
 

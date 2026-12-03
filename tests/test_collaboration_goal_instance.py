@@ -653,6 +653,17 @@ def test_historical_request_does_not_borrow_work_from_recreated_goal(tmp_path, m
     assert reads == []
 
 
+def _read_conclusion_delivery(tmp_path, receipt):
+    return json.loads(
+        (
+            _root(tmp_path)
+            / "replies"
+            / receipt["request_id"]
+            / "conclusion.delivery.json"
+        ).read_text(encoding="utf-8")
+    )
+
+
 def test_late_prior_instance_result_returns_only_to_its_saved_conversation(
     tmp_path: Path,
 ) -> None:
@@ -689,14 +700,7 @@ def test_late_prior_instance_result_returns_only_to_its_saved_conversation(
     ]
     assert len(returned) == 1
     assert "A completed its bounded review." in returned[0]["text"]
-    state = json.loads(
-        (
-            _root(tmp_path)
-            / "replies"
-            / receipt["request_id"]
-            / "conclusion.delivery.json"
-        ).read_text(encoding="utf-8")
-    )
+    state = _read_conclusion_delivery(tmp_path, receipt)
     assert state["status"] == "delivered"
     assert state["goal_ref"] == goal_ref_a
 
@@ -827,14 +831,7 @@ def test_exact_return_single_flight_outlives_admission_without_holding_lifetime(
         assert first.result(timeout=5) == 1
 
     assert transport.calls == 1
-    state = json.loads(
-        (
-            _root(tmp_path)
-            / "replies"
-            / receipt["request_id"]
-            / "conclusion.delivery.json"
-        ).read_text(encoding="utf-8")
-    )
+    state = _read_conclusion_delivery(tmp_path, receipt)
     assert state["status"] == "delivered"
     assert state["goal_ref"] == receipt["goal_ref"]
     assert "admission" not in state
@@ -966,14 +963,7 @@ def test_exact_external_return_verifies_after_recreation_without_resend(
             transport,
             now=admitted_at,
         )
-    first = json.loads(
-        (
-            _root(tmp_path)
-            / "replies"
-            / receipt["request_id"]
-            / "conclusion.delivery.json"
-        ).read_text(encoding="utf-8")
-    )
+    first = _read_conclusion_delivery(tmp_path, receipt)
     assert first["status"] == "admitted"
     assert first["attempt"]["message_ref"] == "om_exact_reply"
     assert first["goal_ref"] == receipt["goal_ref"]
@@ -1016,14 +1006,7 @@ def test_exact_external_return_verifies_after_recreation_without_resend(
             assert json.loads(state_path.read_text(encoding="utf-8")) == failed
             assert observations == []
             return
-    state = json.loads(
-        (
-            _root(tmp_path)
-            / "replies"
-            / receipt["request_id"]
-            / "conclusion.delivery.json"
-        ).read_text(encoding="utf-8")
-    )
+    state = _read_conclusion_delivery(tmp_path, receipt)
     assert state["status"] == "delivered"
     assert state["goal_ref"] == receipt["goal_ref"]
     assert state["verification"] == "reconciled_after_restart"

@@ -1,3 +1,4 @@
+import {peerMessage, peerMessageNames, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
 import deliveryContract from "./return_delivery_contract.json" with {type: "json"};
 /** Local Inbox read transactions; provider observations remain explicit Host IO. */
 import {createHash, randomBytes} from "node:crypto";
@@ -60,6 +61,8 @@ function requestId(value: unknown): string {
   return value;
 }
 function readRecord(path: string): JsonObject {
+  const stored = peerMessage(path);
+  if (stored) return stored;
   const fd = openSync(toNamespacedPath(path), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
     const stat = fstatSync(fd);
@@ -94,9 +97,10 @@ function readRecord(path: string): JsonObject {
     return requireJsonObject(parsed, "manager context record");
   } finally { closeSync(fd); }
 }
-function names(folder: string): string[] {
-  try { return readdirSync(toNamespacedPath(folder)).sort(); }
-  catch (error) { if (missing(error)) return []; throw error; }
+function names(folder: string, resultsAfter?: string): string[] {
+  const messages = peerMessageNames(folder, resultsAfter);
+  try { return [...new Set([...readdirSync(toNamespacedPath(folder)).filter(name => name.endsWith(".json")), ...messages])].sort(); }
+  catch (error) { if (missing(error)) return messages.sort(); throw error; }
 }
 function target(source: InboxSource, agent = source.agent): JsonObject {
   if (source.recipient) return {recipient: source.recipient};
@@ -311,8 +315,9 @@ function inspectResult(root: string, row: JsonObject, key: string, reply: JsonOb
 }
 function returnConsumed(root: string, key: string, row: JsonObject, reply: JsonObject, agent: unknown): boolean {
   const path = join(root, "replies", requestId(row.request_id), key + ".consumed.json");
-  if (!present(path)) return false;
-  const saved = readRecord(path), expected: JsonObject = {request_id: row.request_id,
+  const saved = present(path) ? readRecord(path) : peerMessage(path);
+  if (!saved) return false;
+  const expected: JsonObject = {request_id: row.request_id,
     ...(row.recipient ? {recipient: row.recipient, requester: row.requester} : {goal_id: row.goal_id,
       agent_id: agent, ...(Object.hasOwn(row, "goal_ref") ? {goal_ref: row.goal_ref} : {})}),
     ...(Object.hasOwn(reply, "result_key") ? {result_key: key} : {})};
@@ -357,7 +362,7 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
   if (source.recipient) return {view: {items: [], has_more: false}, deliveries};
   let nextCursor: string | undefined;
   const folder = join(source.root, "peer-operations", digest(target(source)));
-  for (const [index, name] of names(folder).entries()) {
+  for (const [index, name] of names(folder, page?.afterOperation ?? "").entries()) {
     if (index > 0 && index % 128 === 0) await yieldToRuntime();
     const operationId = name.slice(0, -5);
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(operationId) || operationId < (page?.afterOperation ?? "")) continue;
@@ -582,7 +587,11 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
         const plan = recordControlledRequestRead({entry: stored, actor_agent_id: row.agent_id, actor_recipient: source.recipient,
           observed_at: params.observed_at, revision: row.request_revision, revision_digest: row.request_revision_digest,
           legacy_assessment: observation.value ?? null, legacy_assessment_unavailable: observation.state === "unavailable"});
-        if (plan.changed) await atomicWriteJson(entryPath(source, id), plan.entry as JsonObject);
+        if (plan.changed) {
+          const path = entryPath(source, id);
+          updatePeerReceiver(path, plan.entry as JsonObject);
+          await atomicWriteJson(path, plan.entry as JsonObject);
+        }
         return plan.readback as JsonObject;
       }
       if (!present(readPath)) await atomicWriteJson(readPath,
@@ -667,6 +676,12 @@ export async function readCollaborationInbox(params: JsonObject): Promise<JsonOb
   const runtime = requireNonEmptyString(params.runtime_root, "runtime root");
   if (!isAbsolute(runtime)) fail("inbox runtime root must be absolute");
   const root = toNamespacedPath(join(runtime, ".local", "manager-context"));
+  const recordsReads = params.operation === "record_read" || params.operation === "receiver_read"
+    || params.operation === "returns" && params.mark_read === true;
+  return withPeerMailbox(root, recordsReads, () => readInbox(runtime, root, params));
+}
+
+async function readInbox(runtime: string, root: string, params: JsonObject): Promise<JsonObject> {
   const operation = requireStringLiteral(params.operation, ["pending", "turn_context", "turn_start", "receiver_read",
     "record_read", "returns", "receipt_states"], "inbox read operation");
   if (operation === "receipt_states") {

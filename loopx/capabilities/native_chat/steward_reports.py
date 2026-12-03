@@ -29,7 +29,7 @@ from ..periodic_report.private_generation import (
     prepare_private_report,
     report_prompt,
 )
-from .steward_commands import native_command
+from .steward_commands import native_command, native_goal_source
 from .steward_managed_mode import ManagedSessionTurn, StewardManagedMode
 from .steward_turn_common import (
     StewardBindingsProtocol,
@@ -98,6 +98,9 @@ class _StewardReportsBase:
         )
         self.root: Path = controller.coordination_runtime_root
 
+    def goal_runtime_root(self, goal_id: str) -> Path:
+        return self.root
+
     @staticmethod
     def route_ref(binding: Mapping[str, object], actor: Mapping[str, object]) -> str:
         return f"steward-private:{binding['binding_id']}:{actor['source_ref']}"
@@ -159,7 +162,10 @@ class _StewardReportsBase:
         from ..periodic_report.incremental import read_periodic_report_publication_cursor
         from ..periodic_report.post_writeback_hook import evaluate_periodic_report_trigger_evaluation_intent
 
-        cursor = as_optional_dict(read_periodic_report_publication_cursor(runtime_root=self.root, goal_id=str(window["goal_id"]), agent_id=str(window["agent_id"])))
+        goal_id = str(window["goal_id"])
+        cursor = as_optional_dict(read_periodic_report_publication_cursor(
+            runtime_root=self.goal_runtime_root(goal_id), goal_id=goal_id, agent_id=str(window["agent_id"]),
+        ))
         trigger = evaluate_periodic_report_trigger_evaluation_intent(cadence_intent(window))
         covered = cursor.get("covered_trigger_ids") if cursor else None
         return bool(cursor and isinstance(covered, list) and trigger["selected_trigger_id"] in covered)
@@ -167,7 +173,7 @@ class _StewardReportsBase:
     def _known_generation_failure(self, actor: dict[str, object], window: dict[str, object]) -> dict[str, str] | None:
         from .steward_turn import report_turn
 
-        folder = attempt_directory(self.root, window)
+        folder = attempt_directory(self.goal_runtime_root(str(actor["goal_id"])), window)
         if not (folder / "editorial-response.json").is_file() or (folder / "private-generation.json").exists() or (folder / "private-delivery.json").exists():
             return None
         turn = report_turn(self.controller.store, actor, window)
@@ -183,7 +189,7 @@ class _StewardReportsBase:
             return known
         from .steward_turn import report_turn
 
-        if not self._has_attempt_source_only(attempt_directory(self.root, window)):
+        if not self._has_attempt_source_only(attempt_directory(self.goal_runtime_root(str(actor["goal_id"])), window)):
             return None
         turn = report_turn(self.controller.store, actor, window)
         parts = self._matched_report_parts(actor, window, turn)
@@ -227,7 +233,9 @@ class _StewardReportsBase:
         from .steward_turn import StewardTurnHost, report_turn
 
         store = cast(_ReportsStoreProtocol, self.controller.store)
-        if not self._has_attempt_source_only(attempt_directory(self.root, window)):
+        goal_id, agent_id = str(actor["goal_id"]), str(actor["agent_id"])
+        root = self.goal_runtime_root(goal_id)
+        if not self._has_attempt_source_only(attempt_directory(root, window)):
             return False
         sid = str(actor["session_id"])
         turn = report_turn(store, actor, window)
@@ -276,9 +284,8 @@ class _StewardReportsBase:
             results = [event["payload"] for event in events if event["kind"] == "native_loopx.result"]
             if results != [dict(result)]:
                 return False
-            goal_id, agent_id = str(actor["goal_id"]), str(actor["agent_id"])
             key = str(result["resume_turn_key"])
-            path = turn_journal_path(self.root, goal_id=goal_id, turn_key=key)
+            path = turn_journal_path(root, goal_id=goal_id, turn_key=key)
             with try_exclusive_file_lock(path, operation="observe_failed_report_turn", preserve_holder=True) as locked:
                 journal = as_optional_dict(load_turn_journal(path)) if locked is not None else None
                 if (
@@ -316,8 +323,9 @@ class _StewardReportsBase:
             ],
         )
         retire = _retire_failed_cadence_window_locked if cadence_locked else retire_failed_cadence_window
+        goal_id = str(actor["goal_id"])
         retire(
-            runtime_root=self.root, goal_id=str(actor["goal_id"]),
+            runtime_root=self.goal_runtime_root(goal_id), goal_id=goal_id,
             expected_window_id=str(window["window_id"]), source_receipt_id=failure["turn_id"],
         )
 
@@ -326,7 +334,8 @@ class _StewardReportsBase:
         if subscription is None:
             return None, None
         actor = as_mapping(self.selected(binding_id)["actor"])
-        journal = as_optional_dict(read_cadence_journal(runtime_root=self.root, goal_id=str(actor["goal_id"])))
+        goal_id = str(actor["goal_id"])
+        journal = as_optional_dict(read_cadence_journal(runtime_root=self.goal_runtime_root(goal_id), goal_id=goal_id))
         return subscription, as_dict(journal["window"]) if journal else None
 
     def _frontier(self, owner_key: str, actor: dict[str, object]) -> tuple[dict[str, object] | None, bool]:
@@ -336,9 +345,10 @@ class _StewardReportsBase:
         if subscription is None or subscription.get("schedule") is None:
             return None, False
         actor_goal_id, actor_agent_id = str(actor["goal_id"]), str(actor["agent_id"])
+        root = self.goal_runtime_root(actor_goal_id)
         admitted = as_mapping(
             admit_cadence_window(
-                runtime_root=self.root, goal_id=actor_goal_id, agent_id=actor_agent_id,
+                runtime_root=root, goal_id=actor_goal_id, agent_id=actor_agent_id,
                 subscription=subscription, now=datetime.now(timezone.utc),
                 subscription_resolver=lambda: self.subscription(owner_key, expected_actor=actor),
                 can_replace_failed_window=lambda win: self._failed_without_generation(actor, win, generation_locked=True),
@@ -369,7 +379,7 @@ class _StewardReportsBase:
                 ],
             )
             rows = [row for row in as_dict_list(steward_monitor_for(self.controller).todos(actor)) if row.get("target_key") == window_id]
-        folder = attempt_directory(self.root, window)
+        folder = attempt_directory(root, window)
         if len(rows) == 1 and (
             rows[0]["status"] == "done"
             or rows[0]["status"] == "open"
@@ -389,7 +399,8 @@ class _StewardReportsBase:
         response = candidate.pop("editorial_response", None)
         if not isinstance(response, dict):
             raise ValueError("the original reporting Agent returned no editorial response")
-        return as_dict(freeze_private_report(root=self.root, window=window, response=response, require_current_window=True))
+        root = self.goal_runtime_root(str(window["goal_id"]))
+        return as_dict(freeze_private_report(root=root, window=window, response=response, require_current_window=True))
 
 
 class StewardReports(_StewardReportsBase):
@@ -516,7 +527,7 @@ class StewardReports(_StewardReportsBase):
 
     def delivery_current(self, binding_id: str, window: dict[str, object]) -> bool:
         """Recheck the exact original read grant before every outbound part."""
-        from ...chat_manager_context import manager_authorization_scope_id_for_registry
+        from ...chat.manager_context import manager_authorization_scope_id_for_registry
         from ..periodic_report.pending_intent import _canonical_digest
 
         subscription, current = self.current_window(binding_id)
@@ -639,7 +650,7 @@ class StewardReports(_StewardReportsBase):
         session = self.controller.store.load_session(str(request_actor["session_id"]))
         if session is None:
             raise ValueError("the original steward Session is unavailable")
-        from ...chat_manager_context import manager_authorization_scope_id_for_registry
+        from ...chat.manager_context import manager_authorization_scope_id_for_registry
 
         authority_ids = self.bindings.steward_scope(session)
         if (
@@ -683,7 +694,7 @@ def session_report_configuration_guard(
     from ..periodic_report.cadence_journal import cadence_journal_path
     from ..periodic_report.goal_configuration import managed_session_report_destination
 
-    reg_path = cast(Path, controller.registry_path)
+    reg_path, root = native_goal_source(controller, goal_id)
     current = as_dict(configuration_summary(load_goal_from_registry(reg_path, goal_id) or {}) or {})
     if (
         not managed_session_report_destination(current)
@@ -692,7 +703,7 @@ def session_report_configuration_guard(
     ):
         yield None
         return
-    with exclusive_file_lock(cadence_journal_path(controller.coordination_runtime_root, goal_id), operation="configure_session_report"):
+    with exclusive_file_lock(cadence_journal_path(root, goal_id), operation="configure_session_report"):
         current = as_dict(configuration_summary(load_goal_from_registry(reg_path, goal_id) or {}) or {})
         destination = managed_session_report_destination(dict(proposed or {}))
         if proposed and proposed.get("enabled") and destination:
@@ -705,13 +716,13 @@ def session_report_configuration_guard(
                 cast(_CalendarSourceTaskProtocol, SessionCalendarTasks(controller)).source_task(
                     dict(actor), as_dict(proposed.get("task") or {}),
                 )
-        journal = as_optional_dict(read_cadence_journal(runtime_root=controller.coordination_runtime_root, goal_id=goal_id))
+        journal = as_optional_dict(read_cadence_journal(runtime_root=root, goal_id=goal_id))
         cancellation: tuple[dict[str, object], dict[str, object], dict[str, str]] | None = None
         report_target: _WindowGuardTargetProtocol = ManagedSessionReports(controller)
         if journal and journal.get("publication") is None and not journal.get("retirement"):
             window = as_dict(journal["window"])
             profile_ref = as_mapping(window.get("profile_ref"))
-            folder = attempt_directory(controller.coordination_runtime_root, window)
+            folder = attempt_directory(root, window)
             if profile_ref.get("profile_id") == "session_task":
                 from .session_calendar_tasks import SessionCalendarTasks
 
@@ -755,6 +766,9 @@ class ManagedSessionReports(_StewardReportsBase):
     the existing periodic-report owners. No private steward binding is needed.
     """
 
+    def goal_runtime_root(self, goal_id: str) -> Path:
+        return native_goal_source(self.controller, goal_id)[1]
+
     def selected(self, session_id: str) -> dict[str, object]:
         from .steward_managed_mode import managed_session_identity
 
@@ -775,7 +789,9 @@ class ManagedSessionReports(_StewardReportsBase):
         actor = as_mapping(self.selected(session_id)["actor"])
         if expected_actor is not None and actor != expected_actor:
             return None
-        goal = load_goal_from_registry(cast(Path, self.controller.registry_path), str(actor["goal_id"]))
+        goal_id = str(actor["goal_id"])
+        registry_path, _ = native_goal_source(self.controller, goal_id)
+        goal = load_goal_from_registry(registry_path, goal_id)
         # Only an explicit Goal override can choose this exact Session; a
         # machine default cannot implicitly enroll another Goal/conversation.
         config = as_optional_dict(configuration_summary(goal or {}))
@@ -805,7 +821,7 @@ class ManagedSessionReports(_StewardReportsBase):
             window_id = str(window["window_id"])
             todo = next((row for row in as_dict_list(steward_monitor_for(self.controller).todos(actor)) if row.get("target_key") == window_id), None)
             if todo and (
-                (attempt_directory(self.root, window) / "private-generation.json").exists()
+                (attempt_directory(self.goal_runtime_root(str(actor["goal_id"])), window) / "private-generation.json").exists()
                 or StewardTurnHost(self.controller).has_recoverable_stopped_report(actor, window, todo)
             ):
                 StewardTurnHost(self.controller).recover_report_settlement(actor, window, todo)
@@ -825,10 +841,11 @@ class ManagedSessionReports(_StewardReportsBase):
         if actor != request_actor or not window or window["window_id"] != request["report_window_id"]:
             raise ValueError("the admitted original Session report changed")
 
+        reg_path, root = native_goal_source(self.controller, actor_goal_id)
+
         def read() -> dict[str, object]:
-            reg_path = cast(Path, self.controller.registry_path)
-            active = as_mapping(list_goal_todos(registry_path=reg_path, goal_id=actor_goal_id, runtime_root_arg=str(self.root), limit=None))
-            history = as_mapping(list_goal_todos(registry_path=reg_path, goal_id=actor_goal_id, runtime_root_arg=str(self.root), role="agent", status="done", read_scope="completed_history", limit=None))
+            active = as_mapping(list_goal_todos(registry_path=reg_path, goal_id=actor_goal_id, runtime_root_arg=str(root), limit=None))
+            history = as_mapping(list_goal_todos(registry_path=reg_path, goal_id=actor_goal_id, runtime_root_arg=str(root), role="agent", status="done", read_scope="completed_history", limit=None))
             rows = {str(row["todo_id"]): row for row in [*as_dict_list(active.get("todos")), *as_dict_list(history.get("todos"))]}
             source = {
                 "goal_id": actor_goal_id, "observed_at": datetime.now(timezone.utc).isoformat(),
@@ -840,16 +857,16 @@ class ManagedSessionReports(_StewardReportsBase):
         from ...chat_manager import session_reporting_text
 
         reporting = self._read_reporting_rules(Path(str(actor["workspace_path"])) / "REPORTING.md", session_reporting_text)
-        with exclusive_file_lock(cadence_journal_path(self.root, actor_goal_id), operation="freeze_session_report_source"):
+        with exclusive_file_lock(cadence_journal_path(root, actor_goal_id), operation="freeze_session_report_source"):
             if self.subscription(actor_session_id, expected_revision=str(window["subscription_revision"])) is None:
                 raise ValueError("the original report configuration changed before collection")
-            frozen = prepare_session_report(root=self.root, window=window, actor=actor, read=read, reporting=reporting)
-        return str(report_prompt(frozen, attempt_directory(self.root, window)))
+            frozen = prepare_session_report(root=root, window=window, actor=actor, read=read, reporting=reporting)
+        return str(report_prompt(frozen, attempt_directory(root, window)))
 
     def _frozen_actor(self, window: dict[str, object]) -> dict[str, object] | None:
         from ..periodic_report.pending_intent import _canonical_digest
 
-        path = attempt_directory(self.root, window) / "editorial-request.json"
+        path = attempt_directory(self.goal_runtime_root(str(window["goal_id"])), window) / "editorial-request.json"
         if not path.is_file():
             return None
         frozen = as_mapping(json.loads(path.read_text(encoding="utf-8")))
@@ -903,12 +920,12 @@ class ManagedSessionReports(_StewardReportsBase):
         ):
             raise ValueError("the original report return changed identity")
         turn_id = str(turn["turn_id"])
-        if not has_committed_steward_result(self.controller.store, turn, runtime_root=self.root):
+        reg_path, root = native_goal_source(self.controller, actor_goal_id)
+        if not has_committed_steward_result(self.controller.store, turn, runtime_root=root):
             return False
-        folder = attempt_directory(self.root, typed_window)
-        reg_path = cast(Path, self.controller.registry_path)
+        folder = attempt_directory(root, typed_window)
         store = cast(_ReportsStoreProtocol, self.controller.store)
-        with exclusive_file_lock(cadence_journal_path(self.root, actor_goal_id), operation="publish_session_report"):
+        with exclusive_file_lock(cadence_journal_path(root, actor_goal_id), operation="publish_session_report"):
             admission = FirstPartyHostGoalAdmission.for_plan(
                 registry_path=reg_path, goal_id=actor_goal_id,
                 planned_goal_ref=capture_first_party_host_goal_ref(registry_path=reg_path, goal_id=actor_goal_id),
@@ -925,7 +942,7 @@ class ManagedSessionReports(_StewardReportsBase):
                     from ..periodic_report.review import request_report_review
 
                     request_report_review(
-                        registry_path=reg_path, runtime_root=self.root, goal_id=actor_goal_id,
+                        registry_path=reg_path, runtime_root=root, goal_id=actor_goal_id,
                         agent_id=str(actor["agent_id"]), session_id=session_id,
                         session_store=cast("ChatSessionStore", self.controller.store), execute=True,
                         bundle=json.loads((folder / "generation-bundle.json").read_text(encoding="utf-8")),
@@ -946,7 +963,7 @@ class ManagedSessionReports(_StewardReportsBase):
                 candidate = json.loads((folder / "publication-candidate.json").read_text(encoding="utf-8"))
                 identity = [session_id, window_id, generation["generation_id"], message_id, generation["body_sha256"]]
                 commit_periodic_report_publication_cursor(
-                    runtime_root=self.root, candidate=candidate,
+                    runtime_root=root, candidate=candidate,
                     publication_id="session-report-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
                     delivered_at=str(readback[0]["created_at"]), covered_until=str(typed_window["due_at"]),
                 )
@@ -956,14 +973,14 @@ class ManagedSessionReports(_StewardReportsBase):
         try:
             actor = as_mapping(self.selected(session_id)["actor"])
             actor_goal_id = str(actor["goal_id"])
-            reg_path = cast(Path, self.controller.registry_path)
+            reg_path, root = native_goal_source(self.controller, actor_goal_id)
             goal = load_goal_from_registry(reg_path, actor_goal_id)
             config = as_optional_dict(configuration_summary(goal or {}))
             if not config or config.get("route_ref") != "managed-session:" + session_id:
                 return {"available": True, "configured": False, "enabled": False}
-            journal = as_optional_dict(read_cadence_journal(runtime_root=self.root, goal_id=actor_goal_id))
+            journal = as_optional_dict(read_cadence_journal(runtime_root=root, goal_id=actor_goal_id))
             window = as_dict(journal["window"]) if journal else None
-            folder = attempt_directory(self.root, window) if window else None
+            folder = attempt_directory(root, window) if window else None
             from .steward_turn import report_turn
 
             turn = report_turn(self.controller.store, actor, window) if window else None
