@@ -14,6 +14,7 @@ from ..capabilities.explore.composition_frontier import (
 )
 from ..capabilities.turn_context import configured_post_settlement
 from ..cli_rollout import append_cli_rollout_event
+from ..hosts.capabilities import builtin_native_session_file
 from ..control_plane.agents.workspace_guard import capture_delivery_workspace
 from ..control_plane.effect_program import SettlementBindingKind
 from ..control_plane.goals.first_party_host_admission import (
@@ -956,7 +957,7 @@ def execute_turn_run_once(
                     return codex_cli_session_binding(
                         runtime_root, goal_admission=goal_admission, host="dsh",
                         session_scope=session_scope,
-                        ordinary_dsh=not dsh_operation,
+                        session_file=builtin_native_session_file(args.host, managed_operation=dsh_operation),
                         **({"work_contract": payload["work_contract"]} if "work_contract" in payload
                            else {"turn_envelope": envelope}),
                     )
