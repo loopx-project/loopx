@@ -980,6 +980,82 @@ export function createHttpServer(deps: HttpDeps): Server {
       }));
     }
 
+    if (method === 'GET' && path === '/api/steward/tasks') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward tasks unavailable');
+      const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+      const status = url.searchParams.get('status') as NonNullable<Parameters<typeof deps.stewardLedger.dispatch.listTasks>[0]>['status'];
+      return sendJson(res, 200, {
+        tasks: deps.stewardLedger.dispatch.listTasks({
+          status: status || null,
+          planId: url.searchParams.get('planId'),
+          limit,
+        }),
+      });
+    }
+
+    if (method === 'POST' && path === '/api/steward/tasks/plan') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward dispatch unavailable');
+      const body = await readJson(req);
+      return sendJson(res, 200, await deps.stewardLedger.dispatch.taskPlan({
+        tasks: Array.isArray(body.tasks) ? body.tasks : [],
+        requireApproval: body.requireApproval === true,
+        returnRoute: body.returnRoute ?? null,
+      }));
+    }
+
+    const stewardPlanMatch = /^\/api\/steward\/plans\/([^/]+)\/(approve|reject)$/.exec(path);
+    if (method === 'POST' && stewardPlanMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward dispatch unavailable');
+      const planId = decodeURIComponent(stewardPlanMatch[1]!);
+      if (stewardPlanMatch[2] === 'approve') {
+        return sendJson(res, 200, await deps.stewardLedger.dispatch.approvePlan(planId));
+      }
+      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+      return sendJson(res, 200, deps.stewardLedger.dispatch.rejectPlan(planId, typeof body.reason === 'string' ? body.reason : undefined));
+    }
+
+    if (method === 'POST' && path === '/api/steward/handoff') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward handoff unavailable');
+      const body = await readJson(req);
+      return sendJson(res, 200, await deps.stewardLedger.dispatch.sessionHandoff({
+        mode: body.mode,
+        title: typeof body.title === 'string' ? body.title : undefined,
+        objective: typeof body.objective === 'string' ? body.objective : undefined,
+        message: typeof body.message === 'string' ? body.message : undefined,
+        doneWhen: body.doneWhen,
+        readonly: body.readonly === true,
+        cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
+        repo: typeof body.repo === 'string' ? body.repo : undefined,
+        agent: typeof body.agent === 'string' ? body.agent : undefined,
+        model: typeof body.model === 'string' ? body.model : null,
+        effort: typeof body.effort === 'string' ? body.effort : null,
+        workspace: body.workspace,
+        ownerStep: body.ownerStep ?? null,
+        requireApproval: body.requireApproval === true,
+        targetKind: body.targetKind,
+        targetId: typeof body.targetId === 'string' ? body.targetId : undefined,
+        expectedLastTurnId: body.expectedLastTurnId,
+        queue: body.queue === true,
+        returnRoute: body.returnRoute ?? null,
+      }));
+    }
+
+    const stewardAgentMatch = /^\/api\/steward\/agents\/([^/]+)\/(send|interrupt)$/.exec(path);
+    if (method === 'POST' && stewardAgentMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward agent control unavailable');
+      const threadId = decodeURIComponent(stewardAgentMatch[1]!);
+      if (stewardAgentMatch[2] === 'interrupt') {
+        return sendJson(res, 200, await deps.stewardLedger.dispatch.agentInterrupt(threadId));
+      }
+      const body = await readJson(req);
+      return sendJson(res, 200, await deps.stewardLedger.dispatch.agentSend({
+        threadId,
+        message: typeof body.message === 'string' ? body.message : typeof body.text === 'string' ? body.text : '',
+        expectedLastTurnId: body.expectedLastTurnId,
+        queue: body.queue === true,
+      }));
+    }
+
     // GET /api/machine-usage?hours=1|24|168&model=&launcher=: this machine's tokens by minute,
     // model and launcher, read off the agents' own transcripts.
     if (method === 'GET' && path === '/api/machine-usage') {

@@ -79,6 +79,9 @@ _GOAL_EVIDENCE_READ_INSTRUCTION = (
 _PRIVATE_LOCAL_SESSION_INSTRUCTION = (
     "for non-Goal local Workbench or CLI sessions and unified open-work questions, also read steward_ledger_read, search via steward_sessions_find, or inspect a session via steward_session_read, and report unavailable source_health coverage honestly rather than treating unread local sessions as absent. "
 )
+_PRIVATE_WORKBENCH_DISPATCH_INSTRUCTION = (
+    "When trusted_owner Workbench dispatch tools are available, delegate ordinary non-Goal coding or research work via steward_task_plan (writable tasks require checkable done_when; set owner_step for money/outward/irreversible gates) or steward_session_handoff, and steer running threads with steward_agent_send, steward_agent_interrupt, steward_task_list, steward_plan_approve, or steward_plan_reject. "
+)
 MANAGER_AGENT_OBJECTIVE = (
     "Serve as the user's global LoopX manager, independent of the currently selected Goal or project. Answer the current user message in Chinese unless the user requests another language. "
     "One user request may address several independently resolved authorized Agents: context_handoff accepts an array of exact goal_id/agent_id/brief entries (at most 32), with recipient-specific context and separate receipts/returns. Do not require one recipient to relay for the others, widen the audience or infer batch completion from one reply. "
@@ -204,9 +207,14 @@ def manager_agent_objective(
         raise ValueError("unknown manager runtime profile")
     objective = MANAGER_AGENT_OBJECTIVE
     if private_global_scope:
+        local_instruction = _PRIVATE_LOCAL_SESSION_INSTRUCTION + (
+            _PRIVATE_WORKBENCH_DISPATCH_INSTRUCTION
+            if runtime_profile == "trusted_owner"
+            else ""
+        )
         objective = objective.replace(
             _GOAL_EVIDENCE_READ_INSTRUCTION,
-            _GOAL_EVIDENCE_READ_INSTRUCTION + _PRIVATE_LOCAL_SESSION_INSTRUCTION,
+            _GOAL_EVIDENCE_READ_INSTRUCTION + local_instruction,
             1,
         )
     if runtime_profile == "restricted":

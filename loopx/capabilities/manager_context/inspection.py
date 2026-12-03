@@ -171,8 +171,186 @@ STEWARD_LEDGER_TOOLS = [
     STEWARD_SESSIONS_FIND_TOOL,
     STEWARD_SESSION_READ_TOOL,
 ]
-STEWARD_LEDGER_TOOL_BY_NAME = {tool["name"]: tool for tool in STEWARD_LEDGER_TOOLS}
-STEWARD_LEDGER_TOOL_NAMES = frozenset(STEWARD_LEDGER_TOOL_BY_NAME)
+
+STEWARD_TASK_PLAN_TOOL_NAME = "steward_task_plan"
+STEWARD_SESSION_HANDOFF_TOOL_NAME = "steward_session_handoff"
+STEWARD_AGENT_SEND_TOOL_NAME = "steward_agent_send"
+STEWARD_AGENT_INTERRUPT_TOOL_NAME = "steward_agent_interrupt"
+STEWARD_TASK_LIST_TOOL_NAME = "steward_task_list"
+STEWARD_PLAN_APPROVE_TOOL_NAME = "steward_plan_approve"
+STEWARD_PLAN_REJECT_TOOL_NAME = "steward_plan_reject"
+
+STEWARD_TASK_PLAN_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_TASK_PLAN_TOOL_NAME,
+    "description": (
+        "Plan and immediately dispatch 1-8 non-Goal Workbench agent tasks (non-blocking). "
+        "Writable tasks require done_when acceptance criteria and default to an isolated git worktree "
+        "(or a durable per-directory FIFO write queue for non-git/shared dirs). "
+        "Starts immediately unless any task declares owner_step (money, outward, irreversible) or require_approval=true."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "tasks": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+            },
+            "require_approval": {"type": "boolean"},
+            "return_route": {"type": "object"},
+        },
+        "required": ["tasks"],
+    },
+}
+
+STEWARD_SESSION_HANDOFF_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_SESSION_HANDOFF_TOOL_NAME,
+    "description": (
+        "Spawn a new non-Goal Workbench task (mode=spawn) or continue an existing Workbench thread / "
+        "allowed local CLI session (mode=continue) with workdir validation, optional expected_last_turn_id "
+        "optimistic concurrency fence (409 user_intervened), and per-directory FIFO write serialization."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "mode": {"type": "string", "enum": ["spawn", "continue"]},
+            "title": {"type": "string", "minLength": 1, "maxLength": 200},
+            "objective": {"type": "string", "minLength": 1},
+            "message": {"type": "string", "minLength": 1},
+            "done_when": {"type": "array", "maxItems": 6},
+            "readonly": {"type": "boolean"},
+            "cwd": {"type": "string", "minLength": 1},
+            "repo": {"type": "string", "minLength": 1},
+            "agent": {"type": "string", "minLength": 1},
+            "model": {"type": "string", "minLength": 1},
+            "effort": {"type": "string", "minLength": 1},
+            "workspace": {"type": "string", "enum": ["new", "existing", "existing_queue", "none"]},
+            "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"]},
+            "require_approval": {"type": "boolean"},
+            "target_kind": {"type": "string", "enum": ["workbench_thread", "local_session"]},
+            "target_id": {"type": "string", "minLength": 1},
+            "expected_last_turn_id": {"type": "string"},
+            "queue": {"type": "boolean"},
+            "return_route": {"type": "object"},
+        },
+        "required": ["mode"],
+    },
+}
+
+STEWARD_AGENT_SEND_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_AGENT_SEND_TOOL_NAME,
+    "description": (
+        "Send a follow-up instruction to an existing Workbench thread, with optional expected_last_turn_id "
+        "concurrency fence (returns 409 user_intervened if the user replied first) and queue=true when busy."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "thread_id": {"type": "string", "minLength": 1},
+            "message": {"type": "string", "minLength": 1},
+            "expected_last_turn_id": {"type": "string"},
+            "queue": {"type": "boolean"},
+        },
+        "required": ["thread_id", "message"],
+    },
+}
+
+STEWARD_AGENT_INTERRUPT_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_AGENT_INTERRUPT_TOOL_NAME,
+    "description": (
+        "Interrupt/cancel a currently running turn on a Workbench thread and immediately release its "
+        "directory write lock so the next FIFO waiter starts."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "thread_id": {"type": "string", "minLength": 1},
+        },
+        "required": ["thread_id"],
+    },
+}
+
+STEWARD_TASK_LIST_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_TASK_LIST_TOOL_NAME,
+    "description": (
+        "List Steward dispatched tasks with done_when criteria, workspace resolution, FIFO queue state, "
+        "and pending red-line approval status."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "status": {
+                "type": "string",
+                "enum": [
+                    "awaiting_approval",
+                    "queued_workspace",
+                    "running",
+                    "idle",
+                    "completed",
+                    "failed",
+                    "cancelled",
+                    "user_intervened",
+                ],
+            },
+            "plan_id": {"type": "string", "minLength": 1},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        },
+    },
+}
+
+STEWARD_PLAN_APPROVE_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_PLAN_APPROVE_TOOL_NAME,
+    "description": "Approve a pending owner_step plan or task after explicit owner confirmation and start its agents.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": "string", "minLength": 1},
+        },
+        "required": ["id"],
+    },
+}
+
+STEWARD_PLAN_REJECT_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_PLAN_REJECT_TOOL_NAME,
+    "description": "Reject/cancel a pending owner_step plan or task without starting any agent.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": "string", "minLength": 1},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 300},
+        },
+        "required": ["id"],
+    },
+}
+
+STEWARD_ACTION_TOOLS = [
+    STEWARD_TASK_PLAN_TOOL,
+    STEWARD_SESSION_HANDOFF_TOOL,
+    STEWARD_AGENT_SEND_TOOL,
+    STEWARD_AGENT_INTERRUPT_TOOL,
+    STEWARD_TASK_LIST_TOOL,
+    STEWARD_PLAN_APPROVE_TOOL,
+    STEWARD_PLAN_REJECT_TOOL,
+]
+STEWARD_WORKBENCH_TOOLS = [*STEWARD_LEDGER_TOOLS, *STEWARD_ACTION_TOOLS]
+STEWARD_LEDGER_TOOL_BY_NAME = {tool["name"]: tool for tool in STEWARD_WORKBENCH_TOOLS}
+STEWARD_LEDGER_TOOL_NAMES = frozenset(tool["name"] for tool in STEWARD_LEDGER_TOOLS)
+STEWARD_ACTION_TOOL_NAMES = frozenset(tool["name"] for tool in STEWARD_ACTION_TOOLS)
+STEWARD_WORKBENCH_TOOL_NAMES = frozenset(STEWARD_LEDGER_TOOL_BY_NAME)
 
 
 # The published tool schema is the contract the caller sees, so the reader takes
@@ -339,6 +517,20 @@ def rejected_steward_ledger_arguments(tool: str, arguments: dict[str, Any]) -> l
                 rejected.append(
                     f"{name}:must_be_an_integer_between_{spec['minimum']}_and_{spec['maximum']}"
                 )
+        elif spec["type"] == "boolean":
+            if not isinstance(val, bool):
+                rejected.append(f"{name}:must_be_a_boolean")
+        elif spec["type"] == "array":
+            if not isinstance(val, list):
+                rejected.append(f"{name}:must_be_an_array")
+            else:
+                if "minItems" in spec and len(val) < spec["minItems"]:
+                    rejected.append(f"{name}:must_have_at_least_{spec['minItems']}_items")
+                if "maxItems" in spec and len(val) > spec["maxItems"]:
+                    rejected.append(f"{name}:must_have_at_most_{spec['maxItems']}_items")
+        elif spec["type"] == "object":
+            if not isinstance(val, dict):
+                rejected.append(f"{name}:must_be_an_object")
     return rejected
 
 
@@ -772,6 +964,7 @@ class ManagerInspection:
             return {"ok": False, "error": "workbench_sessions_require_private_owner_scope"}
         from .workbench_ledger import call_workbench_steward_rpc
 
+        is_action = False
         if tool == STEWARD_LEDGER_READ_TOOL_NAME:
             params: dict[str, Any] = {}
             if "cursor" in arguments:
@@ -787,7 +980,7 @@ class ManagerInspection:
                 if key in arguments:
                     params[key] = arguments[key]
             view_name = "sessions_find"
-        else:
+        elif tool == STEWARD_SESSION_READ_TOOL_NAME:
             params = {"kind": arguments["kind"], "id": arguments["id"]}
             if "agent" in arguments:
                 params["agent"] = arguments["agent"]
@@ -798,11 +991,58 @@ class ManagerInspection:
             if "max_chars" in arguments:
                 params["maxChars"] = arguments["max_chars"]
             view_name = "session_read"
+        elif tool == STEWARD_TASK_LIST_TOOL_NAME:
+            params = {}
+            if "status" in arguments:
+                params["status"] = arguments["status"]
+            if "plan_id" in arguments:
+                params["planId"] = arguments["plan_id"]
+            if "limit" in arguments:
+                params["limit"] = arguments["limit"]
+            view_name = "task_list"
+        elif tool == STEWARD_TASK_PLAN_TOOL_NAME:
+            is_action = True
+            params = {"tasks": arguments["tasks"]}
+            if "require_approval" in arguments:
+                params["requireApproval"] = arguments["require_approval"]
+            if "return_route" in arguments:
+                params["returnRoute"] = arguments["return_route"]
+            view_name = "task_plan"
+        elif tool == STEWARD_SESSION_HANDOFF_TOOL_NAME:
+            is_action = True
+            params = dict(arguments)
+            view_name = "session_handoff"
+        elif tool == STEWARD_AGENT_SEND_TOOL_NAME:
+            is_action = True
+            params = {
+                "threadId": arguments["thread_id"],
+                "message": arguments["message"],
+            }
+            if "expected_last_turn_id" in arguments:
+                params["expectedLastTurnId"] = arguments["expected_last_turn_id"]
+            if "queue" in arguments:
+                params["queue"] = arguments["queue"]
+            view_name = "agent_send"
+        elif tool == STEWARD_AGENT_INTERRUPT_TOOL_NAME:
+            is_action = True
+            params = {"threadId": arguments["thread_id"]}
+            view_name = "agent_interrupt"
+        elif tool == STEWARD_PLAN_APPROVE_TOOL_NAME:
+            is_action = True
+            params = {"id": arguments["id"]}
+            view_name = "plan_approve"
+        else:
+            is_action = True
+            params = {"id": arguments["id"]}
+            if "reason" in arguments:
+                params["reason"] = arguments["reason"]
+            view_name = "plan_reject"
 
         result = call_workbench_steward_rpc(
             tool,
             params,
             view_name=view_name,
+            is_action=is_action,
             runtime_root=self.runtime_root,
         )
         if not self.scope_valid():
@@ -812,7 +1052,7 @@ class ManagerInspection:
 
     @effect_runtime_request_scope()
     def read(self, tool: str, arguments: Any) -> dict[str, Any]:
-        if tool in STEWARD_LEDGER_TOOL_NAMES:
+        if tool in STEWARD_WORKBENCH_TOOL_NAMES:
             return self._read_steward_ledger(tool, arguments)
         if tool not in {TOOL_NAME, CONTEXT_TOOL_NAME} or not isinstance(arguments, dict):
             return {"ok": False, "error": "unsupported_read_tool"}
