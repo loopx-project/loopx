@@ -282,6 +282,26 @@ def test_ordinary_dsh_keeps_its_existing_token_budget():
     assert binding["output_token_budget"]["max_tokens"] == 32_769
 
 
+def test_ordinary_dsh_host_args_project_explicit_and_invalid_token_budgets():
+    valid = managed_executor_binding_from_host_args(
+        ["--host", "dsh", "--dsh-max-tokens", "1024"],
+        environ={"DEEPSEEK_API_KEY": "fixture-token"},
+        module_probe=lambda _: pytest.fail("ordinary OAR Turn probed the Python SDK"),
+    )
+    assert valid["available"] is None
+    assert valid["output_token_budget"]["max_tokens"] == 1024
+    assert valid["output_token_budget"]["source"] == "explicit_argument"
+
+    invalid = managed_executor_binding_from_host_args(
+        ["--host", "dsh", "--dsh-max-tokens", "0"],
+        environ={"DEEPSEEK_API_KEY": "fixture-token"},
+        module_probe=lambda _: pytest.fail("ordinary OAR Turn probed the Python SDK"),
+    )
+    assert invalid["available"] is False
+    assert invalid["unavailable_reason"] == INVALID_OUTPUT_TOKEN_LIMIT
+    assert invalid["output_token_budget"]["valid"] is False
+
+
 def test_managed_executor_reports_the_operator_credential_and_endpoint():
     binding = managed_executor_binding(
         "dsh",

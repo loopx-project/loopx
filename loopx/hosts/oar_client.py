@@ -165,7 +165,7 @@ def _decode_error(decoded: dict[str, object]) -> OarHostError:
         failure_kind = "session_missing"
     elif code in {"oar_unsupported_session_option", "oar_model_confirmation_failed", "invalid_request"}:
         failure_kind = "contract_rejected"
-    elif code == "oar_runtime_unavailable":
+    elif code in {"oar_runtime_unavailable", "oar_dsh_output_token_limit_unsupported"}:
         failure_kind = "contract_rejected"
     return OarHostError(code, message, failure_kind=failure_kind)
 

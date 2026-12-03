@@ -401,7 +401,7 @@ def managed_executor_binding_from_host_args(
     host = turn_host_arg_option(host_args, "--host") or "unknown"
     operation_module = turn_host_arg_option(host_args, "--dsh-operation-module", strip=False)
     max_tokens = None
-    if host == MANAGED_HOST and operation_module:
+    if host == MANAGED_HOST:
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
         parser.add_argument("--dsh-max-tokens", type=int)
         try:

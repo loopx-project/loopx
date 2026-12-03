@@ -9,6 +9,10 @@
  * `reduceConversation` / `reduceTasks` projections across all OAR runtimes.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import type {
   AvailableInstallation,
   Runtime,
@@ -77,6 +81,7 @@ export interface OpenOarSessionParams {
   readonly provider?: string;
   readonly model?: string;
   readonly effort?: string;
+  readonly maxTokens?: number;
   readonly serviceTier?: string;
   readonly resume?: string;
   readonly fork?: SessionFork;
@@ -177,6 +182,142 @@ interface ManagedSessionEntry {
   readonly openedAtMs: number;
   lastActivityMs: number;
   activeTurnAbort: AbortController | null;
+  readonly expectedMaxTokens?: number;
+  readonly cleanupOverlay?: (() => void) | null;
+}
+
+interface DshMaxTokensOverlay {
+  readonly wrapperCommand: string;
+  readonly appliedPath: string;
+  readonly cleanup: () => void;
+}
+
+function shellQuoteSingle(raw: string): string {
+  return `'${raw.replaceAll("'", "'\\''")}'`;
+}
+
+function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxTokensOverlay {
+  const dir = mkdtempSync(path.join(tmpdir(), "loopx-oar-dsh-budget-"));
+  const cleanup = (): void => {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of private temporary overlay directory.
+    }
+  };
+  try {
+    const appliedPath = path.join(dir, "applied.ok");
+    const pluginPath = path.join(dir, "budget-overlay.mjs");
+    const patchPath = path.join(dir, "budget-patch.json");
+    const pluginSource = [
+      'import { writeFileSync } from "node:fs";',
+      'export const name = "loopx-dsh-max-tokens";',
+      "export function apply(ctx, config) {",
+      "  const limit = config?.maxTokens;",
+      '  if (!Number.isSafeInteger(limit) || limit <= 0 || typeof ctx?.on !== "function") {',
+      '    throw new Error("loopx-dsh-max-tokens requires positive safe integer maxTokens and Cordis ctx.on");',
+      "  }",
+      '  ctx.on("agent/request", async (_payload, next) => {',
+      "    const resolved = await next();",
+      "    return { ...resolved, maxTokens: limit };",
+      "  });",
+      '  if (typeof config?.appliedPath === "string" && config.appliedPath.length > 0) {',
+      '    writeFileSync(config.appliedPath, `${String(limit)}\\n`, { mode: 0o600 });',
+      "  }",
+      "}",
+      "",
+    ].join("\n");
+    writeFileSync(pluginPath, pluginSource, { mode: 0o600 });
+    writeFileSync(
+      patchPath,
+      JSON.stringify([
+        {
+          insert: [
+            {
+              id: "loopx-dsh-max-tokens",
+              name: pathToFileURL(pluginPath).href,
+              config: { maxTokens, appliedPath },
+            },
+          ],
+        },
+      ]),
+      { mode: 0o600 },
+    );
+    const wrapperPath = path.join(dir, process.platform === "win32" ? "dsh-wrapper.cmd" : "dsh-wrapper");
+    if (process.platform === "win32") {
+      const cmdEscapedReal = command.replaceAll('"', '""');
+      const cmdEscapedPatch = patchPath.replaceAll('"', '""');
+      const helperPath = path.join(dir, "dsh-wrapper.mjs");
+      writeFileSync(
+        helperPath,
+        [
+          'import { spawnSync } from "node:child_process";',
+          `const real = ${JSON.stringify(command)};`,
+          `const patch = ${JSON.stringify(patchPath)};`,
+          "const argv = process.argv.slice(2);",
+          'const args = argv.includes("--profile") ? [...argv, "--patch", patch] : argv;',
+          'const res = spawnSync(real, args, { stdio: "inherit" });',
+          "process.exit(res.status ?? 1);",
+          "",
+        ].join("\n"),
+        { mode: 0o600 },
+      );
+      void cmdEscapedReal;
+      void cmdEscapedPatch;
+      writeFileSync(
+        wrapperPath,
+        `@echo off\r\n"${process.execPath}" "${helperPath}" %*\r\n`,
+        { mode: 0o700 },
+      );
+    } else {
+      const quotedReal = shellQuoteSingle(command);
+      const quotedPatch = shellQuoteSingle(patchPath);
+      const wrapperSource = [
+        "#!/bin/sh",
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "--profile" ]; then',
+        `    exec ${quotedReal} "$@" --patch ${quotedPatch}`,
+        "  fi",
+        "done",
+        `exec ${quotedReal} "$@"`,
+        "",
+      ].join("\n");
+      writeFileSync(wrapperPath, wrapperSource, { mode: 0o700 });
+    }
+    return { wrapperCommand: wrapperPath, appliedPath, cleanup };
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+function assertDshRequestHeadersMatchBudget(
+  records: readonly RawEvent[],
+  startIndex: number,
+  expectedMaxTokens: number,
+): void {
+  for (let idx = startIndex; idx < records.length; idx += 1) {
+    const rec = records[idx] as unknown as {
+      readonly body?: {
+        readonly type?: unknown;
+        readonly native?: {
+          readonly data?: {
+            readonly header?: {
+              readonly config?: { readonly maxTokens?: unknown };
+            };
+          };
+        };
+      };
+    };
+    if (rec?.body?.type !== "session/event:request/header") continue;
+    const observed = rec.body.native?.data?.header?.config?.maxTokens;
+    if (observed !== expectedMaxTokens) {
+      throw new EffectRuntimeRequestError(
+        `DSH request header reported maxTokens=${String(observed)} instead of requested ${String(expectedMaxTokens)}`,
+        "oar_dsh_output_token_limit_unsupported",
+      );
+    }
+  }
 }
 
 export type RuntimeResolver = (runtimeId: string) => Promise<Runtime>;
@@ -494,6 +635,16 @@ export class OarSessionHub {
       );
     }
 
+    if (
+      params.maxTokens !== undefined &&
+      (!Number.isSafeInteger(params.maxTokens) || params.maxTokens <= 0)
+    ) {
+      throw new EffectRuntimeRequestError(
+        "maxTokens must be a positive safe integer",
+        "invalid_request",
+      );
+    }
+
     const isScripted =
       params.runtimeId === "scripted" &&
       process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME === "1";
@@ -537,6 +688,7 @@ export class OarSessionHub {
       }
     }
 
+    let dshBudgetOverlay: DshMaxTokensOverlay | null = null;
     try {
       const built = buildLoopxSessionOptions(
         runtime,
@@ -570,7 +722,31 @@ export class OarSessionHub {
         installation,
       );
 
-      const session = await runtime.session(installation, built.sessionOptions);
+      let effectiveInstallation = installation;
+      if (!isScripted && runtime.id === "dsh" && params.maxTokens !== undefined) {
+        if (installation.via !== "executable") {
+          throw new EffectRuntimeRequestError(
+            "DSH runtime installation cannot accept a per-request maxTokens overlay",
+            "oar_dsh_output_token_limit_unsupported",
+          );
+        }
+        dshBudgetOverlay = prepareDshMaxTokensOverlay(installation.command, params.maxTokens);
+        effectiveInstallation = { ...installation, command: dshBudgetOverlay.wrapperCommand };
+      }
+
+      const session = await runtime.session(effectiveInstallation, built.sessionOptions);
+      if (dshBudgetOverlay !== null) {
+        const applied =
+          existsSync(dshBudgetOverlay.appliedPath) &&
+          readFileSync(dshBudgetOverlay.appliedPath, "utf8").trim() === String(params.maxTokens);
+        if (!applied) {
+          await session.dispose().catch(() => {});
+          throw new EffectRuntimeRequestError(
+            "DSH runtime did not apply the requested per-request maxTokens limit",
+            "oar_dsh_output_token_limit_unsupported",
+          );
+        }
+      }
       if (mcpBridge) {
         mcpBridge.setUsageProvider(() => ({
           usage: session.usage().value,
@@ -596,6 +772,8 @@ export class OarSessionHub {
         openedAtMs: Date.now(),
         lastActivityMs: Date.now(),
         activeTurnAbort: null,
+        expectedMaxTokens: !isScripted && runtime.id === "dsh" ? params.maxTokens : undefined,
+        cleanupOverlay: dshBudgetOverlay?.cleanup ?? null,
       };
 
       const unsub = session.rawEvents(
@@ -626,6 +804,7 @@ export class OarSessionHub {
         security_boundary: built.securityBoundary,
       };
     } catch (error) {
+      dshBudgetOverlay?.cleanup();
       if (mcpBridge) {
         await mcpBridge.close();
       }
@@ -661,12 +840,16 @@ export class OarSessionHub {
           },
         )
       : null;
+    const startRecordIndex = entry.records.length;
     try {
       const run = await promptAndWait(entry.session, params.input, {
         ...(normalizedInputId !== undefined ? { inputId: normalizedInputId } : {}),
         ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
         signal: turnAbort.signal,
       });
+      if (entry.expectedMaxTokens !== undefined) {
+        assertDshRequestHeadersMatchBudget(entry.records, startRecordIndex, entry.expectedMaxTokens);
+      }
       return {
         schema_version: "loopx_oar_prompt_result_v0",
         session_key: entry.sessionKey,
@@ -940,6 +1123,7 @@ export class OarSessionHub {
     try {
       await entry.session.dispose();
     } finally {
+      entry.cleanupOverlay?.();
       if (entry.mcpBridge) {
         await entry.mcpBridge.close();
       }

@@ -1192,11 +1192,16 @@ paths, credential/endpoint configuration, or provider payloads.
 此检查不暴露解释器路径、凭据/endpoint 配置或 provider 原始数据。
 
 Ordinary DSH Turns use OAR. Their preview leaves runtime availability unverified until
-OAR opens the session with the selected executable. If that runtime is unavailable,
-restore it or correct the executable path before starting a fresh Turn.
+OAR opens the session with the selected executable, applies and verifies the configured
+per-request output token limit across every Messages request, and fails closed with
+`oar_dsh_output_token_limit_unsupported` before model input if the runtime does not apply
+that limit. If the runtime is unavailable, restore it or correct the executable path
+before starting a fresh Turn.
 
-普通 DSH Turn 通过 OAR 运行。预览时运行时可用性为未知，打开会话时由 OAR 核对所选的可执行文件。
-如果运行时不可用，请恢复运行时或修正路径，然后发起新的 Turn。
+普通 DSH Turn 通过 OAR 运行。预览时运行时可用性为未知，打开会话时由 OAR 核对所选的可执行文件，
+在实际启动时注入并核对每次 Messages 请求的输出上限，若运行时未生效则在发送模型请求前以
+`oar_dsh_output_token_limit_unsupported` 拒绝。如果运行时不可用，请恢复运行时或修正路径，
+然后发起新的 Turn。
 
 For DSH operations using OAR, inspection reports `owned_oar_mcp` and a null
 runtime probe. Output limits outside 1–32,768 tokens fail with

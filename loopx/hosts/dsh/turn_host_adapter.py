@@ -132,6 +132,8 @@ def build_oar_dsh_session_params(
     }
     if reasoning_effort is not None:
         params["effort"] = reasoning_effort
+    if max_tokens is not None:
+        params["maxTokens"] = max_tokens
     if runtime_bin is not None:
         params["executablePath"] = str(runtime_bin)
     if resume_session_id is not None:
@@ -272,7 +274,7 @@ def run_dsh_turn(
     try:
         opened = client.open_session(open_params)
     except OarHostError as exc:
-        if exc.code == "oar_runtime_unavailable":
+        if exc.code in {"oar_runtime_unavailable", "oar_dsh_output_token_limit_unsupported"}:
             raise BuiltInHostError(exc.code, failure_kind="contract_rejected") from exc
         if resume_existing:
             raise BuiltInHostError(
@@ -295,10 +297,15 @@ def run_dsh_turn(
         prompt_payload: dict[str, object] = {"sessionKey": session_key, "input": prompt}
         if request_timeout_seconds is not None:
             prompt_payload["timeoutMs"] = int(max(1.0, request_timeout_seconds) * 1000)
-        prompt_result = client.prompt(
-            prompt_payload,
-            timeout=(request_timeout_seconds + 15.0) if request_timeout_seconds is not None else 600.0,
-        )
+        try:
+            prompt_result = client.prompt(
+                prompt_payload,
+                timeout=(request_timeout_seconds + 15.0) if request_timeout_seconds is not None else 600.0,
+            )
+        except OarHostError as exc:
+            if exc.code == "oar_dsh_output_token_limit_unsupported":
+                raise BuiltInHostError(exc.code, failure_kind="contract_rejected") from exc
+            raise
     finally:
         try:
             client.close_session(session_key)
