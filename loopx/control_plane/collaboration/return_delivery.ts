@@ -542,17 +542,14 @@ async function prepareReturn(command: ReturnCommand, state: JsonObject): Promise
     return returnResponse();
   }
   const priorStatus = (command.exact ? admission?.prior_status : null) ?? state.status ?? "queued";
-  const verify = priorStatus === "verification_required" || command.exact && state.attempt != null;
   if (command.exact) {
-    // The App holds a per-result effect lock and appends by stable message ID.
-    // Once that lock is free, a local-only append can safely resume at once.
-    const expiresAt = sourceChatReturn && !verify ? command.now : shiftedClock(command.now, 60);
     state = { ...state, status: "admitted", goal_ref: reply.goal_ref,
       admission: { token: randomUUID().replaceAll("-", ""), prior_status: priorStatus, admitted_at: command.now,
-        expires_at: expiresAt } };
+        expires_at: shiftedClock(command.now, 60) } };
     delete state.retry_at;
     await writeDeliveryState(command, state);
   }
+  const verify = priorStatus === "verification_required" || command.exact && state.attempt != null;
   return returnResponse({ action: sourceChatReturn ? "private" : verify ? "verify" : "send",
     text: returnTranscriptText(reply, command.exact), message_id: returnMessageId(String(command.request.request_id), command.key),
     ...((priorStatus === "queued" || priorStatus === "retry_pending") && !command.exact && !sourceChatReturn && state.attempt == null

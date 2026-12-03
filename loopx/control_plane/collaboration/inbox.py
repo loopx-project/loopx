@@ -635,7 +635,10 @@ def _result_observation(key, value):
 
 
 def iter_result_paths(folder: Path, *, after_request_id: str | None = None):
-    folders = sorted(folder.glob("*"))
+    # A Chat return needs a registered File route even when its peer database
+    # is unavailable. Route-less peer history cannot be delivered by this pump.
+    routes = {path.stem for path in (folder.parent / "roundtrips").glob("*.json")}
+    folders = sorted(path for path in folder.glob("*") if path.name in routes)
     request_ids = [path.name for path in folders if BARE_SHA256_PATTERN.fullmatch(path.name)]
     peer_requests = set()
     if request_ids:
