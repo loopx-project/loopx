@@ -708,8 +708,6 @@ class BenchmarkCodex(CodexOffline):
             env["PATH"] = self._task_path
         if self.execution.semantic_unit_fold_json is None:
             env.pop(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV, None)
-        if self.execution.context_strategy_mode == "off":
-            env.pop(LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV, None)
         env.update(
             {
                 "PYTHONPATH": _SRC,
@@ -750,8 +748,8 @@ class BenchmarkCodex(CodexOffline):
                    if self.claim_ttl_seconds is not None else {}),
                 **({LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV: self.execution.semantic_unit_fold_json}
                    if self.execution.semantic_unit_fold_json is not None else {}),
-                **({LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: self.execution.context_strategy_mode}
-                   if self.execution.context_strategy_mode != "off" else {}),
+                # Always set "off"|"auto" explicitly so container-inherited "auto" cannot leak into an off trial.
+                LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: self.execution.context_strategy_mode,
                 "CODEX_BIN": "/usr/local/bin/codex",
                 "MODEL_NAME": (self.model_name or "").split("/", 1)[-1],
                 "REASONING_EFFORT": str(
