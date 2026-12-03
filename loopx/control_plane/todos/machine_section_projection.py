@@ -12,10 +12,12 @@ from typing import Any, Iterable, cast
 
 import hashlib
 import json
+import math
 import re
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 
 from ..coordination.coordination_state_contract import (
     TODO_CANONICAL_READ_RECORD_FIELDS,
@@ -322,13 +324,26 @@ def _validate_projection_decision_scope(
         ) from exc
 
 
-def _record_sort_key(record: Mapping[str, object]) -> tuple[int, str]:
+def _created_at_seconds(record: Mapping[str, object]) -> float:
+    raw = record.get("created_at")
+    if not isinstance(raw, str):
+        return math.inf
+    try:
+        created = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return math.inf
+    return created.timestamp() if created.tzinfo is not None else math.inf
+
+
+def _record_sort_key(record: Mapping[str, object]) -> tuple[int, float, str]:
+    # A native record has no persisted index and its id is a content hash, so
+    # creation time keeps a planner's equal-priority steps in written order.
     raw_index = record.get("index")
     try:
         index = int(raw_index) if isinstance(raw_index, (str, int)) else 2**31 - 1
     except (TypeError, ValueError):
         index = 2**31 - 1
-    return index, str(record.get("todo_id") or "")
+    return index, _created_at_seconds(record), str(record.get("todo_id") or "")
 
 
 def _render_record(

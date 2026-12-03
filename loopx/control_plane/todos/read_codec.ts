@@ -225,13 +225,35 @@ export function handoffSource(item: JsonObject): JsonObject {
     goal_id: "", source: "", legacy_id: todoId ? null : legacyHandoffId(item)};
 }
 
+function createdAtMilliseconds(value: JsonObject): number {
+  const parsed = typeof value.created_at === "string" ? Date.parse(value.created_at) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+}
+
+/**
+ * Display positions in creation order. Providers store Todos by `todo_id`, a
+ * content hash, so the stored order says nothing about the order in which a
+ * planner wrote equal-priority steps. `created_at` carries mixed UTC offsets,
+ * so it is compared as an instant; stored order breaks ties.
+ */
+function creationPositions(values: JsonObject[]): number[] {
+  const created = values.map(createdAtMilliseconds);
+  const order = values.map((_, offset) => offset)
+    .sort((left, right) => created[left]! - created[right]! || left - right);
+  const positions = new Array<number>(values.length);
+  order.forEach((offset, rank) => { positions[offset] = rank + 1; });
+  return positions;
+}
+
 /** Provider records are already decoded. This changes presentation, never authority. */
 export function canonicalTodoReadItems(values: JsonObject[]): JsonObject[] {
+  const positions = creationPositions(values);
   return values.map((value, offset) => {
     const archived = value.archive_state === "archive", native = value.schema_version === "todo_domain_record_v0";
-    const row = {...value, ...(archived ? {source_section: "Completed Work Archive", index: offset + 1} : {}),
+    const index = positions[offset]!;
+    const row = {...value, ...(archived ? {source_section: "Completed Work Archive", index} : {}),
       ...(native ? {schema_version: "todo_item_v0", source_section: archived ? "Completed Work Archive" :
-        value.role === "agent" ? "Agent Todo" : "User Todo / Owner Review Reading Queue", index: offset + 1} : {})};
+        value.role === "agent" ? "Agent Todo" : "User Todo / Owner Review Reading Queue", index} : {})};
     return row;
   });
 }
