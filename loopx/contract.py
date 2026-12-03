@@ -136,7 +136,9 @@ LEAK_RULES = {
         pattern=re.compile(
             "|".join(
                 [
-                    "Bear" + "er" + r"\s+[A-Za-z0-9._-]+",
+                    # RFC 6750 token68 may begin with `+`, `/` or `~`; one such
+                    # character alone (a regex literal) is not a credential.
+                    "Bear" + "er" + r"\s+(?:[A-Za-z0-9._-]+|[A-Za-z0-9._~+/-]{2,})",
                     "AK" + "IA" + r"[0-9A-Z]{16}",
                     r"(?<![A-Za-z0-9_])" + "tok" + "en=",
                     r"(?<![A-Za-z0-9_])" + "pass" + "word=",
@@ -274,9 +276,12 @@ CREDENTIAL_HIGH_ENTROPY_VALUE_PATTERN = re.compile(r"[A-Za-z0-9._-]{20,}")
 # A Bearer credential is an RFC 6750 token68, whose base64 alphabet also uses
 # `+`, `/`, `~` and trailing `=`. The generic high-entropy class stops at the
 # first such character, so without this rule a standard base64 token was
-# classified as a prose reference.
+# classified as a prose reference. Padding counts toward the length: a 13- or
+# 14-byte secret encodes to 18 or 19 characters plus `=` padding. Like the
+# generic class this is a prefix match, so an escape or delimiter after the
+# value (`\r\n`, `\"`, `<`, `:`, `&`) does not hide it.
 CREDENTIAL_BEARER_TOKEN68_PATTERN = re.compile(
-    r"[A-Za-z0-9._~+/-]{20,}=*(?=$|[\s\"'`,;)\]}])"
+    r"[A-Za-z0-9._~+/-]{18,}=*"
 )
 CREDENTIAL_VARIABLE_REFERENCE_PATTERN = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*[,)\]}]"
@@ -375,7 +380,8 @@ def _credential_value_is_reference(value: str, *, bearer: bool = False) -> bool:
     if CREDENTIAL_HIGH_ENTROPY_VALUE_PATTERN.match(value):
         return False
     if bearer:
-        return CREDENTIAL_BEARER_TOKEN68_PATTERN.match(value) is None
+        token68 = CREDENTIAL_BEARER_TOKEN68_PATTERN.match(value)
+        return token68 is None or len(token68.group(0)) < 20
     return bool(CREDENTIAL_VARIABLE_REFERENCE_PATTERN.match(value))
 
 
