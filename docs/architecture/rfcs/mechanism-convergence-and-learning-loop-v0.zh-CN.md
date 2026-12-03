@@ -80,6 +80,25 @@
 | [Turn #8484，已关闭](https://github.com/loopx-project/loopx/pull/8484#issuecomment-7077914928) · `b7e4e01cc423` | [批量计划](https://github.com/loopx-project/loopx/pull/9090)和[受管 Codex Worker 写回隔离](https://github.com/loopx-project/loopx/pull/9129)支撑单 Worker 路径。 | 通过真实调用方验证显式启用的 Controller/Worker 双会话生命周期，晋升前比较同预算成果。 |
 | [方法算子 #8516，已关闭](https://github.com/loopx-project/loopx/pull/8516#issuecomment-7077915849) · `92c3d38d7adc` | [Todo meta-goal 定义](https://github.com/loopx-project/loopx/pull/9209)与[持久化](https://github.com/loopx-project/loopx/pull/9214)、[verifier hook 契约](https://github.com/loopx-project/loopx/pull/9262)和[显式启用的分阶段预取](https://github.com/loopx-project/loopx/pull/9213)已按各自归属合入。 | 沿各自真实调用方验证采用和成果。执行权由 Turn 生命周期管理。 |
 
+[显式启用的 Codex CLI 预览](https://github.com/loopx-project/loopx/pull/9941)
+在一个 C1 Turn 内使用两个原生会话。Core 在保存结果前退出时，可读回与原尝试匹配的
+Controller 完成记录，沿用原尝试继续独立校验和结算。原生尝试未结束或归属不明时继续
+挂起。
+
+CLI 接续候选在复用原会话对前核对 Goal 的原始权威创建回执和各角色最近完成的原生输入。
+File 和 SQLite 固定响应演练验证了新 Turn 重新准入、只结算一次、各角色只计入新请求，
+以及前驱 Turn 字节不变。过期前驱在启动前被拒绝。File 和 SQLite 的恢复用例还在
+Controller 已完成、Core 尚未保存最终用量时中断。原 Turn 以用量未知结算，后继 Turn
+仍能核验并续接原会话对。Workbench 安装版和同预算产品验收仍待完成。
+
+[既有 benchmark worker](../../../benchmark/README.md#c1-controllerworker-conformance)
+可选用同一 C1 双角色预览，恢复沿用原 Turn 身份。File 和 SQLite 的本地 Codex 演练采用
+固定模型响应，验证了独立拒绝、成功仅扣额一次，以及零新增模型请求的回执重放。SQLite 上
+还在 Core 写入结果前终止进程，worker 用原实例 ID 找回原 Turn，从独立校验继续，新增模型
+请求为零。共享入口已通过源码验收。原 Turn 保留各角色的累计 token 报告，独立校验成功、
+拒绝及恢复均保留归因，缺失报告的角色保留为未观测。可比预算下的验收成果和完整成本
+仍待测量。
+
 ### 4.4 本次设计要补的组合边界
 
 执行统一已有 C1/C4/C9 归属；Stride 已有 `next_probe` 的预测/采用条件及 `previous_review`，局部选择、执行观察和后续读回也已有实现。缺口不能一概描述为“没有闭环”。需要在真实调用方上核对：当时的预期是否进入工作、反馈是否检验它、下一决定是否消费结果，以及重复解释是否仍由多个模块维护。
@@ -164,7 +183,7 @@ flowchart TD
 
 | 变化 | 现有落点与目标责任 | 融合完成的证据 |
 | --- | --- | --- |
-| 普通执行与恢复 | `quota.py::_publish_quota_result`、`quota/cli_projection.py`、`turn_driver/driver.py::build_loopx_turn_plan` 及 heartbeat 调用方沿 C1/C4/C9 进入同一生命周期。 | 一处维护共同准入后规则及结果写回；调用方已迁移，重复正常 writer/失败解释器退役，历史 reader 有明确消费者。 |
+| 普通执行与恢复 | `quota_result_delivery.py::_publish_quota_result`、`quota/cli_projection.py`、`turn_driver/driver.py::build_loopx_turn_plan` 及 heartbeat 调用方沿 C1/C4/C9 进入同一生命周期。 | 一处维护共同准入后规则及结果写回；调用方已迁移，重复正常 writer/失败解释器退役，历史 reader 有明确消费者。 |
 | 一次方法判断的输入 | `explore/turn_context.py`、`work_items/replan_context.ts`、`yardstick_decision.ts` 及 capability hooks 交付同源、当时可见的证据。 | 重复读取/范围解释归同一 typed owner；没有各自产生竞争 next action 的能力链，也不把 Decision Context 变成总入口。 |
 | 预期、执行与下一决定 | `stride_policy.ts`、`explore/result_writeback.py`、`explore_execution_observation.ts`、`projectWorkYardstickCue`、`decisionFollowthrough`。 | 真实 caller 可追踪预期、实际方法、结果与下一工作；修复缺失 producer/consumer 后删除被替代的摘要重建或平行判断，不只增加字段。 |
 | 跨任务知识与校准 | Reward Memory 的 `experience_quality.py`、`turn_hooks.py`、`application.py`、`memory_utility.py`；预测评价沿原研究实验与 Target/Stride 归属。 | 经验引用、预测校准、策略收益分别有消费者和证据；按需补关联，不把 recall、utility reducer 或 Core 变成新策略调度器。 |
@@ -253,6 +272,18 @@ File 和 SQLite 的回归覆盖结算后双向切换、原生命周期回执重�
 | 关闭、故障、旧宿主与恢复 | 原合法工作和义务保持，无新增必需字段或评估调用；回放不重写旧预测、不双写/双扣；旧 context-applied 的方法采用仍未知。 |
 | 效用与过程发布 | 预测校准、经验采用、同预算策略收益分别报告；成功不自动等于 helpful，Skill 的验证/发布/安装/激活分别读回。 |
 
+Core 和 Research 2.4.1 的实装组合在 File、SQLite 上均通过共用回归。卸载后，历史
+Turn 的原命令与新 Turn 捕获的命令均可分页读取同一 Goal 已确认和已反驳的证据。
+过时游标要求从首页重读，只有 Research 提供的写入被拒绝。重装同版后恢复汇总和
+记录命令。原捕获、注册表和结果日志逐字节一致，扣额为零。此结果覆盖本地安装和
+补读边界。[实装回归](../../../tests/test_core_research_distribution.py#L628)
+
+C1 本地组合还在 File 和 SQLite 上用固定回环响应执行了原生 Codex CLI。首个 Turn 在
+两只 wheel 均已安装时结算。卸载 Research 后，新准入的 Turn 复用同一对 Controller 和
+Worker 会话并独立结算。两份执行捕获都能分页读到同一组四条证据，旧游标在修订变化后被
+拒绝。重装同版恢复了汇总和记录模板。补读和重装共新增零次模型请求、零次扣额，两份捕获、
+Goal 注册表和 Explore 结果日志逐字节保留。
+
 App 通过本机全局注册表打开原托管会话时，原生命令按注册信息解析 Goal 的来源注册表和
 runtime。Todo 选择、租约准备、声明的验证和结算均使用该来源。重放返回原 Turn，来源缺失
 时会在登记新 Turn 前拒绝。[App 托管会话回归](../../../tests/test_native_steward_turn_host.py)
@@ -311,6 +342,15 @@ Host Turn，时限 180 秒。两种方法都通过 115/115 项独立产物检查
 Host 结果缺少必填的 `next_action` 字段。预算化规划结算 6/6 次。两组执行及验证耗时分别约 510 秒和
 651 秒，共用准备耗时约 26 秒。规划组的未缓存输入和输出 token 均更多。实际计费和共同人工成本未计量。
 
+**结算失败的敏感性复核。** 两组都成功结算的五对用例中，两组各通过全部 98 项独立检查，
+规划组执行和独立验收多用 128.903 秒。六对用例逐一去掉任意一对后，规划组仍多用
+65.490 至 148.036 秒。登记的对照保留全部六对用例及失败 Turn。
+
+在双方都结算的五对用例中，原用量记录还显示，规划组多用 40,040 个未缓存输入 token、
+81,024 个缓存输入 token 和 3,941 个输出 token。在这五对中逐一去掉任意一对，三类 token
+和实测耗时的差值仍为正。给同一类 token 在两组采用相同的非负单价时，只要其中一项单价为正，
+这五对用例的按量成本就更高。实际计费和共同人工成本尚未计量。
+
 复核原始 Host 事件后，规划组的原生执行多用约 143 秒。首次可见检查前约 51 秒，从首次检查到首次通过约
 22 秒，首次通过后约 70 秒。12 次执行都在首次检查前写下预测。5 次的方法描述超过收集器的 290 字符
 上限，这一上限没有写进共同任务。已冻结的预测分析仍排除这 5 次。
@@ -324,6 +364,11 @@ Host 结果缺少必填的 `next_action` 字段。预算化规划结算 6/6 次�
 全过概率 90%，实际有用例未通过。两次通过验收且可
 对照事前耗时预测的执行，分别比预测少约 159 秒和 234 秒。校准稳定性、迁移改善和策略收益仍待验证。
 [复算分段计时、预测排除和冻结评估分数](https://github.com/loopx-project/loopx/pull/9668#issuecomment-7287223827)。
+
+在预测能否通过全部留出检查时，现行方法在两项任务上的平均 Brier 分数为 0.4148。
+规划组唯一可核对的事前预测得分 0.0324。将缺失预测的概率在 0 到 1 之间取值，规划组
+两项任务的平均分范围为 0.0162 至 0.5162。这个范围包含现行方法的分数，现有数据无法判定
+哪组校准更好。
 
 下一轮本地对照拟保留现行方法作为对照组。在共同任务里明示预测长度限制和精确输入词表，冻结能区分
 可行动作的可见检查，单独保留留出验收。先预留最终验收预算，在新证据可能改变可行路径或能否验收时
@@ -346,6 +391,12 @@ Codex CLI 0.172.0、中等推理强度的 GPT-5.6-Sol，每个任务各一次 Ho
 68.6 秒。两组各有四次验收通过，样本缺少可用于校准的失败结果。两组运行期间均无外部人工介入，
 账单和试验设计耗时尚未测量。当前样本未证实选择性规划能改善结果或降低已测成本。
 [逐轮复算结算、独立检查、预测顺序及耗时误差](https://github.com/loopx-project/loopx/pull/9681#issuecomment-7292653898)。
+
+**固定耗时基线。** 回顾性计算取早期现行方法中已结算且有可核对预测的四个 Turn 的剩余耗时中位数。
+剩余耗时从首次观测到预测算至 Host 结束。同一个 61.7 秒的固定估计用于后续四对任务时，
+现行组和选择性规划组的平均绝对误差分别为 17.1 秒和 21.7 秒。从早期拟合样本逐一剔除任意一条，
+固定估计的误差仍低于两组各自的模型预测。两批任务的源码版本不同，后续两组均通过验收。
+后续可在事前冻结该固定基线，继续比较耗时预测。
 
 **已保存会话的逐请求用量。** 下列三组对照的 24 个会话均完成逐请求与原生累计计数的对账。
 请求按模型响应标识去重。已保存的轨迹中没有压缩请求，两种累计口径在这些会话中相同。
@@ -592,6 +643,12 @@ Goal、Agent、Todo 与原启动配置，再建立绑定。需用安装版 CLI �
 | 有证据支持的跨任务改进 | Reward Memory 传递条件性经验，原策略 owner 决定是否采用校准/学习值；Skill 另行资格化。 | 新任务中的真实选择、执行与结果，包含失配/反例/撤销及完整成本；application 扩展仅为缺失关联的 caller 实施。 |
 | 执行融合 | 从已交付的 [C1 工作契约](https://github.com/loopx-project/loopx/pull/8956)、[Complete Turn 默认路径](https://github.com/loopx-project/loopx/pull/9176)及[原 Turn 执行丢失收口](https://github.com/loopx-project/loopx/pull/9246)继续迁移 C1/C4/C9 调用方。 | 对照原单会话的语义、成果、成本和恢复。退役重复正常路径，双角色独立验收。 |
 
+[原生双角色预览](../../reference/protocols/loopx-turn-v0.md#repeatable-codex-cli-qualification)
+已接入 C1 内置 Codex 入口。两个角色沿用原 Turn 日志和 Host 尝试绑定，可按原作用域读回。
+独立校验、回执与扣额沿用原 Turn，失败或状态不明时保留原生观察供核对。CLI 接续候选已在
+有原始权威创建回执的 Goal 上验证新准入 Turn 复用原会话对。失去尝试后的自动重连、
+Workbench 安装版接入和完整成本对照仍待验证。
+
 **源码 checkpoint：普通执行关联（2026-11-15）。** 既有
 [`work Yardstick 读取模块`](../../../loopx/control_plane/work_items/yardstick_decision.ts)
 直接消费 confirmed 的普通执行 finding，无需重复声明决策。复用 canonical 历史
@@ -695,7 +752,8 @@ Mapping 拒绝顺序、精确整数 IO、会话 ID 解码、轮询时钟及 pend
 Goal 来源。[File/SQLite worker 回归](../../../tests/control_plane/test_worker_observation_recovery_cli.py)
 覆盖双向切换后保留原未知尝试、来源缺失或变更时保持暂停，以及遵守 Core Stop。
 [原回执检查](../../../tests/control_plane/test_external_worker_replan_cli.py)
-验证精确的原结算和仅一次扣额后，才允许执行新准入的工作。
+验证精确的原结算和仅一次扣额后，才允许执行新准入的工作。结算完成后，Worker 读取原身份
+和已验证的结算结果。恢复期间由结算读取器提供原记录正文。
 
 停止写入且无活动租约时，File/SQLite 双向切换均能保留已准备的 C1 捕获。在隔离的
 软认领 Goal 中，经全局链接运行的 C4 worker 和 Turn 适配器读回原未结算操作的标识，

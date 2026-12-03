@@ -11,6 +11,7 @@ from datetime import timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from ...agent_registry import load_goal_from_registry
 from .steward_triage import (
     StewardFastPathError,
     build_portfolio_triage_projection,
@@ -95,6 +96,14 @@ def native_goal_source(controller: _GoalSourceController, goal_id: str) -> tuple
         runtime_root_override=goal_runtime_root_override(registry, controller.coordination_runtime_root),
     )
     return Path(route["source_registry"]), Path(route["source_runtime_root"])
+
+
+def native_goal_periodic_report_config(controller: _GoalSourceController, goal_id: str) -> Mapping[str, object]:
+    registry_path, _ = native_goal_source(controller, goal_id)
+    goal = load_goal_from_registry(registry_path, goal_id)
+    control_plane = goal.get("control_plane") if isinstance(goal, Mapping) else None
+    report_config = control_plane.get("periodic_report") if isinstance(control_plane, Mapping) else None
+    return report_config if isinstance(report_config, Mapping) else {}
 
 
 def native_command(controller: Any, argv: list[str]) -> dict[str, Any]:

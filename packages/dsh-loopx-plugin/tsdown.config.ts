@@ -3,12 +3,12 @@ import { defineConfig } from 'tsdown'
 export default defineConfig({
   name: 'dsh-loopx-plugin/host',
   entry: {
-    index: 'build-temp/host/index.js',
-    'init-command': 'build-temp/host/init-command.js',
-    driver: 'build-temp/host/driver.js',
-    observer: 'build-temp/host/observer.js',
-    'native-operation-context': 'build-temp/host/native-operation-context.js',
-    'native-operation': 'build-temp/host/native-operation.js',
+    index: 'build-temp/host/packages/dsh-loopx-plugin/src/index.js',
+    'init-command': 'build-temp/host/packages/dsh-loopx-plugin/src/init-command.js',
+    driver: 'build-temp/host/packages/dsh-loopx-plugin/src/driver.js',
+    observer: 'build-temp/host/packages/dsh-loopx-plugin/src/observer.js',
+    'native-operation-context': 'build-temp/host/packages/dsh-loopx-plugin/src/native-operation-context.js',
+    'native-operation': 'build-temp/host/packages/dsh-loopx-plugin/src/native-operation.js',
   },
   outDir: 'lib',
   format: ['esm'],
