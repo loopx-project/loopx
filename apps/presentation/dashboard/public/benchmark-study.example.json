@@ -169,6 +169,20 @@
           "median": null
         }
       },
+      "terminal_effort": {
+        "duration_ms": {
+          "measured_run_count": 2,
+          "observed_sum": 10800000
+        },
+        "token_count": {
+          "measured_run_count": 1,
+          "observed_sum": 120000
+        },
+        "estimated_cost_usd": {
+          "measured_run_count": 0,
+          "observed_sum": null
+        }
+      },
       "failure_class_counts": {
         "contract_miss": 1,
         "none": 1
@@ -263,6 +277,20 @@
           "median": null
         }
       },
+      "terminal_effort": {
+        "duration_ms": {
+          "measured_run_count": 1,
+          "observed_sum": 7200000
+        },
+        "token_count": {
+          "measured_run_count": 0,
+          "observed_sum": null
+        },
+        "estimated_cost_usd": {
+          "measured_run_count": 0,
+          "observed_sum": null
+        }
+      },
       "failure_class_counts": {}
     },
     {
@@ -350,6 +378,20 @@
           "denominator": 0,
           "mean": null,
           "median": null
+        }
+      },
+      "terminal_effort": {
+        "duration_ms": {
+          "measured_run_count": 2,
+          "observed_sum": 12000000
+        },
+        "token_count": {
+          "measured_run_count": 0,
+          "observed_sum": null
+        },
+        "estimated_cost_usd": {
+          "measured_run_count": 0,
+          "observed_sum": null
         }
       },
       "failure_class_counts": {
@@ -443,6 +485,20 @@
           "denominator": 0,
           "mean": null,
           "median": null
+        }
+      },
+      "terminal_effort": {
+        "duration_ms": {
+          "measured_run_count": 1,
+          "observed_sum": 7800000
+        },
+        "token_count": {
+          "measured_run_count": 0,
+          "observed_sum": null
+        },
+        "estimated_cost_usd": {
+          "measured_run_count": 0,
+          "observed_sum": null
         }
       },
       "failure_class_counts": {}

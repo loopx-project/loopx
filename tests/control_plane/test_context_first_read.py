@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 from argparse import Namespace
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -14,9 +17,69 @@ import pytest
 
 from loopx.cli_commands.quota_capture import model_context_reference, native_context_capture_view, read_context_capture
 from loopx.cli_commands.quota_capture import handle_native_context_command
+from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.turn_driver import codex_context
 from loopx.control_plane.turn_driver.decision_capture import capture_page_range
+from loopx.entrypoint import main as loopx_cli_main
+from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from tests.control_plane.codex_checkpoint_fixture import selected_context_values
+from tests.managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    sqlite_runtime_tmp = tmp_path_factory.mktemp("context-first-read-sqlite-runtime")
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(sqlite_runtime_tmp, mp)
+    mp.setenv("LOOPX_USAGE_PING", "0")
+    try:
+        yield sqlite_runtime_tmp
+    finally:
+        captured = capture_disposable_effect_runtimes(sqlite_runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(sqlite_runtime_tmp, captured)
+
+
+def _run_cli_inprocess(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path | None = None,
+    raw_guard: bool = True,
+) -> tuple[int, dict]:
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    argv = [
+        "--registry",
+        str(registry_path),
+        "--runtime-root",
+        str(runtime),
+        "--format",
+        "json",
+        *args,
+    ]
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd()
+    target_cwd = REPO_ROOT if cwd is None else cwd
+    try:
+        os.chdir(target_cwd)
+        with effect_runtime_request_scope(), redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            try:
+                code = int(loopx_cli_main(argv))
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    finally:
+        os.chdir(previous_cwd)
+    raw = stdout_buf.getvalue().strip()
+    assert raw, f"CLI produced no JSON stdout (code={code}): {stderr_buf.getvalue()}"
+    return code, json.loads(raw)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -727,11 +790,9 @@ def test_cba_active_write_scope_stays_on_demand_while_summary_counts_stay_on_pag
 def test_claim_preparation_keeps_required_write_scopes_off_quota_surface(tmp_path, monkeypatch, provider):
     from test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, _configure_repository_write_todo, _heartbeat_receipt_count,
-        _initialize_fixture_authority, _initialize_git_checkout, _run_cli, _spend_run_count, _write_fixture,
+        _initialize_fixture_authority, _initialize_git_checkout, _spend_run_count, _write_fixture,
     )
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     project, runtime, registry = _write_fixture(tmp_path)
     scopes = [f"src/area-{index:03d}/implementation/entrypoints/**" for index in range(355)]
@@ -752,7 +813,7 @@ def test_claim_preparation_keeps_required_write_scopes_off_quota_surface(tmp_pat
     _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
 
     def cli(*args):
-        code, result = _run_cli(registry, runtime, *args, cwd=workspace)
+        code, result = _run_cli_inprocess(registry, runtime, *args, cwd=workspace)
         assert code == 0 and result["ok"], result
         return result
 
@@ -843,9 +904,7 @@ def test_prepared_initial_read_keeps_exact_body_without_retransmitting_unused_pr
     tmp_path, monkeypatch, decision, opaque,
 ):
     from loopx.control_plane.quota import turn_envelope
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     tmp_path.chmod(0o700)
     decision["unselected_evidence"] = "Historical evidence remains available. " * 10000
     decision["unselected_structure"] = {f"unread_branch_{index}": {"detail": index} for index in range(500)}
@@ -1168,13 +1227,11 @@ def test_ready_opening_keeps_controls_readable_with_a_large_write_scope(
     from test_codex_context_lifecycle import deliver, setup
     from test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, _configure_read_only_todo, _heartbeat_receipt_count, _initialize_fixture_authority,
-        _run_cli, _spend_run_count, _write_fixture,
+        _spend_run_count, _write_fixture,
     )
     from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
     from loopx.boundary_authority import build_checkpointed_boundary_authority_entry
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     state = _configure_read_only_todo(project)
     narrative = "Keep the current verification requirements visible. " * 130
@@ -1213,7 +1270,7 @@ def test_ready_opening_keeps_controls_readable_with_a_large_write_scope(
     event = setup(journal, monkeypatch)
 
     def cli(*args):
-        code, result = _run_cli(registry, runtime, *args, cwd=project)
+        code, result = _run_cli_inprocess(registry, runtime, *args, cwd=project)
         assert code == 0 and result["ok"], result
         return result
 
@@ -1377,22 +1434,20 @@ def test_ready_opening_keeps_controls_readable_with_a_large_write_scope(
 def test_advertised_native_reader_keeps_the_complete_current_contract_across_pages(tmp_path, monkeypatch, provider):
     from test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, _heartbeat_receipt_count, _initialize_fixture_authority,
-        _run_cli, _spend_run_count, _write_fixture,
+        _spend_run_count, _write_fixture,
     )
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
-    code, claim = _run_cli(registry, runtime, "todo", "claim", "--goal-id", GOAL_ID,
+    code, claim = _run_cli_inprocess(registry, runtime, "todo", "claim", "--goal-id", GOAL_ID,
         "--todo-id", TODO_ID, "--agent-id", AGENT_ID, "--claimed-by", AGENT_ID, cwd=project)
     assert code == 0 and claim["ok"], claim
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     original_state = state.read_bytes()
     turn_id = "native-first-read"
-    code, view = _run_cli(registry, runtime, "quota", "should-run", "--codex-app",
+    code, view = _run_cli_inprocess(registry, runtime, "quota", "should-run", "--codex-app",
         "--context-delivery", "on", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
         "--todo-id", TODO_ID, "--turn-instance-id", turn_id, cwd=project)
     assert code == 0 and view["mode"] == "full", view
@@ -1410,7 +1465,7 @@ def test_advertised_native_reader_keeps_the_complete_current_contract_across_pag
             words[words.index(option) + 1] = "4500"
         content = []
         for _ in range(20):
-            code, page = _run_cli(registry, runtime, *words[words.index("quota"):], cwd=project)
+            code, page = _run_cli_inprocess(registry, runtime, *words[words.index("quota"):], cwd=project)
             assert code == 0 and page["ok"], page
             assert len((json.dumps(page, ensure_ascii=False, separators=(",", ":")) + "\n").encode()) <= 4500
             assert capture_page_range(page, raw=raw, digest=reference["sha256"]) is None
@@ -1452,12 +1507,12 @@ def test_advertised_native_reader_keeps_the_complete_current_contract_across_pag
             continue
         assert values[path] == item
     assert values[vision_path + "/rule"] == expected_cli[vision_path]["rule"]
-    code, detail = _run_cli(registry, runtime, "quota", "context-read", "--reference-file",
+    code, detail = _run_cli_inprocess(registry, runtime, "quota", "context-read", "--reference-file",
         view["recovery"]["reference_file"], "--select", vision_path, "--page-bytes", "8000",
         "--max-page-output-bytes", "9000", cwd=project)
     assert code == 0 and detail["eof"]
     assert selected_context_values(detail["content"])[vision_path] == expected_cli[vision_path]
-    code, fallback = _run_cli(registry, runtime, "quota", "context-read", "--reference-file",
+    code, fallback = _run_cli_inprocess(registry, runtime, "quota", "context-read", "--reference-file",
         view["recovery"]["reference_file"], "--select", actions_path, cwd=project)
     assert code == 0 and fallback["eof"]
     assert selected_context_values(fallback["content"])[actions_path] == [command]
@@ -1917,16 +1972,14 @@ def test_native_ready_opening_bounds_suggested_outcomes(
 
 def test_ready_quota_cli_opening_bounds_suggested_outcomes_and_discloses_parents(tmp_path, monkeypatch):
     from test_codex_context_lifecycle import setup
-    from test_quota_settlement_cli import AGENT_ID, GOAL_ID, TODO_ID, _initialize_fixture_authority, _run_cli, _write_fixture
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    from test_quota_settlement_cli import AGENT_ID, GOAL_ID, TODO_ID, _initialize_fixture_authority, _write_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     state.write_text(state.read_text(encoding="utf-8").replace("status: active-read-only", "status: active"), encoding="utf-8")
     registry.write_text(registry.read_text(encoding="utf-8").replace('"active-read-only"', '"active"'), encoding="utf-8")
     _initialize_fixture_authority(project, runtime, provider="sqlite", handoff_mode="hard_lease")
-    code, claim = _run_cli(registry, runtime, "todo", "claim", "--goal-id", GOAL_ID,
+    code, claim = _run_cli_inprocess(registry, runtime, "todo", "claim", "--goal-id", GOAL_ID,
         "--todo-id", TODO_ID, "--agent-id", AGENT_ID, "--claimed-by", AGENT_ID, cwd=project)
     assert code == 0 and claim["ok"], claim
     for oid in ("first", "second", "third", "fourth"):
@@ -1941,9 +1994,9 @@ def test_ready_quota_cli_opening_bounds_suggested_outcomes_and_discloses_parents
                 } for item in range(25)],
                 "source": {"ref": f"fixture:{oid}-{index}", "summary": ("Supporting source evidence. " * 14).strip()},
             }), encoding="utf-8")
-            code, inspected = _run_cli(registry, runtime, "goal-acceptance", "inspect", "--goal-id", GOAL_ID, cwd=project)
+            code, inspected = _run_cli_inprocess(registry, runtime, "goal-acceptance", "inspect", "--goal-id", GOAL_ID, cwd=project)
             assert code == 0 and inspected["ok"], inspected
-            code, refined = _run_cli(registry, runtime, "goal-acceptance", "refine", "--goal-id", GOAL_ID,
+            code, refined = _run_cli_inprocess(registry, runtime, "goal-acceptance", "refine", "--goal-id", GOAL_ID,
                 "--agent-id", AGENT_ID, "--document", str(document),
                 "--expected-provider-revision", inspected["provider_revision"],
                 "--operation-id", f"op-{oid}-{index}", "--execute", cwd=project)
@@ -1952,7 +2005,7 @@ def test_ready_quota_cli_opening_bounds_suggested_outcomes_and_discloses_parents
     journal.mkdir(mode=0o700)
     captures.mkdir(mode=0o700)
     setup(journal, monkeypatch)
-    code, packet = _run_cli(registry, runtime, "quota", "should-run", "--codex-app",
+    code, packet = _run_cli_inprocess(registry, runtime, "quota", "should-run", "--codex-app",
         "--context-delivery", "on", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
         "--todo-id", TODO_ID, "--turn-instance-id", "cli-bounded-opening",
         "--codex-context-dir", str(journal), "--decision-output-root", str(captures), cwd=project)
@@ -1962,7 +2015,7 @@ def test_ready_quota_cli_opening_bounds_suggested_outcomes_and_discloses_parents
         parts = []
         while command:
             words = shlex.split(command)
-            rc, page = _run_cli(registry, runtime, *words[words.index("quota"):], cwd=project)
+            rc, page = _run_cli_inprocess(registry, runtime, *words[words.index("quota"):], cwd=project)
             assert rc == 0 and page["ok"], page
             parts.append(page["content"])
             command = page.get("next_command")
@@ -2765,12 +2818,10 @@ def test_native_first_read_reuses_only_observed_write_scope(tmp_path, monkeypatc
     from test_codex_context_lifecycle import deliver, setup
     from test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, _heartbeat_receipt_count,
-        _initialize_fixture_authority, _run_cli, _spend_run_count, _write_fixture,
+        _initialize_fixture_authority, _spend_run_count, _write_fixture,
     )
     from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     configuration = json.loads(registry.read_text())
     scopes = [f"docs/areas/{i:03d}/entrypoints/public-fixture/**" for i in range(270)]
@@ -2786,7 +2837,7 @@ def test_native_first_read_reuses_only_observed_write_scope(tmp_path, monkeypatc
     scope_path = "/goal_boundary/write_scope"
 
     def cli(*args, registry_path=registry):
-        code, payload = _run_cli(registry_path, runtime, *args, cwd=project)
+        code, payload = _run_cli_inprocess(registry_path, runtime, *args, cwd=project)
         assert code == 0 and payload["ok"], payload
         return payload
 
@@ -2958,12 +3009,10 @@ def test_native_first_read_reuses_only_the_observed_selected_todo_note(
     from test_codex_context_lifecycle import deliver, setup
     from test_quota_settlement_cli import (
         AGENT_ID, ALTERNATIVE_TODO_ID, GOAL_ID, TODO_ID, _heartbeat_receipt_count,
-        _initialize_fixture_authority, _run_cli, _spend_run_count, _write_fixture,
+        _initialize_fixture_authority, _spend_run_count, _write_fixture,
     )
     from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     configuration = json.loads(registry.read_text())
     configuration["goals"][0]["quota"]["allowed_slots"] = 6
@@ -2988,7 +3037,7 @@ def test_native_first_read_reuses_only_the_observed_selected_todo_note(
     captures.mkdir(mode=0o700)
 
     def cli(*args):
-        code, payload = _run_cli(registry, runtime, *args, cwd=project)
+        code, payload = _run_cli_inprocess(registry, runtime, *args, cwd=project)
         assert code == 0 and payload["ok"], payload
         return payload
 

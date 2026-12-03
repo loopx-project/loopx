@@ -50,6 +50,14 @@ for line in sys.stdin:
         if method == "thread/start":
             assert row["params"]["dynamicTools"][0]["name"] == "loopx_operation"
         emit({"id": row["id"], "result": {"thread": {"id": thread}, "model": "test-model", "reasoningEffort": "xhigh"}})
+    elif method == "thread/name/set":
+        if marker := os.environ.get("FAKE_OPERATION_THREAD_NAME_FILE"):
+            with open(marker, "a") as log:
+                print(json.dumps(row["params"]), file=log)
+        if os.environ.get("FAKE_OPERATION_REFUSE_THREAD_NAME"):
+            emit({"id": row["id"], "error": {"code": -32000, "message": "cannot persist fixture thread"}})
+        else:
+            emit({"id": row["id"], "result": {}})
     elif method == "turn/start":
         assert row["params"]["outputSchema"]["type"] == "object"
         properties = row["params"]["outputSchema"]["properties"]
@@ -582,6 +590,8 @@ for line in sys.stdin:
     elif row.get("method") == "thread/start":
         emit({"id": row["id"], "result": {"thread": {"id": thread},
             "model": "test-model", "reasoningEffort": "xhigh"}})
+    elif row.get("method") == "thread/name/set":
+        emit({"id": row["id"], "result": {}})
     elif row.get("method") == "turn/start":
         emit({"id": row["id"], "result": {"turn": {"id": turn}}})
         call_next()
@@ -732,6 +742,8 @@ def test_owned_app_server_process_authenticates_native_metadata_and_resumes_same
     executable.chmod(0o700)
     config_log = tmp_path / "mcp-config.jsonl"
     monkeypatch.setenv("FAKE_OPERATION_MCP_LOG", str(config_log))
+    name_log = tmp_path / "thread-names.jsonl"
+    monkeypatch.setenv("FAKE_OPERATION_THREAD_NAME_FILE", str(name_log))
     options = {
         "runtime_root": tmp_path / "runtime",
         "registry_path": _registered_host_goal(tmp_path),
@@ -762,6 +774,7 @@ def test_owned_app_server_process_authenticates_native_metadata_and_resumes_same
         **{**options, "source_route": {"host_surface": "codex-app", "thread_id": "source-two"}},
     )
     assert second["turn_key"] == "sha256:" + "b" * 64
+    assert [json.loads(line)["threadId"] for line in name_log.read_text().splitlines()] == [binding["session_id"]]
     configs = [json.loads(line) for line in config_log.read_text().splitlines()]
     assert [config["loopx_delegation"]["env"] for config in configs] == [
         {
@@ -785,6 +798,26 @@ def test_owned_app_server_process_authenticates_native_metadata_and_resumes_same
             _request(session_action="resume"),
             **{key: value for key, value in options.items() if key not in {"registry_path", "source_route"}},
         )
+
+
+def test_owned_app_server_refuses_to_publish_unpersisted_thread(tmp_path, monkeypatch):
+    executable = tmp_path / "fake-codex-operation"
+    executable.write_text(FAKE_SERVER)
+    executable.chmod(0o700)
+    request = _request()
+    runtime = tmp_path / "runtime"
+    prompt = tmp_path / "unexpected-prompt.txt"
+    monkeypatch.setenv("FAKE_OPERATION_REFUSE_THREAD_NAME", "1")
+    monkeypatch.setenv("FAKE_OPERATION_PROMPT_FILE", str(prompt))
+
+    with pytest.raises(BuiltInHostError, match="codex_operation_host_host_gate") as error:
+        run_codex_operation_host(
+            request, runtime_root=runtime, registry_path=_registered_host_goal(tmp_path),
+            project=tmp_path, codex_bin=str(executable), model="test-model", reasoning_effort="xhigh",
+        )
+    assert error.value.recovery_kind is None
+    assert load_codex_cli_session(runtime, lineage=_lineage(request)) is None
+    assert not prompt.exists()
 
 
 def test_admitted_turn_cli_launches_owned_transport_without_plain_cli_fallback(
