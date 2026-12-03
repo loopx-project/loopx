@@ -8,9 +8,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Mapping
-from importlib.machinery import ModuleSpec
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -2007,29 +2005,33 @@ def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider
     interrupted = outcome != "typed-stop"
     submissions = []
 
-    from unittest.mock import Mock
-
+    from loopx.control_plane.turn_driver import host_binding
     from loopx.hosts.dsh import turn_host_adapter
-    from loopx.hosts.oar_client import OarSessionClient
 
-    def prompt(payload, *, timeout):
-        submissions.append(payload["input"])
-        if interrupted:
-            raise KeyboardInterrupt
-        return {"text": json.dumps({
-            "result_kind": "iteration_failed",
-            "classification": "fixture_iteration_failed",
-            "summary": "The fixture iteration did not complete.",
-            "next_action": "Await a new controller decision.",
-        })}
+    class FixtureOarClient:
+        def open_session(self, params):
+            return {"session_key": "fixture-session", "native_session_id": "fixture-native"}
 
-    client = Mock(spec=OarSessionClient)
-    client.open_session.return_value = {"session_key": "fixture", "native_session_id": "fixture-native"}
-    client.prompt.side_effect = prompt
-    monkeypatch.setattr(turn_host_adapter, "default_oar_client", lambda: client)
-    monkeypatch.setitem(sys.modules, "deepseek_harness", SimpleNamespace(
-        __spec__=ModuleSpec("deepseek_harness", loader=None),
-    ))
+        def prompt(self, payload, *, timeout):
+            assert payload["sessionKey"] == "fixture-session"
+            submissions.append(payload["input"])
+            if interrupted:
+                raise KeyboardInterrupt
+            return {
+                "outcome": {"kind": "completed"},
+                "text": json.dumps({
+                    "result_kind": "iteration_failed",
+                    "classification": "fixture_iteration_failed",
+                    "summary": "The fixture iteration did not complete.",
+                    "next_action": "Await a new controller decision.",
+                }),
+            }
+
+        def close_session(self, session_key):
+            assert session_key == "fixture-session"
+
+    monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _probe=None: True)
+    monkeypatch.setattr(turn_host_adapter, "default_oar_client", FixtureOarClient)
     cli = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     lineage = ["--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture"]
     host = [*lineage, "--host", "dsh", "--iteration-context", "fresh"]
