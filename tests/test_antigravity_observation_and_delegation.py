@@ -130,9 +130,12 @@ def test_watchdog_preserves_wake_when_native_child_result_content_is_unreadable(
     runtime, registry = tmp_path / "runtime", tmp_path / "registry.json"
     state_dir = tmp_path / "state"
     goal, agent, turn = "review", "reviewer", "turn-native-review"
+    conversation = "conv-native-review"
     registry.write_text(json.dumps({"goals": [{
         "id": goal, "repo": str(tmp_path), "status": "active",
-        "coordination": {"registered_agents": [agent]},
+        "coordination": {"registered_agents": [agent], "thread_agent_bindings": [
+            {"host_surface": "agy", "thread_id": conversation, "agent_id": agent},
+        ]},
     }]}), encoding="utf-8")
     append_rollout_event(rollout_event_log_path(runtime, goal), build_rollout_event(
         goal_id=goal, event_kind="quota_should_run", agent_id=agent,
@@ -165,7 +168,7 @@ def test_watchdog_preserves_wake_when_native_child_result_content_is_unreadable(
     wakes: list[str] = []
     monkeypatch.setattr(host_runtime, "_send_wake_message", lambda _u, _t, cid, _prompt: wakes.append(cid))
     args = Namespace(cli_bin="loopx", registry=str(registry), runtime_root=str(runtime),
-                     goal_id=goal, agent_id=agent, conversation_id="conv-native-review", state_dir=str(state_dir))
+                     goal_id=goal, agent_id=agent, conversation_id=conversation, state_dir=str(state_dir))
     assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
     [state_file] = state_dir.glob("*.json")
     committed = json.loads(state_file.read_text(encoding="utf-8"))["last_woken_inbox_digest"]
@@ -177,7 +180,7 @@ def test_watchdog_preserves_wake_when_native_child_result_content_is_unreadable(
     clock[0] += host_runtime.MIN_INBOX_WAKE_COOLDOWN_SECONDS + 1
     assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
     assert after_damage["last_woken_inbox_digest"] == committed
-    assert wakes == ["conv-native-review"]
+    assert wakes == [conversation]
 
 
 def test_observe_antigravity_threads_local_transcript_and_ls_override(
