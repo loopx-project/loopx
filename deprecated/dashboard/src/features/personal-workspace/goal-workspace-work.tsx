@@ -19,8 +19,15 @@ import "./goal-workspace-work.css";
 
 const glyphs = {running_observed: Play, needs_you: Hand, open: Circle, waiting_dependency: Clock, blocked: CircleAlert, deferred: Clock, done: CircleCheck};
 export function goalWorkClassLabel(state: GoalWorkDisplayClass, zh: boolean) {
-  return (zh ? {running_observed: "执行中", needs_you: "等待决定", open: "待处理", waiting_dependency: "等待前置任务", blocked: "受阻", deferred: "已延期", done: "已完成"}
-    : {running_observed: "Running", needs_you: "Needs a decision", open: "Open", waiting_dependency: "Waiting on work", blocked: "Blocked", deferred: "Deferred", done: "Done"})[state];
+  return (zh ? {running_observed: "执行中", needs_you: "等待决定", open: "待处理", waiting_dependency: "等待条件", blocked: "受阻", deferred: "已延期", done: "已完成"}
+    : {running_observed: "Running", needs_you: "Needs a decision", open: "Open", waiting_dependency: "Waiting on a condition", blocked: "Blocked", deferred: "Deferred", done: "Done"})[state];
+}
+
+/** Only link a monitor named by the evaluated condition in this Goal's current readback. */
+export function monitorWaitReason(todo: WorkspaceGoal["agentTodos"][number], todos: WorkspaceGoal["agentTodos"], zh: boolean) {
+  if (!todo.resumeMonitorId || todo.resumeReady !== false) return null;
+  const monitor = todos.find(item => item.todoId === todo.resumeMonitorId && item.taskClass === "continuous_monitor");
+  return monitor ? (zh ? `等待「${monitor.text}」有变化` : `Waiting for a change in “${monitor.text}”`) : null;
 }
 
 function AddTask({goal, proposals, onPreview, onSelect}: {
@@ -181,8 +188,10 @@ export function GoalWorkspaceWork({goal, digest, items, userTodos, selectedTodoI
     const Glyph = glyphs[row.displayClass];
     const dependency = row.prerequisiteIds.map(ref => todos.get(ref)?.text ?? attention.find(item => item.todoId === ref)?.text).find(Boolean);
     const run = items.find(item => item.kind === "run" && item.run.todoId === id && item.run.goalId === goal.goalId);
+    const monitorReason = monitorWaitReason(todo, goal.agentTodos, zh);
     const reason = row.displayClass === "blocked" ? todo.blockedReason
-      : row.displayClass === "deferred" ? todo.resumeWhen
+      : row.displayClass === "deferred" ? monitorReason ?? todo.resumeWhen
+        : row.displayClass === "waiting_dependency" && monitorReason ? monitorReason
         : row.displayClass === "waiting_dependency" || row.displayClass === "needs_you" ? (dependency ? `${zh ? "需要" : "Requires"}: ${dependency}` : null)
           : row.displayClass === "running_observed" && run?.kind === "run" ? run.run.title : null;
     return <button className={`goal-work-row${compact ? " is-compact" : ""}`} data-todo-id={id} data-work-class={row.displayClass}
@@ -211,7 +220,7 @@ export function GoalWorkspaceWork({goal, digest, items, userTodos, selectedTodoI
     observer.observe(node);
     return () => observer.disconnect();
   }, [quietWork]);
-  const sectionLabels = {needsYou: zh ? "等待决定" : "Needs a decision", open: zh ? "未完成" : "Open", blocked: zh ? "受阻与延后" : "Blocked and deferred", done: zh ? "已完成" : "Done"};
+  const sectionLabels = {needsYou: zh ? "等待决定" : "Needs a decision", open: zh ? "待处理" : "Open", blocked: zh ? "受阻或等待" : "Blocked or waiting", done: zh ? "已完成" : "Done"};
   const activity = items.filter(item => (item.kind === "run" && item.run.goalId === goal.goalId && ["completed", "failed", "interrupted"].includes(item.run.status))
     || (item.kind === "output" && item.output.goalId === goal.goalId)
     || (item.kind === "proposal" && item.proposal.goalId === goal.goalId && item.proposal.status === "applied"
