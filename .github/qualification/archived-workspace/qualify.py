@@ -24,7 +24,8 @@ def offline_app(python, native, port):
     temporary.mkdir()
     env = {'PATH': str(python.parent) + os.pathsep + os.environ['PATH'], 'HOME': str(home),
            'TMPDIR': str(temporary), 'TEMP': str(temporary), 'TMP': str(temporary),
-           'LOOPX_USAGE_PING': '0', 'R2_CODEX_BIN': str(native), 'R2_CHROMIUM_PATH': str(CHROME)}
+           'LOOPX_USAGE_PING': '0', 'PYTHONUNBUFFERED': '1',
+           'R2_CODEX_BIN': str(native), 'R2_CHROMIUM_PATH': str(CHROME)}
     (LAB / 'model-server.json').write_text(json.dumps({'base': f'http://127.0.0.1:{port}'}) + '\n')
     fixture = LAB / 'workspace-fixture'
     try:
@@ -45,8 +46,7 @@ def offline_app(python, native, port):
             output = fixture / name
             if output.is_file():
                 lines = output.read_text(errors='replace').splitlines()
-                filtered = [line for line in lines if 'error' in line.lower() or 'failed' in line.lower()]
-                announce({'fixture_diagnostic': name, 'tail': '\n'.join(filtered[-4:])[-1600:]})
+                announce({'fixture_diagnostic': name, 'tail': '\n'.join(lines[-6:])[-1600:]})
         for name in ('browser.json', 'browser-steer.json', 'browser-readback.json'):
             output = fixture / name
             if output.is_file():

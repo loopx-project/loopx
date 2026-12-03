@@ -13,7 +13,7 @@ import tempfile
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 import loopx
 from loopx.chat_store import ChatSessionStore
@@ -106,6 +106,7 @@ def write_json(path, data):
 
 
 port = 0
+loopback = build_opener(ProxyHandler({}))
 
 
 @contextmanager
@@ -121,16 +122,29 @@ def launched(name):
                 "--port", str(port), "--codex-bin", str(native), "--claude-bin", str(state / "missing-host"),
                 "--kiro-cli-bin", str(state / "missing-host"), "--lark-cli-bin", str(state / "missing-lark")],
             cwd=state, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        last_observation = None
+        started = time.monotonic()
         try:
             def ready():
+                nonlocal last_observation
                 if process.poll() is not None:
                     raise AssertionError((name, process.returncode))
                 try:
-                    with urlopen(f"{origin()}/chat/", timeout=1) as response:
-                        return response.status == 200 and b"/chat/assets/" in response.read()
-                except OSError:
+                    with loopback.open(f"{origin()}/chat/", timeout=2) as response:
+                        bundled_html = b"/chat/assets/" in response.read()
+                        observation = {"status": response.status, "bundled_html": bundled_html}
+                        if response.status == 200 and bundled_html:
+                            return True
+                except OSError as error:
+                    observation = {"error": type(error).__name__, "reason": str(error)[:200]}
+                if observation != last_observation:
+                    print(json.dumps({"chat_start": name, "observation": observation,
+                                      "elapsed_seconds": round(time.monotonic() - started, 2)}), flush=True)
+                    last_observation = observation
                     return False
-            until("real packaged App", ready)
+            until("real packaged App", ready, seconds=90)
+            print(json.dumps({"chat_start": name, "status": 200, "bundled_html": True,
+                              "elapsed_seconds": round(time.monotonic() - started, 2)}), flush=True)
             yield
         finally:
             try:
@@ -152,7 +166,7 @@ def request(path, body=None):
     request = Request(origin() + path, data=None if body is None else json.dumps(body).encode(),
                       headers={"Content-Type": "application/json", "Origin": origin()})
     try:
-        response = urlopen(request, timeout=25)
+        response = loopback.open(request, timeout=25)
     except HTTPError as error:
         response = error
     with response:
