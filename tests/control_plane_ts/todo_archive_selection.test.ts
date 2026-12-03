@@ -107,3 +107,38 @@ test("archive wire rejects invalid limits, roles, and duplicate completed ids", 
     todos: [doneTodo("duplicate"), doneTodo("duplicate")],
   }), /must be unique/);
 });
+
+test("archive selection with todo_id selects only that completed Todo and preserves siblings and standing decisions", () => {
+  const selected = selectCoordinationTodoArchive({
+    role: "agent",
+    max_active_done: 0,
+    todo_id: "todo-a",
+    todos: [
+      doneTodo("todo-a", {index: 1}),
+      doneTodo("todo-b", {index: 2}),
+    ],
+  });
+  assert.deepEqual(selected.moved_todo_ids, ["todo-a"]);
+  assert.equal(selected.moved_count, 1);
+  assert.equal(selected.active_done_before, 2);
+  assert.equal(selected.active_done_after, 1);
+
+  const standing = selectCoordinationTodoArchive({
+    role: "user",
+    max_active_done: 0,
+    todo_id: "standing",
+    todos: [
+      doneTodo("standing", {
+        role: "user",
+        index: 1,
+        task_class: "user_gate",
+        decision_scope: {kind: "write_scope", granularity: "goal", scope_key: "release"},
+        decision_outcome: "approve",
+        global_gate: true,
+      }),
+      doneTodo("other-user", {role: "user", index: 2}),
+    ],
+  });
+  assert.deepEqual(standing.moved_todo_ids, []);
+  assert.equal(standing.retained_standing_decision_count, 1);
+});

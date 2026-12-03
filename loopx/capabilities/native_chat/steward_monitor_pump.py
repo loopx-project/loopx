@@ -13,12 +13,11 @@ import re
 import time
 from typing import Protocol, TypeVar
 
-from ...agent_registry import load_goal_from_registry
 from ...chat_store import scheduled_task_completion_request
 from ...control_plane.projects.registry_codec import load_registry
 from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due, monitor_todo_next_due_at
 from ...registry import registry_goals
-from .steward_commands import native_goal_source
+from .steward_commands import native_goal_periodic_report_config
 from .steward_monitor_turns import (
     FOLLOWUP_TARGET_PREFIX,
     StewardControllerProtocol,
@@ -340,14 +339,6 @@ def clear_steward_monitor_check_hints(
                 cache.pop(key, None)
 
 
-def _report_config_for_goal(controller: StewardControllerProtocol, goal_id: str) -> Mapping[str, object]:
-    registry_path, _ = native_goal_source(controller, goal_id)
-    goal = load_goal_from_registry(registry_path, goal_id)
-    control_plane = goal.get("control_plane") if isinstance(goal, Mapping) else None
-    report_config = control_plane.get("periodic_report") if isinstance(control_plane, Mapping) else None
-    return report_config if isinstance(report_config, Mapping) else {}
-
-
 def _monitor_deadline(todo: StewardTodoRecord) -> datetime:
     deadline = monitor_todo_next_due_at(todo)
     if deadline is None:
@@ -439,7 +430,7 @@ def _process_steward_binding(
     fg_checked[binding_id] = fg_can_dispatch
     # The existing pump also observes the optional report frontier without adding timers.
     if fg_can_dispatch:
-        report_config = _report_config_for_goal(controller, str(actor["goal_id"]))
+        report_config = native_goal_periodic_report_config(controller, str(actor["goal_id"]))
         report_fail_key = _failure_key("report", binding_id)
         if (
             report_config.get("enabled") is True
@@ -557,7 +548,7 @@ def _process_managed_session(
     service = ManagedSessionTurn(controller)
     request = service._request(session_id, str(managed_agent_id), "preview")
     service.admit(request)
-    report_config = _report_config_for_goal(controller, str(session["goal_id"]))
+    report_config = native_goal_periodic_report_config(controller, str(session["goal_id"]))
     route_ref = "managed-session:" + session_id
     calendar_fail_key = _failure_key("calendar.session", session_id)
     if (
