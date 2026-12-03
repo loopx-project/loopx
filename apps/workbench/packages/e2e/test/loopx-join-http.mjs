@@ -1,5 +1,6 @@
 // Real daemon HTTP routing and Core CLI; only model-backed thread creation is recorded.
 import { createHttpServer } from '../../daemon/src/http.ts';
+import { CodexAppServerAdapter } from '../../daemon/src/adapters/codex.ts';
 import { LoopxService } from '../../daemon/src/adapters/loopx/service.ts';
 
 let input = '';
@@ -17,7 +18,7 @@ const manager = {
 };
 const service = new LoopxService({
   dataDir: options.dataDir,
-  adapters: new Map([['codex', { id: 'codex' }]]),
+  adapters: new Map([['codex', new CodexAppServerAdapter(['codex'])]]),
   dirs: { all: () => options.allowed },
   cli: options.cli,
 });
