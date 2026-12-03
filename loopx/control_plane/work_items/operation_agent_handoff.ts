@@ -73,6 +73,7 @@ export function projectManagedOperationTransport(input: JsonObject): JsonObject 
   const supportedHosts = input.dsh_operation_module_configured === true ? ["codex-cli", "dsh"] : ["codex-cli"];
   const supportedSandboxes = dshTransport ? [] : ["read-only", "workspace-write"];
   const reason = typeof input.host !== "string" || !supportedHosts.includes(input.host) ? "operation_transport_host_unsupported"
+    : dshTransport && input.dsh_runner_configured === true ? "operation_transport_runner_conflict"
     : dshTransport && input.dsh_module_valid === false
       ? (oarTools ? "operation_transport_cordis_unsupported" : "operation_transport_module_path_relative")
     : !dshTransport && (typeof input.sandbox !== "string" || !supportedSandboxes.includes(input.sandbox)) ? "operation_transport_sandbox_unsupported"
@@ -81,6 +82,7 @@ export function projectManagedOperationTransport(input: JsonObject): JsonObject 
       || !["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(input.reasoning_effort)
       ? "operation_transport_profile_required" : null;
   const remediation = reason === "operation_transport_host_unsupported" ? ["select_supported_operation_host"]
+    : reason === "operation_transport_runner_conflict" ? ["remove_dsh_runner"]
     : reason === "operation_transport_cordis_unsupported" || reason === "operation_transport_module_path_relative" ? ["use_absolute_dsh_operation_module"]
     : reason === "operation_transport_sandbox_unsupported" ? ["select_supported_operation_sandbox"]
     : reason === "operation_transport_profile_required" ? ["correct_execution_profile"] : [];

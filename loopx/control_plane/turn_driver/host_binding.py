@@ -209,6 +209,7 @@ def _with_operation_transport(
     dsh_operation_module_configured: bool = False,
     dsh_oar_tools: bool = False,
     dsh_module_valid: bool = True,
+    dsh_runner_configured: bool = False,
 ) -> dict[str, Any]:
     if enabled:
         from ..effect_runtime import effect_runtime_result
@@ -218,6 +219,7 @@ def _with_operation_transport(
             {"host": host, "sandbox": sandbox,
              "dsh_operation_module_configured": dsh_operation_module_configured,
              "dsh_oar_tools": dsh_oar_tools, "dsh_module_valid": dsh_module_valid,
+             "dsh_runner_configured": dsh_runner_configured,
              "model": model, "reasoning_effort": reasoning_effort},
         )
         binding["operation_transport"] = observed["transport"]
@@ -274,10 +276,11 @@ def managed_executor_binding(
         credential_env = configured_operator_credential(environ)
         # OAR checks its executable when opening a session. A passive plan
         # cannot infer its availability from the legacy Python SDK.
+        runner_selected = dsh_runner_configured and not dsh_operation_module_configured
         runtime_available = None if dsh_oar_tools else (
-            dsh_runner_configured or dsh_runtime_importable(module_probe)
+            runner_selected or dsh_runtime_importable(module_probe)
         )
-        operator_credential_bound = bool(credential_env or dsh_runner_configured)
+        operator_credential_bound = bool(credential_env or runner_selected)
         profile = managed_execution_profile(
             environ,
             provider=provider,
@@ -315,8 +318,8 @@ def managed_executor_binding(
             ),
             "runtime_probe": None if runtime_available is None else {
                 "schema_version": MANAGED_RUNTIME_PROBE_SCHEMA_VERSION,
-                "scope": "configured_runner" if dsh_runner_configured else RUNTIME_PROBE_SCOPE_INTERPRETER,
-                "module": None if dsh_runner_configured else DSH_RUNTIME_MODULE,
+                "scope": "configured_runner" if runner_selected else RUNTIME_PROBE_SCOPE_INTERPRETER,
+                "module": None if runner_selected else DSH_RUNTIME_MODULE,
                 "available": runtime_available,
             },
         }
@@ -325,6 +328,7 @@ def managed_executor_binding(
             sandbox=codex_sandbox, model=profile["model"], reasoning_effort=profile["reasoning_effort"],
             dsh_operation_module_configured=dsh_operation_module_configured,
             dsh_oar_tools=dsh_oar_tools, dsh_module_valid=dsh_module_valid,
+            dsh_runner_configured=dsh_runner_configured,
         )
     individual_profile: str | None = None
     if host == INDIVIDUAL_TURN_HOST and (model or reasoning_effort):
@@ -407,6 +411,7 @@ def managed_executor_binding_from_host_args(
         host,
         environ=environ,
         module_probe=module_probe,
+        dsh_runner_configured=bool(turn_host_arg_option(host_args, "--dsh-runner", strip=False)),
         provider=(
             turn_host_arg_option(host_args, "--dsh-provider")
             if host == MANAGED_HOST

@@ -259,6 +259,22 @@ def test_explicit_dsh_transport_and_config_match_the_execution_path(module, patc
     assert observed["available"] is False
 
 
+@pytest.mark.parametrize("selector", ["oar", "/fixture/operation.js"])
+def test_runner_conflict_does_not_supply_credentials_or_runtime_readiness(selector):
+    options = {"environ": {}, "module_probe": _NO_RUNTIME}
+    args = ["--host=dsh", "--dsh-runner", "runner.py", "--dsh-operation-module", selector]
+    conflicting = managed_executor_binding_from_host_args(args, **options)
+    assert conflicting["unavailable_reason"] == "operation_transport_runner_conflict"
+    assert conflicting["operator_credential_bound"] is False
+    assert conflicting["runtime_probe"] is None or conflicting["runtime_probe"]["available"] is False
+    # Removing either option restores the remaining transport's own checks.
+    assert managed_executor_binding_from_host_args(args[:-2], **options) == managed_executor_binding(
+        "dsh", dsh_runner_configured=True, **options,
+    )
+    selected = managed_executor_binding_from_host_args([*args, "--dsh-runner="], **options)
+    assert selected == managed_executor_binding("dsh", dsh_operation_module=selector, **options)
+
+
 def test_ordinary_dsh_keeps_its_existing_token_budget():
     binding = managed_executor_binding("dsh", dsh_runner_configured=True, max_tokens=32_769)
     assert binding["available"] is True
