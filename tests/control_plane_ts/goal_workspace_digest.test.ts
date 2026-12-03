@@ -123,6 +123,22 @@ test("only a listed unfinished prerequisite makes work wait", () => {
   assert.equal(digest.work.classes.open, 3);
 });
 
+test("the observed resume condition applies to its open task alone", () => {
+  const held = { todoId: "dependent", done: false, status: "open",
+    resumeWhen: "monitor_changed:source", resumeReady: false };
+  const independent = { todoId: "independent", done: false, status: "open" };
+  const read = (todos: GoalWorkspaceDigestInput["todos"]) => compileGoalWorkspaceDigest({ ...base, todos }).work;
+  const work = read([held, independent, {todoId: "source", done: false, taskClass: "continuous_monitor"}]);
+  assert.deepEqual(work.rail.open, ["independent"]);
+  assert.deepEqual(work.rail.blocked, ["dependent"]);
+  assert.equal(work.rows.find(row => row.todoId === "dependent")?.displayClass, "waiting_dependency");
+  assert.deepEqual(read([held, {...independent, done: true}]).rail.open, []);
+  assert.deepEqual(read([{...held, resumeReady: true}]).rail.open, ["dependent"]);
+  assert.equal(read([{...held, done: true}]).rows[0].displayClass, "done");
+  assert.equal(read([{...held, status: "deferred"}]).rows[0].displayClass, "deferred");
+  assert.equal(read([{...held, resumeWhen: null}]).rows[0].displayClass, "open");
+});
+
 test("needs-you counts blocking decisions, keeps optional ones apart and reports unreadable as unavailable", () => {
   const digest = compileGoalWorkspaceDigest({ ...base, attention: [
     { blocking: true, updatedAt: "2026-10-11T08:00:00.000Z" },
@@ -213,9 +229,9 @@ test("one classification feeds responsibility groups and the all-work rail", () 
   });
   assert.deepEqual(digest.work.groups.map(group => group.ownerId), ["worker-a", "worker-b", "worker-c", null]);
   assert.deepEqual(digest.work.groups[0].todoIds, ["held", "blocked"]);
-  assert.deepEqual(digest.work.rail.open, ["live", "next", "waiting"]);
+  assert.deepEqual(digest.work.rail.open, ["live", "next"]);
   assert.deepEqual(digest.work.rail.needsYou, ["held"]);
-  assert.deepEqual(digest.work.rail.blocked, ["blocked", "later"]);
+  assert.deepEqual(digest.work.rail.blocked, ["waiting", "blocked", "later"]);
   assert.deepEqual(digest.work.rail.done, ["done"]);
   assert.equal(digest.work.classes.needs_you, 1);
   assert.equal(digest.work.rows.find(row => row.todoId === "monitor"), undefined);
