@@ -1119,6 +1119,62 @@ def test_installed_core_reports_the_update_owner_without_replacing_packages(
     assert not operation_root.exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="state archive verification requires POSIX")
+@pytest.mark.parametrize("provider", ["sqlite", "file"])
+def test_installed_core_backs_up_and_verifies_isolated_recovery(core_python, tmp_path, monkeypatch, provider):
+    _, runtime, registry, _ = _prepare_task(tmp_path, monkeypatch, core_python, provider=provider, claim=False)
+    project = registry.parent.parent
+    route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+
+    def backup(*arguments, expected=0):
+        return json.loads(_run(core_python, [*route, *arguments], tmp_path, expected=expected).stdout)
+
+    snapshot = tmp_path / "configuration.json"
+    export = ("configuration-backup", "export", "--goal-id", GOAL, "--output", str(snapshot))
+    assert backup(*export)["written"] is False
+    assert not snapshot.exists()
+    assert backup(*export, "--execute")["written"] is True
+
+    archives = tmp_path / "archives"
+    capture = (
+        "backup-state", "--project", str(project), "--output-dir", str(archives),
+        "--current-project-only", "--no-automations", "--no-skills",
+    )
+    assert backup(*capture)["dry_run"] is True
+    assert not archives.exists()
+    saved = backup(*capture, "--execute")
+
+    # Both recovery commands must work using only their exported artifacts.
+    project.rename(tmp_path / "unavailable-project")
+    runtime.rename(tmp_path / "unavailable-runtime")
+    verified = backup("configuration-backup", "verify", "--input", str(snapshot))
+    assert verified["goal_count"] == 1
+    checkpoint = tmp_path / "checkpoint"
+    restore = ("configuration-backup", "restore", "--input", str(snapshot), "--destination", str(checkpoint))
+    rejected = backup(*restore, "--expected-sha256", "changed", "--execute", expected=1)
+    assert rejected["error"] == "reviewed configuration backup digest changed"
+    assert not checkpoint.exists()
+    restored = backup(*restore, "--expected-sha256", verified["sha256"], "--execute")
+    assert restored["readback_verified"] is True
+    assert restored["activation_performed"] is False
+    assert json.loads((checkpoint / "configuration-backup.json").read_bytes()) == json.loads(snapshot.read_bytes())
+
+    destination = tmp_path / "inert"
+    audit = backup(
+        "backup-state", "verify", "--archive", saved["archive_path"], "--manifest", saved["manifest_path"],
+        "--destination", str(destination), "--execute",
+    )
+    assert audit["status"] == "held"
+    assert audit["workspace"] == {"isolation": "inert", "registered": False}
+    assert audit["execution_authority_granted"] is False
+    assert audit["activation_eligible"] is False
+    [authority] = [row for row in audit["components"] if row["owner_kind"] == "coordination_authority"]
+    assert authority["state"] == "readable"
+    assert authority["facts"]["provider"] == provider
+    assert authority["facts"]["todo_count"] == 1
+    assert not (destination / "registry.global.json").exists()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="this qualification injects a POSIX SIGKILL")
 @pytest.mark.parametrize("provider", ["sqlite", "file"])
 @pytest.mark.parametrize("lease_change", [None, "renew", "release"])

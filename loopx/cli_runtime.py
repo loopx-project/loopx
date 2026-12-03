@@ -98,6 +98,7 @@ _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
 # Existing CLI vocabulary; this set chooses loading, not operation authority.
 _CAPABILITY_DISCOVERY_COMMANDS = frozenset({"list", "show"})
 _CORE_UPDATE_COMMANDS = frozenset({"update", "upgrade"})
+_CORE_BACKUP_COMMANDS = frozenset({"backup-state", "configuration-backup"})
 
 
 class LoopXArgumentParser(argparse.ArgumentParser):
@@ -1137,6 +1138,15 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
 			args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
 			print_payload=print_payload,
 		)
+	elif args.command in _CORE_BACKUP_COMMANDS:
+		if args.command == "backup-state":
+			from .cli_commands.support_control_backup import handle_backup_state_command as handle_backup
+		else:
+			from .cli_commands.configuration_backup import handle_configuration_backup as handle_backup
+
+		result = handle_backup(
+			args, registry_path=registry_path, print_payload=print_payload, output_format=output_format,
+		)
 	elif args.command == "benchmark":
 		from .cli_commands.benchmark_dispatch import handle_benchmark_command
 
@@ -1431,6 +1441,20 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 		from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
 
 		register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
+		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
+	if command in _CORE_BACKUP_COMMANDS and _standalone_core():
+		from importlib.util import find_spec
+
+		# A complete CLI supplied alongside Core still owns its grammar and diagnostics.
+		if find_spec("loopx.cli") is not None:
+			return _run_full_cli(raw_argv)
+		parser, subparsers = build_cli_parser()
+		if command == "backup-state":
+			from .cli_commands.support_control_backup import register_backup_state_command as register_backup
+		else:
+			from .cli_commands.configuration_backup import register_configuration_backup as register_backup
+
+		register_backup(subparsers, add_subcommand_format)
 		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 	if command == "version":
 		version_exports = sys.modules.get("loopx.cli_commands")
