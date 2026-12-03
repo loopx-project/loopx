@@ -388,10 +388,12 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
     event = {"session_id": "preparation-session", "cwd": str(tmp_path),
         "hook_event_name": "SessionStart", "source": "startup"}
     assert codex_context.codex_context_hook(str(native), event) == {}
-    original = {**_todo(), "text": "Deliver the complete synthetic request: 保留原文" + "。不可截断的验收条件" * 100,
+    original = {**_todo(), "required_capabilities": ["filesystem_write"],
+        "text": "Deliver the complete synthetic request: 保留原文" + "。不可截断的验收条件" * 100,
         "note": "Preserve the original stop and once-only settlement."}
     capture = tmp_path / "before-claim"
     before = _run(tmp_path, monkeypatch, provider, [], "--runtime-profile", scenario,
+        "--available-capability", "filesystem_write", "--available-capability", "shell",
         "--turn-instance-id", "preparation-turn", "--todo-id", TODO,
         "--defer-context-presentation", "--codex-context-dir", str(native), "--decision-output-dir", str(capture),
         todos=[original], context_delivery="on",
@@ -430,7 +432,9 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
     if location == "root":
         assert list(root.iterdir()) == [native]
     read = shlex.split(ready["recovery"]["command"])
+    runtime_capabilities = "/agent_identity/runtime_available_capabilities"
     pointers = ["/execution_preparation", "/selected_todo", "/heartbeat_receipt", "/interaction_contract/cli_channel",
+        runtime_capabilities,
         "/interaction_contract/agent_channel/work_context", "/interaction_contract/agent_channel/required_reads"]
     for pointer in pointers:
         read.extend(("--select", pointer))
@@ -440,6 +444,7 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
     assert page["eof"] is True and page["offset"] == 0
     selected = {item["pointer"]: item["value"] for item in json.loads(page["content"])["selections"]}
     assert selected["/execution_preparation"]["state"] == "ready"
+    assert selected[runtime_capabilities] == before["agent_identity"]["runtime_available_capabilities"]
     assert selected["/heartbeat_receipt"]["turn_instance_id"] == "preparation-turn"
     plan = selected["/interaction_contract/cli_channel"]["settlement_plan"]
     assert plan["identity"]["todo_id"] == TODO and plan["identity"]["turn_instance_id"] == "preparation-turn"
@@ -450,6 +455,8 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
     writeback, spend = [step for step in plan["ordered_steps"]
                         if step["kind"] in {"durable_writeback", "quota_spend"}]
     assert "--settle-turn --settlement-receipt" in writeback["command_template"]
+    for capability in ("filesystem_write", "shell"):
+        assert f"--available-capability {capability}" in writeback["semantic_closeout_command_template"]
     assert spend["owner"] == "runtime" and "command_template" not in spend
     sources = selected["/interaction_contract/agent_channel/work_context"]["sources"]
     task = next(item["content"]["todo"] for item in sources if item["source"] == "selected_todo")
@@ -761,6 +768,8 @@ def test_prepared_hook_refuses_a_replaced_ready_capture_without_reclaim(
     "released-at-delivery", "ssh-released-at-delivery", "delta-released-at-delivery", "replaced-at-delivery",
     "released-during-staging", "ssh-released-during-staging", "delta-released-during-staging",
     "replaced-during-staging",
+    "old-journal-same-execution", "old-journal-missing-source-same-execution",
+    "old-journal-changed-source-same-execution", "after-ready-missing-source-same-execution",
 ])
 def test_native_hook_replays_the_original_claim_after_guard_timeout(
     tmp_path, monkeypatch, capsys, provider, case,
@@ -783,6 +792,8 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
     capture = tmp_path / "before-claim"
     legacy = case.startswith("legacy-")
     after_ready = case.startswith("after-ready-")
+    old_journal = case.startswith("old-journal-") or case == "after-ready-missing-source-same-execution"
+    unavailable_source = old_journal and not after_ready and case != "old-journal-same-execution"
     retire_during_staging = case.endswith("-during-staging")
     retire_at_delivery = case.endswith("-at-delivery")
     refuse_delivery = retire_at_delivery or retire_during_staging
@@ -793,9 +804,12 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
         "--context-delivery", "on",
     )
     native_args = () if legacy else ("--defer-context-presentation", "--codex-context-dir", str(native))
+    capabilities = ("--available-capability", "filesystem_write", "--available-capability", "shell") if old_journal else ()
     before = _run(tmp_path, monkeypatch, provider, [], *host,
         "--turn-instance-id", turn, "--todo-id", TODO, "--decision-output-dir", str(capture),
-        *native_args, *delivery[2:], context_delivery="off" if legacy else delivery[1])
+        *native_args, *delivery[2:], *capabilities,
+        todos=[{**_todo(), "required_capabilities": ["filesystem_write"]}] if old_journal else None,
+        context_delivery="off" if legacy else delivery[1])
     assert before["execution_preparation"]["state"] == "claim_required"
     source = capture / "decision.json"
     original_bytes = source.read_bytes()
@@ -855,6 +869,17 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
         assert first_request["claim_operation_id"] == original_id
     original = read("todo", "receipt", "--goal-id", GOAL, "--operation-id", original_id)
     lease = original["receipts"][0]["result"]["lease"]
+    if old_journal:
+        # The pre-upgrade Host reserved and committed the same claim with an
+        # older compact journal. Its immutable source included the observations.
+        journal = codex_context._state(native)
+        journal["recovery"]["execution_preparation"].pop("runtime_available_capabilities")
+        original_source = Path(journal["source_recovery"]["path"])
+        if "missing-source" in case:
+            original_source.unlink()
+        if "changed-source" in case:
+            original_source.write_bytes(original_source.read_bytes() + b" ")
+        codex_context._save(native, journal)
     if released:
         read("task-lease", "release", "--goal-id", GOAL, "--todo-id", TODO, "--owner", AGENT,
             "--expected-version", str(lease["version"]), "--idempotency-key", lease["idempotency_key"])
@@ -906,6 +931,9 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
             if after_ready:
                 assert receipt["context"]["recovery_command"]
                 assert "readiness_command" not in receipt
+            if unavailable_source:
+                assert "original capture" in context
+                assert "readiness_command" not in receipt and "ready_context_command_template" not in receipt
         for command_key in ("receipt_command", "lease_command"):
             proc = subprocess.run(
                 shlex.split(receipt[command_key]), cwd=tmp_path, capture_output=True, text=True, check=True,
@@ -915,6 +943,11 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
             assert not current["active"] and current["lease"]["lease_epoch"] == lease["lease_epoch"]
         else:
             assert current["active"] and current["lease"] == lease
+        if unavailable_source:
+            assert len(claims) == len(guards) == 1
+            assert read("todo", "receipt", "--goal-id", GOAL, "--operation-id", original_id) == original
+            assert _spend_run_count(runtime, goal_id=GOAL) == 0
+            return
         if after_ready:
             resume_command = shlex.split(receipt["context"]["recovery_command"])
             assert resume_command[resume_command.index("--prepared-claim-operation-id") + 1] == original_id
@@ -937,6 +970,10 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
             assert guard[guard.index("--registry") + 1] == str(registry)
             assert guard[guard.index("--runtime-root") + 1] == str(runtime)
             assert guard[guard.index("--context-delivery") + 1] == delivery[1]
+            if old_journal:
+                assert [guard[index + 1] for index, part in enumerate(guard) if part == "--available-capability"] == [
+                    "filesystem_write", "shell",
+                ]
             prepared = subprocess.run(guard, cwd=tmp_path, capture_output=True, text=True, timeout=30)
             ready = json.loads(prepared.stdout)
             assert source_marker.read_bytes() == marker_before
@@ -1008,6 +1045,8 @@ raise SystemExit(main(projection[projection.index("--registry"):]))
                 if not refuse_delivery:
                     reader += ["--select", "/interaction_contract/cli_channel/settlement_plan/identity",
                                "--select", "/heartbeat_receipt/settlement_identity"]
+                if old_journal:
+                    reader += ["--select", "/agent_identity/runtime_available_capabilities"]
                 selected = subprocess.run(reader, cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30)
                 page = json.loads(selected.stdout)
                 assert page["eof"]
@@ -1018,6 +1057,10 @@ raise SystemExit(main(projection[projection.index("--registry"):]))
                 else:
                     assert facts["/interaction_contract/cli_channel/settlement_plan/identity"] == identity
                     assert facts["/heartbeat_receipt/settlement_identity"] == identity
+                    if old_journal:
+                        assert facts["/agent_identity/runtime_available_capabilities"] == before["agent_identity"][
+                            "runtime_available_capabilities"
+                        ]
                     assert hook(tool_response=page) == {}
                 assert len(claims) == len(guards) == 1
     readback = read("todo", "receipt", "--goal-id", GOAL, "--operation-id", original_id)
