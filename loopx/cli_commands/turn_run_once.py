@@ -868,7 +868,7 @@ def execute_turn_run_once(
             else {}
         )
         planned_binding_scope = str(planned_context_policy.get("binding_scope") or "todo")
-        planned_turn_key = str(transaction.get("turn_key") or "") or None
+        planned_turn_key = str(transaction.get("turn_key") or "")
         on_candidate_session_stored: Callable[[dict[str, Any]], None] | None = None
         if args.execute and strategy_config.get("mode") == "auto":
             def _record_candidate_doc(written_doc: dict[str, Any]) -> None:

@@ -506,6 +506,7 @@ def prepare_planned_iteration_context_for_strategy(
         or resume_requested
         or bool(resume_turn_key)
         or requested_iteration_context != "resume"
+        or (persist_backup and not candidate_turn_key)
     ):
         return requested_iteration_context, None
 
@@ -622,9 +623,11 @@ def record_candidate_session_binding_for_epoch_reset(
     agent_id: str,
     session_scope: str,
     candidate_document: Mapping[str, Any],
-    candidate_turn_key: str | None = None,
+    candidate_turn_key: str,
 ) -> bool:
     """Bind the newly created candidate native session document to the active backup."""
+    if not candidate_turn_key:
+        return False
     todo_id = str(candidate_document.get("todo_id") or "")
     scope_key = _scope_key(goal_id, agent_id, session_scope, todo_id)
     _cs_dir, file_path, _sqlite_path = _state_paths(runtime_root, goal_id, scope_key)
@@ -633,18 +636,12 @@ def record_candidate_session_binding_for_epoch_reset(
             runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope, todo_id=todo_id,
         )
         backup = _as_dict(state.get("prior_session_binding_backup"))
-        if not backup or not isinstance(backup.get("document"), Mapping):
-            return False
-        recorded_turn_key = backup.get("candidate_turn_key")
         if (
-            candidate_turn_key is not None
-            and recorded_turn_key is not None
-            and recorded_turn_key != candidate_turn_key
+            backup.get("candidate_turn_key") != candidate_turn_key
+            or not isinstance(backup.get("document"), Mapping)
         ):
             return False
         backup["candidate_document"] = dict(candidate_document)
-        if candidate_turn_key is not None:
-            backup["candidate_turn_key"] = candidate_turn_key
         state["prior_session_binding_backup"] = backup
         _save_context_strategy_state(
             runtime_root, goal_id=goal_id, scope_key=scope_key, state=state,
@@ -661,10 +658,10 @@ def restore_session_binding_on_unsettled_epoch_reset(
     strategy_config: Mapping[str, Any],
     turn_result: Mapping[str, Any],
     todo_id: str = "",
-    candidate_turn_key: str | None = None,
+    candidate_turn_key: str,
 ) -> bool:
     """Conditionally restore the backed-up native session iff current binding is still this candidate."""
-    if strategy_config.get("mode") != "auto":
+    if strategy_config.get("mode") != "auto" or not candidate_turn_key:
         return False
     if turn_result.get("ok") is True and turn_result.get("status") in {
         "committed",
@@ -679,14 +676,7 @@ def restore_session_binding_on_unsettled_epoch_reset(
             runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope, todo_id=todo_id,
         )
         backup = _as_dict(state.get("prior_session_binding_backup"))
-        if not backup:
-            return False
-        recorded_turn_key = backup.get("candidate_turn_key")
-        if (
-            candidate_turn_key is not None
-            and recorded_turn_key is not None
-            and recorded_turn_key != candidate_turn_key
-        ):
+        if backup.get("candidate_turn_key") != candidate_turn_key:
             return False
         doc = backup.get("document")
         expected_candidate = backup.get("candidate_document")
@@ -706,10 +696,8 @@ def restore_session_binding_on_unsettled_epoch_reset(
             restored_document=doc,
             expected_current_document=expected_candidate,
         )
+        state.pop("prior_session_binding_backup", None)
         if restored_ok:
-            backup["candidate_document"] = None
-            backup["candidate_turn_key"] = None
-            state["prior_session_binding_backup"] = backup
             _save_context_strategy_state(
                 runtime_root, goal_id=goal_id, scope_key=scope_key, state=state,
             )
@@ -717,7 +705,6 @@ def restore_session_binding_on_unsettled_epoch_reset(
 
         # A newer valid binding superseded `expected_candidate` under the native session lock;
         # preserve the newer binding and retire the stale backup + pending handoff.
-        state.pop("prior_session_binding_backup", None)
         pending = _as_dict(state.get("pending_handoff"))
         if pending.get("status") == "staged_for_next_turn":
             state["last_invalidated_epoch_reset"] = {
