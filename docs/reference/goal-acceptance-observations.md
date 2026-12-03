@@ -410,15 +410,18 @@ commitment. With a retained outcome, `{"outcome_id":"...","scope":{"kind":"goal"
 uses the original requirement descriptions and needs no placeholder Todo.
 The outcome ID binds the receipt to that outcome. A standalone Goal check
 reports on the Goal as a whole. An unmet configured check cannot be satisfied
-by an Agent's self-review or local Todo completion. The outcome remains available to ordinary replanning when its
-linked work ends; permission, Stop, real blockers and the host's finite budget
-still govern execution. A scope declaration itself never runs a checker.
+by an Agent's self-review or local Todo completion. Unmet requirements return to
+replanning when linked work ends. If every remaining linked Todo is blocked or
+deferred, review which requirements can proceed independently. A review bound
+to the current outcome and work evidence can retain a necessary wait. Changed
+evidence requires a fresh review. Permission, Stop and budget still govern execution. A scope declaration itself never runs a checker.
 
 `goal` 只验收整个 Goal，不给局部 Todo 加执行或完成门禁，`bindings` 必须为空。
 它适用于跨任务的独立验收承诺，可直接引用既有成果要求，无需占位 Todo。
 `outcome_id` 将检查回执绑定到对应成果。独立的 Goal 检查报告整个 Goal 的验证结果。
-局部任务完成或 Agent 自评不能替代已配置检查；未满足的成果在工作结束后仍进入
-原有重规划流程。权限、Stop、真实阻塞及宿主有限预算继续生效。
+关联任务结束后，未满足的要求进入重规划。若其余关联 Todo 均被阻塞或延期，需核对
+哪些要求仍可独立推进。复核当前成果与任务证据后可以保留必要等待，依据变化后需重新判断。
+已配置的检查仍需独立验收，权限、Stop 和预算继续生效。
 
 Legacy persisted documents without `scope` retain their Goal-wide behavior and
 original digest. Reading or upgrading does not narrow them. A fresh configuration

@@ -52,6 +52,31 @@ function outcomeAck(gaps: JsonObject[]): JsonObject {
       trigger_checkpoints: gaps.slice(0, 3).map(({kind, frontier_revision}) => ({kind, frontier_revision}))}};
 }
 
+test("held linked work calls for a scoped review without reopening the Todo", () => {
+  const todo = {todo_id: "todo_tour", role: "agent", text: "Produce the presentation",
+    task_class: "advancement_task", claimed_by: "author", archive_state: "active"};
+  const linked = [todo, {...todo, todo_id: "todo_recovery"}];
+  const base = authorityProjectionFixture(goal, linked.map(row => ({...row, status: "open", done: false})));
+  const outcomes = refineGoalOutcome(base, goal, null, "author", patch({todo_ids: linked.map(row => row.todo_id)}));
+  const gaps = (first: string, second: string) => outcomeGaps(authorityProjectionFixture(goal,
+    linked.map((row, index) => {
+      const status = [first, second][index];
+      return {...row, status, done: status === "done" || status === "deferred"};
+    }),
+    [], "native", {goal_outcomes: outcomes}));
+  assert.deepEqual(gaps("blocked", "open"), []);
+  const held = gaps("deferred", "blocked");
+  assert.equal(held.length, 1);
+  assert.deepEqual(held[0].requirement_ids, ["opening"]);
+  assert.equal(held[0].kind, "goal_outcome_uncovered");
+  const ack = outcomeAck(held);
+  const recognized = (current: JsonObject[]) => projectReplanSemantics({
+    operation: "vision_ack", ack, acceptance_gaps: current}).acknowledged;
+  assert.equal(recognized(gaps("deferred", "blocked")), true);
+  assert.equal(recognized(gaps("deferred", "done")), false);
+  assert.ok(gaps("done", "blocked").length);
+});
+
 test("refinement retains original intent, accumulates requirements and cannot invent success", () => {
   const original = fixture();
   assert.deepEqual(projectGoalAcceptance(original, goal), {});
@@ -66,10 +91,6 @@ test("refinement retains original intent, accumulates requirements and cannot in
   const projection = projectGoalAcceptance({...original, goal_outcomes: next}, goal);
   const outcomes = (projection.outcome_requirements as JsonObject).outcomes as JsonObject[];
   assert.equal(((projection.outcome_requirements as JsonObject).acceptance_gaps as JsonObject[])[0].agent_id, "author");
-  for (const status of ["open", "blocked", "deferred"]) {
-    const waiting = authorityProjectionFixture(goal, [{todo_id: "todo_tour", role: "agent", text: "Produce the presentation", task_class: "advancement_task", claimed_by: "author", archive_state: "active", status, done: status === "deferred"}], [], "native", {goal_outcomes: next});
-    assert.deepEqual(projectGoalOutcomes(waiting, goal, {})!.acceptance_gaps, [], "real waits remain with their Todo owner");
-  }
   assert.ok((outcomes[0].requirements as JsonObject[]).every(r => r.status === "unverified"), "a done Todo is not accepted requirements");
   for (const bad of [patch({objective: "Replace the original intent"}), patch({owner_agent_id: "other"}),
     patch({requirements: [{id: "opening", description: "Remove the opening"}]}), patch({todo_ids: ["todo_missing"]}),

@@ -532,7 +532,11 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
   }));
   const uncovered = current ? outcomes.flatMap(outcome => {
     const unmet = outcome.requirements.filter(r => !r.planning_satisfied).map(r => r.id);
-    if (!unmet.length || outcome.work.some(w => !["done", "missing"].includes(String(w.status)))) return [];
+    const remaining = outcome.work.filter(w => w.status !== "done" && w.status !== "missing");
+    if (!unmet.length || remaining.some(w => w.status !== "blocked" && w.status !== "deferred")) return [];
+    // A whole-outcome link does not establish that every unmet requirement
+    // shares a Todo's wait. The existing revision-bound ACK records that review.
+    const waitingOnLinkedWork = remaining.length > 0;
     const criteria = criteriaForOutcome(outcome.id)
       .filter(criterion => outcome.requirements.some(requirement => requirement.id === criterion.id));
     const receipt = acceptance.verification as JsonObject | null | undefined;
@@ -546,7 +550,7 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
             .map(result => ({...result, ...(result.oracle_evidence ? {oracle_evidence: Object.fromEntries(
               Object.entries(result.oracle_evidence as JsonObject).filter(([key]) => key !== "checked_at"))} : {})}))} : null,
         observations: oracleObservations.filter(row => criteria.some(c => c.id === row.criterion_id))} : null};
-    return [{outcome, unmet, basis}];
+    return [{outcome, unmet, basis, waitingOnLinkedWork}];
   }) : [];
   // One scoped source checkpoint covers the complete uncovered set, including
   // outcomes beyond the three detailed replan triggers. This remains an ACK
@@ -555,9 +559,11 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
     canonicalAuthoritySha256(uncovered.filter(row => row.outcome.owner_agent_id === agent)
       .sort((left, right) => left.outcome.id < right.outcome.id ? -1 : left.outcome.id > right.outcome.id ? 1 : 0)
       .map(row => row.basis))]));
-  const gaps = uncovered.map(({outcome, unmet}) => ({kind: "goal_outcome_uncovered", source: "goal_acceptance_contract", agent_id: outcome.owner_agent_id,
+  const gaps = uncovered.map(({outcome, unmet, waitingOnLinkedWork}) => ({kind: "goal_outcome_uncovered", source: "goal_acceptance_contract", agent_id: outcome.owner_agent_id,
       outcome_id: outcome.id, requirement_ids: unmet, frontier_revision: revisions.get(outcome.owner_agent_id)!,
-      replan_trigger_summary: `Outcome ${outcome.id} still has unmet requirements without active linked work.`,
+      replan_trigger_summary: waitingOnLinkedWork
+        ? `All remaining work linked to outcome ${outcome.id} is blocked or deferred. Check which unmet requirements can proceed independently and record the scope of any necessary wait.`
+        : `Outcome ${outcome.id} still has unmet requirements without active linked work.`,
       acceptance_summary: outcome.objective, vision_todo_ids: [],
       resolution_hint: "Read goal-acceptance inspect; preserve its original objective and cumulative requirements. " +
         "Link concrete existing or successor work with goal-acceptance refine, or record the actual acceptance/owner blocker. " +
