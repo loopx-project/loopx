@@ -3,6 +3,7 @@ import { join } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
 import { durableWriteJson } from "../effect_runtime_io.ts";
+import { uncheckedAuthoritySource, type AuthoritySourceCheck } from "./authority_source.ts";
 import type { AuthorityStore } from "./authority_store.ts";
 import {
   canonicalAuthorityObject,
@@ -28,6 +29,7 @@ interface ArchiveAttempt {
   expected_provider_revision: string | null;
   max_active_done: number;
   store_identity: string;
+  todo_id?: string;
 }
 
 function attemptPath(root: string, goalId: string, role: Role): string {
@@ -49,8 +51,11 @@ async function readAttempt(root: string, goalId: string, role: Role): Promise<Ar
   }
   if (slot.attempt === null) return null;
   const attempt = canonicalAuthorityObject(slot.attempt, "archive attempt");
-  if (!hasExactAuthorityKeys(attempt, ["operation_id", "expected_provider_revision",
-    "max_active_done", "store_identity"]) ||
+  const hasTodoId = Object.hasOwn(attempt, "todo_id");
+  const expectedKeys = hasTodoId
+    ? ["operation_id", "expected_provider_revision", "max_active_done", "store_identity", "todo_id"]
+    : ["operation_id", "expected_provider_revision", "max_active_done", "store_identity"];
+  if (!hasExactAuthorityKeys(attempt, expectedKeys) ||
       !Number.isSafeInteger(attempt.max_active_done) || Number(attempt.max_active_done) < 0) {
     throw new Error("invalid archive attempt");
   }
@@ -60,6 +65,7 @@ async function readAttempt(root: string, goalId: string, role: Role): Promise<Ar
       requireAuthorityStoreId(attempt.expected_provider_revision, "archive expected provider revision"),
     max_active_done: Number(attempt.max_active_done),
     store_identity: requireAuthorityStoreId(attempt.store_identity, "archive store identity"),
+    ...(hasTodoId ? { todo_id: requireAuthorityStoreId(attempt.todo_id, "archive Todo id") } : {}),
   };
 }
 
@@ -76,9 +82,12 @@ async function writeAttempt(
 
 /** Caller holds the goal's shadow-maintenance mutex throughout this operation. */
 export async function executeLocalArchiveAttempt(
-  store: AuthorityStore, root: string, input: CoordinationTodoArchiveInput,
+  store: AuthorityStore,
+  root: string,
+  input: CoordinationTodoArchiveInput,
+  authoritySourcesCurrent: AuthoritySourceCheck = uncheckedAuthoritySource,
 ): Promise<JsonObject> {
-  if (input.dry_run) return executeCoordinationTodoArchiveCompleted(store, input);
+  if (input.dry_run) return executeCoordinationTodoArchiveCompleted(store, input, authoritySourcesCurrent);
   let attempt = await readAttempt(root, input.goal_id, input.role);
   if (attempt === null) {
     // A retained v0 receipt may predate observed-head binding. Preserve the
@@ -100,7 +109,7 @@ export async function executeLocalArchiveAttempt(
   if (attempt !== null && attempt.store_identity !== identity.store_identity) {
     throw new Error("archive attempt belongs to a different authority store");
   }
-  if (attempt !== null && attempt.max_active_done !== input.max_active_done) return {
+  if (attempt !== null && (attempt.max_active_done !== input.max_active_done || attempt.todo_id !== input.todo_id)) return {
     schema_version: COORDINATION_TODO_ARCHIVE_RESULT_SCHEMA,
     status: "conflict", changed: false, conflict_kind: "archive_attempt_pending",
     operation_id: attempt.operation_id,
@@ -111,6 +120,7 @@ export async function executeLocalArchiveAttempt(
       operation_id: input.operation_id,
       expected_provider_revision: input.expected_provider_revision ?? null,
       max_active_done: input.max_active_done, store_identity: identity.store_identity,
+      ...(input.todo_id === undefined ? {} : { todo_id: input.todo_id }),
     };
     // Persist correlation before the provider can commit. The provider alone
     // owns selection, request identity, CAS, and historical result receipts.
@@ -119,12 +129,19 @@ export async function executeLocalArchiveAttempt(
   const result = await executeCoordinationTodoArchiveCompleted(store, {
     ...input, operation_id: attempt.operation_id,
     expected_provider_revision: attempt.expected_provider_revision ?? undefined,
-  });
+    ...(attempt.todo_id === undefined ? {} : { todo_id: attempt.todo_id }),
+  }, authoritySourcesCurrent);
   const identityRejected = result.status === "failed" &&
     result.reason_code === "coordination_operation_identity_mismatch";
   const beforeCommitRejected = result.status === "conflict" || (
-    result.status === "failed" && ["invalid_coordination_todo_archive",
-      "invalid_coordination_projection"].includes(String(result.reason_code))
+    result.status === "failed" && [
+      "invalid_coordination_todo_archive",
+      "invalid_coordination_projection",
+      "todo_not_found",
+      "todo_not_completed",
+      "standing_decision_retained",
+      "authority_source_changed",
+    ].includes(String(result.reason_code))
   );
   if (result.status === "no_change" || identityRejected || (beforeCommitRejected &&
       (await store.readReceipt(attempt.operation_id)).status === "missing")) {
@@ -156,6 +173,7 @@ export async function acknowledgeLocalArchiveAttempt(
       original.operation_id !== operationId || original.goal_id !== goalId ||
       original.request_sha256 !== canonicalAuthoritySha256({
         goal_id: goalId, role, max_active_done: attempt.max_active_done,
+        ...(attempt.todo_id === undefined ? {} : { todo_id: attempt.todo_id }),
         dry_run: false,
         ...(attempt.expected_provider_revision === null ? {} : {
           expected_provider_revision: attempt.expected_provider_revision,

@@ -138,31 +138,38 @@ def run_todo_update(
     note = as_optional_str(parameters.get("note"))
     if operation == "archive":
         todo_id = str(parameters["todo_id"])
-        todo_role = as_optional_str(parameters.get("role")) or "agent"
-        listed = list_goal_todos(
-            **source.writer_scope(), goal_id=goal_id, role=todo_role, todo_id=todo_id,
-        )
-        item = listed.get("todo")
-        if item is None:
-            raise ValueError("The Task is no longer available in this Goal.")
-        if item.get("status") != "done" and item.get("done") is not True:
-            raise ValueError("Only completed tasks can be archived.")
-        if item.get("archive_state") == "archive":
-            return {
-                "ok": True,
-                "todo_id": todo_id,
-                "changed": False,
-                "status": "done",
-                "projection_delivery": "written",
-            }
-        archived = archive_completed_todos(
-            registry_path=source.registry_path,
-            runtime_root_arg=str(source.runtime_root),
-            goal_id=goal_id,
-            role=todo_role,
-            max_active_done=0,
-            dry_run=dry_run,
-        )
+        todo_role = as_optional_str(parameters.get("role"))
+        if todo_role is None:
+            listed = list_goal_todos(
+                **source.writer_scope(), goal_id=goal_id, role="agent", todo_id=todo_id,
+            )
+            if listed.get("todo") is None and not listed.get("ambiguous"):
+                listed = list_goal_todos(
+                    **source.writer_scope(), goal_id=goal_id, role="user", todo_id=todo_id,
+                )
+            item = listed.get("todo")
+            if item is None:
+                raise ValueError("The Task is no longer available in this Goal.")
+            todo_role = str(item.get("role") or "agent")
+        archive_op, archive_rev, archive_sha = parse_reviewed_update_options(basis, operation_id)
+        try:
+            archived = archive_completed_todos(
+                registry_path=source.registry_path,
+                runtime_root_arg=str(source.runtime_root),
+                routing_registry_witness=source.routing_registry_witness,
+                goal_id=goal_id,
+                role=todo_role,
+                todo_id=todo_id,
+                max_active_done=0,
+                operation_id=archive_op,
+                expected_provider_revision=archive_rev,
+                expected_registry_sha256=archive_sha,
+                dry_run=dry_run,
+            )
+        except LocalCoordinationAuthorityUnavailable as exc:
+            if exc.code in {"todo_not_found", "todo_not_completed", "standing_decision_retained"}:
+                raise ValueError(str(exc)) from exc
+            raise
         return {
             **archived,
             "ok": bool(archived.get("ok", True)),

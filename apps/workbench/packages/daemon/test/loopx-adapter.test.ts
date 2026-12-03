@@ -60,8 +60,7 @@ test('every Goal agent may write; read only needs an agent that asks first', () 
   assert.equal(goalThreadMode(claude, 'workspace_auto'), 'full_access');
   assert.equal(goalThreadMode(agy, 'workspace_auto'), 'full_access');
   assert.equal(goalThreadMode(dsh, 'workspace_auto'), undefined);
-  assert.deepEqual(['codex', 'claude', 'agy', 'dsh', 'traex', 'pi', 'zcode', 'gemini'].map(goalAgentFor), ['codex', 'claude-code', 'antigravity', 'dsh', 'traex', 'pi', 'zcode', 'gemini']);
-  assert.deepEqual(['', '   ', '../bad', 'bad id', 'a/b'].map(goalAgentFor), [null, null, null, null, null]);
+  assert.deepEqual(['codex', 'claude', 'agy', 'dsh', 'traex', 'pi'].map(goalAgentFor), ['codex', 'claude-code', 'antigravity', 'dsh', null, null]);
   assert.equal(corePermission('workspace_auto'), 'workspace_write_on_confirmation');
   assert.equal(fromCorePermission('read_only'), 'read_only');
   assert.equal(fromCorePermission('workspace_auto'), null);

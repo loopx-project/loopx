@@ -202,3 +202,6 @@
 .goal-work-map-node-state { padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--text); }
 .goal-work-map-node.is-gate .goal-work-map-node-state { border-color: var(--loopx-blue); color: var(--loopx-blue); background: var(--loopx-blue-soft); }
 .goal-work-map-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 11.5px; color: var(--muted); }
+.goal-task-gate { display: grid; gap: 4px; padding: 8px 10px; border: 1px solid var(--loopx-blue); border-radius: 8px; background: var(--loopx-blue-soft); color: var(--text); font-size: 12.5px; }
+.goal-task-gate p { margin: 0; }
+.goal-task-gate-next { color: var(--muted); font-size: 12px; }

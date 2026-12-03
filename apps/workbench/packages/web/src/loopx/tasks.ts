@@ -4,9 +4,29 @@
  * (dry-run/apply creation, exact detail inspection, completed history pagination, delivery map and typed updates).
  */
 import { LoopxStatusError } from './status';
+import {
+  buildTodoMutationPayload,
+  defaultTodoActorAgent,
+  isUserGateTask,
+  nextMorningResumeWhen,
+  type GateDecisionOutcome,
+  type TaskRole,
+  type TodoMutationKind,
+  type TodoMutationRequest,
+} from './mutation-payload';
+
+export {
+  buildTodoMutationPayload,
+  defaultTodoActorAgent,
+  isUserGateTask,
+  nextMorningResumeWhen,
+  type GateDecisionOutcome,
+  type TaskRole,
+  type TodoMutationKind,
+  type TodoMutationRequest,
+};
 
 export type TaskState = 'open' | 'blocked' | 'deferred' | 'done';
-export type TaskRole = 'user' | 'agent';
 
 export interface Task {
   id: string;
@@ -19,6 +39,8 @@ export interface Task {
   /** P0..P4, or null when unprioritised. */
   priority: string | null;
   owner: string | null;
+  boundAgent: string | null;
+  blocksAgent: string | null;
   taskClass: string | null;
   actionKind: string | null;
   taskDomain: string | null;
@@ -53,8 +75,19 @@ export interface TaskGroup {
 
 export interface GoalTasks { goalId: string; user: TaskGroup; agent: TaskGroup; observedAt: string }
 
+export interface TodoActionGate {
+  kind: string | null;
+  summary: string | null;
+  nextAction: string | null;
+}
+
 export class TodoApiError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly gate: TodoActionGate | null = null,
+  ) {
     super(message);
   }
 }
@@ -110,6 +143,8 @@ function parseTask(raw: unknown, fallbackRole: TaskRole): Task | null {
     title: str(r.title) ?? rawText.replace(PRIORITY_PREFIX, ''),
     text: rawText,
     owner: str(r.claimed_by),
+    boundAgent: str(r.bound_agent),
+    blocksAgent: str(r.blocks_agent),
     taskClass: str(r.task_class),
     actionKind: str(r.action_kind),
     taskDomain: str(r.task_domain),
@@ -173,7 +208,11 @@ async function requestJson<T>(token: string | undefined, path: string, init: Req
   if (!res.ok) {
     const code = str(json.error_code) ?? (str(json.error) === 'history_cursor_expired' ? 'history_cursor_expired' : `http_${res.status}`);
     const message = str(json.error) ?? `HTTP ${res.status}`;
-    throw new TodoApiError(res.status, code, message);
+    const rawGate = rec(json.gate);
+    const gate: TodoActionGate | null = str(rawGate.summary) || str(rawGate.next_action) || str(rawGate.kind)
+      ? { kind: str(rawGate.kind), summary: str(rawGate.summary), nextAction: str(rawGate.next_action) }
+      : null;
+    throw new TodoApiError(res.status, code, message, gate);
   }
   return json as T;
 }
@@ -295,6 +334,8 @@ export interface TodoDetail {
   archiveState: string;
   priority: string | null;
   owner: string | null;
+  boundAgent: string | null;
+  blocksAgent: string | null;
   taskClass: string | null;
   actionKind: string | null;
   taskDomain: string | null;
@@ -375,6 +416,8 @@ export function parseGoalTodoDetail(payload: unknown, fallbackRole: TaskRole = '
     archiveState: str(p.archive_state) ?? 'active',
     priority: str(p.priority) ?? prefix,
     owner: str(p.claimed_by),
+    boundAgent: str(p.bound_agent),
+    blocksAgent: str(p.blocks_agent),
     taskClass: str(p.task_class),
     actionKind: str(p.action_kind),
     taskDomain: str(p.task_domain),
@@ -450,28 +493,15 @@ export async function fetchCompletedGoalTodos(
 
 // ---------------------------------------------------------------- todo mutations
 
-export type TodoMutationKind =
-  | 'claim'
-  | 'complete'
-  | 'block'
-  | 'resume'
-  | 'defer'
-  | 'reopen'
-  | 'archive'
-  | 'edit';
-
-export interface TodoMutationRequest {
-  goalId: string;
-  todoId: string;
-  role: TaskRole;
-  kind: TodoMutationKind;
-  summary: string;
-  agentId?: string | null;
-  note?: string | null;
-  resumeWhen?: string | null;
-  text?: string | null;
-  reviewBasis?: Raw | null;
-  decision?: 'approve' | 'reject' | 'cancel' | 'defer';
+/** All known registered agent ids referenced by this Goal's tasks (claimed, bound or blocked). */
+export function knownAgents(goal: GoalTasks): string[] {
+  const ids = new Set<string>();
+  for (const task of [...goal.agent.tasks, ...goal.user.tasks]) {
+    if (task.owner) ids.add(task.owner);
+    if (task.boundAgent) ids.add(task.boundAgent);
+    if (task.blocksAgent) ids.add(task.blocksAgent);
+  }
+  return [...ids].sort();
 }
 
 export interface TodoActionProposal {
@@ -498,57 +528,6 @@ function parseTodoActionProposal(raw: unknown): TodoActionProposal {
     stale: p.status === 'stale',
     error: str(errObj.message),
   };
-}
-
-export function buildTodoMutationPayload(request: TodoMutationRequest): { action_kind: string; normalized_parameters: Raw } {
-  if (request.role === 'user' && (request.kind === 'complete' || request.kind === 'defer')) {
-    const decision = request.decision ?? (request.kind === 'defer' ? 'defer' : 'approve');
-    const params: Raw = { goal_id: request.goalId, todo_id: request.todoId, decision };
-    if (request.note?.trim()) params.note = request.note.trim();
-    return { action_kind: 'gate.resolve', normalized_parameters: params };
-  }
-  const params: Raw = { goal_id: request.goalId, todo_id: request.todoId };
-  switch (request.kind) {
-    case 'claim':
-      params.operation = 'reassign';
-      if (request.agentId?.trim()) params.agent_id = request.agentId.trim();
-      break;
-    case 'complete':
-      params.operation = 'complete';
-      if (request.agentId?.trim()) params.agent_id = request.agentId.trim();
-      if (request.note?.trim()) params.note = request.note.trim();
-      break;
-    case 'block':
-      params.operation = 'block';
-      if (request.agentId?.trim()) params.agent_id = request.agentId.trim();
-      if (request.note?.trim()) params.note = request.note.trim();
-      break;
-    case 'resume':
-    case 'reopen':
-      params.operation = 'edit';
-      params.status = 'open';
-      if (request.agentId?.trim()) params.agent_id = request.agentId.trim();
-      if (request.note?.trim()) params.note = request.note.trim();
-      break;
-    case 'defer':
-      params.operation = 'defer';
-      if (request.agentId?.trim()) params.agent_id = request.agentId.trim();
-      if (request.resumeWhen?.trim()) params.resume_when = request.resumeWhen.trim();
-      if (request.note?.trim()) params.note = request.note.trim();
-      break;
-    case 'archive':
-      params.operation = 'archive';
-      params.role = request.role;
-      break;
-    case 'edit':
-      params.operation = 'edit';
-      if (request.agentId?.trim()) params.agent_id = request.agentId.trim();
-      if (request.text?.trim()) params.text = request.text.trim();
-      if (request.note?.trim()) params.note = request.note.trim();
-      if (request.reviewBasis) params.review_basis = request.reviewBasis;
-      break;
-  }
-  return { action_kind: 'todo.update', normalized_parameters: params };
 }
 
 /** Preview a Todo mutation through `/api/loopx/api/actions/preview`. */

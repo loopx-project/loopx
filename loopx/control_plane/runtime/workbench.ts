@@ -25,12 +25,41 @@ const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const absent = (error: unknown) => ['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code ?? '');
 
 async function probeCoreHealth(baseUrl: string): Promise<boolean> {
+  let target: URL;
   try {
-    const response = await fetch(new URL('/healthz', baseUrl), { signal: AbortSignal.timeout(1500) });
-    return response.ok;
+    target = new URL('/healthz', baseUrl);
   } catch {
     return false;
   }
+  if (target.protocol !== 'http:') return false;
+  return new Promise<boolean>(resolve => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    const req = request(
+      {
+        hostname: target.hostname,
+        port: target.port || 80,
+        path: `${target.pathname}${target.search}`,
+        method: 'GET',
+        agent: false,
+      },
+      res => {
+        const status = res.statusCode ?? 0;
+        res.resume();
+        finish(status >= 200 && status < 300);
+      },
+    );
+    req.setTimeout(1500, () => {
+      req.destroy();
+      finish(false);
+    });
+    req.on('error', () => finish(false));
+    req.end();
+  });
 }
 
 function readCoreRecord(state: string): CoreRecord | null {
@@ -102,8 +131,36 @@ async function coreSummary(state: string, options: Options, reported?: { url?: u
   return { url, reachable, managed };
 }
 
+function collectScanRoots(workdirs: string, dataDir: string | undefined, fallbackRoot: string): string[] {
+  const raw: string[] = workdirs.split(',').map(item => item.trim()).filter(Boolean);
+  if (dataDir) {
+    const extraFile = join(dataDir, 'workdirs.json');
+    if (existsSync(extraFile)) {
+      try {
+        const parsed = JSON.parse(readFileSync(extraFile, 'utf8')) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) if (typeof item === 'string' && item.trim()) raw.push(item.trim());
+        }
+      } catch { /* ignore unreadable workdirs.json */ }
+    }
+  }
+  const seen = new Set<string>();
+  const resolved: string[] = [];
+  for (const item of raw) {
+    try {
+      const real = realpathSync(item);
+      if (statSync(real).isDirectory() && !seen.has(real)) {
+        seen.add(real);
+        resolved.push(real);
+      }
+    } catch { /* ignore missing or non-directory roots */ }
+  }
+  if (resolved.length) return resolved;
+  try { return [realpathSync(fallbackRoot)]; } catch { return [fallbackRoot]; }
+}
+
 async function ensureManagedCore(
-  state: string, app: string, workdirs: string, options: Options,
+  state: string, app: string, workdirs: string, options: Options, dataDir?: string,
 ): Promise<{ url: string; spawned?: ReturnType<typeof spawn>; createdRecord: boolean }> {
   const corePort = options.corePort ?? DEFAULT_CORE_PORT;
   if (!Number.isInteger(corePort) || corePort < 1 || corePort > 65535) {
@@ -113,9 +170,7 @@ async function ensureManagedCore(
   if (await probeCoreHealth(url)) return { url, createdRecord: false };
   const existing = readCoreRecord(state);
   if (existing && !isOwnedCoreProcess(existing)) rmSync(join(state, 'core.json'), { force: true });
-  const scanDirs = workdirs.split(',').map(item => item.trim()).filter(Boolean)
-    .filter(item => { try { return statSync(item).isDirectory(); } catch { return false; } });
-  const scanRoots = scanDirs.length ? scanDirs : [options.sourceRoot];
+  const scanRoots = collectScanRoots(workdirs, dataDir, options.sourceRoot);
   const args = ['-m', 'loopx.cli', 'chat', '--global-registry', '--host', '127.0.0.1', '--port', String(corePort), '--no-open'];
   for (const dir of scanRoots) args.push('--scan-path', dir);
   const explicitAssets = process.env.LOOPX_CHAT_ASSETS;
@@ -366,7 +421,7 @@ export async function workbench(options: Options): Promise<Report> {
       if (options.withCore) {
         const launch = await prepareLaunch(state, { ...options, appDir: current.app_dir || options.appDir }, false);
         const targetPort = options.corePort ?? (currentCoreUrl ? Number(new URL(currentCoreUrl).port || DEFAULT_CORE_PORT) : DEFAULT_CORE_PORT);
-        const managedCore = await ensureManagedCore(state, launch.app, launch.env.LOOCHAT_WORKDIRS || options.sourceRoot, { ...options, corePort: targetPort });
+        const managedCore = await ensureManagedCore(state, launch.app, launch.env.LOOCHAT_WORKDIRS || options.sourceRoot, { ...options, corePort: targetPort }, launch.env.LOOCHAT_DATA_DIR);
         managedCore.spawned?.unref();
         const refreshed = await observed();
         return access(refreshed ?? current);
@@ -416,7 +471,7 @@ export async function workbench(options: Options): Promise<Report> {
       rmSync(socket);
     }
     if (options.withCore) {
-      const managedCore = await ensureManagedCore(state, app, env.LOOCHAT_WORKDIRS || options.sourceRoot, options);
+      const managedCore = await ensureManagedCore(state, app, env.LOOCHAT_WORKDIRS || options.sourceRoot, options, env.LOOCHAT_DATA_DIR);
       coreChild = managedCore.spawned;
       createdCoreRecord = managedCore.createdRecord;
       env.LOOCHAT_LOOPX_CORE_URL = managedCore.url;

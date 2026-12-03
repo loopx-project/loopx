@@ -240,6 +240,36 @@ def test_workbench_with_core_manages_owned_core_and_preserves_external_core(work
         assert started["core"] == {"url": f"http://127.0.0.1:{managed_core_port}", "reachable": True, "managed": True}
         assert (state / "core.json").is_file()
         assert api(started["url"], "/api/loopx/healthz", token)[0] == 200
+        # Managed Core receives LOOCHAT_WORKDIRS as --scan-path, and the Workbench proxy rejects out-of-bounds paths.
+        from loopx.chat_actions import goal_workspace_ref
+        proj_status, proj_raw = api(started["url"], "/api/loopx/api/chat/projects", token)
+        proj_payload = json.loads(proj_raw.decode("utf-8"))
+        assert proj_status == 200
+        assert any(p.get("goal_workspace_ref") == goal_workspace_ref(project.resolve()) for p in proj_payload.get("projects", []))
+        outside = tmp_path / "outside-project"
+        outside.mkdir()
+        with pytest.raises(HTTPError) as denied:
+            api(
+                started["url"],
+                "/api/loopx/api/actions/preview",
+                token,
+                {
+                    "action_kind": "goal.create",
+                    "context": {"kind": "manager", "goal_id": None},
+                    "idempotency_key": "cli-outside-deny",
+                    "summary": "Outside preview",
+                    "normalized_parameters": {
+                        "goal_id": "outside-goal",
+                        "title": "Outside",
+                        "agent_id": "codex",
+                        "open_session": False,
+                        "workspace_path": str(outside),
+                    },
+                },
+            )
+        assert denied.value.code == 403
+        deny_payload = json.loads(denied.value.read().decode("utf-8"))
+        assert deny_payload.get("error_code") == "workspace_not_allowed"
         code, st = cli(state, "status", env=env)
         assert code == 0 and st["core"] == {"url": f"http://127.0.0.1:{managed_core_port}", "reachable": True, "managed": True}
 

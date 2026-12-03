@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { CORE_URL_DEFAULT, corePath, coreUrl, isStatusOnlyPath, proxyToCore, targetUrlForCorePath } from '../src/adapters/loopx/proxy.js';
 
@@ -105,4 +108,81 @@ test('a chunked request reaches the core as plain bytes with their length, and n
   assert.equal(body, '{"kind":"goal.create"}');
   assert.match(head!, /content-length: 22/i);
   assert.doesNotMatch(head!, /transfer-encoding|x-hop|^te:/im);
+});
+
+test('proxy blocks goal.create previews whose workspace_path or workspace_subpath escapes allowedWorkdirs', async (t) => {
+  const baseDir = realpathSync(mkdtempSync(join(tmpdir(), 'loopx-proxy-guard-')));
+  t.after(() => rmSync(baseDir, { recursive: true, force: true }));
+  const allowedRoot = join(baseDir, 'allowed');
+  const insideProject = join(allowedRoot, 'proj');
+  const outsideDir = join(baseDir, 'outside');
+  mkdirSync(insideProject, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  const escapeLink = join(allowedRoot, 'escape-link');
+  symlinkSync(outsideDir, escapeLink);
+
+  let upstreamHits = 0;
+  const core = createServer((req, res) => {
+    upstreamHits++;
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+    });
+  });
+  await new Promise<void>((r) => core.listen(0, '127.0.0.1', r));
+  t.after(() => core.close());
+  const coreTarget = new URL(`http://127.0.0.1:${(core.address() as AddressInfo).port}`);
+
+  let currentWorkdirs: string[] | undefined = [allowedRoot];
+  const front = createServer((req, res) =>
+    void proxyToCore(req, res, '/api/actions/preview', '', coreTarget, currentWorkdirs ? { allowedWorkdirs: currentWorkdirs } : undefined),
+  );
+  await new Promise<void>((r) => front.listen(0, '127.0.0.1', r));
+  t.after(() => front.close());
+  const frontBase = `http://127.0.0.1:${(front.address() as AddressInfo).port}`;
+
+  const postPreview = (params: Record<string, unknown>) =>
+    fetch(`${frontBase}/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action_kind: 'goal.create',
+        summary: 'Create goal',
+        context: { kind: 'manager', goal_id: null },
+        normalized_parameters: { goal_id: 'g-1', title: 'G', objective: 'Ship', open_session: false, ...params },
+        idempotency_key: 'k-1',
+      }),
+    });
+
+  // 1. Out-of-bounds workspace_path is rejected with 403 and never reaches Core.
+  const outRes = await postPreview({ workspace_path: outsideDir });
+  assert.equal(outRes.status, 403);
+  assert.equal((await outRes.json()).error_code, 'workspace_not_allowed');
+  assert.equal(upstreamHits, 0);
+
+  // 2. Symlink inside allowedWorkdirs pointing outside is also rejected with 403.
+  const linkRes = await postPreview({ workspace_path: escapeLink });
+  assert.equal(linkRes.status, 403);
+  assert.equal((await linkRes.json()).error_code, 'workspace_not_allowed');
+  assert.equal(upstreamHits, 0);
+
+  // 3. Traversal workspace_subpath is rejected with 400 and never reaches Core.
+  const travRes = await postPreview({ workspace_root_ref: 'workspace-deadbeef1234', workspace_subpath: '../outside' });
+  assert.equal(travRes.status, 400);
+  assert.equal((await travRes.json()).error_code, 'invalid_workspace_path');
+  assert.equal(upstreamHits, 0);
+
+  // 4. Default deny when allowedWorkdirs is unset.
+  currentWorkdirs = undefined;
+  const noDirsRes = await postPreview({ workspace_path: insideProject });
+  assert.equal(noDirsRes.status, 403);
+  assert.equal((await noDirsRes.json()).error_code, 'workspace_not_allowed');
+  assert.equal(upstreamHits, 0);
+
+  // 5. Valid in-bounds workspace_path is forwarded to Core.
+  currentWorkdirs = [allowedRoot];
+  const okRes = await postPreview({ workspace_path: insideProject });
+  assert.equal(okRes.status, 201);
+  assert.equal(upstreamHits, 1);
 });

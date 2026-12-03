@@ -6,14 +6,18 @@ import {
   buildFallbackWorkMap,
   buildTodoMutationPayload,
   DEFAULT_BROWSE,
+  defaultTodoActorAgent,
   dryRunGoalTodo,
   fetchCompletedGoalTodos,
   fetchGoalTodoDetail,
+  isUserGateTask,
+  knownAgents,
   laneTasks,
   owners,
   parseDeliveryWorkMap,
   parseGoalTasks,
   previewTodoMutation,
+  TodoApiError,
 } from '../src/loopx/tasks.js';
 
 const todo = (id: string, over: Record<string, unknown> = {}) => ({ todo_id: id, text: `[P2] task ${id}`, title: `task ${id}`, status: 'open', done: false, priority: 'P2', claimed_by: 'codex', task_class: 'advancement_task', archive_state: 'active', updated_at: '2026-11-16T01:00:00Z', ...over });
@@ -148,9 +152,69 @@ test('dryRunGoalTodo, applyGoalTodo, detail, completed history and mutations cal
     const done = await applyTodoMutation('tok', proposal.proposalId);
     assert.equal(done.status, 'applied');
 
+    // user_gate -> gate.resolve with agent_id and decision approve/reject/cancel
     assert.deepEqual(
-      buildTodoMutationPayload({ goalId: 'g', todoId: 'u-1', role: 'user', kind: 'complete', summary: 'Approve u-1' }),
-      { action_kind: 'gate.resolve', normalized_parameters: { goal_id: 'g', todo_id: 'u-1', decision: 'approve' } },
+      buildTodoMutationPayload({ goalId: 'g', todoId: 'u-gate', role: 'user', taskClass: 'user_gate', kind: 'resolve', decision: 'approve', agentId: 'codex', summary: 'Approve gate' }),
+      { action_kind: 'gate.resolve', normalized_parameters: { goal_id: 'g', todo_id: 'u-gate', decision: 'approve', agent_id: 'codex' } },
+    );
+    assert.deepEqual(
+      buildTodoMutationPayload({ goalId: 'g', todoId: 'u-gate', role: 'user', taskClass: 'user_gate', kind: 'resolve', decision: 'reject', agentId: 'codex', note: 'Needs tests', summary: 'Reject gate' }),
+      { action_kind: 'gate.resolve', normalized_parameters: { goal_id: 'g', todo_id: 'u-gate', decision: 'reject', agent_id: 'codex', note: 'Needs tests' } },
+    );
+    // user_action -> todo.update complete / defer (with resume_when) + agent_id; cancel -> gate.resolve(cancel)
+    assert.deepEqual(
+      buildTodoMutationPayload({ goalId: 'g', todoId: 'u-act', role: 'user', taskClass: 'user_action', kind: 'complete', agentId: 'codex', summary: 'Done' }),
+      { action_kind: 'todo.update', normalized_parameters: { goal_id: 'g', todo_id: 'u-act', operation: 'complete', agent_id: 'codex' } },
+    );
+    assert.deepEqual(
+      buildTodoMutationPayload({ goalId: 'g', todoId: 'u-act', role: 'user', taskClass: 'user_action', kind: 'defer', agentId: 'codex', resumeWhen: 'resume_at:2027-01-01T09:00:00+00:00', summary: 'Defer' }),
+      { action_kind: 'todo.update', normalized_parameters: { goal_id: 'g', todo_id: 'u-act', operation: 'defer', agent_id: 'codex', resume_when: 'resume_at:2027-01-01T09:00:00+00:00' } },
+    );
+    assert.deepEqual(
+      buildTodoMutationPayload({ goalId: 'g', todoId: 'u-act', role: 'user', taskClass: 'user_action', kind: 'resolve', decision: 'cancel', agentId: 'codex', summary: 'Cancel' }),
+      { action_kind: 'gate.resolve', normalized_parameters: { goal_id: 'g', todo_id: 'u-act', decision: 'cancel', agent_id: 'codex' } },
+    );
+    assert.equal(isUserGateTask('user_gate'), true);
+    assert.equal(isUserGateTask('user_action'), false);
+    assert.equal(defaultTodoActorAgent({ role: 'user', taskClass: 'user_gate', blocksAgent: 'claude-code', boundAgent: 'codex' }, ['codex']), 'claude-code');
+    assert.equal(defaultTodoActorAgent({ role: 'user', taskClass: 'user_action', blocksAgent: 'claude-code', boundAgent: 'codex' }, ['claude-code']), 'codex');
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
+test('TodoApiError preserves 409 protected_action gate guidance and knownAgents collects bound/blocks agents', async () => {
+  const g = parseGoalTasks(payload([], [
+    todo('u-1', { role: 'user', claimed_by: null, task_class: 'user_gate', blocks_agent: 'codex' }),
+    todo('u-2', { role: 'user', claimed_by: null, task_class: 'user_action', bound_agent: 'claude-code' }),
+  ]), 'g');
+  assert.deepEqual(knownAgents(g), ['claude-code', 'codex']);
+  assert.equal(g.user.tasks[0].blocksAgent, 'codex');
+  assert.equal(g.user.tasks[1].boundAgent, 'claude-code');
+
+  const saved = globalThis.fetch;
+  globalThis.fetch = async () => Response.json(
+    {
+      ok: false,
+      error: 'This action requires a protected canonical LoopX transition.',
+      error_code: 'protected_action',
+      gate: {
+        kind: 'decision_outcome_required',
+        summary: 'Deferring records no decision; the request stays open.',
+        next_action: 'Approve, reject or cancel the request when ready.',
+      },
+    },
+    { status: 409 },
+  );
+  try {
+    await assert.rejects(
+      applyTodoMutation('tok', 'prop-gated'),
+      (err: unknown) => err instanceof TodoApiError
+        && err.status === 409
+        && err.code === 'protected_action'
+        && err.gate?.kind === 'decision_outcome_required'
+        && err.gate?.summary === 'Deferring records no decision; the request stays open.'
+        && err.gate?.nextAction === 'Approve, reject or cancel the request when ready.',
     );
   } finally {
     globalThis.fetch = saved;

@@ -12,6 +12,8 @@ _PUBLIC_DETAIL_FIELDS = (
     "title",
     "priority",
     "claimed_by",
+    "bound_agent",
+    "blocks_agent",
     "task_class",
     "action_kind",
     "task_domain",

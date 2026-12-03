@@ -4,20 +4,26 @@ import {
   applyGoalTodo,
   applyTodoMutation,
   DEFAULT_BROWSE,
+  defaultTodoActorAgent,
   dryRunGoalTodo,
   fetchCompletedGoalTodos,
   fetchGoalTasks,
+  isUserGateTask,
+  knownAgents,
   laneTasks,
+  nextMorningResumeWhen,
   owners,
   previewTodoMutation,
   TASK_FILTERS,
   TodoApiError,
   type Browse,
+  type GateDecisionOutcome,
   type GoalTasks as GoalTasksData,
   type Task,
   type TaskFilter,
   type TaskGroup,
   type TaskRole,
+  type TodoActionGate,
   type TodoActionProposal,
   type TodoCreateResult,
   type TodoMutationKind,
@@ -37,13 +43,14 @@ interface CardMutationState {
   taskKey: string;
   task: Task;
   kind: TodoMutationKind;
-  decision?: 'approve' | 'defer';
+  decision?: GateDecisionOutcome;
   agentId: string;
   note: string;
   resumeWhen: string;
   proposal: TodoActionProposal | null;
   busy: boolean;
   error: string | null;
+  gate: TodoActionGate | null;
 }
 
 /** The Goal's task rows, read on their own so a write elsewhere (`refreshKey`) can reload just this. */
@@ -439,7 +446,7 @@ function TaskCard({
   activeMutation: CardMutationState | null;
   onToggle: () => void;
   onInspect: () => void;
-  onStartMutation: (task: Task, kind: TodoMutationKind, decision?: 'approve' | 'defer') => void;
+  onStartMutation: (task: Task, kind: TodoMutationKind, decision?: GateDecisionOutcome) => void;
   onUpdateMutation: (patch: Partial<CardMutationState>) => void;
   onPreviewMutation: () => void;
   onApplyMutation: () => void;
@@ -467,7 +474,7 @@ function TaskCard({
       <button type="button" className="goal-task-btn" onClick={onInspect}>{t('loopx.tasks.action.inspect')}</button>
       {!readOnly && task.role === 'agent' && task.state !== 'done' ? (
         <>
-          <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'claim')}>{t('loopx.tasks.action.claim')}</button>
+          {!task.owner ? <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'claim')}>{t('loopx.tasks.action.claim')}</button> : null}
           <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'complete')}>{t('loopx.tasks.action.complete')}</button>
           {task.state === 'open' ? (
             <>
@@ -480,31 +487,41 @@ function TaskCard({
         </>
       ) : null}
       {!readOnly && task.role === 'user' && task.state !== 'done' ? (
-        <>
-          <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'complete', 'approve')}>{t('loopx.tasks.action.complete')}</button>
-          <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'defer', 'defer')}>{t('loopx.tasks.action.defer')}</button>
-        </>
+        isUserGateTask(task.taskClass) ? (
+          <>
+            <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'resolve', 'approve')}>{t('loopx.tasks.action.approve')}</button>
+            <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'resolve', 'reject')}>{t('loopx.tasks.action.reject')}</button>
+            <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'resolve', 'cancel')}>{t('loopx.tasks.action.cancel')}</button>
+          </>
+        ) : (
+          <>
+            <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'complete')}>{t('loopx.tasks.action.complete')}</button>
+            {task.state === 'deferred' ? (
+              <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'resume')}>{t('loopx.tasks.action.resume')}</button>
+            ) : (
+              <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'defer')}>{t('loopx.tasks.action.defer')}</button>
+            )}
+            <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'resolve', 'cancel')}>{t('loopx.tasks.action.cancel')}</button>
+          </>
+        )
       ) : null}
-      {!readOnly && task.state === 'done' ? (
-        <>
-          {task.role === 'agent' ? <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'reopen')}>{t('loopx.tasks.action.reopen')}</button> : null}
-          {!task.archived ? <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'archive')}>{t('loopx.tasks.action.archive')}</button> : null}
-        </>
+      {!readOnly && task.state === 'done' && !task.archived ? (
+        <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'archive')}>{t('loopx.tasks.action.archive')}</button>
       ) : null}
       {renderActions ? renderActions(task) : null}
     </div>
 
     {editingHere ? (
-      <div className="goal-task-inline-confirm" data-card-mutation={editingHere.kind}>
-        {editingHere.kind === 'claim' ? (
+      <div className="goal-task-inline-confirm" data-card-mutation={editingHere.kind} data-card-decision={editingHere.decision ?? undefined}>
+        {(editingHere.kind === 'claim' || (task.role === 'user' && editingHere.kind !== 'archive')) ? (
           <label className="goal-task-field">
-            <span>{t('loopx.tasks.owner')}</span>
+            <span>{editingHere.kind === 'claim' ? t('loopx.tasks.owner') : t('loopx.tasks.field.actorLabel')}</span>
             <input
               type="text"
               value={editingHere.agentId}
               list={`card-agents-${task.id}`}
               placeholder={t('loopx.tasks.field.ownerPlaceholder')}
-              onChange={e => onUpdateMutation({ agentId: e.target.value, proposal: null, error: null })}
+              onChange={e => onUpdateMutation({ agentId: e.target.value, proposal: null, error: null, gate: null })}
             />
             <datalist id={`card-agents-${task.id}`}>
               {availableAgents.map(agent => <option key={agent} value={agent} />)}
@@ -512,7 +529,7 @@ function TaskCard({
           </label>
         ) : null}
 
-        {editingHere.kind === 'defer' && task.role === 'agent' ? (
+        {editingHere.kind === 'defer' ? (
           <label className="goal-task-field">
             <span>{t('loopx.tasks.field.resumeWhen')}</span>
             <input
@@ -520,7 +537,7 @@ function TaskCard({
               value={editingHere.resumeWhen}
               list={`card-deps-${task.id}`}
               placeholder={t('loopx.tasks.field.resumeWhenPlaceholder')}
-              onChange={e => onUpdateMutation({ resumeWhen: e.target.value, proposal: null, error: null })}
+              onChange={e => onUpdateMutation({ resumeWhen: e.target.value, proposal: null, error: null, gate: null })}
             />
             <datalist id={`card-deps-${task.id}`}>
               {knownTaskIds.filter(id => id !== task.id).map(id => <option key={id} value={`todo_done:${id}`} />)}
@@ -528,19 +545,24 @@ function TaskCard({
           </label>
         ) : null}
 
-        {(editingHere.kind === 'block' || editingHere.kind === 'complete' || editingHere.kind === 'resume' || editingHere.kind === 'reopen' || editingHere.kind === 'defer') ? (
+        {(editingHere.kind === 'block' || editingHere.kind === 'complete' || editingHere.kind === 'resume' || editingHere.kind === 'defer' || editingHere.kind === 'resolve') ? (
           <label className="goal-task-field">
             <span>{editingHere.kind === 'block' ? t('loopx.tasks.field.blockReason') : t('loopx.tasks.field.noteOptional')}</span>
             <input
               type="text"
               value={editingHere.note}
               placeholder={editingHere.kind === 'block' ? t('loopx.tasks.field.blockReasonPlaceholder') : t('loopx.tasks.field.notePlaceholder')}
-              onChange={e => onUpdateMutation({ note: e.target.value, proposal: null, error: null })}
+              onChange={e => onUpdateMutation({ note: e.target.value, proposal: null, error: null, gate: null })}
             />
           </label>
         ) : null}
 
-        {editingHere.error ? <p role="alert" className="goal-failure">{editingHere.error}</p> : null}
+        {editingHere.gate ? (
+          <div role="alert" className="goal-task-gate" data-gate-kind={editingHere.gate.kind ?? 'protected_action'}>
+            {editingHere.gate.summary ? <p><strong>{editingHere.gate.summary}</strong></p> : null}
+            {editingHere.gate.nextAction ? <p className="goal-task-gate-next">{editingHere.gate.nextAction}</p> : null}
+          </div>
+        ) : editingHere.error ? <p role="alert" className="goal-failure">{editingHere.error}</p> : null}
 
         {editingHere.proposal ? (
           <div className="goal-task-preview-box">
@@ -609,7 +631,7 @@ function Lane({
   activeMutation: CardMutationState | null;
   onToggle: (id: string) => void;
   onInspect: (task: Task) => void;
-  onStartMutation: (task: Task, kind: TodoMutationKind, decision?: 'approve' | 'defer') => void;
+  onStartMutation: (task: Task, kind: TodoMutationKind, decision?: GateDecisionOutcome) => void;
   onUpdateMutation: (patch: Partial<CardMutationState>) => void;
   onPreviewMutation: () => void;
   onApplyMutation: () => void;
@@ -668,7 +690,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
   const [mode, setMode] = useState<DisplayMode>('list');
   const [expanded, setExpanded] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
-  const [inspected, setInspected] = useState<{ todoId: string; role: TaskRole } | null>(null);
+  const [inspected, setInspected] = useState<{ todoId: string; role?: TaskRole } | null>(null);
   const [cardMutation, setCardMutation] = useState<CardMutationState | null>(null);
 
   useEffect(() => {
@@ -685,6 +707,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
   };
   const lanes = useMemo(() => data ? laneTasks(data, browse) : null, [data, browse]);
   const who = useMemo(() => data ? owners(data) : { ids: [], unassigned: false }, [data]);
+  const actorAgents = useMemo(() => data ? knownAgents(data) : [], [data]);
   const allTasks = useMemo(() => data ? [...data.user.tasks, ...data.agent.tasks] : [], [data]);
   const knownTaskIds = useMemo(() => [...new Set(allTasks.map(item => item.id))], [allTasks]);
   const filtered = browse.query.trim() !== '' || browse.filter !== 'all' || browse.owner !== 'all';
@@ -694,18 +717,19 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
 
   const triggerReload = () => setLocalRefresh(n => n + 1);
 
-  const startCardMutation = (task: Task, kind: TodoMutationKind, decision?: 'approve' | 'defer') => {
+  const startCardMutation = (task: Task, kind: TodoMutationKind, decision?: GateDecisionOutcome) => {
     setCardMutation({
       taskKey: `${task.role}:${task.id}`,
       task,
       kind,
       decision,
-      agentId: task.owner ?? who.ids[0] ?? '',
+      agentId: defaultTodoActorAgent(task, actorAgents),
       note: '',
-      resumeWhen: task.resumeWhen ?? '',
+      resumeWhen: kind === 'defer' && !task.resumeWhen && task.role === 'user' ? nextMorningResumeWhen() : (task.resumeWhen ?? ''),
       proposal: null,
       busy: false,
       error: null,
+      gate: null,
     });
   };
 
@@ -713,53 +737,66 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
     if (!cardMutation) return;
     const { task, kind, decision, agentId, note, resumeWhen } = cardMutation;
     if (kind === 'claim' && !agentId.trim()) {
-      setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.ownerRequired') } : prev));
+      setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.ownerRequired'), gate: null } : prev));
+      return;
+    }
+    if (task.role === 'user' && kind !== 'archive' && !agentId.trim()) {
+      setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.actorRequired'), gate: null } : prev));
       return;
     }
     if (kind === 'block' && !note.trim()) {
-      setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.reasonRequired') } : prev));
+      setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.reasonRequired'), gate: null } : prev));
       return;
     }
-    if (kind === 'defer' && task.role === 'agent' && !resumeWhen.trim()) {
-      setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.resumeWhenRequired') } : prev));
+    if (kind === 'defer' && !resumeWhen.trim()) {
+      setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.resumeWhenRequired'), gate: null } : prev));
       return;
     }
-    setCardMutation(prev => (prev ? { ...prev, busy: true, error: null } : prev));
+    setCardMutation(prev => (prev ? { ...prev, busy: true, error: null, gate: null } : prev));
     try {
       const proposal = await previewTodoMutation(token, {
         goalId,
         todoId: task.id,
         role: task.role,
+        taskClass: task.taskClass,
         kind,
         decision,
-        summary: task.role === 'user' && decision ? `Resolve user task ${task.id}: ${decision}` : `Update task ${task.id}: ${kind}`,
+        summary: kind === 'resolve' && decision ? `Resolve user task ${task.id}: ${decision}` : `Update task ${task.id}: ${kind}`,
         agentId: agentId.trim() || undefined,
         note: note.trim() || undefined,
         resumeWhen: resumeWhen.trim() || undefined,
       });
-      setCardMutation(prev => (prev ? { ...prev, proposal, busy: false, error: proposal.error } : prev));
+      setCardMutation(prev => (prev ? { ...prev, proposal, busy: false, error: proposal.error, gate: null } : prev));
     } catch (cause) {
-      setCardMutation(prev => (prev ? { ...prev, busy: false, error: cause instanceof Error ? cause.message : String(cause) } : prev));
+      const gate = cause instanceof TodoApiError ? cause.gate : null;
+      const message = cause instanceof Error ? cause.message : String(cause);
+      setCardMutation(prev => (prev ? { ...prev, busy: false, error: gate ? null : message, gate } : prev));
     }
   };
 
   const applyCardMutation = async () => {
     if (!cardMutation?.proposal) return;
-    setCardMutation(prev => (prev ? { ...prev, busy: true, error: null } : prev));
+    setCardMutation(prev => (prev ? { ...prev, busy: true, error: null, gate: null } : prev));
     try {
       const result = await applyTodoMutation(token, cardMutation.proposal.proposalId);
       if (result.stale) {
-        setCardMutation(prev => (prev ? { ...prev, proposal: null, busy: false, error: t('loopx.tasks.mutation.stale') } : prev));
+        setCardMutation(prev => (prev ? { ...prev, proposal: null, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null } : prev));
         return;
       }
       if (result.error) {
-        setCardMutation(prev => (prev ? { ...prev, busy: false, error: result.error } : prev));
+        setCardMutation(prev => (prev ? { ...prev, busy: false, error: result.error, gate: null } : prev));
         return;
       }
       setCardMutation(null);
       triggerReload();
     } catch (cause) {
-      setCardMutation(prev => (prev ? { ...prev, busy: false, error: cause instanceof Error ? cause.message : String(cause) } : prev));
+      if (cause instanceof TodoApiError && cause.code === 'action_stale') {
+        setCardMutation(prev => (prev ? { ...prev, proposal: null, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null } : prev));
+        return;
+      }
+      const gate = cause instanceof TodoApiError ? cause.gate : null;
+      const message = cause instanceof Error ? cause.message : String(cause);
+      setCardMutation(prev => (prev ? { ...prev, proposal: gate ? null : prev.proposal, busy: false, error: gate ? null : message, gate } : prev));
     }
   };
 
@@ -779,7 +816,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
 
   const openInspectorById = (todoId: string, preferredRole?: TaskRole) => {
     const matched = allTasks.find(item => item.id === todoId);
-    setInspected({ todoId, role: preferredRole ?? matched?.role ?? 'agent' });
+    setInspected({ todoId, role: preferredRole ?? matched?.role });
   };
 
   return <section className={`goal-tasks is-${mode}`} aria-label={t('loopx.tasks.title')}>
@@ -806,7 +843,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
       <CreateTodoPanel
         token={token}
         goalId={goalId}
-        availableAgents={who.ids}
+        availableAgents={actorAgents}
         knownTasks={allTasks}
         onCreated={() => {
           setCreateOpen(false);
@@ -846,7 +883,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
               hidden={more(data.user, 'open')}
               expanded={expanded}
               readOnly={readOnly}
-              availableAgents={who.ids}
+              availableAgents={actorAgents}
               knownTaskIds={knownTaskIds}
               activeMutation={cardMutation}
               onToggle={toggle}
@@ -868,7 +905,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
               hidden={more(data.agent, 'open')}
               expanded={expanded}
               readOnly={readOnly}
-              availableAgents={who.ids}
+              availableAgents={actorAgents}
               knownTaskIds={knownTaskIds}
               activeMutation={cardMutation}
               onToggle={toggle}
@@ -890,7 +927,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
               hidden={hiddenDone}
               expanded={expanded}
               readOnly={readOnly}
-              availableAgents={who.ids}
+              availableAgents={actorAgents}
               knownTaskIds={knownTaskIds}
               activeMutation={cardMutation}
               onToggle={toggle}
@@ -926,7 +963,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
         todoId={inspected.todoId}
         role={inspected.role}
         readOnly={readOnly}
-        availableAgents={who.ids}
+        availableAgents={actorAgents}
         knownTaskIds={knownTaskIds}
         onClose={() => setInspected(null)}
         onMutated={triggerReload}
