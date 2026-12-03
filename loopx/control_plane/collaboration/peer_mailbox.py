@@ -12,9 +12,10 @@ import tempfile
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from ..runtime.document_io import fsync_state_directory
+from ..runtime.document_io import atomic_write_state_text, fsync_state_directory
 
 DATABASE = Path("peer-mailbox-v1/messages.sqlite3")
+PROVISIONED = DATABASE.parent.with_suffix(".initialized")
 _QUERIES = json.loads(Path(__file__).with_name("peer_message_queries.json").read_text(encoding="utf-8"))
 _SCHEMA = """
 CREATE TABLE requests (
@@ -44,28 +45,34 @@ CREATE INDEX result_inbox ON results(recipient_scope, operation, result_key) WHE
 
 def _database(root: Path, *, create: bool = False) -> Path | None:
     path = root / DATABASE
-    if path.parent.exists():
-        if not path.is_file():
-            raise OSError("peer mailbox database is missing")
-        return path
-    if not create:
-        return None
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=root) as temporary:
-        # Publish a completely initialized directory so readers never observe
-        # an empty database. Only the concurrent initializer that wins renames it.
-        staging = Path(temporary) / path.parent.name
-        staging.mkdir(mode=0o700)
-        database = staging / path.name
-        with closing(sqlite3.connect(database)) as db:
-            db.executescript(_SCHEMA)
-        fsync_state_directory(database)
-        try:
-            staging.rename(path.parent)
-        except OSError:
-            if not path.is_file():
-                raise
-        fsync_state_directory(path.parent)
+    provisioned = root / PROVISIONED
+    if not path.parent.exists() and not provisioned.exists():
+        if not create:
+            return None
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root) as temporary:
+            # Initialize privately before the first publisher exposes the database.
+            staging = Path(temporary) / path.parent.name
+            staging.mkdir(mode=0o700)
+            database = staging / path.name
+            with closing(sqlite3.connect(database)) as db:
+                db.executescript(_SCHEMA)
+            fsync_state_directory(database)
+            try:
+                staging.rename(path.parent)
+            except OSError:
+                if not path.is_file():
+                    raise
+    if not path.is_file():
+        raise OSError("peer mailbox database is missing; restore the existing mailbox and retry")
+    if create:
+        # Keep this outside the database directory so losing that directory is
+        # distinguishable from first use. Concurrent writers record the same fact.
+        if not provisioned.exists():
+            atomic_write_state_text(provisioned, "SQLite peer mailbox initialized\n")
+        else:
+            # Another first publisher may have made the marker visible before fsync.
+            fsync_state_directory(provisioned)
     return path
 
 

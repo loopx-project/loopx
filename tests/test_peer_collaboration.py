@@ -1252,10 +1252,36 @@ def test_peer_result_outbox_and_inbox_share_one_message_after_lost_ack(scenario,
     assert accept()["replay"] and receipt.exists()
 
 
+def test_provisioned_mailbox_directory_cannot_be_replaced(scenario):
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "original-review", brief)["request_id"]
+    owner = _root(root)
+    mailbox = (owner / DATABASE).parent
+    retained = mailbox.rename(owner.with_name("retained-mailbox"))
+
+    with pytest.raises(OSError, match="restore the existing mailbox"):
+        request(root, registry, "delivery", "builder", "reviewer", "next-review", brief)
+    failure = cli(root, registry, "reviewer", "read", ok=False)
+    assert "Restore the existing database" in failure["error"]
+    for backend in ("file", "sqlite"):
+        output = owner.with_name(f"incomplete-{backend}")
+        with pytest.raises(OSError, match="restore the existing mailbox"):
+            convert(owner, output, backend)
+        assert not output.exists()
+    assert not mailbox.exists()
+
+    retained.rename(mailbox)
+    assert request(root, registry, "delivery", "builder", "reviewer", "original-review", brief)["request_id"] == rid
+    assert [item["request_id"] for item in cli(root, registry, "reviewer", "read")["items"]] == [rid]
+
+
 def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario):
     from loopx.control_plane.collaboration.inbox import acknowledge
     from loopx.control_plane.collaboration.peers import return_result
-    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE, PROVISIONED
     from scripts.convert_peer_mailbox import convert
 
     root, registry, brief, *_ = scenario
@@ -1270,6 +1296,7 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     owner.rename(original)
     assert convert(original, owner, "file") == (1, 2)
     assert not (owner / DATABASE).exists()
+    assert (original / PROVISIONED).is_file() and not (owner / PROVISIONED).exists()
     assert [item["text"] for item in returns(root, "delivery", "builder")["items"]] == ["Updated result"]
     legacy = owner.with_name("legacy")
     owner.rename(legacy)
@@ -1282,6 +1309,7 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     assert lock.exists() and not (owner / lock.relative_to(legacy)).exists()
     assert (owner / other.relative_to(legacy)).exists()
     assert (owner / DATABASE).is_file()
+    assert (owner / PROVISIONED).is_file()
     assert [item["text"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == ["Updated result"]
     route = legacy / "roundtrips" / (rid + ".json")
     route.write_text("{}")

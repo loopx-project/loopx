@@ -10,8 +10,9 @@ import urllib.request
 import pytest
 
 from loopx.capabilities.manager_context.roundtrip import report
-from loopx.control_plane.collaboration.inbox import acknowledge, pending
+from loopx.control_plane.collaboration.inbox import _root, acknowledge, pending
 from loopx.control_plane.collaboration.peers import read_inbox, request
+from scripts.convert_peer_mailbox import convert
 
 
 @pytest.fixture
@@ -27,19 +28,9 @@ def exchange(tmp_path):
     healthy = request(tmp_path, registry, "delivery", "sender", "receiver", "other", brief)["request_id"]
     acknowledge(tmp_path, "delivery", "receiver", rid, "adopt", "Draft the survey")
     report(tmp_path, "delivery", "receiver", rid, "conclusion", "Draft ready; not published.")
-    # Reconstruct the pre-SQLite on-disk layout for these legacy file damage cases.
-    import sqlite3
-    from contextlib import closing
-    from loopx.control_plane.collaboration.inbox import _root, _write
+    # Use a supported reverse export before exercising legacy File damage.
     store = _root(tmp_path)
-    database = store / "peer-mailbox-v1/messages.sqlite3"
-    with closing(sqlite3.connect(database)) as db:
-        for target, operation, body in db.execute("SELECT sender_scope, operation, body FROM requests"):
-            _write(store / "peer-operations" / target / (operation + ".json"), json.loads(body))
-        for request_id, key, body in db.execute("SELECT request_id, result_key, body FROM results"):
-            _write(store / "replies" / request_id / (key + ".json"), json.loads(body))
-    database.unlink()
-    database.parent.rmdir()
+    assert convert(store.rename(store.with_name("sqlite-snapshot")), store, "file") == (2, 1)
     return tmp_path, registry, rid, healthy
 
 

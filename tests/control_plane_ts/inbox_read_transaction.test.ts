@@ -95,6 +95,19 @@ test("recording an Inbox read cannot recreate a missing SQLite mailbox", async t
   assert.deepEqual(readdirSync(f.base).sort(), ["entries", "peer-mailbox-v1"]);
 });
 
+test("a provisioned Inbox fails when its whole SQLite directory is missing", async t => {
+  const f = fixture(t);
+  f.publish(1);
+  writeFileSync(join(f.base, "peer-mailbox-v1.initialized"), "SQLite peer mailbox initialized\n");
+
+  for (const operation of ["turn_start", "receiver_read"] as const) {
+    await assert.rejects(f.call(operation), {
+      code: "io_failure", kind: "io_permanent", message: /Restore the existing database/,
+    });
+  }
+  assert.deepEqual(readdirSync(f.base).sort(), ["entries", "peer-mailbox-v1.initialized"]);
+});
+
 test("an inaccessible SQLite journal reports storage recovery for the existing mailbox", async t => {
   const f = fixture(t), original = f.publish(1);
   const mailbox = join(f.base, "peer-mailbox-v1");

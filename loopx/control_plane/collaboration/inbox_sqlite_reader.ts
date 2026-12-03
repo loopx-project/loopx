@@ -1,7 +1,7 @@
 /** Read the same immutable peer messages that the publication adapter committed. */
 import queries from "./peer_message_queries.json" with {type: "json"};
 import {AsyncLocalStorage} from "node:async_hooks";
-import {statSync} from "node:fs";
+import {lstatSync, statSync} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {DatabaseSync} from "node:sqlite";
 import {EffectRuntimePermanentIOError, EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
@@ -23,8 +23,8 @@ export async function withPeerMailbox<T>(root: string, writable: boolean, read: 
   const folder = join(root, "peer-mailbox-v1");
   try { statSync(folder); }
   catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return readers.run(null, read);
-    throw err;
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    if (!lstatSync(`${folder}.initialized`, {throwIfNoEntry: false})) return readers.run(null, read);
   }
   // Only peer publication initializes the mailbox. Use the native filename in
   // the URI path to preserve both reserved characters and Windows prefixes.
