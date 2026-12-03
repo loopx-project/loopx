@@ -648,9 +648,23 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
   const receipts: (JsonObject | null)[] = [];
   for (const raw of params.items) {
     const row = requireJsonObject(raw, "supplied request"), id = requestId(row.request_id);
-    if (Object.entries(identity(source)).some(([key, value]) => !equal(row[key], value))) fail("context receipt scope mismatch");
+    const scope = Object.entries(identity(source));
+    if (scope.some(([key, value]) => !equal(row[key], value))) fail("context receipt scope mismatch");
     lifecycle(source, "read_record", row);
     const readPath = join(source.root, "reads", id + ".json");
+    // The exact Goal's lifetime guard serializes admitted reads. An existing
+    // ordinary receipt is immutable, so its replay needs no request mutation.
+    if (source.exact && !source.recipient && present(readPath)) {
+      const saved = jsonObject(observe(readPath).value);
+      if (saved?.kind === "receiver_cli_read" && typeof saved.read_at === "string"
+          && saved.request_id === id && scope.every(([key, value]) => equal(saved[key], value))) {
+        const stored = entry(source, id);
+        if (!Object.hasOwn(stored, "request_control") && stored.schema_version !== CONVERSATION_ENTRY_SCHEMA) {
+          receipts.push(null);
+          continue;
+        }
+      }
+    }
     const lock = source.exact ? join(source.root, "request-locks", id) : readPath.slice(0, -5) + ".lock";
     receipts.push(await withFileMutationLock(lock, async () => {
       const stored = entry(source, id);

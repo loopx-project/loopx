@@ -140,6 +140,31 @@ test("ordinary SQLite Inbox receipts defer writer setup and validate the current
   assert.equal(observer.prepare("SELECT receiver_override FROM requests").get()?.receiver_override, JSON.stringify(revised));
 });
 
+test("only a verified ordinary receiver receipt can replay without its mutation lock", async t => {
+  const f = fixture(t), request = f.publish(1);
+  const params = {items: [request], deliveries: []};
+  await f.call("record_read", params);
+  const receiptPath = join(f.base, "reads", request.request_id + ".json");
+  const receipt = readFileSync(receiptPath);
+  const lockDir = join(f.base, "request-locks");
+  rmSync(lockDir, {recursive: true});
+  writeFileSync(lockDir, "");
+
+  assert.deepEqual((await f.call("record_read", params)).read_receipts, [null]);
+  assert.deepEqual(readFileSync(receiptPath), receipt);
+
+  f.publish(1, {agent_id: "other"});
+  await assert.rejects(f.call("record_read", params), /scope mismatch/);
+  f.publish(1, {request_control: {}});
+  await assert.rejects(f.call("record_read", params), {code: "EEXIST"});
+  f.publish(1);
+
+  writeFileSync(receiptPath, JSON.stringify({...JSON.parse(receipt.toString()), agent_id: "other"}));
+  await assert.rejects(f.call("record_read", params), {code: "EEXIST"});
+  rmSync(receiptPath);
+  await assert.rejects(f.call("record_read", params), {code: "EEXIST"});
+});
+
 test("SQLite contention in the supplementary agenda preserves the recorded Inbox page", async t => {
   const f = fixture(t), request = f.publish(1);
   const mailbox = join(f.base, "peer-mailbox-v1");
