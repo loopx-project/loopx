@@ -23,15 +23,16 @@ def external_progress_review_context(
     """
 
     from .policy import progress_review_goal_policy
+    policy = progress_review_goal_policy(goal)
+    goal_id = str(goal.get("id") or "").strip()
+    if policy["mode"] == "off" or runtime_root is None or not goal_id:
+        return None
+
     from .receipt import (
         load_progress_review_receipts,
         progress_review_receipt_summary,
     )
 
-    policy = progress_review_goal_policy(goal)
-    goal_id = str(goal.get("id") or "").strip()
-    if policy["mode"] == "off" or runtime_root is None or not goal_id:
-        return None
     from ...control_plane.effect_runtime import (
         EffectRuntimeRemoteError,
         effect_runtime_projection_result,

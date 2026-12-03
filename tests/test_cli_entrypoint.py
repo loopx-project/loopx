@@ -674,7 +674,7 @@ assert manager.MANAGER_ENDPOINT_KINDS == expected_kinds
 	["refresh-state", "--goal-id", "perf-goal", "--agent-id", "perf-agent",
 		"--next-action", "Continue bounded fixture work.", "--no-global-sync", "--dry-run"],
 ], ids=["heartbeat-prompt", "should-run", "status", "refresh-state"])
-def test_heartbeat_chain_routes_do_not_load_the_chat_layer(tmp_path, monkeypatch, command):
+def test_heartbeat_chain_routes_leave_unselected_capabilities_unloaded(tmp_path, monkeypatch, command):
 	from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture, isolate_sqlite_runtime
 
 	isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -684,7 +684,9 @@ def test_heartbeat_chain_routes_do_not_load_the_chat_layer(tmp_path, monkeypatch
 	argv = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *command]
 	result = run_cli_main("loopx.entrypoint", argv,
 		forbidden_modules=("loopx.cli", "loopx.chat_manager", "loopx.chat_agent", "loopx.chat_store",
-            "loopx.capabilities.issue_fix.pr_wait_reconcile"))
+            "loopx.capabilities.issue_fix.pr_wait_reconcile",
+            "loopx.capabilities.explore.result_log",
+            "loopx.capabilities.progress_review.receipt"))
 	assert result.returncode == 0, result.stderr
 	assert json.loads(result.stdout)["ok"] is True
 
