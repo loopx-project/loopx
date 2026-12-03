@@ -838,11 +838,12 @@ all six match and its target cites the opening decision's `question_ref` or
 the same explicitly declared `measurement_basis.acceptance_ref`. The opening
 reference survives intermediate reviews. An ordinary Turn on that Todo uses
 the same question and profile when selecting a Yardstick cue for its opening.
-Other cues remain available in Explore.
-A native Host with a digest-bound context reader uses the same cue selection
-for its inline measured work as the initial read. The original capture
-supplies larger optional authoring templates and cross-Todo queries when
-their `template_ref` or `work_yardstick_command_ref` pointer is present.
+Other cues remain available in Explore. When a question is open, the initial
+read prioritizes general Yardstick guidance only alongside a matching cue.
+A native Host with a digest-bound context reader uses that same selection.
+The original capture supplies deferred guidance, larger optional authoring
+templates and cross-Todo queries via `guidance_ref`, `template_ref` and
+`work_yardstick_command_ref` when present.
 Use `detail_ref.context_read --select` with that pointer when needed.
 Enable Yardstick on the Goal when a proxy could change candidate selection.
 
@@ -872,9 +873,10 @@ negative conclusion.
 已绑定复盘只在六项均吻合且 Yardstick 目标引用原问题的 `question_ref` 或双方明确声明的
 `measurement_basis.acceptance_ref` 时，把排序分歧与问题一并交付。中途复盘沿用首次
 提问的引用。这个 Todo 的普通执行轮也按同一问题和测量条件选取首读的 Yardstick 提示。
-其他提示仍可从 Explore 读取。宿主支持按摘要读取原捕获时，量化工作轮的内联提示与首读
-采用同一条排序分歧。较长的可选写回模板和跨 Todo 查询通过原捕获供按需读取。看到
-`template_ref` 或 `work_yardstick_command_ref` 时，可把该指针传给
+其他提示仍可从 Explore 读取。有未决问题时，首读仅在存在匹配提示时优先交付通用指南。
+宿主支持按摘要读取原捕获时，内联内容使用同一选取规则。延后的通用指南、较长的可选
+写回模板和跨 Todo 查询可按需回读。看到 `guidance_ref`、`template_ref` 或
+`work_yardstick_command_ref` 时，可把该指针传给
 `detail_ref.context_read --select`。代理指标可能改变候选选择时，可在 Goal 设置中开启 Yardstick。
 
 如果收口条件要求至少一个候选达标，再用 `measurement_basis.verification` 声明验证评估器的

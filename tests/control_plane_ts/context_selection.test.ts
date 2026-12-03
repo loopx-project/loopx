@@ -161,7 +161,7 @@ test("only an admitted same-source Yardstick can precede the complete Goal bound
     normal_delivery_allowed: true, selected_todo: {todo_id: "current"},
     goal_boundary: {rule: "Use only the authorized scope.", write_scope: ["work/**"]},
     interaction_contract: {schema_version: "loopx_interaction_contract_v0",
-      agent_channel: {work_context: {sources: [source]}}},
+      agent_channel: {delivery_allowed: true, work_context: {sources: [source]}}},
   };
   const initial = (capture = context) => (evaluateTurnEnvelope({
     operation: "context_select", context: capture, initial_read: true,
@@ -174,6 +174,24 @@ test("only an admitted same-source Yardstick can precede the complete Goal bound
   assert.ok(measurements > rows.findIndex(row => row.pointer === "/normal_delivery_allowed"));
   assert.ok(measurements < rows.findIndex(row => row.pointer === "/goal_boundary"));
   assert.ok(!selectedFacts(context, rows).some(fact => /unrelated experiment|foreign measurements|optional detail/.test(fact)));
+  const guidance = "/interaction_contract/agent_channel/work_context/sources/0/content/graph/work_yardstick_capture/guidance";
+  assert.ok(rows.some(row => row.pointer === guidance));
+  const capture = structuredClone(context);
+  const work = capture.interaction_contract.agent_channel.work_context;
+  const profile = {metric: "quality", unit: "points", higher_is_better: true,
+    comparison_scope: "task:bounded", input_revision: "fixture-v1", evaluation_ref: "check:accepted"};
+  const question = {agent_id: "a", question_ref: "decision:current",
+    meta_goal: {todo_id: "current", measurement_basis: {authoritative: profile}}};
+  Object.assign(work, {stride_meta_goal: question});
+  const unboundRows = initial(capture);
+  assert.ok(!selectedFacts(capture, unboundRows).some(fact => fact.includes("compare the accepted outcome")));
+  assert.ok(unboundRows.some(row => row.pointer.endsWith("/work_measurements/1")));
+  assert.ok(unboundRows.some(row => row.pointer.endsWith("/stride_meta_goal")));
+  assert.equal(select(capture, [guidance]).selections[0].pointer, guidance);
+  Object.assign(work.sources[0]!.content.graph.work_yardsticks[1]!, {
+    acceptance_ref: question.question_ref, authoritative: profile,
+  });
+  assert.ok(initial(capture).some(row => row.pointer === guidance));
   for (const binding of [{goal_id: "another-goal"}, {agent_id: "another-agent"}, {todo_id: "other"}]) {
     const capture = structuredClone(context);
     Object.assign(capture.interaction_contract.agent_channel.work_context.sources[0].content, binding);

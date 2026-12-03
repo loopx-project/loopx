@@ -1670,8 +1670,12 @@ def test_task_view_resolves_authoring_and_explore_before_hiding_effects(complete
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native context references require a private capture")
-@pytest.mark.parametrize("matched", [False, True])
-def test_measured_host_scopes_yardstick_and_retains_its_original_reader(complete_host_request, tmp_path, matched):
+@pytest.mark.parametrize(("measured", "matched"), [
+    pytest.param(True, False, id="different-question"),
+    pytest.param(True, True, id="matching-question"),
+    pytest.param(False, False, id="textual-question"),
+])
+def test_host_scopes_yardstick_and_retains_its_original_reader(complete_host_request, tmp_path, measured, matched):
     from copy import deepcopy
 
     from loopx.control_plane.quota.turn_envelope import compose_turn_decision
@@ -1686,13 +1690,16 @@ def test_measured_host_scopes_yardstick_and_retains_its_original_reader(complete
         "metric": "peak RSS", "unit": "MiB", "higher_is_better": False,
         "comparison_scope": "batch", "input_revision": "revision-1", "evaluation_ref": "independent-verifier",
     }
+    meta_goal = {"todo_id": todo_id, "resolution_criterion": "Accept the original workload."}
+    if measured:
+        meta_goal["measurement_basis"] = {"authoritative": profile}
     work["stride_meta_goal"] = {
         "agent_id": agent_id, "question_ref": "question:current",
-        "meta_goal": {"todo_id": todo_id, "measurement_basis": {"authoritative": profile}},
+        "meta_goal": meta_goal,
         "latest_verification": {"evidence_ref": "history:original", "verification_result": {"value": 95}},
     }
     cue = {
-        "todo_id": todo_id, "acceptance_ref": "question:current" if matched else "question:different",
+        "todo_id": todo_id, "acceptance_ref": "question:different" if measured and not matched else "question:current",
         "source_finding_id": "finding:current", "authoritative": profile, "proxy_order_reversed": True,
         "method_id": "bounded-check", "future_fact": 2**60 + 1,
     }
@@ -1731,18 +1738,22 @@ def test_measured_host_scopes_yardstick_and_retains_its_original_reader(complete
     assert context["stride_meta_goal"] == work["stride_meta_goal"]
     assert view["work_yardsticks"] == ([cue] if matched else [])
     assert view["omitted_work_yardsticks"] == (1 if matched else 2)
-    assert view["work_yardstick_capture"]["guidance"] == guide["guidance"]
-    assert "template" not in view["work_yardstick_capture"] and "work_yardstick_command" not in view
-    template_ref = view["work_yardstick_capture"]["template_ref"]
-    query_ref = view["work_yardstick_command_ref"]
+    projected_capture = view["work_yardstick_capture"]
+    assert "template" not in projected_capture and "work_yardstick_command" not in view
+    expected = {projected_capture["template_ref"]: template, view["work_yardstick_command_ref"]: query}
+    if matched:
+        assert projected_capture["guidance"] == guide["guidance"] and "guidance_ref" not in projected_capture
+    else:
+        assert "guidance" not in projected_capture
+        expected[projected_capture["guidance_ref"]] = guide["guidance"]
     command = shlex.split(model["detail_ref"]["context_read"])
     assert command[command.index("--capture-sha256") + 1] == digest
-    page = subprocess.run([*command, "--select", template_ref, "--select", query_ref],
-                          check=True, capture_output=True, text=True)
+    selectors = [argument for pointer in expected for argument in ("--select", pointer)]
+    page = subprocess.run([*command, *selectors], check=True, capture_output=True, text=True)
     readback = json.loads(page.stdout)
     assert readback["eof"] is True
     fields = selected_context_values(readback["content"])
-    assert fields[template_ref] == template and fields[query_ref] == query
+    assert {pointer: fields[pointer] for pointer in expected} == expected
 
     # Digest-free captures preserve the old, complete inline view.
     complete["detail_ref"]["captured_decision"].pop("sha256")

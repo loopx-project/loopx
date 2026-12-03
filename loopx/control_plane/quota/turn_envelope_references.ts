@@ -115,11 +115,11 @@ export function resolveExploreGuidance(payload: JsonObject, context: JsonObject)
   })};
 }
 
-/** Keep the selected measured question's cue inline. The original capture
- * supplies the exact authoring template and cross-Todo query on demand. */
+/** Keep a cue and its guidance inline when they match the selected question.
+ * The original capture supplies optional details by exact pointer. */
 export function projectCapturedWorkYardstick(decision: JsonObject, context: JsonObject): JsonObject {
   const selection = scopedOrdinaryWorkYardstick(decision);
-  if (!selection?.measuredQuestion || !Array.isArray(context.sources)) return context;
+  if (!selection?.hasQuestion || !Array.isArray(context.sources)) return context;
   const {sourceIndex, cueIndex} = selection;
   const source = object(context.sources[sourceIndex]), content = object(source.content);
   const graph = object(content.graph), capture = object(graph.work_yardstick_capture);
@@ -131,7 +131,12 @@ export function projectCapturedWorkYardstick(decision: JsonObject, context: Json
     delete row[field];
     row[referenceKey] = reference;
   };
-  referenceField(capture, "template", path + "/work_yardstick_capture");
+  const capturePath = path + "/work_yardstick_capture";
+  if (cueIndex < 0) {
+    delete capture.guidance;
+    capture.guidance_ref = capturePath + "/guidance";
+  }
+  referenceField(capture, "template", capturePath);
   graph.work_yardstick_capture = capture;
   referenceField(graph, "work_yardstick_command", path);
   const cues = graph.work_yardsticks;

@@ -1239,7 +1239,7 @@ export function scopedOrdinaryWorkYardstick(decision: JsonObject) {
       return cue && cue.todo_id === todoId && (!question || question.agent_id === agentId
         && meta?.todo_id === todoId && matchesQuestionYardstick(question, cue));
     }) : -1;
-    return {sourceIndex, measurementIndex, cueIndex, measuredQuestion: !!jsonObject(meta?.measurement_basis)};
+    return {sourceIndex, measurementIndex, cueIndex, hasQuestion: !!question};
   }
 }
 
@@ -1487,7 +1487,9 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     const graphPath = [...work, "sources", yardstick.sourceIndex, "content", "graph"];
     if (yardstick.measurementIndex >= 0) include(...graphPath, "work_measurements", yardstick.measurementIndex);
     if (yardstick.cueIndex >= 0) include(...graphPath, "work_yardsticks", yardstick.cueIndex);
-    include(...graphPath, "work_yardstick_capture", "guidance");
+    if (!yardstick.hasQuestion || yardstick.cueIndex >= 0) {
+      include(...graphPath, "work_yardstick_capture", "guidance");
+    }
   }
   // Place the cue after the run decision, before variable-size Goal and work
   // fields. This also works when the full selection falls back to plain paging.
