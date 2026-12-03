@@ -422,3 +422,111 @@ test('stale or duplicate follow-up ack rejects with 409 and never resurrects a c
     await h.cleanup();
   }
 });
+
+test('concern ack rejects non-reported records with 409, keeps first report visible on surface, and is idempotent on retry', async () => {
+  const h = await createInboxHarness();
+  try {
+    const base = `http://127.0.0.1:${h.port}`;
+
+    // 1. Create an open concern (not yet reported).
+    const created = await fetch(`${base}/api/steward/concerns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '发布完成前汇报测试结果', conditionSummary: 'CI green' }),
+    }).then((r) => r.json() as Promise<{ id: string; status: string; acknowledgedAt: string | null }>);
+    assert.equal(created.status, 'open');
+    assert.equal(created.acknowledgedAt, null);
+
+    // 2. Premature ack on an open concern MUST fail with 409 and MUST NOT write acknowledged_at.
+    const prematureAck = await fetch(`${base}/api/steward/concerns/${encodeURIComponent(created.id)}/ack`, {
+      method: 'POST',
+    });
+    assert.equal(prematureAck.status, 409);
+    const prematureBody = (await prematureAck.json()) as Record<string, any>;
+    assert.equal(prematureBody.error, 'concern_not_reported:open');
+    const stillOpen = h.ledger.inbox.getConcern(created.id)!;
+    assert.equal(stillOpen.status, 'open');
+    assert.equal(stillOpen.acknowledgedAt, null);
+
+    // Cancelled concerns must also reject ack with 409 without writing acknowledged_at.
+    const cancelledConcern = await fetch(`${base}/api/steward/concerns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '已取消的关切' }),
+    }).then((r) => r.json() as Promise<{ id: string }>);
+    const cancelRes = await fetch(`${base}/api/steward/concerns/${encodeURIComponent(cancelledConcern.id)}/cancel`, {
+      method: 'POST',
+    });
+    assert.equal(cancelRes.status, 200);
+    const ackCancelled = await fetch(`${base}/api/steward/concerns/${encodeURIComponent(cancelledConcern.id)}/ack`, {
+      method: 'POST',
+    });
+    assert.equal(ackCancelled.status, 409);
+    assert.equal(h.ledger.inbox.getConcern(cancelledConcern.id)?.acknowledgedAt, null);
+
+    // 3. First evidenced reportConcern transitions open -> reported and MUST surface on single-pane surface().
+    const reportRes = await fetch(`${base}/api/steward/concerns/${encodeURIComponent(created.id)}/report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ summary: '全套验证已通过', evidence: 'pytest 20/20 passed' }),
+    });
+    assert.equal(reportRes.status, 200);
+    const reported = (await reportRes.json()) as { id: string; status: string; acknowledgedAt: string | null };
+    assert.equal(reported.status, 'reported');
+    assert.equal(reported.acknowledgedAt, null);
+
+    const surfBeforeAck = await fetch(`${base}/api/steward/surface`).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    assert.equal(surfBeforeAck.counts.needsYou, 1);
+    assert.equal(
+      surfBeforeAck.inlineCards.some(
+        (c: { kind: string; concernId?: string; reportEvidence?: string | null }) =>
+          c.kind === 'concern_report' && c.concernId === created.id && c.reportEvidence === 'pytest 20/20 passed',
+      ),
+      true,
+    );
+
+    // 4. Normal ack after report succeeds (200) and hides the receipt card from surface().
+    const ack1Res = await fetch(`${base}/api/steward/concerns/${encodeURIComponent(created.id)}/ack`, {
+      method: 'POST',
+    });
+    assert.equal(ack1Res.status, 200);
+    const ack1 = (await ack1Res.json()) as { acknowledgedAt: string | null };
+    assert.ok(ack1.acknowledgedAt);
+
+    const surfAfterAck = await fetch(`${base}/api/steward/surface`).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    assert.equal(surfAfterAck.counts.needsYou, 0);
+    assert.equal(surfAfterAck.inlineCards.some((c: { kind: string }) => c.kind === 'concern_report'), false);
+
+    // 5. Retrying ack on the same reported concern is idempotent (200) and preserves original acknowledgedAt.
+    await new Promise((r) => setTimeout(r, 15));
+    const ack2Res = await fetch(`${base}/api/steward/concerns/${encodeURIComponent(created.id)}/ack`, {
+      method: 'POST',
+    });
+    assert.equal(ack2Res.status, 200);
+    const ack2 = (await ack2Res.json()) as { acknowledgedAt: string | null };
+    assert.equal(ack2.acknowledgedAt, ack1.acknowledgedAt);
+
+    // 6. Defense in depth: even if a legacy DB row had acknowledged_at set while open, reportConcern clears it.
+    const legacy = h.ledger.inbox.createConcern({ title: '旧库异常行' });
+    h.store.db
+      .prepare(`UPDATE steward_concerns SET acknowledged_at = ? WHERE id = ?`)
+      .run('2026-01-01T00:00:00.000Z', legacy.id);
+    const legacyReported = h.ledger.inbox.reportConcern({
+      id: legacy.id,
+      summary: '首次带证据回报',
+      evidence: 'build green',
+    });
+    assert.equal(legacyReported.status, 'reported');
+    assert.equal(legacyReported.acknowledgedAt, null);
+    assert.equal(
+      h.ledger.inbox.surface().inlineCards.some((c) => c.kind === 'concern_report' && c.concernId === legacy.id),
+      true,
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
