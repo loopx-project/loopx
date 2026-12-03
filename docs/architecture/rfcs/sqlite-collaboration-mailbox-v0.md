@@ -2,10 +2,10 @@
 
 - **RFC status:** Accepted
 - **Supersedes / closes:** none
-- **Delivery maturity:** Proposal (candidate Core peer mailbox implementation is under review in open PR [#9880](https://github.com/loopx-project/loopx/pull/9880) and not yet merged to `main`)
+- **Delivery maturity:** Core peer mailbox storage merged in [#9880](https://github.com/loopx-project/loopx/pull/9880). Atomic routing, indexed read receipts and team-load improvements have separate follow-ups.
 - **Language mirror:** [中文版](sqlite-collaboration-mailbox-v0.zh-CN.md) is the semantic mirror.
 
-The lifecycle header takes effect on merge of this RFC, while implementation maturity is recorded independently. The schema, rollout and performance thresholds below are design choices awaiting agreement.
+The lifecycle header records the design decision. The implementation and qualification sections record what has shipped and which measurements remain open.
 
 ## Problem
 
@@ -27,13 +27,13 @@ The existing two-round review uses real CLI subprocesses and local conversation 
 
 A's outbox and B's inbox share one request. B's outbox and A's inbox share one result. The CLI retains request, read, acknowledge, report and acknowledge-return. MCP retains request_peer, read_context, return_result, read_peer_returns and consume_peer_result. B can send subsequent updates with distinct update IDs. A acknowledges each result individually and may defer it to another turn.
 
-The candidate stores SQLite in the local runtime's private peer-mailbox-v1 directory. After validating the frozen return route, one transaction commits the request body, sender, recipient and timestamp. The receiver can read the committed message even if the publisher exits before materializing its file view. Controlled changes update the receiver view of the same row. B's result takes its recipient from the original request. The request ID and result key identify a single result. A terminal acknowledgement and removal from the unconsumed-result index commit together. The delegated executor checks the same result store on reconnect before attempting to publish a conclusion.
+New Core peer messages use SQLite by default in the local runtime's private peer-mailbox-v1 directory, independently of the Goal provider. After validating the frozen return route, one transaction commits the request body, sender, recipient and timestamp. The receiver can read the committed message even if the publisher exits before materializing its file view. Controlled changes update the receiver view of the same row. B's result takes its recipient from the original request. The request ID and result key identify a single result. A terminal acknowledgement and removal from the unconsumed-result index commit together. The delegated executor checks the same result store on reconnect before attempting to publish a conclusion.
 
-The first implementation retains file-backed authorization routes, adoption decisions and turn-bound read receipts, and materializes a receiver entry for compatibility. Existing file operations can replay and finish under their original IDs. Upgrade all CLI, MCP and hosted processes sharing a runtime together. Older binaries require a reverse export to read new traffic. Production-scale historical migration remains unqualified. External-channel delivery and wake retain their existing mechanisms. The candidate uses rollback journaling and FULL synchronization. Enabling WAL requires qualifying the SQLite versions used by every participating process under concurrent recovery.
+The first implementation retains file-backed authorization routes, adoption decisions and turn-bound read receipts, and materializes a receiver entry for compatibility. Existing file operations can replay and finish under their original IDs. Upgrade all CLI, MCP and hosted processes sharing a runtime together. Older binaries require a reverse export to read new traffic. Production-scale historical migration remains unqualified. External-channel delivery and wake retain their existing mechanisms. The default uses rollback journaling and FULL synchronization. Enabling WAL requires qualifying the SQLite versions used by every participating process under concurrent recovery.
 
 ## Proposed transaction boundaries
 
-Keep a dedicated database in each local runtime's private manager-context directory, with foreign keys, WAL, FULL synchronization and the existing directory permissions. Place a storage adapter alongside the TypeScript collaboration owner. Python peers and roundtrip callers use the same transaction entry point. Reuse the identity checks, planners, public states, cursor formats and command contracts. File, SQLite and PostgreSQL Goal backends supply the existing scope and authority. This design covers a single-host runtime.
+Keep a dedicated database in each local runtime's private manager-context directory, with foreign keys, FULL synchronization and the existing directory permissions. Place a storage adapter alongside the TypeScript collaboration owner. Python peers and roundtrip callers use the same transaction entry point. Reuse the identity checks, planners, public states, cursor formats and command contracts. File, SQLite and PostgreSQL Goal backends supply the existing scope and authority. This design covers a single-host runtime.
 
 | Durable facts | Keys, indexes and commit points |
 |---|---|
@@ -141,3 +141,27 @@ Two isolated trials on one Mac exercised the composed Core path with a local SQL
 In a three-minute trial the offered rate was 1, 5 and 1.5 requests per second in successive one-minute stages. During the middle minute 217 results reached terminal consumption, about 3.6 per second. Sampled backlog grew from 1 to 83. Thirty seconds after reducing the arrival rate, two requests were outstanding. All 550 requests eventually completed.
 
 In a separate trial the producer offered five requests per second for one minute, then stopped. At stop there were 172 outstanding requests. They drained in 35.0 seconds, and the oldest outstanding age observed in that trial was 37.4 seconds. Across this trial, publish CLI p95 was 1.18 seconds and commit-to-adopt p95 was 36.1 seconds, which includes time in the backlog. All 400 requests completed. Across both trials, six MCP processes restarted between result read and consumption and recovered the same read token for each original result. An independent SQLite read confirmed one settled request and one accepted result per request, with zero outstanding items and valid integrity and foreign keys. These trials measure local transport and processing capacity for this synthetic workload. Real Host and model service time, longer running stability and cross-host failover require separate acceptance.
+
+### Runtime layout with concurrent Goals
+
+The installed Core composition ran eight independent Goals, each with two active Agents, on the same 14-logical-CPU Mac and local SSD. Through bound MCP, each pair sent a request, read the Inbox, adopted, reported a result, read the result in the requester Turn, and consumed it. Both layouts used rollback journaling, FULL synchronization, the same isolated Goal registry and fresh mailbox history. Each trial warmed up one exchange per Goal before 32 timed exchanges per Goal. Three interleaved trials per layout compared one shared runtime against eight runtimes with one mailbox database each. The test caller retried a transient busy response with the original operation identity.
+
+| Measurement | One shared runtime | Eight isolated runtimes |
+|---|---:|---:|
+| Completed exchanges per second | 28.94 | 34.52 |
+| End-to-end p95 / p99 | 489 / 681 ms | 258 / 318 ms |
+| Receiver Inbox read p99 | 309 ms | 112 ms |
+| Requester bound result read p99 | 435 ms | 58 ms |
+| Python SQLite write transaction p99 | 33 ms | 34 ms |
+| Goal lifetime fence entry p99 | 13 ms | 21 ms |
+| Transient SQLite busy responses / terminal failures | 9 / 0 | 0 / 0 |
+
+Rates and percentiles are medians of the three trial summaries. Retry and failure counts cover all timed exchanges. Each layout completed 768 exchanges, with one result and terminal consumption per request. Every database passed integrity and foreign-key checks. The bound result read includes writing its receipt. The Python transaction timing covers publish, result write and consumption. The largest gains are in the Inbox and result-read tails, while the measured Python transaction tails are similar. These short trials establish the effect of runtime placement for this load. They leave single-Goal capacity, large-history contention and live Host capacity open.
+
+### Growth beyond a single runtime
+
+Start with one SQLite mailbox per local runtime. Keep the short atomic commits for publication, result and terminal consumption, and keep the Goal lifetime fence around admission that can race with a stop or rebind. Bound work per pass with indexed pages and keep a transiently busy operation retryable by its original identity. Locate active pressure using arrival and terminal completion rates, oldest pending age, and time spent in Inbox and result reads, SQLite transactions and Goal fence entry.
+
+When independent Goals repeatedly interfere on one runtime, place them in separate runtime stores and measure the same workload before and after. Keep each request, result and receipt on the same owning runtime throughout its lifetime. Several runtime stores on one machine isolate a database lock and the effect of an unreadable database. They share the host and disk failure domain. Recovery starts from a consistent offline backup and verifies request identities, pending results and receipts before resuming.
+
+For a single hot Goal, first measure whether read work, write contention or authority checks limit the completion rate. Cross-runtime or cross-host delivery needs a durable handoff to preserve the original destination and acknowledgement through retries and ambiguous delivery. Qualify it with independent failure domains and replay under a network partition before using it to scale out.
