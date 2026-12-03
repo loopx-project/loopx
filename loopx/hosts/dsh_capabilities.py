@@ -8,9 +8,14 @@ from .capabilities import HostHarnessCapabilities, NativeSessionFile, _register_
 # recovery response, including JSON escaping and the next-page command.
 DSH_CONTEXT_READ_OUTPUT_BYTES = 22_000
 
+# The ordinary SDK binding has always used this profiled file. Managed
+# operation tools have a separate legacy record even for the same Todo.
+DSH_SDK_SESSION_FILE = NativeSessionFile(".dsh-sdk.json", profile_host="dsh")
+
 DSH_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabilities(
     HostHarnessCapabilities(
         host_id="dsh",
+        ordinary_session_file=DSH_SDK_SESSION_FILE,
         integration_tier="in_tree_codesigned",
         adapter_module="loopx.hosts.dsh",
         supported_capabilities=("local_file_pointer_read", "session_identity_binding"),
@@ -25,7 +30,3 @@ DSH_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabili
         ),
     )
 )
-
-# The ordinary SDK binding has always used this profiled file. Managed
-# operation tools have a separate legacy record even for the same Todo.
-DSH_SDK_SESSION_FILE = NativeSessionFile(".dsh-sdk.json", profile_host=DSH_HOST_CAPABILITIES.host_id)

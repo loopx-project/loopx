@@ -12,6 +12,7 @@ from ..control_plane.goals.first_party_host_admission import (
     capture_first_party_host_goal_ref,
 )
 from ..control_plane.operator_provider import operator_provider_environ
+from ..hosts.capabilities import builtin_native_session_file
 from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.turn_envelope import compose_turn_decision
 from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
@@ -500,7 +501,9 @@ def _handle_turn_command_scoped(
                         runtime_root, work_contract=decision,
                         goal_admission=strict_goal_admission,
                         session_scope=session_scope, host=args.host,
-                        ordinary_dsh=builtin_dsh_session,
+                        session_file=builtin_native_session_file(
+                            args.host, managed_operation=bool(dsh_operation_module),
+                        ),
                     )
                 return build_loopx_turn_plan(
                     decision,
