@@ -51,7 +51,7 @@ def test_turn_decision_preserves_goal_instance_and_host_workspace_facts(
         args, registry_path=tmp_path / "registry.json",
         runtime_root=tmp_path / "runtime", status_payload={},
         scheduler_execution_context={}, operator_inbox_urgency_projector=lambda **_: {},
-        goal_ref=goal_ref,
+        turn_instance_id=None, goal_ref=goal_ref,
     )
     assert decide(requested_action_todo_id="todo_fixture0001") == {"read_only": True}
     assert len(observed) == 1

@@ -782,10 +782,11 @@ def test_native_projection_never_layers_host_projection(tmp_path, monkeypatch, n
     elif native_failure == "reader_reference":
         monkeypatch.setattr(quota_context_reader, "write_context_read_reference", unavailable_reference)
     printed = []
+    unavailable = native_failure in {"directory", "projection"}
     assert quota._emit_quota_result(original, args, context=None, registry_path=tmp_path / "absent.json",
         heartbeat_turn_id=None, usage_quota_started=0, capture_directory=tmp_path,
-        detail_sections=frozenset(), print_payload=lambda value, *args: printed.append(value)) == (1 if native_failure else 0)
-    if native_failure:
+        detail_sections=frozenset(), print_payload=lambda value, *args: printed.append(value)) == int(unavailable)
+    if unavailable:
         assert len(printed) == 1 and printed[0]["ok"] is False
         assert printed[0]["error_code"] == "quota_decision_transport_failed"
         assert printed[0]["heartbeat_receipt"] == original["heartbeat_receipt"]
@@ -793,9 +794,19 @@ def test_native_projection_never_layers_host_projection(tmp_path, monkeypatch, n
         assert printed[0]["captured_decision"]["path"] == str(saved)
         assert printed[0]["captured_decision"]["sha256"] == sha256(saved.read_bytes()).hexdigest()
     else:
-        assert len(printed) == 1 and "content" not in printed[0]
-        reference = read_context_read_reference(printed[0]["reference_file"])[1]
-        assert json.loads(Path(reference["path"]).read_text()) == {"native_projection": original}
+        [view] = printed
+        assert view["ok"] is True and "content" not in view
+        if native_failure == "reader_reference":
+            assert "reference_file" not in view
+            reference = view
+            assert reference["path"] == str(tmp_path / "delivery.json")
+            assert view["recovery"]["path"] == reference["path"]
+            assert view["recovery"]["sha256"] == reference["sha256"]
+        else:
+            reference = read_context_read_reference(view["reference_file"])[1]
+        native_bytes = Path(reference["path"]).read_bytes()
+        assert sha256(native_bytes).hexdigest() == reference["sha256"]
+        assert json.loads(native_bytes) == {"native_projection": original}
     assert json.loads((tmp_path / "decision.json").read_text()) == original
 
 
