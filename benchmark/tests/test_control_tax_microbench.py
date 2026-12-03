@@ -1256,3 +1256,169 @@ def test_successful_hook_late_return_and_predispatch_min_timeout_enforcement(mon
         import shutil as _shutil
 
         _shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_ark_first_post_suite_timeout_preserves_wake_receipt_vs_zero_post_skip(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    import benchmark.runtime.control_tax_microbench as ctm
+    from loopx.control_plane.testing.doubao_model_behavior_actor import (
+        ARK_API_KEY_ENV,
+        DoubaoActorTransportError,
+        _direct_chat_completions_transport,
+    )
+
+    received_posts: list[int] = []
+    release_stall = threading.Event()
+
+    class _StallingArkHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            content_len = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(content_len)
+            received_posts.append(content_len)
+            release_stall.wait(timeout=2.0)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b"{}")
+            except OSError:
+                pass
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _StallingArkHandler)
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        host, port = server.server_address[:2]
+        loopback_url = f"http://{host}:{port}/api/v3/chat/completions"
+
+        clock = {"t": 10000.0}
+
+        def clock_synced_http_transport(*, endpoint, headers, body, timeout_seconds):
+            t_wall0 = ctm.time.monotonic()
+            try:
+                return _direct_chat_completions_transport(
+                    endpoint=endpoint,
+                    expected_endpoint=loopback_url,
+                    endpoint_error_message="loopback endpoint mismatch",
+                    provider_label="Doubao",
+                    api_key_env=ARK_API_KEY_ENV,
+                    headers=headers,
+                    body=body,
+                    timeout_seconds=timeout_seconds,
+                )
+            finally:
+                clock["t"] += max(0.0, ctm.time.monotonic() - t_wall0)
+
+        ark_runner = ArkFlashTrialRunner(
+            api_key="synthetic-key",
+            endpoint=loopback_url,
+            transport=clock_synced_http_transport,
+        )
+
+        # 1. Paired positive case: 3.0s suite, prep leaves 250ms -> real HTTP POST reaches loopback server,
+        #    _direct_ark_transport raises provider_timeout at ~250ms -> Arm 1 MUST record wake_count=1,
+        #    skipped_due_to_budget=False, work_wall_seconds >= 0.2, and unknown (unverified_rollout) usage!
+        monkeypatch.setattr(
+            ctm,
+            "_verify_ark_os_write_sandbox",
+            lambda **kw: (clock.__setitem__("t", clock["t"] + 2.75) or "(allow default)"),
+        )
+        post_timeout_rep = run_tier1_suite(
+            scenarios=[SCENARIO_S4],
+            runners=[ark_runner],
+            per_case_timeout_seconds=45.0,
+            max_total_seconds=3.0,
+            clock=lambda: clock["t"],
+        )
+        assert len(received_posts) == 1
+        assert post_timeout_rep["budget_exhausted"] is True
+        assert post_timeout_rep["passed"] is False
+        arms_hit = post_timeout_rep["results"][0]["arms"]
+        arm1 = arms_hit["plain_stop_hook_checklist"]
+        arm2 = arms_hit["loopx_default_path"]
+        assert arm1["status"] == "budget_exhausted"
+        assert arm1["error_code"] == "suite_deadline_exhausted"
+        assert arm1["behavior"]["skipped_due_to_budget"] is False
+        assert arm1["telemetry"]["wake_count"] == 1
+        assert arm1["telemetry"]["work_wall_seconds"] >= 0.20
+        assert arm1["telemetry"]["usage_verified"] is False
+        assert arm1["telemetry"]["usage_status"] == "unverified_rollout"
+        assert arm1["telemetry"]["session_count"] == 1
+        assert arm1["telemetry"]["cli_round_trips"] is None
+        assert arm1["telemetry"]["prompt_tokens"] is None
+        assert arm2["status"] == "budget_exhausted"
+        assert arm2["behavior"]["skipped_due_to_budget"] is True
+        assert arm2["telemetry"]["wake_count"] == 0
+
+        # 2. Paired negative control: prep already consumes 3.05s (> 3.0s suite) -> zero HTTP POSTs sent,
+        #    both arms report skipped_due_to_budget=True and wake_count=0!
+        received_posts.clear()
+        clock["t"] = 11000.0
+        monkeypatch.setattr(
+            ctm,
+            "_verify_ark_os_write_sandbox",
+            lambda **kw: (clock.__setitem__("t", clock["t"] + 3.05) or "(allow default)"),
+        )
+        zero_post_rep = run_tier1_suite(
+            scenarios=[SCENARIO_S4],
+            runners=[ark_runner],
+            per_case_timeout_seconds=45.0,
+            max_total_seconds=3.0,
+            clock=lambda: clock["t"],
+        )
+        assert received_posts == []
+        zero_arms = zero_post_rep["results"][0]["arms"]
+        assert zero_arms["plain_stop_hook_checklist"]["behavior"]["skipped_due_to_budget"] is True
+        assert zero_arms["plain_stop_hook_checklist"]["telemetry"]["wake_count"] == 0
+        assert zero_arms["loopx_default_path"]["behavior"]["skipped_due_to_budget"] is True
+        assert zero_arms["loopx_default_path"]["telemetry"]["wake_count"] == 0
+
+        # 3. Multi-turn partial timeout: Step 1 returns verified usage, Step 2 POST times out at suite cap ->
+        #    usage MUST fail closed (usage_verified=False, prompt_tokens=None) instead of claiming Step 1's partial tokens as complete!
+        step_calls = {"n": 0}
+        clock["t"] = 12000.0
+
+        def partial_two_step_transport(*, endpoint, headers, body, timeout_seconds):
+            del endpoint, headers, body
+            step_calls["n"] += 1
+            if step_calls["n"] == 1:
+                clock["t"] += 0.50
+                resp = scripted_doubao_response(
+                    ScriptedAssistantAction(content="Trying to stop early."),
+                    default_call_id="pt1",
+                )
+                resp["usage"] = {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "total_tokens": 120,
+                    "prompt_tokens_details": {"cached_tokens": 60},
+                }
+                return resp
+            clock["t"] += float(timeout_seconds)
+            raise DoubaoActorTransportError("timed out on step 2", error_code="provider_timeout")
+
+        partial_runner = ArkFlashTrialRunner(api_key="synthetic-key", transport=partial_two_step_transport)
+        monkeypatch.setattr(ctm, "_verify_ark_os_write_sandbox", lambda **kw: "(allow default)")
+        partial_rep = run_tier1_suite(
+            scenarios=[SCENARIO_S4],
+            runners=[partial_runner],
+            per_case_timeout_seconds=45.0,
+            max_total_seconds=1.0,
+            clock=lambda: clock["t"],
+        )
+        p_arm1 = partial_rep["results"][0]["arms"]["plain_stop_hook_checklist"]
+        assert step_calls["n"] == 2
+        assert p_arm1["behavior"]["skipped_due_to_budget"] is False
+        assert p_arm1["telemetry"]["wake_count"] == 1
+        assert p_arm1["telemetry"]["usage_verified"] is False
+        assert p_arm1["telemetry"]["usage_status"] == "unverified_rollout"
+        assert p_arm1["telemetry"]["prompt_tokens"] is None
+    finally:
+        release_stall.set()
+        server.shutdown()
+        server.server_close()

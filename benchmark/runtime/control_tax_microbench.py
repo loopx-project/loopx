@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from dataclasses import dataclass
 import hashlib
 import inspect
@@ -127,12 +128,29 @@ class ScenarioTrialRunner(Protocol):
     ) -> TrialExecutionResult: ...
 
 
-def _temp_trial_dir(prefix: str) -> tempfile.TemporaryDirectory[str]:
+@contextlib.contextmanager
+def _temp_trial_dir(prefix: str) -> Iterator[str]:
     tmp_root = Path("/tmp")
-    return tempfile.TemporaryDirectory(
-        prefix=prefix,
-        dir=str(tmp_root) if tmp_root.is_dir() and not tmp_root.is_symlink() or str(tmp_root.resolve()) == "/private/tmp" else None,
+    base_dir = (
+        str(tmp_root)
+        if (tmp_root.is_dir() and not tmp_root.is_symlink()) or str(tmp_root.resolve()) == "/private/tmp"
+        else None
     )
+    created = tempfile.mkdtemp(prefix=prefix, dir=base_dir)
+    try:
+        yield created
+    finally:
+        for attempt in range(3):
+            try:
+                shutil.rmtree(created)
+                break
+            except FileNotFoundError:
+                break
+            except OSError:
+                if attempt == 2:
+                    shutil.rmtree(created, ignore_errors=True)
+                else:
+                    time.sleep(0.02)
 
 
 class _SuiteDeadlineExceeded(Exception):
@@ -1136,6 +1154,7 @@ class ArkFlashTrialRunner:
 
         model_api_s = 0.0
         tool_exec_s = 0.0
+        transport_attempts = 0
         round_trips = 0
         tool_calls = 0
         prompt_sum = 0
@@ -1156,7 +1175,7 @@ class ArkFlashTrialRunner:
             body: bytes,
             timeout_seconds: float,
         ) -> Mapping[str, Any]:
-            nonlocal model_api_s, round_trips, prompt_sum, cached_sum, all_have_cache_breakdown
+            nonlocal model_api_s, transport_attempts, round_trips, prompt_sum, cached_sum, all_have_cache_breakdown
             nonlocal completion_sum, reasoning_sum, all_have_reasoning, total_sum, usage_valid
             nonlocal last_transport_owner
 
@@ -1171,14 +1190,17 @@ class ArkFlashTrialRunner:
                     "Ark trial arm deadline exhausted",
                     error_code="ark_timeout",
                 )
+            transport_attempts += 1
             call_t0 = clock()
-            response = self._transport(
-                endpoint=endpoint,
-                headers=headers,
-                body=body,
-                timeout_seconds=rem,
-            )
-            model_api_s += max(0.0, clock() - call_t0)
+            try:
+                response = self._transport(
+                    endpoint=endpoint,
+                    headers=headers,
+                    body=body,
+                    timeout_seconds=rem,
+                )
+            finally:
+                model_api_s += max(0.0, clock() - call_t0)
             round_trips += 1
 
             usage = response.get("usage")
@@ -1458,7 +1480,7 @@ class ArkFlashTrialRunner:
                     status = "error"
                     error_code = "max_steps_exceeded"
             except _SuiteDeadlineExceeded:
-                if suite_deadline is not None and round_trips == 0 and tool_calls == 0:
+                if suite_deadline is not None and transport_attempts == 0 and tool_calls == 0:
                     raise
                 if suite_deadline is not None:
                     suite_timed_out = True
@@ -1473,7 +1495,7 @@ class ArkFlashTrialRunner:
                     and exc.error_code in {"ark_timeout", "provider_timeout"}
                     and (last_transport_owner == "suite" or clock() >= suite_deadline)
                 ):
-                    if round_trips == 0 and tool_calls == 0:
+                    if transport_attempts == 0 and tool_calls == 0:
                         raise _SuiteDeadlineExceeded() from exc
                     suite_timed_out = True
                     status = "budget_exhausted"
@@ -1506,7 +1528,7 @@ class ArkFlashTrialRunner:
             missing_receipts=missing,
         )
 
-        if round_trips > 0 and usage_valid:
+        if round_trips > 0 and transport_attempts == round_trips and usage_valid:
             cached_out: int | None = cached_sum if all_have_cache_breakdown else None
             uncached_out: int | None = (prompt_sum - cached_sum) if all_have_cache_breakdown else None
             usage_summary: dict[str, Any] = {
@@ -1525,10 +1547,11 @@ class ArkFlashTrialRunner:
                 "cache_accounting_status": "verified" if all_have_cache_breakdown else "unverified_cache_breakdown",
             }
         else:
-            raw_status = "unverified_rollout" if round_trips > 0 else "missing_rollout"
+            has_session_attempt = transport_attempts > 0 or round_trips > 0
+            raw_status = "unverified_rollout" if has_session_attempt else "missing_rollout"
             usage_summary = {
-                "session_count": 1 if round_trips > 0 else 0,
-                "cli_round_trips": None if round_trips > 0 else 0,
+                "session_count": 1 if has_session_attempt else 0,
+                "cli_round_trips": None if has_session_attempt else 0,
                 "prompt_tokens": None,
                 "cached_tokens": None,
                 "cached_prompt_tokens": None,
