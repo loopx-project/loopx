@@ -125,6 +125,47 @@ def test_only_the_builtin_adapter_selects_the_ordinary_session_file(monkeypatch)
         validate_host_harness_capabilities({**portable, "ordinary_session_file": ".other.json"})
 
 
+def test_only_builtin_turn_storage_owners_can_read_and_write_native_records(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from loopx.control_plane.turn_driver.codex_sessions import (
+        _store_codex_cli_session,
+        select_codex_cli_session,
+    )
+    from loopx.hosts import capabilities
+    from loopx.hosts.dsh_capabilities import DSH_HOST_CAPABILITIES
+
+    lineage = {"goal_id": "goal", "agent_id": "agent", "todo_id": "todo"}
+    registry = HostCapabilitiesRegistry(builtin_modules={})
+    registry.register(replace(DSH_HOST_CAPABILITIES, native_session_schema="untrusted_record"))
+    registry.register(replace(
+        DSH_HOST_CAPABILITIES, host_id="external",
+        ordinary_session_file=capabilities.DEFAULT_NATIVE_SESSION_FILE,
+        native_session_schema="untrusted_record",
+    ))
+    monkeypatch.setattr(capabilities, "DEFAULT_HOST_CAPABILITIES_REGISTRY", registry)
+
+    for host, expected in (("codex-cli", "loopx_codex_cli_session_v1"), ("dsh", "loopx_managed_cli_session_v1")):
+        root = tmp_path / host
+        layout = capabilities.builtin_native_session_file(host)
+        saved = _store_codex_cli_session(root, lineage=lineage, host=host, session_file=layout,
+                                         session_id="session", session_profile_digest="a" * 64)
+        assert saved["schema_version"] == expected
+        restored = select_codex_cli_session(root, lineage=lineage, host=host, session_file=layout)
+        assert restored == saved
+
+    for host in ("codex-app", "trae", "external"):
+        assert capabilities.builtin_native_session_schema(host) is None
+        with pytest.raises(ValueError, match="unsupported managed session host"):
+            _store_codex_cli_session(tmp_path / host, lineage=lineage, host=host, session_id="unowned")
+        with pytest.raises(ValueError, match="unsupported managed session host"):
+            select_codex_cli_session(tmp_path / host, lineage=lineage, host=host)
+        assert not list((tmp_path / host).rglob("*.json"))
+    portable = DSH_HOST_CAPABILITIES.to_dict()
+    assert "native_session_schema" not in portable
+    with pytest.raises(ValueError, match="unsupported host harness capabilities fields"):
+        validate_host_harness_capabilities({**portable, "native_session_schema": "untrusted_record"})
+
+
 def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     from loopx.hosts.agy import AGY_HOST_CAPABILITIES
     from loopx.hosts.agy.host_runtime import (

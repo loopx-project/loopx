@@ -14,9 +14,12 @@ from typing import Any, cast
 from ...boundary_authority import normalize_checkpointed_boundary_authority_entries
 from ...file_lock import exclusive_file_lock
 from ...hosts.capabilities import (
+    CODEX_CLI_SESSION_SCHEMA_VERSION as CODEX_CLI_SESSION_SCHEMA_VERSION,
+    MANAGED_CLI_SESSION_SCHEMA_VERSION as MANAGED_CLI_SESSION_SCHEMA_VERSION,
     DEFAULT_NATIVE_SESSION_FILE,
     NativeSessionFile,
     builtin_native_session_file,
+    builtin_native_session_schema,
 )
 from ..runtime.private_permissions import protect_private_path
 from ...runtime import validate_goal_id_path_segment
@@ -29,8 +32,6 @@ from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from .driver import session_identity_fields, turn_host_lineage
 from .session_recovery import native_session_digest
 
-CODEX_CLI_SESSION_SCHEMA_VERSION = "loopx_codex_cli_session_v1"
-MANAGED_CLI_SESSION_SCHEMA_VERSION = "loopx_managed_cli_session_v1"
 SESSION_ID_MAX_CHARS = 256
 _UNCHECKED_SESSION_DOCUMENT = object()
 _ABSENT_WORK_CONTRACT = object()
@@ -38,11 +39,10 @@ _ABSENT_EXECUTOR_ADAPTER = object()
 
 
 def _host_session_schema(host: str) -> str:
-    if host == "codex-cli":
-        return CODEX_CLI_SESSION_SCHEMA_VERSION
-    if host == "dsh":
-        return MANAGED_CLI_SESSION_SCHEMA_VERSION
-    raise ValueError("unsupported managed session host")
+    schema = builtin_native_session_schema(host)
+    if schema is None:
+        raise ValueError("unsupported managed session host")
+    return schema
 
 
 def _lineage(

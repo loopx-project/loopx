@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -20,6 +21,7 @@ from loopx.capabilities.context_strategy.turn_hooks import (
     context_strategy_settlement_registration,
     context_strategy_turn_registration,
     evaluate_and_commit_turn_context_strategy,
+    verify_staged_handoff_provenance,
 )
 from loopx.control_plane.projects.registry_codec import (
     SOURCE_SESSION_PROFILE_ID,
@@ -58,6 +60,30 @@ def _proposal_json(
     if next_command is not None:
         payload["next_command"] = next_command
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def test_handoff_checks_live_binding_only_for_its_storage_owner(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.write_bytes(b"checkpoint")
+    lineage = {"goal_id": "goal", "agent_id": "agent", "todo_id": "todo"}
+    _store_codex_cli_session(tmp_path, lineage=lineage, session_id="codex-session")
+    handoff = {
+        "adopted_operator": "EpochReset",
+        "status": "staged_for_next_turn",
+        "active_epoch": "epoch:goal:1",
+        "source_ref": {"path": str(source), "sha256": sha256(b"checkpoint").hexdigest()},
+        "staged_provenance": {"had_native_session": True, "native_session_id": "previous-session"},
+    }
+
+    def verify(host: str) -> tuple[bool, str | None]:
+        return verify_staged_handoff_provenance(
+            handoff, runtime_root=tmp_path, **lineage, session_scope="todo", host_id=host,
+        )
+
+    assert verify("codex-cli") == (False, "native_session_binding_changed")
+    assert verify("trae") == (True, None)
+    source.write_bytes(b"changed checkpoint")
+    assert verify("trae") == (False, "source_ref_digest_mismatch")
 
 
 def test_default_off_and_explicit_off_override_goal_policy(tmp_path: Path) -> None:

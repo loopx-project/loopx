@@ -41,7 +41,11 @@ from ...control_plane.turn_driver.epoch_prefetch import (
 from ...control_plane.turn_driver.post_settlement import PostSettlementHookRegistration
 from ...control_plane.turn_driver.quiet_turn_store import init_turn_prefetch_sqlite_db
 from ...file_lock import exclusive_file_lock
-from ...hosts.capabilities import DEFAULT_HOST_CAPABILITIES_REGISTRY, builtin_native_session_file
+from ...hosts.capabilities import (
+    DEFAULT_HOST_CAPABILITIES_REGISTRY,
+    builtin_native_session_file,
+    builtin_native_session_schema,
+)
 
 CONTEXT_STRATEGY_MODES = ("off", "auto")
 CONTEXT_STRATEGY_CAPABILITY_ID = "context-strategy"
@@ -415,7 +419,7 @@ def verify_staged_handoff_provenance(
     if rollout_ref is not None and not _verify_source_file_digest(rollout_ref):
         return False, "native_rollout_digest_mismatch"
 
-    if check_live_native_binding and host_id in {"codex-cli", "dsh"} and (
+    if check_live_native_binding and builtin_native_session_schema(host_id) is not None and (
         session_scope != "todo" or bool(todo_id)
     ):
         try:
@@ -557,7 +561,7 @@ def prepare_planned_iteration_context_for_strategy(
 
         # Snapshot existing native session binding under the native session lock before
         # launching a fresh candidate (#9717 safety + conditional CAS rollback).
-        if host in {"codex-cli", "dsh"}:
+        if builtin_native_session_schema(host) is not None:
             try:
                 lineage = _session_lineage_for_backup(
                     goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
@@ -1044,7 +1048,7 @@ def evaluate_and_commit_turn_context_strategy(
         envelope = _as_dict(plan.get("turn_envelope") or plan.get("work_contract"))
         selected_todo = selected_turn_todo(_as_dict(plan.get("turn_envelope"))) if plan.get("turn_envelope") else _as_dict(_as_dict(envelope.get("action")).get("selected_todo"))
         todo_id = str(selected_todo.get("todo_id") or "")
-        if host_id in {"codex-cli", "dsh"}:
+        if builtin_native_session_schema(host_id) is not None:
             try:
                 doc = _read_codex_cli_session_document(
                     runtime_root,
