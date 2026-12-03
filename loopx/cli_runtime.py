@@ -782,20 +782,18 @@ def _dispatch_common_command(
 				args, registry_path=registry_path, print_payload=print_payload,
 				output_format=output_format, append_cli_rollout_event=append_cli_rollout_event,
 			)
-		from .capabilities.periodic_report.post_writeback_hook import (
-			build_periodic_report_post_writeback_projection,
-			periodic_report_post_writeback_hooks_for_goal,
-		)
+		from .capabilities.periodic_report.runtime_hooks import periodic_report_post_writeback_for_goal
 		from .paths import effective_runtime_root
 
+		post_writeback_hooks, post_writeback_projection_builder = periodic_report_post_writeback_for_goal(
+			registry_path=registry_path, goal_id=args.goal_id,
+			runtime_root=effective_runtime_root(registry_path, args.runtime_root),
+		)
 		return handle_project_lifecycle_command(
 			args, registry_path=registry_path, print_payload=print_payload,
 			output_format=output_format, append_cli_rollout_event=append_cli_rollout_event,
-			post_writeback_hooks=periodic_report_post_writeback_hooks_for_goal(
-				registry_path=registry_path, goal_id=args.goal_id,
-				runtime_root=effective_runtime_root(registry_path, args.runtime_root),
-			),
-			post_writeback_projection_builder=build_periodic_report_post_writeback_projection,
+			post_writeback_hooks=post_writeback_hooks,
+			post_writeback_projection_builder=post_writeback_projection_builder,
 		)
 	if args.command == "manager-inbox":
 		from .cli_commands.manager_inbox import handle_manager_inbox
@@ -981,21 +979,13 @@ def _dispatch_common_command(
 				)
 				return 1
 		if args.todo_command == "complete":
-			from .capabilities.periodic_report.post_writeback_hook import (
-				build_periodic_report_post_writeback_projection,
-				periodic_report_post_writeback_hooks_for_goal,
-			)
+			from .capabilities.periodic_report.runtime_hooks import periodic_report_post_writeback_for_goal
 			from .paths import effective_runtime_root
 
-			post_writeback_hooks = periodic_report_post_writeback_hooks_for_goal(
-				registry_path=registry_path,
-				goal_id=args.goal_id,
-				runtime_root=effective_runtime_root(
-					registry_path,
-					args.runtime_root,
-				),
+			post_writeback_hooks, post_writeback_projection_builder = periodic_report_post_writeback_for_goal(
+				registry_path=registry_path, goal_id=args.goal_id,
+				runtime_root=effective_runtime_root(registry_path, args.runtime_root),
 			)
-			post_writeback_projection_builder = build_periodic_report_post_writeback_projection
 		else:
 			post_writeback_hooks = ()
 			post_writeback_projection_builder = None

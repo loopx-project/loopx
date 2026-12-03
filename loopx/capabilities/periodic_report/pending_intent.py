@@ -10,24 +10,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from ...control_plane.capability_hooks import (
-    INTERACTION_PROJECTION_HOOK_RESULT_SCHEMA_VERSION,
-    POST_WRITEBACK_HOOK_RECEIPT_SCHEMA_VERSION,
-    InteractionProjectionHookRegistration,
-)
+from ...control_plane.capability_hooks import POST_WRITEBACK_HOOK_RECEIPT_SCHEMA_VERSION
 from ...control_plane.effect_runtime import effect_runtime_result
 from ...control_plane.digest_envelope import sha256_envelope
-from ...history import load_registry
 from .field_shapes import REPORT_IDENTITY_PATTERN
 from ...registry import (
     atomic_write_json,
-    find_registry_goal,
 )
 from ...file_lock import LockAcquisitionPolicy, exclusive_file_lock
 from .core import _reject_raw_keys
 from .post_writeback_hook import (
     PERIODIC_REPORT_POST_WRITEBACK_HOOK_ID,
-    PERIODIC_REPORT_TRIGGER_EVALUATION_INTENT,
     evaluate_periodic_report_trigger_evaluation_intent,
 )
 from .request_action import (
@@ -36,20 +29,20 @@ from .request_action import (
     request_entry_for_intent,
     settle_periodic_report_request,
 )
-from .machine_defaults import (
-    build_periodic_report_delivery_authority,
-    resolve_active_goal_periodic_report_subscription,
+from .machine_defaults import build_periodic_report_delivery_authority
+from .runtime_hooks import (
+    CAPABILITY_ID as CAPABILITY_ID,
+    HOOK_ID as HOOK_ID,
+    PENDING_INTENT_SCHEMA as PENDING_INTENT_SCHEMA,
+    periodic_report_pending_intent_interaction_hook as periodic_report_pending_intent_interaction_hook,
+    read_active_delivery_subscription as _active_delivery_subscription,
 )
-from .machine_store import read_periodic_report_machine_defaults
 from .cadence_journal import cadence_intent, cadence_journal_path, read_cadence_journal
 
 
-PENDING_INTENT_SCHEMA = "pending_capability_intent_projection_v0"
 CONSUMPTION_RECEIPT_SCHEMA = "periodic_report_intent_consumption_receipt_v0"
 EDITORIAL_REQUEST_SCHEMA = "periodic_report_editorial_request_v0"
 EDITORIAL_RESPONSE_SCHEMA = "periodic_report_editorial_response_v0"
-HOOK_ID = "periodic_report.pending_intent"
-CAPABILITY_ID = "periodic-report"
 _DISPATCH_RE = re.compile(r"^pwh_[0-9a-f]{64}\.json$")
 _CHINESE_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 _ANALYSIS_SECTION_CONTRACT = (
@@ -218,20 +211,6 @@ def _load_consumption_receipt(
     ):
         return None
     return receipt
-
-
-def _active_delivery_subscription(
-    *, registry_path: Path, runtime_root: Path, goal_id: str
-) -> dict[str, Any] | None:
-    """Resolve the current standing delivery authority for one pending report."""
-
-    registry = load_registry(registry_path)
-    goal = find_registry_goal(registry, goal_id)
-    subscription = resolve_active_goal_periodic_report_subscription(
-        goal,
-        read_periodic_report_machine_defaults(runtime_root),
-    )
-    return dict(subscription) if subscription is not None else None
 
 
 def _next_attempt_revision(
@@ -411,92 +390,6 @@ def pending_periodic_report_intents(
     for intent in pending:
         deduplicated.setdefault(str(intent.get("idempotency_key") or ""), intent)
     return list(deduplicated.values())
-
-
-def periodic_report_pending_intent_interaction_hook(
-    *, registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str | None
-) -> InteractionProjectionHookRegistration:
-    normalized_agent_id = str(agent_id or "").strip()
-
-    def produce() -> Mapping[str, Any]:
-        try:
-            subscription = _active_delivery_subscription(
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                goal_id=goal_id,
-            )
-        except (OSError, TypeError, ValueError):
-            subscription = None
-        intents = (
-            pending_periodic_report_intents(
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                goal_id=goal_id,
-                agent_id=normalized_agent_id,
-            )
-            if normalized_agent_id and subscription is not None
-            else []
-        )
-        from .goal_configuration import managed_session_report_destination
-        if not intents or subscription.get("profile_preset") == "portfolio-progress" or managed_session_report_destination(subscription) is not None:
-            # This explicit source profile is consumed by the original Chat
-            # host's admitted native report Todo. Projecting the Goal Channel
-            # CLI action as well would preempt that controlled model Turn and
-            # substitute another source/destination. Calendar required reads
-            # remain visible; no other profile's precedence changes.
-            return {
-                "schema_version": INTERACTION_PROJECTION_HOOK_RESULT_SCHEMA_VERSION,
-                "hook_id": HOOK_ID,
-                "capability_id": CAPABILITY_ID,
-                "phase": "interaction_projection",
-                "status": "not_applicable",
-                "projection_slot": None,
-                "payload": None,
-            }
-        intent = intents[0]
-        return {
-            "schema_version": INTERACTION_PROJECTION_HOOK_RESULT_SCHEMA_VERSION,
-            "hook_id": HOOK_ID,
-            "capability_id": CAPABILITY_ID,
-            "phase": "interaction_projection",
-            "status": "candidate",
-            "projection_slot": "pending_capability_intent",
-            "payload": {
-                "schema_version": PENDING_INTENT_SCHEMA,
-                "capability_id": CAPABILITY_ID,
-                "intent_kind": PERIODIC_REPORT_TRIGGER_EVALUATION_INTENT,
-                "idempotency_key": str(intent["idempotency_key"]),
-                "intent_digest": _canonical_digest(intent),
-                "goal_id": goal_id,
-                "agent_id": normalized_agent_id,
-                "state": "pending",
-                "action_kind": "consume_periodic_report_intent",
-                "action_summary": (
-                    "Prepare the typed report facts, author the required Chinese "
-                    "analysis narrative, freeze one validated draft, then queue its "
-                    "configured Goal Channel delivery."
-                ),
-                "command": (
-                    "loopx periodic-report consume-pending "
-                    f"--goal-id {goal_id} --agent-id {normalized_agent_id} --execute"
-                ),
-                "generation_authorized": True,
-                "external_delivery_authorized": True,
-                "agent_read_required": True,
-            },
-        }
-
-    return InteractionProjectionHookRegistration(
-        hook_id=HOOK_ID,
-        capability_id=CAPABILITY_ID,
-        projection_slots=("pending_capability_intent",),
-        requested_read_scope=(
-            "periodic_report_request_journal",
-            "periodic_report_cadence_journal",
-            "post_writeback_intent_journal",
-        ),
-        producer=produce,
-    )
 
 
 def _progress_facts(

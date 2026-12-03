@@ -4,14 +4,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 import shlex
+from typing import Any
 
 from ...agent_registry import registered_agent_ids_for_goal
 from ...control_plane.capability_hooks import (
     TURN_START_HOOK_RESULT_SCHEMA_VERSION,
     TurnStartHookRegistration,
-    dispatch_turn_start_hooks,
-    load_scoped_registry,
-    merge_turn_start_dispatch,
 )
 from ...history import load_registry
 from ...registry import find_registry_goal
@@ -21,28 +19,15 @@ from .machine_defaults import (
     select_goal_periodic_report_executor,
 )
 from .machine_store import read_periodic_report_machine_defaults
-from .goal_configuration import managed_session_report_destination
+from .runtime_hooks import extend_cadence_turn_start_dispatch as extend_cadence_turn_start_dispatch
+from .runtime_hooks import periodic_report_cadence_hooks as periodic_report_cadence_hooks
 
 
-def periodic_report_cadence_hooks(
-    *, registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str | None,
+def build_periodic_report_cadence_hooks(
+    *, registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str,
+    goal: dict[str, Any] | None, subscription: dict[str, Any],
     now: datetime | None = None,
 ) -> tuple[TurnStartHookRegistration, ...]:
-    if not agent_id:
-        return ()
-    goal = find_registry_goal(
-        load_scoped_registry(registry_path, loader=load_registry),
-        goal_id,
-    )
-    subscription = resolve_active_goal_periodic_report_subscription(
-        goal, read_periodic_report_machine_defaults(runtime_root))
-    if subscription is None or subscription.get("schedule") is None:
-        return ()
-    if managed_session_report_destination(subscription) is not None:
-        # The original Session producer elects its immutable registered Agent
-        # and admits this calendar. A different lane's CLI hook must not reserve
-        # that same Goal window for the first registration or a Goal Channel.
-        return ()
     # Prefer the frozen reporter for unfinished work. Registration reordering
     # must not make its recovery hook disappear or elect a second reporter.
     reporters = registered_agent_ids_for_goal(goal)
@@ -119,14 +104,3 @@ def periodic_report_cadence_hooks(
             "ordering": "before_work",
         },
     ),)
-
-
-def extend_cadence_turn_start_dispatch(dispatch: dict, **kwargs) -> dict:
-    """Same optional composition for quota and the managed turn driver."""
-    extra: dict[str, object]
-    try:
-        extra = dispatch_turn_start_hooks(periodic_report_cadence_hooks(**kwargs))
-    except (OSError, TypeError, ValueError):
-        extra = {"failures": [{"hook_id": "periodic_report.cadence",
-            "capability_id": "periodic-report", "error_code": "cadence_configuration_unavailable"}]}
-    return merge_turn_start_dispatch(dispatch, extra, include_contexts=False)

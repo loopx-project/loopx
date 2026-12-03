@@ -27,7 +27,7 @@ from typing import Any
 from ..capabilities.explore.composition_frontier import (
     project_live_explore_composition_frontier,
 )
-from ..capabilities.periodic_report.pending_intent import (
+from ..capabilities.periodic_report.runtime_hooks import (
     periodic_report_pending_intent_interaction_hook,
 )
 from ..capabilities.progress_review.context import external_progress_review_context

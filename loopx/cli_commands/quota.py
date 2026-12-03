@@ -44,7 +44,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "loopx.capabilities.explore.composition_frontier": (
             "project_live_explore_composition_frontier",
         ),
-        "loopx.capabilities.periodic_report.pending_intent": (
+        "loopx.capabilities.periodic_report.runtime_hooks": (
             "periodic_report_pending_intent_interaction_hook",
         ),
         "loopx.capabilities.repository_change_window": (

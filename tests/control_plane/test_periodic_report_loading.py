@@ -13,6 +13,9 @@ import pytest
 
 _SOURCE = Path(__file__).resolve().parents[2]
 _CONSTRUCTION_MODULES = (
+    "loopx.capabilities.periodic_report.cadence_runtime",
+    "loopx.capabilities.periodic_report.pending_intent",
+    "loopx.capabilities.periodic_report.post_writeback_hook",
     "loopx.capabilities.periodic_report.presets",
     # cadence still uses profile's canonical schedule validator, including
     # disabled subscriptions. This slice preserves that validation boundary.
@@ -73,8 +76,10 @@ def reject_effect(event, args):
         assert not (isinstance(mode, str) and any(c in mode for c in 'wax+')), args
         assert not (isinstance(flags, int) and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT)), args
 sys.addaudithook(reject_effect)
-from loopx.cli_commands.turn_post_writeback import drain_committed_turn_post_writeback_hooks
-from loopx.capabilities.periodic_report.post_writeback_hook import periodic_report_post_writeback_hooks_for_goal
+from loopx.cli_commands.turn_post_writeback import (
+    drain_committed_turn_post_writeback_hooks,
+    periodic_report_post_writeback_hooks_for_goal,
+)
 with warnings.catch_warnings(record=True) as caught:
     warnings.simplefilter('always')
     assert periodic_report_post_writeback_hooks_for_goal(

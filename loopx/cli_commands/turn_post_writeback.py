@@ -21,7 +21,7 @@ from .post_writeback import (
 
 _LAZY_EXPORTS = {
     "build_periodic_report_post_writeback_projection": "loopx.capabilities.periodic_report.post_writeback_hook",
-    "periodic_report_post_writeback_hooks_for_goal": "loopx.capabilities.periodic_report.post_writeback_hook",
+    "periodic_report_post_writeback_hooks_for_goal": "loopx.capabilities.periodic_report.runtime_hooks",
     "read_report_source_history": "loopx.capabilities.periodic_report.todo_source",
 }
 
