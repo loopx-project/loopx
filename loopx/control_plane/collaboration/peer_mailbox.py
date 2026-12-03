@@ -87,6 +87,11 @@ def _connection(path: Path, *, write: bool = False):
                 db.execute("PRAGMA synchronous=FULL")
             yield db
     except sqlite3.Error as exc:
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+        if code in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
+            raise OSError(
+                "peer mailbox database is damaged; restore the existing mailbox and retry the same operation"
+            ) from exc
         raise OSError("peer mailbox transaction failed") from exc
 
 

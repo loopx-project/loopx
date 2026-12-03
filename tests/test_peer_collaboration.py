@@ -1315,6 +1315,39 @@ def test_provisioned_mailbox_directory_cannot_be_replaced(scenario):
     assert [item["request_id"] for item in cli(root, registry, "reviewer", "read")["items"]] == [rid]
 
 
+@pytest.mark.parametrize("damage", ["invalid_file", "damaged_requests_page"])
+def test_damaged_peer_database_requires_recovery_before_inbox_or_publication(scenario, damage):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "original-review", brief)["request_id"]
+    database = _root(root) / DATABASE
+    original = database.read_bytes()
+    if damage == "invalid_file":
+        damaged = b"Unavailable mailbox data" * 64
+    else:
+        with closing(sqlite3.connect(database)) as db:
+            page_size, = db.execute("PRAGMA page_size").fetchone()
+            page, = db.execute("SELECT rootpage FROM sqlite_schema WHERE name='requests'").fetchone()
+        file_bytes = bytearray(original)
+        file_bytes[(page - 1) * page_size] = 0
+        damaged = bytes(file_bytes)
+    database.write_bytes(damaged)
+
+    failure = cli(root, registry, "reviewer", "read", ok=False)
+    assert "io_failure" in failure["error"] and "database is damaged" in failure["error"]
+    with pytest.raises(OSError, match="database is damaged.*restore"):
+        request(root, registry, "delivery", "builder", "reviewer", "next-review", brief)
+    assert database.read_bytes() == damaged
+
+    database.write_bytes(original)
+    assert request(root, registry, "delivery", "builder", "reviewer", "original-review", brief)["request_id"] == rid
+    assert [item["request_id"] for item in cli(root, registry, "reviewer", "read")["items"]] == [rid]
+
+
 @pytest.mark.parametrize("reader", ["turn_start", "storage"])
 def test_read_only_peer_mailbox_recovers_an_interrupted_writer(scenario, reader):
     import sqlite3

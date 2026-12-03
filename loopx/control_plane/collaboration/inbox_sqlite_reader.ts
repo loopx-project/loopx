@@ -11,14 +11,47 @@ import type {JsonObject} from "../effect_program.ts";
 const readers = new AsyncLocalStorage<DatabaseSync | null>();
 const SQLITE_BUSY = 5;
 const SQLITE_IOERR = 10;
+const SQLITE_CORRUPT = 11;
 const SQLITE_FULL = 13;
 const SQLITE_CANTOPEN = 14;
+const SQLITE_NOTADB = 26;
 const SQLITE_READONLY_ROLLBACK = 776;
 
 function sqliteErrorCode(error: unknown): number | null {
   if (typeof error !== "object" || error === null) return null;
   const {code, errcode} = error as {code?: unknown; errcode?: unknown};
   return code === "ERR_SQLITE_ERROR" && typeof errcode === "number" ? errcode : null;
+}
+
+function rethrowMailboxError(error: unknown, opening = false): never {
+  const code = (sqliteErrorCode(error) ?? 0) & 0xff;
+  if (code === SQLITE_CORRUPT || code === SQLITE_NOTADB) {
+    throw new EffectRuntimePermanentIOError(
+      "Peer mailbox database is damaged. Restore the existing mailbox and retry the same operation.",
+      "io_failure",
+    );
+  }
+  if (opening && code === SQLITE_CANTOPEN) {
+    throw new EffectRuntimePermanentIOError(
+      "Peer mailbox database cannot be opened. Restore the existing database or its access and retry the same operation.",
+      "io_failure",
+    );
+  }
+  if (code === SQLITE_BUSY) {
+    throw new EffectRuntimeTransientIOError("Peer mailbox database is busy (SQLITE_BUSY). Retry the same Inbox operation.", "io_busy");
+  }
+  if (code === SQLITE_FULL) {
+    throw new EffectRuntimePermanentIOError(
+      "Peer mailbox storage is full. Free disk space and retry the same Inbox operation.", "io_space_exhausted",
+    );
+  }
+  if (code === SQLITE_CANTOPEN || code === SQLITE_IOERR) {
+    throw new EffectRuntimePermanentIOError(
+      "Peer mailbox storage could not complete this Inbox operation. Check disk space and storage access, then retry.",
+      "io_failure",
+    );
+  }
+  throw error;
 }
 
 function recoverBeforeRead(db: DatabaseSync, filename: string): void {
@@ -49,13 +82,7 @@ export async function withPeerMailbox<T>(root: string, writable: boolean, read: 
   try {
     db = new DatabaseSync(`file:${filename}?mode=${writable ? "rw" : "ro"}`, {readOnly: !writable});
   } catch (error) {
-    if (((sqliteErrorCode(error) ?? 0) & 0xff) === SQLITE_CANTOPEN) {
-      throw new EffectRuntimePermanentIOError(
-        "Peer mailbox database cannot be opened. Restore the existing database or its access and retry the same operation.",
-        "io_failure",
-      );
-    }
-    throw error;
+    rethrowMailboxError(error, true);
   }
   try {
     db.exec("PRAGMA busy_timeout=5000");
@@ -63,23 +90,7 @@ export async function withPeerMailbox<T>(root: string, writable: boolean, read: 
     else recoverBeforeRead(db, filename);
     return await readers.run(db, read);
   } catch (error) {
-    const code = (sqliteErrorCode(error) ?? 0) & 0xff;
-    if (code === SQLITE_BUSY) {
-      throw new EffectRuntimeTransientIOError("Peer mailbox database is busy (SQLITE_BUSY). Retry the same Inbox operation.", "io_busy");
-    }
-    if (code === SQLITE_FULL) {
-      throw new EffectRuntimePermanentIOError(
-        "Peer mailbox storage is full. Free disk space and retry the same Inbox operation.",
-        "io_space_exhausted",
-      );
-    }
-    if (code === SQLITE_CANTOPEN || code === SQLITE_IOERR) {
-      throw new EffectRuntimePermanentIOError(
-        "Peer mailbox storage could not complete this Inbox operation. Check disk space and storage access, then retry.",
-        "io_failure",
-      );
-    }
-    throw error;
+    rethrowMailboxError(error);
   } finally { db.close(); }
 }
 
