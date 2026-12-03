@@ -1302,7 +1302,7 @@ export function ContextDrawer({ agents, attentionHistory = [], onSelectAttention
                 <span>{retainedTodoGate.summary}{retainedTodoGate.nextAction ? <small>{retainedTodoGate.nextAction}</small> : null}</span>
               </div> : selection.item.reviewPlan?.retryOriginal && selection.item.errorMessage
                 ? <p className="personal-proposal-state is-error" role="status">{selection.item.errorMessage}</p>
-                : selection.item.impact ? <p>{selection.item.impact}</p> : null}
+                : selection.item.impact && selection.item.reviewPlan?.reason !== "monitor_signal_scope_preserved" ? <p>{selection.item.impact}</p> : null}
               {selection.item.reviewPlan && !retainedTodoGate && !selection.item.reviewPlan.creationExecution && !selection.item.reviewPlan.retryOriginal && !taskExecution && selection.item.actionKind !== "team.plan" && !(decisionFrame && ["ready", "applied"].includes(selection.item.status)) ? <p className="personal-proposal-explainer" data-action-review={selection.item.reviewPlan.interaction}>{operationUnknown
                 ? t("actionReview.operation_reconcile_original")
                 : selection.item.reviewPlan.operationFrame?.kind === "inactive"
@@ -1324,7 +1324,7 @@ export function ContextDrawer({ agents, attentionHistory = [], onSelectAttention
               {selection.item.reviewPlan.creationProgress.todoIds ? <small>{t("proposal.field.initialTodos")}: {selection.item.reviewPlan.creationProgress.todoIds.length} · {t("proposal.status.applied")}</small> : null}
             </span></div> : null}
             {selection.item.status === "applied" && decisionFrame ? <p className="personal-proposal-state is-applied" role="status"><Check size={16} /><span><strong>{t(`proposal.applied.gate.${decisionFrame.decision}`)}</strong>{decisionFrame.dependentEffect ? <small>{t(`proposal.dependentEffect.${decisionFrame.dependentEffect}`)}</small> : null}</span></p>
-              : selection.item.status === "applied" && selection.item.actionKind !== "team.plan" ? <p className={`personal-proposal-state ${selection.item.actionKind === "operation.execute" && selection.item.reviewPlan?.reason === "readback_unverified" ? "is-gated" : "is-applied"}`}><Check size={16} />{selection.item.actionKind === "operation.execute" ? selection.item.primaryLabel : t(taskExecution ? "feedback.taskStartRequested" : "drawer.proposalApplied")}</p> : null}
+              : selection.item.status === "applied" && selection.item.actionKind !== "team.plan" ? <p className={`personal-proposal-state ${selection.item.actionKind === "operation.execute" && selection.item.reviewPlan?.reason === "readback_unverified" ? "is-gated" : "is-applied"}`}><Check size={16} />{selection.item.actionKind === "operation.execute" ? selection.item.primaryLabel : t(taskExecution ? "feedback.taskStartRequested" : selection.item.reviewPlan?.reason === "monitor_signal_scope_preserved" ? "drawer.monitorScopePreserved" : "drawer.proposalApplied")}</p> : null}
             {taskExecution ? <ConfirmedTaskResult key={JSON.stringify([taskExecution.goalId, taskExecution.todoId,
               taskExecution.sessionId, taskExecution.turnId])} receipt={taskExecution} />
               : selection.item.createdManagedSession?.invalid ? <p role="alert">{t("proposal.goalSessionUnavailable")} <button type="button" disabled={proposalReadbackFetching} onClick={onRetryProposalReadback}>{t("history.retry")}</button></p>

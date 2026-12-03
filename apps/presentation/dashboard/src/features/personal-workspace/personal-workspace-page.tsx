@@ -556,6 +556,26 @@ function workspaceBindingText(binding: NonNullable<TypedActionProposal["workspac
   return binding.selection === "default" ? t("proposal.workspace.default", { workspace: named }) : named;
 }
 
+function formatMonitorSignalScope(scope: Record<string, unknown>, t: WorkspaceTranslate): string {
+  const parts: string[] = [];
+  if (typeof scope.include_inbox === "boolean") {
+    parts.push(t(scope.include_inbox ? "proposal.signalScope.inboxOn" : "proposal.signalScope.inboxOff"));
+  }
+  if (typeof scope.include_portfolio === "boolean") {
+    parts.push(t(scope.include_portfolio ? "proposal.signalScope.portfolioOn" : "proposal.signalScope.portfolioOff"));
+  }
+  for (const [key, value] of Object.entries(scope)) {
+    if (key === "schema_version" || key === "include_inbox" || key === "include_portfolio" || value === undefined || value === null) continue;
+    const formatted = Array.isArray(value)
+      ? value.join(", ")
+      : typeof value === "object"
+        ? JSON.stringify(value)
+        : String(value);
+    parts.push(`${key}: ${formatted}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : JSON.stringify(scope);
+}
+
 function proposalFields(parameters: Record<string, unknown>, t: WorkspaceTranslate,
   workspaceBinding?: TypedActionProposal["workspace_binding"]) {
   const fieldLabels: Record<string, string> = {
@@ -570,6 +590,7 @@ function proposalFields(parameters: Record<string, unknown>, t: WorkspaceTransla
     operation: t("proposal.field.operation"),
     permission: t("proposal.field.permission"),
     reason: t("proposal.field.reason"),
+    signal_scope: t("proposal.field.signalScope"),
     stop_condition: t("proposal.field.stopCondition"),
     target: t("proposal.field.target"),
     timezone: t("proposal.field.timezone"),
@@ -593,6 +614,8 @@ function proposalFields(parameters: Record<string, unknown>, t: WorkspaceTransla
       : value === "current"
         ? t("proposal.workspace.current")
         : t("proposal.workspace.named", { workspace: String(value ?? "current") })
+      : key === "signal_scope" && typeof value === "object" && value !== null && !Array.isArray(value)
+      ? formatMonitorSignalScope(value as Record<string, unknown>, t)
       : Array.isArray(value) ? value.join(" · ") : typeof value === "object" && value !== null
       ? JSON.stringify(value)
       : String(value ?? "—"),
@@ -726,13 +749,29 @@ function workspaceProposal(proposal: TypedActionProposal, t: WorkspaceTranslate)
       : proposal.action_kind === "team.plan"
       ? teamPlanFields(proposal.normalized_parameters, t)
       : decision ? []
-      : proposalFields(proposal.normalized_parameters, t, proposal.workspace_binding)
-        .filter(field => !(reviewPlan.creationExecution && ["permission", "title", "heartbeat", "stop_condition", "initial_todos", "goal_id"].includes(field.key)))
-        .filter(field => !reviewPlan.creationProgress?.goalId
-        || proposal.status === "applied"
-        || ["objective", "completion_criteria", "execution_boundary", "permission", "workspace_ref"].includes(field.key)),
+      : [
+        ...proposalFields(proposal.normalized_parameters, t, proposal.workspace_binding)
+          .filter(field => !(reviewPlan.creationExecution && ["permission", "title", "heartbeat", "stop_condition", "initial_todos", "goal_id"].includes(field.key)))
+          .filter(field => !reviewPlan.creationProgress?.goalId
+          || proposal.status === "applied"
+          || ["objective", "completion_criteria", "execution_boundary", "permission", "workspace_ref"].includes(field.key)),
+        ...(reviewPlan.monitorSignalScope ? [
+          {
+            key: "signal_scope_status",
+            label: t("proposal.field.signalScopeDisposition"),
+            value: t(`proposal.signalScopeStatus.${reviewPlan.monitorSignalScope.status}`),
+          },
+          ...(reviewPlan.monitorSignalScope.currentScope ? [{
+            key: "current_signal_scope",
+            label: t("proposal.field.currentSignalScope"),
+            value: formatMonitorSignalScope(reviewPlan.monitorSignalScope.currentScope, t),
+          }] : []),
+        ] : []),
+      ],
     goalId: typeof proposal.normalized_parameters.goal_id === "string" ? proposal.normalized_parameters.goal_id : undefined,
-    impact: reviewPlan.retryOriginal ? retryGate || t(`actionReview.${reviewPlan.reason}`) : proposal.action_kind === "operation.execute"
+    impact: reviewPlan.retryOriginal ? retryGate || t(`actionReview.${reviewPlan.reason}`)
+      : reviewPlan.reason === "monitor_signal_scope_preserved" ? t("actionReview.monitor_signal_scope_preserved")
+      : proposal.action_kind === "operation.execute"
       ? operationFrame?.kind === "inactive" ? t(`actionReview.${operationFrame.reason}`)
         : operationFrame?.kind === "pending" && operationFrame.executionState
         ? t(operationFrame.executionState === "consumed_outcome_pending"
@@ -777,7 +816,9 @@ function workspaceProposal(proposal: TypedActionProposal, t: WorkspaceTranslate)
       summary: proposal.summary,
     } : undefined,
     workspaceCandidates,
-    primaryLabel: reviewPlan.retryOriginal ? t("drawer.retryOriginal") : proposal.action_kind === "operation.execute"
+    primaryLabel: reviewPlan.retryOriginal ? t("drawer.retryOriginal")
+      : reviewPlan.reason === "monitor_signal_scope_preserved" ? t("proposal.signalScopeStatus.preserved_current")
+      : proposal.action_kind === "operation.execute"
       ? operationFrame?.kind === "inactive" ? t(`actionReview.${operationFrame.reason}`)
         : operationFrame?.kind === "pending" && operationFrame.executionState
         ? t(`proposal.operationState.${operationFrame.executionState}`)
@@ -1832,6 +1873,9 @@ export function PersonalWorkspacePage({
         || compileActionReviewPlan(proposal).retryOriginal === true
         || (proposal.action_kind === "team.plan" && proposal.status === "applied")
         || (proposal.action_kind === "todo.create" && proposal.status === "applied")
+        || ((proposal.action_kind === "monitor.create" || proposal.action_kind === "monitor.update")
+          && proposal.status === "applied"
+          && compileActionReviewPlan(proposal).monitorSignalScope?.status === "preserved_current")
         || goalCreatedManagedSession(proposal) !== undefined
         // Terminal operations replace cached gated cards, including in an
         // already-open drawer. They never authorize local execution.

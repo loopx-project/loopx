@@ -19,6 +19,8 @@ def main(provider, assets_dir, interrupted_step):
     sys.path[:0] = [str(REPO), str(REPO / "tests/control_plane")]
     from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
     from loopx import chat_server
+    from loopx.capabilities.native_chat import steward_monitor_scope
+    from loopx.chat import monitor_actions, todo_creation
     from loopx.chat_action_store import ChatActionStore
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.control_plane.effect_runtime import restart_effect_runtime
@@ -30,11 +32,17 @@ def main(provider, assets_dir, interrupted_step):
         registry, runtime, _ = promoted_create_fixture(scratch, provider=provider)
         lost = {}
         interrupted = set()
+        controls = {"skip_interrupt": False, "fail_scope_write": False, "unverified_scope": False}
         checkpoint = ChatActionStore.save_checkpoint
+        write_scope_file = steward_monitor_scope._write_steward_monitor_scope_file
+        check_todo_commit = todo_creation.check_canonical_todo_commit_current
+        check_monitor_commit = monitor_actions.check_canonical_todo_commit_current
         for content in ("Review release checklist", "Verify documentation links", "Check failure handling"):
             add_goal_todo(registry_path=registry, goal_id="goal-a", role="agent", text=content)
 
         def interrupt(self, proposal_id, *, step, receipt, **kwargs):
+            if controls["skip_interrupt"]:
+                return checkpoint(self, proposal_id, step=step, receipt=receipt, **kwargs)
             if interrupted_step == "applying" and step == "todo_create_prepared" and proposal_id not in interrupted:
                 interrupted.add(proposal_id)
                 raise InterruptedConfirmation()
@@ -45,8 +53,30 @@ def main(provider, assets_dir, interrupted_step):
                 raise OSError("test: first create checkpoint write interrupted")
             return checkpoint(self, proposal_id, step=step, receipt=receipt, **kwargs)
 
+        def guarded_scope_write(*args, **kwargs):
+            if controls["fail_scope_write"]:
+                raise OSError("test: interrupted before monitor signal scope write")
+            return write_scope_file(*args, **kwargs)
+
+        def guarded_todo_commit(**kwargs):
+            if controls["unverified_scope"]:
+                return "unavailable"
+            return check_todo_commit(**kwargs)
+
+        def guarded_monitor_commit(**kwargs):
+            if controls["unverified_scope"]:
+                return "unavailable"
+            return check_monitor_commit(**kwargs)
+
         class FixtureHandler(chat_server.ChatRequestHandler):
             def do_POST(self):
+                if self.path == "/__confirmation_fixture/monitor_scope":
+                    payload = self._read_json() or {}
+                    for key in ("skip_interrupt", "fail_scope_write", "unverified_scope"):
+                        if key in payload:
+                            controls[key] = bool(payload[key])
+                    self._send_json({"ok": True, **controls})
+                    return
                 if self.path != "/__confirmation_fixture/advance":
                     try:
                         return super().do_POST()
@@ -77,6 +107,9 @@ def main(provider, assets_dir, interrupted_step):
         patch.setattr(chat_server, "ChatRequestHandler", FixtureHandler)
         patch.setattr(chat_server.ChatHTTPServer, "serve_forever", ready)
         patch.setattr(ChatActionStore, "save_checkpoint", interrupt)
+        patch.setattr(steward_monitor_scope, "_write_steward_monitor_scope_file", guarded_scope_write)
+        patch.setattr(todo_creation, "check_canonical_todo_commit_current", guarded_todo_commit)
+        patch.setattr(monitor_actions, "check_canonical_todo_commit_current", guarded_monitor_commit)
         try:
             chat_server.serve_chat(registry_path=registry, runtime_root_override=runtime, scan_roots=[scratch],
                                    lark_cli_bin="unavailable-test-lark-cli", codex_bin="unavailable-test-codex",

@@ -533,10 +533,13 @@ export async function readLocalCoordinationTodoCommitCurrent(
     return unavailable("todo_commit_head_moving", "authority head kept advancing while checking Todo ownership");
   } catch (error) {
     return {
-      ...unavailable(
-        "todo_commit_check_failed",
-        error instanceof Error ? error.message : "Todo commit ownership check failed",
-      ),
+      schema_version: LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA,
+      status: "failed",
+      reason_code: "todo_commit_check_failed",
+      reason: error instanceof Error ? error.message : "Todo commit ownership check failed",
+      source_authority: sourceAuthority,
+      decision_read_from_provider: false,
+      legacy_fallback_used: false,
       ...localAuthorityOpenFailure(error),
       ...canonicalAuthorityRouteFailure(error),
     };

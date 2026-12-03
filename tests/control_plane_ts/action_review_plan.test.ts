@@ -706,3 +706,80 @@ test("a plan card frame is refused for anything that was never an admitted previ
   assert.equal(operation.operationFrame?.kind, "confirmation");
   assert.equal(operation.reviewCardFrame, undefined);
 });
+
+test("monitor create and update plans surface signal_scope_status, current_signal_scope, and unverified retries", () => {
+  const prepared = {operation_id: "chat-create:mon-1", preview_id: "mon-preview",
+    source_identity: "route", source_authority: "sqlite_v0", expected_provider_revision: "revision",
+    expected_registry_sha256: "a".repeat(64), expected_store_identity: "sqlite:fixture"};
+  const baseCreate = {schema_version: "loopx_chat_action_proposal_v1", proposal_id: "mon-1",
+    action_kind: "monitor.create", expected_state_fingerprint: "mon-preview",
+    permission_classification: "durable_write",
+    normalized_parameters: {goal_id: "goal-a", signal_scope: {include_inbox: true}},
+    checkpoint: {steps: {todo_create_prepared: prepared, todo_created: {todo_id: "todo_mon"}}}};
+  const baseUpdate = {schema_version: "loopx_chat_action_proposal_v1", proposal_id: "mon-edit-1",
+    action_kind: "monitor.update", expected_state_fingerprint: "mon-edit-preview",
+    permission_classification: "durable_write",
+    normalized_parameters: {goal_id: "goal-a", todo_id: "todo_mon", operation: "edit", signal_scope: {include_inbox: false}},
+    canonical_update_basis: {schema_version: "loopx_chat_canonical_update_basis_v0",
+      provider_revision: "revision", registry_sha256: "a".repeat(64), source_authority: "sqlite_v0"}};
+
+  for (const base of [baseCreate, baseUpdate]) {
+    const applied = compileActionReviewPlan({
+      ...base,
+      status: "applied",
+      receipt: {
+        projection_verified: true,
+        signal_scope_status: "applied",
+        current_signal_scope: {include_inbox: true},
+      },
+    });
+    assert.equal(applied.interaction, "completed");
+    assert.equal(applied.reason, "readback_verified");
+    assert.deepEqual(applied.monitorSignalScope, {
+      status: "applied",
+      currentScope: {include_inbox: true},
+    });
+
+    const preserved = compileActionReviewPlan({
+      ...base,
+      status: "applied",
+      receipt: {
+        projection_verified: true,
+        signal_scope_status: "preserved_current",
+        current_signal_scope: {include_inbox: true, pr_filter: {exclude_drafts: true}},
+      },
+    });
+    assert.equal(preserved.interaction, "completed");
+    assert.equal(preserved.reason, "monitor_signal_scope_preserved");
+    assert.deepEqual(preserved.monitorSignalScope, {
+      status: "preserved_current",
+      currentScope: {include_inbox: true, pr_filter: {exclude_drafts: true}},
+    });
+
+    const unverifiedReceipt = compileActionReviewPlan({
+      ...base,
+      status: "applied",
+      receipt: {
+        projection_verified: true,
+        signal_scope_status: "unverified",
+      },
+    });
+    assert.equal(unverifiedReceipt.interaction, "repair");
+    assert.equal(unverifiedReceipt.reason, "readback_unverified");
+
+    const unverifiedFailure = compileActionReviewPlan({
+      ...base,
+      status: "failed",
+      failure: {
+        error_code: "monitor_signal_scope_unverified",
+        retry_safe: true,
+        details: {canonical_committed: true, signal_scope_status: "unverified"},
+      },
+    });
+    assert.equal(unverifiedFailure.interaction, "review");
+    assert.equal(unverifiedFailure.canApply, true);
+    assert.equal(unverifiedFailure.retryOriginal, true);
+    assert.equal(unverifiedFailure.reason, "monitor_signal_scope_unverified");
+    assert.deepEqual(unverifiedFailure.monitorSignalScope, {status: "unverified"});
+  }
+});

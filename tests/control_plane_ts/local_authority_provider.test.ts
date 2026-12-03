@@ -132,6 +132,14 @@ function providerCalls(directory: string, revision: string, dryRun: boolean) {
       source: {source_authority: "file_v0", store_identity: "file:synthetic",
         provider_revision: revision, cursor: "1"},
     }],
+    readLocalCoordinationTodoCommitCurrent: [{
+      runtime_root: directory,
+      goal_id: "goal-a",
+      schema_version: "loopx_local_coordination_todo_commit_current_request_v0",
+      todo_id: "todo-a",
+      provider_revision: revision,
+      cursor: "1",
+    }],
     createLocalCoordinationTodo: [
       // Only reviewed create carries a revision; older wires must reach opening
       // without a v2-only field that would reject the transport first.
