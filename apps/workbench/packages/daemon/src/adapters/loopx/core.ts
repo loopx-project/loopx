@@ -66,6 +66,8 @@ export interface GoalDraft {
   boundary: string;
   goalAgentId: string;
   workspaceRef: string;
+  /** Verified absolute directory inside LOOCHAT_WORKDIRS, passed when the Core has not pre-granted it via --scan-path. */
+  workspacePath?: string;
   /** In the core's words (see corePermission). */
   permission: string;
   operationId: string;
@@ -101,6 +103,7 @@ export function goalCreateRequest(d: GoalDraft) {
       agent_id: d.goalAgentId,
       permission: d.permission,
       workspace_ref: d.workspaceRef,
+      ...(d.workspacePath ? { workspace_path: d.workspacePath } : {}),
       heartbeat: { enabled: false, cadence: '1d', timezone: 'Asia/Shanghai' },
       stop_condition: 'goal_complete',
       open_session: false,

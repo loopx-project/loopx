@@ -60,27 +60,28 @@ elif prompt.startswith("Worker return:"):
         vision_unchanged_reason="The original fixture objective remains",
         work_evidence=["artifact:marker"], validation_evidence=["check:independent-marker"])
     result = {"instruction": None, "result": final}
-    home = Path(os.environ["CODEX_HOME"])
-    path = home / "sessions" / "rollout.jsonl"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    records = [
-        ("session_meta", {"id": session, "cwd": str(Path.cwd()), "source": "exec"}),
-        ("event_msg", {"type": "task_started", "turn_id": "provider-finish", "root_turn_id": "provider-finish",
-            "turn_attribution": {"turn_id": "provider-finish", "root_turn_id": "provider-finish", "turn_trigger": "exec"}}),
-        ("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt}]}),
-        ("event_msg", {"type": "task_complete", "turn_id": "provider-finish", "root_turn_id": "provider-finish",
-            "last_agent_message": json.dumps(result)}),
-    ]
-    path.write_text("".join(json.dumps({"type": kind, "payload": data}) + "\n" for kind, data in records), encoding="utf-8")
-    with sqlite3.connect(home / "state_5.sqlite") as store:
-        store.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INTEGER)")
-        store.execute("INSERT INTO threads VALUES (?, ?, 0)", (session, str(path)))
 else:
     tokens = {"input_tokens": 60, "output_tokens": 15, "cached_input_tokens": 3}
     turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
     Path(__TURN_KEY__).write_text(turn_key)
     assert "You are the Controller" in prompt
     result = {"instruction": "Prepare the artifact in the shared workspace.", "result": None}
+
+home = Path(os.environ["CODEX_HOME"])
+path = home / "sessions" / f"rollout-{session}.jsonl"
+path.parent.mkdir(parents=True, exist_ok=True)
+records = [
+    ("session_meta", {"id": session, "cwd": str(Path.cwd()), "source": "exec"}),
+    ("event_msg", {"type": "task_started", "turn_id": "provider-finish", "root_turn_id": "provider-finish",
+        "turn_attribution": {"turn_id": "provider-finish", "root_turn_id": "provider-finish", "turn_trigger": "exec"}}),
+    ("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt}]}),
+    ("event_msg", {"type": "task_complete", "turn_id": "provider-finish", "root_turn_id": "provider-finish",
+        "last_agent_message": json.dumps(result)}),
+]
+path.write_text("".join(json.dumps({"type": kind, "payload": data}) + "\n" for kind, data in records), encoding="utf-8")
+with sqlite3.connect(home / "state_5.sqlite") as store:
+    store.execute("CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER)")
+    store.execute("INSERT OR REPLACE INTO threads VALUES (?, ?, 0)", (session, str(path)))
 
 output = Path(args[args.index("--output-last-message") + 1])
 output.write_text(json.dumps(result), encoding="utf-8")
@@ -196,3 +197,106 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
     assert replay_code == exit_code and replay["status"] == status, replay
     assert not replay["effects"]["host_invoked"] and journal.read_bytes() == first
     assert [json.loads(line) for line in activity.read_text().splitlines()] == calls
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("recover_first", [False, True], ids=["settled", "recovered"])
+def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation(
+    tmp_path, monkeypatch, provider, recover_first,
+):
+    smoke = runpy.run_path(str(Path(__file__).resolve().parents[2] / "examples/loopx-turn-codex-cli-e2e-smoke.py"))
+    workspace, runtime = tmp_path / "project", tmp_path / "runtime"
+    registry = workspace / ".loopx/registry.json"
+    (workspace / "work/docs").mkdir(parents=True)
+    config = runtime / "machine/configuration.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"schema_version": "loopx_machine_configuration_v0", "namespaces": {
+        "goal_storage": {"schema_version": "loopx_goal_storage_defaults_v1", "new_goal_provider": provider,
+            "canonical_creation": True, "new_goal_handoff_mode": "soft_claim"},
+    }}))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "native-profile"))
+    goal, agent, marker = (smoke[key] for key in ("GOAL_ID", "AGENT_ID", "MARKER_NAME"))
+    prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+
+    def setup(*args):
+        code, result = smoke["_run_cli"]([*prefix, *args])
+        assert code == 0, result
+        return result
+
+    created = setup("connect", "--project", str(workspace), "--goal-id", goal,
+        "--objective", "Preserve the original native role pair", "--write-scope", "work/**", "--no-global-sync")
+    assert created["storage_selection"]["provider"] == provider
+    setup("configure-goal", "--goal-id", goal, "--registered-agent", agent, "--agent-model", "peer_v1", "--execute")
+    setup("todo", "add", "--goal-id", goal, "--role", "agent", "--claimed-by", agent,
+        "--text", "Independently check the shared artifact", "--task-class", "advancement_task",
+        "--required-write-scope", "work/**", "--operation-id", "native-role-work")
+    expected = smoke["_marker_value"](1)
+    executable = _codex_fixture(tmp_path, marker=marker, expected=expected, collide=False, reset_usage=False)
+
+    def run(instance, context, *extra, resume_key=None):
+        argv = smoke["_base_argv"](registry=registry, runtime=runtime, workspace=workspace, codex_bin=executable,
+            model=None, timeout_seconds=30, expected_marker=expected, turn_instance_id=instance)
+        index = argv.index("--validation-command-json") + 1
+        argv[index] = argv[index].replace(marker, "work/" + marker)
+        if resume_key is not None:
+            index = argv.index("--turn-instance-id")
+            argv[index:index + 2] = ["--resume-turn-key", resume_key]
+        return smoke["_run_cli"]([*argv, "--iteration-context", context, "--codex-controller-worker-preview",
+            "work", "--execute", *extra])
+
+    if recover_first:
+        from loopx.control_plane.turn_driver import codex_roles
+
+        run_roles = codex_roles.run_codex_roles
+
+        def lose_core_before_usage(request, *, record_observation, **kwargs):
+            def record(fields):
+                if "token_usage" in fields:
+                    raise SystemExit("Core lost before final role usage")
+                record_observation(fields)
+
+            return run_roles(request, record_observation=record, **kwargs)
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(codex_roles, "run_codex_roles", lose_core_before_usage)
+            with pytest.raises(SystemExit, match="before final role usage"):
+                run("initial-role-pair", "fresh")
+        pending, = (runtime / "goals" / goal / "turns").glob("*.json")
+        journal = json.loads(pending.read_bytes())
+        assert journal["completed_phases"] == [] and smoke["_quota_spend_count"](runtime) == 0
+        code, first = run("initial-role-pair", "fresh", resume_key=journal["turn_key"])
+        assert first["recovery"]["planned"]["resume_from"] == "validation"
+        assert not first["effects"]["host_invoked"]
+        assert "token_usage" not in first["codex_role_preview"]
+    else:
+        code, first = run("initial-role-pair", "fresh")
+    assert code == 0 and first["status"] == "committed", first
+    first_key = first["resume_turn_key"]
+    original = turn_journal_path(runtime, goal_id=goal, turn_key=first_key)
+    snapshot = original.read_bytes()
+    continuation = ("--codex-controller-worker-continue-from", first_key)
+    activity = tmp_path / "native-actions.jsonl"
+    before = activity.read_bytes()
+    code, profile_changed = run("changed-role-profile", "resume", *continuation, "--codex-reasoning-effort", "high")
+    assert code == 1 and "differs in Goal creation, profile or binding scope" in profile_changed["error"]
+
+    registration = registry.read_bytes()
+    different_creation = json.loads(registration)
+    different_creation["goals"][0]["creation_operation_id"] = "goal-create:replacement"
+    registry.write_text(json.dumps(different_creation))
+    try:
+        code, creation_changed = run("changed-role-creation", "resume", *continuation)
+        assert code == 1 and "requires the original canonical Goal creation" in creation_changed["error"]
+        assert activity.read_bytes() == before and smoke["_quota_spend_count"](runtime) == 1
+    finally:
+        registry.write_bytes(registration)
+
+    code, second = run("continued-role-pair", "resume", *continuation)
+    assert code == 0 and second["status"] == "committed" and second["resume_turn_key"] != first_key, second
+    observed = [json.loads(line) for line in activity.read_bytes()[len(before):].splitlines()]
+    assert observed == [["controller-session", True], ["worker-session", True], ["controller-session", True]]
+    assert original.read_bytes() == snapshot and smoke["_quota_spend_count"](runtime) == 2
+    before = activity.read_bytes()
+    code, stale = run("stale-role-pair", "resume", *continuation)
+    assert code == 1 and "latest completion" in stale["error"]
+    assert activity.read_bytes() == before and smoke["_quota_spend_count"](runtime) == 2
