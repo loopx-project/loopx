@@ -187,7 +187,11 @@ test("only an admitted same-source Yardstick can precede the complete Goal bound
   assert.ok(!selectedFacts(capture, unboundRows).some(fact => fact.includes("compare the accepted outcome")));
   assert.ok(unboundRows.some(row => row.pointer.endsWith("/work_measurements/1")));
   assert.ok(unboundRows.some(row => row.pointer.endsWith("/stride_meta_goal")));
-  assert.equal(select(capture, [guidance]).selections[0].pointer, guidance);
+  assert.deepEqual(select(capture, [guidance]), {selections: [{
+    pointer: guidance,
+    path: ["interaction_contract", "agent_channel", "work_context", "sources", 0, "content", "graph",
+      "work_yardstick_capture", "guidance"],
+  }]});
   Object.assign(work.sources[0]!.content.graph.work_yardsticks[1]!, {
     acceptance_ref: question.question_ref, authoritative: profile,
   });
