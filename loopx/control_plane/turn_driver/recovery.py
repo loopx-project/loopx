@@ -10,12 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ...file_lock import LOCK_HOLDER_DEAD, LOCK_HOLDER_RELEASED, lock_holder_liveness
-from ...registry import find_registry_goal
 from ...runtime import validate_goal_id_path_segment
-from ..effect_runtime import effect_runtime_result
-from ..goals.activation import goal_activation_state
-from ..goals.activation_service import goal_activation_source_fingerprint
-from ..projects.registry_codec import decode_project_registry
 from .decision_capture import stage_turn_decision_capture
 from .execution_readback import project_codex_role_observation
 from .journal_store import load_turn_journal, project_host_attempt_usage, turn_journal_path
@@ -190,6 +185,12 @@ def inspect_loopx_turn_journal(
                 goal_id=safe_goal_id, session_id=session_id,
             )
             if registry_bytes is not None:
+                from ...registry import find_registry_goal
+                from ..effect_runtime import effect_runtime_result
+                from ..goals.activation import goal_activation_state
+                from ..goals.activation_service import goal_activation_source_fingerprint
+                from ..projects.registry_codec import decode_project_registry
+
                 if registry_path.read_bytes() != registry_bytes:
                     raise ValueError("Goal registration changed during the Controller read")
                 goal = find_registry_goal(decode_project_registry(registry_bytes), safe_goal_id)
