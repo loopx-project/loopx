@@ -962,6 +962,7 @@ def execute_turn_run_once(
 
         request_locator = payload.get("delegation_operation_locator")
         settlement_admission = None
+        defer_progress_settlement: Callable[[], bool] | None = None
         if settlement_identity.request_subject is not None:
             if not isinstance(request_locator, dict):
                 raise ValueError("request Turn is missing its original delegation locator")
@@ -971,6 +972,16 @@ def execute_turn_run_once(
             def settlement_admission():
                 return request_settlement_lifetime(request_locator, settlement_identity,
                     registry_path=registry_path, runtime_root=runtime_root, workspace=project)
+        elif args.execute and settlement_identity.todo_id and isinstance(request_locator, dict):
+            from ..control_plane.collaboration.delegation_context import awaiting_delegated_todo_completion
+
+            def defer_delegated_progress() -> bool:
+                return awaiting_delegated_todo_completion(
+                    request_locator, settlement_identity,
+                    registry_path=registry_path, runtime_root=runtime_root, workspace=project,
+                )
+
+            defer_progress_settlement = defer_delegated_progress
 
         if args.host == "codex-cli" and goal_admission is not None:
             request_lifetime = settlement_admission or nullcontext
@@ -1057,6 +1068,7 @@ def execute_turn_run_once(
             resume_existing_turn=args.host == "generic-cli" and bool(getattr(args, "resume_turn_key", None)),
             task_validator=task_validator,
             settlement_admission=settlement_admission,
+            defer_progress_settlement=defer_progress_settlement,
             writeback=(codex_writeback if args.host == "codex-cli" else writeback)
             if args.execute else None,
             completion_writeback=completion_writeback if args.execute else None,

@@ -63,7 +63,7 @@ from .quiet_turn_store import (
     resolve_quiet_wait_or_replay_before_admission,
     resolve_turn_request_or_quiet_wait,
 )
-from .execution_readback import execution_payload
+from .execution_readback import deferred_progress_payload, execution_payload
 from .host_process_transport import (
     HOST_RESULT_MAX_BYTES,
     HostRequestFinalizer,
@@ -1158,6 +1158,7 @@ def _task_validation_stage(
     journal: dict[str, Any],
     persist_journal: JournalPersist,
     effects: dict[str, bool],
+    defer_progress_settlement: Callable[[], bool] | None,
 ) -> tuple[list[str], dict[str, Any] | None]:
     turn = interpret_turn_result_packet(result)
     kind = LoopXTurnResultKind(turn.observation.decision)
@@ -1236,7 +1237,7 @@ def _task_validation_stage(
         validation_stage="task_postcondition",
     )
     persist_journal(journal)
-    return completed_phases, None
+    return completed_phases, deferred_progress_payload(plan, journal, effects, defer_progress_settlement)
 
 
 def _ensure_turn_settlement_plan(
@@ -1615,6 +1616,7 @@ def run_loopx_turn_once(
     scheduler: Scheduler | None = None,
     post_settlement: PostSettlement | None = None,
     settlement_admission: Callable[[], AbstractContextManager] | None = None,
+    defer_progress_settlement: Callable[[], bool] | None = None,
     admit_start: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     confirm_start: Callable[[], None] | None = None,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
@@ -1934,6 +1936,7 @@ def run_loopx_turn_once(
             journal=journal,
             persist_journal=persist_journal,
             effects=effects,
+            defer_progress_settlement=defer_progress_settlement,
         )
         if terminal is not None:
             return finish_recovery(terminal)
