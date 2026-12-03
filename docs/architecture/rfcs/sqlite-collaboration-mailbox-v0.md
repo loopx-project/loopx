@@ -122,6 +122,10 @@ Replay identical inputs in isolated File and SQLite runtimes. Compare what both 
 
 Both directions verify that each SQLite result's indexed sender, recipient and operation match the original request. Those columns determine who can discover the result before any message body is opened. A routing mismatch blocks publication of the staged directory and preserves the input snapshot.
 
+The cold File import writes requests, results and terminal receipts in one FULL-synchronous transaction with foreign keys enabled on the private staging database. Each record is read back before commit. The staged directory is published after index rebuilding, route checks and database validation.
+
+On one local SSD, four interleaved trials converted the same 2,140 requests and 2,040 results. Reusing one staging transaction reduced median import time from 36.23 to 21.58 seconds. File copying took 17.68–33.01 seconds across those trials and a follow-up using the final implementation. In that follow-up, the import phase took 17.32 seconds. Canonical SQLite rows and retained File records matched across every run.
+
 Before the first SQLite write, revert the selector directly. Afterwards, fence writers again and reverse-export changes, including unverified send attempts. Verify that the old reader can resume from those exact states before switching back. If export cannot represent a state or parity fails, stay paused and recover from the database. Restoring a stale backup would discard new mail.
 
 A cold rehearsal used the ordinary CLI and bound MCP to move an isolated mailbox from the original File runtime to v3 SQLite, back to File and then to v3 again. Three pending results kept their read tokens through rollback. The old runtime completed a retained request and accepted a new one during the rollback. The result it produced kept its token on re-upgrade. After consumption, all seven results had terminal receipts and a fresh read was empty. The source SQLite bytes were unchanged by the reverse export, and SQLite integrity and foreign-key checks passed after re-upgrade.

@@ -1599,7 +1599,9 @@ def test_peer_publish_rolls_back_inconsistent_readback(scenario):
         assert db.execute("SELECT count(*) FROM requests").fetchone() == (1,)
 
 
-def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario):
+def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario, monkeypatch):
+    import sqlite3
+
     from loopx.control_plane.collaboration.inbox import acknowledge
     from loopx.control_plane.collaboration.peers import return_result
     from loopx.control_plane.collaboration.peer_mailbox import DATABASE
@@ -1630,13 +1632,40 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     lock.touch()
     other = operation.with_name("unrelated.lock.lock")
     other.touch()
-    assert convert(legacy, owner, "sqlite") == (1, 2)
+    traces = []
+    connect = sqlite3.connect
+
+    def observe_connection(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        statements = []
+        traces.append(statements)
+        db.set_trace_callback(statements.append)
+        return db
+
+    with monkeypatch.context() as observe:
+        observe.setattr(sqlite3, "connect", observe_connection)
+        assert convert(legacy, owner, "sqlite") == (1, 2)
+    [writes] = [
+        statements for statements in traces
+        if any(sql.lstrip().startswith(("INSERT INTO requests", "INSERT INTO results")) for sql in statements)
+    ]
+    assert writes.count("BEGIN IMMEDIATE") == writes.count("COMMIT") == 1
+    assert "PRAGMA synchronous=FULL" in writes and "PRAGMA foreign_keys=ON" in writes
     assert lock.exists() and not (owner / lock.relative_to(legacy)).exists()
     assert (owner / other.relative_to(legacy)).exists()
     assert (owner / DATABASE).is_file()
     assert cli(root, registry, "reviewer", "read")["items"] == []
     assert cli(root, registry, "reviewer", "read", "--request-id", rid)["items"][0]["inbox_state"] == "settled"
     assert [item["text"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == ["Updated result"]
+    receipt = legacy / "replies" / rid / "conclusion.consumed.json"
+    original_receipt = receipt.read_bytes()
+    wrong_receiver = {**json.loads(original_receipt), "agent_id": "reviewer"}
+    receipt.write_text(json.dumps(wrong_receiver))
+    rejected = owner.with_name("rejected-import")
+    with pytest.raises(ValueError, match="peer consumption identity conflict"):
+        convert(legacy, rejected, "sqlite")
+    assert not rejected.exists() and json.loads(receipt.read_text()) == wrong_receiver
+    receipt.write_bytes(original_receipt)
     route = legacy / "roundtrips" / (rid + ".json")
     route.write_text("{}")
     blocked = owner.with_name("blocked")

@@ -10,7 +10,7 @@ import json
 import shutil
 import sqlite3
 import tempfile
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 from loopx.control_plane.collaboration import peer_mailbox
@@ -94,45 +94,60 @@ def _import(owner: Path) -> tuple[int, int]:
     from loopx.control_plane.collaboration.inbox import result_identity_matches, result_paths
 
     count = results = 0
-    for path in sorted((owner / "peer-operations").glob("*/*.json")):
-        if not BARE_SHA256_PATTERN.fullmatch(path.stem):
-            raise ValueError("invalid peer operation filename")
-        row = _record(path)
-        if "recipient" in row:  # Original conversation transport stays with its existing owner.
-            continue
-        entry_path, _ = _addresses(owner, path.parent.name, path.stem, row)
-        entry = _record(entry_path)
-        _require_entry_identity(entry, row)
-        replies = owner / "replies" / row["request_id"]
-        publications = []
-        for result_path in result_paths(replies, include_peer=False):
-            if result_path.stem.startswith("decision"):
+    verified_entries: set[Path] = set()
+    with ExitStack() as import_transaction:
+        db: sqlite3.Connection | None = None
+        for path in sorted((owner / "peer-operations").glob("*/*.json")):
+            if not BARE_SHA256_PATTERN.fullmatch(path.stem):
+                raise ValueError("invalid peer operation filename")
+            row = _record(path)
+            if "recipient" in row:  # Original conversation transport stays with its existing owner.
                 continue
-            value = _record(result_path)
-            _require_result_identity(value, row, result_path.stem)
-            if not result_identity_matches(value, entry, result_path):
-                raise ValueError("unverified peer result in source snapshot")
-            publications.append((result_path, value))
-        peer_mailbox.publish(path, row, entry_path.parent.name, entry)
-        for result_path, value in publications:
-            if not peer_mailbox.publish_result(result_path, value):
-                raise ValueError("peer result import failed")
-            consumed = result_path.with_name(result_path.stem + ".consumed.json")
-            if consumed.exists():
-                receipt = _record(consumed)
-                peer_mailbox.validate_consumption_identity(receipt, row, result_path.stem)
-                peer_mailbox.consume(consumed, receipt)
-                if peer_mailbox.consumption(consumed) != receipt:
+            entry_path, _ = _addresses(owner, path.parent.name, path.stem, row)
+            entry = _record(entry_path)
+            _require_entry_identity(entry, row)
+            replies = owner / "replies" / row["request_id"]
+            publications = []
+            for result_path in result_paths(replies, include_peer=False):
+                if result_path.stem.startswith("decision"):
+                    continue
+                value = _record(result_path)
+                _require_result_identity(value, row, result_path.stem)
+                if not result_identity_matches(value, entry, result_path):
+                    raise ValueError("unverified peer result in source snapshot")
+                publications.append((result_path, value))
+            if db is None:
+                database = peer_mailbox._database(owner, create=True)
+                assert database is not None
+                db = import_transaction.enter_context(peer_mailbox._connection(database, write=True))
+                # The staged copy is private until all import checks pass.
+                db.execute("BEGIN IMMEDIATE")
+            peer_mailbox._insert_request(db, path, row, entry_path.parent.name, entry)
+            for result_path, value in publications:
+                consumed = result_path.with_name(result_path.stem + ".consumed.json")
+                receipt = _record(consumed) if consumed.exists() else None
+                if receipt is not None:
+                    peer_mailbox.validate_consumption_identity(receipt, row, result_path.stem)
+                if not peer_mailbox._insert_result(db, result_path, value, consumed=receipt):
+                    raise ValueError("peer result import failed")
+                stored = db.execute("SELECT body, consumed FROM results WHERE request_id=? AND result_key=?",
+                                    (row["request_id"], result_path.stem)).fetchone()
+                if stored is None or peer_mailbox._decode(stored[0]) != value:
+                    raise ValueError("peer result import readback failed")
+                terminal = peer_mailbox._decode(stored[1]) if stored[1] is not None else None
+                if terminal != receipt:
                     raise ValueError("consumption receipt import readback failed")
-            if peer_mailbox.result(result_path) != value:
-                raise ValueError("peer result import readback failed")
-            result_path.unlink()
-        if peer_mailbox.operation(path) != row or peer_mailbox.receiver_entry(entry_path) != entry:
-            raise ValueError("peer request import readback failed")
-        path.unlink()
-        count += 1
-        results += len(publications)
+                result_path.unlink()
+            stored = db.execute(peer_mailbox._QUERIES["operation"], (path.parent.name, path.stem)).fetchone()
+            if stored is None or peer_mailbox._decode(stored[0]) != row:
+                raise ValueError("peer request import readback failed")
+            verified_entries.add(entry_path)
+            path.unlink()
+            count += 1
+            results += len(publications)
     for entry_path in (owner / "entries").glob("*/*.json"):
+        if entry_path in verified_entries:
+            continue
         entry = _record(entry_path)
         if entry.get("source_kind") == "peer" and "recipient" not in entry and peer_mailbox.receiver_entry(entry_path) is None:
             raise ValueError("peer receiver entry has no matching sender operation")

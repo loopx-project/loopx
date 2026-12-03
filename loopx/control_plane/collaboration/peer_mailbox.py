@@ -281,19 +281,23 @@ def update_receiver(path: Path, value: dict) -> None:
 def publish(path: Path, value: dict, receiver_scope: str, entry: dict) -> None:
     database = _database(path.parents[2], create=True)
     assert database is not None
+    with _connection(database, write=True) as db:
+        _insert_request(db, path, value, receiver_scope, entry)
+
+
+def _insert_request(db: sqlite3.Connection, path: Path, value: dict, receiver_scope: str, entry: dict) -> None:
     stamp = entry["delivered_at"]
     override = None if entry == {**value, "delivered_at": stamp} else _body(entry)
-    with _connection(database, write=True) as db:
-        try:
-            db.execute("""INSERT INTO requests
-                (request_id, sender_scope, operation, receiver_scope, delivered_at, receiver_override, body)
-                VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (value["request_id"], path.parent.name, path.stem, receiver_scope, stamp, override, _body(value)))
-        except sqlite3.IntegrityError as exc:
-            raise ValueError("peer request operation identity conflict") from exc
-        stored = db.execute(_QUERIES["receiver"], (receiver_scope, value["request_id"])).fetchone()
-        if stored is None or _decode_receiver_row(stored) != entry:
-            raise ValueError("peer request readback failed")
+    try:
+        db.execute("""INSERT INTO requests
+            (request_id, sender_scope, operation, receiver_scope, delivered_at, receiver_override, body)
+            VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (value["request_id"], path.parent.name, path.stem, receiver_scope, stamp, override, _body(value)))
+    except sqlite3.IntegrityError as exc:
+        raise ValueError("peer request operation identity conflict") from exc
+    stored = db.execute(_QUERIES["receiver"], (receiver_scope, value["request_id"])).fetchone()
+    if stored is None or _decode_receiver_row(stored) != entry:
+        raise ValueError("peer request readback failed")
 
 
 def result_keys(folder: Path) -> list[str]:
@@ -330,14 +334,18 @@ def publish_result(path: Path, value: dict, *, receiver_decision: dict | None = 
         if receiver_decision is not None:
             db.execute("BEGIN IMMEDIATE")
             _ensure_receiver_index(db)
-        written = db.execute("""
-            INSERT INTO results (request_id, result_key, body, sender_scope, recipient_scope, operation)
-            SELECT request_id, ?, ?, receiver_scope, sender_scope, operation FROM requests
-            WHERE request_id=?
-        """, (path.stem, _body(value), path.parent.name)).rowcount
+        written = _insert_result(db, path, value)
         if written and receiver_decision is not None:
             _record_receiver_settlement(db, path.parent.name, receiver_decision, settled="remaining_work" not in value)
-        return bool(written)
+        return written
+
+
+def _insert_result(db: sqlite3.Connection, path: Path, value: dict, *, consumed: dict | None = None) -> bool:
+    return bool(db.execute("""
+        INSERT INTO results (request_id, result_key, body, sender_scope, recipient_scope, operation, consumed)
+        SELECT request_id, ?, ?, receiver_scope, sender_scope, operation, ? FROM requests
+        WHERE request_id=?
+    """, (path.stem, _body(value), _body(consumed) if consumed is not None else None, path.parent.name)).rowcount)
 
 
 def _record_receiver_settlement(db: sqlite3.Connection, request_id: str, decision: dict, *, settled: bool) -> None:
