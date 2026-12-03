@@ -869,7 +869,11 @@ comparison can prompt the work opening and bound review to deliver one
 `next_probe_candidate` with its label, exact reference
 and sampled finding, value and evidence reference. This uses the best unique
 comparable observation among labeled candidates awaiting a full check in
-the same question. For a failure on another labeled candidate, the cue keeps
+the same question. When collecting comparison samples, keep the exact label
+and digest of a candidate already excluded by the settled check and sample
+the candidates still awaiting that check. The opening and review use the
+settled receipt to cite the exclusion and actual samples to rank the pending
+candidates. For a failure on another labeled candidate, the cue keeps
 the sample leader in `comparison_candidate_ref` and cites the failed candidate
 in `rejected_candidate`. When a current passing verification is available, use
 that evidence. A suggested next check remains within the existing scope and
@@ -915,7 +919,9 @@ Yardstick 提示用 `rejected_candidate` 给出这个候选和原证据引用。
 可选的 `work_yardstick_decision.candidate_labels` 将至多八个不同的可选标签绑定到确切的
 `sha256:` 候选引用。采样首选或同一比较中另一个有标签的候选完整核验超限后，工作首读和已绑定复盘可用
 `next_probe_candidate` 交付一个下一候选及其标签、确切引用、采样发现、数值和证据引用。
-候选从同一问题下待完整核验且有标签的可比采样中选取唯一最佳值。若超限的是另一个有标签的候选，
+候选从同一问题下待完整核验且有标签的可比采样中选取唯一最佳值。采集可比样本时，保留已被结算核验
+排除的候选标签和确切摘要，只测待核验候选。首读和复盘引用原失败回执，并按实际采样排序。
+若超限的是另一个有标签的候选，
 `comparison_candidate_ref` 仍指向采样首选，`rejected_candidate` 引用实际超限的候选。已有当前达标证据时先用
 该证据。建议的下一次核验受原作用域和预算约束，仍按原完整核验决定验收。
 阶段化复盘在排序分歧时将候选与 `work_yardstick_reversal` 一并交付，其他情况用

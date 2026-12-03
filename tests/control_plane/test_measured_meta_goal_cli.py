@@ -204,7 +204,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
         return "sha256:" + sha256(build_file(name).read_bytes()).hexdigest()
 
     def choice(turn, target, measured, previous=None, first_candidate="candidate:one", *,
-               reverse=True, sampled_values=None):
+               reverse=True, sampled_values=None, sample_first=True):
         proxy = {**measured, "evaluation_ref": "evaluator:screen"}
         candidates = [first_candidate, "candidate:two"]
         labels = {}
@@ -219,7 +219,8 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
             sampled = sampled_values
         rows = [{**p, "candidate_ref": candidate, "value": value, "evidence_ref": f"pair:{turn}"}
                 for p, scores in [(proxy, screened), (measured, sampled)]
-                for candidate, value in zip(candidates, scores, strict=True)]
+                for candidate, value in zip(candidates, scores, strict=True)
+                if sample_first or candidate != first_candidate]
         return work(turn, dict(measurements=rows, evidence_refs=[f"pair:{turn}"],
             work_yardstick_decision=dict(schema_version="work_yardstick_decision_v0", target=dict(
                 summary="Choose a build", scope="batch", acceptance_ref=target), authoritative=measured, proxy=proxy,
@@ -410,7 +411,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     cli("configure-goal", "--goal-id", g, "--execution-yardstick-enabled", "--execution-replan-after-turns", "6", "--execute")
     failed_build = prior["verification_result"]["candidate_ref"]
     finding = choice("fresh-comparison", entry["question_ref"], profile, previous, first_candidate=failed_build,
-                     sampled_values=(97, 83, 119))
+                     sampled_values=(97, 83, 119), sample_first=False)
     leader = build_ref("second-over-budget")
     next_probe = dict(candidate_ref=leader, label="second-build", finding_id=finding,
                       evidence_ref="pair:fresh-comparison", value=83)
@@ -424,6 +425,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     [cue] = graph["work_yardsticks"]
     assert cue["comparison_candidate_ref"] == leader and cue["rejected_candidate"] == excluded
     assert cue["next_probe_candidate"] == next_probe and "second-build" in read["next_probe_instruction"]
+    assert "candidate_labels" not in cue and "labeled_comparison_points" not in cue
     check_native_probe(capture, "retain-leader", read["sha256"], read["next_probe_instruction"])
     work("retain-leader", {"evidence_refs": ["check:eligible-opening"]})
 
@@ -437,3 +439,4 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     [expanded] = graph["work_yardsticks"]
     assert expanded["comparison_candidate_ref"] == leader and expanded["next_probe_candidate"] == next_probe
     assert expanded["rejected_candidate"] == excluded and "labeled_comparison_points" not in expanded
+    assert "candidate_labels" not in expanded

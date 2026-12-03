@@ -589,8 +589,8 @@ function nextYardstickProbe(
 function publicYardstickCues(cues: unknown[]): unknown[] {
   return cues.map(raw => {
     const cue = objectOrNull(raw);
-    if (!cue || !Object.hasOwn(cue, "labeled_comparison_points")) return raw;
-    const {labeled_comparison_points: _points, ...published} = cue;
+    if (!cue || (!Object.hasOwn(cue, "candidate_labels") && !Object.hasOwn(cue, "labeled_comparison_points"))) return raw;
+    const {candidate_labels: _labels, labeled_comparison_points: _points, ...published} = cue;
     return published;
   });
 }
@@ -612,7 +612,10 @@ function qualifyYardstickComparisons(
     if (!cue || cue.todo_id !== goal?.todo_id || typeof cue.comparison_candidate_ref !== "string"
         || !matchesQuestionYardstick(question, cue)) return raw;
     const rejectedLeader = rejected.find(({result}) => result.candidate_ref === cue.comparison_candidate_ref);
-    const labeled = Array.isArray(cue.labeled_comparison_points) ? cue.labeled_comparison_points : [];
+    // A complete failed check remains sufficient for an exact declared
+    // candidate. Sample points supply rank only for the pending probes.
+    const labels = cue.candidate_labels ?? cue.labeled_comparison_points;
+    const labeled = Array.isArray(labels) ? labels : [];
     const compared = new Set(labeled.map(point => objectOrNull(point)?.candidate_ref));
     const observed = rejectedLeader ?? rejected.find(({result}) => compared.has(result.candidate_ref));
     if (!observed) return raw;

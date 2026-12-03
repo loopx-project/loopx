@@ -315,6 +315,7 @@ def attach_work_context(payload: dict[str, Any], *, registry_path: Path,
             cues = graph.get("work_yardsticks") if isinstance(graph, dict) else None
             for cue in cues if isinstance(cues, list) else []:
                 if isinstance(cue, dict):
+                    cue.pop("candidate_labels", None)
                     cue.pop("labeled_comparison_points", None)
     if not projected["work_context"]["complete"]:
         channel["delivery_allowed"] = False
