@@ -626,6 +626,7 @@ test('retry a lost POST receipt with the same identity only for the restored dra
     if (url.endsWith('/sessions/original')) return json({ messages: [] });
     if (url.endsWith('/turns')) {
       submissions.push(JSON.parse(String(init.body)));
+      if (submissions.length === 2) return new Response(null, { status: 429 });
       if (loseReceipt) throw new TypeError('response lost after acceptance');
       return json({ turn_id: 'accepted', events_url: '/api/chat/sessions/original/turns/accepted/events' });
     }
@@ -653,14 +654,18 @@ test('retry a lost POST receipt with the same identity only for the restored dra
     loseReceipt = false;
     await submit();
     assert.deepEqual(submissions[1], submissions[0]);
+    // A rejection of the retry leaves the outcome of the first submission unknown.
+    assert.equal(renderer!.root.findByType('textarea').props.value, 'Check the draft');
+    await submit();
+    assert.deepEqual(submissions[2], submissions[0]);
     loseReceipt = true;
     await submit('Check the draft');
-    assert.notEqual(submissions[2]!.client_turn_id, submissions[1]!.client_turn_id);
-    await submit('Check the revision');
     assert.notEqual(submissions[3]!.client_turn_id, submissions[2]!.client_turn_id);
-    await open('scope-two');
     await submit('Check the revision');
     assert.notEqual(submissions[4]!.client_turn_id, submissions[3]!.client_turn_id);
+    await open('scope-two');
+    await submit('Check the revision');
+    assert.notEqual(submissions[5]!.client_turn_id, submissions[4]!.client_turn_id);
   } finally {
     await act(async () => renderer?.unmount());
     if (location) Object.defineProperty(globalThis, 'location', location);

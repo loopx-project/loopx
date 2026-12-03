@@ -49,9 +49,11 @@ from .chat_runtime import (
     ChatSessionConfigurationRejectedError,
 )
 from .chat_manager import (
-    MANAGER_AGENT_GOAL_ID, MANAGER_AGENT_OBJECTIVE, is_manager_channel,
+    MANAGER_AGENT_GOAL_ID, is_manager_channel,
+    is_private_global_manager_scope, manager_agent_objective,
     manager_capabilities_projection, manager_workspace,
 )
+from .control_plane.collaboration import conversation_scope
 from .chat.session_open import open_chat_session
 from .chat.ssh_source_api import SshSourceRequestMixin
 from .chat_store import TERMINAL_EVENT_BY_TURN_STATE, TERMINAL_EVENT_KINDS, ChatSessionStore
@@ -60,7 +62,7 @@ from .extensions.lark.private_conversation_api import PrivateConversationRequest
 from .extensions.lark.conversation_identity import observe_lark_conversation_identity
 from .extensions.lark.private_conversations import (LarkPrivateConversations, PrivateUnsupportedMediaHistory,
     project_private_reply_history)
-from .chat_loopx_mode import DelegationWakeService, handle_loopx_request
+from .chat.loopx_mode import DelegationWakeService, handle_loopx_request
 from .capabilities.manager_context.roundtrip import (
     ReturnService,
     parse_chat_history_selection,
@@ -439,8 +441,20 @@ class ChatRequestHandler(
         if session.get("project_context") is not None:
             return self.server.runtime_controller.project_contexts.session_context(session)
         if is_manager_channel(session.get("channel_id")):
-            return {"project": manager_workspace(self.server.chat_store.root, str(session["channel_id"])),
-                    "objective": MANAGER_AGENT_OBJECTIVE, "title": "LoopX global manager"}
+            channel_id = str(session["channel_id"])
+            raw_steward_ctx = session.get("steward_context")
+            steward_ctx = raw_steward_ctx if isinstance(raw_steward_ctx, dict) else None
+            private_global = is_private_global_manager_scope(conversation_scope(session))
+            return {
+                "project": manager_workspace(
+                    self.server.chat_store.root,
+                    channel_id,
+                    steward_context=steward_ctx,
+                    private_global_scope=private_global,
+                ),
+                "objective": manager_agent_objective(private_global_scope=private_global),
+                "title": "LoopX global manager",
+            }
         registry, goal = self._registry_and_goal(str(session["goal_id"]))
         return _goal_public_context(registry, goal)
 
@@ -876,12 +890,19 @@ class ChatRequestHandler(
         cursor = str(last_event_id or "0")
         heartbeat_at = time.monotonic()
         turn = initial_turn
+        recovered_terminal = initial_turn.get("status") in TERMINAL_EVENT_BY_TURN_STATE
         try:
             while True:
                 terminal_kind = TERMINAL_EVENT_BY_TURN_STATE.get(turn.get("status"))
                 events = self.server.chat_store.events_after(
                     session_id, turn_id, cursor, terminal_kind=terminal_kind, awaiting_terminal=awaiting_terminal,
                 )
+                if terminal_kind and not events and not recovered_terminal:
+                    recovered_terminal = True
+                    self.server.runtime_controller.recover_exited_turn(session_id, turn_id)
+                    events = self.server.chat_store.events_after(
+                        session_id, turn_id, cursor, terminal_kind=terminal_kind, awaiting_terminal=awaiting_terminal,
+                    )
                 for event in events:
                     cursor = str(event["event_id"])
                     event = public_activity_event(event)
@@ -1225,7 +1246,7 @@ class ChatRequestHandler(
     def _action_list(self) -> None:
         query = parse_qs(urlparse(self.path).query)
         try:
-            proposals = self.server.action_store.list(
+            proposals = self.server.action_service.list_proposals(
                 goal_id=_query_text(query, "goal_id", limit=200),
                 context_kind=_query_text(query, "context_kind", limit=200),
                 status=_query_text(query, "status", limit=80),
@@ -1245,11 +1266,11 @@ class ChatRequestHandler(
         if self._read_json():
             raise ValueError(f"action {action_name} request must be empty")
 
-    def _mark_action_failed(self, proposal_id: str, error_code: str, message: str) -> None:
+    def _mark_action_failed(self, proposal_id: str, error_code: str, message: str) -> dict[str, object] | None:
         try:
-            self.server.action_store.mark_failed(proposal_id, error_code=error_code, message=message)
-        except (ActionConflictError, KeyError, ValueError):
-            pass
+            return self.server.action_store.mark_failed(proposal_id, error_code=error_code, message=message)
+        except (ActionConflictError, KeyError, ValueError, OSError):
+            return None
 
     def _run_action_mutation(
         self,
@@ -1336,16 +1357,18 @@ class ChatRequestHandler(
             self._send_error(str(exc), status=400, error_code="invalid_action_apply")
             return
         except Exception:
-            self._mark_action_failed(
-                proposal_id,
-                "canonical_action_failed",
-                "Canonical LoopX service did not complete the transition.",
-            )
-            self._send_error(
-                "Typed action could not be applied through its canonical LoopX service.",
-                status=424,
-                error_code="canonical_action_failed",
-            )
+            proposal = self._mark_action_failed(proposal_id, "canonical_action_failed",
+                "Canonical LoopX service did not complete the transition.")
+            payload: dict[str, object] = {
+                "ok": False,
+                "error": "Typed action could not be applied through its canonical LoopX service.",
+                "error_code": "canonical_action_failed",
+            }
+            if proposal and proposal.get("action_kind") in {"todo.create", "monitor.create"}:
+                # Present the original confirmation's durable facts, including
+                # when the first write succeeded and this acknowledgement failed.
+                payload["proposal"] = proposal
+            self._send_json(payload, status=424)
             return
         proposal = result["proposal"]
         if proposal.get("status") == "stale":
