@@ -4,13 +4,17 @@
     "composite": true,
     "declaration": true,
     "declarationMap": false,
-    "declarationDir": "./lib/types",
+    "declarationDir": "./build-temp/types",
     "outDir": "./build-temp/host",
-    "rootDir": "./src",
+    "rootDir": "../..",
     "sourceMap": false,
     "tsBuildInfoFile": "./build-temp/host.tsbuildinfo",
     "types": ["node"]
   },
-  "include": ["src/**/*.ts"],
+  "include": [
+    "src/**/*.ts",
+    "../../loopx/control_plane/turn_driver/semantic_unit_fold_core.ts",
+    "../../loopx/control_plane/turn_driver/semantic_unit_obs_safety.ts"
+  ],
   "exclude": ["src/client/**/*", "tests"]
 }

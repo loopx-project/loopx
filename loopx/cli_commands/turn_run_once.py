@@ -14,8 +14,8 @@ from ..capabilities.explore.composition_frontier import (
 )
 from ..capabilities.turn_context import configured_post_settlement
 from ..cli_rollout import append_cli_rollout_event
+from ..hosts.capabilities import builtin_native_session_file
 from ..control_plane.agents.workspace_guard import capture_delivery_workspace
-from ..control_plane.effect_program import SettlementBindingKind
 from ..control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
     FirstPartyHostRuntimeRejected,
@@ -792,14 +792,7 @@ def execute_turn_run_once(
 
         host_runner: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None
         session_binding_resolver = None
-        native_dsh_dispatch = (
-            args.host == "dsh"
-            and not getattr(args, "dsh_operation_module", None)
-            and not getattr(args, "dsh_runner", None)
-            and settlement_identity.binding_kind in (
-                SettlementBindingKind.TODO, SettlementBindingKind.AUTONOMOUS_REPLAN,
-            )
-        )
+        dispatch_operation: str | None = None
 
         def current_launch_decision(current_registry: Path) -> Mapping[str, Any]:
             nonlocal prior_launch_decision
@@ -813,9 +806,9 @@ def execute_turn_run_once(
                 scheduler_execution_context=payload.get("scheduler_execution_context") or {},
                 operator_inbox_urgency_projector=operator_inbox_urgency_projector,
                 turn_start_hook_dispatch=turn_start_hook_dispatch, goal_ref=goal_ref,
-                fresh_dispatch=native_dsh_dispatch,
+                fresh_dispatch=dispatch_operation is not None,
             )
-            if native_dsh_dispatch:
+            if dispatch_operation is not None:
                 current = launch["current"]
                 recovery = current.get("unsettled_host_turn_recovery")
                 if (current.get("effective_action") == EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY.value
@@ -844,8 +837,57 @@ def execute_turn_run_once(
                 goal_ref=goal_ref,
                 task_lease_proof=task_lease_proof,
                 task_lease_epoch=task_lease_epoch,
+                selected_todo_at_admission=decision.get("selected_todo") if decision is not None else None,
                 host_dispatch_turn_key=host_dispatch_turn_key,
             )
+
+        from ..capabilities.context_strategy import (
+            record_candidate_session_binding_for_epoch_reset,
+            resolve_context_strategy_config,
+            restore_session_binding_on_unsettled_epoch_reset,
+        )
+
+        strategy_config = resolve_context_strategy_config(
+            cli_mode=getattr(args, "context_strategy_mode", None),
+            cli_json=getattr(args, "context_strategy_json", None),
+            registry_path=registry_path,
+            goal_id=args.goal_id,
+            decision=decision if isinstance(decision, Mapping) else None,
+        )
+        planned_session_info = payload.get("session") if isinstance(payload.get("session"), Mapping) else {}
+        planned_context_policy = (
+            planned_session_info.get("context_policy")
+            if isinstance(planned_session_info.get("context_policy"), Mapping)
+            else {}
+        )
+        planned_binding_scope = str(
+            planned_context_policy.get("binding_scope") or getattr(args, "session_scope", "agent")
+        )
+        planned_turn_key = str(transaction.get("turn_key") or "") or None
+        on_candidate_session_stored: Callable[[dict[str, Any]], None] | None = None
+        if args.execute and strategy_config.get("mode") == "auto":
+            def _record_candidate_doc(written_doc: dict[str, Any]) -> None:
+                record_candidate_session_binding_for_epoch_reset(
+                    runtime_root=runtime_root,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                    session_scope=planned_binding_scope,
+                    candidate_document=written_doc,
+                    candidate_turn_key=planned_turn_key,
+                )
+
+            on_candidate_session_stored = _record_candidate_doc
+
+        observed_host_usage: Mapping[str, Any] | None = None
+
+        def observe_usage(measurement: Mapping[str, Any]) -> None:
+            nonlocal observed_host_usage
+            observed_host_usage = measurement
+
+        observe_codex_usage = args.host == "codex-cli" and not getattr(args, "codex_operation_tools", False)
+
+        def read_host_usage() -> Mapping[str, Any] | None:
+            return observed_host_usage
 
         if args.host == "codex-app-server":
             native_admission = (goal_admission or FirstPartyHostGoalAdmission.for_plan(
@@ -865,6 +907,8 @@ def execute_turn_run_once(
                 goal_admission=goal_admission,
                 current_launch_decision=current_launch_decision,
                 run_codex_cli_host=run_codex_cli_host,
+                on_session_stored=on_candidate_session_stored,
+                on_usage_observed=observe_usage if observe_codex_usage else None,
             )
 
             def resolve_built_in_session_binding(
@@ -881,6 +925,10 @@ def execute_turn_run_once(
 
             session_binding_resolver = resolve_built_in_session_binding
         elif args.host == "dsh":
+            from .turn_dsh_host import native_dispatch_operation
+
+            dispatch_operation = native_dispatch_operation(args, settlement_identity.binding_kind)
+            native_dsh_dispatch = dispatch_operation is not None
             dsh_operation = bool(getattr(args, "dsh_operation_module", None))
             if dsh_operation:
                 host_runner = getattr(_sys.modules[__name__], "build_dsh_operation_host_runner")(
@@ -890,20 +938,6 @@ def execute_turn_run_once(
                 )
 
             else:
-                if (
-                    args.execute
-                    and getattr(args, "resume_turn_key", None)
-                    and not getattr(args, "dsh_runner", None)
-                ):
-                    from ..control_plane.turn_driver.journal_store import turn_journal_path
-                    from ..hosts.dsh.context_pages import reclaim_abandoned_context_pages
-
-                    # An interrupted Turn can have used pages even if recovery
-                    # has no paging flag and stops before calling the Host.
-                    journal = turn_journal_path(
-                        runtime_root, goal_id=args.goal_id, turn_key=args.resume_turn_key,
-                    )
-                    reclaim_abandoned_context_pages(journal.parent / "decisions")
                 host_runner = getattr(_sys.modules[__name__], "build_dsh_host_runner")(
                     args, workspace=project, environ=operator_environ,
                     runtime_root=runtime_root, goal_admission=goal_admission,
@@ -911,6 +945,7 @@ def execute_turn_run_once(
                         bind_heartbeat_settlement_receipt,
                         host_dispatch_turn_key=transaction["turn_key"],
                     ) if native_dsh_dispatch else None),
+                    on_session_stored=on_candidate_session_stored,
                 )
             if dsh_operation or (not getattr(args, "dsh_runner", None)
                                  and (payload.get("session") or {}).get("action") == "resume"):
@@ -919,7 +954,7 @@ def execute_turn_run_once(
                     return codex_cli_session_binding(
                         runtime_root, goal_admission=goal_admission, host="dsh",
                         session_scope=session_scope,
-                        ordinary_dsh=not dsh_operation,
+                        session_file=builtin_native_session_file(args.host, managed_operation=dsh_operation),
                         **({"work_contract": payload["work_contract"]} if "work_contract" in payload
                            else {"turn_envelope": envelope}),
                     )
@@ -976,7 +1011,7 @@ def execute_turn_run_once(
         )
 
         def admit_managed_start(identity: Mapping[str, Any]) -> dict[str, Any]:
-            if native_dsh_dispatch and not getattr(args, "resume_turn_key", None):
+            if dispatch_operation is not None and not getattr(args, "resume_turn_key", None):
                 # The plan can predate another Turn's dispatch. Recheck inside
                 # the executing lane before reserving cadence or binding work.
                 admission = goal_admission or FirstPartyHostGoalAdmission.for_plan(
@@ -984,7 +1019,7 @@ def execute_turn_run_once(
                     agent_id=args.agent_id,
                 )
                 with admission.with_launch_decision(current_launch_decision).launch_lifetime(
-                    operation="dsh_turn_launch",
+                    operation=dispatch_operation,
                 ):
                     pass
             return managed_cadence.admit(identity)
@@ -1012,6 +1047,7 @@ def execute_turn_run_once(
             host_argv=raw_argv,
             host_adapter_request_schema=getattr(args, "host_adapter_request_schema", None),
             host_runner=host_runner,
+            host_usage_readback=read_host_usage if observe_codex_usage else None,
             session_binding_resolver=session_binding_resolver,
             project=project,
             runtime_root=runtime_root,
@@ -1036,6 +1072,7 @@ def execute_turn_run_once(
             scheduler=scheduler if args.execute else None,
             post_settlement=(configured_post_settlement(
                 payload, registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id,
+                runtime_root=runtime_root, project=project, context_strategy_config=strategy_config,
             ) if args.execute else None),
             admit_start=admit_managed_start if args.execute else None,
             confirm_start=managed_cadence.confirm if args.execute else None,
@@ -1049,6 +1086,16 @@ def execute_turn_run_once(
             semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
             **({"host_input_renderer": None} if unmeasurable_host_input else {}),
         )
+        if args.execute and strategy_config.get("mode") == "auto":
+            restore_session_binding_on_unsettled_epoch_reset(
+                runtime_root=runtime_root,
+                goal_id=args.goal_id,
+                agent_id=args.agent_id,
+                session_scope=planned_binding_scope,
+                strategy_config=strategy_config,
+                turn_result=result,
+                candidate_turn_key=planned_turn_key,
+            )
         if args.execute:
             if result.get("status") == "committed":
                 publish_settled_replan_successor(

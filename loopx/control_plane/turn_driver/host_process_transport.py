@@ -342,6 +342,8 @@ def run_host_process(
     launch_deadline = time.monotonic() + launch_budget if launch_guard is not None else None
     launch_arguments = (["--guarded-launch", str((time.time() + launch_budget) * 1000)]
                         if launch_guard is not None else [])
+    from ...extensions.process_runtime import no_console_creationflags
+
     with ExitStack() as containment:
         windows_job = None
         if sys.platform == "win32":
@@ -364,6 +366,7 @@ def run_host_process(
             errors="strict",
             start_new_session=True,
             env=bridge_environment,
+            creationflags=no_console_creationflags(),
         )
         assert proc.stdin is not None and proc.stdout is not None
         result: dict[str, Any] | None = None
@@ -559,11 +562,7 @@ def _bridge_record_scope(
 
 def serialize_generic_cli_host_input(request: Mapping[str, Any]) -> str:
     """Serialize the exact JSON payload delivered on stdin to a generic-cli host."""
-    from ..quota.turn_envelope import captured_turn_host_input
-
-    host_input: Mapping[str, Any] = (
-        captured_turn_host_input(request) if "work_contract" in request else request
-    )
+    host_input = request
     if isinstance(host_input.get("epoch_prefetch"), Mapping):
         from .epoch_prefetch import strip_internal_epoch_prefetch_audit_fields
 
