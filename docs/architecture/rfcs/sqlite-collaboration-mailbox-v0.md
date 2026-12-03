@@ -67,6 +67,12 @@ entry and receipts after rechecking the current Goal and Agent. Use cursors to
 discover pending work. A known request can be read after an MCP restart even
 when it falls beyond the first page.
 
+In a local installed build with 120 pending SQLite requests, selecting the
+last request took one MCP call, with a 21.2 ms median across five warm reads.
+Reaching that same request through ordinary pagination took six calls and a
+276.6 ms median over five interleaved runs. The receiver recovered its original
+adoption after restarting the MCP process. A different Agent was denied that read.
+
 ### Requester Inbox at 100,000 results
 
 A local rehearsal used the same 100,000 results and 99,900 terminal consumption receipts across File and SQLite. The 100 pending results followed the history in operation order. Both layouts retained the original routing and compatibility records. The ordinary requester Inbox on File reached its response deadline on three independent CLI reads. No File latency percentile was available. On SQLite, six warm CLI reads completed at 1.72/3.25 s p50/p95. Five pages returned all 100 expected result identities in order.

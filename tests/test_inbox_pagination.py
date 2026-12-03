@@ -4,14 +4,17 @@ import asyncio
 from datetime import datetime, timezone
 import hashlib
 import json
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 
 import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from loopx.control_plane.collaboration.inbox import acknowledge
+from loopx.control_plane.collaboration.peer_mailbox import DATABASE
 from loopx.control_plane.collaboration.peers import read_inbox, request
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
 from loopx.control_plane.goals.activation import GoalActivationState, build_goal_activation
@@ -66,6 +69,38 @@ def read_ids(root):
 
 def ids(page):
     return [row["request_id"] for row in page["items"]]
+
+
+def export_legacy_inbox(root, count):
+    from scripts.convert_peer_mailbox import convert
+
+    inbox_root = root / ".local/manager-context"
+    original = inbox_root.with_name("sqlite-mailbox")
+    inbox_root.rename(original)
+    assert convert(original, inbox_root, "file") == (count, 0)
+
+
+@pytest.fixture(params=["file", "sqlite"])
+def inbox_storage(inbox, request):
+    root, registry, seed, _ = inbox
+    storage = request.param
+
+    def seed_storage(count):
+        expected = seed(count)
+        if storage == "file":
+            export_legacy_inbox(root, count=len(expected))
+        return expected
+
+    return root, registry, seed_storage, storage
+
+
+def damage_request_body(root, entry, storage, body):
+    if storage == "file":
+        entry.write_text(body)
+    else:
+        database = root / ".local/manager-context" / DATABASE
+        with closing(sqlite3.connect(database)) as db, db:
+            assert db.execute("UPDATE requests SET body=? WHERE request_id=?", (body, entry.stem)).rowcount == 1
 
 
 def test_cli_recovers_later_context_without_concluding_deferred_requests(inbox):
@@ -183,6 +218,7 @@ def test_cli_rejects_wrong_scope_and_malformed_cursors_before_receipts(inbox):
 def test_new_arrivals_before_cursor_are_found_by_fresh_scan(inbox):
     root, registry, seed, _ = inbox
     expected = seed(45)
+    export_legacy_inbox(root, count=len(expected))
     entry = next((root / ".local/manager-context/entries").glob(f"*/{expected[0]}.json"))
     original = entry.read_bytes()
     entry.unlink()
@@ -194,11 +230,11 @@ def test_new_arrivals_before_cursor_are_found_by_fresh_scan(inbox):
     assert expected[0] in ids(cli(root, registry))
 
 
-def test_receipt_batch_lookahead_cannot_make_a_later_page_block_the_current_page(inbox):
-    root, registry, seed, _ = inbox
+def test_receipt_batch_lookahead_cannot_make_a_later_page_block_the_current_page(inbox_storage):
+    root, registry, seed, storage = inbox_storage
     expected = seed(45)
     entry = next((root / ".local/manager-context/entries").glob(f"*/{expected[25]}.json"))
-    entry.write_text("{damaged")
+    damage_request_body(root, entry, storage, "{damaged")
     first = cli(root, registry)
     assert ids(first) == expected[:20] and first["has_more"]
     assert not cli(root, registry, "read", "--cursor", first["next_cursor"], ok=False)["ok"]
@@ -206,8 +242,8 @@ def test_receipt_batch_lookahead_cannot_make_a_later_page_block_the_current_page
 
 
 @pytest.mark.parametrize("damage", ["directory", "identity", "schema"])
-def test_unreadable_or_conflicting_entries_fail_without_read_receipts(inbox, damage):
-    root, registry, seed, _ = inbox
+def test_unreadable_or_conflicting_entries_fail_without_read_receipts(inbox_storage, damage):
+    root, registry, seed, storage = inbox_storage
     expected = seed(1)
     entry = next((root / ".local/manager-context/entries").glob(f"*/{expected[0]}.json"))
     if damage == "directory":
@@ -218,13 +254,14 @@ def test_unreadable_or_conflicting_entries_fail_without_read_receipts(inbox, dam
     else:
         row = json.loads(entry.read_text())
         row["request_id" if damage == "identity" else "schema_version"] = "invalid"
-        entry.write_text(json.dumps(row))
+        damage_request_body(root, entry, storage, json.dumps(row))
     assert not cli(root, registry, ok=False)["ok"]
     assert read_ids(root) == set()
 
 
-def test_mcp_continuation_survives_restart_and_rechecks_registration(inbox):
-    root, registry, seed, brief = inbox
+def test_mcp_continuation_survives_restart_and_rechecks_registration(inbox, inbox_storage):
+    root, registry, seed, _ = inbox_storage
+    _, _, _, brief = inbox
     expected = seed(45)
     params = StdioServerParameters(command=sys.executable, args=[
         "-m", "loopx.collaboration_mcp", "--runtime-root", str(root),
