@@ -214,6 +214,12 @@ class ChatIngressStore:
         return FileChatDiscovery()
 
     @cached_property
+    def _strict_terminal_turn_discovery(self) -> FileChatDiscovery:
+        # Strict validation reads cannot reuse header-probed observations; isolate
+        # them in a dedicated observer while keeping warm reuse across strict passes.
+        return FileChatDiscovery()
+
+    @cached_property
     def _client_turn_hints_lock(self) -> Lock:
         return Lock()
 
@@ -326,7 +332,8 @@ class ChatIngressStore:
             fresh[path] = payload
             return payload
 
-        for path, observation, _ in self._terminal_turn_discovery.rows_with_fingerprints(
+        discovery = self._terminal_turn_discovery if allow_header_probe else self._strict_terminal_turn_discovery
+        for path, observation, _ in discovery.rows_with_fingerprints(
             turns_dir, paths, read=read_current, project=terminal,
             known_fingerprints=known_fingerprints, copy_cached=False,
         ):

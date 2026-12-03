@@ -421,3 +421,31 @@ def test_file_discovery_early_break_and_scalar_dict_isolation(tmp_path):
     assert reads == []
     assert second_pass[0][1]["id"] == "1"
     assert second_pass[1][1]["id"] == "2"
+
+
+def test_strict_queue_does_not_reuse_header_probed_cache_for_corrupted_large_turn(original_store):
+    store, sid = original_store
+    t1 = store.accept_managed_turn(sid, client_turn_id="corrupt-large-turn", message="Hello").turn
+    tid = t1["turn_id"]
+    turn_path = store._turn_path(sid, tid)
+    payload = json.loads(turn_path.read_text(encoding="utf-8"))
+    payload["status"] = "completed"
+    payload["attachments"] = [{"name": "big.txt", "data": "x" * 6000}]
+    raw = json.dumps(payload)
+    # Replace clean middle substring (well past the 1KB prefix) with unescaped quotes so JSON parsing fails
+    # while keeping leading header and trailing '}' intact for the header probe.
+    mid = len(raw) // 2
+    corrupt = raw[:mid] + '", "bad": ]]]' + raw[mid + 12 :]
+    assert len(corrupt.encode("utf-8")) > 4096 and corrupt.rstrip().endswith("}")
+    turn_path.write_text(corrupt, encoding="utf-8")
+
+    # Cold strict read fails on invalid JSON body.
+    with pytest.raises(OSError, match="Queued Turn state is unreadable"):
+        store.queued_turns(sid, strict=True)
+
+    # Non-strict client lookup uses header probe without failing, populating _terminal_turn_discovery.
+    assert store.turn_for_client(sid, "missing-client") is None
+
+    # Subsequent strict read MUST still reject the corrupted middle body (isolated cache).
+    with pytest.raises(OSError, match="Queued Turn state is unreadable"):
+        store.queued_turns(sid, strict=True)
