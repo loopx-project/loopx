@@ -1,41 +1,41 @@
 # LoopX Global Commander Horizon (`horizon`)
 
-Canonical generational rubric (`loopx_commander_horizon_v0`), invariant 8-domain / 41-battleline ruler, anti-bloat scoring caps, and `open_protocol_core` boundaries.
+Canonical generational rubric (`loopx_commander_horizon_v0` / `rubric_v1`, effective from `v2.5.0`; frozen `rubric_v0` archived at [`archive/rubrics/rubric_v0.json`](archive/rubrics/rubric_v0.json)), invariant 8-domain / 41-battleline ruler, anti-bloat scoring caps, and `open_protocol_core` boundaries.
 
 ## Dual-Scale Measurement Model (`a`-Scale vs `b`-Scale)
 
-- **`a`-Scale (Global Cross-Generation Commander Scale, 41 battlelines)**: Constant denominator and weights across `v0.1.3 -> v4.0.0`. Every historical and future release is graded on the same 0-100 scale so architectural breakthroughs (`1.4 -> 2.0`), incremental tightening (`2.3 -> 2.4`), and cross-generation targets (`3.0 = 76.1`, `4.0 = 90.8`) remain strictly comparable.
-- **`b`-Scale (Intra-Generation Core Readiness Scale)**: Restricts each domain average to battlelines whose `target_generation_major <= generation_major` (`30` `2.x_core` battlelines in `2.x`; `36` lines in `3.x`; `41` lines in `4.x`), measuring whether the current generation finishes what it promises before paying tax on future-generation ceilings.
+- **`a`-Scale (Global Cross-Generation Commander Scale, 41 battlelines)**: Constant 41-battleline denominator across `v0.1.3 -> v4.0.0`. Historical `<= v2.4.x` releases validate against frozen [`rubric_v0`](archive/rubrics/rubric_v0.json) (`16/16/15/14/12/10/10/7%`), while `v2.5.0+` releases validate against `rubric_v1` (`16/16/15/14/10/12/10/7%`) so architectural breakthroughs (`1.4 -> 2.0`), subtraction tightening (`2.4 -> 2.5`), and cross-generation targets (`3.0 = 76.1`, `4.0 = 90.7`) remain auditable without rewriting historical tags.
+- **`b`-Scale (Intra-Generation Core Readiness Scale)**: Restricts each domain average to battlelines whose `target_generation_major <= generation_major` (`31` `2.x_core` battlelines in `2.x` under `rubric_v1` after promoting `2.5` from `3.x_horizon`; `36` lines in `3.x`; `41` lines in `4.x`), measuring whether the current generation finishes what it promises before paying tax on future-generation ceilings.
 
 ## Scoring Dimensions & Anti-Bloat Caps (4 x 25 = 100)
 
-| Dim | Focus | Hard Anti-Bloat Cap |
+| Dim | Focus | Hard Anti-Bloat Cap (`rubric_v1`) |
 |---|---|---|
-| **A** (0-25) | Architecture, typed state kernel & formal soundness | Grounded in single-owner contract & failure-mode closure |
-| **B** (0-25) | Engineering determinism, verification & anti-tamper gates | Audited against real source/test gates and non-mocked paths |
-| **C** (0-25) | Paired causality, external benchmark uplift & complete-cost ROI | **Max 15/25** when `paired_public_evidence == false` |
-| **D** (0-25) | Default-on product usability, ergonomics & ecosystem adoption | **Max 12/25** when `default_off == true` |
+| **A** (0-25) | Architecture, typed state kernel & formal soundness | Grounded in single-owner contract, subtraction hygiene & failure-mode closure |
+| **B** (0-25) | Engineering determinism, VerifyTree gates & anti-tamper isolation | **Max 16/25** when `dual_stack_or_ci_over_budget == true` (unretired Python/TS dual stacks or `>8m` PR / `>40m` Nightly CI) |
+| **C** (0-25) | Paired causality, external benchmark uplift & complete-cost ROI | **Max 15/25** when `paired_public_evidence == false`; **Max 12/25** when `kv_cache_or_control_tax_regression == true` (`>5%` tax or prefix cache churn) |
+| **D** (0-25) | Default-on product usability, ergonomics & ecosystem adoption | **Max 12/25** when `default_off == true` (including unretired legacy product stacks) |
 
-## 8 Strategic Domains & 41 Battlelines (`16/16/15/14/12/10/10/7%`)
+## 8 Strategic Domains & 41 Battlelines (`16/16/15/14/10/12/10/7%`)
 
-| Domain | Weight | `2.x_core` Lines | `3.x` / `4.x` Horizon Lines | `v2.4.0` (`a`) | `v3.0` Target (`a`) | `v4.0` Target (`a`) |
+| Domain | Weight (`v0 -> v1`) | `2.x_core` Lines | `3.x` / `4.x` Horizon Lines | `v2.4.0` (`a`, `v0`) | `v3.0` Target (`a`) | `v4.0` Target (`a`) |
 |---|---:|---:|---:|---:|---:|---:|
 | **D1** Typed State Kernel, Authority Stores & Formal Recovery | 16% | 4 | 2 | 54.7 | 76.0 | 91.0 |
-| **D2** Prefix-Preserving Context, Compaction & Stride Control | 16% | 4 | 2 | 51.8 | 75.0 | 90.0 |
+| **D2** Prefix-Preserving Context, Compaction & Stride Control | 16% | 5 | 1 | 51.8 | 75.0 | 90.0 |
 | **D3** Non-Scalar Yardstick Calibration, Out-of-Tree Verifier & Domain RSI | 15% | 3 | 2 | 49.4 | 74.0 | 90.0 |
 | **D4** Multi-Agent Collaboration, Steward Handoff & Fleet Scale | 14% | 4 | 2 | 50.7 | 75.0 | 91.0 |
-| **D5** Runtime/Model/Sandbox Neutrality & L1-L4 Adoption Connectors | 12% | 4 | 1 | 63.2 | 79.0 | 92.0 |
-| **D6** Omnichannel Human-Agent Workbench (Desktop, Web, Lark) | 10% | 6 | 0 | 61.0 | 78.0 | 90.0 |
+| **D5** Runtime/Model/Sandbox Neutrality & L1-L4 Adoption Connectors | 12% -> **10%** | 4 | 1 | 63.2 | 79.0 | 92.0 |
+| **D6** Omnichannel Human-Agent Workbench (Desktop, Web, Lark) | 10% -> **12%** | 6 | 0 | 61.0 | 78.0 | 90.0 |
 | **D7** Long-Horizon Public Benchmarks, Causal Uplift & Statistical Inference | 10% | 2 | 1 | 47.0 | 76.0 | 91.0 |
 | **D8** Open-Source Governance, Protected Domain Packs & Commercial Ecosystem | 7% | 3 | 1 | 66.2 | 78.0 | 92.0 |
-| **Total `a`-Scale** | **100%** | **30** | **11** | **54.6** | **76.1** | **90.8** |
+| **Total `a`-Scale** | **100%** | **31** | **10** | **54.6** | **76.1** | **90.7** |
 
 ## Full 41-Battleline Matrix & `open_protocol_core` Public Criteria
 
-| ID | Domain | Tier | License Scope | Battleline | `v2.4.0` | `v3.0` | `v4.0` |
+| ID | Domain | Tier (`rubric_v1`) | License Scope | Battleline | `v2.4.0` (`v0`) | `v3.0` | `v4.0` |
 |---|---|---|---|---|---:|---:|---:|
 | `1.1` | D1 | `2.x_core` | `apache_2_0_in_repo` | Single-owner AuthorityStore, conditional CAS, hard lease & generation fencing (File/SQLite) | 75.0 | 86.0 | 95.0 |
-| `1.2` | D1 | `2.x_core` | `apache_2_0_in_repo` | Effect-program Turn kernel (EffectTurn), quota_settlement_plan_v2 & once-only idempotent settlement | 72.0 | 86.0 | 95.0 |
+| `1.2` | D1 | `2.x_core` | `apache_2_0_in_repo` | Effect-program Turn kernel (EffectTurn), once-only idempotent settlement & hard Token/USD/wall-clock budget circuit-breakers | 72.0 | 86.0 | 95.0 |
 | `1.3` | D1 | `2.x_core` | `apache_2_0_in_repo` | Canonical storage backup, authority-archive upgrade & controlled Goal reactivation (M1-M3) | 62.0 | 80.0 | 92.0 |
 | `1.4` | D1 | `2.x_core` | `apache_2_0_in_repo` | Low-ceremony lease & write-scope ergonomics (wildcard collapse & zero-tax routine updates) | 50.0 | 80.0 | 92.0 |
 | `1.5` | D1 | `3.x_horizon` | `open_protocol_core` | Outbound RemoteAuthority wire protocol, openPostgresqlStore SPI & lossless portable export | 47.0 | 78.0 | 90.0 |
@@ -44,7 +44,7 @@ Canonical generational rubric (`loopx_commander_horizon_v0`), invariant 8-domain
 | `2.2` | D2 | `2.x_core` | `apache_2_0_in_repo` | Progressive JSON-pointer context-read & strict model-facing CLI output budgets | 73.0 | 84.0 | 94.0 |
 | `2.3` | D2 | `2.x_core` | `apache_2_0_in_repo` | Unified C1 TurnEnvelope default cutover (<5% control tax) & legacy quota_packet retirement (C9) | 47.0 | 78.0 | 92.0 |
 | `2.4` | D2 | `2.x_core` | `apache_2_0_in_repo` | Event-triggered Stride & evidence-conditioned replan governance | 57.0 | 76.0 | 90.0 |
-| `2.5` | D2 | `3.x_horizon` | `apache_2_0_in_repo` | Decision-preserving compaction (FoldToReceipt / EpochReset) under native host compression | 42.0 | 76.0 | 88.0 |
+| `2.5` | D2 | `2.x_core` | `apache_2_0_in_repo` | VerifyTree-gated semantic compaction (KeepRaw -> FoldToReceipt -> EpochReset / Stage-then-Swap) preserving parent KV-cache | 42.0 | 76.0 | 88.0 |
 | `2.6` | D2 | `4.x_north_star` | `apache_2_0_in_repo` | Recoverable history working sets & multiscale predictive control state (T09) | 25.0 | 54.0 | 82.0 |
 | `3.1` | D3 | `2.x_core` | `apache_2_0_in_repo` | Non-scalar Target/Yardstick/Stride co-decision & proxy-vs-native reversal detection | 59.0 | 80.0 | 92.0 |
 | `3.2` | D3 | `2.x_core` | `apache_2_0_in_repo` | Out-of-tree deterministic Merge, Visual & Benchmark verifier isolation (anti-reward-hacking) | 72.0 | 86.0 | 96.0 |
@@ -58,21 +58,21 @@ Canonical generational rubric (`loopx_commander_horizon_v0`), invariant 8-domain
 | `4.5` | D4 | `3.x_horizon` | `open_protocol_core` | Cross-host task division, shared budget fencing & returning-worker lease protocol (G3/R6) | 36.0 | 72.0 | 89.0 |
 | `4.6` | D4 | `4.x_north_star` | `open_protocol_core` | 10-to-100+ Agent cohort convergence, bounded projections & fairness/anti-loop contract (G4/R7) | 23.0 | 54.0 | 86.0 |
 | `5.1` | D5 | `2.x_core` | `apache_2_0_in_repo` | Neutral CLI/ACP host adapters (Codex App/CLI, Antigravity, Claude Code, OpenCode, ZCode, Pi) | 76.0 | 88.0 | 96.0 |
-| `5.2` | D5 | `2.x_core` | `apache_2_0_in_repo` | dsh-loopx-plugin admission, PreStepDecision hook & version-fenced registry integration | 72.0 | 84.0 | 93.0 |
+| `5.2` | D5 | `2.x_core` | `apache_2_0_in_repo` | Three-tier HostHarnessCapabilities neutral coordination & unified ACP/OAR driver (retiring host-specific scraping & duplicate polling) | 72.0 | 84.0 | 93.0 |
 | `5.3` | D5 | `2.x_core` | `apache_2_0_in_repo` | Bidirectional executor failover (codex <-> antigravity), endpoint profiles & capacity aliases | 70.0 | 84.0 | 93.0 |
 | `5.4` | D5 | `2.x_core` | `apache_2_0_in_repo` | Ephemeral sandbox / worktree isolation, Windows PowerShell parity & rollout fencing | 70.0 | 83.0 | 92.0 |
 | `5.5` | D5 | `4.x_north_star` | `apache_2_0_in_repo` | Third-party agent framework L1->L4 zero-rewrite progressive adoption standard | 28.0 | 56.0 | 86.0 |
 | `6.1` | D6 | `2.x_core` | `apache_2_0_in_repo` | Named release lifecycle, one-command upgrade & atomic rollback (update / authority-archive) | 72.0 | 84.0 | 93.0 |
 | `6.2` | D6 | `2.x_core` | `apache_2_0_in_repo` | macOS/Windows Desktop shell, startup freshness reconciliation & signed preview updater | 58.0 | 76.0 | 89.0 |
 | `6.3` | D6 | `2.x_core` | `apache_2_0_in_repo` | Goal workspace, live team map (W1 / L1 correction view) & full-history conversation search | 60.0 | 80.0 | 92.0 |
-| `6.4` | D6 | `2.x_core` | `apache_2_0_in_repo` | Research breakthrough workbench & 5-minute verifier-backed case diff inspection | 62.0 | 78.0 | 90.0 |
-| `6.5` | D6 | `2.x_core` | `apache_2_0_in_repo` | Experimental LooChat (@loopx/loochat) standalone web conversation surface | 52.0 | 72.0 | 86.0 |
-| `6.6` | D6 | `2.x_core` | `apache_2_0_in_repo` | Hardened Lark group / private channel cards & App-Lark cursor continuity | 62.0 | 78.0 | 90.0 |
+| `6.4` | D6 | `2.x_core` | `apache_2_0_in_repo` | Research & sandboxed HTML briefing center (preview.ts), viewed-vs-accepted closure & multi-arm case diff inspection | 62.0 | 78.0 | 90.0 |
+| `6.5` | D6 | `2.x_core` | `apache_2_0_in_repo` | Single-workbench convergence (workbench start --with-core, unified foreground Chat / background ManagedTurnRunner & legacy dashboard/HTTP retirement) | 52.0 | 72.0 | 86.0 |
+| `6.6` | D6 | `2.x_core` | `apache_2_0_in_repo` | Fast lark-bridge onboarding, flat main-group 3-point quiet collaboration, dual-mention dedup & busy-time 0-token fork | 62.0 | 78.0 | 90.0 |
 | `7.1` | D7 | `2.x_core` | `apache_2_0_in_repo` | Benchmark toolkit, quiescent same-state checkpoint (tau_B) & matched Stop-Hook isolation | 67.0 | 84.0 | 94.0 |
 | `7.2` | D7 | `2.x_core` | `apache_2_0_in_repo` | Six public benchmarks reproducible paired net uplift (Delta J > 0) & complete-cost accounting | 46.0 | 78.0 | 92.0 |
 | `7.3` | D7 | `3.x_horizon` | `open_protocol_core` | Anytime-valid sequential inference (e-processes / confidence sequences) & scientific campaign infrastructure | 28.0 | 66.0 | 87.0 |
 | `8.1` | D8 | `2.x_core` | `apache_2_0_in_repo` | Protected domain capability packs (domain_pack_contract_v0), human gates & third-party SDK | 58.0 | 76.0 | 91.0 |
-| `8.2` | D8 | `2.x_core` | `apache_2_0_in_repo` | Exact-head pr-review, risk canary, bilingual RFC parity, a/b eval gate & attested artifacts | 83.0 | 88.0 | 96.0 |
+| `8.2` | D8 | `2.x_core` | `apache_2_0_in_repo` | Two-tier VerifyTree CI (<8m PR / <40m Nightly), subtraction ratchets, exact-head pr-review, a/b eval gate & attested artifacts | 83.0 | 88.0 | 96.0 |
 | `8.3` | D8 | `2.x_core` | `apache_2_0_in_repo` | Global contributor ladder governance, complexity ratchets & zero-Any type-safety baseline | 74.0 | 80.0 | 92.0 |
 | `8.4` | D8 | `3.x_horizon` | `open_protocol_core` | Independent external adoption funnel, reproducible cases & Apache-2.0 OSS / loopx-cloud commercial boundary | 50.0 | 68.0 | 89.0 |
 

@@ -121,6 +121,7 @@ boundary, explicit override, and skill preflight stop).
 | Concurrent same-second install | Two promoted installs race with a shared release-id seed | Partial: each waiter serializes under the guard/lock before its own swap | Each run gets a distinct release directory (`id`, `id-2`, …); one audited default symlink remains after both finish | Treat distinct release ids as expected. Do not hand-edit release directory names mid-install |
 | Incomplete candidate (doctor fail) | Candidate package fails deep doctor or required package-root checks | Yes: candidate directory is removed; previous default target is preserved | No waiter swap occurs. Re-run only after the checkout is complete and doctor-clean | Stop promoting. Fix the checkout; do not set `LOOPX_PROMOTE_DEFAULT=1` to bypass doctor |
 | Skill preflight blocked | Exact-host entry skill cannot be materialized (for example a user-owned colliding skill) | Yes: release candidate is removed; existing default binary stays unchanged | Failure is local to the install attempt; no partial default promotion | Stop. Resolve the skill ownership collision or install without that skill surface before retrying |
+| Ambiguous authority upgrade route | The authority upgrade sees state in both default runtime roots and has no explicit route, or a selected/discovered registry omits `common_runtime_root` | Yes: authority upgrade runs before either launcher is switched | The installer keeps the candidate and any upgrade backups. Inspect the selected registry, `<runtime>/registry.global.json`, and every discovered `source_registry` before retrying the same candidate | Verify every discovered registry declares `common_runtime_root` and resolves to a single unique runtime root before `--all-known` preflight. Stop and inspect if uniqueness cannot be confirmed; leave both roots and backups in place |
 | Untrusted checkout (auto mode) | Checkout is dirty, not on the approved default ref, or otherwise untrusted | Yes for default: installer never builds a promoted release snapshot | Installer exits canary-only (`promotion mode: canary_only_untrusted_checkout`), leaves the existing default executable alone, and may refresh `loopx-canary` | Use `loopx-canary` for validation. Do not set `LOOPX_PROMOTE_DEFAULT=1` unless you are explicitly approving this checkout as a maintainer-owned default |
 | Explicit override | `LOOPX_PROMOTE_DEFAULT=1` on an otherwise untrusted checkout | No: this is the intentional swap path after candidate validation | Promotion is auditable as `explicit_override` in `release.json` and doctor provenance | Contributor boundary ends here. Explicit default promotion, moving public `stable`, tagging, and PyPI publish remain maintainer-only |
 
@@ -134,6 +135,114 @@ Contributor-safe defaults:
 - Do not document, script, or smoke a contributor path that moves `stable`,
   publishes packages, or claims default promotion without
   `LOOPX_PROMOTE_DEFAULT=1` plus an explicit maintainer approval.
+
+For an ambiguous authority upgrade route, check the current default launchers
+first (`loopx --format json doctor --deep --installation-only`): another
+installer may already have promoted a build containing the intended fix.
+
+Because `scripts/install-local.sh` runs
+`"$release_dir/scripts/loopx" --format json authority-archive upgrade --all-known --execute`
+before switching either launcher, preflight must match that full `--all-known`
+discovery path:
+
+- Under `--all-known`, `authority-archive upgrade` resolves the selected route
+  with `LOOPX_RUNTIME_ROOT` / `--runtime-root` and then **re-resolves without
+  override** both the selected `LOOPX_REGISTRY` and every existing absolute
+  `source_registry` referenced in `<runtime>/registry.global.json`.
+- Setting `LOOPX_REGISTRY` and `LOOPX_RUNTIME_ROOT` alone does **not** clear
+  dual-default-root ambiguity if either the selected registry (for example
+  `registry.global.json` or a minimal project registry) or any discovered
+  `source_registry` omits `common_runtime_root`. Either missing declaration
+  re-triggers the ambiguous default-root failure with `authority_changed: false`.
+- Before running preflight, perform a read-only check on the selected project
+  registry and `<runtime>/registry.global.json` (plus every existing
+  `source_registry` in its `goals[]`) to verify that every source declares
+  `common_runtime_root` and resolves to a single unique runtime root.
+- Run the retained candidate's full read-only `--all-known` preview (omit
+  `--execute` so nothing is written; add `--require-current` when stores and
+  registries are expected to need no migration):
+
+```bash
+LOOPX_REGISTRY=<verified-project-registry> \
+LOOPX_RUNTIME_ROOT=<verified-runtime-root> \
+<release-dir>/scripts/loopx --format json authority-archive upgrade --all-known
+```
+
+- **Stop-and-inspect path:** If the selected registry or any discovered
+  `source_registry` omits `common_runtime_root`, if any `source_registry` is
+  not absolute or cannot be confirmed to resolve to one unique runtime root, or
+  if `--all-known` still fails with the ambiguous default-root error, **stop**.
+  Leave both default runtime roots, the retained candidate, and all upgrade
+  backups in place. Inspect which registry lacks `common_runtime_root` (a
+  read-only single-root `authority-archive upgrade` without `--all-known` may
+  diagnose that single route, but it **cannot** substitute for a passing
+  `--all-known` preflight), fix the missing route declaration, and confirm the
+  full `--all-known` preview succeeds before an authorized installer retry with
+  the same route.
+
+After activation, verify the active default executable's manifest revision in
+JSON mode (`--format json` is required because Markdown output for
+`--installation-only` omits `service_runtime_identity.source_revision`):
+
+```bash
+loopx --format json doctor --deep --installation-only
+```
+
+Check `ok: true` and `service_runtime_identity.source_revision` (and
+`service_runtime_identity.release_id`) against the promoted candidate.
+
+When activating a recovery change that touches an existing Turn's journal,
+durable writeback, or quota settlement, capture the original Turn's three
+read-only JSON receipts **before** switching the default executable
+(pre-switch) and repeat the exact same three commands **after** activation
+(post-switch) through the selected registry and runtime root:
+
+```bash
+# Run before switching the default executable (pre-switch), then repeat
+# identically after activation (post-switch) and compare receipt identities.
+
+# 1. Turn journal (validation, durable writeback, and quota-spend phases)
+loopx --registry <verified-project-registry> --runtime-root <verified-runtime-root> \
+  --format json turn inspect-journal \
+  --goal-id <goal-id> --agent-id <agent-id> --turn-key <turn-key>
+
+# 2. Quota heartbeat & settlement receipt (original Turn guard + completion settlement)
+loopx --registry <verified-project-registry> --runtime-root <verified-runtime-root> \
+  --format json quota receipt \
+  --goal-id <goal-id> --agent-id <agent-id> --turn-instance-id <turn-id> \
+  --include-settlement
+
+# 3. Canonical Todo operation receipt (for Goals on promoted canonical authority)
+loopx --registry <verified-project-registry> --runtime-root <verified-runtime-root> \
+  --format json todo receipt \
+  --goal-id <goal-id> --operation-id <operation-id>
+```
+
+Compare the pre-switch and post-switch captures to confirm continuity across
+the upgrade:
+
+- `turn inspect-journal`: matching `journal_status`, `completed_phases`,
+  `recorded_effects` (`host_invoked`, `state_written`, `quota_spent`,
+  `scheduler_acknowledged`), `journal_consistent`, and `turn_key_matches`;
+- `quota receipt --include-settlement`: on a normal active rollout log, verify
+  continuity through the original Turn and verified completion-receipt fields:
+  matching `heartbeat_receipt.event_id`,
+  `heartbeat_receipt.settlement_identity.effect_id`,
+  `settlement_verified: true` (`settlement_conflict_reason: null`),
+  `completion_receipt.todo_id`,
+  `completion_receipt.completion_receipt_id`, and `completion_receipt.sha256`
+  (the canonical digest of the completion event itself). If both pre-switch and
+  post-switch captures lack `completion_receipt` (`null`) or report
+  `settlement_verified: false`, continuity is **not** established — preserve any
+  prior failure records and `settlement_conflict_reason` rather than treating
+  matching failure payloads as continuity. Treat
+  `completion_receipt.source_ref.sha256` equality strictly as a diagnostic
+  check for a frozen/quiescent rollout log: it hashes the entire current
+  rollout log file (`source_ref.path`), so unrelated observations or later
+  Turns appended between the two captures change `source_ref.sha256` even when
+  the original Turn and its verified completion receipt are unchanged;
+- `todo receipt`: matching `status`, `operation_id`, `provider_revision`,
+  `cursor`, `source_authority`, and `receipts`.
 
 ## Merged Is Not Runtime-Active
 
@@ -1712,10 +1821,13 @@ Evaluation Ledger under
 [releases/evaluations/INDEX.md](releases/evaluations/INDEX.md)
 (`loopx/control_plane/testing/release_evaluation_gate.py`):
 
-- **`horizon.{json,md}`**: freezes the constant 8-domain (`D1..D8`, weights
-  `16/16/15/14/12/10/10/7%`) / 41-battleline rubric (`30` `2.x_core` + `11`
-  `3.x/4.x_horizon`), `4×25` dimension anti-bloat caps (`C <= 15` without
-  `paired_public_evidence`, `D <= 12` when `default_off`), `open_protocol_core`
+- **`horizon.{json,md}`**: freezes the active `rubric_v1` 8-domain (`D1..D8`,
+  weights `16/16/15/14/10/12/10/7%`, effective from `v2.5.0`) / 41-battleline
+  rubric (`31` `2.x_core` + `10` `3.x/4.x_horizon` after promoting `2.5` semantic
+  compaction into `2.x_core`), `4×25` dimension anti-bloat caps (`B <= 16` when
+  `dual_stack_or_ci_over_budget`, `C <= 15` without `paired_public_evidence`,
+  `C <= 12` when `kv_cache_or_control_tax_regression`, `D <= 12` when
+  `default_off`), archived `rubric_v0` parity for `<= v2.4.x`, `open_protocol_core`
   public-repo criteria, and Major `(a)` exit gates.
 - **`history/`**: maintains an unbroken, version-ordered record across every
   released `a.b` series (`v0.1.3` onward). Releases prior to `v2.3.0` carry
@@ -1731,23 +1843,31 @@ Evaluation Ledger under
 
 When running `loopx canary release-qualification` with `--evaluations-dir
 docs/product/releases/evaluations --prior-stable-version <prior>` (plus optional
-`--evaluation-json` and `--verify-git-tags`), SemVer transitions follow a
-two-tier deterministic policy:
+`--evaluation-json` and `--verify-git-tags`), the gate first verifies parity
+between `horizon.json` and `archive/rubrics/*.json`, resolves the single
+authorized rubric for the evaluated `major.minor` series (`rubric_v0` for
+`<= v2.4.x`, `rubric_v1` from `v2.5.0` onward — rejecting both stale rubrics on
+`>= v2.5.0` and premature `rubric_v1` declarations on `< v2.5.0`), and applies a
+three-tier SemVer policy:
 
 1. **Major `(a)` promotion (`a' > a`)**: requires a `release_gate_qualified`
-   `full_41_battlelines` artifact matching candidate `git_commit` / `git_tree`,
-   all arithmetic closures and `C/D` caps, plus `major_promotion_gate` marking
-   every `horizon.json` exit gate for the prior major as `met: true` with real
-   `evidence_ref`s and `breaking_migration_contract.verified: true`.
+   `full_41_battlelines` artifact matching candidate `git_commit` / `git_tree`
+   and the series-authorized rubric, all arithmetic closures and `B/C/D` caps,
+   plus `major_promotion_gate` marking every `horizon.json` exit gate for the
+   prior major as `met: true` with real `evidence_ref`s and
+   `breaking_migration_contract.verified: true`.
 2. **Minor `(b)` feature release (`a' == a`, `b' > b`)**: requires an exact
    `release_gate_qualified` evaluation matching candidate source and `v{version}`
-   metadata, closed `a`-Scale (`41` lines, `delta_from_prior` vs prior stable)
-   and `b`-Scale (`generation_major == a`), enforced `C <= 15` / `D <= 12` caps,
-   and non-contradictory `7.2` benchmark uplift claims
+   metadata under the series-authorized rubric, closed `a`-Scale (`41` lines,
+   `delta_from_prior` vs prior stable) and `b`-Scale (`generation_major == a`),
+   enforced `B/C/D` anti-bloat caps (`B <= 16`, `C <= 15` / `12`, `D <= 12` on
+   `rubric_v1`), and non-contradictory `7.2` benchmark uplift claims
    (`claims_net_benchmark_uplift`).
 3. **Patch `(c)` maintenance release (`a' == a`, `b' == b`, `c' > c`)**:
    inherits and re-validates the parent `a.b.0` evaluation (`v0.1.3` for `0.1.x`)
-   cleanly so ordinary hotfixes and patch PRs carry zero evaluation tax.
+   against that parent series' authorized rubric and verified
+   `archive/rubrics/*.json` snapshot so ordinary hotfixes and patch PRs carry
+   zero evaluation tax without bypassing frozen rubric parity.
 
 ## Related Docs
 

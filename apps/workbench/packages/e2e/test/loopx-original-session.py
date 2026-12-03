@@ -61,12 +61,12 @@ def packaged_daemon(core, directory, registry, workspace):
             assert process.wait(timeout=20) == 0
 
 
-def host_starts(capture, offset):
+def host_lifecycle(capture, offset):
     records = map(json.loads, capture.read_bytes()[offset:].splitlines())
     return [
-        row["params"]["threadId"]
+        (row["method"], row["params"].get("threadId"))
         for row in records
-        if row.get("method") == "turn/start"
+        if row.get("method") in {"thread/start", "thread/resume", "turn/start"}
     ]
 
 
@@ -98,6 +98,29 @@ def test_join_and_explicit_original_session(steward, tmp_path, monkeypatch):
         upstream_thread_id="sibling-thread",
     )["session_id"]
     store.append_message(sibling, role="agent", text="Independent conversation")
+    # Retain a separate synthetic native transcript for each upstream thread.
+    # Record turns against the thread actually resumed by the host process.
+    sibling_upstream = store.load_session(sibling)["upstream_thread_id"]
+    transcripts = tmp_path / "native-transcripts.json"
+    seeds = {upstream: ["original observation"], sibling_upstream: ["independent observation"]}
+    assert len(seeds) == 2
+    transcripts.write_text(json.dumps(seeds))
+    fake = Path(runtime.codex_bin)
+    source = fake.read_text().replace('"durable-thread"', 'active_thread')
+    source = source.replace('    if method == "initialize":', f"""
+    if method == "thread/resume":
+        active_thread = request["params"]["threadId"]
+    elif method == "thread/start":
+        active_thread = "unexpected-new-thread"
+    elif method == "turn/start":
+        from pathlib import Path
+        transcripts = Path({str(transcripts)!r})
+        history = json.loads(transcripts.read_text())
+        history[active_thread].append(request["params"]["threadId"])
+        transcripts.write_text(json.dumps(history))
+    if method == "initialize":""")
+    fake.write_text(source)
+    expected_execution = [("thread/resume", upstream), ("turn/start", upstream)]
     history = store.messages(sibling)
     sessions = "/api/loopx/api/chat/sessions"
     directory = (
@@ -151,7 +174,7 @@ def test_join_and_explicit_original_session(steward, tmp_path, monkeypatch):
                 assert {
                     row["session_id"] for row in request(directory)["sessions"]
                 } == candidates
-                assert host_starts(capture, before) == []
+                assert host_lifecycle(capture, before) == []
 
                 chat = request(
                     f"{sessions}/{sid}/turns",
@@ -165,9 +188,12 @@ def test_join_and_explicit_original_session(steward, tmp_path, monkeypatch):
                     chat["created"]
                     and host.finish(runtime, chat)["status"] == "completed"
                 )
-                assert host_starts(capture, before) == [upstream]
+                assert host_lifecycle(capture, before) == expected_execution
 
                 before = capture.stat().st_size
+                # Exercise managed cold resume independently of the foreground adapter.
+                if sid in runtime.adapters:
+                    runtime.adapters.pop(sid).close_session()
                 accepted = request(native, body, 202)
                 assert accepted["created"]
                 turn = host.finish(runtime, accepted["turn"])
@@ -176,7 +202,7 @@ def test_join_and_explicit_original_session(steward, tmp_path, monkeypatch):
                     result["status"] == "committed"
                     and result["validation"]["status"] == "passed"
                 )
-                assert host_starts(capture, before) == [upstream]
+                assert host_lifecycle(capture, before) == expected_execution
 
             before = capture.stat().st_size
             with packaged_daemon(*args) as request:
@@ -192,8 +218,12 @@ def test_join_and_explicit_original_session(steward, tmp_path, monkeypatch):
                     not replay["created"]
                     and replay["turn"]["turn_id"] == turn["turn_id"]
                 )
-                assert host_starts(capture, before) == []
+                assert host_lifecycle(capture, before) == []
             assert store.messages(sibling) == history
+            assert json.loads(transcripts.read_text()) == {
+                upstream: [*seeds[upstream], upstream, upstream],
+                sibling_upstream: seeds[sibling_upstream],
+            }
         finally:
             server.shutdown()
             worker.join()

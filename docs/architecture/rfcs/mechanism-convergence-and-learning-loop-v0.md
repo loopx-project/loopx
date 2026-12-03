@@ -192,7 +192,7 @@ Old context-applied receipts still describe context artifacts only. Missing orig
 
 | Change | Existing placement and target responsibility | Evidence of completed convergence |
 | --- | --- | --- |
-| Ordinary execution and recovery | `quota.py::_publish_quota_result`, `quota/cli_projection.py`, `turn_driver/driver.py::build_loopx_turn_plan` and heartbeat callers enter one lifecycle through C1/C4/C9. | One owner maintains common post-admission rules/result writeback; callers migrate, duplicate normal writers/failure interpreters retire, and historical readers have explicit consumers. |
+| Ordinary execution and recovery | `quota_result_delivery.py::_publish_quota_result`, `quota/cli_projection.py`, `turn_driver/driver.py::build_loopx_turn_plan` and heartbeat callers enter one lifecycle through C1/C4/C9. | One owner maintains common post-admission rules/result writeback; callers migrate, duplicate normal writers/failure interpreters retire, and historical readers have explicit consumers. |
 | Input for one method judgment | `explore/turn_context.py`, `work_items/replan_context.ts`, `yardstick_decision.ts` and capability hooks deliver evidence from the same then-visible sources. | Duplicate reading/scope interpretation has one typed owner; no capability chain produces competing next actions or makes Decision Context a mandatory global entry. |
 | Expectations, execution and the next choice | `stride_policy.ts`, `explore/result_writeback.py`, `explore_execution_observation.ts`, `projectWorkYardstickCue` and `decisionFollowthrough`. | A real caller traces expectations, actual methods, results and next work. Repair missing producers/consumers and retire replaced summary reconstruction or parallel judgments rather than only adding fields. |
 | Cross-task knowledge and calibration | Reward Memory's `experience_quality.py`, `turn_hooks.py`, `application.py` and `memory_utility.py`; forecast evaluation remains with research experiments and Target/Stride ownership. | Experience references, forecast calibration and policy benefit have separate consumers/evidence. Add needed relations without making recall, the utility reducer or Core another policy scheduler. |
@@ -384,6 +384,20 @@ execution and validation took about 510 and 651 seconds respectively, with about
 26 seconds of shared setup. Planning also used more uncached input and output
 tokens. Billing and shared human effort remain unmeasured.
 
+**Sensitivity to the settlement failure.** In the five pairs that settled in
+both arms, each arm passed all 98 independent checks. Planning added 128.903
+seconds of execution and independent validation. Removing any one pair from the
+six scheduled pairs still leaves 65.490–148.036 additional seconds for planning.
+The registered comparison retains all six pairs and the failed Turn.
+
+Across the five jointly settled pairs, the original usage records also show
+40,040 additional uncached input tokens, 81,024 additional cached input tokens,
+and 3,941 additional output tokens for planning. Removing any one of these five
+pairs leaves all three token differences and the measured time difference
+positive. At common nonnegative rates for the recorded token categories, any
+positive rate yields higher usage-based cost for planning on these pairs.
+Actual billing and shared human effort remain unmeasured.
+
 The original Host events show about 143 more native seconds for the planning
 arm across the six pairs. About 51 seconds accumulated before the first
 visible check, 22 from that check to the first visible pass, and 70 after it.
@@ -408,6 +422,12 @@ all-pass result that did not occur. The two completed outcomes with recorded
 duration forecasts took 159–234 seconds less than predicted. These observations
 leave calibration stability, transfer improvement and policy benefit open.
 [Recompute the timing, forecast exclusions and frozen evaluator scores](https://github.com/loopx-project/loopx/pull/9668#issuecomment-7287223827).
+
+For the all-pass forecasts, the current method's mean Brier score over both
+tasks is 0.4148. Planning's one recorded forecast scores 0.0324. If the missing
+forecast can take any probability from 0 to 1, planning's mean over both tasks
+ranges from 0.0162 to 0.5162. This range includes the current-method score,
+leaving the calibration ranking unresolved.
 
 For the next local comparison, keep the current method as the control. Declare
 the forecast limits and exact input vocabulary in the shared task. Freeze a
@@ -446,6 +466,15 @@ Both arms ran without external human intervention. Account billing and
 experiment design effort remain unmeasured. These tasks provide no evidence
 of an outcome or measured cost advantage from selective planning.
 [Recompute settlement, independent checks, forecast order and timing error for each Turn](https://github.com/loopx-project/loopx/pull/9681#issuecomment-7292653898).
+
+**Fixed duration reference.** A retrospective calculation used the median of
+the four earlier current-method Turns that settled and had a recorded forecast.
+Remaining time runs from the first observed forecast to Host completion. The
+same 61.7-second estimate had mean absolute errors of 17.1 and 21.7 seconds on
+the four later current-method and four selective-planning Turns, respectively.
+The reference retained lower errors after excluding any one case from the
+earlier fit. The cohorts ran on different revisions, and the later Turns all
+passed. A future prospective comparison can freeze this reference in advance.
 
 **Request usage in the saved sessions.** The request records reconciled with
 the native cumulative counters in all 24 sessions from the three comparisons
@@ -934,13 +963,31 @@ keeps the original unknown attempt in both restart directions, holds on a missin
 or changed source, and honors Core Stop. The
 [original-receipt check](../../../tests/control_plane/test_external_worker_replan_cli.py)
 admits successor work only after verifying the exact original settlement and its
-single debit.
+single debit. For a settled Turn, the worker reads its exact identity and verified
+settlement result. The settlement reader supplies original records while recovery
+is pending.
 
 The prepared C1 capture also survives a quiescent File/SQLite provider cutover
 in either direction. On the isolated soft-claim Goal, the linked C4 worker and
 Turn adapter exposed the original pending effect and prevented a fresh Host
 start. The readback used the original capture bytes. Settlement appended one
 debit, replay appended none, and a fresh Turn selected the successor.
+
+**Installed C1/C4/C9 recovery.** On main at `afa833a7d8`, the installed Core
+2.4.1 worker recovered the original Turn through the linked Goal on File and
+SQLite, then selected the same successor Todo as the CLI. A later capture
+held new work while the prepared Turn was unsettled. Addressing that Turn
+replayed its original proof with no extra debit. The C9 host request used the
+C1 capture decision directly, with the legacy paired input absent. This
+qualifies local installed selection and recovery for the exercised workflow.
+At `82d0bdef8c`, the installed C9 host prompt also retained the same successor
+and C1 decision digest, with the retired packet absent.
+[Verified host prompt revision](https://github.com/loopx-project/loopx/commit/82d0bdef8cda3abd306ecc542518ce1779ecb58f).
+Matched outcome and complete-cost comparisons remain open.
+[Exact main revision](https://github.com/loopx-project/loopx/commit/afa833a7d868f91a05742c7e97e99e11d8a8e634) ·
+[C1 readback](https://github.com/loopx-project/loopx/pull/10011) ·
+[C4 settlement](https://github.com/loopx-project/loopx/pull/10001) ·
+[C9 planning](https://github.com/loopx-project/loopx/pull/10024)
 
 Backend names also need actual provider evidence. The shared
 [local authority fixture](../../../tests/control_plane/canonical_authority_fixture.py)

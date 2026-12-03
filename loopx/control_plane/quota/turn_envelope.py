@@ -7,7 +7,9 @@ from collections.abc import Mapping
 from copy import deepcopy
 import json
 import math
+import os
 from pathlib import Path
+import shlex
 from typing import Any, cast
 import zlib
 
@@ -284,21 +286,30 @@ def projected_host_model_input(request: Mapping[str, Any], checked: Mapping[str,
     original = captured_turn_host_input(request)
     detail = _wire_mapping(original.get("detail_ref"))
     capture = _wire_mapping(detail.get("captured_decision"))
+    path = capture.get("path")
     digest = capture.get("sha256")
-    if (isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest)
-            and capture.get("turn_key") == original.get("turn_key") and isinstance(capture.get("path"), str)):
-        from ...command_invocation import current_loopx_cli_argv
-        from ..turn_driver.decision_capture import context_capture_read_command
-        from ..turn_driver.native_context_profile import (
-            NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, private_capture_supported,
-        )
+    if isinstance(path, str) and path and capture.get("turn_key") == original.get("turn_key"):
+        if os.name == "nt":
+            if detail.get("full_decision") == f"cat -- {shlex.quote(path)}":
+                from ...install_contract import powershell_literal
 
-        if private_capture_supported():
-            page_limit = NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES
-            original["detail_ref"] = {**detail, "context_read": context_capture_read_command(
-                Path(capture["path"]), digest, reader_argv=current_loopx_cli_argv(),
-                page_bytes=page_limit, max_page_output_bytes=page_limit,
-            )}
+                original["detail_ref"] = {
+                    **detail,
+                    "full_decision": f"Get-Content -LiteralPath {powershell_literal(path)} -Raw -Encoding utf8 -ErrorAction Stop",
+                }
+        elif isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest):
+            from ...command_invocation import current_loopx_cli_argv
+            from ..turn_driver.decision_capture import context_capture_read_command
+            from ..turn_driver.native_context_profile import (
+                NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, private_capture_supported,
+            )
+
+            if private_capture_supported():
+                page_limit = NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES
+                original["detail_ref"] = {**detail, "context_read": context_capture_read_command(
+                    Path(path), digest, reader_argv=current_loopx_cli_argv(),
+                    page_bytes=page_limit, max_page_output_bytes=page_limit,
+                )}
     return {**{key: value for key, value in original.items()
                if key not in {"work_contract", "schema_version"}},
             "schema_version": checked["model_context_schema_version"],
