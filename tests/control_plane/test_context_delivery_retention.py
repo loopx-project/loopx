@@ -572,10 +572,6 @@ def test_callsite_integration_and_dry_run_preservation(
     fake_quota = SimpleNamespace(
         observe_quota_result=lambda *a, **k: None,
         _effective_spend_turn_instance_id=lambda *_a, **_k: "turn-live",
-        _prepare_quota_result_context=lambda p, *a, **k: (
-            p,
-            {"enabled": False, "progressive_enabled": False},
-        ),
         _export=lambda _name: (lambda *a, **k: None),
     )
     ctx_c = cast(
@@ -594,6 +590,7 @@ def test_callsite_integration_and_dry_run_preservation(
             format="json",
             goal_id="g",
             agent_id="a",
+            context_delivery="off",
             dry_run=True,
             scheduler_observation=False,
         ),
@@ -619,6 +616,7 @@ def test_callsite_integration_and_dry_run_preservation(
             format="json",
             goal_id="g",
             agent_id="a",
+            context_delivery="off",
             dry_run=False,
             scheduler_observation=False,
         ),

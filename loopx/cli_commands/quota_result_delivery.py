@@ -145,32 +145,17 @@ def _emit_bounded_settlement(
     return 0 if payload.get("ok") is True else 1
 
 
-def prepare_quota_result_context(
-    payload: dict[str, object],
+def _quota_result_context_activation(
+    payload: Mapping[str, object],
     args: argparse.Namespace,
-    *,
-    registry_path: Path,
-    heartbeat_turn_id: str | None,
-    attach_recall: bool = True,
-) -> tuple[dict[str, object], dict[str, Any]]:
-    """Resolve presentation and optionally attach recall before composition."""
+) -> dict[str, Any]:
     try:
-        activation = native_context_activation(args)
+        return native_context_activation(args)
     except QuotaCommandValidationError:
         if payload.get("ok") is True:
             raise
         # Keep the original diagnostic on a refused guard.
-        activation = {"progressive_enabled": False, "enabled": False}
-    if attach_recall and args.quota_command == "should-run":
-        attach_reward_memory_recall_after_should_run(
-            payload,
-            quota_command=args.quota_command,
-            heartbeat_turn_id=heartbeat_turn_id,
-            registry_path=registry_path,
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-        )
-    return payload, activation
+        return {"progressive_enabled": False, "enabled": False}
 
 
 def _observe_live_quota_result(
@@ -320,13 +305,7 @@ def _publish_quota_result(
     )
     activation = None
     if not budgeted_spend:
-        payload, activation = quota_module._prepare_quota_result_context(
-            payload,
-            args,
-            registry_path=registry_path,
-            heartbeat_turn_id=heartbeat_turn_id,
-            attach_recall=False,
-        )
+        activation = _quota_result_context_activation(payload, args)
     receipt = payload.get("heartbeat_receipt")
     if (
         args.quota_command == "should-run"
