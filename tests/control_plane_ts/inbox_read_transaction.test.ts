@@ -570,12 +570,14 @@ test("peer result candidates keep the cursor operation and merge later SQLite ba
 
 test("a full peer-return page reads its SQLite update history only once and rechecks it on retry", async t => {
   const f = fixture(t);
-  const row = f.row(101, {agent_id: "reviewer", source_kind: "peer", source_agent_id: "worker"});
+  const row = {...f.row(101, {agent_id: "reviewer"}), source_kind: "peer", source_agent_id: "worker"};
   const {request_id, goal_id, agent_id, source_id, goal_ref} = row;
   const identity = {request_id, goal_id, agent_id, source_id, goal_ref};
   const mailbox = join(f.base, "peer-mailbox-v1");
   for (const folder of [mailbox, join(f.base, "roundtrips"), join(f.base, "decisions")]) mkdirSync(folder, {recursive: true});
-  writeFileSync(join(f.base, "roundtrips", request_id + ".json"), JSON.stringify(identity));
+  writeFileSync(join(f.base, "roundtrips", request_id + ".json"), JSON.stringify({
+    ...identity, source_agent_id: row.source_agent_id, kind: "peer", channel_id: "peer",
+  }));
   writeFileSync(join(f.base, "decisions", request_id + ".json"), JSON.stringify({...identity, decision: "adopt"}));
   const db = new DatabaseSync(join(mailbox, "messages.sqlite3"));
   t.after(() => db.close());
