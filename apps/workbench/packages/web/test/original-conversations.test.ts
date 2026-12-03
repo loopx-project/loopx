@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { originalConversations, originalHistory, originalTaskTurn } from '../src/loopx/original-conversations.js';
+import { OriginalTaskDeclined, originalConversations, originalHistory, originalTaskTurn } from '../src/loopx/original-conversations.js';
 import { parseLoopxStatus } from '../src/loopx/status.js';
 
 const session = { session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', agent_id: 'codex',
@@ -74,4 +74,63 @@ test('a sibling task receipt cannot be displayed as the selected task', async t 
   });
   await assert.rejects(originalTaskTurn(target, undefined, signal, attempt, true), /identity mismatch/);
   assert.equal(replies.length, 0);
+});
+
+test('only the structured Core refusal distinguishes a rejected submission from an unknown outcome', async t => {
+  const conflict = { ok: false, error_code: 'managed_turn_unavailable' };
+  const replies = [Response.json(conflict, { status: 409 }), Response.json(conflict, { status: 502 }),
+    Response.json({ ok: false, error: 'proxy conflict' }, { status: 409 })];
+  let posts = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'POST') return replies.shift();
+    return Response.json(url.includes('/native-turn?') ? { ...preview, turn: null } : url.includes('?') ? directory : snapshot);
+  });
+  for (const expected of [true, false, false]) {
+    await assert.rejects(originalTaskTurn(target, undefined, signal, attempt, true, () => { posts++; }),
+      (error: unknown) => expected === (error instanceof OriginalTaskDeclined));
+  }
+  assert.equal(posts, 3);
+});
+
+test('reopening a declined attempt allows reselection only after scoped absence is confirmed', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversationTask } = await import('../src/components/OriginalConversationTask');
+  const { t } = await import('../src/i18n');
+  Object.assign(globalThis, { React });
+  let record: string | null = JSON.stringify({ ...attempt, declined: true });
+  const storage = { getItem: () => record, setItem: (_key: string, value: string) => { record = value; }, removeItem: () => { record = null; } };
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: storage });
+  ctx.after(() => {
+    if (oldStorage) Object.defineProperty(globalThis, 'sessionStorage', oldStorage);
+    else Reflect.deleteProperty(globalThis, 'sessionStorage');
+  });
+  let current: unknown = { ...preview, session_id: 'wrong-session', turn: null };
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.includes('/status.json')) return Response.json({ goal_filter: 'goal', attention_queue: { items: [] } });
+    return Response.json(url.includes('/native-turn?') ? current : url.includes('?') ? directory : snapshot);
+  });
+  const ui = create(React.createElement(OriginalConversationTask, { target }));
+  ctx.after(() => ui.unmount());
+  const refresh = async () => act(async () => {
+    ui.root.findByType('details').props.onToggle({ currentTarget: { open: true } });
+    await new Promise(resolve => setImmediate(resolve));
+  });
+  const choices = () => ui.root.findAllByType('button').filter(b => b.children.includes(t('loopx.original.chooseTask')));
+  await refresh();
+  assert.equal(choices().length, 0);
+  current = { ...preview, turn: accepted };
+  await refresh();
+  assert.equal(choices().length, 0);
+  current = { ...preview, turn: null };
+  assert.deepEqual(JSON.parse(record!), attempt);
+  await refresh();
+  assert.equal(choices().length, 0);
+  record = JSON.stringify({ ...attempt, declined: true });
+  await refresh();
+  assert.equal(choices().length, 1);
+  await act(async () => { choices()[0]!.props.onClick(); });
+  assert.equal(record, null);
+  assert.equal(ui.root.findAllByType('select').length, 1);
 });

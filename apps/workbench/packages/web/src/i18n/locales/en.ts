@@ -3118,6 +3118,7 @@ export const en: Messages = {
   'loopx.original.chooseTask': 'Choose a task',
   'loopx.original.runTask': 'Run task',
   'loopx.original.validated': 'Task validated',
+  'loopx.original.taskDeclined': 'The conversation declined this task. Retry or choose another task.',
   'loopx.original.taskError': 'Could not verify the task. Refresh to read its status.',
   'loopx.original.title': 'Original conversations',
   'loopx.original.noAgents': 'No registered agents',

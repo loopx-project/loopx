@@ -3116,6 +3116,7 @@ export const zh = {
   'loopx.original.chooseTask': '选择待办',
   'loopx.original.runTask': '运行待办',
   'loopx.original.validated': '待办验收通过',
+  'loopx.original.taskDeclined': '会话未受理这项待办。可以重试或选择其他待办。',
   'loopx.original.taskError': '无法核实待办，请刷新查看状态。',
   'loopx.original.title': '原会话',
   'loopx.original.noAgents': '未找到已注册的 Agent',

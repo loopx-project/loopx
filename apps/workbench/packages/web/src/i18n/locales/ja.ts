@@ -3114,6 +3114,7 @@ export const ja: Messages = {
   'loopx.original.chooseTask': 'タスクを選択',
   'loopx.original.runTask': 'タスクを実行',
   'loopx.original.validated': 'タスクの検証に合格しました',
+  'loopx.original.taskDeclined': 'このタスクは受理されませんでした。再試行するか、別のタスクを選択してください。',
   'loopx.original.taskError': 'タスクを確認できません。更新して状態を確認してください。',
   'loopx.original.title': '元の会話',
   'loopx.original.noAgents': '登録済みのエージェントはありません',

@@ -53,10 +53,12 @@ export async function originalHistory(target: OriginalConversation, token: strin
   return parseManagerHistory(snapshot.messages);
 }
 
-export interface OriginalTaskAttempt { todo: string; operation: string }
+export interface OriginalTaskAttempt { todo: string; operation: string; declined?: true }
+
+export class OriginalTaskDeclined extends Error {}
 
 export async function originalTaskTurn(target: OriginalConversation, token: string | undefined, signal: AbortSignal,
-  attempt: OriginalTaskAttempt, submit = false) {
+  attempt: OriginalTaskAttempt, submit = false, beforePost?: () => void) {
   await originalHistory(target, token, signal);
   const path = base + '/' + encodeURIComponent(target.sessionId) + '/native-turn';
   const query = new URLSearchParams({ agent_id: target.agentId, operation_id: attempt.operation });
@@ -66,9 +68,16 @@ export async function originalTaskTurn(target: OriginalConversation, token: stri
   let turn = before.turn;
   if (turn === null && submit) {
     if (before.available !== true) throw new Error('Managed turn unavailable');
+    beforePost?.();
     const res = await fetch(path, { method: 'POST', signal, headers: { Authorization: 'Bearer ' + (token ?? ''), 'Content-Type': 'application/json' },
       body: JSON.stringify({ agent_id: target.agentId, todo_id: attempt.todo, operation_id: attempt.operation }) });
-    if (!res.ok) throw new Error('Managed turn declined');
+    if (!res.ok) {
+      const error: unknown = res.status === 409 ? await res.json() : null;
+      if (object(error) && error.ok === false && error.error_code === 'managed_turn_unavailable') {
+        throw new OriginalTaskDeclined('Managed turn declined');
+      }
+      throw new Error('Managed submission unconfirmed');
+    }
     const ack: unknown = await res.json();
     if (!object(ack) || ack.ok !== true || ack.session_id !== target.sessionId || typeof ack.created !== 'boolean') throw new Error('Invalid managed acknowledgement');
     turn = ack.turn;
