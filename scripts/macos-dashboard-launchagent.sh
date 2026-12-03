@@ -54,6 +54,7 @@ Environment overrides:
   LOOPX_CHAT_RUNTIME_ROOT    Explicit Chat data directory (preserved on upgrade)
   LOOPX_CHAT_IDLE_TIMEOUT_SECONDS  Explicit idle timeout (preserved on upgrade)
   LOOPX_CHAT_HARD_TIMEOUT_SECONDS  Explicit turn timeout (preserved on upgrade)
+  LOOPX_STEWARD_MAX_CONCURRENT_LANES  Optional Steward lane concurrency cap (1..32; preserved on upgrade)
 EOF
 }
 
@@ -403,6 +404,15 @@ value = os.environ.get(variable, installed.get(variable, ""))
 if not isinstance(value, str) or len(value) > 256 or any(ord(c) < 32 for c in value):
     raise SystemExit(f"{variable} must be a bounded string without control characters")
 options[variable] = value.strip()
+variable = "LOOPX_STEWARD_MAX_CONCURRENT_LANES"
+raw_lanes = os.environ.get(variable, installed.get(variable, ""))
+if not isinstance(raw_lanes, str) or len(raw_lanes) > 32 or any(ord(c) < 32 for c in raw_lanes):
+    raise SystemExit(f"{variable} must be a bounded integer string without control characters")
+raw_lanes = raw_lanes.strip()
+if raw_lanes:
+    if not raw_lanes.isdigit() or not (1 <= int(raw_lanes) <= 32):
+        raise SystemExit(f"{variable} must be an integer between 1 and 32")
+options[variable] = raw_lanes
 print(json.dumps(options))
 PY
   )
@@ -411,7 +421,7 @@ PY
 write_plists() {
   local status_command python_command codex_command claude_command lark_cli_command registry
   local path_prefix command_path command_dir status_shell chat_shell control_plane_write_arg lark_cli_arg codex_home_export chat_codex_home execution_codex_home chat_scan_paths chat_scan_args
-  local chat_options chat_runtime_root chat_idle_timeout chat_hard_timeout chat_runtime_arg chat_timeout_args chat_model_provider
+  local chat_options chat_runtime_root chat_idle_timeout chat_hard_timeout chat_runtime_arg chat_timeout_args chat_model_provider steward_max_lanes steward_lanes_export
   status_command="$(resolve_status_command)"
   python_command="$(resolve_loopx_python "$status_command")"
   registry="$(resolve_global_registry "$python_command")"
@@ -444,6 +454,7 @@ write_plists() {
   chat_scan_args="$("$python_command" -c 'import json,shlex,sys; print("".join(" --scan-path " + shlex.quote(path) for path in json.load(sys.stdin)))' <<<"$chat_scan_paths")"
   chat_options="$(resolve_chat_options "$python_command")"
   chat_model_provider="$("$python_command" -c 'import json,sys; print(json.load(sys.stdin)["LOOPX_CHAT_CODEX_MODEL_PROVIDER"])' <<<"$chat_options")"
+  steward_max_lanes="$("$python_command" -c 'import json,sys; print(json.load(sys.stdin)["LOOPX_STEWARD_MAX_CONCURRENT_LANES"])' <<<"$chat_options")"
   chat_runtime_root="$("$python_command" -c 'import json,sys; print(json.load(sys.stdin)["LOOPX_CHAT_RUNTIME_ROOT"])' <<<"$chat_options")"
   chat_idle_timeout="$("$python_command" -c 'import json,sys; print(json.load(sys.stdin)["LOOPX_CHAT_IDLE_TIMEOUT_SECONDS"])' <<<"$chat_options")"
   chat_hard_timeout="$("$python_command" -c 'import json,sys; print(json.load(sys.stdin)["LOOPX_CHAT_HARD_TIMEOUT_SECONDS"])' <<<"$chat_options")"
@@ -457,10 +468,11 @@ write_plists() {
     return 1
   }
   codex_home_export=" export CODEX_HOME=$(shell_quote "$execution_codex_home"); export LOOPX_CHAT_CODEX_HOME=$(shell_quote "$chat_codex_home"); export LOOPX_CHAT_CODEX_MODEL_PROVIDER=$(shell_quote "$chat_model_provider");"
+  steward_lanes_export=" export LOOPX_STEWARD_MAX_CONCURRENT_LANES=$(shell_quote "$steward_max_lanes");"
   # Registry has already been resolved explicitly. --global-registry would
   # replace it with <common_runtime_root>/registry.json and lose custom routes.
   status_shell="$(log_rotation_prelude status) export LOOPX_PYTHON=$(shell_quote "$python_command"); export PATH=$(shell_quote "$path_prefix"):\$PATH; exec $(shell_quote "$status_command") --registry $(shell_quote "$registry") serve-status --host $(shell_quote "$host") --port $(shell_quote "$status_port") --limit $(shell_quote "$status_limit")$chat_scan_args$control_plane_write_arg"
-  chat_shell="$(log_rotation_prelude chat) export LOOPX_PYTHON=$(shell_quote "$python_command");$codex_home_export export PATH=$(shell_quote "$path_prefix"):\$PATH; exec $(shell_quote "$status_command") --registry $(shell_quote "$registry")$chat_runtime_arg chat --host $(shell_quote "$host") --port $(shell_quote "$chat_port") --codex-bin $(shell_quote "$codex_command") --claude-bin $(shell_quote "$claude_command")$lark_cli_arg$chat_scan_args$chat_timeout_args --replace-existing-loopx-chat --no-open"
+  chat_shell="$(log_rotation_prelude chat) export LOOPX_PYTHON=$(shell_quote "$python_command");$codex_home_export$steward_lanes_export export PATH=$(shell_quote "$path_prefix"):\$PATH; exec $(shell_quote "$status_command") --registry $(shell_quote "$registry")$chat_runtime_arg chat --host $(shell_quote "$host") --port $(shell_quote "$chat_port") --codex-bin $(shell_quote "$codex_command") --claude-bin $(shell_quote "$claude_command")$lark_cli_arg$chat_scan_args$chat_timeout_args --replace-existing-loopx-chat --no-open"
 
   mkdir -p "$launch_agents_dir" "$logs_dir"
 
@@ -510,6 +522,8 @@ EOF
     <string>$(xml_escape "$chat_codex_home")</string>
     <key>LOOPX_CHAT_CODEX_MODEL_PROVIDER</key>
     <string>$(xml_escape "$chat_model_provider")</string>
+    <key>LOOPX_STEWARD_MAX_CONCURRENT_LANES</key>
+    <string>$(xml_escape "$steward_max_lanes")</string>
     <key>LOOPX_GLOBAL_REGISTRY</key>
     <string>$(xml_escape "$registry")</string>
     <key>LOOPX_CHAT_SCAN_PATHS_JSON</key>
