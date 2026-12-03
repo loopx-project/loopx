@@ -7,6 +7,18 @@ NUL-delimited Git diff at immutable base/head revisions; a PR title, label or
 author description cannot claim that runtime changes are “just UI” or exempt
 build manifests.
 
+For a pull-request run, the tested merge must be the current checkout, with the
+exact PR head as its second parent and the target branch as its first parent.
+The classifier compares that first parent with the tested tree. It verifies the
+first parent descends from the event base before adopting newer target history.
+This keeps changes already on the target branch out of the PR's qualification
+scope. A change to CI policy in the tested diff still requires full qualification.
+
+拉取请求按 GitHub 实际测试的合并提交分类。合并提交必须与当前 checkout 一致，第二父
+提交必须是该 PR 的精确 head，第一父提交必须继承事件记录的 base。分类比较第一父提交与
+实际受测树，目标分支已包含的变更不会扩大该 PR 的验收范围。受测差异修改 CI 策略时
+仍需全量验收。
+
 Under the repository's **zero CI waiting + two-tier CI** rule, agents and
 subagents never wait for, poll, or block on remote GitHub Actions CI when local
 deterministic gates and Goal-bound exact-head `loopx pr-review` (`wait_for_ci=false`)

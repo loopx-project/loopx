@@ -1588,12 +1588,15 @@ def test_initial_read_preserves_unfinished_requests_and_incomplete_observation(t
     "bad_counts", "small", "held", "missing_instruction", "selection",
     "selection_unavailable_route", "selection_spend_allowed", "selection_different_read",
     "replan", "replan_bounded", "replan_missing_read", "replan_different_read", "replan_no_attempt", "replan_settlement",
+    "deferred", "deferred_bad_pointer", "deferred_missing_read",
 ])
 def test_initial_read_leaves_large_agenda_rows_to_the_matching_required_read(tmp_path, decision, route):
     command = "loopx manager-inbox read --goal-id fixture --agent-id author"
     read = {"source": "turn_start_capability_hook", "kind": "operator_inbox",
         "capability_id": "manager-context", "hook_id": "manager.context_inbox",
         "ordering": "before_work", "command": command}
+    prefix = "/interaction_contract/agent_channel/work_context/sources/3/content"
+    agenda_path = prefix + "/unfinished_delegations"
     purpose = "保留原反馈与验收材料。" * (4 if route == "small" else 48)
     bounded = route in {"bounded", "missing_instruction", "replan_bounded"}
     agenda = {"count_unit": "request", "incoming_count": 3 if bounded or route == "bad_counts" else 2,
@@ -1606,6 +1609,9 @@ def test_initial_read_leaves_large_agenda_rows_to_the_matching_required_read(tmp
         agenda["future_gate"] = "Check the retained restriction."
     if route == "missing_instruction":
         del agenda["instruction"]
+    if route.startswith("deferred"):
+        del agenda["items"]
+        agenda["supporting_material_pointer"] = agenda_path + ("/other" if route == "deferred_bad_pointer" else "")
     decision.update(should_run=True, normal_delivery_allowed=True, effective_action="normal_run")
     channel = decision["interaction_contract"]["agent_channel"]
     selecting = route.startswith("selection")
@@ -1630,17 +1636,15 @@ def test_initial_read_leaves_large_agenda_rows_to_the_matching_required_read(tmp
     channel["work_context"]["sources"].append({**read, "content": {
         "ok": True, "read_complete": False, "unfinished_delegations": agenda,
     }})
-    if route not in {"missing", "replan_missing_read"}:
+    if route not in {"missing", "replan_missing_read", "deferred_missing_read"}:
         required = ({**read, "command": command + " --agent-id other"}
                     if route in {"different", "selection_different_read", "replan_different_read"} else read)
         channel["required_reads"].append(required)
 
     view = native_context_capture_view(decision, tmp_path)
     _, values = read_selection(view["first_read_command"])
-    prefix = "/interaction_contract/agent_channel/work_context/sources/3/content"
     assert values[prefix + "/read_complete"] is False
-    agenda_path = prefix + "/unfinished_delegations"
-    if route in {"matching", "bounded", "selection", "replan", "replan_bounded"}:
+    if route in {"matching", "bounded", "selection", "replan", "replan_bounded", "deferred"}:
         assert agenda_path not in values and agenda_path + "/items" not in values
         for field in ("incoming_count", "outgoing_count", "scan_complete"):
             assert values[f"{agenda_path}/{field}"] == agenda[field]
@@ -1649,6 +1653,8 @@ def test_initial_read_leaves_large_agenda_rows_to_the_matching_required_read(tmp
             assert values[agenda_path + "/instruction"] == agenda["instruction"]
         else:
             assert agenda_path + "/instruction" not in values
+        if route == "deferred":
+            assert values[agenda_path + "/supporting_material_pointer"] == agenda_path
         assert read in values["/interaction_contract/agent_channel/required_reads"]
         if route.startswith("replan"):
             assert values["/replan_action_packet/review"] == decision["replan_action_packet"]["review"]
