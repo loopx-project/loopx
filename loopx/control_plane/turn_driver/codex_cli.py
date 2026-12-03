@@ -21,7 +21,7 @@ from .subagent_execution_topology import (
 )
 from ...extensions.codex_native_child import native_child_observer
 from .codex_input_trace import capture_codex_input_source
-from .codex_resume_usage import CodexResumeUsageCapture, codex_usage_counts
+from .codex_resume_usage import CodexResumeUsageCapture, codex_usage_counts, read_fresh_codex_usage
 from .codex_sessions import (
     CODEX_CLI_SESSION_SCHEMA_VERSION as CODEX_CLI_SESSION_SCHEMA_VERSION,
     _discard_codex_cli_session,
@@ -1016,17 +1016,6 @@ def _run_codex_exec(
     return observation
 
 
-def _codex_exec_usage(event_usage: Any, model: str | None) -> dict[str, Any] | None:
-    """Select verified aggregate counters from the native terminal event."""
-    counters = codex_usage_counts(event_usage)
-    if counters is None or not isinstance(model, str) or not model.strip():
-        return None
-    # Codex emits zero defaults if it received no token usage notification.
-    if not (counters["input_tokens"] or counters["output_tokens"]):
-        return None
-    return {**counters, "model": model}
-
-
 class _CodexExecUsageObservation:
     """Observe one completed Codex exec turn from its native evidence."""
 
@@ -1034,18 +1023,19 @@ class _CodexExecUsageObservation:
         self, model: str | None, record: Callable[[Mapping[str, Any]], None] | None, *,
         session_id: str | None, project: Path,
     ) -> None:
-        self.model = model
+        self.model = model or None
         self.record = record
+        self.project = project
         self.resumed = session_id is not None
         self.source = (
             CodexResumeUsageCapture.before_launch(project, session_id)
-            if session_id and model and record is not None
+            if session_id and record is not None
             else None
         )
         self.starts = 0
         self.completions = 0
         self.valid = True
-        self.terminal_usage: dict[str, Any] | None = None
+        self.terminal_usage: dict[str, int] | None = None
 
     def observe(self, event: Any, session_count: int) -> None:
         if self.record is None:
@@ -1057,7 +1047,7 @@ class _CodexExecUsageObservation:
         elif event_type == "turn.completed":
             self.completions += 1
             if self.starts == self.completions == session_count == 1:
-                self.terminal_usage = _codex_exec_usage(event.get("usage"), self.model)
+                self.terminal_usage = codex_usage_counts(event.get("usage"))
         elif event_type == "turn.failed" or not isinstance(event_type, str):
             self.valid = False
 
@@ -1065,17 +1055,23 @@ class _CodexExecUsageObservation:
         if text.strip():
             self.valid = False
 
-    def finish(self, *, session_count: int, stream_complete: bool, prompt: str | None) -> None:
-        if (
-            self.record is not None and self.valid and stream_complete
-            and self.starts == self.completions == session_count == 1
-            and self.terminal_usage is not None
-        ):
-            usage = self.terminal_usage
-            if self.resumed:
-                usage = self.source.read_attempt(prompt, usage) if self.source is not None and prompt is not None else None
-            if usage is not None:
-                self.record(usage)
+    def finish(self, *, session_id: str | None, stream_complete: bool, prompt: str | None) -> None:
+        terminal = self.terminal_usage
+        # Codex emits zero defaults if it received no token usage notification.
+        if (self.record is None or not self.valid or not stream_complete or not session_id
+                or self.starts != 1 or self.completions != 1 or terminal is None
+                or not (terminal["input_tokens"] or terminal["output_tokens"])):
+            return
+        usage: dict[str, Any] | None = None
+        if self.resumed:
+            if self.source is not None and prompt is not None:
+                usage = self.source.read_attempt(prompt, terminal, model=self.model)
+        elif self.model is not None:
+            usage = {**terminal, "model": self.model}
+        elif prompt is not None:
+            usage = read_fresh_codex_usage(self.project, session_id, prompt, terminal)
+        if usage is not None:
+            self.record(usage)
 
 
 def _require_codex_session_identity(
@@ -1323,7 +1319,7 @@ def run_codex_cli_host(
             session_scope=session_scope, returncode=returncode,
         )
         usage.finish(
-            session_count=len(observed_session),
+            session_id=observed_session[0] if len(observed_session) == 1 else None,
             stream_complete=not (timed_out or output_observation_incomplete),
             prompt=prepared_input,
         )
