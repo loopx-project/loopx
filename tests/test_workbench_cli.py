@@ -239,7 +239,12 @@ def test_workbench_with_core_manages_owned_core_and_preserves_external_core(work
         code, started = cli(state, "start", "--port", str(wb_port), "--with-core", "--core-port", str(managed_core_port), env=env)
         assert code == 0, started
         assert started["core"] == {"url": f"http://127.0.0.1:{managed_core_port}", "reachable": True, "managed": True}
-        assert (state / "core.json").is_file()
+        core_record = json.loads((state / "core.json").read_text(encoding="utf-8"))
+        child_argv = subprocess.check_output(
+            ["ps", "-p", str(core_record["pid"]), "-o", "args="], text=True, timeout=2,
+        ).split()
+        module = child_argv.index("-m")
+        assert child_argv[module + 1:module + 3] == ["loopx.entrypoint", "chat"]
         assert api(started["url"], "/api/loopx/healthz", token)[0] == 200
         # Managed Core receives LOOCHAT_WORKDIRS as --scan-path, and the Workbench proxy rejects out-of-bounds paths.
         from loopx.chat_actions import goal_workspace_ref
