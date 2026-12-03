@@ -176,6 +176,22 @@ A later installed Core composition retained the 75-second arrival schedule, 50 h
 
 Capping the hot caller at eight in-flight calls completed all 800 hot and 75 quiet exchanges in both runs. The quiet Goal finished by the end of arrivals, at 421–677 ms end-to-end p95. Hot p95 including queueing was 82.8 and 22.1 seconds. The 523 and 124 committed items outstanding at the end drained in 73.5 and 9.2 seconds. The oldest sampled committed item reached 77.7 and 21.8 seconds. The observed completion rate and queue age vary enough that production admission still requires a shared policy across independent callers and a workload-specific latency budget.
 
+### Reserve capacity for existing work
+
+Four alternating installed Core trials kept the same mailbox, roster, arrival schedule and limit of eight hot calls in flight. The candidate allowed at most two of those calls to publish new requests. The other places were available for reads, adoption, results and consumption. All waiting time, including before publication, counted toward hot end-to-end latency.
+
+| Measurement | Shared eight places, completed trial | At most two new publications, two trials |
+|---|---:|---:|
+| Oldest sampled unconsumed committed request | 12.0 s | 1.7 / 2.3 s |
+| Oldest sampled offered item, including prepublication waiting | 12.9 s | 8.3 / 15.3 s |
+| Hot queue p95, publication / existing work | 0.97 / 0.94 s | 4.51 / 0.12 s and 5.92 / 0.18 s |
+| Hot offer-to-consumption p95 | 12.9 s | 8.4 / 13.4 s |
+| Quiet offer-to-consumption p95 | 178 ms | 157 / 199 ms |
+
+The three completed trials each accepted and consumed all 800 hot and 75 quiet exchanges with one terminal receipt per request. The other shared-places trial stopped at a five-second Goal lifetime fence deadline in result consumption after 44.4 seconds of offered load. Its SQLite store retained 426 unique requests and 309 terminal receipts, with valid integrity and foreign keys. Fresh bound MCP clients resumed the remaining 117 requests under their original operation keys in 40.0 seconds, reused one stored read token, and confirmed one terminal disposition per original request.
+
+The prototype shortened the queue for existing work and the age of committed backlog. The complete end-to-end comparison has one shared-places sample. Before adopting a default, a shared local admission owner needs to account for queued work across independent callers and qualify old-item age including prepublication waits. Waiting for admission occurs before the Goal fence. A sender receives confirmation only after the existing authorized SQLite commit.
+
 ### Experiment with one Goal fence for peer-only reads
 
 A local candidate recorded reads for exact peer pages with no input files, linked Todos or result deliveries in one guarded operation. In an instrumented installed comparison with 88 hot and eight quiet requests, both builds completed every exchange with verified tokens and terminal receipts. The candidate removed 88 separate read-receipt calls and reduced hot Goal fence acquisitions from 676 to 588.
