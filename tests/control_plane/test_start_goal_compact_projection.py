@@ -2659,3 +2659,47 @@ def test_guided_takeover_with_resume_ready_advancement_todo_projects_todo_delta(
     todo_delta = delta["todo_delta"]
     assert todo_delta["runnable_frontier_count"] == 1
     assert any("resume-ready advancement task" in str(item) for item in todo_delta["frontier"])
+
+
+def test_handle_start_goal_command_enters_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = _write_connected_project(tmp_path)
+    real_request = effect_runtime.effect_runtime_request
+    seen: list[tuple[str, object]] = []
+
+    def spy_request(method, payload, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return real_request(method, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    code = cli_main(
+        [
+            "--format",
+            "json",
+            "start-goal",
+            "--guided",
+            "--project",
+            str(project),
+            "--goal-id",
+            GOAL_ID,
+            "--agent-id",
+            AGENT_ID,
+            "--host-surface",
+            "codex-app",
+            "--goal-text",
+            GOAL_TEXT,
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 0, payload
+    assert payload["ok"] is True
+    assert seen
+    assert all(scope is not None for _, scope in seen)
+    assert len({id(scope) for _, scope in seen}) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

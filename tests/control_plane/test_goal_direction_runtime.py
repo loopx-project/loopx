@@ -465,3 +465,26 @@ console.log(JSON.stringify(rows[0]));
     assert code == 1 and "capacity" in refused["reason"], refused
     assert call(f, tmp_path, capsys, "inspect", actor="agent-b")[1]["projection"]["direction_state"] == "blocked"
     assert call(f, tmp_path, capsys, "inspect", actor="agent-a")[1]["receipt_count"] == 4096
+
+
+def test_handle_goal_direction_enters_effect_runtime_request_scope(source_goal, tmp_path, monkeypatch, capsys):
+    from loopx.control_plane import effect_runtime
+
+    real_request = effect_runtime.effect_runtime_request
+    seen = []
+
+    def spy_request(method, payload, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return real_request(method, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    code, payload = call(source_goal, tmp_path, capsys, "inspect", actor="agent-a")
+
+    assert code == 0, payload
+    assert payload["ok"] is True
+    assert "goal.direction.execute" in [m for m, _ in seen]
+    assert all(scope is not None for _, scope in seen)
+    assert len({id(scope) for _, scope in seen}) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

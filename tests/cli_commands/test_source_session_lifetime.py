@@ -1601,3 +1601,33 @@ def test_explicit_source_authority_creation_recovers_original_after_response_los
     assert main(args) == 0
     assert json.loads(capsys.readouterr().out)["storage_initialization"]["provider_revision"] == dropped[0]["provider_revision"]
     restart_effect_runtime()
+
+
+def test_handle_project_command_enters_effect_runtime_request_scope(tmp_path, monkeypatch, capsys):
+    from loopx.control_plane import effect_runtime
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry = tmp_path / "project/.loopx/registry.json"
+    args = _registration_arguments(registry, tmp_path / "project", runtime_root=tmp_path / "runtime")
+    args += ["--registered-agent", "agent-a", "--canonical-storage", "sqlite"]
+
+    real_request = effect_runtime.effect_runtime_request
+    seen = []
+
+    def spy_request(method, payload, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return real_request(method, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    code = main(args)
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 0, payload
+    assert payload["ok"] is True
+    assert seen
+    assert all(scope is not None for _, scope in seen)
+    assert len({id(scope) for _, scope in seen}) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
