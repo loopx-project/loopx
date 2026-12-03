@@ -103,20 +103,37 @@ def prepare_turn_host_request(
 def bind_codex_role_preview(
     args: argparse.Namespace, plan: dict[str, Any], *, project: Path,
     runtime_root: Path, registry_path: Path, has_validator: bool,
+    goal_admission: FirstPartyHostGoalAdmission | None = None,
 ) -> dict[str, Any] | None:
     host = plan["host"]
     pinned = host.get("codex_role_preview")
     directory = getattr(args, "codex_controller_worker_preview", None)
+    predecessor = getattr(args, "codex_controller_worker_continue_from", None)
     if directory is None:
+        if predecessor is not None:
+            raise ValueError("Continuing native roles requires the original preview workspace")
         return {"digest": None} if pinned is not None else None
-    if getattr(args, "resume_turn_key", None) and pinned is None:
-        raise ValueError("cannot change the original Turn to the native role preview")
+    if getattr(args, "resume_turn_key", None):
+        if pinned is None:
+            raise ValueError("cannot change the original Turn to the native role preview")
+        if predecessor is not None and predecessor != host.get("codex_role_predecessor"):
+            raise ValueError("cannot change the original native role predecessor")
+        predecessor = host.get("codex_role_predecessor")
+    from ..control_plane.turn_driver.journal_store import TURN_KEY_RE
+
+    if predecessor is not None and not TURN_KEY_RE.fullmatch(predecessor):
+        raise ValueError("Native role continuation requires an exact predecessor Turn key")
+    if predecessor is not None and predecessor == plan["transaction"]["turn_key"]:
+        raise ValueError("Native role continuation requires a new Turn identity")
+    context = "resume" if predecessor is not None else "fresh"
     timeout = args.timeout_seconds
     if (args.host != "codex-cli" or args.execution_mode != "isolated-headless"
-            or args.iteration_context != "fresh" or args.codex_sandbox != "workspace-write"
+            or args.iteration_context != context or args.codex_sandbox != "workspace-write"
             or timeout is None or not math.isfinite(timeout) or timeout <= 0
             or not has_validator):
-        raise ValueError("Codex role preview requires isolated-headless, fresh, workspace-write, a positive deadline and a validator")
+        raise ValueError(
+            f"Codex role preview requires isolated-headless, {context} context, workspace-write, a positive deadline and a validator"
+        )
     if any(getattr(args, key, None) for key in (
         "codex_operation_tools", "codex_mcp_server_json", "quiet_turn", "epoch_prefetch_json", "semantic_unit_fold_json",
     )):
@@ -150,22 +167,53 @@ def bind_codex_role_preview(
     digest = hashlib.sha256(f"{native_profile}:{timeout}".encode()).hexdigest()
     if pinned is not None and digest != pinned:
         raise ValueError("native role preview options differ from the original Turn")
-    plan["host"] = {**host, "codex_role_preview": digest}
-    return {"digest": digest, **options}
+    creation_binding = host.get("codex_role_creation_binding")
+    if goal_admission is not None and (pinned is None or creation_binding is not None):
+        from ..control_plane.turn_driver.codex_role_continuity import role_creation_binding
+
+        current_binding = role_creation_binding(runtime_root, goal_admission)
+        if pinned is not None and creation_binding != current_binding:
+            raise ValueError("The original native role Goal creation no longer matches")
+        creation_binding = current_binding
+        if predecessor is not None and creation_binding is None and plan.get("goal_ref") is None:
+            raise ValueError("Native role continuation requires the original canonical Goal creation")
+    if pinned is None:
+        plan["host"] = {**host, "codex_role_preview": digest, "codex_role_native_profile": native_profile,
+            **({"codex_role_creation_binding": creation_binding} if creation_binding is not None else {}),
+            **({"codex_role_predecessor": predecessor} if predecessor is not None else {})}
+    return {"digest": digest, "predecessor": predecessor, "creation_binding": creation_binding, **options}
 
 
-def build_codex_role_host_runner(options: dict[str, Any], admission: FirstPartyHostGoalAdmission) -> JournaledRoleHostRunner:
+def build_codex_role_host_runner(
+    options: dict[str, Any], admission: FirstPartyHostGoalAdmission, *, runtime_root: Path,
+) -> JournaledRoleHostRunner:
     from ..control_plane.turn_driver.codex_roles import recover_codex_role_result, run_codex_roles
 
+    predecessor = options.get("predecessor")
+    inherited_sessions = None
+
+    def prepare(request):
+        nonlocal inherited_sessions
+        from ..control_plane.turn_driver.codex_role_continuity import resolve_role_predecessor
+
+        home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
+        inherited_sessions = resolve_role_predecessor(request, runtime_root=runtime_root, turn_key=predecessor,
+            workspace=options["workspace"], home=home, profile=options["profile_digest"],
+            creation_binding=options["creation_binding"])
+
     def run(request, record_observation):
+        if predecessor is not None and inherited_sessions is None:
+            raise ValueError("The original native role pair was not qualified for this Turn")
         return run_codex_roles(request, admission=admission, record_observation=record_observation,
-            **{key: value for key, value in options.items() if key != "digest"})
+            inherited_sessions=inherited_sessions,
+            **{key: value for key, value in options.items() if key not in {"digest", "predecessor", "creation_binding"}})
 
     def recover(request, observation):
         home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
         return recover_codex_role_result(request, observation, workspace=options["workspace"], home=home)
 
-    return JournaledRoleHostRunner(run, options["digest"], options.get("write_scope"), recover)
+    return JournaledRoleHostRunner(run, options["digest"], options.get("write_scope"), recover,
+        prepare if predecessor is not None else None)
 
 
 def build_codex_cli_host_runner(

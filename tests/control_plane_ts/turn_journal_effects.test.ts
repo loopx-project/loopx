@@ -149,9 +149,18 @@ test("native role observations stay distinct and append-only in the original Hos
   const path = join(root, "turn.json");
   try {
     const snapshot = journal();
-    (snapshot.plan as Record<string, unknown>).host = {
+    const plan = snapshot.plan as Record<string, unknown>;
+    const host = {
       kind: "codex-cli", execution_mode: "isolated-headless", codex_role_preview: "a".repeat(64),
     };
+    const continuation = {
+      ...host, codex_role_native_profile: "b".repeat(64), codex_role_predecessor: "sha256:" + "c".repeat(64),
+    };
+    plan.host = continuation;
+    await assert.rejects(commitTurnJournal({path, journal: snapshot}), /codex_role_observation_invalid/);
+    plan.host = {...continuation, codex_role_creation_binding: "d".repeat(64), codex_role_predecessor: snapshot.turn_key};
+    await assert.rejects(commitTurnJournal({path, journal: snapshot}), /codex_role_observation_invalid/);
+    plan.host = {...continuation, codex_role_creation_binding: "d".repeat(64)};
     snapshot.host_attempt_count = 1;
     const observation = (sessions: Record<string, string>, attempt = 1) => ({
       ...snapshot, codex_role_observation: {attempt, sessions},
@@ -168,14 +177,22 @@ test("native role observations stay distinct and append-only in the original Hos
       journal: observation({controller: "control", worker: "work"}, 2)}), /codex_role_observation_invalid/);
     assert.equal(await readFile(path, "utf8"), original);
     const both = observation({controller: "control", worker: "work"});
-    const delivery = (digest: string) => ({
-      ...both, codex_role_observation: {...both.codex_role_observation, controller_input_sha256: digest},
+    const delivery = (digest: string, workerDigest?: string) => ({
+      ...both, codex_role_observation: {
+        ...both.codex_role_observation, controller_input_sha256: digest,
+        ...(workerDigest ? {worker_input_sha256: workerDigest} : {}),
+      },
     });
     await assert.rejects(commitTurnJournal({path, journal: delivery("unbound")}), /codex_role_observation_invalid/);
     await commitTurnJournal({path, journal: delivery("a".repeat(64))});
     await commitTurnJournal({path, journal: delivery("b".repeat(64))});
     await assert.rejects(commitTurnJournal({path, journal: both}), /Controller delivery can only advance/);
-    const observed = delivery("b".repeat(64));
+    const observed = delivery("c".repeat(64), "e".repeat(64));
+    await commitTurnJournal({path, journal: observed});
+    await assert.rejects(commitTurnJournal({path, journal: delivery("c".repeat(64), "f".repeat(64))}),
+      /delivery digests must advance together/);
+    await assert.rejects(commitTurnJournal({path, journal: delivery("d".repeat(64), "e".repeat(64))}),
+      /delivery digests must advance together/);
     const usage = (token_usage: Record<string, unknown>) => ({
       ...observed, codex_role_observation: {...observed.codex_role_observation, token_usage},
     });
@@ -185,7 +202,11 @@ test("native role observations stay distinct and append-only in the original Hos
       /codex_role_observation_invalid/);
     await assert.rejects(commitTurnJournal({path, journal: usage({controller: {...counters, input_tokens: 2 ** 53}})}),
       /codex_role_observation_invalid/);
-    await commitTurnJournal({path, journal: usage({controller: counters})});
+    const sealed = usage({controller: counters});
+    await commitTurnJournal({path, journal: sealed});
+    await assert.rejects(commitTurnJournal({path, journal: {...sealed, codex_role_observation: {
+      ...sealed.codex_role_observation, worker_input_sha256: "f".repeat(64),
+    }}}), /Final native role usage and session observations are immutable/);
     await assert.rejects(commitTurnJournal({path, journal: usage({controller: {...counters, output_tokens: 4}})}),
       /Final native role usage and session observations are immutable/);
     await assert.rejects(commitTurnJournal({path, journal: observed}), /Final native role usage and session observations are immutable/);
