@@ -450,6 +450,15 @@ experiment design effort remain unmeasured. These tasks provide no evidence
 of an outcome or measured cost advantage from selective planning.
 [Recompute settlement, independent checks, forecast order and timing error for each Turn](https://github.com/loopx-project/loopx/pull/9681#issuecomment-7292653898).
 
+**Fixed duration reference.** A retrospective calculation used the median of
+the four earlier current-method Turns that settled and had a recorded forecast.
+Remaining time runs from the first observed forecast to Host completion. The
+same 61.7-second estimate had mean absolute errors of 17.1 and 21.7 seconds on
+the four later current-method and four selective-planning Turns, respectively.
+The reference retained lower errors after excluding any one case from the
+earlier fit. The cohorts ran on different revisions, and the later Turns all
+passed. A future prospective comparison can freeze this reference in advance.
+
 **Request usage in the saved sessions.** The request records reconciled with
 the native cumulative counters in all 24 sessions from the three comparisons
 below. The counts deduplicate model responses. The saved sessions contained
