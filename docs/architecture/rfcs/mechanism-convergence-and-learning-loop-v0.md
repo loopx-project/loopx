@@ -973,6 +973,19 @@ Turn adapter exposed the original pending effect and prevented a fresh Host
 start. The readback used the original capture bytes. Settlement appended one
 debit, replay appended none, and a fresh Turn selected the successor.
 
+**Installed C1/C4/C9 recovery.** On main at `afa833a7d8`, the installed Core
+2.4.1 worker recovered the original Turn through the linked Goal on File and
+SQLite, then selected the same successor Todo as the CLI. A later capture
+held new work while the prepared Turn was unsettled. Addressing that Turn
+replayed its original proof with no extra debit. The C9 host request used the
+C1 capture decision directly, with the legacy paired input absent. This
+qualifies local installed selection and recovery for the exercised workflow.
+Matched outcome and complete-cost comparisons remain open.
+[Exact main revision](https://github.com/loopx-project/loopx/commit/afa833a7d868f91a05742c7e97e99e11d8a8e634) ·
+[C1 readback](https://github.com/loopx-project/loopx/pull/10011) ·
+[C4 settlement](https://github.com/loopx-project/loopx/pull/10001) ·
+[C9 planning](https://github.com/loopx-project/loopx/pull/10024)
+
 Backend names also need actual provider evidence. The shared
 [local authority fixture](../../../tests/control_plane/canonical_authority_fixture.py)
 now rejects unsupported providers before storage or writer-fence effects;

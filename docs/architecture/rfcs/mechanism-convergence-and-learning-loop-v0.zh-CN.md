@@ -760,6 +760,16 @@ Goal 来源。[File/SQLite worker 回归](../../../tests/control_plane/test_work
 并阻止启动新的 Host。捕获文件逐字节保留。原 Turn 结算扣额一次，重放零扣额，
 新 Turn 选中后继工作。
 
+**C1/C4/C9 安装态恢复。** 在主线 `afa833a7d8` 上，已安装的 Core 2.4.1 Worker
+经链接的 Goal 恢复原 Turn。File 和 SQLite 上，Worker 与 CLI 随后选中同一个后继
+Todo。已准备的 Turn 尚未结算时，新捕获继续暂停新工作。按原 Turn 读回时重放原证明，
+没有额外扣额。C9 Host 请求直接使用 C1 捕获的决定，旧配对输入已移除。这验证了
+该流程的本地安装态选择与恢复。配对成果和完整成本仍待验收。
+[主线提交](https://github.com/loopx-project/loopx/commit/afa833a7d868f91a05742c7e97e99e11d8a8e634) ·
+[C1 补读](https://github.com/loopx-project/loopx/pull/10011) ·
+[C4 结算](https://github.com/loopx-project/loopx/pull/10001) ·
+[C9 计划](https://github.com/loopx-project/loopx/pull/10024)
+
 后端名称也须有实际 provider 证据。共享的
 [本地 authority fixture](../../../tests/control_plane/canonical_authority_fixture.py)
 现于存储或 writer-fence 副作用前拒绝不支持的 provider；
