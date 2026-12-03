@@ -22,6 +22,68 @@ import shlex
 from typing import Any
 
 
+CLI_COMPAT_DISTRIBUTION = "loopx-cli-compat"
+
+
+def active_core_distribution() -> Distribution | None:
+    """Identify Core from the active package location, including meta installs."""
+    try:
+        core = distribution("loopx-core")
+        installed = Path(core.locate_file("loopx/python_install_owner.py")).resolve()
+    except (PackageNotFoundError, OSError, RuntimeError):
+        return None
+    return core if installed == Path(__file__).resolve() else None
+
+
+def monolithic_cli_available() -> bool:
+    """The full parser can also be supplied by a separate split distribution."""
+    return active_core_distribution() is None and find_spec("loopx.cli") is not None
+
+
+def inspect_cli_compatibility_distribution(
+    *, builtin_cli_present: bool | None = False,
+) -> dict[str, Any]:
+    """Inspect the fallback and the exact release assembly that can run it."""
+    state = inspect_builtin_capability_distribution(
+        CLI_COMPAT_DISTRIBUTION,
+        ("loopx.cli", "loopx.canary"),
+        builtin_cli_present=builtin_cli_present,
+        resources=("loopx/cli.py", "loopx/canary/planner.py", "loopx/canary/premerge.py", "loopx/canary/runner.py"),
+    )
+    if not state["ready"] or state["core_version"] is None:
+        return state
+
+    version = state["core_version"]
+    names = ("loopx-core", *CORE_RUNTIME_COMPANION_DISTRIBUTIONS)
+    expected = {f"{name}=={version}" for name in names}
+    try:
+        declared = set(distribution(CLI_COMPAT_DISTRIBUTION).requires or ())
+    except PackageNotFoundError:
+        declared = set()
+    if declared != expected:
+        state.update(ready=False, reason="invalid_companion_metadata", reasons=["invalid_companion_metadata"])
+        return state
+
+    unavailable = []
+    for name in names:
+        try:
+            if distribution(name).version == version:
+                continue
+        except PackageNotFoundError:
+            pass
+        unavailable.append(f"{name}=={version}")
+    if unavailable:
+        state.update(
+            ready=False, reason="release_dependency_unavailable", reasons=["release_dependency_unavailable"],
+            unavailable_dependencies=unavailable,
+        )
+    return state
+
+
+def split_cli_compatibility_ready() -> bool:
+    return bool(inspect_cli_compatibility_distribution()["ready"])
+
+
 def installed_loopx_distribution(lookup: Callable[[str], Distribution]) -> Distribution:
     """Select the runtime distribution recorded by the installation.
 
@@ -146,7 +208,7 @@ def inspect_builtin_capability_distribution(
 ) -> dict[str, Any]:
     """Inspect companion capability installation, version, and file ownership."""
     if builtin_cli_present is None:
-        builtin_cli_present = find_spec("loopx.cli") is not None
+        builtin_cli_present = monolithic_cli_available()
     if builtin_cli_present:
         return {
             "distribution": distribution_name,
@@ -271,6 +333,14 @@ def builtin_capability_installed(
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
 RESEARCH_DISTRIBUTION = "loopx-capability-research"
 BENCHMARK_TOOLKIT_DISTRIBUTION = "loopx-capability-benchmark-toolkit"
+CORE_RUNTIME_COMPANION_DISTRIBUTIONS = (
+    WORKSPACE_DISTRIBUTION,
+    BENCHMARK_TOOLKIT_DISTRIBUTION,
+    "loopx-capability-agent-turn-recall",
+    "loopx-capability-pull-request-review",
+    "loopx-capability-issue-fix",
+    RESEARCH_DISTRIBUTION,
+)
 
 _CORE_DEPENDENCY_CONSTRAINT = re.compile(
     r"^\s*loopx[-_.]+core\s*(?:\[[^\]]+\]\s*)?\(?\s*(?:==|!=|<=?|>=?|~=|@)",
