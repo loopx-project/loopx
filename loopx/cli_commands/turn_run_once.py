@@ -854,6 +854,8 @@ def execute_turn_run_once(
         )
 
         strategy_config = resolve_context_strategy_config(
+            host_id=args.host,
+            host_options=vars(args),
             cli_mode=getattr(args, "context_strategy_mode", None),
             cli_json=getattr(args, "context_strategy_json", None),
             registry_path=registry_path,

@@ -85,26 +85,32 @@ def _ensure_builtin_host_descriptors_loaded(host_id: str) -> None:
 def resolve_host_supported_capabilities(
     host_id: str,
     *,
-    override: list[str] | tuple[str, ...] | None = None,
+    override: object = None,
+    host_options: Mapping[str, Any] | None = None,
 ) -> tuple[str, ...]:
     """Return physical HostCapabilities flags registered for ``host_id``."""
-    if override is not None:
-        return tuple(str(flag).strip() for flag in override if str(flag).strip())
     normalized = (host_id or "").strip() or "generic-cli"
     _ensure_builtin_host_descriptors_loaded(normalized)
     descriptor = DEFAULT_HOST_CAPABILITIES_REGISTRY.get(normalized)
-    if descriptor is not None:
-        return tuple(descriptor.supported_capabilities)
-    if normalized == "dsh":
-        # In-tree DSH supports clean epoch reset and in-tree span fold (#9503).
-        return ("epoch_reset", "in_tree_span_fold")
-    if normalized == "generic-cli":
-        return ("epoch_reset",)
-    return ()
+    if isinstance(override, (list, tuple)):
+        flags = tuple(str(flag).strip() for flag in override if str(flag).strip())
+        if host_options is None or "epoch_reset" not in flags:
+            return flags
+    elif descriptor is not None:
+        flags = tuple(descriptor.supported_capabilities)
+    else:
+        return ("epoch_reset",) if normalized == "generic-cli" else ()
+    if descriptor is None or descriptor.epoch_reset_probe is None:
+        return flags
+    if descriptor.epoch_reset_probe(host_options or {}):
+        return flags if "epoch_reset" in flags else (*flags, "epoch_reset")
+    return tuple(flag for flag in flags if flag != "epoch_reset")
 
 
 def resolve_context_strategy_config(
     *,
+    host_id: str | None = None,
+    host_options: Mapping[str, Any] | None = None,
     cli_mode: str | None = None,
     cli_json: Mapping[str, Any] | None = None,
     registry_path: Path | None = None,
@@ -114,6 +120,16 @@ def resolve_context_strategy_config(
     """Resolve effective context-strategy mode, honoring explicit ``off`` overrides."""
     if cli_mode is not None and cli_mode not in CONTEXT_STRATEGY_MODES:
         raise ValueError(f"context_strategy_mode must be one of {CONTEXT_STRATEGY_MODES}")
+
+    def auto(settings: Mapping[str, Any]) -> dict[str, Any]:
+        config = {**settings, "mode": "auto", "enabled": True}
+        if host_id is not None:
+            flags = resolve_host_supported_capabilities(
+                host_id, override=settings.get("supported_capabilities_override"), host_options=host_options,
+            )
+            config["supported_capabilities_override"] = list(flags)
+        return config
+
     cfg_json = _as_dict(cli_json)
     if cfg_json:
         json_mode = cfg_json.get("mode")
@@ -122,12 +138,12 @@ def resolve_context_strategy_config(
         if cli_mode == "off" or json_mode == "off" or cfg_json.get("enabled") is False:
             return {"mode": "off", "enabled": False}
         if cli_mode == "auto" or json_mode == "auto" or cfg_json.get("enabled") is True:
-            return {**cfg_json, "mode": "auto", "enabled": True}
+            return auto(cfg_json)
 
     if cli_mode == "off":
         return {"mode": "off", "enabled": False}
     if cli_mode == "auto":
-        return {"mode": "auto", "enabled": True}
+        return auto({})
 
     # Check Goal policy in registry when CLI flags are omitted.
     if registry_path is not None and goal_id and registry_path.is_file():
@@ -142,7 +158,7 @@ def resolve_context_strategy_config(
             if goal_cs.get("mode") == "off" or goal_cs.get("enabled") is False:
                 return {"mode": "off", "enabled": False}
             if goal_cs.get("mode") == "auto" or goal_cs.get("enabled") is True:
-                return {**goal_cs, "mode": "auto", "enabled": True}
+                return auto(goal_cs)
         except ProjectRegistryProtocolError:
             return {"mode": "off", "enabled": False}
         except (OSError, TypeError, ValueError):
@@ -152,7 +168,7 @@ def resolve_context_strategy_config(
     if isinstance(decision, Mapping):
         dec_cs = _as_dict(decision.get("context_strategy"))
         if dec_cs.get("mode") == "auto":
-            return {**dec_cs, "mode": "auto", "enabled": True}
+            return auto(dec_cs)
 
     return {"mode": "off", "enabled": False}
 
@@ -504,6 +520,11 @@ def prepare_planned_iteration_context_for_strategy(
     ):
         return requested_iteration_context, None
 
+    if "epoch_reset" not in resolve_host_supported_capabilities(
+        host, override=strategy_config.get("supported_capabilities_override"),
+    ):
+        return requested_iteration_context, None
+
     if not persist_backup:
         state = read_context_strategy_state(
             runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope, todo_id=todo_id,
@@ -814,11 +835,6 @@ def context_strategy_turn_registration(
     session_scope = str(context_policy.get("binding_scope") or "todo")
     host_info = _as_dict(payload.get("host"))
     host_id = str(host_info.get("kind") or strategy_config.get("host") or "codex-cli")
-    override_caps = strategy_config.get("supported_capabilities_override")
-    supported_caps = resolve_host_supported_capabilities(
-        host_id,
-        override=override_caps if isinstance(override_caps, (list, tuple)) else None,
-    )
 
     def produce() -> Mapping[str, Any]:
         if not enabled:
@@ -828,6 +844,9 @@ def context_strategy_turn_registration(
                 "instructions": [],
                 "result_fields": {},
             }
+        supported_caps = resolve_host_supported_capabilities(
+            host_id, override=strategy_config.get("supported_capabilities_override"),
+        )
         todo_id = _planned_todo_id(payload)
         planned_mode = context_policy.get("mode")
         planned_tx = _as_dict(payload.get("transaction"))
@@ -868,8 +887,7 @@ def context_strategy_turn_registration(
             if pending is not None:
                 if (
                     pending.get("adopted_operator") == "EpochReset"
-                    and planned_mode is not None
-                    and planned_mode != "fresh"
+                    and ("epoch_reset" not in supported_caps or planned_mode not in (None, "fresh"))
                 ):
                     pending = None
                 else:
@@ -1038,10 +1056,8 @@ def evaluate_and_commit_turn_context_strategy(
     session_scope = str(context_policy.get("binding_scope") or "todo")
     host_info = _as_dict(plan.get("host"))
     host_id = str(host_info.get("kind") or strategy_config.get("host") or "codex-cli")
-    override_caps = strategy_config.get("supported_capabilities_override")
     supported_caps = resolve_host_supported_capabilities(
-        host_id,
-        override=override_caps if isinstance(override_caps, (list, tuple)) else None,
+        host_id, override=strategy_config.get("supported_capabilities_override"),
     )
     forced_session_mode = str(strategy_config.get("forced_session_mode") or "dynamic")
     todo_id = _planned_todo_id(plan)

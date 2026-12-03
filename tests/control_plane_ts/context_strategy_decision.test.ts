@@ -55,6 +55,15 @@ test("resolveHostContextStrategyExecution enforces HostCapabilities and native r
   assert.equal(codexLockedResume.replaces_prior_history, false);
   assert.equal(codexLockedResume.host_downgrade_reason, "native_resume_retains_history");
 
+  for (const proposed_operator of ["EpochReset", "FoldToReceipt"]) {
+    const input = {proposed_operator, boundary_kind: "todo_settled", host_id: "dsh"};
+    const fallback = resolveHostContextStrategyExecution({...input, supported_capabilities: ["session_identity_binding"]});
+    assert.equal(fallback.effective_operator_candidate, "KeepRaw");
+    assert.equal(fallback.replaces_prior_history, false);
+    const qualified = resolveHostContextStrategyExecution({...input, supported_capabilities: ["epoch_reset"]});
+    assert.equal(qualified.effective_operator_candidate, "EpochReset");
+  }
+
   const dshSpanFold = resolveHostContextStrategyExecution({
     proposed_operator: "FoldToReceipt",
     boundary_kind: "todo_settled",

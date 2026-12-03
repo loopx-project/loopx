@@ -28,10 +28,7 @@ def dsh_session_id_matches_lineage(session_id: str, lineage_id: str) -> bool:
     return re.fullmatch(re.escape(lineage_id) + r"(?:-[0-9a-f]{32})?", session_id) is not None
 
 
-def dsh_session_profile_digest(arguments: Mapping[str, Any]) -> str | None:
-    """Bind the exact installed SDK and runtime when the SDK supports restore."""
-    if arguments.get("runtime_bin") is not None or not DSH_HOST_CAPABILITIES.supports("session_identity_binding"):
-        return None
+def restorable_sdk_versions() -> dict[str, str] | None:
     try:
         versions = {name: version(name) for name in _BUNDLED_DSH_DISTRIBUTIONS}
         if len(set(versions.values())) != 1:
@@ -41,6 +38,17 @@ def dsh_session_profile_digest(arguments: Mapping[str, Any]) -> str | None:
         return None
     harness = getattr(sdk, "DeepSeekHarness", None)
     if not callable(getattr(harness, "resume_session", None)):
+        return None
+
+    return versions
+
+
+def dsh_session_profile_digest(arguments: Mapping[str, Any]) -> str | None:
+    """Bind the exact installed SDK and runtime when the SDK supports restore."""
+    if arguments.get("runtime_bin") is not None or not DSH_HOST_CAPABILITIES.supports("session_identity_binding"):
+        return None
+    versions = restorable_sdk_versions()
+    if versions is None:
         return None
 
     cordis = arguments.get("cordis")
