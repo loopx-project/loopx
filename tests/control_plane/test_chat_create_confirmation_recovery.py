@@ -737,3 +737,263 @@ def test_real_chat_http_monitor_scope_lock_serializes_backfill_and_concurrent_ed
         assert final_snapshot["todos"][0]["cadence"] == "3h"
         final_scope = steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")
         assert final_scope is not None and final_scope["include_inbox"] is False
+
+
+def test_real_chat_http_monitor_update_applies_scope_after_unrelated_goal_todo(
+    confirmation, monkeypatch
+):
+    service, registry, runtime, provider = confirmation
+    with _chat_http_server(service) as port:
+        create_status, create_preview = _http_post_json(
+            port,
+            "/api/actions/preview",
+            _scoped_monitor_create_payload(f"http-update-unrelated-create-{provider}", include_inbox=True, cadence="2h"),
+        )
+        assert create_status == 201, create_preview
+        create_id = create_preview["proposal"]["proposal_id"]
+        created_status, created = _http_post_json(port, f"/api/actions/{create_id}/apply")
+        assert created_status == 200, created
+        assert created["proposal"]["receipt"]["signal_scope_status"] == "applied"
+        todo_id = created["proposal"]["receipt"]["resource_ids"]["todo_id"]
+        assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")["include_inbox"] is True
+
+        edit_status, edit_preview = _http_post_json(
+            port,
+            "/api/actions/preview",
+            _scoped_monitor_edit_payload(
+                todo_id, f"http-update-unrelated-edit-{provider}", cadence="3h", include_inbox=False
+            ),
+        )
+        assert edit_status == 201, edit_preview
+        edit_id = edit_preview["proposal"]["proposal_id"]
+
+        original_write_if = steward_monitor.write_steward_monitor_scope_if
+        injected: dict[str, object] = {}
+
+        def add_unrelated_todo_before_scope_write(*args, **kwargs):
+            if kwargs.get("operation") == "monitor_update_write_scope" and not injected:
+                before_unrelated = _snapshot(runtime)["provider_revision"]
+                added = add_goal_todo(
+                    registry_path=registry,
+                    goal_id="goal-a",
+                    role="agent",
+                    text="Unrelated Goal Todo added between monitor update and scope write",
+                )
+                after_unrelated = _snapshot(runtime)["provider_revision"]
+                injected["todo_id"] = added["todo_id"]
+                injected["before_revision"] = before_unrelated
+                injected["after_revision"] = after_unrelated
+            return original_write_if(*args, **kwargs)
+
+        monkeypatch.setattr(steward_monitor, "write_steward_monitor_scope_if", add_unrelated_todo_before_scope_write)
+        apply_status, applied = _http_post_json(port, f"/api/actions/{edit_id}/apply")
+        assert apply_status == 200, applied
+        assert injected["todo_id"] != todo_id
+        assert injected["after_revision"] != injected["before_revision"]
+
+        proposal = applied["proposal"]
+        assert proposal["status"] == "applied"
+        assert proposal["receipt"]["outcome"] == "monitor_updated"
+        assert proposal["receipt"]["projection_verified"] is True
+        assert proposal["receipt"]["signal_scope_status"] == "applied"
+        assert proposal["receipt"]["current_signal_scope"]["include_inbox"] is False
+
+        persisted_scope = steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")
+        assert persisted_scope is not None and persisted_scope["include_inbox"] is False
+        assert persisted_scope == proposal["receipt"]["current_signal_scope"]
+
+        replay_status, replayed = _http_post_json(port, f"/api/actions/{edit_id}/apply")
+        assert replay_status == 200, replayed
+        assert replayed["proposal"]["receipt"] == proposal["receipt"]
+        assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health") == persisted_scope
+
+
+@pytest.mark.parametrize("supersede_kind", ["schedule_and_scope", "scope_only"])
+def test_real_chat_http_monitor_update_preserves_superseding_monitor_edit_truthfully(
+    confirmation, monkeypatch, supersede_kind
+):
+    service, _registry, runtime, provider = confirmation
+    with _chat_http_server(service) as port:
+        create_status, create_preview = _http_post_json(
+            port,
+            "/api/actions/preview",
+            _scoped_monitor_create_payload(
+                f"http-supersede-create-{provider}-{supersede_kind}", include_inbox=True, cadence="2h"
+            ),
+        )
+        assert create_status == 201, create_preview
+        create_id = create_preview["proposal"]["proposal_id"]
+        created_status, created = _http_post_json(port, f"/api/actions/{create_id}/apply")
+        assert created_status == 200, created
+        todo_id = created["proposal"]["receipt"]["resource_ids"]["todo_id"]
+
+        edit1_status, edit1_preview = _http_post_json(
+            port,
+            "/api/actions/preview",
+            _scoped_monitor_edit_payload(
+                todo_id, f"http-supersede-edit1-{provider}-{supersede_kind}", cadence="3h", include_inbox=False
+            ),
+        )
+        assert edit1_status == 201, edit1_preview
+        edit1_id = edit1_preview["proposal"]["proposal_id"]
+
+        edit1_paused, edit2_done = Event(), Event()
+        original_write_if = steward_monitor.write_steward_monitor_scope_if
+        paused_once = False
+
+        def pause_edit1_before_scope_lock(*args, **kwargs):
+            nonlocal paused_once
+            if kwargs.get("operation") == "monitor_update_write_scope" and not paused_once:
+                paused_once = True
+                edit1_paused.set()
+                assert edit2_done.wait(15), "superseding monitor edit did not finish"
+            return original_write_if(*args, **kwargs)
+
+        monkeypatch.setattr(steward_monitor, "write_steward_monitor_scope_if", pause_edit1_before_scope_lock)
+        edit2_payload = _scoped_monitor_edit_payload(
+            todo_id,
+            f"http-supersede-edit2-{provider}-{supersede_kind}",
+            cadence="4h" if supersede_kind == "schedule_and_scope" else "3h",
+            include_inbox=True,
+        )
+        edit2_payload["normalized_parameters"]["signal_scope"]["pr_filter"] = {"exclude_drafts": True}
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending_edit1 = pool.submit(_http_post_json, port, f"/api/actions/{edit1_id}/apply")
+            try:
+                assert edit1_paused.wait(15), "edit1 did not reach pre-lock pause point"
+                edit2_preview_status, edit2_preview = _http_post_json(port, "/api/actions/preview", edit2_payload)
+                assert edit2_preview_status == 201, edit2_preview
+                edit2_id = edit2_preview["proposal"]["proposal_id"]
+                edit2_apply_status, edit2_applied = _http_post_json(port, f"/api/actions/{edit2_id}/apply")
+                assert edit2_apply_status == 200, edit2_applied
+                assert edit2_applied["proposal"]["status"] == "applied"
+                assert edit2_applied["proposal"]["receipt"]["signal_scope_status"] == "applied"
+                edit2_scope = steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")
+                assert edit2_scope is not None
+                assert edit2_scope["include_inbox"] is True
+                assert edit2_scope.get("pr_filter") == {"exclude_drafts": True}
+            finally:
+                edit2_done.set()
+            edit1_status_out, edit1_applied = pending_edit1.result(timeout=30)
+
+        assert edit1_status_out == 200, edit1_applied
+        edit1_proposal = edit1_applied["proposal"]
+        assert edit1_proposal["status"] == "applied"
+        assert edit1_proposal["receipt"]["outcome"] == "monitor_updated"
+        assert edit1_proposal["receipt"]["signal_scope_status"] == "preserved_current"
+        assert edit1_proposal["receipt"]["current_signal_scope"] == edit2_scope
+        assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health") == edit2_scope
+
+        replay_status, replayed = _http_post_json(port, f"/api/actions/{edit1_id}/apply")
+        assert replay_status == 200, replayed
+        assert replayed["proposal"]["receipt"] == edit1_proposal["receipt"]
+        assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health") == edit2_scope
+
+
+def test_real_chat_http_monitor_update_unverified_scope_preserves_safe_recovery(
+    confirmation, monkeypatch
+):
+    from loopx.chat import monitor_actions
+
+    service, registry, runtime, provider = confirmation
+    with _chat_http_server(service) as port:
+        create_status, create_preview = _http_post_json(
+            port,
+            "/api/actions/preview",
+            _scoped_monitor_create_payload(f"http-unverified-create-{provider}", include_inbox=True, cadence="2h"),
+        )
+        assert create_status == 201, create_preview
+        create_id = create_preview["proposal"]["proposal_id"]
+        created_status, created = _http_post_json(port, f"/api/actions/{create_id}/apply")
+        assert created_status == 200, created
+        todo_id = created["proposal"]["receipt"]["resource_ids"]["todo_id"]
+
+        edit_status, edit_preview = _http_post_json(
+            port,
+            "/api/actions/preview",
+            _scoped_monitor_edit_payload(
+                todo_id, f"http-unverified-edit-{provider}", cadence="3h", include_inbox=False
+            ),
+        )
+        assert edit_status == 201, edit_preview
+        edit_id = edit_preview["proposal"]["proposal_id"]
+
+        with monkeypatch.context() as faults:
+            faults.setattr(monitor_actions, "check_canonical_todo_commit_current", lambda **kwargs: "unavailable")
+            first_status, first = _http_post_json(port, f"/api/actions/{edit_id}/apply")
+
+        assert first_status == 200, first
+        failed_proposal = first["proposal"]
+        assert failed_proposal["status"] == "failed"
+        assert failed_proposal["receipt"] is None
+        assert failed_proposal["failure"]["error_code"] == "monitor_signal_scope_unverified"
+        assert failed_proposal["failure"]["retry_safe"] is True
+        assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")["include_inbox"] is True
+
+        # Even if an unrelated Goal Todo is added before retry, recovery still applies the edit's scope.
+        add_goal_todo(registry_path=registry, goal_id="goal-a", role="agent", text="Unrelated Todo before edit retry")
+
+        retry_status, retried = _http_post_json(port, f"/api/actions/{edit_id}/apply")
+        assert retry_status == 200, retried
+        recovered = retried["proposal"]
+        assert recovered["status"] == "applied"
+        assert recovered["receipt"]["outcome"] == "monitor_updated"
+        assert recovered["receipt"]["projection_verified"] is True
+        assert recovered["receipt"]["signal_scope_status"] == "applied"
+        assert recovered["receipt"]["current_signal_scope"]["include_inbox"] is False
+        assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")["include_inbox"] is False
+
+
+def test_real_chat_http_monitor_create_replay_backfills_after_unrelated_goal_todo(
+    confirmation, monkeypatch
+):
+    service, registry, runtime, provider = confirmation
+    with _chat_http_server(service) as port:
+        status, preview = _http_post_json(
+            port,
+            "/api/actions/preview",
+            _scoped_monitor_create_payload(f"http-create-unrelated-{provider}", include_inbox=True, cadence="2h"),
+        )
+        assert status == 201, preview
+        create_id = preview["proposal"]["proposal_id"]
+
+        with monkeypatch.context() as faults:
+            def fail_initial_scope_write(*args, **kwargs):
+                raise OSError("interrupted before initial monitor scope write")
+
+            faults.setattr(steward_monitor_scope, "_write_steward_monitor_scope_file", fail_initial_scope_write)
+            fail_status, failed = _http_post_json(port, f"/api/actions/{create_id}/apply")
+            assert fail_status == 424, failed
+
+        after_create = _snapshot(runtime)
+        assert len(after_create["todos"]) == 1
+        todo_id = after_create["todos"][0]["todo_id"]
+        assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health") is None
+
+        # An unrelated Goal Todo advances Goal provider_revision without touching this Monitor.
+        unrelated = add_goal_todo(
+            registry_path=registry,
+            goal_id="goal-a",
+            role="agent",
+            text="Unrelated Goal Todo before monitor create replay",
+        )
+        assert unrelated["todo_id"] != todo_id
+        assert _snapshot(runtime)["provider_revision"] != after_create["provider_revision"]
+
+        replay_status, replayed = _http_post_json(port, f"/api/actions/{create_id}/apply")
+        assert replay_status == 200, replayed
+        proposal = replayed["proposal"]
+        assert proposal["status"] == "applied"
+        assert proposal["receipt"]["outcome"] == "monitor_created"
+        assert proposal["receipt"]["resource_ids"]["todo_id"] == todo_id
+        assert proposal["receipt"]["signal_scope_status"] == "applied"
+        assert proposal["receipt"]["current_signal_scope"]["include_inbox"] is True
+
+        persisted_scope = steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")
+        assert persisted_scope is not None and persisted_scope["include_inbox"] is True
+        assert persisted_scope == proposal["receipt"]["current_signal_scope"]
+
+        second_status, second_replay = _http_post_json(port, f"/api/actions/{create_id}/apply")
+        assert second_status == 200, second_replay
+        assert second_replay["proposal"]["receipt"] == proposal["receipt"]

@@ -12,7 +12,7 @@ from ..chat import todo_create_was_duplicate
 from ..chat_action_store import action_checkpoint_steps, is_todo_create_recovery
 from ..control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityUnavailable,
-    read_canonical_todos_if_promoted,
+    check_canonical_todo_commit_current,
 )
 from ..control_plane.todos.mutation_api import add_goal_todo
 from ..file_lock import LOCK_HOLDER_DEAD, LOCK_HOLDER_RELEASED, lock_holder_liveness, try_exclusive_file_lock
@@ -149,37 +149,49 @@ class ChatTodoCreationMixin:
                 return "not_applied", None
             return ("matched_existing" if current_scope == requested_scope else "preserved_current"), current_scope
         commit_revision = result.get("provider_revision")
-        created_todo = result.get("todo") if isinstance(result.get("todo"), dict) else None
+        commit_cursor = result.get("cursor")
+        raw_original = result.get("original_receipt")
+        commit_operation_id = (
+            raw_original.get("operation_id")
+            if isinstance(raw_original, Mapping) and isinstance(raw_original.get("operation_id"), str)
+            else (result.get("operation_id") if isinstance(result.get("operation_id"), str) else None)
+        )
+        has_commit_witness = (
+            isinstance(commit_revision, str)
+            and bool(commit_revision)
+            and isinstance(commit_cursor, str)
+            and bool(commit_cursor)
+        )
 
-        def _at_commit_revision() -> bool:
-            if not isinstance(commit_revision, str) or not commit_revision or created_todo is None:
-                return False
-            current_authority = read_canonical_todos_if_promoted(
-                runtime_root=source.runtime_root, goal_id=goal_id
+        def _commit_ownership() -> str:
+            if not has_commit_witness:
+                return "unavailable"
+            return check_canonical_todo_commit_current(
+                runtime_root=source.runtime_root,
+                goal_id=goal_id,
+                todo_id=todo_id,
+                provider_revision=str(commit_revision),
+                cursor=str(commit_cursor),
+                operation_id=commit_operation_id,
             )
-            if not isinstance(current_authority, dict):
-                return False
-            if current_authority.get("provider_revision") != commit_revision:
-                return False
-            current_todos = current_authority.get("todos")
-            if not isinstance(current_todos, list):
-                return False
-            current_todo = next(
-                (item for item in current_todos if isinstance(item, dict) and item.get("todo_id") == todo_id),
-                None,
-            )
-            return current_todo is not None and current_todo == created_todo
 
         if result.get("status") == "applied":
-            has_commit_witness = (
-                isinstance(commit_revision, str) and bool(commit_revision) and created_todo is not None
-            )
+            commit_state = "current" if not has_commit_witness else "unavailable"
+
+            def _should_write_initial_scope(_current: dict[str, object] | None) -> bool:
+                nonlocal commit_state
+                if not has_commit_witness:
+                    commit_state = "current"
+                    return True
+                commit_state = _commit_ownership()
+                return commit_state == "current"
+
             wrote, persisted_scope = write_steward_monitor_scope_if(
                 source.runtime_root,
                 goal_id,
                 target_key,
                 requested_scope,
-                predicate=(lambda _current: _at_commit_revision()) if has_commit_witness else (lambda _current: True),
+                predicate=_should_write_initial_scope,
                 operation="monitor_create_write_scope",
             )
             if wrote and persisted_scope is not None:
@@ -195,19 +207,19 @@ class ChatTodoCreationMixin:
                     },
                 )
                 return "applied", persisted_scope
-            if persisted_scope is not None:
+            if commit_state == "superseded" and persisted_scope is not None:
                 return "preserved_current", persisted_scope
             return "unverified", None
         # A replayed/recovered creation only proves the original Todo commit.
         # Backfill the initial scope atomically under the per-target scope lock
-        # only if no scope exists yet and canonical authority still stands at
-        # the exact committed revision and Todo payload.
-        at_commit_in_lock = False
+        # only if no scope exists yet and no later canonical transaction has
+        # touched this Monitor Todo (unrelated Goal Todos do not supersede it).
+        commit_state = "unavailable"
 
         def _should_backfill(current_scope: dict[str, object] | None) -> bool:
-            nonlocal at_commit_in_lock
-            at_commit_in_lock = _at_commit_revision()
-            return current_scope is None and at_commit_in_lock
+            nonlocal commit_state
+            commit_state = _commit_ownership()
+            return current_scope is None and commit_state == "current"
 
         wrote, persisted_scope = write_steward_monitor_scope_if(
             source.runtime_root,
@@ -230,7 +242,7 @@ class ChatTodoCreationMixin:
                 },
             )
             return "applied", persisted_scope
-        if persisted_scope == requested_scope and at_commit_in_lock:
+        if persisted_scope == requested_scope and commit_state == "current":
             self.store.save_checkpoint(
                 proposal_id,
                 step="monitor_scope_written",
@@ -243,7 +255,9 @@ class ChatTodoCreationMixin:
                 },
             )
             return "applied", persisted_scope
-        if persisted_scope is not None:
+        if persisted_scope is not None and (
+            commit_state == "superseded" or persisted_scope != requested_scope
+        ):
             return "preserved_current", persisted_scope
         return "unverified", None
 
@@ -317,6 +331,22 @@ class ChatTodoCreationMixin:
             parameters=parameters,
             result=result,
         )
+        if signal_scope_status == "unverified":
+            failed = self.store.mark_failed(
+                proposal_id,
+                error_code="monitor_signal_scope_unverified",
+                message=(
+                    "The monitor was created, but its signal scope could not be verified. "
+                    "Retry this proposal to apply or read back the current signal scope."
+                ),
+                details={
+                    "operation_id": arguments["operation_id"],
+                    "todo_id": todo_id,
+                    "canonical_committed": True,
+                    "signal_scope_status": "unverified",
+                },
+            )
+            return {"proposal": failed, "turn": None}
         receipt: dict[str, Any] = {
             "receipt_id": _receipt_id({"proposal_id": proposal_id, "goal_id": goal_id, "todo_id": todo_id}),
             "outcome": "monitor_already_exists" if todo_create_was_duplicate(result) else "monitor_created",

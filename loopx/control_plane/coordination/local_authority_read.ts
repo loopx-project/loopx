@@ -3,7 +3,8 @@ import {configuredGoalChecks} from "../goals/acceptance_contract.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
 import {acceptanceWorkGuard, GoalAcceptanceRead} from "../goals/acceptance_contract.ts";
-import {authorityStoreSourceAuthority as sourceAuthorityFor} from "./authority_store.ts";
+import {authorityStoreSourceAuthority as sourceAuthorityFor,
+  type AuthorityStoreCommittedTransaction} from "./authority_store.ts";
 import {canonicalAuthoritySha256, hasExactAuthorityKeys, parseAuthorityCursor,
   requireAuthorityStoreId} from "./authority_store_codec.ts";
 import {openRuntimeAuthorityStore as openRuntimeStore, requireLocalAuthorityRuntimeRoot as runtimeRoot,
@@ -38,6 +39,8 @@ const LOCAL_COORDINATION_OPERATION_RECEIPT_REQUEST_SCHEMA = "loopx_local_coordin
 const LOCAL_COORDINATION_OPERATION_RECEIPT_RESULT_SCHEMA = "loopx_local_coordination_operation_receipt_result_v0";
 const LOCAL_COORDINATION_TODO_SOURCE_REQUEST_SCHEMA = "loopx_local_coordination_todo_source_request_v0";
 const LOCAL_COORDINATION_TODO_SOURCE_RESULT_SCHEMA = "loopx_local_coordination_todo_source_result_v0";
+const LOCAL_COORDINATION_TODO_COMMIT_CURRENT_REQUEST_SCHEMA = "loopx_local_coordination_todo_commit_current_request_v0";
+const LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA = "loopx_local_coordination_todo_commit_current_result_v0";
 
 /** Read the original canonical Todo projection, never a later provider head. */
 export async function readLocalCoordinationTodoSource(
@@ -350,6 +353,190 @@ export async function listLocalCoordinationTodos(
       source_authority: sourceAuthority,
       decision_read_from_provider: true,
       legacy_fallback_used: false,
+      ...localAuthorityOpenFailure(error),
+      ...canonicalAuthorityRouteFailure(error),
+    };
+  }
+}
+
+function transactionTouchesTodo(
+  tx: AuthorityStoreCommittedTransaction,
+  todoId: string,
+): boolean {
+  const todoTarget = `todo:${todoId}`;
+  for (const receipt of tx.receipts) {
+    if (receipt.todo_id === todoId) return true;
+    if (Array.isArray(receipt.targets) && receipt.targets.includes(todoTarget)) return true;
+    const nested = receipt.result;
+    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      const nestedObj = nested as JsonObject;
+      if (nestedObj.todo_id === todoId) return true;
+      if (Array.isArray(nestedObj.archived_todo_ids) && nestedObj.archived_todo_ids.includes(todoId)) {
+        return true;
+      }
+    }
+  }
+  for (const event of tx.events) {
+    if (event.todo_id === todoId) return true;
+    if (Array.isArray(event.targets) && event.targets.includes(todoTarget)) return true;
+  }
+  return false;
+}
+
+/** Check whether a committed Todo transaction is still the latest commit touching that Todo.
+ * Unrelated Goal Todo mutations advance Goal provider_revision without superseding this Todo. */
+export async function readLocalCoordinationTodoCommitCurrent(
+  value: unknown,
+  dependencies: LocalAuthorityProviderDependencies = {},
+): Promise<JsonObject> {
+  let sourceAuthority = "canonical_unavailable";
+  const unavailable = (code: string, reason: string): JsonObject => ({
+    schema_version: LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA,
+    status: "unavailable",
+    reason_code: code,
+    reason,
+    source_authority: sourceAuthority,
+    decision_read_from_provider: true,
+    legacy_fallback_used: false,
+  });
+  try {
+    const input = requireJsonObject(value, "local coordination Todo commit check request");
+    if (
+      !hasExactAuthorityKeys(input, ["schema_version", "runtime_root", "goal_id", "todo_id", "provider_revision", "cursor"]) &&
+      !hasExactAuthorityKeys(input, ["schema_version", "runtime_root", "goal_id", "todo_id", "provider_revision", "cursor", "operation_id"])
+    ) {
+      return unavailable("todo_commit_check_request_invalid", "invalid Todo commit check request keys");
+    }
+    if (input.schema_version !== LOCAL_COORDINATION_TODO_COMMIT_CURRENT_REQUEST_SCHEMA) {
+      return unavailable("todo_commit_check_request_invalid", "Todo commit check request schema mismatch");
+    }
+    const root = runtimeRoot(input.runtime_root);
+    const goalId = requireAuthorityStoreId(input.goal_id, "goal id");
+    const todoId = requireAuthorityStoreId(input.todo_id, "todo id");
+    const revision = requireAuthorityStoreId(input.provider_revision, "provider revision");
+    const cursor = requireAuthorityStoreId(input.cursor, "cursor");
+    const operationId = input.operation_id === undefined
+      ? null
+      : requireAuthorityStoreId(input.operation_id, "operation id");
+    await requireCanonicalAuthority(root, goalId, "todo_read");
+    const store = await openRuntimeStore(root, goalId, dependencies);
+    sourceAuthority = sourceAuthorityFor(store);
+
+    const identityBefore = await store.storeIdentity();
+    if (identityBefore.status !== "available") {
+      return unavailable("todo_commit_store_unavailable", "authority store identity is unavailable");
+    }
+    let head = await store.loadAuthority();
+    if (head.status !== "loaded") {
+      return unavailable("todo_commit_head_unavailable", "canonical authority head is unavailable");
+    }
+    let commitCursor: bigint;
+    let headCursor: bigint;
+    try {
+      commitCursor = parseAuthorityCursor(cursor);
+      headCursor = parseAuthorityCursor(head.cursor);
+    } catch {
+      return unavailable("todo_commit_cursor_invalid", "invalid authority cursor");
+    }
+    if (commitCursor > headCursor) {
+      return unavailable("todo_commit_cursor_ahead_of_head", "commit cursor is ahead of authority head");
+    }
+    const offset = commitCursor - 1n;
+    const anchorPage = await store.scanCommitted(offset === 0n ? null : offset.toString(), 1);
+    if (anchorPage.status !== "page" || anchorPage.transactions.length !== 1) {
+      return unavailable("todo_commit_history_unavailable", "committed transaction anchor is unavailable");
+    }
+    const anchorTx = anchorPage.transactions[0]!;
+    if (
+      anchorTx.cursor !== cursor ||
+      anchorTx.provider_revision !== revision ||
+      (operationId !== null && anchorTx.operation_id !== operationId)
+    ) {
+      return unavailable("todo_commit_history_mismatch", "committed transaction anchor does not match");
+    }
+    const anchorTodo = indexCoordinationProjectionTodos(anchorTx.projection, goalId).todos.get(todoId);
+    if (anchorTodo === undefined) {
+      return unavailable("todo_commit_target_missing", "target Todo is absent from committed anchor");
+    }
+    const anchorTodoSha = canonicalAuthoritySha256(anchorTodo);
+
+    const superseded = (
+      observedHead: {provider_revision: string; cursor: string},
+      supersededByCursor: string | null,
+      supersededByOperationId: string | null,
+    ): JsonObject => ({
+      schema_version: LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA,
+      status: "superseded",
+      goal_id: goalId,
+      todo_id: todoId,
+      provider_revision: observedHead.provider_revision,
+      cursor: observedHead.cursor,
+      ...(supersededByCursor === null ? {} : {superseded_by_cursor: supersededByCursor}),
+      ...(supersededByOperationId === null ? {} : {superseded_by_operation_id: supersededByOperationId}),
+      source_authority: sourceAuthority,
+      decision_read_from_provider: true,
+      legacy_fallback_used: false,
+    });
+
+    let scannedCursor = cursor;
+    for (let pass = 0; pass < 8; pass += 1) {
+      const headTodo = indexCoordinationProjectionTodos(head.head, goalId).todos.get(todoId);
+      if (headTodo === undefined || canonicalAuthoritySha256(headTodo) !== anchorTodoSha) {
+        return superseded(head, null, null);
+      }
+      if (head.cursor !== scannedCursor) {
+        let after: string | null = scannedCursor;
+        while (true) {
+          const page = await store.scanCommitted(after, 128);
+          if (page.status !== "page") {
+            return unavailable("todo_commit_scan_unavailable", "committed transaction scan failed");
+          }
+          if (page.transactions.length === 0) break;
+          for (const tx of page.transactions) {
+            if (transactionTouchesTodo(tx, todoId)) {
+              return superseded(head, tx.cursor, tx.operation_id);
+            }
+            scannedCursor = tx.cursor;
+          }
+          if (!page.has_more || page.next_cursor === null) break;
+          after = page.next_cursor;
+        }
+      }
+      const finalHead = await store.loadAuthority();
+      const identityAfter = await store.storeIdentity();
+      if (
+        identityAfter.status !== "available" ||
+        identityAfter.store_identity !== identityBefore.store_identity ||
+        finalHead.status !== "loaded"
+      ) {
+        return unavailable("todo_commit_lineage_mismatch", "authority store incarnation changed during check");
+      }
+      if (finalHead.cursor === scannedCursor && (scannedCursor !== cursor || finalHead.provider_revision === revision)) {
+        const finalHeadTodo = indexCoordinationProjectionTodos(finalHead.head, goalId).todos.get(todoId);
+        if (finalHeadTodo === undefined || canonicalAuthoritySha256(finalHeadTodo) !== anchorTodoSha) {
+          return superseded(finalHead, null, null);
+        }
+        return {
+          schema_version: LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA,
+          status: "current",
+          goal_id: goalId,
+          todo_id: todoId,
+          provider_revision: finalHead.provider_revision,
+          cursor: finalHead.cursor,
+          source_authority: sourceAuthority,
+          decision_read_from_provider: true,
+          legacy_fallback_used: false,
+        };
+      }
+      head = finalHead;
+    }
+    return unavailable("todo_commit_head_moving", "authority head kept advancing while checking Todo ownership");
+  } catch (error) {
+    return {
+      ...unavailable(
+        "todo_commit_check_failed",
+        error instanceof Error ? error.message : "Todo commit ownership check failed",
+      ),
       ...localAuthorityOpenFailure(error),
       ...canonicalAuthorityRouteFailure(error),
     };

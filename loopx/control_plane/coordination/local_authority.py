@@ -543,6 +543,62 @@ def canonical_todo_summary_fields(
         goal_acceptance_work_guards=goal_acceptance_work_guards)
 
 
+LOCAL_COORDINATION_TODO_COMMIT_CURRENT_REQUEST_SCHEMA = (
+    "loopx_local_coordination_todo_commit_current_request_v0"
+)
+LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA = (
+    "loopx_local_coordination_todo_commit_current_result_v0"
+)
+
+
+def check_canonical_todo_commit_current(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    todo_id: str,
+    provider_revision: str,
+    cursor: str,
+    operation_id: str | None = None,
+) -> str:
+    """Return whether a committed Todo transaction is still latest for that Todo.
+
+    Returns ``"current"`` when no later canonical transaction in the Goal
+    touched ``todo_id`` (unrelated Goal Todos do not supersede it),
+    ``"superseded"`` when a later canonical transaction touched ``todo_id`` or
+    mutated its record, and ``"unavailable"`` when canonical verification fails.
+    """
+    request: dict[str, Any] = {
+        "schema_version": LOCAL_COORDINATION_TODO_COMMIT_CURRENT_REQUEST_SCHEMA,
+        "runtime_root": str(runtime_root.expanduser().resolve(strict=False)),
+        "goal_id": goal_id,
+        "todo_id": todo_id,
+        "provider_revision": provider_revision,
+        "cursor": cursor,
+    }
+    if isinstance(operation_id, str) and operation_id:
+        request["operation_id"] = operation_id
+    try:
+        result = effect_runtime_result(
+            "coordination.local_authority.todo_commit_current",
+            request,
+            timeout=LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        return "unavailable"
+    if (
+        not isinstance(result, Mapping)
+        or result.get("schema_version") != LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA
+        or result.get("source_authority") not in LOCAL_AUTHORITY_SOURCES
+        or result.get("decision_read_from_provider") is not True
+        or result.get("legacy_fallback_used") is not False
+    ):
+        return "unavailable"
+    status = result.get("status")
+    if status in {"current", "superseded"}:
+        return str(status)
+    return "unavailable"
+
+
 def canonical_todo_items(todos: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Adapt every canonical Todo, including retained archive history."""
 

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ..control_plane.coordination.local_authority import read_canonical_todos_if_promoted
+from ..control_plane.coordination.local_authority import check_canonical_todo_commit_current
 from ..control_plane.runtime.time import parse_timestamp
 from ..control_plane.todos.mutation_api import complete_goal_todo, update_goal_todo
 from .todo_source import resolve_chat_todo_source
@@ -118,36 +119,73 @@ class ChatMonitorActionMixin:
                     )
             result = update_goal_todo(**kwargs)
             if not dry_run and parameters.get("signal_scope") is not None:
-                from ..capabilities.native_chat.steward_monitor import write_steward_monitor_scope_if
+                from ..capabilities.native_chat.steward_monitor import (
+                    normalize_steward_monitor_scope,
+                    write_steward_monitor_scope_if,
+                )
+
+                raw_signal_scope = parameters["signal_scope"]
+                if not isinstance(raw_signal_scope, Mapping):
+                    raise ValueError("signal_scope must be a mapping")
+                requested_scope = normalize_steward_monitor_scope(dict(raw_signal_scope))
+                if requested_scope is None:
+                    raise ValueError("signal_scope cannot be empty")
                 target_key = str(
                     parameters.get("target_key") or (result.get("todo") or {}).get("target_key") or ""
                 ).strip()
                 if not target_key:
                     raise ValueError("signal_scope update requires target_key")
+                todo_id = str(result.get("todo_id") or parameters.get("todo_id") or "").strip()
                 commit_revision = result.get("provider_revision")
-                require_commit_revision = result.get("status") in {"replayed", "recovered"}
+                commit_cursor = result.get("cursor")
+                raw_original = result.get("original_receipt")
+                commit_operation_id = (
+                    raw_original.get("operation_id")
+                    if isinstance(raw_original, Mapping) and isinstance(raw_original.get("operation_id"), str)
+                    else (result.get("operation_id") if isinstance(result.get("operation_id"), str) else None)
+                )
+                require_commit_witness = result.get("status") in {"replayed", "recovered"}
+                commit_state = "unavailable"
 
                 def _should_write_update_scope(_current: dict[str, object] | None) -> bool:
-                    if not isinstance(commit_revision, str) or not commit_revision:
-                        return not require_commit_revision
-                    current_authority = read_canonical_todos_if_promoted(
-                        runtime_root=source.runtime_root, goal_id=goal_id
-                    )
-                    current_revision = (
-                        current_authority.get("provider_revision")
-                        if isinstance(current_authority, dict)
-                        else None
-                    )
-                    return current_revision == commit_revision
+                    nonlocal commit_state
+                    if (
+                        isinstance(commit_revision, str)
+                        and commit_revision
+                        and isinstance(commit_cursor, str)
+                        and commit_cursor
+                        and todo_id
+                    ):
+                        commit_state = check_canonical_todo_commit_current(
+                            runtime_root=source.runtime_root,
+                            goal_id=goal_id,
+                            todo_id=todo_id,
+                            provider_revision=commit_revision,
+                            cursor=commit_cursor,
+                            operation_id=commit_operation_id,
+                        )
+                        return commit_state == "current"
+                    commit_state = "unavailable" if require_commit_witness else "current"
+                    return commit_state == "current"
 
-                write_steward_monitor_scope_if(
+                wrote, persisted_scope = write_steward_monitor_scope_if(
                     source.runtime_root,
                     goal_id,
                     target_key,
-                    parameters["signal_scope"],
+                    requested_scope,
                     predicate=_should_write_update_scope,
                     operation="monitor_update_write_scope",
                 )
+                if wrote and persisted_scope is not None:
+                    result["signal_scope_status"] = "applied"
+                    result["current_signal_scope"] = persisted_scope
+                elif commit_state == "superseded" and persisted_scope is not None:
+                    result["signal_scope_status"] = "preserved_current"
+                    result["current_signal_scope"] = persisted_scope
+                else:
+                    result["signal_scope_status"] = "unverified"
+                    if persisted_scope is not None:
+                        result["current_signal_scope"] = persisted_scope
         return result
 
     def _apply_monitor_update(
@@ -255,6 +293,23 @@ class ChatMonitorActionMixin:
         outcome = {"stop": "monitor_stopped", "pause": "monitor_paused",
                    "resume": "monitor_resumed", "edit": "monitor_updated"}[operation]
         todo_id = _opaque(result.get("todo_id"), field="todo_id")
+        signal_scope_status = result.get("signal_scope_status")
+        if signal_scope_status == "unverified":
+            failed = self.store.mark_failed(
+                proposal_id,
+                error_code="monitor_signal_scope_unverified",
+                message=(
+                    "The monitor edit was committed, but its signal scope could not be verified. "
+                    "Retry this proposal to apply or read back the current signal scope."
+                ),
+                details={
+                    "operation_id": f"action-{proposal_id}",
+                    "todo_id": todo_id,
+                    "canonical_committed": True,
+                    "signal_scope_status": "unverified",
+                },
+            )
+            return {"proposal": failed, "turn": None}
         receipt = {
             "receipt_id": _digest(
                 {
@@ -267,6 +322,11 @@ class ChatMonitorActionMixin:
             "projection_verified": True,
             "resource_ids": {"goal_id": goal_id, "todo_id": todo_id},
         }
+        if isinstance(signal_scope_status, str) and signal_scope_status:
+            receipt["signal_scope_status"] = signal_scope_status
+            current_signal_scope = result.get("current_signal_scope")
+            if isinstance(current_signal_scope, Mapping):
+                receipt["current_signal_scope"] = dict(current_signal_scope)
         stored = self.store.apply(
             proposal_id, current_state_fingerprint=current_fingerprint, receipt=receipt
         )

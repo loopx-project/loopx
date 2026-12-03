@@ -279,6 +279,60 @@ def _reviewed_edit_outcome(action_kind: str, operation: str, *, changed: bool) -
     return "todo_updated" if changed else "todo_unchanged"
 
 
+def _finalize_reviewed_edit(
+    host: TodoActionServiceSelf,
+    proposal_id: str,
+    proposal: Mapping[str, object],
+    parameters: Mapping[str, object],
+    *,
+    action_kind: str,
+    operation_id: str,
+    todo_id: str,
+    original: Mapping[str, object],
+    result: Mapping[str, object],
+) -> dict[str, object]:
+    signal_scope_status = result.get("signal_scope_status")
+    if signal_scope_status == "unverified":
+        failed = host.store.mark_failed(
+            proposal_id,
+            error_code="monitor_signal_scope_unverified",
+            message=(
+                "The monitor edit was committed, but its signal scope could not be verified. "
+                "Retry this proposal to apply or read back the current signal scope."
+            ),
+            details={
+                "operation_id": operation_id,
+                "todo_id": todo_id,
+                "canonical_committed": True,
+                "signal_scope_status": "unverified",
+            },
+        )
+        return {"proposal": failed, "turn": None}
+    operation = str(parameters.get("operation", "edit"))
+    receipt: dict[str, object] = {
+        "receipt_id": _canonical_digest({"proposal_id": proposal_id, "todo_id": todo_id})[:32],
+        "outcome": _reviewed_edit_outcome(action_kind, operation, changed=bool(original.get("changed"))),
+        "projection_verified": True,
+        "projection_delivery": result["projection_delivery"],
+        "operation_id": operation_id,
+        "canonical_status": result.get("provider_status", result.get("status")),
+        "resource_ids": {"goal_id": str(parameters["goal_id"]), "todo_id": todo_id},
+    }
+    if isinstance(signal_scope_status, str) and signal_scope_status:
+        receipt["signal_scope_status"] = signal_scope_status
+        current_signal_scope = result.get("current_signal_scope")
+        if isinstance(current_signal_scope, Mapping):
+            receipt["current_signal_scope"] = dict(current_signal_scope)
+    if action_kind == "gate.resolve":
+        receipt.update(decision_readback(result))
+    stored = host.store.apply(
+        proposal_id,
+        current_state_fingerprint=str(proposal["expected_state_fingerprint"]),
+        receipt=receipt,
+    )
+    return {"proposal": stored, "turn": None}
+
+
 def apply_reviewed_todo_edit(
     host: TodoActionServiceSelf,
     proposal_id: str,
@@ -342,24 +396,17 @@ def apply_reviewed_todo_edit(
             details={"operation_id": operation_id, "canonical_committed": True},
         )
         return {"proposal": failed, "turn": None}
-    operation = str(parameters.get("operation", "edit"))
-    receipt: dict[str, object] = {
-        "receipt_id": _canonical_digest({"proposal_id": proposal_id, "todo_id": todo_id})[:32],
-        "outcome": _reviewed_edit_outcome(action_kind, operation, changed=bool(original.get("changed"))),
-        "projection_verified": True,
-        "projection_delivery": result["projection_delivery"],
-        "operation_id": operation_id,
-        "canonical_status": result.get("provider_status", result.get("status")),
-        "resource_ids": {"goal_id": str(parameters["goal_id"]), "todo_id": todo_id},
-    }
-    if action_kind == "gate.resolve":
-        receipt.update(decision_readback(result))
-    stored = host.store.apply(
+    return _finalize_reviewed_edit(
+        host,
         proposal_id,
-        current_state_fingerprint=str(proposal["expected_state_fingerprint"]),
-        receipt=receipt,
+        proposal,
+        parameters,
+        action_kind=action_kind,
+        operation_id=operation_id,
+        todo_id=todo_id,
+        original=original,
+        result=result,
     )
-    return {"proposal": stored, "turn": None}
 
 
 def apply_todo_update(
