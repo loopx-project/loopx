@@ -100,7 +100,7 @@ print(json.dumps({"metadata": str(Path(owner.locate_file(record))), "version": o
     try:
         path.write_bytes(contents.replace(f"Version: {probe['version']}".encode(), b"Version: 0.0.0", 1))
         rejected = json.loads(_run(core_python, detail, workspace).stdout)["capability"]["provider_state"]
-        assert rejected["installed"] is rejected["ready"] is False
+        assert rejected == {"declared": True, "installed": True, "enabled": True, "ready": False}
         _run(core_python, discover, workspace, expected=2)
     finally:
         path.write_bytes(contents)
@@ -137,6 +137,8 @@ print(json.dumps({"metadata": str(Path(owner.locate_file(record))), "version": o
     subprocess.run(["uv", "pip", "uninstall", "--python", core_python, "loopx-capability-benchmark-toolkit"],
                    check=True, timeout=45)
     assert _python_json(core_python, workspace, _IDENTITY) == before
+    uninstalled = json.loads(_run(core_python, detail, workspace).stdout)["capability"]["provider_state"]
+    assert uninstalled == {"declared": True, "installed": False, "enabled": False, "ready": False}
     _run(core_python, discover, workspace, expected=2)
     replay = json.loads(_run(core_python, [*arguments, "--resume-turn-key", turn_key], workspace).stdout)
     assert not any(replay["effects"][name] for name in ("host_invoked", "state_written", "quota_spent"))
@@ -185,7 +187,7 @@ print(json.dumps({{"member_path": str(Path(owner.locate_file(member)))}}))
         partial = json.loads(_run(core_python, detail, workspace).stdout)["capability"]
         assert partial["provider_id"] == "loopx-capability-benchmark-toolkit"
         assert partial["provider_state"] == {
-            "declared": True, "installed": False, "enabled": False, "ready": False,
+            "declared": True, "installed": True, "enabled": True, "ready": False,
         }
         assert "install the matching loopx-capability-benchmark-toolkit" in partial["next_real_step"].lower()
         partial_cmds = [
