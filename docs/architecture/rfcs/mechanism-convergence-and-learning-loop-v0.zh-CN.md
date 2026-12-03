@@ -764,7 +764,9 @@ Goal 来源。[File/SQLite worker 回归](../../../tests/control_plane/test_work
 经链接的 Goal 恢复原 Turn。File 和 SQLite 上，Worker 与 CLI 随后选中同一个后继
 Todo。已准备的 Turn 尚未结算时，新捕获继续暂停新工作。按原 Turn 读回时重放原证明，
 没有额外扣额。C9 Host 请求直接使用 C1 捕获的决定，旧配对输入已移除。这验证了
-该流程的本地安装态选择与恢复。配对成果和完整成本仍待验收。
+该流程的本地安装态选择与恢复。
+在 `82d0bdef8c` 复验时，安装态 C9 宿主实际收到的提示词也保留了同一后继和 C1 决定摘要，
+旧协议包已移除。[宿主提示词复验版本](https://github.com/loopx-project/loopx/commit/82d0bdef8cda3abd306ecc542518ce1779ecb58f)。配对成果和完整成本仍待验收。
 [主线提交](https://github.com/loopx-project/loopx/commit/afa833a7d868f91a05742c7e97e99e11d8a8e634) ·
 [C1 补读](https://github.com/loopx-project/loopx/pull/10011) ·
 [C4 结算](https://github.com/loopx-project/loopx/pull/10001) ·
