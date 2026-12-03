@@ -193,6 +193,14 @@ def test_public_dsh_operation_entry_and_confirmed_callback(
                                       capture_output=True, text=True, timeout=20)
             assert rejected.returncode and "--dsh-cordis requires" in rejected.stdout + rejected.stderr
             assert not steps
+        oversized = command.copy()
+        oversized[oversized.index("--dsh-max-tokens") + 1] = "32769"
+        oversized.extend(["--turn-instance-id", "oversized-operation"])
+        refused = subprocess.run(oversized, capture_output=True, text=True, timeout=20)
+        refusal = json.loads(refused.stdout)
+        assert refused.returncode and refusal["reason"] == "invalid_output_token_limit", refusal
+        assert not refusal["effects"]["host_invoked"] and not refusal["effects"]["quota_spent"]
+        assert not wire_limits and not store.list(goal_id=runner.goal_id)
         first = subprocess.run(command, capture_output=True, text=True, timeout=150)
         (root / "preparation-cli.json").write_text(first.stdout)
         (root / "preparation-cli.stderr").write_text(first.stderr)

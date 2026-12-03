@@ -269,9 +269,12 @@ def test_runner_conflict_does_not_supply_credentials_or_runtime_readiness(select
     assert conflicting["operator_credential_bound"] is False
     assert conflicting["runtime_probe"] is None or conflicting["runtime_probe"]["available"] is False
     # Removing either option restores the remaining transport's own checks.
-    assert managed_executor_binding_from_host_args(args[:-2], **options) == managed_executor_binding(
-        "dsh", dsh_runner_configured=True, **options,
-    )
+    planned = managed_executor_binding_from_host_args(args[:-2], **options)
+    assert planned["operator_credential_bound"] is False
+    assert planned["unavailable_reason"] == OPERATOR_CREDENTIAL_UNCONFIGURED
+    assert planned["runtime_probe"] is None
+    # The execution-side adapter can identify an explicitly configured runner.
+    assert managed_executor_binding("dsh", dsh_runner_configured=True, **options)["available"] is True
     selected = managed_executor_binding_from_host_args([*args, "--dsh-runner="], **options)
     assert selected == managed_executor_binding("dsh", dsh_operation_module=selector, **options)
 
