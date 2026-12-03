@@ -860,6 +860,18 @@ capture 拒绝/恢复及一次结算。本负载来源保真改善，冷态和�
 安装行为与打包 fixture 分开验收。保留原 quota 单会话门，随后在可选双会话组中测量
 新增交互和展现成本。
 
+在源码构建的 Workbench 上，通过现有 Goal 发起与加入入口，用 SQLite、Codex
+app-server 0.172.0 和本地固定模型响应验证。两条 Goal 对话各有独立的原生 ID 和历史。
+一条运行原生命令时，另一条正常回复。Workbench 只中断前者，daemon 重启后两条对话都
+恢复了原 ID 和历史。加入时提升权限也被拒绝。这组用例覆盖对话传输，同一 Turn 内的角色
+准入、世代防护和产物验收仍归 C3/C4。
+
+冷启动时，Workbench 在记录原生 ID 前持久化新 Goal 对话的标题。
+在首次原生 Turn 派发之前退出 provider，原路径会留下找不到原生会话的 ID。修复后重启
+daemon 能重接原 ID，并返回一次首轮结果。缺少命名 RPC 的 provider 沿用原启动行为。
+恢复时原生 ID 缺失或不匹配，会在下一条原生请求前停止启动。随后可重试打开原 ID。
+[Codex 适配器](../../../apps/workbench/packages/daemon/src/adapters/codex.ts)
+
 ### C1 基线边界与复用盘点
 
 完整字段、消费者与验证细节见[契约与上下文迁移附录](controller-executor-unified-contract-v0/contract-and-context.zh-CN.md#c1-基线边界与复用盘点)。
