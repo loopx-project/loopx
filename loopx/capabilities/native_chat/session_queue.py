@@ -1,14 +1,15 @@
 """The existing same-Session FIFO, preparation and recovery consumer."""
-from collections.abc import Iterator
+from collections import deque
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 import threading
 
 from ...chat_store import CHAT_SESSION_MODE_ATTACHED, TERMINAL_TURN_STATES, scheduled_task_completion_request
 
-STEWARD_MAX_CONCURRENT_LANES_DEFAULT = 4
+STEWARD_MAX_CONCURRENT_LANES_DEFAULT = 12
 
 
 def _resolve_steward_max_concurrent_lanes(controller: Any) -> int:
@@ -23,18 +24,101 @@ def _resolve_steward_max_concurrent_lanes(controller: Any) -> int:
     return STEWARD_MAX_CONCURRENT_LANES_DEFAULT
 
 
-def _steward_lane_semaphore(controller: Any) -> tuple[threading.BoundedSemaphore, int]:
-    limit = _resolve_steward_max_concurrent_lanes(controller)
+class _StewardLaneWaitAborted(Exception):
+    """Signal that a waiting Steward Topic Lane was closed or cancelled."""
+
+    def __init__(self, reason: Literal["closed", "cancelled"]) -> None:
+        super().__init__(reason)
+        self.reason: Literal["closed", "cancelled"] = reason
+
+
+class _StewardLaneLimiter:
+    """FIFO concurrency gate for active upstream Steward Topic Lanes."""
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._waiters: deque[int] = deque()
+        self._next_ticket = 0
+        self._active_count = 0
+
+    def notify_all(self) -> None:
+        """Wake queued Steward Topic Lanes after limit or cancellation changes."""
+        with self._condition:
+            self._condition.notify_all()
+
+    def acquire(
+        self,
+        controller: Any,
+        *,
+        is_cancelled: Callable[[], bool],
+    ) -> Literal["acquired", "closed", "cancelled"]:
+        """Wait in FIFO order for an active lane slot unless closed or cancelled."""
+        with self._condition:
+            ticket = self._next_ticket
+            self._next_ticket += 1
+            self._waiters.append(ticket)
+            acquired = False
+            try:
+                while True:
+                    if controller.closed.is_set():
+                        return "closed"
+                    if is_cancelled():
+                        return "cancelled"
+                    limit = _resolve_steward_max_concurrent_lanes(controller)
+                    if self._waiters and self._waiters[0] == ticket and self._active_count < limit:
+                        self._waiters.popleft()
+                        self._active_count += 1
+                        acquired = True
+                        if self._waiters and self._active_count < limit:
+                            self._condition.notify_all()
+                        return "acquired"
+                    self._condition.wait(timeout=0.5)
+            finally:
+                if not acquired:
+                    try:
+                        self._waiters.remove(ticket)
+                    except ValueError:
+                        pass
+                    self._condition.notify_all()
+
+    def release(self) -> None:
+        """Release one active lane slot and wake waiting lanes."""
+        with self._condition:
+            if self._active_count > 0:
+                self._active_count -= 1
+            self._condition.notify_all()
+
+
+def _steward_lane_limiter(controller: Any) -> _StewardLaneLimiter:
     with controller.lock:
-        current = getattr(controller, "_steward_lane_semaphore_state", None)
-        if current is None or current[1] != limit:
-            current = (threading.BoundedSemaphore(limit), limit)
-            controller._steward_lane_semaphore_state = current
-        return current
+        limiter = getattr(controller, "_steward_lane_limiter", None)
+        if not isinstance(limiter, _StewardLaneLimiter):
+            limiter = _StewardLaneLimiter()
+            controller._steward_lane_limiter = limiter
+        return limiter
+
+
+def notify_steward_lane_waiters(controller: Any) -> None:
+    """Wake any Steward Topic Lanes blocked waiting for an execution slot."""
+    limiter = getattr(controller, "_steward_lane_limiter", None)
+    if isinstance(limiter, _StewardLaneLimiter):
+        limiter.notify_all()
+
+
+def _turn_cancelled(controller: Any, session_id: str, turn_id: str) -> bool:
+    with controller.lock:
+        return (session_id, turn_id) in getattr(controller, "cancelled_turns", ())
 
 
 @contextmanager
-def _acquire_steward_lane_slot(controller: Any, session: dict[str, Any] | None, turn: dict[str, Any] | None) -> Iterator[None]:
+def _acquire_steward_lane_slot(
+    controller: Any,
+    session: dict[str, Any] | None,
+    turn: dict[str, Any] | None,
+    *,
+    session_id: str = "",
+    turn_id: str = "",
+) -> Iterator[None]:
     """Bound concurrent active upstream model Turns across Steward Topic Lanes."""
     channel_id = str((session or {}).get("channel_id") or "")
     if (
@@ -45,18 +129,17 @@ def _acquire_steward_lane_slot(controller: Any, session: dict[str, Any] | None, 
     ):
         yield
         return
-    semaphore, _ = _steward_lane_semaphore(controller)
-    acquired = False
-    while not controller.closed.is_set():
-        if semaphore.acquire(timeout=0.05):
-            acquired = True
-            break
-    if not acquired:
-        raise RuntimeError("chat runtime closed before steward lane slot acquisition")
+    limiter = _steward_lane_limiter(controller)
+    outcome = limiter.acquire(
+        controller,
+        is_cancelled=lambda: _turn_cancelled(controller, session_id, turn_id),
+    )
+    if outcome != "acquired":
+        raise _StewardLaneWaitAborted(outcome)
     try:
         yield
     finally:
-        semaphore.release()
+        limiter.release()
 
 
 def _is_observation_only_monitor_turn(turn: dict[str, Any] | None) -> bool:
@@ -141,6 +224,14 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                     # normal preparation and execution fences below.
                     turn = active
                 else:
+                    if (
+                        active
+                        and active.get("status") == "interrupting"
+                        and active.get("started_at") is None
+                        and active.get("upstream_turn_id") is None
+                    ):
+                        controller.closed.wait(0.02)
+                        continue
                     with controller.lock:
                         attached = controller.adapters.get(session_id)
                         live_worker = controller._has_live_turn_worker(session, active)
@@ -199,28 +290,54 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                 current = controller.store.load_session(session_id)
                 if current is None or current.get("active_turn_id") != turn_id:
                     return
-                if _is_observation_only_monitor_turn(turn):
-                    from .steward_monitor import StewardObservationAdapter
-
-                    adapter: Any = StewardObservationAdapter(current.get("upstream_thread_id"))
-                else:
-                    adapter = controller._ensure_adapter(
-                        current,
-                        work_dir=work_dir,
-                        objective=objective,
-                    )
-                if (controller.store.load_session(session_id) or {}).get("active_turn_id") != turn_id:
-                    return
             except Exception as exc:
                 # The claimed request still owns a terminal outcome when
-                # workspace preparation or adapter restoration fails.
+                # workspace/collaboration validation fails.
                 controller._fail_queue_preparation(session_id, turn_id, exc)
                 continue
             done_event = threading.Event()
             with controller.lock:
                 controller.turn_done_events[(session_id, turn_id)] = done_event
             try:
-                with _acquire_steward_lane_slot(controller, current, turn):
+                with _acquire_steward_lane_slot(
+                    controller,
+                    current,
+                    turn,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                ):
+                    current = controller.store.load_session(session_id)
+                    if current is None or current.get("active_turn_id") != turn_id:
+                        controller._release_done_event((session_id, turn_id), done_event, drop_event=True)
+                        return
+                    latest_turn = controller.store.load_turn(session_id, turn_id)
+                    if (
+                        _turn_cancelled(controller, session_id, turn_id)
+                        or latest_turn is None
+                        or latest_turn.get("status") != "queued"
+                    ):
+                        controller._release_done_event((session_id, turn_id), done_event, drop_event=True)
+                        continue
+                    try:
+                        if _is_observation_only_monitor_turn(turn):
+                            from .steward_monitor import StewardObservationAdapter
+
+                            adapter: Any = StewardObservationAdapter(current.get("upstream_thread_id"))
+                        else:
+                            adapter = controller._ensure_adapter(
+                                current,
+                                work_dir=work_dir,
+                                objective=objective,
+                            )
+                    except Exception as exc:
+                        try:
+                            controller._fail_queue_preparation(session_id, turn_id, exc)
+                        finally:
+                            controller._release_done_event((session_id, turn_id), done_event, drop_event=True)
+                        continue
+                    if (controller.store.load_session(session_id) or {}).get("active_turn_id") != turn_id:
+                        controller._release_done_event((session_id, turn_id), done_event, drop_event=True)
+                        return
                     controller._run_turn(
                         session_id=session_id,
                         turn_id=turn_id,
@@ -229,11 +346,11 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                         adapter=adapter,
                         done_event=done_event,
                     )
-            except RuntimeError as exc:
-                if str(exc) == "chat runtime closed before steward lane slot acquisition":
-                    controller._release_done_event((session_id, turn_id), done_event, drop_event=True)
+            except _StewardLaneWaitAborted as aborted:
+                controller._release_done_event((session_id, turn_id), done_event, drop_event=True)
+                if aborted.reason == "closed":
                     return
-                raise
+                continue
             except OSError:
                 # _run_turn has released its execution fence/done event.
                 # A failed error checkpoint must not kill this queue worker;

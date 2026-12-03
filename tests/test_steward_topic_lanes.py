@@ -703,3 +703,275 @@ def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_threa
         {"chat_id": chat_id, "message_id": "om_reply", "root_id": src_id, "thread_id": thread_id, "parent_id": src_id},
         chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id, source_event=None,
     ) is True
+
+
+def _admit_topic_message(transport, provider, binding, tag: str, text: str) -> dict[str, Any]:
+    root = provider.event("steward-app", f"{tag}-root", f"Topic root {tag}")
+    ev = provider.event("steward-app", tag, text)
+    ev.update(
+        root_id=root["message_id"],
+        parent_id=root["message_id"],
+        thread_id=f"omt_{root['message_id']}",
+    )
+    provider.messages[ev["message_id"]].update(
+        root_id=root["message_id"],
+        parent_id=root["message_id"],
+        thread_id=f"omt_{root['message_id']}",
+    )
+    assert transport.admit("steward-app", ev)["status"] == "durably_accepted"
+    return transport.core.read_request(identity_ref(binding["provider_ref"], ev["message_id"]))
+
+
+def test_steward_topic_lanes_default_allows_six_concurrent_lanes(steward, monkeypatch):  # noqa: F811
+    from loopx.capabilities.native_chat.session_queue import STEWARD_MAX_CONCURRENT_LANES_DEFAULT
+
+    assert STEWARD_MAX_CONCURRENT_LANES_DEFAULT == 12
+    _, runtime, provider, transport, binding, _, _ = steward
+    gate = threading.Event()
+    all_six_running = threading.Event()
+    active_lock = threading.Lock()
+    active_sessions: list[str] = []
+    original_run_turn = runtime._run_turn
+
+    def barrier_run_turn(**kwargs: Any) -> Any:
+        with active_lock:
+            active_sessions.append(kwargs["session_id"])
+            if len(active_sessions) == 6:
+                all_six_running.set()
+        gate.wait(timeout=8.0)
+        return original_run_turn(**kwargs)
+
+    monkeypatch.setattr(runtime, "_run_turn", barrier_run_turn)
+    try:
+        requests = [
+            _admit_topic_message(transport, provider, binding, f"six-{idx}", f"Concurrent default message {idx}")
+            for idx in range(6)
+        ]
+        assert len({r["session_id"] for r in requests}) == 6
+        assert all_six_running.wait(timeout=8.0)
+        gate.set()
+        for req in requests:
+            assert finish(runtime, req)["status"] == "completed"
+    finally:
+        gate.set()
+        runtime.close()
+
+
+def test_steward_topic_lanes_fifo_order_and_deferred_adapter_prep(steward, monkeypatch):  # noqa: F811
+    _, runtime, provider, transport, binding, _, _ = steward
+    runtime.max_steward_concurrent_lanes = 1
+
+    first_started = threading.Event()
+    release_first = threading.Event()
+    prep_lock = threading.Lock()
+    prepared_sessions: list[str] = []
+    run_order: list[str] = []
+    original_ensure_adapter = runtime._ensure_adapter
+    original_run_turn = runtime._run_turn
+
+    def tracked_ensure_adapter(session: dict[str, Any], **kwargs: Any) -> Any:
+        with prep_lock:
+            prepared_sessions.append(str(session["session_id"]))
+        return original_ensure_adapter(session, **kwargs)
+
+    def tracked_run_turn(**kwargs: Any) -> Any:
+        sid = str(kwargs["session_id"])
+        with prep_lock:
+            run_order.append(sid)
+            if len(run_order) == 1:
+                first_started.set()
+        if sid == req_a["session_id"]:
+            release_first.wait(timeout=8.0)
+        return original_run_turn(**kwargs)
+
+    monkeypatch.setattr(runtime, "_ensure_adapter", tracked_ensure_adapter)
+    monkeypatch.setattr(runtime, "_run_turn", tracked_run_turn)
+    try:
+        req_a = _admit_topic_message(transport, provider, binding, "fifo-a", "First lane")
+        assert first_started.wait(timeout=5.0)
+        req_b = _admit_topic_message(transport, provider, binding, "fifo-b", "Second lane")
+        time.sleep(0.05)
+        req_c = _admit_topic_message(transport, provider, binding, "fifo-c", "Third lane")
+        time.sleep(0.1)
+
+        with prep_lock:
+            assert prepared_sessions == [req_a["session_id"]]
+
+        release_first.set()
+        for req in (req_a, req_b, req_c):
+            assert finish(runtime, req)["status"] == "completed"
+
+        expected = [req_a["session_id"], req_b["session_id"], req_c["session_id"]]
+        assert prepared_sessions == expected
+        assert run_order == expected
+    finally:
+        release_first.set()
+        runtime.close()
+
+
+def test_stop_in_queued_topic_lane_interrupts_without_waiting_for_slot(steward, monkeypatch):  # noqa: F811
+    store, runtime, provider, transport, binding, _, _ = steward
+    runtime.max_steward_concurrent_lanes = 1
+
+    prep_lock = threading.Lock()
+    prepared_sessions: list[str] = []
+    ran_sessions: list[str] = []
+    original_ensure_adapter = runtime._ensure_adapter
+    original_run_turn = runtime._run_turn
+
+    def tracked_ensure_adapter(session: dict[str, Any], **kwargs: Any) -> Any:
+        with prep_lock:
+            prepared_sessions.append(str(session["session_id"]))
+        return original_ensure_adapter(session, **kwargs)
+
+    def tracked_run_turn(**kwargs: Any) -> Any:
+        with prep_lock:
+            ran_sessions.append(str(kwargs["session_id"]))
+        return original_run_turn(**kwargs)
+
+    monkeypatch.setattr(runtime, "_ensure_adapter", tracked_ensure_adapter)
+    monkeypatch.setattr(runtime, "_run_turn", tracked_run_turn)
+    try:
+        root_a = provider.event("steward-app", "stop-active-root", "Active thread root")
+        ev_a = provider.event("steward-app", "stop-active", "wait for interrupt")
+        ev_a.update(
+            root_id=root_a["message_id"],
+            parent_id=root_a["message_id"],
+            thread_id=f"omt_{root_a['message_id']}",
+        )
+        provider.messages[ev_a["message_id"]].update(
+            root_id=root_a["message_id"],
+            parent_id=root_a["message_id"],
+            thread_id=f"omt_{root_a['message_id']}",
+        )
+        assert transport.admit("steward-app", ev_a)["status"] == "durably_accepted"
+        req_active = transport.core.read_request(identity_ref(binding["provider_ref"], ev_a["message_id"]))
+        _wait_turn_running(store, req_active["session_id"], req_active["turn_id"])
+
+        root_q = provider.event("steward-app", "stop-queued-root", "Queued thread root")
+        ev_q = provider.event("steward-app", "stop-queued-msg", "Wait behind busy slot")
+        ev_q.update(
+            root_id=root_q["message_id"],
+            parent_id=root_q["message_id"],
+            thread_id=f"omt_{root_q['message_id']}",
+        )
+        provider.messages[ev_q["message_id"]].update(
+            root_id=root_q["message_id"],
+            parent_id=root_q["message_id"],
+            thread_id=f"omt_{root_q['message_id']}",
+        )
+        assert transport.admit("steward-app", ev_q)["status"] == "durably_accepted"
+        req_queued = transport.core.read_request(identity_ref(binding["provider_ref"], ev_q["message_id"]))
+
+        # Wait briefly so the queued worker is parked inside _acquire_steward_lane_slot.
+        has_waiter = False
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            with runtime.lock:
+                limiter = getattr(runtime, "_steward_lane_limiter", None)
+                has_waiter = limiter is not None and len(limiter._waiters) == 1
+            if has_waiter:
+                break
+            time.sleep(0.01)
+        assert has_waiter
+
+        stop_ev = provider.event("steward-app", "stop-queued-cmd", "/stop")
+        stop_ev.update(
+            root_id=root_q["message_id"],
+            parent_id=ev_q["message_id"],
+            thread_id=f"omt_{root_q['message_id']}",
+        )
+        provider.messages[stop_ev["message_id"]].update(
+            root_id=root_q["message_id"],
+            parent_id=ev_q["message_id"],
+            thread_id=f"omt_{root_q['message_id']}",
+        )
+        t0 = time.monotonic()
+        stop_result = transport.admit("steward-app", stop_ev)
+        elapsed = time.monotonic() - t0
+        assert stop_result["status"] == "command_recorded"
+        assert elapsed < 2.0
+
+        interrupted = store.load_turn(req_queued["session_id"], req_queued["turn_id"])
+        assert interrupted is not None
+        assert interrupted["status"] == "interrupted"
+        assert req_queued["session_id"] not in prepared_sessions
+        assert req_queued["session_id"] not in ran_sessions
+
+        # Active running lane stays untouched; stop it cleanly afterward.
+        active_turn = store.load_turn(req_active["session_id"], req_active["turn_id"])
+        assert active_turn is not None and active_turn["status"] in {"starting", "running"}
+
+        stop_active = provider.event("steward-app", "stop-active-cmd", "/stop")
+        stop_active.update(
+            root_id=root_a["message_id"],
+            parent_id=ev_a["message_id"],
+            thread_id=f"omt_{root_a['message_id']}",
+        )
+        provider.messages[stop_active["message_id"]].update(
+            root_id=root_a["message_id"],
+            parent_id=ev_a["message_id"],
+            thread_id=f"omt_{root_a['message_id']}",
+        )
+        assert transport.admit("steward-app", stop_active)["status"] == "command_recorded"
+        assert finish(runtime, req_active)["status"] == "interrupted"
+    finally:
+        runtime.close()
+
+
+def test_steward_topic_lanes_dynamic_limit_increase_wakes_waiters_without_overadmission(
+    steward, monkeypatch  # noqa: F811
+):
+    from loopx.capabilities.native_chat.session_queue import notify_steward_lane_waiters
+
+    _, runtime, provider, transport, binding, _, _ = steward
+    runtime.max_steward_concurrent_lanes = 1
+
+    active_lock = threading.Lock()
+    active_count = 0
+    peak_active = 0
+    one_running = threading.Event()
+    three_running = threading.Event()
+    release_all = threading.Event()
+    original_run_turn = runtime._run_turn
+
+    def tracked_run_turn(**kwargs: Any) -> Any:
+        nonlocal active_count, peak_active
+        with active_lock:
+            active_count += 1
+            peak_active = max(peak_active, active_count)
+            if active_count >= 1:
+                one_running.set()
+            if active_count >= 3:
+                three_running.set()
+        release_all.wait(timeout=8.0)
+        try:
+            return original_run_turn(**kwargs)
+        finally:
+            with active_lock:
+                active_count -= 1
+
+    monkeypatch.setattr(runtime, "_run_turn", tracked_run_turn)
+    try:
+        requests = [
+            _admit_topic_message(transport, provider, binding, f"dyn-{idx}", f"Dynamic limit {idx}")
+            for idx in range(4)
+        ]
+        assert one_running.wait(timeout=5.0)
+        time.sleep(0.1)
+        assert peak_active == 1
+
+        # Raising limit from 1 to 3 wakes waiting lanes up to 3 total (never 1+3=4).
+        runtime.max_steward_concurrent_lanes = 3
+        notify_steward_lane_waiters(runtime)
+        assert three_running.wait(timeout=5.0)
+        time.sleep(0.1)
+        assert peak_active == 3
+
+        release_all.set()
+        for req in requests:
+            assert finish(runtime, req)["status"] == "completed"
+        assert peak_active == 3
+    finally:
+        release_all.set()
+        runtime.close()
