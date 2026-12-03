@@ -84,6 +84,30 @@ def _pending_goal_contract(original):
     return contract, build_turn_envelope(contract)
 
 
+def test_staged_turn_capture_binds_exact_bytes_before_publication(complete_host_request, tmp_path):
+    from loopx.control_plane.turn_driver.decision_capture import private_capture_supported
+    from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
+
+    if not private_capture_supported():
+        pytest.skip("private byte-bound readers are unavailable")
+    request, original = complete_host_request
+    plan = build_loopx_turn_plan(request["turn_envelope"], work_contract=original,
+        host="generic-cli", execution_mode="isolated-headless", turn_instance_id="staged-byte-digest")
+    staged = stage_turn_decision_capture(plan, journal_path=tmp_path / "verified.json",
+        decision=original, existing_journal=False)
+    digest = staged.plan["detail_ref"]["captured_decision"]["sha256"]
+    assert not staged.path.exists()
+    assert staged.publish() == staged.plan
+    assert hashlib.sha256(staged.path.read_bytes()).hexdigest() == digest
+
+    changed = stage_turn_decision_capture(plan, journal_path=tmp_path / "changed.json",
+        decision=original, existing_journal=False)
+    changed.observation["goal_id"] = "changed-fixture-goal"
+    with pytest.raises(ValueError, match="capture bytes changed before publication"):
+        changed.publish()
+    assert not changed.path.exists()
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("sandbox", ["workspace-write", "danger-full-access"])
 def test_codex_consumes_original_decision_inline(tmp_path, monkeypatch, provider, sandbox):
