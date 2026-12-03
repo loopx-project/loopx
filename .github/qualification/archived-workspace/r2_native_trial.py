@@ -110,18 +110,19 @@ loopback = build_opener(ProxyHandler({}))
 
 
 @contextmanager
-def launched(name):
+def launched(name, executable=program):
     global port
     if not port:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
     with (state / (name + ".log")).open("w") as log:
-        process = subprocess.Popen([program, "--registry", str(registry), "--runtime-root", str(runtime),
+        env = {**os.environ, "PATH": str(Path(executable).parent) + os.pathsep + os.environ["PATH"]}
+        process = subprocess.Popen([executable, "--registry", str(registry), "--runtime-root", str(runtime),
                 "chat", "--no-open", "--no-private-reactions", "--scan-path", str(project),
                 "--port", str(port), "--codex-bin", str(native), "--claude-bin", str(state / "missing-host"),
                 "--kiro-cli-bin", str(state / "missing-host"), "--lark-cli-bin", str(state / "missing-lark")],
-            cwd=state, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            cwd=state, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         last_observation = None
         started = time.monotonic()
         try:
@@ -141,7 +142,7 @@ def launched(name):
                     print(json.dumps({"chat_start": name, "observation": observation,
                                       "elapsed_seconds": round(time.monotonic() - started, 2)}), flush=True)
                     last_observation = observation
-                    return False
+                return False
             until("real packaged App", ready, seconds=90)
             print(json.dumps({"chat_start": name, "status": 200, "bundled_html": True,
                               "elapsed_seconds": round(time.monotonic() - started, 2)}), flush=True)
@@ -279,6 +280,7 @@ with relay.serve() as provider:
         result = (completed.get("response") or {})["native_loopx"]
         assert completed["status"] == "completed" and result["status"] == "committed", completed
         assert result["validation"]["status"] == "passed" and result["effects"]["quota_spent"], result
+        assert result["quota_slot_spend_count"] == 1, result
         readback = request(term)
         write_json(state / "after-validation.json", readback)
         assert readback["task"]["canonical_done"], readback
@@ -311,8 +313,25 @@ with relay.serve() as provider:
         browser_readback = json.loads((state / "browser-readback.json").read_bytes())
         assert browser_readback["ok"] and browser_readback["native_turn_writes"] == 0
         assert browser_readback["original_session_readback"] == sid
+        assert not any(browser_readback[key] for key in ("quota_visible_zh", "narrow_quota_visible_zh", "quota_visible_en"))
         assert len(starts()) == start_count + 1 and spend_count() == 1
         assert hashlib.sha256(artifact.read_bytes()).hexdigest() == artifact_digest
+
+    paired_program = str(Path(os.environ["R2_QUOTA_OVERLAY_PYTHON"]).with_name("loopx"))
+    with launched("quota-overlay", paired_program):
+        paired_path = state / "browser-quota-overlay.json"
+        visible = subprocess.run(["node", str(lab / "read-original-goal.mjs"), origin(),
+            str(paired_path), goal, sid, summary], cwd=lab, text=True, capture_output=True, timeout=120)
+        assert visible.returncode == 0, (visible.returncode, visible.stderr[-4200:])
+        paired_browser = json.loads(paired_path.read_bytes())
+        assert paired_browser["ok"] and paired_browser["native_turn_writes"] == 0
+        assert paired_browser["original_session_readback"] == sid
+        assert all(paired_browser[key] for key in ("quota_visible_zh", "narrow_quota_visible_zh", "quota_visible_en"))
+        assert request(term)["task"]["completion_turn"]["turn_id"] == completed["turn_id"]
+        assert store.load_turn(sid, completed["turn_id"])["response"]["native_loopx"] == result
+        assert len(starts()) == start_count + 1 and spend_count() == 1
+        assert hashlib.sha256(artifact.read_bytes()).hexdigest() == artifact_digest
+        print("The rebuilt Workspace displayed the actual single debit without another native dispatch", flush=True)
 
     result = {"goal_id":goal, "todo_id":todo_id, "session_id":sid, "operation_id":creation["operation_id"],
               "turn_id": completed["turn_id"], "same_original_host_thread":True, "sqlite_hard_lease":True,
@@ -324,6 +343,8 @@ with relay.serve() as provider:
               "correction_visible_after_reload":interaction["correction_visible_after_reload"],
               "original_native_thread_both_turns":stopped["thread"]==native_terminal[-1]["thread"],
               "before_validation_managed_dispatch_count":0, "after_validation_managed_dispatch_count":1,
-              "quota_slot_spent":1, "browser_readback":browser_readback, "installed_checkout":(lab / "source-head").read_text().strip(), "read_only_artifact_sha256":artifact_digest,"replay_same_receipt":True}
+              "quota_slot_spent":1, "browser_readback":browser_readback, "quota_overlay_browser":paired_browser,
+              "same_settled_receipt_in_both_installations":True,
+              "installed_checkout":(lab / "source-head").read_text().strip(), "read_only_artifact_sha256":artifact_digest,"replay_same_receipt":True}
     write_json(state / "receipt.json", result)
     print(json.dumps(result, ensure_ascii=False))

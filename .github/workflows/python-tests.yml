@@ -1,4 +1,4 @@
-name: Archived split Workspace native browser qualification
+name: Paired quota readback in the archived split Workspace
 
 "on":
   workflow_dispatch:
@@ -12,20 +12,35 @@ env:
 
 jobs:
   qualify:
-    name: Start and resume the same Workspace task through the native App Server
+    name: Read the same settled Workspace task before and after the quota display change
     runs-on: macos-15
-    timeout-minutes: 19
+    timeout-minutes: 22
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          path: fixture
           sparse-checkout: .github/qualification/archived-workspace
+      - uses: actions/checkout@v7
+        with:
+          ref: 3fa8c026a8204f6dfb56a57c0055e38fc1f3b745
+          path: source
+          persist-credentials: false
+          sparse-checkout: |
+            apps/presentation/dashboard
+            loopx
+            packages/loopx-core
+            packages/loopx-workspace
+            scripts
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13.5"
       - uses: actions/setup-node@v6
         with:
           node-version: "26.0.0"
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
       - uses: actions/download-artifact@v7
         with:
           artifact-ids: "15687143951"
@@ -33,6 +48,35 @@ jobs:
           github-token: ${{ github.token }}
           merge-multiple: true
           path: ${{ runner.temp }}/rfc-archived-workspace/wheels
+      - name: Rebuild the actual Workspace wheel with the exact quota display diff
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rfc-archived-workspace"
+          experiment="$GITHUB_WORKSPACE/fixture/.github/qualification/archived-workspace"
+          overlay="$experiment/quota-overlay.patch"
+          test "$(git rev-parse HEAD)" = 3fa8c026a8204f6dfb56a57c0055e38fc1f3b745
+          printf '%s  %s\n' d4bb44475a4938f4cea142445807f5231d7fb95b2090e7da23b90582a0abb5dd "$overlay" | shasum -a 256 -c
+          git apply --check --index --unidiff-zero "$overlay"
+          git apply --index --unidiff-zero "$overlay"
+          test "$(git write-tree)" = "$(cat "$experiment/quota-overlay.tree")"
+          git -c user.name='LoopX Qualification' -c user.email='loopx-qualification@users.noreply.github.com' \
+            -c commit.gpgsign=false commit -s -m 'Apply the Workspace quota display change for paired qualification'
+          python -B scripts/chat_bundle.py build --install
+          npm --prefix apps/presentation/dashboard run smoke:goal-created-session
+          python -B packages/loopx-core/prepare.py --distribution loopx-workspace --output "$work/workspace-source"
+          uv build --wheel --out-dir "$work/workspace-dist" "$work/workspace-source"
+          python -B - "$work/workspace-build.json" "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          proof, commit, tree = sys.argv[1:]
+          Path(proof).write_text(json.dumps({
+              "commit": commit, "tree": tree, "overlay_head": "31aedbd0a43de28d667c75a4a42ebb84160c14b7",
+              "base": "3fa8c026a8204f6dfb56a57c0055e38fc1f3b745", "goal_created_session_smoke": "passed",
+          }) + "\n")
+          PY
       - name: Fetch and verify the pinned native hosts
         shell: bash
         run: |
@@ -58,14 +102,16 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/rfc-archived-workspace"
-          cp .github/qualification/archived-workspace/*.py .github/qualification/archived-workspace/*.mjs "$work/"
+          experiment="$GITHUB_WORKSPACE/fixture/.github/qualification/archived-workspace"
+          cp "$experiment"/*.py "$experiment"/*.mjs "$work/"
           cd "$work"
-          npm install --no-save --no-package-lock --ignore-scripts --registry https://registry.npmjs.org playwright@1.62.1
+          ln -s "$GITHUB_WORKSPACE/source/apps/presentation/dashboard/node_modules" node_modules
           printf '%s\n' rfc-archived-workspace-fixture > .owned
-          python -B qualify.py "$work/wheels" "$work/engine" "$work/codex-native" "$work/receipt.json"
+          python -B qualify.py "$work/wheels" "$work/engine" "$work/codex-native" \
+            "$work"/workspace-dist/loopx_workspace-*.whl "$work/workspace-build.json" "$work/receipt.json"
       - uses: actions/upload-artifact@v7
         with:
-          name: archived-workspace-native-receipt
+          name: archived-workspace-quota-pair
           path: ${{ runner.temp }}/rfc-archived-workspace/receipt.json
           if-no-files-found: error
           retention-days: 1

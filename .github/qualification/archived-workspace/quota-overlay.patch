@@ -1,0 +1,103 @@
+diff --git a/apps/presentation/dashboard/smoke/goal-created-session-smoke.ts b/apps/presentation/dashboard/smoke/goal-created-session-smoke.ts
+index 2af4de94e95c11be7b53a759bea60dc0ad7b0a9e..5bd8cbcf4bb904bba7384c754b1a2aad65d9d12b 100644
+--- a/apps/presentation/dashboard/smoke/goal-created-session-smoke.ts
++++ b/apps/presentation/dashboard/smoke/goal-created-session-smoke.ts
+@@ -5 +5 @@ import {conversationChannelId, conversationContextKey, createChatSession, fetchC
+-  readManagedTaskValidation, type ManagedTaskTurn, type TypedActionProposal} from "../src/data/chat";
++  readManagedTaskOutcome, type ManagedTaskTurn, type TypedActionProposal} from "../src/data/chat";
+@@ -92,3 +92,3 @@ const checkedTurn = {...turn, response: {native_loopx: {...postcondition, valida
+-assert.equal(readManagedTaskValidation(checkedTurn)?.status, "passed");
+-assert.equal(readManagedTaskValidation({...turn, response: {native_loopx: {...postcondition,
+-  validation: {...passingCheck, ok: false, status: "failed", summary: "One required check failed"}}}})?.status, "failed",
++assert.equal(readManagedTaskOutcome(checkedTurn)?.validation.status, "passed");
++assert.equal(readManagedTaskOutcome({...turn, response: {native_loopx: {...postcondition,
++  validation: {...passingCheck, ok: false, status: "failed", summary: "One required check failed"}}}})?.validation.status, "failed",
+@@ -102 +102 @@ for (const native_loopx of [
+-  assert.equal(readManagedTaskValidation({...turn, response: {native_loopx}}), undefined,
++  assert.equal(readManagedTaskOutcome({...turn, response: {native_loopx}}), undefined,
+@@ -105,2 +105,2 @@ for (const native_loopx of [
+-assert.equal(readManagedTaskValidation(turn), undefined, "Legacy responses cannot attest a check");
+-assert.equal(readManagedTaskValidation({...checkedTurn, status: "running"}), undefined);
++assert.equal(readManagedTaskOutcome(turn), undefined, "Legacy responses cannot attest a check");
++assert.equal(readManagedTaskOutcome({...checkedTurn, status: "running"}), undefined);
+diff --git a/apps/presentation/dashboard/smoke/managed-task-entry-browser-smoke.mjs b/apps/presentation/dashboard/smoke/managed-task-entry-browser-smoke.mjs
+index 93e98f9dd51fcbe0cf2a6c8030bd7f6717f8f13e..6c17bd56174627f4c68b15cc5a3102820f6da9a9 100644
+--- a/apps/presentation/dashboard/smoke/managed-task-entry-browser-smoke.mjs
++++ b/apps/presentation/dashboard/smoke/managed-task-entry-browser-smoke.mjs
+@@ -83,0 +84,25 @@ try {
++  {
++    const completedTurn = native("completed-original", "completed");
++    completedTurn.loopx_request.actor.goal_instance_id = session.goal_instance_id;
++    const receipt = {schema_version: "loopx_turn_execution_v0", dry_run: false, status: "committed",
++      validation_stage: "task_postcondition", quota_slot_spend_count: 1,
++      receipt: {ok: true, lineage: {goal_id: session.goal_id, agent_id: session.managed_agent_id, todo_id: ready.todo_id}},
++      validation: {schema_version: "loopx_turn_task_validation_v0", status: "passed", ok: true, summary: "Checks passed"}};
++    completedTurn.response = {native_loopx: receipt};
++    const p = await probe({task: {...ready, canonical_done: true, completion_turn: completedTurn}});
++    const check = p.section.getByText("Latest independent check passed", {exact: false});
++    await check.waitFor();
++    assert.match(await check.textContent(), /1 quota slot used for this completion/);
++    await p.page.reload();
++    await check.waitFor();
++    assert.match(await check.textContent(), /1 quota slot used for this completion/);
++    for (const changed of [{quota_slot_spend_count: undefined}, {quota_slot_spend_count: "1"}, {status: "stopped"}]) {
++      completedTurn.response.native_loopx = {...receipt, ...changed};
++      await p.page.reload();
++      await check.waitFor();
++      assert.doesNotMatch(await check.textContent(), /quota slot/,
++        "An unavailable debit preserves the independent check without inventing an amount");
++    }
++    assert.deepEqual(p.writes, []);
++    await p.finish();
++  }
+diff --git a/apps/presentation/dashboard/src/data/chat.ts b/apps/presentation/dashboard/src/data/chat.ts
+index de2c2c42ed6b7ed0be1204ab16e7a70cbf7bbee2..7521d5e83ee1c48ec10f916e360e3445b716b997 100644
+--- a/apps/presentation/dashboard/src/data/chat.ts
++++ b/apps/presentation/dashboard/src/data/chat.ts
+@@ -1826 +1826 @@ export type ManagedTaskTurn = z.infer<typeof managedTaskTurnSchema>;
+-const managedTaskValidationSchema = z.object({
++const managedTaskOutcomeSchema = z.object({
+@@ -1830,0 +1831,2 @@ const managedTaskValidationSchema = z.object({
++    status: z.literal("committed").optional().catch(undefined),
++    quota_slot_spend_count: z.number().int().nonnegative().optional().catch(undefined),
+@@ -1843,2 +1845,2 @@ const managedTaskValidationSchema = z.object({
+-/** Read independent checks from an already verified managed Task turn. */
+-export function readManagedTaskValidation(turn: ManagedTaskTurn) {
++/** Read the independent check and settled debit from a verified managed Task Turn. */
++export function readManagedTaskOutcome(turn: ManagedTaskTurn) {
+@@ -1846 +1848 @@ export function readManagedTaskValidation(turn: ManagedTaskTurn) {
+-  const parsed = managedTaskValidationSchema.safeParse(turn.response);
++  const parsed = managedTaskOutcomeSchema.safeParse(turn.response);
+@@ -1848 +1850 @@ export function readManagedTaskValidation(turn: ManagedTaskTurn) {
+-  const {receipt: {lineage}, validation} = parsed.data.native_loopx;
++  const {receipt: {lineage}, validation, status, quota_slot_spend_count} = parsed.data.native_loopx;
+@@ -1852 +1854 @@ export function readManagedTaskValidation(turn: ManagedTaskTurn) {
+-  return validation;
++  return {validation, quotaSlotsSpent: status === "committed" && validation.ok ? quota_slot_spend_count : undefined};
+diff --git a/apps/presentation/dashboard/src/features/personal-workspace/goal-loopx-mode.tsx b/apps/presentation/dashboard/src/features/personal-workspace/goal-loopx-mode.tsx
+index 05e2e0afa1a4bcd371eff7da6ec84d0fc05d0505..e125d30a327603e018263e972ca10203a68efc34 100644
+--- a/apps/presentation/dashboard/src/features/personal-workspace/goal-loopx-mode.tsx
++++ b/apps/presentation/dashboard/src/features/personal-workspace/goal-loopx-mode.tsx
+@@ -4 +4 @@ import {Pause, Play, Settings2, Users, X} from "lucide-react";
+-import {fetchLoopXMode, updateLoopXMode, fetchManagedTaskEntry, readManagedTaskValidation, startManagedTaskTurn,
++import {fetchLoopXMode, updateLoopXMode, fetchManagedTaskEntry, readManagedTaskOutcome, startManagedTaskTurn,
+@@ -135 +135,2 @@ function ManagedTaskMode({target, onObserve}: NonNullable<GoalLoopXModeProps["ma
+-  const observedCheck = !busy && checkTurn ? readManagedTaskValidation(checkTurn) : undefined;
++  const outcome = !busy && checkTurn ? readManagedTaskOutcome(checkTurn) : undefined;
++  const observedCheck = outcome?.validation;
+@@ -136,0 +138 @@ function ManagedTaskMode({target, onObserve}: NonNullable<GoalLoopXModeProps["ma
++  const quotaSlotsSpent = completedTask ? outcome?.quotaSlotsSpent : undefined;
+@@ -207,0 +210,3 @@ function ManagedTaskMode({target, onObserve}: NonNullable<GoalLoopXModeProps["ma
++      {quotaSlotsSpent === undefined ? null : <>{" · "}{t(
++        quotaSlotsSpent === 1 ? "task.completionQuota.one" : "task.completionQuota.other", {count: quotaSlotsSpent},
++      )}</>}
+diff --git a/apps/presentation/dashboard/src/features/personal-workspace/i18n.tsx b/apps/presentation/dashboard/src/features/personal-workspace/i18n.tsx
+index 113dfc3d7ac116a824daddfe675fe3a120ef2304..58d5e7fb4d3b9b8287d5a695543435b3894aee42 100644
+--- a/apps/presentation/dashboard/src/features/personal-workspace/i18n.tsx
++++ b/apps/presentation/dashboard/src/features/personal-workspace/i18n.tsx
+@@ -252,0 +253,2 @@ const en = {
++  "task.completionQuota.one": "{count} quota slot used for this completion",
++  "task.completionQuota.other": "{count} quota slots used for this completion",
+@@ -1911,0 +1914,2 @@ const zhCN: Record<WorkspaceMessageKey, string> = {
++  "task.completionQuota.one": "本次完成消耗 {count} 次运行额度",
++  "task.completionQuota.other": "本次完成消耗 {count} 次运行额度",

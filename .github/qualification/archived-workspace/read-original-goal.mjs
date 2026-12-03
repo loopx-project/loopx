@@ -55,6 +55,7 @@ try {
   observed.reload_readback = true;
   await page.setViewportSize({width:390,height:844});
   observed.narrow_status = await readConversation("zh-CN");
+  observed.narrow_quota_visible_zh = observed.narrow_status.includes("本次完成消耗 1 次运行额度");
   await page.setViewportSize({width:1440,height:900});
   await page.getByRole("navigation", {name:"Goal 视图"}).getByRole("button", {name:"任务",exact:true}).click();
   await page.getByRole("group", {name:"任务状态筛选"}).getByRole("button", {name:"已完成",exact:true}).click();
@@ -63,6 +64,8 @@ try {
   await page.evaluate(() => localStorage.setItem("loopx-pw-locale", "en"));
   await page.goto(selected.toString(), {waitUntil:"domcontentloaded"});
   observed.english_status = await readConversation("en");
+  await page.reload({waitUntil:"domcontentloaded"});
+  assert.equal(await readConversation("en"), observed.english_status);
   assert.equal(observed.native_turn_writes, 0);
   observed.ok = true;
 } catch (error) {

@@ -119,11 +119,12 @@ def doctor(lane, python):
         identity = value['service_runtime_identity']
         assert identity['package_version'] == '2.4.1' and identity['package_fingerprint'].startswith('sha256:')
         companions = sorted(row['distribution'] for row in value.get('companion_distributions', []) if row['installed'] and row['ready'])
+        if lane == 'bare':
+            assert not companions
+        else:
+            assert len(companions) == 7
         if lane == 'complete':
             assert identity['package_fingerprint'] == 'sha256:40e06ad00aa4f77902953ab2dd701a4011f9e96eac9990a3dba714822a3359af'
-            assert len(companions) == 7
-        else:
-            assert not companions
         return {'identity': identity, 'ready_companions': companions}
     finally:
         stop(python, root)
