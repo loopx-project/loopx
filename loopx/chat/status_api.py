@@ -188,6 +188,46 @@ class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
     def _send_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
         raise NotImplementedError
 
+    def _agent_decision(self) -> None:
+        """Read one registered local lane through the scheduler's effect-free preview."""
+        from ..agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
+        from ..capabilities.native_chat.steward_commands import native_command
+
+        if not self._require_loopback_origin():
+            return
+        query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+        if set(query) != {"goal_id", "agent_id"} or any(len(v) != 1 or not v[0] for v in query.values()):
+            self._send_error("Select one Goal and one registered Agent.", status=400)
+            return
+        goal_id, agent_id = query["goal_id"][0], query["agent_id"][0]
+        if self.server.selected_goal_id and self.server.selected_goal_id != goal_id:
+            self._send_error("Goal is outside this workspace.", status=404)
+            return
+        try:
+            registry_path = self.server.registry_path
+            goal = load_goal_from_registry(registry_path, goal_id)
+            if agent_id not in registered_agent_ids_for_goal(goal):
+                self._send_error("This Agent is unavailable in the selected Goal.", status=404)
+                return
+            decision = native_command(self.server.runtime_controller, [
+                "quota", "should-run", "--dry-run", "--scheduler-observation",
+                f"--goal-id={goal_id}", f"--agent-id={agent_id}",
+            ])
+            if (decision.get("goal_id") != goal_id or (decision.get("agent_identity") or {}).get("agent_id") != agent_id
+                    or not decision.get("effective_action") or load_goal_from_registry(registry_path, goal_id) != goal):
+                self._send_error("The decision no longer matches the selected Agent.", status=409)
+                return
+            # An unbound recommendation can describe earlier Goal work, even on a terminal lane.
+            selected = decision.get("selected_todo") or {}
+            describe_work = bool(selected.get("todo_id")) or decision["effective_action"] == "operator_gate_notify"
+            self._send_json({
+                "goal_id": goal_id, "agent_id": agent_id, "effective_action": decision["effective_action"],
+                "description": public_safe_compact_text(
+                    decision.get("recommended_action") if describe_work else decision.get("reason"), limit=320),
+            })
+        except (OSError, RuntimeError, ValueError):
+            self._send_error("The selected Agent's next action is temporarily unavailable.", status=503)
+
     def _delivery_review(self) -> None:
         with effect_runtime_request_scope():
             self._status(delivery_review=True)
