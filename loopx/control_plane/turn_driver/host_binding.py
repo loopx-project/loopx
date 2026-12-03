@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import importlib.util
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, Callable
 
 from ..operator_credential import (
@@ -185,16 +186,27 @@ def _with_operation_transport(
     sandbox: str,
     model: str | None,
     reasoning_effort: str | None,
-    dsh_operation_module_configured: bool = False,
+    dsh_operation_module_configured: bool,
+    dsh_operation_module_path: str | None,
+    dsh_runner_configured: bool,
 ) -> dict[str, Any]:
-    if codex_operation_tools or dsh_operation_module_configured:
+    if codex_operation_tools or dsh_operation_module_configured or dsh_operation_module_path:
         from ..effect_runtime import effect_runtime_result
 
         observed = effect_runtime_result(
             "operation.managed_transport.project",
-            {"host": host, "sandbox": sandbox, "codex_operation_tools": codex_operation_tools,
-             "dsh_operation_module_configured": dsh_operation_module_configured,
-             "model": model, "reasoning_effort": reasoning_effort},
+            {
+                "host": host,
+                "sandbox": sandbox,
+                "codex_operation_tools": codex_operation_tools,
+                "dsh_operation_module_configured": dsh_operation_module_configured or bool(dsh_operation_module_path),
+                "dsh_operation_module_absolute": (
+                    Path(dsh_operation_module_path).is_absolute() if dsh_operation_module_path else None
+                ),
+                "dsh_runner_configured": dsh_runner_configured,
+                "model": model,
+                "reasoning_effort": reasoning_effort,
+            },
         )
         binding["operation_transport"] = observed["transport"]
         if observed["reason"]:
@@ -216,6 +228,7 @@ def managed_executor_binding(
     max_tokens: int | None = None,
     codex_operation_tools: bool = False,
     dsh_operation_module_configured: bool = False,
+    dsh_operation_module_path: str | None = None,
     codex_sandbox: str = "read-only",
 ) -> dict[str, Any]:
     """Project the executor one planned Turn would run on.
@@ -286,6 +299,7 @@ def managed_executor_binding(
             binding, codex_operation_tools=codex_operation_tools, host=host,
             sandbox=codex_sandbox, model=profile["model"], reasoning_effort=profile["reasoning_effort"],
             dsh_operation_module_configured=dsh_operation_module_configured,
+            dsh_operation_module_path=dsh_operation_module_path, dsh_runner_configured=dsh_runner_configured,
         )
     individual_profile: str | None = None
     if host == INDIVIDUAL_TURN_HOST and (model or reasoning_effort):
@@ -315,28 +329,27 @@ def managed_executor_binding(
         binding, codex_operation_tools=codex_operation_tools, host=host,
         sandbox=codex_sandbox, model=model, reasoning_effort=reasoning_effort,
         dsh_operation_module_configured=dsh_operation_module_configured,
+        dsh_operation_module_path=dsh_operation_module_path, dsh_runner_configured=dsh_runner_configured,
     )
 
 
-def turn_host_arg_option(host_args: Sequence[str], name: str) -> str | None:
+def turn_host_arg_option(host_args: Sequence[str], name: str, *, strip: bool = True) -> str | None:
     """Return the value the Turn CLI will use for one repeatable argv option."""
     args = [str(value) for value in host_args]
     selected: str | None = None
     for index, value in enumerate(args):
-        if value.startswith(f"{name}="):
-            candidate = value.partition("=")[2].strip()
-            if not candidate:
-                return None
-            selected = candidate
         if value == name:
             if index + 1 >= len(args):
                 return None
-            candidate = args[index + 1].strip()
-            # argparse treats another option token as a missing value for this
-            # option. Keep the read model fail-closed in the same case.
-            if not candidate or candidate.startswith("--"):
-                return None
-            selected = candidate
+            raw = args[index + 1]
+        elif value.startswith(f"{name}="):
+            raw = value.partition("=")[2]
+        else:
+            continue
+        candidate = raw.strip() if strip else raw
+        if (strip and not candidate) or (value == name and candidate.startswith("--")):
+            return None
+        selected = candidate or None
     return selected
 
 
@@ -355,6 +368,7 @@ def managed_executor_binding_from_host_args(
     """
 
     host = turn_host_arg_option(host_args, "--host") or "unknown"
+    module_path = turn_host_arg_option(host_args, "--dsh-operation-module", strip=False)
     return managed_executor_binding(
         host,
         environ=environ,
@@ -379,7 +393,10 @@ def managed_executor_binding_from_host_args(
             else None
         ),
         codex_operation_tools="--codex-operation-tools" in host_args,
-        dsh_operation_module_configured=bool(turn_host_arg_option(host_args, "--dsh-operation-module")),
+        dsh_operation_module_path=module_path,
+        # A custom runner conflicts with the native module. Leave ordinary
+        # delegation readiness on its existing probe and credential checks.
+        dsh_runner_configured=bool(module_path and turn_host_arg_option(host_args, "--dsh-runner", strip=False)),
         codex_sandbox=turn_host_arg_option(host_args, "--codex-sandbox") or "read-only",
     )
 

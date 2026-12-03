@@ -151,3 +151,72 @@ def test_planning_and_cli_inspection_agree_on_operation_host_flags(
     assert projected["configuration_valid"] is supported
     assert projected["runtime_qualified"] is False
     assert not (root / "host-started").exists()
+
+
+@pytest.mark.parametrize(("options", "remedy", "cli_error"), [
+    (["--dsh-operation-module", "relative.js"], "use_absolute_dsh_operation_module", "absolute"),
+    (["--dsh-runner=", "--dsh-operation-module", "{module}", "--dsh-runner=custom"],
+     "remove_dsh_runner", "without --dsh-runner"),
+    (["--dsh-operation-module= {module}"], "use_absolute_dsh_operation_module", "absolute"),
+    (["--dsh-operation-module", "{module}", "--dsh-runner=custom"],
+     "remove_dsh_runner", "without --dsh-runner"),
+])
+def test_planning_rejects_dsh_module_options_refused_by_cli(service, options, remedy, cli_error):
+    from loopx.control_plane.turn_driver.host_binding import managed_executor_binding_from_host_args
+
+    root, runner = service
+    options = [option.format(module=root / "module.js") for option in options]
+    argv = ["--host", "dsh", "--dsh-model", "test-model", "--dsh-reasoning-effort", "high", *options]
+    config = json.loads(runner.config.read_text())
+    config["bindings"][0]["host_args"] = argv
+    runner.config.write_text(json.dumps(config))
+    before = runner.config.read_bytes(), runner.registry.read_bytes()
+
+    status, inspected = cli(runner, "inspect", "--binding-id", "analysis")
+    assert status == 1 and cli_error in inspected["error"]
+    binding = managed_executor_binding_from_host_args(argv, environ={})
+    assert binding["operation_transport"]["configuration_valid"] is False
+    assert binding["operation_transport"]["runtime_qualified"] is False
+    assert binding["available"] is False
+    assert binding["unavailable_remediation"] == [remedy]
+    assert (runner.config.read_bytes(), runner.registry.read_bytes()) == before
+    assert not (root / "host-started").exists()
+
+
+@pytest.mark.parametrize("options", [
+    ["--dsh-operation-module=", "--dsh-operation-module", "{module}"],
+    ["--dsh-runner=custom", "--dsh-runner=", "--dsh-operation-module={module}"],
+    ["--dsh-operation-module={module}", "--dsh-operation-module="],
+])
+def test_repeated_dsh_options_use_the_final_cli_value(service, options):
+    from loopx.control_plane.turn_driver.host_binding import managed_executor_binding_from_host_args
+
+    root, runner = service
+    argv = ["--host", "dsh", "--dsh-model", "test-model", "--dsh-reasoning-effort", "high",
+            *(option.format(module=root / "module.js") for option in options)]
+    config = json.loads(runner.config.read_text())
+    config["bindings"][0]["host_args"] = argv
+    runner.config.write_text(json.dumps(config))
+
+    status, inspected = cli(runner, "inspect", "--binding-id", "analysis")
+    assert status == 0, inspected
+    projected = managed_executor_binding_from_host_args(argv, environ={})
+    assert projected.get("operation_transport") == inspected["executor"].get("operation_transport")
+    assert not (root / "host-started").exists()
+
+
+def test_empty_host_before_valid_host_cannot_select_operation_transport(service):
+    from loopx.control_plane.turn_driver.host_binding import managed_executor_binding_from_host_args
+
+    root, runner = service
+    argv = ["--host=", "--host=dsh", "--dsh-operation-module", str(root / "module.js")]
+    config = json.loads(runner.config.read_text())
+    config["bindings"][0]["host_args"] = argv
+    runner.config.write_text(json.dumps(config))
+
+    status, inspected = cli(runner, "inspect", "--binding-id", "analysis")
+    assert status == 1 and inspected["error"] == "invalid delegation Turn arguments"
+    projected = managed_executor_binding_from_host_args(argv, environ={})
+    assert projected["executor"] == "unknown"
+    assert projected["available"] is False
+    assert projected["operation_transport"]["configuration_valid"] is False
