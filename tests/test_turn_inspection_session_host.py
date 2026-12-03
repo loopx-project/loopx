@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from hashlib import sha256
 import io
 import json
 from pathlib import Path
@@ -17,6 +18,7 @@ from loopx.control_plane.turn_driver.codex_sessions import (
     _write_codex_cli_session,
 )
 from loopx.control_plane.turn_driver.executor import BuiltInHostError, turn_journal_path
+from loopx.control_plane.turn_driver.native_context_profile import private_capture_supported
 from tests.test_turn_envelope import _full_decision
 
 
@@ -177,6 +179,12 @@ def test_inspection_refuses_to_retry_with_unusable_capture(
     plan, journal, session = _failed_turn(tmp_path, host="codex-cli", scope="todo", legacy=legacy)
     capture = journal.parent / "decisions" / journal.name
     original = capture.read_bytes()
+    if not legacy and private_capture_supported():
+        captured = json.loads(journal.read_bytes())["plan"]["detail_ref"]["captured_decision"]
+        assert captured["sha256"] == sha256(original).hexdigest()
+        if fault in {"tampered", "malformed"}:
+            # Digest-bound Turns reject changed bytes before reading JSON.
+            message = "Original Turn decision capture bytes changed"
     if fault == "missing":
         capture.unlink()
     elif fault == "tampered":
