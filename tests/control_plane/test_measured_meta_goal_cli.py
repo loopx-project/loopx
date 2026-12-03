@@ -275,3 +275,81 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     _, page = opening("after-retest", guard)
     check_latest(guard, page, ("current-retest", 104))
     assert "proxy_order_reversed" not in page
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("explore_enabled,yardstick_enabled", [(False, False), (True, False), (True, True)])
+def test_first_measured_question_authoring_uses_explore_capability(
+    tmp_path, monkeypatch, provider, explore_enabled, yardstick_enabled,
+):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, state, registry = fixture._write_fixture(tmp_path)
+    config = json.loads(registry.read_text())
+    goal = config["goals"][0]
+    goal.update(status="active", explore_graph={"enabled": explore_enabled})
+    goal["quota"]["allowed_slots"] = 8
+    if yardstick_enabled:
+        goal.setdefault("execution_profile", {})["yardstick_enabled"] = True
+    manifest = project / goal["state_file"]
+    manifest.write_text(manifest.read_text().replace("status: active-read-only", "status: active", 1))
+    registry.write_text(json.dumps(config))
+    fixture._initialize_fixture_authority(project, state, provider=provider)
+    g, a, todo = fixture.GOAL_ID, fixture.AGENT_ID, fixture.TODO_ID
+    identity = ("--goal-id", g, "--agent-id", a, "--todo-id", todo)
+
+    def cli(*args):
+        rc, payload = fixture._run_cli(registry, state, *args, cwd=project)
+        assert rc == 0, payload
+        return payload
+
+    def settle(payload):
+        code, result = fixture._run_generated_cli(
+            payload["settlement_owed"]["command"], registry_path=registry, cwd=project,
+        )
+        assert code == 0, result
+
+    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "1", "--execute")
+    work = cli("quota", "should-run", "--codex-app", *identity, "--turn-instance-id", "prepare")
+    assert work["effective_action"] == "normal_run" and not work.get("replan_action_packet")
+    settle(cli(
+        "refresh-state", *identity, "--turn-instance-id", "prepare", "--classification", "fixture_preparation",
+        "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
+        "--delivery-boundary", "in_flight_continuation",
+        "--progress-result-class", "advanced", "--progress-surface-id", "prepare",
+        "--progress-probe-kind", "bounded-check", "--progress-evidence-id", "prepared-batch",
+        "--no-global-sync", "--suppress-external-sinks",
+    ))
+    packet = fixture._bind_selected_replan_guard(registry, state, project, "first-question", goal_id=g, agent_id=a, todo_id=todo)
+    context = packet["autonomous_replan_obligation"]["replan_context"]
+    assert not context.get("todo_meta_goals")
+    capture = tmp_path / "first-question.json"
+    digest = write_decision_capture(capture, packet)
+    writer = cli(
+        "quota", "replan-view", "--decision-file", str(capture), "--capture-sha256", digest,
+        "--source-hash", packet["contract_binding"]["content_hash"], "--replan-stage", "writeback",
+    )
+    stride_control = writer["stride_control"]
+    assert ("meta_goal_measurement" in stride_control) is explore_enabled
+    if not explore_enabled:
+        return
+    shape = stride_control["meta_goal_measurement"]
+    authoritative = dict(metric="peak RSS", unit="MiB", higher_is_better=False, input_revision="batch-v1",
+                         comparison_scope="batch", evaluation_ref="evaluator:representative")
+    assert all(field in shape for field in authoritative)
+    assert "verification {evaluation_ref, threshold}" in shape
+    assert ("Yardstick target.acceptance_ref" in shape) is yardstick_enabled
+    stride = stride_control["minimal_example"]
+    basis = dict(authoritative=authoritative, verification=dict(evaluation_ref="evaluator:replay", threshold=100))
+    stride["meta_goal"] = dict(todo_id=todo, objective="Which build fits?", resolution_criterion="Peak RSS at most 100 MiB.",
+                              measurement_basis=basis, evidence_refs=[])
+    authored = {**vision({"objective": "Qualify one build."}, context["evidence"][0]["evidence_ref"]),
+                "stride_decision": stride, "todo_delta": [f"retain:{todo}"]}
+    proposal = tmp_path / "open-question.json"
+    proposal.write_text(json.dumps(authored))
+    saved = cli("refresh-state", *identity, "--turn-instance-id", "first-question", "--classification", "fixture_review",
+                "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
+                "--agent-vision-json", str(proposal), "--no-global-sync", "--suppress-external-sinks")
+    assert saved["autonomous_replan_ack"]["semantic_delta"]["accepted"]
+    settle(saved)
+    detail = cli("todo", "list", "--goal-id", g, "--todo-id", todo)["todo"]["stride_meta_goal"]
+    assert detail["meta_goal"]["measurement_basis"] == basis and detail["question_ref"]
