@@ -1020,3 +1020,301 @@ test('S4 single-owner fence probe (PROBE_C): rejects non-promotable task states 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('S4 crash/lost-reply recovery reconciles confirmed Core goal.create on startup and HTTP retry without duplicates, and preserves fence when outcome is uncertain', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'steward-promote-recovery-'));
+  const workdir = join(dir, 'repo-recovery');
+  const dataDir = join(dir, 'data');
+  mkdirSync(workdir, { recursive: true });
+  const realWorkdir = realpathSync(workdir);
+  const wsRef = workspaceRef(realWorkdir);
+  const registryPath = join(dir, 'registry.json');
+  writeFileSync(registryPath, JSON.stringify({ goals: [] }));
+  const fakeLoopx = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
+
+  const proposals = new Map<string, any>();
+  let proposalSeq = 0;
+  let previewCalls = 0;
+  let applyCalls = 0;
+  let dropReplyOnApply = true;
+  let getProposalMode: 'normal' | 'fail_503' | 'applying' = 'fail_503';
+
+  const mockCore = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+    const body = bodyText ? JSON.parse(bodyText) : {};
+
+    if (req.url === '/api/chat/projects') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ projects: [{ title: 'repo-recovery', goal_workspace_ref: wsRef }] }));
+      return;
+    }
+
+    if (req.url === '/api/actions/preview' && req.method === 'POST') {
+      previewCalls += 1;
+      const pid = `proposal-recover-${++proposalSeq}`;
+      const record = {
+        proposal_id: pid,
+        action_kind: 'goal.create',
+        status: 'preview_ready',
+        normalized_parameters: body.normalized_parameters ?? {},
+      };
+      proposals.set(pid, record);
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proposal: record }));
+      return;
+    }
+
+    const applyMatch = /^\/api\/actions\/([^/]+)\/apply$/.exec(req.url ?? '');
+    if (applyMatch && req.method === 'POST') {
+      applyCalls += 1;
+      const pid = decodeURIComponent(applyMatch[1]!);
+      const existing = proposals.get(pid);
+      if (!existing) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+        return;
+      }
+      const goalId = `goal-recovered-${proposalSeq}`;
+      const applied = {
+        ...existing,
+        status: 'applied',
+        receipt: {
+          outcome: 'goal_created',
+          resource_ids: {
+            goal_id: goalId,
+            managed_agent_id: `managed-codex-${proposalSeq}`,
+            goal_instance_id: `gi-${proposalSeq}`,
+          },
+        },
+      };
+      proposals.set(pid, applied);
+      if (dropReplyOnApply) {
+        // Core committed the Goal, but Workbench loses the reply / crashes before persisting `promoted_goal_id`.
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proposal: applied, turn: null }));
+      return;
+    }
+
+    const getMatch = /^\/api\/actions\/([^/]+)$/.exec(req.url ?? '');
+    if (getMatch && req.method === 'GET') {
+      const pid = decodeURIComponent(getMatch[1]!);
+      if (getProposalMode === 'fail_503') {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'core_temporarily_unavailable' }));
+        return;
+      }
+      const existing = proposals.get(pid);
+      if (!existing) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+        return;
+      }
+      if (getProposalMode === 'applying') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, proposal: { ...existing, status: 'applying', receipt: null } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proposal: existing }));
+      return;
+    }
+
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((r) => mockCore.listen(0, '127.0.0.1', r));
+  const coreUrl = new URL(`http://127.0.0.1:${(mockCore.address() as AddressInfo).port}`);
+
+  const bootDaemon = async () => {
+    const adapter = new ScriptedPromoteAdapter();
+    const adapters = new Map<string, AgentAdapter>([['codex', adapter]]);
+    const store = new Store(dataDir);
+    const workdirs = new Workdirs([workdir]);
+    const manager = new ThreadManager(store, adapters, workdirs, new AttachmentStore(dataDir));
+    const loopx = new LoopxService({
+      dataDir,
+      adapters,
+      dirs: workdirs,
+      core: coreUrl,
+      cli: { command: [process.execPath, fakeLoopx], registry: registryPath },
+    });
+    loopx.attach(manager);
+    manager.loopx = loopx;
+    const ledger = new StewardLedgerService({
+      store,
+      manager,
+      adapters,
+      loopx,
+      coreUrl,
+      dataDir,
+      supervision: { enabled: true, autoReviewOnIdle: true },
+    });
+    const httpServer = createHttpServer({
+      manager,
+      loopx,
+      coreUrl,
+      stewardLedger: ledger,
+      trusted: true,
+      token: 'owner-tok',
+      webDir: null,
+      version: 'test',
+    });
+    await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', r));
+    const httpPort = (httpServer.address() as AddressInfo).port;
+    const shutdown = async () => {
+      await manager.shutdown();
+      await new Promise<void>((r) => httpServer.close(() => r()));
+      ledger.dispose();
+      store.close();
+    };
+    return { store, manager, loopx, ledger, httpPort, shutdown };
+  };
+
+  let d1: Awaited<ReturnType<typeof bootDaemon>> | null = null;
+  let d2: Awaited<ReturnType<typeof bootDaemon>> | null = null;
+  let d3: Awaited<ReturnType<typeof bootDaemon>> | null = null;
+
+  try {
+    // --- Case 1: Core commits Goal, reply is dropped, Core is temporarily uncertain across restart -> fence preserved, then HTTP retry reconciles! ---
+    d1 = await bootDaemon();
+    const plan1 = await d1.ledger.dispatch.taskPlan({
+      tasks: [{ title: '故障恢复任务一', objective: '验证重启重试读回原回执', cwd: workdir, doneWhen: ['回执对齐'] }],
+    });
+    const task1 = plan1.tasks[0]!;
+    await waitFor(() => d1!.ledger.dispatch.getTask(task1.id)?.status === 'idle');
+    d1.ledger.supervision.grantTaskSupervision(task1.id);
+
+    // Core commits goal-recovered-1 on /apply, drops reply, and GET /api/actions/:id returns 503 (uncertain).
+    dropReplyOnApply = true;
+    getProposalMode = 'fail_503';
+    const crashedRes1 = await fetch(`http://127.0.0.1:${d1.httpPort}/api/steward/tasks/${encodeURIComponent(task1.id)}/promote-goal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'create', permission: 'workspace_auto' }),
+    });
+    assert.notEqual(crashedRes1.status, 200);
+    assert.equal(previewCalls, 1);
+    assert.equal(applyCalls, 1);
+
+    const beforeRestart1 = d1.ledger.dispatch.getTask(task1.id)!;
+    assert.equal(beforeRestart1.supervisionFenced, true, 'must keep fence when Core outcome is uncertain');
+    assert.equal(beforeRestart1.promotedGoalId, null);
+    assert.equal(beforeRestart1.pendingPromotionProposalId, 'proposal-recover-1');
+    assert.equal(d1.loopx.binding(task1.threadId!), null);
+
+    // Kill daemon 1 and restart daemon 2 on the SAME SQLite data directory while Core still reports `applying` (uncertain).
+    await d1.shutdown();
+    d1 = null;
+
+    getProposalMode = 'applying';
+    d2 = await bootDaemon();
+    await d2.ledger.dispatch.reconcilePendingPromotions();
+    const whileUncertain = d2.ledger.dispatch.getTask(task1.id)!;
+    assert.equal(whileUncertain.supervisionFenced, true, 'uncertain startup reconcile must preserve fence');
+    assert.equal(whileUncertain.promotedGoalId, null);
+    assert.equal(whileUncertain.pendingPromotionProposalId, 'proposal-recover-1');
+
+    // HTTP retry while outcome is still uncertain returns 503 (not 409 task_promotion_in_progress) and preserves fence.
+    const uncertainRetry = await fetch(`http://127.0.0.1:${d2.httpPort}/api/steward/tasks/${encodeURIComponent(task1.id)}/promote-goal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'create', permission: 'workspace_auto' }),
+    });
+    assert.equal(uncertainRetry.status, 503);
+    assert.equal(d2.ledger.dispatch.getTask(task1.id)?.supervisionFenced, true);
+    assert.equal(d2.ledger.dispatch.getTask(task1.id)?.pendingPromotionProposalId, 'proposal-recover-1');
+    assert.equal(previewCalls, 1, 'uncertain retry must never create a duplicate preview');
+
+    // Now Core returns the original applied receipt -> HTTP retry reconciles and completes handoff without creating a duplicate Goal!
+    getProposalMode = 'normal';
+    const retryOk1 = await fetch(`http://127.0.0.1:${d2.httpPort}/api/steward/tasks/${encodeURIComponent(task1.id)}/promote-goal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'create', permission: 'workspace_auto' }),
+    });
+    assert.equal(retryOk1.status, 200);
+    const retryBody1 = (await retryOk1.json()) as Record<string, any>;
+    assert.equal(retryBody1.goalId, 'goal-recovered-1');
+    assert.equal(retryBody1.proposalId, 'proposal-recover-1');
+    assert.equal(retryBody1.supervisionFenced, true);
+    assert.equal(previewCalls, 1, 'must reuse original proposal without calling preview again');
+    assert.equal(applyCalls, 1, 'must reconcile original applied receipt without calling apply again');
+
+    const persisted1 = d2.ledger.dispatch.getTask(task1.id)!;
+    assert.equal(persisted1.promotedGoalId, 'goal-recovered-1');
+    assert.equal(persisted1.supervisionFenced, true);
+    assert.equal(persisted1.pendingPromotionProposalId, undefined);
+    assert.equal(d2.loopx.binding(task1.threadId!)?.goalId, 'goal-recovered-1');
+    assert.equal(d2.loopx.binding(task1.threadId!)?.proposalId, 'proposal-recover-1');
+    assert.equal(d2.ledger.supervision.getTaskGrant(task1.id)?.revokedReason, 'promoted_to_goal');
+
+    // Second HTTP retry returns 200 with the exact same Goal (idempotent).
+    const retryOk2 = await fetch(`http://127.0.0.1:${d2.httpPort}/api/steward/tasks/${encodeURIComponent(task1.id)}/promote-goal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'create', permission: 'workspace_auto' }),
+    });
+    assert.equal(retryOk2.status, 200);
+    const retryBody2 = (await retryOk2.json()) as Record<string, any>;
+    assert.equal(retryBody2.goalId, 'goal-recovered-1');
+    assert.equal(retryBody2.alreadyPromoted, true);
+
+    // --- Case 2: Core commits Goal, reply is dropped, daemon restarts with Core reachable -> startup reconcile automatically completes handoff! ---
+    const plan2 = await d2.ledger.dispatch.taskPlan({
+      tasks: [{ title: '启动自动恢复任务二', objective: '验证启动自动读回原回执', cwd: workdir, doneWhen: ['自动补写'] }],
+    });
+    const task2 = plan2.tasks[0]!;
+    await waitFor(() => d2!.ledger.dispatch.getTask(task2.id)?.status === 'idle');
+    d2.ledger.supervision.grantTaskSupervision(task2.id);
+
+    dropReplyOnApply = true;
+    getProposalMode = 'fail_503';
+    const crashedRes2 = await fetch(`http://127.0.0.1:${d2.httpPort}/api/steward/tasks/${encodeURIComponent(task2.id)}/promote-goal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'create', permission: 'workspace_auto' }),
+    });
+    assert.notEqual(crashedRes2.status, 200);
+    assert.equal(d2.ledger.dispatch.getTask(task2.id)?.promotedGoalId, null);
+    assert.equal(d2.ledger.dispatch.getTask(task2.id)?.pendingPromotionProposalId, 'proposal-recover-2');
+
+    await d2.shutdown();
+    d2 = null;
+
+    // Restart daemon 3 with Core reachable -> reconcileOnStart automatically reads back `proposal-recover-2` and finishes handoff!
+    getProposalMode = 'normal';
+    d3 = await bootDaemon();
+    await waitFor(() => d3!.ledger.dispatch.getTask(task2.id)?.promotedGoalId === 'goal-recovered-2');
+    const autoRecovered = d3.ledger.dispatch.getTask(task2.id)!;
+    assert.equal(autoRecovered.promotedGoalId, 'goal-recovered-2');
+    assert.equal(autoRecovered.supervisionFenced, true);
+    assert.equal(autoRecovered.pendingPromotionProposalId, undefined);
+    assert.equal(d3.loopx.binding(task2.threadId!)?.goalId, 'goal-recovered-2');
+    assert.equal(d3.loopx.binding(task2.threadId!)?.proposalId, 'proposal-recover-2');
+    assert.equal(d3.ledger.supervision.getTaskGrant(task2.id)?.revokedReason, 'promoted_to_goal');
+    assert.equal(previewCalls, 2);
+    assert.equal(applyCalls, 2);
+
+    // Subsequent HTTP retry after startup auto-recovery returns 200 with the same Goal.
+    const postStartupRetry = await fetch(`http://127.0.0.1:${d3.httpPort}/api/steward/tasks/${encodeURIComponent(task2.id)}/promote-goal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'create', permission: 'workspace_auto' }),
+    });
+    assert.equal(postStartupRetry.status, 200);
+    const postStartupBody = (await postStartupRetry.json()) as Record<string, any>;
+    assert.equal(postStartupBody.goalId, 'goal-recovered-2');
+    assert.equal(postStartupBody.alreadyPromoted, true);
+  } finally {
+    if (d1) await d1.shutdown();
+    if (d2) await d2.shutdown();
+    if (d3) await d3.shutdown();
+    await new Promise<void>((r) => mockCore.close(() => r()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

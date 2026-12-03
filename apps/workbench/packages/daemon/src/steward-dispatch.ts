@@ -4,7 +4,11 @@ import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
 import type { AgentAdapter } from './adapters/types.js';
 import type { LoopxPermission } from './adapters/loopx/binding.js';
-import type { LoopxService } from './adapters/loopx/service.js';
+import type {
+  LoopxService,
+  PendingGoalCreatePromotion,
+  PendingGoalCreateReconcileResult,
+} from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
 import type { StoredEvent } from './events.js';
 import type { Store } from './store.js';
@@ -75,6 +79,7 @@ export interface StewardTaskRecord {
   promotedGoalId: string | null;
   promotedAt: string | null;
   supervisionFenced: boolean;
+  pendingPromotionProposalId?: string | null;
 }
 
 export interface StewardPromoteTaskOptions {
@@ -222,6 +227,7 @@ interface StewardTaskRow {
   promoted_goal_id: string | null;
   promoted_at: string | null;
   supervision_fenced: number;
+  pending_promotion_json?: string | null;
 }
 
 const MAX_PLAN_TASKS = 8;
@@ -301,7 +307,38 @@ function buildWorkerPrompt(task: {
   return lines.join('\n');
 }
 
+function parsePendingPromotionJson(raw: string | null | undefined): PendingGoalCreatePromotion | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<PendingGoalCreatePromotion> | null;
+    if (
+      !parsed ||
+      parsed.mode !== 'create' ||
+      typeof parsed.proposalId !== 'string' ||
+      !parsed.proposalId.trim() ||
+      typeof parsed.goalId !== 'string' ||
+      !parsed.goalId.trim()
+    ) {
+      return null;
+    }
+    return {
+      mode: 'create',
+      proposalId: parsed.proposalId.trim(),
+      operationId: typeof parsed.operationId === 'string' ? parsed.operationId : '',
+      goalId: parsed.goalId.trim(),
+      goalTitle: typeof parsed.goalTitle === 'string' ? parsed.goalTitle : parsed.goalId.trim(),
+      goalAgentId: typeof parsed.goalAgentId === 'string' ? parsed.goalAgentId : '',
+      workspace: typeof parsed.workspace === 'string' ? parsed.workspace : '',
+      permission: parsed.permission === 'read_only' ? 'read_only' : 'workspace_auto',
+      startedAt: typeof parsed.startedAt === 'string' ? parsed.startedAt : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function rowToTask(row: StewardTaskRow): StewardTaskRecord {
+  const pendingPromotion = parsePendingPromotionJson(row.pending_promotion_json);
   return {
     id: row.id,
     planId: row.plan_id,
@@ -332,6 +369,7 @@ function rowToTask(row: StewardTaskRow): StewardTaskRecord {
     promotedGoalId: row.promoted_goal_id ?? null,
     promotedAt: row.promoted_at ?? null,
     supervisionFenced: row.supervision_fenced === 1,
+    ...(pendingPromotion ? { pendingPromotionProposalId: pendingPromotion.proposalId } : {}),
   };
 }
 
@@ -345,6 +383,10 @@ export class StewardDispatchService {
   private readonly dirMutexes = new Map<string, Promise<void>>();
   /** Tracks tasks whose interrupt was requested while their Turn is still winding down. */
   private readonly pendingInterrupts = new Map<string, string | null>();
+  /** Tracks in-process promoteTaskToGoal calls to reject true concurrent promotions without blocking crash recovery. */
+  private readonly activePromotions = new Set<string>();
+  /** Tracks in-flight startup/background promotion reconciliations per task. */
+  private readonly promotionReconciliations = new Map<string, Promise<PendingGoalCreateReconcileResult | null>>();
   private readonly skipMemoryTasks = new Set<string>();
   private projectMemoryProvider: ((projectRoot: string) => string | null) | null = null;
   private readonly unsubscribe: () => void;
@@ -428,7 +470,8 @@ export class StewardDispatchService {
         settled_at TEXT,
         promoted_goal_id TEXT,
         promoted_at TEXT,
-        supervision_fenced INTEGER NOT NULL DEFAULT 0
+        supervision_fenced INTEGER NOT NULL DEFAULT 0,
+        pending_promotion_json TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_plan ON steward_tasks(plan_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_thread ON steward_tasks(thread_id);
@@ -455,6 +498,9 @@ export class StewardDispatchService {
     if (!cols.has('supervision_fenced')) {
       this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN supervision_fenced INTEGER NOT NULL DEFAULT 0`);
     }
+    if (!cols.has('pending_promotion_json')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN pending_promotion_json TEXT`);
+    }
     this.deps.store.db.exec(
       `CREATE INDEX IF NOT EXISTS idx_steward_tasks_promoted_goal ON steward_tasks(promoted_goal_id)`,
     );
@@ -478,6 +524,30 @@ export class StewardDispatchService {
     }
     for (const lockDir of lockDirs) {
       void this.drainWorkspaceQueue(lockDir).catch(() => undefined);
+    }
+
+    // Reconcile any S4 Goal promotions interrupted by a daemon crash or lost Core apply reply.
+    const unfinishedPromotions = this.deps.store.db
+      .prepare(
+        `SELECT * FROM steward_tasks
+         WHERE promoted_goal_id IS NULL AND (pending_promotion_json IS NOT NULL OR supervision_fenced = 1)`,
+      )
+      .all() as unknown as StewardTaskRow[];
+    for (const row of unfinishedPromotions) {
+      const existingBinding = row.thread_id ? this.deps.loopx?.binding(row.thread_id) ?? null : null;
+      if (existingBinding?.goalId) {
+        this.completePromotedTask(row.id, existingBinding.goalId);
+        continue;
+      }
+      const pending = parsePendingPromotionJson(row.pending_promotion_json);
+      if (pending) {
+        if (this.deps.loopx) {
+          void this.reconcilePendingPromotion(row.id, { applyIfRetryable: false }).catch(() => undefined);
+        }
+        continue;
+      }
+      // Fenced before any Core proposal was persisted (no Core mutation could have started): safely clear stale fence.
+      this.clearPendingPromotionAndUnfence(row.id);
     }
   }
 
@@ -607,12 +677,155 @@ export class StewardDispatchService {
     return row?.fenced === 1;
   }
 
+  private getPendingPromotion(taskId: string): PendingGoalCreatePromotion | null {
+    const row = this.deps.store.db
+      .prepare(`SELECT pending_promotion_json FROM steward_tasks WHERE id = ?`)
+      .get(taskId) as { pending_promotion_json?: string | null } | undefined;
+    return parsePendingPromotionJson(row?.pending_promotion_json);
+  }
+
+  private persistPendingPromotion(taskId: string, pending: PendingGoalCreatePromotion): void {
+    const now = new Date().toISOString();
+    this.deps.store.db
+      .prepare(
+        `UPDATE steward_tasks
+         SET pending_promotion_json = ?, supervision_fenced = 1, updated_at = ?
+         WHERE id = ? AND promoted_goal_id IS NULL`,
+      )
+      .run(JSON.stringify(pending), now, taskId);
+  }
+
+  private clearPendingPromotionAndUnfence(taskId: string): void {
+    const now = new Date().toISOString();
+    this.deps.store.db
+      .prepare(
+        `UPDATE steward_tasks
+         SET pending_promotion_json = NULL, supervision_fenced = 0, updated_at = ?
+         WHERE id = ? AND promoted_goal_id IS NULL`,
+      )
+      .run(now, taskId);
+  }
+
+  private completePromotedTask(taskId: string, goalId: string, promotedAt = new Date().toISOString()): string {
+    this.deps.store.db
+      .prepare(
+        `UPDATE steward_tasks
+         SET promoted_goal_id = ?, promoted_at = ?, supervision_fenced = 1, pending_promotion_json = NULL, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(goalId, promotedAt, promotedAt, taskId);
+
+    try {
+      this.deps.store.db
+        .prepare(
+          `UPDATE steward_supervision_grants
+           SET revoked_at = COALESCE(revoked_at, ?),
+               revoked_reason = COALESCE(revoked_reason, 'promoted_to_goal'),
+               updated_at = ?
+           WHERE task_id = ? AND revoked_at IS NULL`,
+        )
+        .run(promotedAt, promotedAt, taskId);
+    } catch {
+      // Supervision grants table may not be initialized in dispatch-only unit harnesses.
+    }
+    return promotedAt;
+  }
+
+  /**
+   * Reconcile a single task's persisted pending Core Goal promotion by querying its original proposal receipt.
+   * Deduplicates concurrent startup/retry reconciliations for the same task and keeps the fence intact
+   * whenever the Core outcome cannot be confirmed.
+   */
+  async reconcilePendingPromotion(
+    taskId: string,
+    opts: { applyIfRetryable?: boolean } = {},
+  ): Promise<PendingGoalCreateReconcileResult | null> {
+    if (this.disposed) return null;
+    const inflight = this.promotionReconciliations.get(taskId);
+    if (inflight) {
+      const prior = await inflight;
+      if (!opts.applyIfRetryable || prior?.outcome !== 'retryable') {
+        return prior;
+      }
+    }
+
+    const run = (async (): Promise<PendingGoalCreateReconcileResult | null> => {
+      if (this.disposed) return null;
+      const task = this.getTask(taskId);
+      if (!task || task.promotedGoalId) return null;
+
+      const existingBinding = task.threadId ? this.deps.loopx?.binding(task.threadId) ?? null : null;
+      if (existingBinding?.goalId) {
+        this.completePromotedTask(task.id, existingBinding.goalId);
+        return {
+          outcome: 'applied',
+          goalId: existingBinding.goalId,
+          goalTitle: existingBinding.goalTitle || existingBinding.goalId,
+          proposalId: existingBinding.proposalId ?? '',
+          workspace: existingBinding.workspace,
+          permission: existingBinding.permission,
+        };
+      }
+
+      const pending = this.getPendingPromotion(task.id);
+      if (!pending) {
+        if (!this.activePromotions.has(task.id) && task.supervisionFenced) {
+          this.clearPendingPromotionAndUnfence(task.id);
+        }
+        return null;
+      }
+
+      const loopx = this.deps.loopx;
+      if (!loopx) {
+        return {
+          outcome: 'uncertain',
+          status: null,
+          error: new HttpError(503, 'loopx_service_unavailable'),
+        };
+      }
+
+      const result = await loopx.reconcilePendingGoalCreate(pending, task.threadId, {
+        applyIfRetryable: opts.applyIfRetryable === true,
+      });
+      if (this.disposed) return result;
+
+      if (result.outcome === 'applied') {
+        this.completePromotedTask(task.id, result.goalId);
+      } else if (result.outcome === 'not_applied') {
+        this.clearPendingPromotionAndUnfence(task.id);
+      }
+      // For `retryable` and `uncertain`, preserve `supervision_fenced = 1` and `pending_promotion_json`.
+      return result;
+    })();
+
+    this.promotionReconciliations.set(taskId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.promotionReconciliations.get(taskId) === run) {
+        this.promotionReconciliations.delete(taskId);
+      }
+    }
+  }
+
+  /** Wait for any in-flight or pending S4 promotion reconciliations to settle. */
+  async reconcilePendingPromotions(): Promise<void> {
+    const rows = this.deps.store.db
+      .prepare(
+        `SELECT id FROM steward_tasks
+         WHERE promoted_goal_id IS NULL AND (pending_promotion_json IS NOT NULL OR supervision_fenced = 1)`,
+      )
+      .all() as Array<{ id: string }>;
+    await Promise.all(rows.map((row) => this.reconcilePendingPromotion(row.id, { applyIfRetryable: false }).catch(() => null)));
+  }
+
   /**
    * S4 single-owner explicit promotion / attachment (`steward_task` -> Core Goal, RFC #9329 §5.6):
    * 1. Atomically persist `supervision_fenced = 1` in SQLite (and clear pending local retries) BEFORE calling Core.
-   * 2. Attach to an existing Core Goal (`mode: 'attach'`) or create a new Core Goal via preview + apply (`mode: 'create'`)
-   *    and record `LoopxBinding` + `promoted_goal_id` + `promoted_at`.
-   * 3. Fail-closed rollback: if step 2 fails, automatically revert `supervision_fenced = 0` and propagate a clear error.
+   * 2. For `mode: 'create'`, persist the task <-> Core proposal correlation BEFORE applying so crashes or lost
+   *    replies can reconcile against the original Core receipt on startup or retry without creating duplicates.
+   * 3. Fail-closed rollback only when Core confirms the Goal was not applied; preserve the fence and persisted
+   *    proposal correlation whenever the outcome is uncertain.
    * 4. Idempotent on already-promoted tasks (or 409 conflict when attaching to a different Goal).
    */
   async promoteTaskToGoal(
@@ -628,6 +841,11 @@ export class StewardDispatchService {
     const requestedGoalId = (options.goalId ?? '').trim();
     if (mode === 'attach' && !requestedGoalId) {
       throw new HttpError(400, 'goal_id_required');
+    }
+
+    const inflightReconcile = this.promotionReconciliations.get(taskId);
+    if (inflightReconcile) {
+      await inflightReconcile.catch(() => null);
     }
 
     const existing = this.getTask(taskId);
@@ -677,116 +895,174 @@ export class StewardDispatchService {
       throw new HttpError(503, 'loopx_service_unavailable');
     }
 
-    // Step 1: Atomic SQLite fence BEFORE touching Core so the 30s supervision loop cannot race.
-    const fenceAt = new Date().toISOString();
-    const fenced = this.deps.store.db
-      .prepare(
-        `UPDATE steward_tasks SET supervision_fenced = 1, updated_at = ?
-         WHERE id = ? AND promoted_goal_id IS NULL AND supervision_fenced = 0 AND status IN ('running', 'idle')`,
-      )
-      .run(fenceAt, existing.id);
-
-    if (Number(fenced.changes ?? 0) === 0) {
-      const latest = this.getTask(existing.id);
-      if (latest?.promotedGoalId) return resolveAlreadyPromoted(latest);
-      if (latest && latest.status !== 'running' && latest.status !== 'idle') {
-        throw new HttpError(409, `task_not_promotable:${latest.status}`, {
-          code: 'task_not_promotable',
-          status: latest.status,
-        });
-      }
+    if (this.activePromotions.has(existing.id)) {
       throw new HttpError(409, 'task_promotion_in_progress', { code: 'task_promotion_in_progress' });
     }
 
-    if (existing.threadId) {
-      try {
-        this.deps.store.db
-          .prepare(`UPDATE steward_supervision_state SET next_retry_at = NULL, updated_at = ? WHERE thread_id = ?`)
-          .run(fenceAt, existing.threadId);
-      } catch {
-        // Supervision state table may not be initialized in dispatch-only unit harnesses.
-      }
-    }
-
-    // Step 2: Execute Core attach/create + bind thread, rolling back the fence fail-closed on any failure.
+    this.activePromotions.add(existing.id);
     try {
-      let goalId: string;
-      let goalTitle: string;
-      let proposalId: string | null = null;
-      const defaultCreatePermission: LoopxPermission = existing.readonly ? 'read_only' : 'workspace_auto';
-      const effectiveCwd = options.cwd ?? existing.workspaceResolved.worktree?.of ?? existing.sourceCwd;
-
-      if (mode === 'attach') {
-        const attached = await loopx.attachExistingThreadToGoal({
-          goalId: requestedGoalId,
-          threadId: existing.threadId,
-          agent: options.agent ?? existing.agent,
-          permission: options.permission ?? (existing.readonly ? 'read_only' : undefined),
-          cwd: effectiveCwd,
-        });
-        goalId = attached.goalId;
-        goalTitle = attached.goalTitle;
-      } else {
-        const created = await loopx.createGoalForExistingThread({
-          threadId: existing.threadId,
-          title: (options.title ?? '').trim() || existing.title,
-          objective: (options.objective ?? '').trim() || existing.objective,
-          completion: (options.completion ?? '').trim() || existing.doneWhen.join('; '),
-          boundary: (options.boundary ?? '').trim(),
-          agent: (options.agent ?? '').trim() || existing.agent,
-          permission: options.permission ?? defaultCreatePermission,
-          cwd: effectiveCwd,
-          acceptLanguage: options.acceptLanguage,
-        });
-        goalId = created.goalId;
-        goalTitle = created.goalTitle;
-        proposalId = created.proposalId;
+      // Recover any persisted pending promotion (e.g. after daemon crash or lost Core reply) before fencing anew.
+      const existingBinding = existing.threadId ? loopx.binding(existing.threadId) : null;
+      if (existingBinding?.goalId) {
+        this.completePromotedTask(existing.id, existingBinding.goalId);
+        return resolveAlreadyPromoted(this.getTask(existing.id)!);
       }
 
-      const promotedAt = new Date().toISOString();
-      this.deps.store.db
-        .prepare(
-          `UPDATE steward_tasks
-           SET promoted_goal_id = ?, promoted_at = ?, supervision_fenced = 1, updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(goalId, promotedAt, promotedAt, existing.id);
+      const persistedPending = this.getPendingPromotion(existing.id);
+      if (persistedPending) {
+        const reconciled = await this.reconcilePendingPromotion(existing.id, {
+          applyIfRetryable: mode === 'create',
+        });
+        if (reconciled?.outcome === 'applied') {
+          const updated = this.getTask(existing.id)!;
+          if (mode === 'attach' && requestedGoalId !== reconciled.goalId) {
+            throw new HttpError(409, 'task_already_promoted_to_different_goal', {
+              code: 'task_already_promoted',
+              promotedGoalId: reconciled.goalId,
+            });
+          }
+          return {
+            task: updated,
+            mode,
+            goalId: reconciled.goalId,
+            goalTitle: reconciled.goalTitle,
+            threadId: updated.threadId,
+            proposalId: reconciled.proposalId,
+            alreadyPromoted: false,
+            supervisionFenced: true,
+            promotedAt: updated.promotedAt ?? updated.updatedAt,
+          };
+        }
+        if (reconciled?.outcome === 'uncertain') {
+          throw new HttpError(503, 'task_promotion_reconcile_uncertain', {
+            code: 'task_promotion_reconcile_uncertain',
+            proposalId: persistedPending.proposalId,
+            status: reconciled.status,
+          });
+        }
+        if (reconciled?.outcome === 'retryable') {
+          // Only reached when caller switched to `attach` while the earlier `create` preview was confirmed unapplied.
+          this.clearPendingPromotionAndUnfence(existing.id);
+        }
+        // `not_applied` already cleared `pending_promotion_json` and reset `supervision_fenced = 0`; proceed cleanly.
+      }
 
+      // Step 1: Atomic SQLite fence BEFORE touching Core so the 30s supervision loop cannot race.
+      const fenceAt = new Date().toISOString();
+      const fenced = this.deps.store.db
+        .prepare(
+          `UPDATE steward_tasks SET supervision_fenced = 1, updated_at = ?
+           WHERE id = ? AND promoted_goal_id IS NULL AND supervision_fenced = 0 AND status IN ('running', 'idle')`,
+        )
+        .run(fenceAt, existing.id);
+
+      if (Number(fenced.changes ?? 0) === 0) {
+        const latest = this.getTask(existing.id);
+        if (latest?.promotedGoalId) return resolveAlreadyPromoted(latest);
+        if (latest && latest.status !== 'running' && latest.status !== 'idle') {
+          throw new HttpError(409, `task_not_promotable:${latest.status}`, {
+            code: 'task_not_promotable',
+            status: latest.status,
+          });
+        }
+        throw new HttpError(409, 'task_promotion_in_progress', { code: 'task_promotion_in_progress' });
+      }
+
+      if (existing.threadId) {
+        try {
+          this.deps.store.db
+            .prepare(`UPDATE steward_supervision_state SET next_retry_at = NULL, updated_at = ? WHERE thread_id = ?`)
+            .run(fenceAt, existing.threadId);
+        } catch {
+          // Supervision state table may not be initialized in dispatch-only unit harnesses.
+        }
+      }
+
+      // Step 2: Execute Core attach/create + bind thread, rolling back only when Core confirms non-application.
       try {
-        this.deps.store.db
-          .prepare(
-            `UPDATE steward_supervision_grants
-             SET revoked_at = COALESCE(revoked_at, ?),
-                 revoked_reason = COALESCE(revoked_reason, 'promoted_to_goal'),
-                 updated_at = ?
-             WHERE task_id = ? AND revoked_at IS NULL`,
-          )
-          .run(promotedAt, promotedAt, existing.id);
-      } catch {
-        // Supervision grants table may not be initialized in dispatch-only unit harnesses.
-      }
+        let goalId: string;
+        let goalTitle: string;
+        let proposalId: string | null = null;
+        const defaultCreatePermission: LoopxPermission = existing.readonly ? 'read_only' : 'workspace_auto';
+        const effectiveCwd = options.cwd ?? existing.workspaceResolved.worktree?.of ?? existing.sourceCwd;
 
-      const updated = this.getTask(existing.id)!;
-      return {
-        task: updated,
-        mode,
-        goalId,
-        goalTitle,
-        threadId: updated.threadId,
-        proposalId,
-        alreadyPromoted: false,
-        supervisionFenced: true,
-        promotedAt,
-      };
-    } catch (err) {
-      const rollbackAt = new Date().toISOString();
-      this.deps.store.db
-        .prepare(
-          `UPDATE steward_tasks SET supervision_fenced = 0, updated_at = ?
-           WHERE id = ? AND promoted_goal_id IS NULL`,
-        )
-        .run(rollbackAt, existing.id);
-      throw err;
+        if (mode === 'attach') {
+          const attached = await loopx.attachExistingThreadToGoal({
+            goalId: requestedGoalId,
+            threadId: existing.threadId,
+            agent: options.agent ?? existing.agent,
+            permission: options.permission ?? (existing.readonly ? 'read_only' : undefined),
+            cwd: effectiveCwd,
+          });
+          goalId = attached.goalId;
+          goalTitle = attached.goalTitle;
+        } else {
+          const created = await loopx.createGoalForExistingThread({
+            threadId: existing.threadId,
+            title: (options.title ?? '').trim() || existing.title,
+            objective: (options.objective ?? '').trim() || existing.objective,
+            completion: (options.completion ?? '').trim() || existing.doneWhen.join('; '),
+            boundary: (options.boundary ?? '').trim(),
+            agent: (options.agent ?? '').trim() || existing.agent,
+            permission: options.permission ?? defaultCreatePermission,
+            cwd: effectiveCwd,
+            acceptLanguage: options.acceptLanguage,
+            onProposalReady: (pending) => {
+              this.persistPendingPromotion(existing.id, pending);
+            },
+          });
+          goalId = created.goalId;
+          goalTitle = created.goalTitle;
+          proposalId = created.proposalId;
+        }
+
+        const promotedAt = this.completePromotedTask(existing.id, goalId);
+        const updated = this.getTask(existing.id)!;
+        return {
+          task: updated,
+          mode,
+          goalId,
+          goalTitle,
+          threadId: updated.threadId,
+          proposalId,
+          alreadyPromoted: false,
+          supervisionFenced: true,
+          promotedAt,
+        };
+      } catch (err) {
+        const pendingAfterErr = this.getPendingPromotion(existing.id);
+        if (!pendingAfterErr) {
+          this.clearPendingPromotionAndUnfence(existing.id);
+          throw err;
+        }
+
+        const verified = await loopx.reconcilePendingGoalCreate(pendingAfterErr, existing.threadId, {
+          applyIfRetryable: false,
+        });
+        if (verified.outcome === 'applied') {
+          const promotedAt = this.completePromotedTask(existing.id, verified.goalId);
+          const updated = this.getTask(existing.id)!;
+          return {
+            task: updated,
+            mode,
+            goalId: verified.goalId,
+            goalTitle: verified.goalTitle,
+            threadId: updated.threadId,
+            proposalId: verified.proposalId,
+            alreadyPromoted: false,
+            supervisionFenced: true,
+            promotedAt,
+          };
+        }
+        if (verified.outcome === 'not_applied' || verified.outcome === 'retryable') {
+          this.clearPendingPromotionAndUnfence(existing.id);
+          throw err;
+        }
+        // Core outcome is uncertain: keep `supervision_fenced = 1` and `pending_promotion_json` for safe recovery.
+        throw err;
+      }
+    } finally {
+      this.activePromotions.delete(existing.id);
     }
   }
 
