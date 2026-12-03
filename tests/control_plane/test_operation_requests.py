@@ -403,3 +403,35 @@ def test_oar_refuses_missing_or_replaced_native_session_before_prompt(tmp_path, 
         run_oar_operation_host(request, **options)
     assert client.prompts == ["fixture-key"]
     assert client.closed == ["fixture-key", "fixture-key"]
+
+
+@pytest.mark.parametrize("host", ["dsh", "codex-cli"])
+def test_oar_closes_opened_session_when_another_writer_wins_initialization(tmp_path, host):
+    from unittest.mock import Mock
+
+    from loopx.control_plane.turn_driver.codex_sessions import _lineage, load_codex_cli_session
+    from loopx.control_plane.turn_driver.oar_operation_host import run_oar_operation_host
+    from loopx.hosts.oar_client import OarSessionClient
+
+    service, store = fixtures.service(tmp_path)
+    runtime = store.root.parent.parent
+    request = _managed_operation_turn_request()
+    lineage = _lineage(request)
+    client = Mock(spec=OarSessionClient)
+
+    def open_then_replace(params):
+        _store_codex_cli_session(runtime, lineage=lineage, host=host, session_id="winner")
+        return {"session_key": "owned-handle", "native_session_id": "new-session"}
+
+    client.open_session.side_effect = open_then_replace
+    with pytest.raises(ValueError, match="binding changed during"):
+        run_oar_operation_host(
+            request, host=host, runtime_id="dsh" if host == "dsh" else "codex",
+            runtime_root=runtime, registry_path=service.registry_path, project=tmp_path,
+            dsh_home=tmp_path / "dsh", max_tokens=256, provider="fixture-provider",
+            model="fixture-model", reasoning_effort="high", oar_client=client,
+        )
+
+    client.close_session.assert_called_once_with("owned-handle")
+    client.prompt.assert_not_called()
+    assert load_codex_cli_session(runtime, lineage=lineage, host=host)["session_id"] == "winner"
