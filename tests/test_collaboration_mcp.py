@@ -561,7 +561,36 @@ def test_bound_peer_return_pages_keep_deferred_results_for_the_next_turn(tmp_pat
             assert stale.isError and "read_token" in stale.content[0].text
             remaining = await page(session, cursor=reopened["next_cursor"])
             assert {result_id(row) for row in remaining["items"]} == results.keys() - first_ids - {(later_id, later_key)}
-            return reopened["items"][0]
+
+            contested = reopened["items"][-1]
+            contested_id = result_id(contested)
+            prior_read = next(row for row in first["items"] if result_id(row) == contested_id)
+            assert prior_read["read_token"] != contested["read_token"]
+            accepted_args = {
+                "request_id": contested_id[0], "result_key": contested_id[1],
+                "disposition": "accepted", "read_token": contested["read_token"],
+            }
+            async with stdio_client(launch(first_turn)) as (old_read, old_write), ClientSession(old_read, old_write) as old:
+                await old.initialize()
+                rejected, accepted = await asyncio.gather(
+                    old.call_tool("consume_peer_result", {
+                        **accepted_args, "disposition": "rejected", "read_token": prior_read["read_token"],
+                    }),
+                    session.call_tool("consume_peer_result", accepted_args),
+                )
+            assert rejected.isError and "work Turn" in rejected.content[0].text
+            assert not accepted.isError and json.loads(accepted.content[0].text)["status"] == "consumed"
+
+        async with stdio_client(launch(later_turn)) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
+            replay = await session.call_tool("consume_peer_result", accepted_args)
+            assert not replay.isError and json.loads(replay.content[0].text)["replay"] is True
+        with closing(sqlite3.connect(database)) as db:
+            terminal, = db.execute(select, contested_id).fetchone()
+            receipt = json.loads(terminal)
+            assert receipt["turn_instance_id"] == later_turn
+            assert receipt["disposition"] == "accepted"
+        return reopened["items"][0]
 
     # Quiesce the fixture and check reverse export with a valid older File view.
     returned = asyncio.run(exercise())

@@ -72,6 +72,8 @@ For a request with multiple result updates, reuse the observed history within on
 
 If recovery leaves a later File consumption receipt next to an older SQLite copy of the same result, replay can restore the terminal receipt. Require the original result, Turn, read token and disposition through the ordinary acknowledgement operation. Commit the verified receipt and clear the pending index in SQLite before returning replay success.
 
+Three installed Core rehearsals sent, adopted and returned peer work through bound MCP. Two requester processes then competed to acknowledge the same result from different Turns. Only the Turn matching the saved read receipt committed. With two processes bound to the same Turn and submitting opposing decisions, one terminal decision committed. Each rehearsal also terminated the CLI after the SQLite consumption commit and before the File view was written. A new MCP process replayed the original decision and recovered the File view. All nine tested results had one original Turn and terminal disposition in SQLite, with no pending results or duplicate commits after replay.
+
 ### Order of multi-Agent work
 
 First qualify the complete local handoff with two Agents and an installed Host. The product cycle is dependency check, adoption or explicit refusal, lease-backed work, return to the original requester and independent acceptance. Recover from a lost response, worker restart and a superseded lease without resending the request, executing work twice or binding the result to a sibling Turn. Once the transport is recoverable, qualify automatic wake and readback on the existing conversation surfaces.
