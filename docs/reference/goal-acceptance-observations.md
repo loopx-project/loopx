@@ -414,7 +414,9 @@ by an Agent's self-review or local Todo completion. Unmet requirements return to
 replanning when the linked advancement work ends. A Todo that changes to another
 class retains its identity and status in the outcome. Only current advancement
 Todos can cover the remaining work. If every remaining advancement Todo is blocked or
-deferred, review which requirements can proceed independently. A review bound
+deferred, review which requirements can proceed independently. This also applies
+when open linked work awaits another Todo or a monitor change and its independent
+successor work has ended. The stored open status is preserved. A review bound
 to the current outcome and work evidence can retain a necessary wait. Changed
 evidence requires a fresh review. Permission, Stop and budget still govern execution. A scope declaration itself never runs a checker.
 
@@ -423,7 +425,8 @@ evidence requires a fresh review. Permission, Stop and budget still govern execu
 `outcome_id` 将检查回执绑定到对应成果。独立的 Goal 检查报告整个 Goal 的验证结果。
 关联推进任务结束或全部转为监控等其他类别时，未满足的要求进入重规划。关联记录
 保留任务的当前状态和变更后的类别。若剩余关联推进任务均被阻塞或延期，需核对
-哪些要求仍可独立推进。复核当前成果与任务证据后可以保留必要等待，依据变化后需重新判断。
+哪些要求仍可独立推进。开放任务等待另一项任务完成或监控变化、其独立后续工作已结束时，
+也需复核。原任务仍保持开放。复核当前成果与任务证据后可以保留必要等待，依据变化后需重新判断。
 已配置的检查仍需独立验收，权限、Stop 和预算继续生效。
 
 Legacy persisted documents without `scope` retain their Goal-wide behavior and

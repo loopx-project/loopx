@@ -98,6 +98,24 @@ test("a linked Todo reclassified as a monitor keeps its identity without coverin
   assert.equal((project("continuous_monitor", "deferred").acceptance_gaps as JsonObject[]).length, 1);
 });
 
+test("an open dependency wait outlives its independent successor only on fresh review", () => {
+  const task = {todo_id: "todo_tour", role: "agent", task_class: "advancement_task", status: "open",
+    done: false, archive_state: "active", claimed_by: "author", text: "Prepare the tour"};
+  const monitor = {...task, todo_id: "todo_monitor", task_class: "continuous_monitor", material_change_generation: 1};
+  const other = {...task, todo_id: "todo_sample"};
+  const parent = {...task, resume_when: "monitor_changed:todo_monitor", resume_monitor_generation: 1, successor_todo_ids: [other.todo_id]};
+  const declaration = refineGoalOutcome(authorityProjectionFixture(goal, [task]), goal, null, "author", patch());
+  const gaps = (linked: JsonObject, successor: JsonObject, source = monitor) =>
+    outcomeGaps(authorityProjectionFixture(goal, [linked, successor, source], [], "native", {goal_outcomes: declaration}));
+  const done = {...other, status: "done", done: true};
+  assert.deepEqual(gaps(parent, other), []);
+  assert.deepEqual(gaps(parent, done)[0]?.requirement_ids, ["opening"]);
+  assert.deepEqual(gaps(parent, done, {...monitor, material_change_generation: 2}), []);
+  assert.equal(gaps({...parent, resume_when: "todo_done:todo_sample", successor_todo_ids: []}, other).length, 1);
+  assert.deepEqual(gaps({...parent, resume_when: "todo_done:todo_sample", successor_todo_ids: []}, done), []);
+  assert.equal(gaps(parent, {...other, resume_when: "todo_done:todo_tour"}).length, 1);
+});
+
 test("refinement retains original intent, accumulates requirements and cannot invent success", () => {
   const original = fixture();
   assert.deepEqual(projectGoalAcceptance(original, goal), {});
