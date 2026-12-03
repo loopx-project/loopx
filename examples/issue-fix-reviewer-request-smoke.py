@@ -354,6 +354,28 @@ def fake_notification_adapter(**kwargs: Any) -> dict[str, Any]:
     }
 
 
+def _request_pr_review(path, *, runner):
+    return build_issue_fix_reviewer_request_packet(
+        repo_path=path,
+        url="https://github.com/owner/repo/pull/42",
+        base_ref="main",
+        execute=True,
+        runner=runner,
+    )
+
+
+def _request_review_with_sinks(path, sinks_input, *, runner):
+    return build_issue_fix_reviewer_request_packet(
+        repo_path=path,
+        url="https://github.com/owner/repo/pull/42",
+        base_ref="main",
+        notification_sinks_input=sinks_input,
+        notification_sink_adapters={"lark_chat": lark_reviewer_notification_sink},
+        execute=True,
+        runner=runner,
+    )
+
+
 def main() -> int:
     path = Path(tempfile.mkdtemp(prefix="loopx-reviewer-request-"))
     try:
@@ -375,13 +397,7 @@ def main() -> int:
             before=metadata(),
             after=metadata(requested=["service-owner"]),
         )
-        packet = build_issue_fix_reviewer_request_packet(
-            repo_path=path,
-            url="https://github.com/owner/repo/pull/42",
-            base_ref="main",
-            execute=True,
-            runner=runner,
-        )
+        packet = _request_pr_review(path, runner=runner)
         assert packet["schema_version"] == ISSUE_FIX_REVIEWER_REQUEST_SCHEMA_VERSION
         assert packet["ok"] is True, packet
         assert packet["author_handle"] == "@current-author"
@@ -426,15 +442,7 @@ def main() -> int:
                 after=metadata(requested=["service-owner"]),
             )
         )
-        with_secondary = build_issue_fix_reviewer_request_packet(
-            repo_path=path,
-            url="https://github.com/owner/repo/pull/42",
-            base_ref="main",
-            notification_sinks_input=sinks_input,
-            notification_sink_adapters={"lark_chat": lark_reviewer_notification_sink},
-            execute=True,
-            runner=combined,
-        )
+        with_secondary = _request_review_with_sinks(path, sinks_input, runner=combined)
         assert with_secondary["ok"] is True, with_secondary
         assert with_secondary["reviewer_notification_verified"] is True
         assert with_secondary["secondary_notification_status"] == "sent_verified"
@@ -513,15 +521,7 @@ def main() -> int:
         covered_same_runner = FakeCombinedRunner(
             FakeGitHubRunner(before=metadata(requested=["service-owner"]))
         )
-        covered_same = build_issue_fix_reviewer_request_packet(
-            repo_path=path,
-            url="https://github.com/owner/repo/pull/42",
-            base_ref="main",
-            notification_sinks_input=sinks_input,
-            notification_sink_adapters={"lark_chat": lark_reviewer_notification_sink},
-            execute=True,
-            runner=covered_same_runner,
-        )
+        covered_same = _request_review_with_sinks(path, sinks_input, runner=covered_same_runner)
         assert covered_same["ok"] is True, covered_same
         assert covered_same["selected_reviewers"] == []
         assert covered_same["secondary_notification_primary_targets"] == [
@@ -566,15 +566,7 @@ def main() -> int:
         reviewed_combined = FakeCombinedRunner(
             FakeGitHubRunner(before=metadata(reviewed=["service-owner"]))
         )
-        already_reviewed = build_issue_fix_reviewer_request_packet(
-            repo_path=path,
-            url="https://github.com/owner/repo/pull/42",
-            base_ref="main",
-            notification_sinks_input=sinks_input,
-            notification_sink_adapters={"lark_chat": lark_reviewer_notification_sink},
-            execute=True,
-            runner=reviewed_combined,
-        )
+        already_reviewed = _request_review_with_sinks(path, sinks_input, runner=reviewed_combined)
         assert already_reviewed["ok"] is True, already_reviewed
         assert already_reviewed["reviewer_notification_verified"] is True
         assert already_reviewed["secondary_notification_status"] == (
@@ -585,13 +577,7 @@ def main() -> int:
         assert_public_safe(already_reviewed)
 
         already_runner = FakeGitHubRunner(before=metadata(requested=["service-owner"]))
-        already = build_issue_fix_reviewer_request_packet(
-            repo_path=path,
-            url="https://github.com/owner/repo/pull/42",
-            base_ref="main",
-            execute=True,
-            runner=already_runner,
-        )
+        already = _request_pr_review(path, runner=already_runner)
         assert already["ok"] is True, already
         assert already["selected_reviewers"] == []
         assert already["notified_reviewers"] == ["@service-owner"]
@@ -621,13 +607,7 @@ def main() -> int:
             edit_returncode=1,
             edit_stderr="HTTP 404: Not Found",
         )
-        fallback = build_issue_fix_reviewer_request_packet(
-            repo_path=path,
-            url="https://github.com/owner/repo/pull/42",
-            base_ref="main",
-            execute=True,
-            runner=permission_runner,
-        )
+        fallback = _request_pr_review(path, runner=permission_runner)
         assert fallback["ok"] is True, fallback
         assert fallback["selected_reviewers"] == ["@service-owner"]
         assert fallback["requested_reviewers"] == []
@@ -656,13 +636,7 @@ def main() -> int:
         assert_public_safe(fallback)
 
         fallback_retry_runner = FakeGitHubRunner(before=permission_runner.after)
-        fallback_retry = build_issue_fix_reviewer_request_packet(
-            repo_path=path,
-            url="https://github.com/owner/repo/pull/42",
-            base_ref="main",
-            execute=True,
-            runner=fallback_retry_runner,
-        )
+        fallback_retry = _request_pr_review(path, runner=fallback_retry_runner)
         assert fallback_retry["ok"] is True, fallback_retry
         assert fallback_retry["selected_reviewers"] == []
         assert fallback_retry["existing_comment_notified_reviewers"] == [
@@ -687,13 +661,7 @@ def main() -> int:
         semantic_retry_runner = FakeGitHubRunner(
             before=metadata(comments=[semantic_reviewer_comment(url=semantic_url)])
         )
-        semantic_retry = build_issue_fix_reviewer_request_packet(
-            repo_path=path,
-            url="https://github.com/owner/repo/pull/42",
-            base_ref="main",
-            execute=True,
-            runner=semantic_retry_runner,
-        )
+        semantic_retry = _request_pr_review(path, runner=semantic_retry_runner)
         assert semantic_retry["ok"] is True, semantic_retry
         assert semantic_retry["selected_reviewers"] == []
         assert semantic_retry["existing_marker_comment_notified_reviewers"] == []
@@ -736,13 +704,7 @@ def main() -> int:
                 ]
             )
         )
-        multi_semantic = build_issue_fix_reviewer_request_packet(
-            repo_path=path,
-            url="https://github.com/owner/repo/pull/42",
-            base_ref="main",
-            execute=True,
-            runner=multi_semantic_runner,
-        )
+        multi_semantic = _request_pr_review(path, runner=multi_semantic_runner)
         assert multi_semantic["ok"] is True, multi_semantic
         assert multi_semantic["selected_reviewers"] == []
         assert multi_semantic["existing_semantic_comment_notified_reviewers"] == [
@@ -770,13 +732,7 @@ def main() -> int:
                 ]
             )
         )
-        bounded_semantic = build_issue_fix_reviewer_request_packet(
-            repo_path=path,
-            url="https://github.com/owner/repo/pull/42",
-            base_ref="main",
-            execute=True,
-            runner=bounded_semantic_runner,
-        )
+        bounded_semantic = _request_pr_review(path, runner=bounded_semantic_runner)
         assert bounded_semantic["existing_semantic_comment_notified_reviewers"] == [
             "@service-owner"
         ]
@@ -796,13 +752,7 @@ def main() -> int:
             before=metadata(comments=[discussion_comment]),
             after=metadata(requested=["service-owner"], comments=[discussion_comment]),
         )
-        discussion = build_issue_fix_reviewer_request_packet(
-            repo_path=path,
-            url="https://github.com/owner/repo/pull/42",
-            base_ref="main",
-            execute=True,
-            runner=discussion_runner,
-        )
+        discussion = _request_pr_review(path, runner=discussion_runner)
         assert discussion["ok"] is True, discussion
         assert discussion["existing_semantic_comment_notified_reviewers"] == []
         assert discussion["selected_reviewers"] == ["@service-owner"]
@@ -817,13 +767,7 @@ def main() -> int:
             edit_stderr="HTTP 403: Resource not accessible by integration",
             comment_returncode=1,
         )
-        comment_blocked = build_issue_fix_reviewer_request_packet(
-            repo_path=path,
-            url="https://github.com/owner/repo/pull/42",
-            base_ref="main",
-            execute=True,
-            runner=comment_blocked_runner,
-        )
+        comment_blocked = _request_pr_review(path, runner=comment_blocked_runner)
         assert comment_blocked["ok"] is False
         assert comment_blocked["blocker"] == "github_reviewer_comment_fallback_failed"
         assert comment_blocked["comment_fallback_performed"] is False
@@ -837,13 +781,7 @@ def main() -> int:
             edit_returncode=1,
             edit_stderr="provider failure",
         )
-        failed = build_issue_fix_reviewer_request_packet(
-            repo_path=path,
-            url="https://github.com/owner/repo/pull/42",
-            base_ref="main",
-            execute=True,
-            runner=failed_runner,
-        )
+        failed = _request_pr_review(path, runner=failed_runner)
         assert failed["ok"] is False
         assert failed["blocker"] == "github_review_request_failed"
         assert failed["selected_reviewers"] == ["@service-owner"]
@@ -859,15 +797,7 @@ def main() -> int:
                 edit_stderr="provider failure",
             )
         )
-        failed_with_lark = build_issue_fix_reviewer_request_packet(
-            repo_path=path,
-            url="https://github.com/owner/repo/pull/42",
-            base_ref="main",
-            notification_sinks_input=sinks_input,
-            notification_sink_adapters={"lark_chat": lark_reviewer_notification_sink},
-            execute=True,
-            runner=failed_combined,
-        )
+        failed_with_lark = _request_review_with_sinks(path, sinks_input, runner=failed_combined)
         assert failed_with_lark["ok"] is False, failed_with_lark
         assert failed_with_lark["blocker"] == "github_review_request_failed"
         assert failed_with_lark["secondary_notification_status"] == "sent_verified"

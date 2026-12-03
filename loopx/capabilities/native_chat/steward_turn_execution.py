@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 import json
-from pathlib import Path
 from typing import Protocol, cast
 
 from ...control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
@@ -195,6 +194,7 @@ def execute_steward_turn(
     from .antigravity_adapter import ANTIGRAVITY_IDLE_TIMEOUT_SEC, AntigravityAdapter
     from .codex_adapter import CodexAppServerAdapter
     from .steward_managed_mode import ManagedSessionTurn, ManagedTaskValidationUnavailable
+    from .steward_commands import native_goal_source
     from .steward_reports import report_service
 
     turn_raw = host.store.load_turn(session_id, turn_id)
@@ -224,6 +224,7 @@ def execute_steward_turn(
         raise ValueError("native steward work requires the original Codex app-server adapter")
     if not local_session and not isinstance(adapter, (CodexAppServerAdapter, AntigravityAdapter)):
         raise ValueError("native steward work requires the original Codex app-server or Antigravity adapter")
+    registry_path, runtime_root = native_goal_source(host.controller, str(actor["goal_id"]))
 
     original_thread = getattr(adapter, "upstream_thread_id", None)
     reports_pair = report_service(host.controller, dict(actor)) if report_work else (None, None)
@@ -408,6 +409,16 @@ def execute_steward_turn(
         try:
             typed_adapter = cast(_TurnAdapterProtocol, adapter)
             sink_fn = cast(Callable[[str, dict[str, object]], None] | None, event_sink)
+            # Calendar responses are available to Chat after the original result is verified.
+            invocation_sink = (
+                (
+                    lambda kind, payload: sink_fn(kind, payload)
+                    if kind not in {"answer.delta", "answer.final", "turn.native_result"}
+                    else None
+                )
+                if (governance_work or request.get("work_kind") == "scheduled_task") and sink_fn is not None
+                else sink_fn
+            )
             if managed_turn and not governance_work:
                 from ...control_plane.effect_runtime import effect_runtime_result
 
@@ -424,17 +435,8 @@ def execute_steward_turn(
                         },
                     )
                 )
-                response = as_mapping(typed_adapter.start_native_task_turn(prompt, sink_fn, policy))
+                response = as_mapping(typed_adapter.start_native_task_turn(prompt, invocation_sink, policy))
             else:
-                invocation_sink = (
-                    (
-                        lambda kind, payload: sink_fn(kind, payload)
-                        if kind not in {"answer.delta", "answer.final", "turn.native_result"}
-                        else None
-                    )
-                    if (governance_work and sink_fn is not None)
-                    else sink_fn
-                )
                 if (report_work or steward_advancement or governance_work) and isinstance(adapter, AntigravityAdapter):
                     response = as_mapping(
                         adapter.start_turn(
@@ -532,8 +534,8 @@ def execute_steward_turn(
                 observed_gov: dict[str, object] = {}
                 handle_turn_command(
                     governance_args,
-                    registry_path=cast(Path, host.controller.registry_path),
-                    runtime_root_arg=str(host.controller.coordination_runtime_root),
+                    registry_path=registry_path,
+                    runtime_root_arg=str(runtime_root),
                     output_format=lambda *_a, **_kw: "json",
                     print_payload=lambda value, *_a: observed_gov.update(as_mapping(value)),
                     native_host_runner=run,
@@ -612,8 +614,8 @@ def execute_steward_turn(
             result.clear()
             handle_turn_command(
                 args,
-                registry_path=cast(Path, host.controller.registry_path),
-                runtime_root_arg=str(host.controller.coordination_runtime_root),
+                registry_path=registry_path,
+                runtime_root_arg=str(runtime_root),
                 output_format=lambda *_a, **_kw: "json",
                 print_payload=lambda value, *_a: result.update(as_mapping(value)),
                 native_host_runner=run,
@@ -638,8 +640,8 @@ def execute_steward_turn(
             try:
                 handle_turn_command(
                     governance_args,
-                    registry_path=cast(Path, host.controller.registry_path),
-                    runtime_root_arg=str(host.controller.coordination_runtime_root),
+                    registry_path=registry_path,
+                    runtime_root_arg=str(runtime_root),
                     output_format=lambda *_a, **_kw: "json",
                     print_payload=lambda value, *_a: adv_governance.update(as_mapping(value)),
                     native_host_runner=run,
@@ -679,6 +681,7 @@ def execute_steward_turn(
         result=result,
         reports=reports,
         report_owner_key=report_owner_key,
+        runtime_root=runtime_root,
         local_session=local_session,
         steward_advancement=steward_advancement,
         steward_actions_state=steward_actions_state,

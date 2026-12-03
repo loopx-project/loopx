@@ -1,90 +1,71 @@
-/* Styles for grouped fork sub-conversations (kept separate from styles.css to respect UI budgets). */
-.fork-subchat-dialog {
-  width: min(460px, calc(100vw - 32px));
-}
-
-.fork-subchat-fields {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  margin: 10px 0 12px;
-}
-
-.fork-subchat-field {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.fork-subchat-field > span {
-  font-size: 12px;
+/* Styles for inline handoff composer (reusing New Thread Composer) and sidebar fork rows. */
+.handoff-composer .handoff-agent-fixed {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 8px;
   color: var(--muted);
-}
-
-.fork-subchat-mode {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
-  padding: 3px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--hover);
-}
-
-.fork-subchat-mode button {
-  min-height: 32px;
-  padding: 5px 10px;
-  border: 0;
-  border-radius: var(--radius-xs);
-  background: transparent;
-  color: var(--muted);
-  font: inherit;
   font-size: 13px;
   font-weight: 500;
-  cursor: pointer;
+  white-space: nowrap;
 }
 
-.fork-subchat-mode button.active {
-  background: var(--bg);
-  color: var(--text);
-  box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 10%, transparent);
-}
-
-.fork-subchat-mode button:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.fork-subchat-mode-hint {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.45;
+.handoff-composer .handoff-context-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  min-width: 0;
   color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
 }
 
-.fork-subchat-field input,
-.fork-subchat-field select,
-.fork-subchat-field textarea {
-  width: 100%;
-  padding: 9px 11px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
+.handoff-composer .handoff-exit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-left: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex: none;
+}
+
+.handoff-composer .handoff-exit-btn:hover {
+  background: var(--hover);
   color: var(--text);
-  font: inherit;
-  font-size: 14px;
-  line-height: 1.45;
 }
 
-.fork-subchat-field textarea {
-  resize: vertical;
+/* Fallback floating wrapper used only when triggered from a remote card menu without a local composer. */
+.handoff-dialog-float {
+  width: min(var(--content-w), calc(100vw - 24px));
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
 }
 
-.fork-subchat-field input:focus,
-.fork-subchat-field select:focus,
-.fork-subchat-field textarea:focus {
-  outline: 2px solid color-mix(in srgb, var(--text) 28%, transparent);
-  outline-offset: 1px;
+.handoff-dialog-float .handoff-composer {
+  padding: 0;
+}
+
+@media (max-width: 640px) {
+  .handoff-composer .handoff-context-label > span {
+    display: none;
+  }
+
+  .handoff-composer .handoff-exit-btn {
+    width: 32px;
+    height: 32px;
+  }
 }
 
 .handover-member .fork-tag-pill {
@@ -108,10 +89,16 @@
   align-items: center;
 }
 
-.handover-member .fork-handed-mark {
+.handover-member .fork-kind-ico {
   flex: none;
   display: inline-flex;
-  color: var(--faint);
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+}
+
+.handover-member.active .fork-kind-ico {
+  color: var(--text);
 }
 
 .handover-members .fork-add-row {
@@ -134,4 +121,17 @@
 .handover-members .fork-add-row:hover {
   background: var(--hover);
   color: var(--text);
+}
+
+.handover-member.is-done .handover-member-name {
+  color: var(--muted);
+}
+
+.handover-member .fork-done-mark {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  color: var(--muted);
 }

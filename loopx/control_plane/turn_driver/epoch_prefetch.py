@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import closing
+import base64
 import hashlib
 import json
 import os
@@ -16,15 +17,20 @@ import selectors
 import signal
 import sqlite3
 import subprocess
+import sys
+import tempfile
+import threading
 import time
 from typing import Any, cast
 
 from ...file_lock import exclusive_file_lock
+from ..content_digest import BARE_SHA256_PATTERN
 from ..quota.turn_envelope import (
     evaluate_epoch_prefetch_prompt_gate,
     evaluate_epoch_prefetch_swap,
     plan_stage_then_swap_prefetch,
 )
+from .decision_capture import open_regular_capture
 from .quiet_turn_store import (
     QUIET_TURN_SKIP_SCHEMA_VERSION as QUIET_TURN_SKIP_SCHEMA_VERSION,
     QUIET_TURN_STATE_SCHEMA_VERSION as QUIET_TURN_STATE_SCHEMA_VERSION,
@@ -47,6 +53,190 @@ _HARD_WIRE_DRAIN_MULTIPLIER = 4
 _MIN_HARD_WIRE_DRAIN_BYTES = 262_144
 _MAX_VERIFIED_SOURCE_BYTES = 10 * 1024 * 1024
 DEFAULT_TOKENIZER_ENCODING = "o200k_base"
+_TIKTOKEN_ENCODING_CACHE_SPECS: dict[str, tuple[str, str]] = {
+    "o200k_base": (
+        "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken",
+        "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d",
+    ),
+    "o200k_harmony": (
+        "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken",
+        "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d",
+    ),
+    "cl100k_base": (
+        "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken",
+        "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7",
+    ),
+    "p50k_base": (
+        "https://openaipublic.blob.core.windows.net/encodings/p50k_base.tiktoken",
+        "94b5ca7dff4d00767bc256fdd1b27e5b17361d7b8a5f968547f9f23eb70d2069",
+    ),
+    "p50k_edit": (
+        "https://openaipublic.blob.core.windows.net/encodings/p50k_base.tiktoken",
+        "94b5ca7dff4d00767bc256fdd1b27e5b17361d7b8a5f968547f9f23eb70d2069",
+    ),
+    "r50k_base": (
+        "https://openaipublic.blob.core.windows.net/encodings/r50k_base.tiktoken",
+        "306cd27f03c1a714eca7108e03d66b7dc042abe8c258b44c199a7ed9838dd930",
+    ),
+}
+
+
+def tiktoken_cache_filename(encoding_name: str) -> str:
+    """Return tiktoken's deterministic SHA-1 cache filename for `encoding_name`."""
+    spec = _TIKTOKEN_ENCODING_CACHE_SPECS.get(encoding_name)
+    if spec is None:
+        raise ValueError(f"Unsupported tiktoken encoding: {encoding_name}")
+    return hashlib.sha1(spec[0].encode("utf-8")).hexdigest()
+
+
+def is_valid_tiktoken_cache_dir(
+    cache_dir: Path,
+    *,
+    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
+) -> bool:
+    """Return True when `cache_dir` contains a hash-verified BPE file for `encoding_name`."""
+    spec = _TIKTOKEN_ENCODING_CACHE_SPECS.get(encoding_name)
+    if spec is None:
+        return False
+    target = cache_dir / hashlib.sha1(spec[0].encode("utf-8")).hexdigest()
+    try:
+        if not cache_dir.is_dir() or not target.is_file():
+            return False
+        data = target.read_bytes()
+    except OSError:
+        return False
+    return bool(data) and hashlib.sha256(data).hexdigest() == spec[1]
+
+
+def _resolve_bundled_tiktoken_cache_dir(
+    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
+) -> Path | None:
+    """Return a bundled tiktoken cache dir under `sys.prefix` with valid `encoding_name`."""
+    for candidate in (
+        Path(sys.prefix) / "tiktoken-cache",
+        Path(sys.prefix) / "share" / "tiktoken-cache",
+    ):
+        try:
+            resolved = candidate.resolve()
+            if is_valid_tiktoken_cache_dir(resolved, encoding_name=encoding_name):
+                return resolved
+        except OSError:
+            continue
+    return None
+
+
+_BUNDLED_ENCODING_LOCK = threading.Lock()
+_BUNDLED_ENCODING_CACHE: dict[tuple[str, str, str], Any] = {}
+
+
+def _bundled_encoding_params(encoding_name: str) -> dict[str, Any] | None:
+    """Return constructor regex/special-token metadata matching `tiktoken_ext.openai_public`."""
+    r50k_pat = (
+        r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}++| ?\p{N}++| ?[^\s\p{L}\p{N}]++|\s++$|\s+(?!\S)|\s"""
+    )
+    o200k_pat = "|".join(
+        [
+            r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?""",
+            r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?""",
+            r"""\p{N}{1,3}""",
+            r""" ?[^\s\p{L}\p{N}]+[\r\n/]*""",
+            r"""\s*[\r\n]+""",
+            r"""\s+(?!\S)""",
+            r"""\s+""",
+        ]
+    )
+    if encoding_name == "o200k_base":
+        return {
+            "pat_str": o200k_pat,
+            "special_tokens": {"<|endoftext|>": 199999, "<|endofprompt|>": 200018},
+        }
+    if encoding_name == "o200k_harmony":
+        special = {
+            "<|startoftext|>": 199998,
+            "<|endoftext|>": 199999,
+            "<|reserved_200000|>": 200000,
+            "<|reserved_200001|>": 200001,
+            "<|return|>": 200002,
+            "<|constrain|>": 200003,
+            "<|reserved_200004|>": 200004,
+            "<|channel|>": 200005,
+            "<|start|>": 200006,
+            "<|end|>": 200007,
+            "<|message|>": 200008,
+            "<|reserved_200009|>": 200009,
+            "<|reserved_200010|>": 200010,
+            "<|reserved_200011|>": 200011,
+            "<|call|>": 200012,
+            "<|endofprompt|>": 200018,
+        } | {f"<|reserved_{i}|>": i for i in range(200013, 201088) if i != 200018}
+        return {"pat_str": o200k_pat, "special_tokens": special}
+    if encoding_name == "cl100k_base":
+        return {
+            "pat_str": r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+| ?[^\s\p{L}\p{N}]++[\r\n]*+|\s++$|\s*[\r\n]|\s+(?!\S)|\s""",
+            "special_tokens": {
+                "<|endoftext|>": 100257,
+                "<|fim_prefix|>": 100258,
+                "<|fim_middle|>": 100259,
+                "<|fim_suffix|>": 100260,
+                "<|endofprompt|>": 100276,
+            },
+        }
+    if encoding_name == "p50k_base":
+        return {
+            "pat_str": r50k_pat,
+            "explicit_n_vocab": 50281,
+            "special_tokens": {"<|endoftext|>": 50256},
+        }
+    if encoding_name == "p50k_edit":
+        return {
+            "pat_str": r50k_pat,
+            "special_tokens": {
+                "<|endoftext|>": 50256,
+                "<|fim_prefix|>": 50281,
+                "<|fim_middle|>": 50282,
+                "<|fim_suffix|>": 50283,
+            },
+        }
+    if encoding_name == "r50k_base":
+        return {
+            "pat_str": r50k_pat,
+            "explicit_n_vocab": 50257,
+            "special_tokens": {"<|endoftext|>": 50256},
+        }
+    return None
+
+
+def _load_bundled_tiktoken_encoding(encoding_name: str, cache_dir: Path) -> Any | None:
+    """Construct `tiktoken.Encoding` directly from a hash-verified bundled BPE without mutating `os.environ`."""
+    import tiktoken
+
+    spec = _TIKTOKEN_ENCODING_CACHE_SPECS.get(encoding_name)
+    params = _bundled_encoding_params(encoding_name)
+    if spec is None or params is None:
+        return None
+    bpe_path = cache_dir / hashlib.sha1(spec[0].encode("utf-8")).hexdigest()
+    cache_key = (encoding_name, str(bpe_path), spec[1])
+    with _BUNDLED_ENCODING_LOCK:
+        cached = _BUNDLED_ENCODING_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    raw_bytes = bpe_path.read_bytes()
+    if not raw_bytes or hashlib.sha256(raw_bytes).hexdigest() != spec[1]:
+        return None
+    mergeable_ranks: dict[bytes, int] = {}
+    for line in raw_bytes.splitlines():
+        if not line:
+            continue
+        token_b64, rank_str = line.split()
+        mergeable_ranks[base64.b64decode(token_b64)] = int(rank_str)
+    encoding = tiktoken.Encoding(
+        name=encoding_name,
+        mergeable_ranks=mergeable_ranks,
+        **params,
+    )
+    with _BUNDLED_ENCODING_LOCK:
+        _BUNDLED_ENCODING_CACHE[cache_key] = encoding
+    return encoding
 
 
 def count_verifiable_tokens(
@@ -68,7 +258,15 @@ def count_verifiable_tokens(
         from importlib.metadata import version
         import tiktoken
 
-        encoding = tiktoken.get_encoding(encoding_name)
+        encoding = None
+        if "TIKTOKEN_CACHE_DIR" not in os.environ and "DATA_GYM_CACHE_DIR" not in os.environ:
+            default_cache = Path(tempfile.gettempdir()) / "data-gym-cache"
+            if not is_valid_tiktoken_cache_dir(default_cache, encoding_name=encoding_name):
+                bundled_cache = _resolve_bundled_tiktoken_cache_dir(encoding_name)
+                if bundled_cache is not None:
+                    encoding = _load_bundled_tiktoken_encoding(encoding_name, bundled_cache)
+        if encoding is None:
+            encoding = tiktoken.get_encoding(encoding_name)
         count = len(encoding.encode_ordinary(text))
         try:
             pkg_version = version("tiktoken")
@@ -79,13 +277,8 @@ def count_verifiable_tokens(
         return None
 
 
-def _measure_verified_source_ref_tokens(
-    source_ref: Mapping[str, Any] | None,
-    *,
-    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
-    token_counter: Callable[[str], int] | None = None,
-) -> tuple[int, int, dict[str, Any]] | None:
-    """Verify `source_ref` on disk by sha256 and count UTF-8 baseline tokens."""
+def read_verified_prefetch_source(source_ref: object) -> bytes | None:
+    """Read the bounded original bytes behind a prefetch receipt."""
     if not isinstance(source_ref, Mapping):
         return None
     raw_path = source_ref.get("path")
@@ -94,19 +287,31 @@ def _measure_verified_source_ref_tokens(
         not isinstance(raw_path, str)
         or not raw_path
         or not isinstance(expected_sha, str)
-        or len(expected_sha) != 64
+        or BARE_SHA256_PATTERN.fullmatch(expected_sha) is None
     ):
         return None
-    path = Path(raw_path)
     try:
-        if not path.is_file():
-            return None
-        if path.stat().st_size > _MAX_VERIFIED_SOURCE_BYTES:
-            return None
-        raw_bytes = path.read_bytes()
-    except OSError:
+        with os.fdopen(open_regular_capture(Path(raw_path)), "rb") as handle:
+            if os.fstat(handle.fileno()).st_size > _MAX_VERIFIED_SOURCE_BYTES:
+                return None
+            raw_bytes = handle.read(_MAX_VERIFIED_SOURCE_BYTES + 1)
+    except (OSError, ValueError):
         return None
-    if hashlib.sha256(raw_bytes).hexdigest() != expected_sha:
+    if (
+        len(raw_bytes) > _MAX_VERIFIED_SOURCE_BYTES
+        or hashlib.sha256(raw_bytes).hexdigest() != expected_sha
+    ):
+        return None
+    return raw_bytes
+
+
+def _measure_source_tokens(
+    raw_bytes: bytes | None,
+    *,
+    encoding_name: str,
+    token_counter: Callable[[str], int] | None,
+) -> tuple[int, int, dict[str, Any]] | None:
+    if raw_bytes is None:
         return None
     try:
         text = raw_bytes.decode("utf-8")
@@ -503,8 +708,8 @@ def _evaluate_swap_with_token_gate(
     if evaluated.get("operator") != "EpochReset" or (source_ref is None and not require_token_gate):
         return evaluated
     encoding_name = str(epoch_prefetch.get("tokenizer_encoding") or DEFAULT_TOKENIZER_ENCODING)
-    measured_source = _measure_verified_source_ref_tokens(
-        source_ref, encoding_name=encoding_name, token_counter=token_counter,
+    measured_source = _measure_source_tokens(
+        read_verified_prefetch_source(source_ref), encoding_name=encoding_name, token_counter=token_counter,
     )
     measured_hydrated = count_verifiable_tokens(
         str(evaluated.get("hydrated_text") or ""),
@@ -820,7 +1025,7 @@ def _render_codex_cli_host_input(request: Mapping[str, Any]) -> str:
 
 
 def _render_generic_cli_host_input(request: Mapping[str, Any]) -> str:
-    from .executor import serialize_generic_cli_host_input
+    from .host_process_transport import serialize_generic_cli_host_input
 
     return serialize_generic_cli_host_input(request)
 
@@ -1058,33 +1263,39 @@ def _measure_and_finalize_keep_raw_payload(
 
 
 def _external_verified_baseline(
-    receipt: Mapping[str, Any],
     *,
+    verified_source: bytes | None,
     encoding_name: str,
     token_counter: Callable[[str], int] | None,
 ) -> tuple[int | None, int | None]:
-    raw_bytes = receipt.get("baseline_bytes")
-    fallback_bytes = (
-        int(raw_bytes) if isinstance(raw_bytes, int) and not isinstance(raw_bytes, bool) else None
-    )
-    measured = _measure_verified_source_ref_tokens(
-        receipt.get("source_ref") if isinstance(receipt.get("source_ref"), Mapping) else None,
+    measured = _measure_source_tokens(
+        verified_source,
         encoding_name=encoding_name,
         token_counter=token_counter,
     )
     if measured is not None:
         return measured[0], measured[1]
-    receipt_tokens = receipt.get("baseline_tokens")
-    receipt_tokenizer = receipt.get("tokenizer")
-    if (
-        receipt.get("baseline_tokens_verified") is True
-        and isinstance(receipt_tokens, int)
-        and not isinstance(receipt_tokens, bool)
-        and isinstance(receipt_tokenizer, Mapping)
-        and receipt_tokenizer.get("encoding") == encoding_name
-    ):
-        return fallback_bytes, int(receipt_tokens)
-    return fallback_bytes, None
+    return None, None
+
+
+def _keep_raw_after_source_change(
+    request: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+    *,
+    active_renderer: HostInputRenderer | None,
+    encoding_name: str,
+    token_counter: Callable[[str], int] | None = None,
+) -> dict[str, Any]:
+    return _measure_and_finalize_keep_raw_payload(
+        request,
+        receipt,
+        fallback_reason="source_digest_mismatch",
+        net_savings_bytes=0,
+        error_observation="EpochReset source is unavailable or no longer matches the verified digest.",
+        active_renderer=active_renderer,
+        encoding_name=encoding_name,
+        token_counter=token_counter,
+    )
 
 
 def _prompt_gate_policy(
@@ -1193,6 +1404,17 @@ def apply_turn_epoch_prefetch_to_request(
             token_counter=token_counter,
         )
 
+    source_ref = receipt.get("source_ref")
+    verified_source = read_verified_prefetch_source(source_ref)
+    if source_ref is not None and verified_source is None:
+        return _keep_raw_after_source_change(
+            request,
+            receipt,
+            active_renderer=active_renderer,
+            encoding_name=encoding_name,
+            token_counter=token_counter,
+        )
+
     potential_saved = int(receipt.get("bytes_saved") or 0)
     epoch_payload: dict[str, Any] = {
         "schema_version": receipt["schema_version"],
@@ -1222,7 +1444,9 @@ def apply_turn_epoch_prefetch_to_request(
     ext_bytes, ext_tokens = (
         (None, None)
         if has_inline_exploratory
-        else _external_verified_baseline(receipt, encoding_name=encoding_name, token_counter=token_counter)
+        else _external_verified_baseline(
+            verified_source=verified_source, encoding_name=encoding_name, token_counter=token_counter,
+        )
     )
     host_input_measurable = (
         active_renderer is not None
@@ -1459,24 +1683,79 @@ def prepare_turn_epoch_context(
             )
             adjudicated = updated_request.get("epoch_prefetch")
             if isinstance(adjudicated, Mapping):
-                prefetch_receipt = dict(prefetch_receipt)
-                for field in (
-                    "operator",
-                    "status",
-                    "fallback_reason",
-                    "preserves_raw_state",
-                    "bytes_saved",
-                    "net_savings_bytes",
-                    "potential_bytes_saved",
-                    "round_trips_saved",
-                    "error_observation",
-                    *_PROMPT_GATE_AUDIT_FIELDS,
-                ):
-                    if field in adjudicated:
-                        prefetch_receipt[field] = adjudicated[field]
-                    elif field in _PROMPT_GATE_AUDIT_FIELDS:
-                        prefetch_receipt.pop(field, None)
+                prefetch_receipt = _prefetch_delivery_receipt(prefetch_receipt, adjudicated)
     return prefetch_receipt, quiet_meta, updated_request
+
+
+def _prefetch_delivery_receipt(
+    receipt: Mapping[str, Any], delivered: Mapping[str, Any],
+) -> dict[str, Any]:
+    updated = dict(receipt)
+    for field in (
+        "operator",
+        "status",
+        "fallback_reason",
+        "preserves_raw_state",
+        "preserved_failure_facts",
+        "preserved_open_obligations",
+        "bytes_saved",
+        "net_savings_bytes",
+        "potential_bytes_saved",
+        "round_trips_saved",
+        "error_observation",
+        *_PROMPT_GATE_AUDIT_FIELDS,
+    ):
+        if field in delivered:
+            updated[field] = delivered[field]
+        elif field in _PROMPT_GATE_AUDIT_FIELDS:
+            updated.pop(field, None)
+    return updated
+
+
+def finalize_turn_epoch_prefetch_request(
+    request: Mapping[str, Any],
+    original_request: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+    *,
+    options: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], dict[str, Any] | None]:
+    """Verify the staged source at dispatch while the original request can still be restored."""
+    source_ref = receipt.get("source_ref")
+    if source_ref is None or read_verified_prefetch_source(source_ref) is not None:
+        return request, None
+
+    raw_request = dict(request)
+    raw_request.pop("epoch_prefetch", None)
+    inline = raw_request.get("exploratory_context")
+    if (isinstance(inline, Mapping) and inline.get("replaced_by_epoch_reset") is True
+            and "exploratory_context" in original_request):
+        raw_request["exploratory_context"] = original_request["exploratory_context"]
+    configured_policy = options.get("epoch_prefetch")
+    capture_payload = options.get("decision_capture_payload")
+    if not isinstance(configured_policy, Mapping) and isinstance(capture_payload, Mapping):
+        configured_policy = capture_payload.get("epoch_prefetch")
+    policy = _prompt_gate_policy(configured_policy, receipt)
+    kept = _keep_raw_after_source_change(
+        raw_request,
+        receipt,
+        active_renderer=_resolve_active_host_renderer(
+            host=options.get("host"),
+            host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
+        ),
+        encoding_name=str((policy or {}).get("tokenizer_encoding") or DEFAULT_TOKENIZER_ENCODING),
+    )
+    return kept, _prefetch_delivery_receipt(receipt, kept["epoch_prefetch"])
+
+
+def project_epoch_prefetch_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the Turn verdict's content boundary when reading a Stage receipt."""
+    projected = dict(receipt)
+    if projected.get("operator") == "KeepRaw":
+        # Keep the Stage digest and failure facts for audit. Clear both copies
+        # of the rejected body using the same empty values as a Stage fallback.
+        projected["prefetched_output"] = ""
+        projected["hydrated_text"] = None
+    return projected
 
 
 def attach_turn_replay_epoch_metadata(
@@ -1510,9 +1789,11 @@ def attach_turn_replay_epoch_metadata(
         host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
     )
     if replay_prefetch is not None:
-        payload["epoch_prefetch"] = replay_prefetch
+        payload["epoch_prefetch"] = project_epoch_prefetch_receipt(replay_prefetch)
     if replay_quiet is not None:
         payload["quiet_turn"] = replay_quiet
+    if isinstance(existing_journal.get("semantic_unit_fold"), Mapping):
+        payload["semantic_unit_fold"] = dict(existing_journal["semantic_unit_fold"])
     return payload
 
 
@@ -1531,6 +1812,11 @@ def prepare_turn_execution_epoch_context(
     needs_host: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Prepare opt-in Stage-then-Swap prefetch & Quiet-Turn state before Turn launch."""
+    from .todo_unit_settlement import (
+        extract_semantic_unit_fold_option,
+        prepare_turn_semantic_unit_context,
+    )
+
     epoch_prefetch = options.get("epoch_prefetch")
     quiet_turn = options.get("quiet_turn", False)
     decision_capture_payload = options.get("decision_capture_payload")
@@ -1540,7 +1826,10 @@ def prepare_turn_execution_epoch_context(
     quiet_opted_in = _is_turn_option_enabled(
         quiet_turn, decision_capture_payload, "quiet_turn", allow_bool_true=True,
     )
-    if not (epoch_opted_in or quiet_opted_in):
+    semantic_unit_opted_in = (
+        extract_semantic_unit_fold_option(options) is not None
+    )
+    if not (epoch_opted_in or quiet_opted_in or semantic_unit_opted_in):
         return {}, dict(request)
 
     allow_execute = bool(
@@ -1551,24 +1840,49 @@ def prepare_turn_execution_epoch_context(
         )
     )
     effective_agent_id = _effective_agent_id(plan, settlement_lineage)
-    prefetch_receipt, quiet_meta, updated_request = prepare_turn_epoch_context(
-        plan=plan,
-        request=request,
-        journal_path=journal_path,
-        goal_id=goal_id,
-        agent_id=effective_agent_id,
-        turn_key=turn_key,
-        project=project,
-        epoch_prefetch=epoch_prefetch,
-        quiet_turn=quiet_turn,
-        decision_capture_payload=decision_capture_payload,
-        existing_journal=existing_journal,
-        capture=capture,
-        allow_execute=allow_execute,
-        host=options.get("host"),
-        host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
-    )
-    return {"epoch_prefetch": prefetch_receipt, "quiet_turn": quiet_meta}, updated_request
+    prefetch_receipt: dict[str, Any] | None = None
+    quiet_meta: dict[str, Any] | None = None
+    updated_request = dict(request)
+    if epoch_opted_in or quiet_opted_in:
+        prefetch_receipt, quiet_meta, updated_request = prepare_turn_epoch_context(
+            plan=plan,
+            request=updated_request,
+            journal_path=journal_path,
+            goal_id=goal_id,
+            agent_id=effective_agent_id,
+            turn_key=turn_key,
+            project=project,
+            epoch_prefetch=epoch_prefetch,
+            quiet_turn=quiet_turn,
+            decision_capture_payload=decision_capture_payload,
+            existing_journal=existing_journal,
+            capture=capture,
+            allow_execute=allow_execute,
+            host=options.get("host"),
+            host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
+        )
+    semantic_meta: dict[str, Any] | None = None
+    if semantic_unit_opted_in:
+        semantic_meta, updated_request = prepare_turn_semantic_unit_context(
+            plan=plan,
+            request=updated_request,
+            journal_path=journal_path,
+            goal_id=goal_id,
+            agent_id=effective_agent_id,
+            turn_key=turn_key,
+            settlement_lineage=settlement_lineage,
+            options=options,
+            existing_journal=existing_journal,
+            needs_host=needs_host,
+        )
+    metadata: dict[str, Any] = {}
+    if prefetch_receipt is not None or quiet_meta is not None:
+        metadata["epoch_prefetch"] = prefetch_receipt
+        metadata["quiet_turn"] = quiet_meta
+    if isinstance(semantic_meta, Mapping):
+        for key, value in semantic_meta.items():
+            metadata[str(key)] = value
+    return metadata, updated_request
 
 
 def attach_epoch_metadata_to_journal(
@@ -1581,9 +1895,13 @@ def attach_epoch_metadata_to_journal(
     prefetch_receipt = epoch_metadata.get("epoch_prefetch")
     quiet_meta = epoch_metadata.get("quiet_turn")
     if isinstance(prefetch_receipt, Mapping) and "epoch_prefetch" not in journal:
-        journal["epoch_prefetch"] = dict(prefetch_receipt)
+        journal["epoch_prefetch"] = project_epoch_prefetch_receipt(prefetch_receipt)
     if isinstance(quiet_meta, Mapping):
         journal["quiet_turn"] = dict(quiet_meta)
+    for key in ("semantic_unit_anchor", "semantic_unit_fold"):
+        value = epoch_metadata.get(key)
+        if isinstance(value, Mapping) and key not in journal:
+            journal[key] = dict(value)
 
 
 def reset_failed_turn_journal_with_epoch_metadata(

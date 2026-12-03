@@ -27,7 +27,7 @@ AGY_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabili
         host_id="agy",
         integration_tier="orchestrated_app",
         adapter_module="loopx.hosts.agy",
-        supported_capabilities=(),
+        supported_capabilities=("session_identity_binding",),
         hook_events=("Stop",),
         requires_utf8_stdio=True,
         native_goal_primitive=True,
@@ -37,6 +37,25 @@ AGY_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabili
             "schedule wake tools, Stop EOF recovery hook, and "
             "ANTIGRAVITY_CONVERSATION_ID binding."
         ),
+    )
+)
+
+ANTIGRAVITY_APP_HOST_CAPABILITIES: HostHarnessCapabilities = (
+    _register_builtin_host_capabilities(
+        HostHarnessCapabilities(
+            host_id="antigravity-app",
+            integration_tier="orchestrated_app",
+            adapter_module="loopx.hosts.agy",
+            supported_capabilities=("session_identity_binding",),
+            hook_events=("Stop",),
+            requires_utf8_stdio=True,
+            native_goal_primitive=True,
+            native_scheduler_primitive=True,
+            description=(
+                "Antigravity App with native Goal and heartbeat scheduling, Stop "
+                "recovery, and Antigravity conversation identity binding."
+            ),
+        )
     )
 )
 
@@ -165,6 +184,8 @@ def build_antigravity_sidecar_template(
         "每次唤醒先执行：\n"
         f"```sh\n{shlex.join(heartbeat_args)}\n```\n"
         "读取完整结果；仅 ok=true 时按本次 task_body 推进，不复用旧指令。"
+        "跑完 quota should-run 后先执行 first_read_command（或 --select /interaction_contract/agent_channel/required_reads），"
+        "在推进 Todo 前优先完成所有 before_work 的 required_reads（含 manager-inbox read --attention-only、acknowledge 评估及 report 回传）。"
         '通知与执行分开，等待按当前调度契约（遇到 waiting_external / CI 等待时使用原生 schedule(DurationSeconds=..., TimerCondition="any") 挂起，不跑 shell sleep 空查）。'
         "入口异常先做权限内恢复；契约仍不可用时不执行任务或记账，并报告阻塞。"
     )
@@ -582,6 +603,8 @@ def _python_supports_isolated_module(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
         )
@@ -896,7 +919,7 @@ def antigravity_app_activation_extras(
         },
         "extra_activation_steps": [
             f"Install or refresh the Antigravity skill and optional MCP/hooks surface (`{cli_bin} slash-commands --install --surface antigravity-app --with-agy-mcp --with-agy-hooks` and `{cli_bin} workflow-skills --install --host-surface antigravity-app`).",
-            "For a fixed resident session, read `<user_information>` `Conversation ID` (or `$ANTIGRAVITY_CONVERSATION_ID`), bind it via `bind-agent-thread --with-agy-hooks --execute` (plus `sync-global`) so `~/.gemini/config/hooks.json` carries the active `loopx` CLI and `--conversation-id`, run peer edits and `quota should-run` inside an isolated `.worktrees/` git worktree, and before ending every turn call `schedule(DurationSeconds=max(180, recommended_interval_minutes * 60), TimerCondition=\"any\", Prompt=...)` (`3 -> 6 -> 10`m backoff; no shell sleep or `new-conversation` sidecar).",
+            "For a fixed resident session, read `<user_information>` `Conversation ID` (or `$ANTIGRAVITY_CONVERSATION_ID`), bind it via `bind-agent-thread --with-agy-hooks --with-agy-watchdog --execute` on macOS (or `--with-agy-hooks --execute` elsewhere, plus `sync-global`) so `~/.gemini/config/hooks.json` merges this `--conversation-id` alongside sibling sessions with the active `loopx` CLI and macOS installs a per-session `launchd` watchdog, run peer edits and `quota should-run` inside an isolated `.worktrees/` git worktree, and before ending every turn call `schedule(DurationSeconds=max(180, recommended_interval_minutes * 60), TimerCondition=\"any\", Prompt=...)` (`3 -> 6 -> 10`m backoff; no shell sleep or `new-conversation` sidecar).",
             f"Only when explicitly requesting detached new-conversation ticks instead of fixed in-session patrol, write `sidecar_template.sidecar_json` to `{ANTIGRAVITY_SIDECAR_CONFIG_LABEL}` preserving its existing id, model, permissions and host enable choice. Apply bound `hooks_template` at the top level of hooks.json; never wrap it in a `hooks` object.",
         ],
         "host_scheduler_note": (

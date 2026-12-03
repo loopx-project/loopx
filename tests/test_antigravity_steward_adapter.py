@@ -265,7 +265,7 @@ def adapter_for(tmp_path, **kwargs):
     return AntigravityAdapter.start(work_dir=tmp_path, objective="Act as LoopX Steward.", **kwargs)
 
 
-@pytest.mark.parametrize("fault", [None, "tool", "later-input", "cleared", "running", "wrong-anchor",
+@pytest.mark.parametrize("fault", [None, "account-credit", "wrong-credit-domain", "tool", "later-input", "cleared", "running", "wrong-anchor",
     "wrong-source", "wrong-code", "prose-only", "different-execution", "changed-during-read"])
 def test_native_quota_readback_proves_no_execution_without_model_or_control_calls(language_server, monkeypatch, fault):
     import hashlib
@@ -285,6 +285,11 @@ def test_native_quota_readback_proves_no_execution_without_model_or_control_call
                 "metadata": {"model": "gemini-4-argon-high"}})]}}}]
     anchor = {"thread_id": "synthetic-cascade", "start_step_index": 0,
               "input_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
+    if fault in {"account-credit", "wrong-credit-domain"}:
+        detail = {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "INSUFFICIENT_G1_CREDITS_BALANCE"}
+        if fault == "wrong-credit-domain":
+            detail["domain"] = "foreign.example"
+        steps[1]["errorMessage"]["error"]["rpcErrorDetails"] = [json.dumps(detail)]
     if fault == "tool":
         steps[0]["runCommand"] = {"commandLine": "must never replay"}
     elif fault == "later-input":
@@ -312,7 +317,9 @@ def test_native_quota_readback_proves_no_execution_without_model_or_control_call
     proof = AntigravityAdapter.quota_failure_observation(cascade_id="synthetic-cascade",
         request_ref="foreign" if fault == "wrong-source" else ref, message="Original request",
         started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:00:10Z", input_anchor=anchor)
-    assert (proof is not None) == (fault is None)
+    assert (proof is not None) == (fault in (None, "account-credit"))
+    if fault == "account-credit":
+        assert proof["quota_scope"] == "account_credits" and "model_id" not in proof
     if proof:
         assert proof["pre_execution_quota_failure"] and proof["only_original_user_item"]
         assert proof["input_sha256"] == anchor["input_sha256"]
@@ -370,7 +377,7 @@ def test_native_history_is_complete_exact_data_once_on_a_new_thread(
 def test_manager_context_migration_keeps_all_stored_visible_history(
     tmp_path, monkeypatch, language_server, profile,
 ):
-    from loopx import chat_manager_context
+    from loopx.chat import manager_context as chat_manager_context
     from loopx.chat_manager import MANAGER_AGENT_GOAL_ID, MANAGER_CONTEXT_VERSION
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
@@ -661,7 +668,7 @@ def test_manager_readback_does_not_confuse_quoted_frames_with_transport(change):
 def test_manager_runtime_sends_user_first_and_complete_context_over_http(
     tmp_path, monkeypatch, language_server, profile, long_request, delivery_history,
 ):
-    from loopx import chat_manager_context
+    from loopx.chat import manager_context as chat_manager_context
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
     from loopx.chat_manager import MANAGER_AGENT_GOAL_ID
@@ -1341,17 +1348,21 @@ def test_another_native_input_is_neither_adopted_nor_cancelled(tmp_path, languag
     assert len([1 for method, _ in language_server["calls"] if method == "SendUserCascadeMessage"]) == 1
 
 
+def _completed_input_step():
+    return {
+        "type": "CORTEX_STEP_TYPE_USER_INPUT",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
+    }
+
+
 def test_multistep_planner_responses_insert_paragraph_breaks_between_steps(tmp_path, language_server, monkeypatch):
     frames = [
         {
             "at": 1.0,
             "status": "CASCADE_RUN_STATUS_RUNNING",
             "steps": [
-                {
-                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
-                },
+                _completed_input_step(),
                 {
                     "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
                     "status": "CORTEX_STEP_STATUS_DONE",
@@ -1372,11 +1383,7 @@ def test_multistep_planner_responses_insert_paragraph_breaks_between_steps(tmp_p
             "at": 2.0,
             "status": "CASCADE_RUN_STATUS_IDLE",
             "steps": [
-                {
-                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
-                },
+                _completed_input_step(),
                 {
                     "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
                     "status": "CORTEX_STEP_STATUS_DONE",
@@ -1437,11 +1444,7 @@ def test_multistep_planner_responses_preserve_split_control_marker_across_steps(
             "at": 1.0,
             "status": "CASCADE_RUN_STATUS_RUNNING",
             "steps": [
-                {
-                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
-                },
+                _completed_input_step(),
                 {
                     "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
                     "status": "CORTEX_STEP_STATUS_DONE",
@@ -1456,11 +1459,7 @@ def test_multistep_planner_responses_preserve_split_control_marker_across_steps(
             "at": 2.0,
             "status": "CASCADE_RUN_STATUS_IDLE",
             "steps": [
-                {
-                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
-                },
+                _completed_input_step(),
                 {
                     "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
                     "status": "CORTEX_STEP_STATUS_DONE",
@@ -1872,11 +1871,7 @@ def test_repeated_native_error_plus_thinking_only_planner_retry_times_out_and_ca
 def test_default_antigravity_adapter_has_no_idle_timeout_across_silent_gaps(
     tmp_path, language_server, monkeypatch
 ) -> None:
-    user = {
-        "type": "CORTEX_STEP_TYPE_USER_INPUT",
-        "status": "CORTEX_STEP_STATUS_DONE",
-        "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
-    }
+    user = _completed_input_step()
     silent = {
         "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
         "status": "CORTEX_STEP_STATUS_GENERATING",
@@ -1915,11 +1910,7 @@ def test_explicit_idle_timeout_allows_active_recovery_and_resets_error_fence_aft
     from loopx.capabilities.native_chat.antigravity_adapter import _turn_progress_snapshot
     from loopx.chat_agent import CodexChatAgentError
 
-    user = {
-        "type": "CORTEX_STEP_TYPE_USER_INPUT",
-        "status": "CORTEX_STEP_STATUS_DONE",
-        "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
-    }
+    user = _completed_input_step()
     err1 = {
         "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
         "status": "CORTEX_STEP_STATUS_DONE",
@@ -2915,3 +2906,43 @@ def test_antigravity_start_rolls_over_via_summary_when_trajectory_read_times_out
             history=[{"role": "user", "content": "prior req"}],
         )
     assert small_err.value.error_code == "resume_failed"
+
+
+def test_consume_creation_request_shares_single_effect_runtime_request_scope(tmp_path) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    class _StubTurn(ManagedSessionTurn):
+        def __init__(self) -> None:
+            self.controller = SimpleNamespace(
+                _session_adapter_lock=lambda _sid: contextmanager(lambda: (yield))()
+            )
+            self.store = SimpleNamespace(turn_for_client=lambda _sid, _cid: None)
+
+        def _request(self, _sid, _aid, _oid, _tid):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            return {"actor": {"workspace_path": str(tmp_path), "goal_id": "g1", "agent_id": "a1"}}
+
+        def admit(self, _request, **_kwargs):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            return {"admitted": True}
+
+        def _validation_source(self, _request, _todo_id):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            return {}
+
+        def _creation_allowance(self, _request):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            return False
+
+    creation = {"session_id": "s1", "agent_id": "a1", "operation_id": "op1", "todo_id": "t1"}
+    assert _StubTurn().consume_creation_request(creation) is True
+    assert len(revisions) == 4
+    assert revisions[0] is not None and len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -101,6 +101,33 @@ function comparisonKey(node: string, metric: ExploreMeasurement): string {
     metric.comparison_scope, metric.input_revision, metric.evaluation_ref]);
 }
 
+/** Read only measurements attributable to the executed candidate and its recorded result. */
+export function executedCandidateMeasurements(attachment: JsonObject) {
+  const execution = normalizeExploreExecutionObservation({observation: attachment.execution_observation});
+  const resultRef = execution.result_ref;
+  if (!resultRef || !Array.isArray(attachment.evidence_refs) || !attachment.evidence_refs.includes(resultRef)) return undefined;
+  const candidateRef = `sha256:${execution.candidate_sha256}`;
+  const points = normalizeExploreMeasurements(attachment.measurements, attachment.measurement_context, execution)
+    .filter(row => row.candidate_ref === candidateRef && row.evidence_ref === resultRef);
+  return {execution, resultRef, candidateRef, points};
+}
+
+/** Keep every candidate observation together with its exact measurement profile. */
+export function groupExploreMeasurements(measurements: readonly ExploreMeasurement[]) {
+  type Observation = Pick<ExploreMeasurement, "candidate_ref" | "evidence_ref" | "value">;
+  type Comparison = Omit<ExploreMeasurement, keyof Observation> & {observations: Observation[]};
+  const groups = new Map<string, Comparison>();
+  for (const measurement of measurements) {
+    const {candidate_ref, evidence_ref, value, ...profile} = measurement;
+    const key = comparisonKey("", measurement);
+    const observation = {candidate_ref, evidence_ref, value};
+    const current = groups.get(key);
+    if (current) current.observations.push(observation);
+    else groups.set(key, {...profile, observations: [observation]});
+  }
+  return [...groups.values()];
+}
+
 /** Latest means the last declared observation in the latest appended finding,
  * not execution chronology or the current/retained candidate. Within a batch,
  * previous best includes earlier declared observations; order is not inferred.

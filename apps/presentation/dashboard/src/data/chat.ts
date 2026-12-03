@@ -4,7 +4,7 @@ import {sourceReadApiUrl} from "./local-status-query";
 import type {OracleEvidence} from "./goal-acceptance-observation";
 import { HANDOFF_MODES, EXECUTION_HANDOFF_MODES, type ExecutionHandoffMode } from "../../../../../loopx/control_plane/coordination/handoff_mode_vocabulary.js";
 import { normalizeGoalDraft } from "../../../../../loopx/control_plane/collaboration/goal_draft.js";
-import { parseTurnStep, type TurnStep } from "./turn-steps.js";
+import { parseTurnStep, parseTurnStepOutcomes, type TurnStep, type TurnStepOutcome } from "./turn-steps.js";
 import { z } from "zod";
 import {normalizeExploreMeasurements} from "../../../../../loopx/control_plane/capabilities/explore_measurements.js";
 import { actionSourceBasisSchema, todoUpdateSourceBasisSchema } from "./action-source-basis.js";
@@ -665,6 +665,14 @@ export async function requestJson<T>(url: string, init?: RequestInit): Promise<T
   return parsedPayload as T;
 }
 
+const metaGoalEvidence = z.object({
+  evidence_ref: z.string(), summary: z.string().nullish(),
+  verification_result: z.object({
+    value: z.number().nullable(), planned_method_id: z.string(), executed_method_id: z.string(),
+    change_reason: z.string().optional(), result_ref: z.string(), exit_code: z.number().optional(),
+  }).optional(),
+});
+
 export async function readTodoRequest(goalId: string, todoId: string, signal: AbortSignal, sourceNamespace?: string, readSourceUrl?: string) {
   const query = new URLSearchParams({goal_id: goalId, todo_id: todoId});
   if (sourceNamespace) query.set("source_namespace", sourceNamespace);
@@ -674,10 +682,26 @@ export async function readTodoRequest(goalId: string, todoId: string, signal: Ab
     ok: z.literal(true), goal_id: z.string(), todo_id: z.string(), text: z.string(),
     status: z.string(), archive_state: z.string(), updated_at: z.string().nullable(),
     evidence: z.string().nullable().optional(), note: z.string().nullable().optional(),
+    stride_meta_goal: z.union([z.object({unavailable: z.literal(true)}), z.object({
+      decision_ref: z.string(), agent_id: z.string(), action: z.string(),
+      evidence_unavailable: z.literal(true).optional(),
+      meta_goal: z.object({todo_id: z.string(), objective: z.string(), resolution_criterion: z.string(),
+        measurement_basis: z.object({
+          authoritative: z.object({unit: z.string(), higher_is_better: z.boolean()}),
+          verification: z.object({threshold: z.number()}).optional(),
+        }).optional(),
+        resolution: z.string().optional(), previous_decision_ref: z.string().optional()}),
+      next_probe: z.object({scope: z.string(), prediction: z.string(), adoption_criterion: z.string(),
+        cost_bound: z.string(), minimum_evidence: z.string()}),
+      evidence: z.array(metaGoalEvidence), subsequent_evidence: z.array(metaGoalEvidence).optional(),
+      latest_verification: metaGoalEvidence.optional(),
+    })]).optional(),
     review_basis: todoUpdateSourceBasisSchema.optional(),
     source_access: z.object({namespace: z.string()}).optional(),
   }).parse(await requestJson<unknown>(url, {signal}));
   if (result.goal_id !== goalId || result.todo_id !== todoId) throw new Error("Task source changed");
+  if (result.stride_meta_goal && "meta_goal" in result.stride_meta_goal &&
+      result.stride_meta_goal.meta_goal.todo_id !== todoId) throw new Error("Meta-goal source changed");
   if (expectedNamespace && result.source_access?.namespace !== expectedNamespace) throw new Error("Task source changed");
   return result;
 }
@@ -831,6 +855,8 @@ export function discoverAgentModelOptions(agentId: string, signal?: AbortSignal,
 }
 
 export type ChatStreamEvent = {
+  step_outcomes?: TurnStepOutcome[];
+  replay_after?: string;
   event_id: string;
   sequence: number;
   kind: string;
@@ -1586,6 +1612,8 @@ function parseSseBlock(block: string): ChatStreamEvent | null {
     const parsed = JSON.parse(data) as Partial<ChatStreamEvent>;
     if (!parsed.kind || !parsed.payload || typeof parsed.payload !== "object") return null;
     return {
+      ...(Array.isArray(parsed.step_outcomes) ? {step_outcomes: parseTurnStepOutcomes(parsed.step_outcomes)} : {}),
+      ...(typeof parsed.replay_after === "string" ? {replay_after: parsed.replay_after} : {}),
       event_id: String(parsed.event_id ?? ""),
       sequence: Number(parsed.sequence ?? 0),
       kind: String(parsed.kind),
@@ -1619,6 +1647,18 @@ function waitForRetry(ms: number, signal?: AbortSignal) {
   });
 }
 
+function isTerminalChatEvent(kind: string) {
+  return kind === "turn.completed" || kind === "turn.interrupted" || kind === "turn.failed";
+}
+
+function deliveredEvent(id: string, cursor: string): boolean {
+  if (!id || !cursor) return false;
+  if (id === cursor) return true;
+  // Core cursors are decimal journal sequences. Older opaque IDs support exact replay suppression.
+  return /^[1-9]\d*$/.test(id) && /^[1-9]\d*$/.test(cursor)
+    && (id.length < cursor.length || (id.length === cursor.length && id < cursor));
+}
+
 export async function streamChatTurn(
   eventsUrl: string,
   onEvent: (event: ChatStreamEvent) => void,
@@ -1637,7 +1677,11 @@ export async function streamChatTurn(
     signal?.throwIfAborted();
     const origin = typeof window === "undefined" ? "http://127.0.0.1" : window.location.origin;
     const url = new URL(chatApiUrl(eventsUrl), origin);
-    if (cursor) url.searchParams.set("after", cursor);
+    const requestedCursor = cursor;
+    if (requestedCursor) {
+      url.searchParams.set("after", requestedCursor);
+      url.searchParams.set("recover", "terminal");
+    }
     const attempt = new AbortController();
     const abortAttempt = () => attempt.abort();
     signal?.addEventListener("abort", abortAttempt, { once: true });
@@ -1673,10 +1717,20 @@ export async function streamChatTurn(
           buffer = buffer.slice(boundary + 2);
           const event = parseSseBlock(block);
           if (event) {
-            if (event.event_id) cursor = event.event_id;
-            onEvent(event);
-            signal?.throwIfAborted();
-            terminal = ["turn.completed", "turn.interrupted", "turn.failed"].includes(event.kind);
+            const endsTurn = isTerminalChatEvent(event.kind);
+            const accept = event.replay_after === undefined
+              ? !deliveredEvent(event.event_id, cursor)
+              : endsTurn && requestedCursor !== "" && event.replay_after === cursor;
+            if (accept) {
+              onEvent(event);
+              signal?.throwIfAborted();
+              if (event.event_id) cursor = event.event_id;
+              if (endsTurn) {
+                terminal = true;
+                void reader.cancel().catch(() => {});
+                break;
+              }
+            }
           }
           boundary = buffer.indexOf("\n\n");
         }
@@ -1989,17 +2043,18 @@ export function sendLoopXMessage(sessionId: string, message: string, deliveryMod
   });
 }
 
+type TurnStreamOptions = {
+  onDelta?: (text: string) => void;
+  onActivity?: (label: string, step: TurnStep | null) => void;
+  onStepOutcomes?: (outcomes: readonly TurnStepOutcome[]) => void;
+  onPhase?: (phase: string, turnId: string) => void;
+  signal?: AbortSignal;
+};
+
 export async function sendChatTurnStreaming(
   sessionId: string,
   message: string,
-  options: {
-    attachments?: ChatImageAttachmentInput[];
-    clientTurnId?: string;
-    onDelta?: (text: string) => void;
-    onActivity?: (label: string, step: TurnStep | null) => void;
-    onPhase?: (phase: string, turnId: string) => void;
-    signal?: AbortSignal;
-  } = {},
+  options: TurnStreamOptions & { attachments?: ChatImageAttachmentInput[]; clientTurnId?: string } = {},
 ) {
   const clientTurnId = options.clientTurnId ?? crypto.randomUUID();
   const accepted = await acceptChatTurn(
@@ -2022,12 +2077,7 @@ async function receiveChatTurnStreaming(
   sessionId: string,
   turnId: string,
   eventsUrl: string,
-  options: {
-    onDelta?: (text: string) => void;
-    onActivity?: (label: string, step: TurnStep | null) => void;
-    onPhase?: (phase: string, turnId: string) => void;
-    signal?: AbortSignal;
-  } = {},
+  options: TurnStreamOptions = {},
 ) {
   let finalResponse: unknown = null;
   let steeredIntoTurnId: string | undefined;
@@ -2040,6 +2090,9 @@ async function receiveChatTurnStreaming(
       eventsUrl,
       (event) => {
         options.onPhase?.(event.kind, turnId);
+        if (event.step_outcomes?.length && isTerminalChatEvent(event.kind)) {
+          options.onStepOutcomes?.(event.step_outcomes);
+        }
         if (event.kind === "answer.delta" || event.kind === "assistant.delta") {
           options.onDelta?.(String(event.payload.text ?? ""));
         }
@@ -2111,12 +2164,7 @@ export async function readCompletedChatTurn(sessionId: string, turnId: string, s
 export async function resumeChatTurnStreaming(
   sessionId: string,
   turnId: string,
-  options: {
-    onDelta?: (text: string) => void;
-    onActivity?: (label: string, step: TurnStep | null) => void;
-    onPhase?: (phase: string, turnId: string) => void;
-    signal?: AbortSignal;
-  } = {},
+  options: TurnStreamOptions = {},
 ) {
   return receiveChatTurnStreaming(
     sessionId,

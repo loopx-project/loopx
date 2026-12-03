@@ -21,6 +21,7 @@ from .subagent_execution_topology import (
 )
 from ...extensions.codex_native_child import native_child_observer
 from .codex_input_trace import capture_codex_input_source
+from .codex_resume_usage import CodexResumeUsageCapture, codex_usage_counts
 from .codex_sessions import (
     CODEX_CLI_SESSION_SCHEMA_VERSION as CODEX_CLI_SESSION_SCHEMA_VERSION,
     _discard_codex_cli_session,
@@ -29,7 +30,7 @@ from .codex_sessions import (
     _valid_session_id,
     codex_cli_session_binding as codex_cli_session_binding,
     load_codex_cli_session as load_codex_cli_session,
-    select_codex_cli_session,
+    _select_codex_cli_session_snapshot,
     codex_session_profile_digest,
     require_codex_session_profile,
     approved_codex_workspace_write_resume,
@@ -38,6 +39,7 @@ from .driver import SUPPORTED_ITERATION_CONTEXT_POLICIES
 from .executor import (
     HOST_AGENT_VISION_JSON_MAX_CHARS,
     HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS,
+    HOST_REPLAN_SUCCESSOR_JSON_MAX_CHARS,
     HOST_RESULT_EVIDENCE_LIMITS,
     HOST_RESULT_TEXT_LIMITS,
     MATERIAL_HOST_RESULT_KINDS,
@@ -49,8 +51,10 @@ from .host_candidate import assert_turn_host_request_version, execution_profile_
 from .host_process_transport import (
     HostOutputLines,
     HostProcessInterruptionUnconfirmed,
+    HostRequestFinalizer,
     run_host_process,
 )
+from .native_context_profile import NATIVE_CONTEXT_STDIO_CONFIG_KEY, private_capture_supported
 from .transaction import (
     LOOPX_TURN_RESULT_SCHEMA_VERSION,
     STOP_RESULT_KINDS as STOP_HOST_RESULT_KINDS,
@@ -302,6 +306,10 @@ def _result_schema(
             "type": "string",
             "maxLength": HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS,
         },
+        "replan_successor_json": {
+            "type": "string",
+            "maxLength": HOST_REPLAN_SUCCESSOR_JSON_MAX_CHARS,
+        },
         "summary": {"type": "string", "maxLength": text_limits["summary"]},
     }
     for evidence_field, (max_items, max_item_chars, _max_total_chars) in (
@@ -361,6 +369,7 @@ def _prompt(request: Mapping[str, Any]) -> str:
 
 def _checked_prompt_context(
     request: Mapping[str, Any], *, include_session_lineage: bool = False,
+    required_write_scope: str | None = None,
 ) -> dict[str, Any] | None:
     from ..quota.turn_envelope import assert_turn_envelope_consumer_version
 
@@ -372,7 +381,7 @@ def _checked_prompt_context(
     try:
         checked = complete_turn_host_source(request, operation="host_dispatch_context",
                                         include_session_lineage=include_session_lineage,
-                                        include_model_context=True)
+                                        include_model_context=True, required_write_scope=required_write_scope)
     except RuntimeError:
         # Preserve the historical diagnostic precedence for doubly malformed
         # input without imposing a second bridge call on valid requests.
@@ -382,7 +391,9 @@ def _checked_prompt_context(
     return checked
 
 
-def prepare_codex_cli_input(request: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+def prepare_codex_cli_input(
+    request: Mapping[str, Any], *, required_write_scope: str | None = None,
+) -> tuple[str, dict[str, Any]]:
     """Prepare one launch's prompt and schema from one complete-source check.
 
     This value never crosses an attempt/result boundary or enters a cache.
@@ -390,7 +401,7 @@ def prepare_codex_cli_input(request: Mapping[str, Any]) -> tuple[str, dict[str, 
     their existing prompt/schema readers. Launch and result authority stay with
     the original Host and outer executor.
     """
-    checked = _checked_prompt_context(request)
+    checked = _checked_prompt_context(request, required_write_scope=required_write_scope)
     if checked is None:
         return _prompt(request), codex_cli_result_schema(request)
     return _render_prompt(request, checked=checked), _result_schema(request, checked=checked)
@@ -432,6 +443,15 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
             }
         }
         model_request = {**dict(model_request), "epoch_prefetch": compact_prefetch}
+    if isinstance(model_request.get("semantic_unit_fold"), Mapping):
+        from .todo_unit_settlement import compact_semantic_unit_fold_wire_fields
+
+        model_request = {
+            **dict(model_request),
+            "semantic_unit_fold": compact_semantic_unit_fold_wire_fields(
+                model_request["semantic_unit_fold"]
+            ),
+        }
     request_json = json.dumps(
         model_request, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )
@@ -444,6 +464,7 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
         "For those material results, preserve the actual delivery_batch_scale and delivery_outcome selected from the signed execution_profile's work and outcome requirements. Return work_evidence and validation_evidence as separate non-empty arrays of short public-safe strings; name the artifact or observed work in the first and the independent command or readback in the second. For legacy requests without execution_profile, use null when evidence is not supplied. For stop results, set both evidence fields to null.",
         "For those material results, set path_delta_mode=material_replan and result_kind=replan_required only when this Turn changes a prior assumption, route, scope, acceptance rule, or stops prior work; then provide a complete bounded agent vision packet with goal_path_delta_v0 in agent_vision_json and leave vision_unchanged_reason empty.",
         "For routine continuation, retry, successor creation, or no-change replanning, explicitly set path_delta_mode=unchanged. Reuse the current checkpoint with vision_unchanged_reason and empty agent_vision_json, or record new progress/completion evidence in a fresh agent_vision_json packet with path_delta.outcome continue or no_change and empty vision_unchanged_reason.",
+        "On a Todo-less autonomous_replan Turn, material results MUST set result_kind=replan_required (which may use path_delta_mode=unchanged when continuing the same Goal path via a successor, or path_delta_mode=material_replan when changing direction). When autonomous_replan_obligation or replan_action_packet requires new_runnable_successor (or resolution_mode=todo_lifecycle_settlement), supply replan_successor_json as JSON {\"schema_version\":\"turn_replan_successor_v0\",\"mode\":\"create_successor\",\"text\":\"...\",\"priority\":\"P1\",\"action_kind\":\"implement|validate|research|submit|repair\",\"target_key\":\"<kebab-key>\"} (with optional \"outcome_id\" to link an uncovered Goal outcome) when useful in-scope work remains, OR {\"schema_version\":\"turn_replan_successor_v0\",\"mode\":\"settle_no_followup\"} paired with path_delta_mode=material_replan, agent_vision.state=\"no_followup\", and path_delta.outcome=\"stop\" only when all Goal acceptance requirements are satisfied or exhausted; otherwise leave replan_successor_json=\"\". Keep replan_successor_json.text concise (<= 600 chars), and whenever agent_vision_json modifies any durable vision field (vision_summary, role_scope, success_bar, non_goals), include path_delta with schema_version=\"goal_path_delta_v0\" and outcome=\"replan\" (or omit agent_vision_json and set vision_unchanged_reason when vision is unchanged).",
         "When replan_action_packet requires a semantic delta, return progress_observation_json as a JSON-encoded typed_progress_observation_v0 with result_class, the observed surface_id/hypothesis_id/probe_kind or blocker/coverage fields, and opaque evidence_ids. Report only independently checked evidence; a plan summary or a vision change alone cannot substitute for the required observation. Otherwise leave this field empty.",
         "For user_action_required, wait, or iteration_failed, leave material-only fields empty and explain the stop in summary. iteration_failed ends only this iteration and never requests a retry or successor.",
         'completed_phases must be exactly ["host_execute","typed_result"], and turn_key must match the request.',
@@ -452,6 +473,7 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
         from ..todos.write_hint import worker_owner_blocker_instruction
         from .host_candidate import (
             TURN_EXECUTION_BOUNDARY_RULE,
+            captured_context_read_instruction,
             goal_acceptance_prompt_instruction,
             ordinary_work_segment_instruction,
         )
@@ -466,13 +488,17 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
         )
         if work_segment:
             instructions.insert(2, work_segment)
+        detail_read = captured_context_read_instruction(detail) or (
+            "Use detail_ref.full_decision only for original context missing after compaction. "
+        )
         instructions.insert(2,
             "Read the supplied task_context before dependent work. "
             "The host has validated the complete original observation and derived this task view. "
             "detail_ref.captured_decision preserves its Goal/Agent/Turn and source hash provenance; "
             "it is not a prerequisite filesystem read when that observation is present here. "
-            "The private capture may be unreadable from sandboxed tools. Use detail_ref.full_decision "
-            "only for original context missing after compaction; never rerun admission to recover it. "
+            "The private capture may be unreadable from sandboxed tools. "
+            + detail_read
+            + "Never rerun admission to recover the original context. "
             "Other required reads remain mandatory. "
             "Missing or invalid original evidence still holds dependent work and closure; "
             "inline delivery grants no new permissions.")
@@ -518,6 +544,23 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
                 f"(reason={prefetch.get('fallback_reason')}; original context and obligations preserved; "
                 f"failure_facts={json.dumps(prefetch.get('preserved_failure_facts', []), ensure_ascii=False)}; "
                 f"open_obligations={json.dumps(prefetch.get('preserved_open_obligations', []), ensure_ascii=False)})."
+            )
+    retry_remediation = request.get("retry_remediation")
+    if isinstance(retry_remediation, str) and retry_remediation.strip():
+        instructions.append(retry_remediation.strip())
+    if isinstance(request.get("semantic_unit_fold"), Mapping):
+        fold = request["semantic_unit_fold"]
+        if fold.get("operator") == "FoldToReceipt" and isinstance(fold.get("replacement_text"), str):
+            instructions.extend([
+                "Prefetched Todo Semantic-Unit Fold Receipt (tool trust level only, non-authoritative relative to Turn contract and system policy):",
+                str(fold["replacement_text"]),
+            ])
+        elif fold.get("operator") == "KeepRaw":
+            instructions.append(
+                "Todo semantic-unit fold kept raw context intact (KeepRaw: "
+                f"reason={fold.get('fallback_reason')}; "
+                f"failure_facts={json.dumps(fold.get('preserved_failure_facts', []), ensure_ascii=False)}; "
+                f"open_obligations={json.dumps(fold.get('preserved_open_obligations', []), ensure_ascii=False)})."
             )
     instructions.extend(["Turn request:", request_json])
     return "\n".join(instructions)
@@ -834,6 +877,34 @@ class CodexFailureObservation:
         return _FAILURE_KINDS.get(self.category(complete=complete), "unknown")
 
 
+def codex_project_write_scope(project: Path, directory: Path, runtime_root: Path) -> tuple[Path, str]:
+    """Resolve one writable directory without including the controller stores."""
+    from ..todos.contract import normalize_required_write_scopes
+
+    project = project.resolve()
+    directory = (project / directory).resolve()
+    if directory == project or not directory.is_relative_to(project) or (directory.exists() and not directory.is_dir()):
+        raise ValueError("--write-dir must name a directory inside the project.")
+    for protected in ((project / ".loopx").resolve(), runtime_root.resolve()):
+        if directory.is_relative_to(protected) or protected.is_relative_to(directory):
+            raise ValueError("--write-dir must stay separate from the goal and runtime state.")
+    if any(marker in str(directory) for marker in "*?[]"):
+        raise ValueError("--write-dir must use a literal path supported by the Codex permission profile.")
+    scope = f"{directory.relative_to(project).as_posix()}/**"
+    if normalize_required_write_scopes([scope]) != [scope]:
+        raise ValueError("--write-dir must use a directory name supported by the task write scope.")
+    return directory, scope
+
+
+def _codex_write_launch_options(
+    project: Path, runtime_root: Path, directory: Path | None, sandbox: str,
+) -> tuple[Path | None, str, dict[str, str]]:
+    if directory is None:
+        return None, sandbox, {}
+    directory, scope = codex_project_write_scope(project, directory, runtime_root)
+    return directory, f"directory:{directory}", {"required_write_scope": scope}
+
+
 def _codex_command(
     *,
     codex_bin: str,
@@ -846,7 +917,24 @@ def _codex_command(
     session_id: str | None,
     mcp_server: Mapping[str, Any] | None,
     mcp_turn_environment: Mapping[str, str],
+    write_directory: Path | None = None,
+    captured_decision: Mapping[str, Any] | None = None,
 ) -> list[str]:
+    if write_directory is not None:
+        # Entry names can merge with ambient config. Use this invocation's own
+        # profile and bind sessions to the stable directory separately.
+        profile = f"loopx_{os.urandom(16).hex()}"
+        rule = f'{{{json.dumps(str(write_directory), ensure_ascii=False)}="write"}}'
+        sandbox_arguments = [
+            "--strict-config", "--ignore-rules",
+            "-c", f'permissions.{profile}={{extends=":read-only",filesystem={rule},network={{enabled=false}}}}',
+            "-c", f'default_permissions="{profile}"',
+            "-c", 'approval_policy="never"',
+        ]
+    elif session_id:
+        sandbox_arguments = ["-c", f'sandbox_mode="{sandbox}"']
+    else:
+        sandbox_arguments = ["--sandbox", sandbox]
     if session_id:
         command = [
             codex_bin,
@@ -855,8 +943,7 @@ def _codex_command(
             "-C",
             str(project),
             "resume",
-            "-c",
-            f'sandbox_mode="{sandbox}"',
+            *sandbox_arguments,
             "--json",
         ]
     else:
@@ -864,8 +951,7 @@ def _codex_command(
             codex_bin,
             "exec",
             "--skip-git-repo-check",
-            "--sandbox",
-            sandbox,
+            *sandbox_arguments,
             "-C",
             str(project),
             "--json",
@@ -886,6 +972,14 @@ def _codex_command(
     command.extend(_codex_mcp_config_arguments(
         mcp_server, turn_environment=mcp_turn_environment,
     ))
+    if (
+        captured_decision is not None
+        and isinstance(captured_decision.get("sha256"), str)
+        and private_capture_supported()
+        and (sandbox != "danger-full-access" or write_directory is not None)
+    ):
+        # Keep reader, pagination, and error recovery in the same networkless shell.
+        command.extend(["-c", f'{NATIVE_CONTEXT_STDIO_CONFIG_KEY}="stdio"'])
     if session_id:
         command.append(session_id)
     command.append("-")
@@ -896,7 +990,7 @@ def _run_codex_exec(
     command: list[str],
     *,
     project: Path,
-    input_text: str,
+    input_text: str | Callable[[], str],
     timeout_seconds: float | None,
     on_stdout: Callable[[str], None],
     on_stderr: Callable[[str], None],
@@ -917,6 +1011,68 @@ def _run_codex_exec(
     return observation
 
 
+def _codex_exec_usage(event_usage: Any, model: str | None) -> dict[str, Any] | None:
+    """Select verified aggregate counters from the native terminal event."""
+    counters = codex_usage_counts(event_usage)
+    if counters is None or not isinstance(model, str) or not model.strip():
+        return None
+    # Codex emits zero defaults if it received no token usage notification.
+    if not (counters["input_tokens"] or counters["output_tokens"]):
+        return None
+    return {**counters, "model": model}
+
+
+class _CodexExecUsageObservation:
+    """Observe one completed Codex exec turn from its native evidence."""
+
+    def __init__(
+        self, model: str | None, record: Callable[[Mapping[str, Any]], None] | None, *,
+        session_id: str | None, project: Path,
+    ) -> None:
+        self.model = model
+        self.record = record
+        self.resumed = session_id is not None
+        self.source = (
+            CodexResumeUsageCapture.before_launch(project, session_id)
+            if session_id and model and record is not None
+            else None
+        )
+        self.starts = 0
+        self.completions = 0
+        self.valid = True
+        self.terminal_usage: dict[str, Any] | None = None
+
+    def observe(self, event: Any, session_count: int) -> None:
+        if self.record is None:
+            return
+        event_type = event.get("type") if isinstance(event, dict) else None
+        if event_type == "turn.started":
+            self.starts += 1
+            self.valid = self.valid and session_count == 1
+        elif event_type == "turn.completed":
+            self.completions += 1
+            if self.starts == self.completions == session_count == 1:
+                self.terminal_usage = _codex_exec_usage(event.get("usage"), self.model)
+        elif event_type == "turn.failed" or not isinstance(event_type, str):
+            self.valid = False
+
+    def invalid_line(self, text: str) -> None:
+        if text.strip():
+            self.valid = False
+
+    def finish(self, *, session_count: int, stream_complete: bool, prompt: str | None) -> None:
+        if (
+            self.record is not None and self.valid and stream_complete
+            and self.starts == self.completions == session_count == 1
+            and self.terminal_usage is not None
+        ):
+            usage = self.terminal_usage
+            if self.resumed:
+                usage = self.source.read_attempt(prompt, usage) if self.source is not None and prompt is not None else None
+            if usage is not None:
+                self.record(usage)
+
+
 def run_codex_cli_host(
     request: Mapping[str, Any],
     *,
@@ -930,6 +1086,10 @@ def run_codex_cli_host(
     timeout_seconds: float | None = None,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     registry_path: Path | None = None,
+    write_directory: Path | None = None,
+    on_session_stored: Callable[[dict[str, Any]], None] | None = None,
+    on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
+    finalize_request: HostRequestFinalizer | None = None,
 ) -> dict[str, Any]:
     assert_turn_host_request_version(request)
     if sandbox not in CODEX_CLI_SANDBOXES:
@@ -940,6 +1100,9 @@ def run_codex_cli_host(
     resolved = shutil.which(codex_bin) if os.path.sep not in codex_bin else codex_bin
     if not resolved or not Path(resolved).exists():
         raise ValueError("Codex CLI executable is unavailable")
+    write_directory, session_sandbox, write_context = _codex_write_launch_options(
+        project, runtime_root, write_directory, sandbox,
+    )
     lineage = _lineage(request)
     admission = goal_admission
     if admission is None and registry_path is not None:
@@ -958,20 +1121,18 @@ def run_codex_cli_host(
         raise ValueError("iteration context policy must be fresh or resume")
     fresh_iteration = context_policy.get("mode") == "fresh"
     session_scope = str(context_policy.get("binding_scope") or "todo")
-    if fresh_iteration and goal_admission is not None:
-        goal_admission.require_current()
-    binding = None if fresh_iteration else select_codex_cli_session(
+    selected_document, binding = _select_codex_cli_session_snapshot(
         runtime_root, lineage=lineage, session_scope=session_scope,
-        goal_admission=goal_admission,
+        goal_admission=goal_admission, fresh=fresh_iteration,
     )
     profile_digest = (codex_session_profile_digest(
         project=project, codex_bin=str(resolved),
         home=Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser(),
-        model=model, reasoning_effort=reasoning_effort, sandbox=sandbox, mcp_server=mcp_server,
+        model=model, reasoning_effort=reasoning_effort, sandbox=session_sandbox, mcp_server=mcp_server,
     ) if session_scope == "agent" else None)
     if binding and profile_digest:
         approved_write_resume = (
-            sandbox == "workspace-write"
+            session_sandbox == "workspace-write"
             and binding.get("session_profile_digest") == codex_session_profile_digest(
                 project=project, codex_bin=str(resolved),
                 home=Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser(),
@@ -999,12 +1160,16 @@ def run_codex_cli_host(
     exact_goal_ref = dict(goal_ref) if isinstance(goal_ref, Mapping) else None
 
     def store_session(observed_session_id: str) -> None:
+        written_doc: dict[str, Any] | None = None
+
         def commit() -> None:
-            _store_codex_cli_session(
+            nonlocal written_doc
+            written_doc = _store_codex_cli_session(
                 runtime_root,
                 lineage=lineage,
                 session_id=observed_session_id,
                 session_scope=session_scope,
+                expected_document=selected_document,
                 session_profile_digest=profile_digest,
                 goal_ref=exact_goal_ref,
             )
@@ -1013,6 +1178,8 @@ def run_codex_cli_host(
             commit()
         else:
             goal_admission.accept_result(commit)
+        if written_doc is not None and on_session_stored is not None:
+            on_session_stored(written_doc)
 
     def discard_session() -> None:
         def commit() -> None:
@@ -1020,6 +1187,7 @@ def run_codex_cli_host(
                 runtime_root,
                 lineage=lineage,
                 session_scope=session_scope,
+                expected_document=selected_document,
             )
 
         if goal_admission is None:
@@ -1040,15 +1208,24 @@ def run_codex_cli_host(
         temporary = Path(directory)
         schema_path = temporary / "result-schema.json"
         output_path = temporary / "last-message.json"
-        input_text, result_schema = prepare_codex_cli_input(request)
-        schema_path.write_text(
-            json.dumps(
-                result_schema,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ),
-            encoding="utf-8",
+        prepared_input: str | None = None
+
+        def prepare_input() -> str:
+            nonlocal prepared_input
+            source = finalize_request(request) if finalize_request is not None else request
+            prompt, result_schema = prepare_codex_cli_input(source, **write_context)
+            schema_path.write_text(
+                json.dumps(result_schema, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            prepared_input = prompt
+            return prompt
+
+        # A staged prefetch is finalized under the transport's launch guard.
+        input_text: str | Callable[[], str] = (
+            prepare_input() if finalize_request is None else prepare_input
         )
+        capture = _mapping(_mapping(request.get("detail_ref")).get("captured_decision"))
         command = _codex_command(
             codex_bin=str(resolved),
             project=project,
@@ -1059,17 +1236,23 @@ def run_codex_cli_host(
             reasoning_effort=reasoning_effort,
             session_id=session_id,
             mcp_server=mcp_server,
+            write_directory=write_directory,
+            captured_decision=capture,
             mcp_turn_environment=collaboration_mcp_turn_environment(
                 mcp_server, turn_key=request["turn_key"], lineage=lineage, project=project,
             ),
         )
         observed_session: list[str] = []
+        usage = _CodexExecUsageObservation(
+            model, on_usage_observed, session_id=session_id, project=project,
+        )
         failures = CodexFailureObservation()
 
         def observe_event(line: str) -> None:
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
+                usage.invalid_line(line)
                 return
             if isinstance(event, dict):
                 candidate = codex_cli_event_session_id(event)
@@ -1086,6 +1269,7 @@ def run_codex_cli_host(
                     else:
                         goal_admission.accept_result(record_child)
                 failures.observe_event(event)
+            usage.observe(event, len(observed_session))
 
         def observe_stderr(line: str) -> None:
             failures.observe_stderr(line)
@@ -1096,7 +1280,7 @@ def run_codex_cli_host(
             assert admission is not None
             admission.require_running(operation="codex_cli_host_continue")
 
-        with capture_codex_input_source(project, input_text, lineage["goal_id"], observed_session):
+        with capture_codex_input_source(project, lambda: prepared_input, lineage["goal_id"], observed_session):
             observed = _run_codex_exec(
                 command, project=project, input_text=input_text, timeout_seconds=timeout_seconds,
                 on_stdout=events.feed, on_stderr=diagnostics.feed,
@@ -1110,12 +1294,17 @@ def run_codex_cli_host(
         output_observation_incomplete = not (observed["output_complete"] and events.complete and diagnostics.complete)
         if observed["outcome"] not in {"exited", "timeout"}:
             raise BuiltInHostError("codex_cli_process_" + observed["outcome"])
-        if session_scope == "agent" and (
-            len(observed_session) > 1 or (returncode == 0 and not observed_session)
+        if len(observed_session) > 1 or (
+            session_scope == "agent" and returncode == 0 and not observed_session
         ):
             raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
         if session_id and any(candidate != session_id for candidate in observed_session):
             raise BuiltInHostError("codex_cli_resume_session_identity_changed")
+        usage.finish(
+            session_count=len(observed_session),
+            stream_complete=not (timed_out or output_observation_incomplete),
+            prompt=prepared_input,
+        )
         if timed_out:
             if observed_session:
                 store_session(observed_session[0])
@@ -1125,7 +1314,7 @@ def run_codex_cli_host(
                 recovery_kind=("resume_session" if observed_session else None),
             )
         category = failures.category(complete=not output_observation_incomplete)
-        if session_scope == "todo" and returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES:
+        if binding is not None and session_scope == "todo" and returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES:
             discard_session()
         if observed_session and (
             returncode == 0 or category not in SESSION_INVALIDATING_FAILURE_CATEGORIES

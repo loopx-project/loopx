@@ -138,10 +138,13 @@ def compact_execution_preparation_request(
 def _default_runner(
     command: Sequence[str], *, cwd: Path, timeout: float,
 ) -> subprocess.CompletedProcess[str]:
+    from ...extensions.process_runtime import no_console_creationflags
+
     completed = subprocess.run(
         list(command), cwd=str(cwd), capture_output=True, text=False,
         timeout=timeout,
         check=False,
+        creationflags=no_console_creationflags(),
     )
     # The receipt is protocol data and must decode exactly.  Stderr is only
     # diagnostic output from the launcher; an unrelated invalid byte there
@@ -420,6 +423,7 @@ def builtin_execution_preparation_claim(
                 semantic_replan_guard_scoped=False,
                 semantic_replan_obligation_id=None,
                 prepared_lease_required=True,
+                selected_todo_at_admission=decision.get("selected_todo"),
                 goal_ref=goal_ref,
                 **({"before_bind": before_bind} if admit_start is not None else {}),
             )

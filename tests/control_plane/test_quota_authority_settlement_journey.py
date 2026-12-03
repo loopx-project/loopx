@@ -820,7 +820,7 @@ def test_first_blocked_writeback_checks_original_lease(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_original_turn_refuses_readiness_from_a_replacement_lease(hard_lease_todo_cli):
+def test_replacement_lease_requires_original_turn_guard_before_writeback(hard_lease_todo_cli):
     project, runtime, registry, run = hard_lease_todo_cli
 
     code, claim = run("todo", "claim", "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
@@ -842,18 +842,6 @@ def test_original_turn_refuses_readiness_from_a_replacement_lease(hard_lease_tod
     assert replacement_lease["lease_epoch"] > admitted["execution_preparation"]["lease_epoch"]
     before_retry = journal.read_bytes()
 
-    code, recovery = _guard(project, runtime, registry)
-    assert code == 0 and recovery["ok"], recovery
-    assert recovery["normal_delivery_allowed"] is False
-    assert recovery["interaction_contract"]["cli_channel"]["spend_allowed_now"] is False
-    debt = recovery["unsettled_host_turn_recovery"]
-    assert debt["prior_turn_instance_id"] == cli.TURN_ID
-    assert debt["repair"] == "execution_loss_closeout"
-    assert debt["execution_loss"]["original_prepared_epoch"] == admitted["execution_preparation"]["lease_epoch"]
-    assert debt["execution_loss"]["current_lease_epoch"] == replacement_lease["lease_epoch"]
-    assert "settlement_owed" not in recovery
-    assert journal.read_bytes() == before_retry
-
     code, refused = _refresh(
         project, runtime, registry,
         "--task-lease-idempotency-key", replacement_lease["idempotency_key"],
@@ -872,6 +860,30 @@ def test_original_turn_refuses_readiness_from_a_replacement_lease(hard_lease_tod
 
     assert readback.prepared_lease["prepared_lease_epoch"] == admitted["execution_preparation"]["lease_epoch"]
     assert readback.prepared_lease["prepared_lease_version"] == original_proof["expected_version"]
+
+    code, recovery = _guard(project, runtime, registry)
+    assert code == 0 and recovery["normal_delivery_allowed"] is True, recovery
+    assert recovery["interaction_contract"]["cli_channel"]["spend_allowed_now"] is False
+    receipt = recovery["heartbeat_receipt"]
+    original_receipt = admitted["heartbeat_receipt"]
+    assert receipt["status"] == "upgraded"
+    assert receipt["settlement_identity"] == original_receipt["settlement_identity"]
+    assert receipt["lease_takeover"]["original_receipt_event_id"] == original_receipt["event_id"]
+    assert receipt["lease_takeover"]["original_lease_epoch"] == admitted["execution_preparation"]["lease_epoch"]
+    assert receipt["lease_takeover"]["current_lease_epoch"] == replacement_lease["lease_epoch"]
+
+    after_retry = journal.read_bytes()
+    assert after_retry.startswith(before_retry)
+    assert len(after_retry[len(before_retry):].splitlines()) == 1
+    prepared = read_heartbeat_settlement(
+        runtime, goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID, todo_id=cli.TODO_ID,
+        turn_instance_id=cli.TURN_ID, registry_path=registry,
+    )
+    assert prepared is not None and prepared.heartbeat_receipt["event_id"] == receipt["event_id"]
+    assert prepared.prepared_lease["prepared_lease_epoch"] == replacement_lease["lease_epoch"]
+    assert prepared.prepared_lease["prepared_lease_version"] == replacement_lease["version"]
+    assert not prepared.writeback.receipts and not prepared.spend.receipts
+    assert cli._spend_run_count(runtime) == 0
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

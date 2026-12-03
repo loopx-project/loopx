@@ -74,16 +74,18 @@ def steward_followup_context(
 ) -> dict[str, object]:
     """Assemble selected-todo, monitor snapshot, open user todos, and handoff receipt dedupe context."""
     from ...control_plane.todos.list_readback import list_goal_todos
+    from .steward_commands import native_goal_source
     from .steward_monitor import FOLLOWUP_TARGET_PREFIX, steward_monitor_snapshot_path
 
     goal_id = str(actor["goal_id"])
     agent_id = str(actor["agent_id"])
+    registry_path, runtime_root = native_goal_source(host.controller, goal_id)
     todo_id = as_mapping(authority.get("_work_identity")).get("todo_id") or request.get("todo_id")
     agent_todos = as_dict_list(
         as_mapping(
             list_goal_todos(
-                registry_path=cast(Path, host.controller.registry_path),
-                runtime_root_arg=str(host.controller.coordination_runtime_root),
+                registry_path=registry_path,
+                runtime_root_arg=str(runtime_root),
                 goal_id=goal_id,
                 agent_id=agent_id,
                 role="agent",
@@ -144,7 +146,7 @@ def governance_replan_context(
     from ...cli_commands.quota_native_context import read_replan_view
     from ...control_plane.goals.goal_frontier.semantic_history import latest_agent_vision_from_status_payload
     from ...control_plane.todos.list_readback import list_goal_todos
-    from .steward_commands import NativeStewardCommandError, native_command
+    from .steward_commands import NativeStewardCommandError, native_command, native_goal_source
 
     model_input = as_optional_dict(authority.get("_model_input"))
     detail_ref = as_optional_dict(model_input.get("detail_ref")) if model_input is not None else None
@@ -188,6 +190,7 @@ def governance_replan_context(
                 "triggers": review_view.get("triggers"),
                 "recent_evidence": recent_evidence,
                 "decision_followthrough": review_view.get("decision_followthrough"),
+                **({"todo_meta_goals": review_view["todo_meta_goals"]} if "todo_meta_goals" in review_view else {}),
             }
         writeback_view = _read_stage(packet.get("writeback"))
         if writeback_view is not None:
@@ -213,11 +216,12 @@ def governance_replan_context(
     except (NativeStewardCommandError, OSError, ValueError, KeyError, TypeError, RuntimeError):
         pass
     try:
+        registry_path, runtime_root = native_goal_source(host.controller, goal_id)
         agent_todos = as_dict_list(
             as_mapping(
                 list_goal_todos(
-                    registry_path=cast(Path, host.controller.registry_path),
-                    runtime_root_arg=str(host.controller.coordination_runtime_root),
+                    registry_path=registry_path,
+                    runtime_root_arg=str(runtime_root),
                     goal_id=goal_id,
                     role="agent",
                 )
@@ -468,6 +472,7 @@ def finalize_steward_execution_response(
     result: dict[str, object],
     reports: ExecutionReportServiceProtocol | None,
     report_owner_key: str | None,
+    runtime_root: Path,
     local_session: bool,
     steward_advancement: bool,
     steward_actions_state: Mapping[str, object],
@@ -483,7 +488,7 @@ def finalize_steward_execution_response(
         subscription, window = reports.current_window(report_owner_key)
         if not subscription or not window or window.get("window_id") != request.get("report_window_id"):
             raise ValueError("report publication was cancelled after native settlement")
-        folder = attempt_directory(host.controller.coordination_runtime_root, window)
+        folder = attempt_directory(runtime_root, window)
         generation = as_mapping(validate_private_generation(folder))
         delivered = reports.publish(session_id, window) if local_session else False
         if local_session and not delivered:

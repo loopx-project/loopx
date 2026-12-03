@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from pathlib import Path
 
 import pytest
@@ -209,15 +211,8 @@ def test_managed_chat_home_precedes_generic_codex_home(
     assert preview["config_path"] == str(managed / "config.toml")
 
 
-def test_goal_apply_and_host_alignment_share_one_preview_locked_receipt(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import json
-
-    registry = tmp_path / "project" / ".loopx" / "registry.json"
-    registry.parent.mkdir(parents=True)
-    registry.write_text(
+def _write_capacity_registry(registry, tmp_path):
+    return registry.write_text(
         json.dumps(
             {
                 "schema_version": 1,
@@ -238,6 +233,16 @@ def test_goal_apply_and_host_alignment_share_one_preview_locked_receipt(
         ),
         encoding="utf-8",
     )
+
+
+def test_goal_apply_and_host_alignment_share_one_preview_locked_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+
+    registry = tmp_path / "project" / ".loopx" / "registry.json"
+    registry.parent.mkdir(parents=True)
+    _write_capacity_registry(registry, tmp_path)
     codex_home = tmp_path / "codex-home"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     options = {
@@ -291,32 +296,11 @@ def test_goal_apply_releases_projection_lock_before_host_alignment(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import json
 
     registry = tmp_path / "project" / ".loopx" / "registry.json"
     registry.parent.mkdir(parents=True)
     runtime = tmp_path / "shared-runtime"
-    registry.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "common_runtime_root": str(tmp_path / "source-runtime"),
-                "goals": [
-                    {
-                        "id": "capacity-goal",
-                        "repo": str(tmp_path / "project"),
-                        "status": "active",
-                        "spawn_policy": {
-                            "allowed": False,
-                            "max_children": 0,
-                            "mode": "default",
-                        },
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    _write_capacity_registry(registry, tmp_path)
     codex_home = tmp_path / "codex-home"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
@@ -357,30 +341,9 @@ def test_host_failure_after_goal_write_returns_truthful_partial_receipt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import json
     registry = tmp_path / "project" / ".loopx" / "registry.json"
     registry.parent.mkdir(parents=True)
-    registry.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "common_runtime_root": str(tmp_path / "source-runtime"),
-                "goals": [
-                    {
-                        "id": "capacity-goal",
-                        "repo": str(tmp_path / "project"),
-                        "status": "active",
-                        "spawn_policy": {
-                            "allowed": False,
-                            "max_children": 0,
-                            "mode": "default",
-                        },
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    _write_capacity_registry(registry, tmp_path)
     codex_home = tmp_path / "codex-home"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
 

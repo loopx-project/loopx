@@ -329,13 +329,18 @@ def handle_registry_lifecycle_command(
                 allow_route_replacement=bool(args.replace_state),
             )
         except Exception as exc:
-            registry = load_registry(registry_path)
-            runtime_root = resolve_runtime_root(registry, args.runtime_root)
+            # The failure may come from the registry or the default route itself
+            # (malformed registry, both default roots holding state): report it
+            # instead of failing again while building the error payload.
+            try:
+                runtime_root: Path | None = resolve_runtime_root(load_registry(registry_path), args.runtime_root)
+            except (OSError, ValueError):
+                runtime_root = None
             payload = {
                 "ok": False,
                 "registry": str(registry_path),
-                "runtime_root": str(runtime_root),
-                "global_registry": str(global_registry_path(runtime_root)),
+                "runtime_root": str(runtime_root) if runtime_root is not None else None,
+                "global_registry": str(global_registry_path(runtime_root)) if runtime_root is not None else None,
                 "dry_run": bool(args.dry_run),
                 "error": str(exc),
                 **({"error_code": exc.code, **getattr(exc, "payload", {})} if isinstance(getattr(exc, "code", None), str) else {}),
@@ -344,6 +349,7 @@ def handle_registry_lifecycle_command(
         return 0 if payload.get("ok") else 1
 
     if args.command == "migrate-state":
+        target_runtime_root: Path | None = None
         try:
             target_runtime_root = (
                 Path(args.target_runtime_root).expanduser()
@@ -398,7 +404,11 @@ def handle_registry_lifecycle_command(
                 "legacy_registry": args.legacy_registry,
                 "target_registry": str(registry_path),
                 "legacy_runtime_root": args.legacy_runtime_root,
-                "target_runtime_root": args.target_runtime_root or args.runtime_root or str(select_default_runtime_root()),
+                "target_runtime_root": (
+                    str(target_runtime_root)
+                    if target_runtime_root is not None
+                    else (args.target_runtime_root or args.runtime_root)
+                ),
                 "selected_goal_ids": args.goal_id or ([] if not getattr(args, "all_goals", False) else ["<all-goals>"]),
                 "error": str(exc),
                 **({"error_code": exc.code, **getattr(exc, "payload", {})} if isinstance(getattr(exc, "code", None), str) else {}),

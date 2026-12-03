@@ -93,7 +93,9 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
   const route = requireStringArray(params.route, "route");
   const gate = requireJsonObject(params.harness_gate, "harness_gate");
   const graph = params.graph_enabled === true;
-  const harness = gate.enabled === true;
+  const harnessConfigured = gate.enabled === true;
+  const researchReady = params.research_workflows_ready !== false;
+  const harness = harnessConfigured && researchReady;
   const yardstickEnabled = graph && params.yardstick_enabled === true;
   const evaluation = yardstickEnabled ? yardstick : undefined;
   if (yardstickEnabled && !evaluation) {
@@ -101,7 +103,7 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
   }
   let todoId: string | null = null;
   let focusedRefs = new Set<string>();
-  if ((graph || harness) && params.todo_id != null) {
+  if ((graph || harnessConfigured) && params.todo_id != null) {
     todoId = requireNonEmptyString(params.todo_id, "Explore task scope");
     const todo = requireJsonObject(params.focus_todo, "Explore task scope requires a current canonical Todo");
     if (!PLANNING_TODO_ID.test(todoId) || todo.todo_id !== todoId || todo.role !== "agent"
@@ -292,7 +294,7 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
       counts: projection.counts ?? {},
       ...(evaluation ? {
         work_yardstick_capture: {optional: true, field: "work_yardstick_decision", schema_version: evaluation.WORK_YARDSTICK_DECISION_SCHEMA,
-          guidance: "Before a proxy would discard a viable candidate or redirect work, check agreement with the accepted outcome in this scope. When agreement is unknown or the signals disagree, use one bounded accepted-outcome comparison if available within the existing constraints. At a meaningful target, yardstick or method change, optionally record that decision and its counterevidence in the same Todo's Explore result. Cite its prior_finding_id (null initially); omit the attachment when the decision is unchanged. Read the task-scoped Explore context for the template and omitted decisions." + (todoId === null ? "" : " " + exploreInTurnFeedbackGuidance()),
+          guidance: "Before a proxy would discard a viable candidate or redirect work, check agreement with the accepted outcome in this scope. When agreement is unknown or the signals disagree, use one bounded accepted-outcome comparison if available within the existing constraints. At a meaningful target, yardstick or method change, optionally record that decision and its counterevidence in the same Todo's Explore result. Cite its prior_finding_id (null initially); omit the attachment when the decision is unchanged. For a measured Todo question, use its question_ref or shared acceptance_ref as target.acceptance_ref. Cite that ref and the executed candidate's result in the settled verification. Read the task-scoped Explore context for the template and omitted decisions." + (todoId === null ? "" : " " + exploreInTurnFeedbackGuidance()),
           template: {schema_version: evaluation.WORK_YARDSTICK_DECISION_SCHEMA,
             target: {summary: "", scope: "", acceptance_ref: ""},
             authoritative: {metric: "", unit: "", higher_is_better: true, comparison_scope: "", input_revision: "", evaluation_ref: ""},
@@ -310,6 +312,9 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
             : undefined;
           return {source_finding_id: cue.source_finding_id, node_id: cue.node_id,
             todo_id: (cue.binding as JsonObject).todo_id, target: (cue.target as JsonObject).summary,
+            ...((cue.binding as JsonObject).todo_id === params.preferred_yardstick_todo_id ? {
+              acceptance_ref: (cue.target as JsonObject).acceptance_ref, authoritative: cue.authoritative,
+              method_id: (cue.next_action as JsonObject).method_id} : {}),
             cue: (cue.next_action as JsonObject).reason, counterevidence_refs: cue.counterevidence_refs,
             ...(comparison ? {comparison_cue: comparison.guidance,
               comparison_candidate_ref: goalPair?.preferred_candidate_ref,
@@ -345,7 +350,7 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
         node_command_template: resultRead("--result-node", "<node-id>", "--result-limit", "10"),
       },
       omitted_nodes: Math.max(0, nodes.length - 3),
-      summary_command: command("summary"),
+      ...(researchReady ? {summary_command: command("summary")} : {}),
       ...resultWritebackFields(writeback),
       ...(measurementFeedback.length ? {
         measurement_feedback: visibleMeasurements,
@@ -358,10 +363,15 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
         },
         measurement_guidance: "Compare only matching metric, unit, direction, comparison_scope, input_revision and evaluation_ref. Positive improvement means the latest recorded result beat its prior best; negative means a regression. A singleton group's null improvement is not zero gain: check whether candidate revisions or individual receipts were put in input_revision/evaluation_ref instead of candidate_ref/evidence_ref. Correct a recorded finding only with verified provenance; never merge unknown or changed conditions. Use the candidate/evidence references to investigate or return to a better candidate before repeating work. Latest recorded is not current or retained; best is not acceptance, a causal effect or authorization. Unknown values are not zero. Follow measurement_feedback_page.next_command for omitted groups, or filter by node; existing result limit/offset/revision options apply and changed evidence requires restarting the read.",
       } : {}),
-      record_node_template: command("node", "--title", "<hypothesis or experiment>", "--status", "exploring"),
-      record_finding_template: command("finding", "--node", "<node-id>", "--title", "<evidence-backed result>", "--status", "<tentative|confirmed|refuted>"),
+      ...(researchReady ? {
+        record_node_template: command("node", "--title", "<hypothesis or experiment>", "--status", "exploring"),
+        record_finding_template: command("finding", "--node", "<node-id>", "--title", "<evidence-backed result>", "--status", "<tentative|confirmed|refuted>"),
+      } : {}),
       guidance: (todoId === null ? "" : "To cite this task-scoped page, retain todo_id with revision/offset/limit in explore_review.result_pages; keep the original Explore basis revision. Other tasks' evidence remains available. ") +
-        "Use result_page.next_command for omitted results or node_command_template for a question; --result-limit can expand each page up to 20. Use existing evidence before repeating a route. Record meaningful hypotheses and supported or refuted results with stable node ids. Fill templates from actual evidence; do not create ceremonial nodes or infer findings from a score alone.",
+        "Use result_page.next_command for omitted results or node_command_template for a question; --result-limit can expand each page up to 20. Use existing evidence before repeating a route." +
+        (researchReady
+          ? " Record meaningful hypotheses and supported or refuted results with stable node ids. Fill templates from actual evidence; do not create ceremonial nodes or infer findings from a score alone."
+          : " Install the matching loopx-capability-research wheel for Explore planning, full summaries, and direct recording."),
     } : null,
     harness: harness ? {
       orchestration_gate: gate,

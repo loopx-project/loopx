@@ -501,17 +501,47 @@ reader；这个分阶段边界保留普通 quota writer 和 thin-heartbeat 的�
 decoder 前证明 export、旧版本 readback 与降级行为；满足受支持保留/升级边界前保留旧
 reader。本文不单独授权破坏性迁移。
 
+#### C1 切片：Host 请求装配归一个模块
+
+**提案。** 让现有 Turn Host 请求构造器统一负责新派发和绑定原 capture 的恢复请求。
+Core 和 Host 要能独立演进，改一次请求形状就应只改一处。这个切片的收益是减少版本或
+来源绑定发生偏差的位置。延迟、token 和任务成果收益尚无依据。
+
+| `225eb7a244` 的现状 | 拟定职责 |
+| --- | --- |
+| [执行器](../../../../loopx/control_plane/turn_driver/executor.py#L202) 装配请求字段，另有一条为派发预检准备输入的路径。 | 现有构造器在预检前从选定 plan 和绑定来源准备请求，派发校验这份请求。此后若发生涉及校验范围的字段变动，须沿用现有校验再次检查。 |
+| [Capture 发布](../../../../loopx/control_plane/turn_driver/decision_capture.py#L134) 发布原始来源，同时合并请求字段，按版本移除或恢复字段。 | Capture 负责暂存、核对和发布原记录，再返回绑定后的 plan。删除发布环节的请求装配，由构造器通过现有按版本读取的入口处理历史请求。 |
+| [Generic stdio 序列化](../../../../loopx/control_plane/turn_driver/host_process_transport.py#L560) 看到 `work_contract` 后再次调用请求形状转换。 | 序列化已准备好的请求，删除 stdio 的形状选择，保留现有传输限制和内部审计字段过滤。 |
+
+复用现有 TypeScript 来源、身份和权限校验、Python 请求构造器及历史版本 reader。
+保留各处校验的权威依据与时机。传输拒绝和 Quiet-Turn 跳过在暂存 capture 前处理。
+在保留执行名额和发布 capture 前，校验暂存来源，并确认最终请求版本与所选 generic
+adapter 匹配。恢复时，工作来源取自原 capture，会话绑定和重试指引沿用本次尝试的核验结果。
+请求和结果的版本、字段、CLI 选项、journal 格式、默认行为及 effect/结算权威沿用
+当前实现。无需引入协商、
+新协议族或新的实现层。回退只需还原重构，无数据迁移。
+
+验收要求 capture 发布和 stdio 两处分别删掉请求装配与形状推断，Host adapter 无需补写
+同类分支。按基线与候选对比内置 Codex 和 generic stdio，覆盖新 v1、可恢复的历史 v0/v1、
+无效或缺失原始来源、不兼容的 adapter 版本。核对版本、Turn 身份、来源摘要、材料引用和
+任务原文，包括原标量值。覆盖原生 Host 失败后按重新核验的会话绑定重试，以及
+Quiet-Turn 跳过时未发布 capture、未启动 Host。已保存结果的恢复无需再次调用 Host，
+已结算 Turn 重放读回原回执且只写回、扣额一次。
+优先复用现有 Host 切换、decision capture 和 journal 重放用例
+（`test_complete_host_request_cutover.py`、`test_turn_host_decision_capture.py` 和既有
+journal replay 覆盖）。如果无法在保全上述行为的前提下删除两处分支，则撤回该切片。
+
 #### Turn 消费方准备与指令保真
 
 独立 Turn 提案让普通 quota producer 保持已记录契约；更广的 quota／heartbeat 切换
 仍归父提案。未迁移 producer 的测试须守住这个边界。当前 Turn 规划直接消费完整来源，
 发布自己的不可变 capture；新组合来源与较早 executor envelope 错配时继续拒绝。
 
-原生所选 Task 的准备阶段仍把同一经校验来源私下适配给
-`StewardTurnHost.prepare_native_task` 及其现有验证 receiver。该临时 v0 adapter
-不会成为第二份发布的 Host 输入或保存的候选 decision。这个共同部署的准备 API
-仍由父提案在 active-reader 退役时迁移；lease 规则继续归原 owner，正常请求和
-capture 只使用完整来源。
+原生所选 Task 的准备阶段把经校验的完整 Turn 来源作为 `work_contract` 交给现有
+验证接收端，后者通过 `turn_host_lineage` 解析所选 Todo。携带历史 `turn_envelope`
+的请求仍使用保留的解码器。当前的准备、Host 输入和 capture 均使用完整来源。认领、
+拒绝和恢复继续由现有 lease owner 负责。
+[原生托管会话回归](../../../../tests/test_native_steward_turn_host.py)
 
 原生所选 Task 在 kernel delivery guard 之前准备普通 managed lease，并在模型后验证时
 复用该 proof。claim 标签本身不足，不能借用另一次执行的 lease。来源检查先于独立

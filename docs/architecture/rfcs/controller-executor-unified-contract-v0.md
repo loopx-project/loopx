@@ -4,7 +4,7 @@
 
 - **RFC status:** Accepted, existing contract. Router, binding-unit and session-discovery/shared-environment extensions are proposed.
 - **Supersedes / closes:** none
-- **Delivery maturity:** The single-worker EdgeBench entry is merged. #8484 qualifies a generic dual-role Turn on C1. Cross-admission continuity, multi-case benefit and conversation adoption remain open.
+- **Delivery maturity:** The single-worker EdgeBench entry is merged. The [closed dual-role prototype](https://github.com/loopx-project/loopx/pull/8484#issuecomment-7077914928) ran on the former C1 branch. The [product CLI at `6760bd90c3`](https://github.com/loopx-project/loopx/blob/6760bd90c3037ae0ff6fa4407d404789be7f1dac/loopx/cli_commands/turn_registration.py) has no Controller/Worker topology selector. Cross-admission continuity, multi-case benefit and conversation adoption remain open.
 - **Authors / owners:** LoopX maintainers; control-plane and runtime owners
 - **Created:** 2026-10-27
 - **Last normative revision:** 2026-11-17
@@ -1060,6 +1060,23 @@ an unsupported host stays explicit. Qualify installed behavior separately from
 packaged fixtures. Preserve the original-quota single-session gate, then measure
 the added interaction and presentation costs in the optional two-session arm.
 
+The source-built Workbench Goal launch and join paths were exercised against
+SQLite and Codex app-server 0.172.0 with scripted loopback inference. Two Goal
+conversations had distinct native IDs and histories. One answered while the
+other ran a native command. Workbench interrupted only the latter and recovered
+both IDs and their histories after a daemon restart. Joining with a higher
+permission was refused. This covers the conversation transport. Same-Turn role
+admission, generation fencing and artifact acceptance remain under C3/C4.
+
+At cold start, Workbench persists a new native Goal conversation's title
+before recording its native ID. When the provider exited before the first native
+Turn, the original path retained an ID that had no native rollout. The repaired
+path restarted the daemon, reopened that ID and returned the first result once.
+Providers without the naming RPC keep their historical startup behavior.
+On resume, a missing or different native ID stops startup before the next
+native request. A later retry can reopen the recorded ID.
+[Codex adapter](../../../apps/workbench/packages/daemon/src/adapters/codex.ts)
+
 ### C1 baseline boundary and reuse inventory
 
 The complete field, consumer and qualification detail is in [the contract and context annex](controller-executor-unified-contract-v0/contract-and-context.md#c1-baseline-boundary-and-reuse-inventory).
@@ -1107,10 +1124,7 @@ flowchart TB
 
 **First consumer and reference.** Run the public Turn provider through EdgeBench.
 Keep standard `heartbeat-resume` with its ordinary quota decision as the reference.
-At a new admission, select `--turn-topology single-worker` or `controller-worker`
-on the same benchmark entry. The standalone product entry is
-`loopx turn run-once --host codex-cli --execution-mode isolated-headless --topology controller-worker`.
-Single worker remains the default. The capability and its recovery belong to Turn.
+The prototype selected the topology at admission. Its benchmark and product CLI switches belong to the historical experiment. Verify the available product options with `loopx turn run-once --help`. Single worker remains the default. The capability and its recovery belong to Turn.
 The benchmark adapter supplies the profile, task validator and judge settings.
 [Single-worker integration](https://github.com/loopx-project/loopx/pull/8480) ·
 [Product provider and experiment controls](https://github.com/loopx-project/loopx/pull/8484)
@@ -1401,7 +1415,9 @@ Splitting delivery does not close C1 or waive §9's original quota-baseline test
 Public-distribution isolation now reuses the runtime artifact metadata owner:
 runtime qualification observes the installed ordinary writer, desktop packaging
 observes its archived writer, and publication requires their declared supported
-contract to match. The immutable `v2.4.0` tag retains its quota-packet writer.
+contract to match. The immutable `v2.4.0` release retains its quota-packet
+writer for undeclared JSON callers. A File run with the explicit Codex App
+guard already emitted Complete Turn on that release.
 C1 source cutover and public distribution qualify separately. The publisher and
 Desktop updater must support the observed contract before a C1 artifact can be
 published. Engineering-qualified main builds are available for verification
@@ -1410,6 +1426,21 @@ main and stable update channels require the same Complete Turn contract. Use
 local previous-release installs and App backups for rollback. Record actual
 installation and adoption evidence, and evaluate outcomes and full cost under §9. See the
 [release boundary](../../product/release-readiness.md).
+
+<a id="runtime-release-roundtrip"></a>
+
+The published Runtime archives were verified against their manifest digests and
+installed on isolated File and SQLite Goals. The ordinary JSON `quota should-run`
+with inline presentation produced a quota packet in v2.4.0 and Complete Turn
+in v2.4.1. The upgraded runtime read the old capture and its original settled
+receipt on both providers. After `loopx update --rollback previous`, v2.4.0 read
+both formats and a Todo added under v2.4.1 from the current provider. Retrying
+the original charge for each format added zero debits on both providers. Each
+provider then admitted and settled a fresh Turn. Switching back to v2.4.1 preserved those
+new settlements. This CLI qualification covers release switching and shares the
+existing authority and recovery checks. Host adoption and paired complete costs
+remain under §9. [v2.4.0 release](https://github.com/loopx-project/loopx/releases/tag/v2.4.0)
+· [v2.4.1 release](https://github.com/loopx-project/loopx/releases/tag/v2.4.1).
 
 Native launch rechecks use the original `SettlementIdentity` as their sole
 Todo/obligation binding. Both `codex-cli` and `codex-app-server` call the existing

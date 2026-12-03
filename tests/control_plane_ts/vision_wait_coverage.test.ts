@@ -108,7 +108,11 @@ test("automatic proof takes precedence when timed successors are also generic bl
   const wait = projectGoalVisionWaitState(scheduledFrontier({}, "blocked"))!;
   assert.equal(wait.reason_code, "exact_blocked_successor");
   assert.equal(wait.automatic_resume, true);
-  assert.equal(wait.resume_when, "resume_at:2099-01-07T00:00:00Z");
+  assert.equal(wait.pending_resume_count, 7);
+  assert.equal(wait.selected_todo_id, "todo_scheduled_6");
+  assert.equal(wait.resume_when, "resume_at:2099-01-01T00:00:00Z");
+  assert.deepEqual(projectBlockedSuccessorWaitObservation({effective_action: "agent_scope_wait",
+    agent_id: "agent-a", vision_wait_state: wait}), {required: false});
 });
 
 test("a scheduled path cannot make an independent manual blocker automatic", () => {
@@ -144,4 +148,43 @@ test("an open-ended vision can reconsider a blocked task without a resume condit
 
   gap.advancement_policy = "repeat_until_closed";
   assert.equal(projectGoalVisionWaitState(request), null);
+});
+
+test("pr_merged deferred items and self-owned blocked prerequisites do not park open vision gaps", () => {
+  for (const policy of [undefined, "repeat_until_closed", "as_needed"]) {
+    const prRequest = scheduledFrontier({0: "pr_merged:loopx-project/loopx#9549"});
+    if (policy) (prRequest.acceptance_gaps as JsonObject[])[0].advancement_policy = policy;
+    assert.equal(projectGoalVisionWaitState(prRequest), null);
+  }
+  const blockedPrereq = {todo_id: "todo_blocked_prereq", text: "Blocked prerequisite",
+    role: "agent", status: "blocked", task_class: "advancement_task", claimed_by: "agent-a"};
+  const downstream = {todo_id: "todo_downstream", text: "Deliver after prerequisite",
+    role: "agent", status: "open", task_class: "advancement_task", claimed_by: "agent-a",
+    resume_when: "todo_done:todo_blocked_prereq"};
+  const [condRow] = evaluateTodoResumeConditions({
+    schema_version: "todo_resume_evaluation_request_v0",
+    items: [downstream], source_items: [blockedPrereq, downstream],
+  }).conditions as JsonObject[];
+  const records = [
+    {payload: blockedPrereq, id: blockedPrereq.todo_id, status: "blocked", claim: "agent-a",
+      excluded: [], done: false, resume: null, ready: null, ready_truthy: false,
+      priority: 1, index: 0, target_id: null, target_status: null, target_class: "advancement_task"},
+    {payload: {...downstream, resume_ready: false, resume_condition: condRow.condition},
+      id: downstream.todo_id, status: "open", claim: "agent-a", excluded: [], done: false,
+      resume: downstream.resume_when, ready: false, ready_truthy: false, priority: 1, index: 1,
+      target_id: blockedPrereq.todo_id, target_status: "blocked", target_class: "advancement_task"},
+  ];
+  assert.equal(projectGoalVisionWaitState({
+    agent_id: "agent-a", selectable_advancement_count: 0, agent_todo_summary: {},
+    acceptance_gaps: [{kind: "vision_acceptance_gap", vision_todo_ids: ["todo_downstream"]}],
+    lineage_source_items: [blockedPrereq, downstream],
+    resume_planning_request: {
+      schema_version: "todo_resume_planning_request_v1", agent_id: "agent-a", item_limit: 5,
+      has_deferred_count: false, has_visible_deferred_count: false, deferred_count: null,
+      available_capabilities: null, records,
+      sources: {items: [0, 1], resume_blocked_items: [1], deferred_items: [], backlog_items: [],
+        first_open_items: [], deferred_resume_candidates: [], monitor_open_items: [],
+        current_agent_claimed_monitor_items: [], claimed_monitor_open_items: []},
+    },
+  }), null);
 });

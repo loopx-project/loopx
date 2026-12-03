@@ -1,18 +1,40 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import type { AssistantMessage, ToolResultMessage, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
+import {
+  BARE_SHA256_RE,
+  DEFAULT_TODO_FOLD_AMORTIZATION_DIVISOR as CORE_DEFAULT_AMORTIZATION_DIVISOR,
+  DEFAULT_TODO_FOLD_MAX_OBS_BYTES as CORE_DEFAULT_MAX_OBS_BYTES,
+  DEFAULT_TODO_FOLD_MIN_NET_SAVINGS_TOKENS as CORE_DEFAULT_MIN_NET_SAVINGS_TOKENS,
+  MAX_TODO_FOLD_FACT_LENGTH as CORE_MAX_FACT_LENGTH,
+  MAX_TODO_FOLD_FAILURE_FACTS as CORE_MAX_FAILURE_FACTS,
+  MAX_TODO_FOLD_OPEN_OBLIGATIONS as CORE_MAX_OPEN_OBLIGATIONS,
+  SEMANTIC_UNIT_ANCHOR_SCHEMA_VERSION,
+  SEMANTIC_UNIT_FOLD_SWAP_SCHEMA_VERSION,
+  approximateUtf8Tokens,
+  evaluateHostHistoryErasureSafety,
+  evaluateObsNextCommand,
+  evaluateSemanticUnitTokenBudget,
+  exceedsSemanticUnitFactBudget,
+  formatSemanticUnitReceiptText,
+  mergeSemanticUnitFactLists,
+  sha256Hex,
+  validateReadOnlyObsCommand,
+} from '../../../loopx/control_plane/turn_driver/semantic_unit_fold_core.ts'
 import type { FileRunner, LoopXCommand } from './cli.ts'
 
-export const TODO_UNIT_ANCHOR_SCHEMA_VERSION = 'loopx_semantic_unit_anchor_v0' as const
-export const TODO_UNIT_FOLD_SCHEMA_VERSION = 'loopx_semantic_unit_fold_swap_v0' as const
-export const DEFAULT_TODO_FOLD_MIN_NET_SAVINGS_TOKENS = 64
-export const DEFAULT_TODO_FOLD_AMORTIZATION_DIVISOR = 20
-export const DEFAULT_TODO_FOLD_MAX_OBS_BYTES = 16_384
-
-const BARE_SHA256_RE = /^[a-f0-9]{64}$/u
-const DISALLOWED_SHELL_OPERATORS = new Set([';', '|', '&', '&&', '||', '>', '>>', '<', '<<', '<<<', '(', ')'])
-const READ_ONLY_PROBES = new Set(['cat', 'head', 'tail', 'wc', 'ls', 'stat', 'pwd', 'rg', 'grep'])
-const READ_ONLY_GIT_SUBCOMMANDS = new Set(['status', 'diff', 'log', 'show', 'rev-parse'])
+export const TODO_UNIT_ANCHOR_SCHEMA_VERSION: 'loopx_semantic_unit_anchor_v0' =
+  SEMANTIC_UNIT_ANCHOR_SCHEMA_VERSION
+export const TODO_UNIT_FOLD_SCHEMA_VERSION: 'loopx_semantic_unit_fold_swap_v0' =
+  SEMANTIC_UNIT_FOLD_SWAP_SCHEMA_VERSION
+export const DEFAULT_TODO_FOLD_MIN_NET_SAVINGS_TOKENS: number =
+  CORE_DEFAULT_MIN_NET_SAVINGS_TOKENS
+export const DEFAULT_TODO_FOLD_AMORTIZATION_DIVISOR: number =
+  CORE_DEFAULT_AMORTIZATION_DIVISOR
+export const DEFAULT_TODO_FOLD_MAX_OBS_BYTES: number = CORE_DEFAULT_MAX_OBS_BYTES
+export const MAX_TODO_FOLD_FAILURE_FACTS: number = CORE_MAX_FAILURE_FACTS
+export const MAX_TODO_FOLD_OPEN_OBLIGATIONS: number = CORE_MAX_OPEN_OBLIGATIONS
+export const MAX_TODO_FOLD_FACT_LENGTH: number = CORE_MAX_FACT_LENGTH
 
 export interface LoopXTodoFoldMessageSource {
   readonly kind: 'loopx-todo-fold'
@@ -39,6 +61,16 @@ export interface TodoUnitFoldPolicy {
   readonly coldPrefillAmortizationTokens?: number | undefined
   readonly maxObsOutputBytes?: number | undefined
   readonly rejectOnTruncation?: boolean | undefined
+  readonly obsNextCmd?: TodoUnitObsNextCommand | undefined
+  readonly resolveObsNextCmd?: ((context: {
+    readonly goalId: string
+    readonly agentId: string
+    readonly settledTodoId: string
+    readonly nextTodoId?: string | undefined
+    readonly quota: Record<string, unknown>
+  }) => TodoUnitObsNextCommand | undefined) | undefined
+  readonly defaultFailureFacts?: readonly string[] | undefined
+  readonly defaultOpenObligations?: readonly string[] | undefined
 }
 
 export interface TodoUnitAnchorInput {
@@ -99,8 +131,16 @@ export interface TodoUnitFoldRequest {
   readonly baselineTokens?: number | undefined
   readonly replacementTokens?: number | undefined
   readonly quiescentBoundary?: boolean | undefined
+  readonly nonQuiescentReason?: string | undefined
+  readonly expectedTailSeqs?: readonly SessionSeq[] | undefined
   readonly failureFacts?: readonly string[] | undefined
   readonly openObligations?: readonly string[] | undefined
+  readonly hostId?: string | undefined
+  readonly supportedCapabilities?: readonly string[] | undefined
+  readonly surfaceOp?: 'replace' | 'append' | undefined
+  readonly iterationContext?: 'resume' | 'fresh' | undefined
+  readonly sessionAction?: string | undefined
+  readonly forcedSessionMode?: 'dynamic' | 'resume_locked' | 'fresh_only' | undefined
 }
 
 export interface TodoUnitReceiptMu {
@@ -150,8 +190,24 @@ export interface TodoUnitFoldOutcome {
   readonly errorObservation: string | null
 }
 
-function sha256Hex(text: string): string {
-  return createHash('sha256').update(text, 'utf8').digest('hex')
+const DEFAULT_CAPABILITIES_BY_HOST: Readonly<Record<string, readonly string[]>> = {
+  dsh: ['local_file_pointer_read', 'session_identity_binding', 'in_tree_span_fold'],
+  'codex-cli': [
+    'epoch_reset',
+    'quiet_turn',
+    'managed_thread_resume',
+    'local_file_pointer_read',
+    'session_identity_binding',
+  ],
+  'codex-cli-hooks': [
+    'epoch_reset',
+    'fold_and_prefetch',
+    'quiet_turn',
+    'compact_hook',
+    'local_file_pointer_read',
+    'session_identity_binding',
+    'delta_lifecycle_hook',
+  ],
 }
 
 export function deriveMessagesPrefixDigest(
@@ -161,82 +217,6 @@ export function deriveMessagesPrefixDigest(
   const nodes = session.surface.nodes.slice(0, prefixCount)
   const messages = session.deriveMessages().slice(0, prefixCount)
   return sha256Hex(JSON.stringify({ nodes, messages }))
-}
-
-function approximateTokens(text: string): number {
-  const bytes = Buffer.byteLength(text, 'utf8')
-  return bytes === 0 ? 0 : Math.ceil(bytes / 4)
-}
-
-function cleanFacts(values: readonly string[] | undefined, limit: number): string[] {
-  if (!Array.isArray(values)) return []
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const item of values) {
-    if (typeof item !== 'string') continue
-    const trimmed = item.trim()
-    if (!trimmed) continue
-    const bounded = trimmed.length > 512 ? `${trimmed.slice(0, 509)}...` : trimmed
-    if (seen.has(bounded)) continue
-    seen.add(bounded)
-    out.push(bounded)
-    if (out.length >= limit) break
-  }
-  return out
-}
-
-function splitCommandTokens(rawCommand: string | readonly string[]): string[] | null {
-  if (Array.isArray(rawCommand)) {
-    const argv: string[] = []
-    for (const entry of rawCommand) {
-      if (typeof entry !== 'string' || !entry.trim()) return null
-      argv.push(entry)
-    }
-    return argv.length > 0 ? argv : null
-  }
-  if (typeof rawCommand !== 'string') return null
-  const trimmed = rawCommand.trim()
-  if (!trimmed) return null
-  const parts = trimmed.split(/\s+/u)
-  return parts.length > 0 ? parts : null
-}
-
-function validateReadOnlyObsCommand(command: string | readonly string[], initiator: string): {
-  allowed: boolean
-  reason: string | null
-  argv: string[]
-} {
-  if (initiator === 'history_view_policy' || initiator === 'passive_plugin') {
-    return { allowed: false, reason: 'passive_plugin_blocked', argv: [] }
-  }
-  const argv = splitCommandTokens(command)
-  if (!argv) return { allowed: false, reason: 'missing_prefetch_command', argv: [] }
-  for (const tok of argv) {
-    if (tok.includes('\n') || tok.includes('\r') || tok.includes('\0') || DISALLOWED_SHELL_OPERATORS.has(tok)) {
-      return { allowed: false, reason: 'shell_metacharacters_disallowed', argv: [] }
-    }
-    if (tok === '--execute' || tok === '--spend' || tok === '--apply') {
-      return { allowed: false, reason: 'mutating_flag_disallowed', argv: [] }
-    }
-  }
-  const head = argv[0]?.split('/').pop() ?? ''
-  if (head === 'git') {
-    const sub = argv.slice(1).find(tok => !tok.startsWith('-')) ?? ''
-    if (!READ_ONLY_GIT_SUBCOMMANDS.has(sub)) {
-      return { allowed: false, reason: 'disallowed_git_command', argv: [] }
-    }
-    return { allowed: true, reason: null, argv }
-  }
-  if (READ_ONLY_PROBES.has(head)) {
-    return { allowed: true, reason: null, argv }
-  }
-  if ((head === 'loopx' || head === 'python' || head === 'python3') && argv.includes('--readonly')) {
-    return { allowed: true, reason: null, argv }
-  }
-  if (head === 'loopx' && argv.some((tok, idx) => tok === 'quota' && argv[idx + 1] === 'context-read')) {
-    return { allowed: true, reason: null, argv }
-  }
-  return { allowed: false, reason: 'disallowed_prefetch_command', argv: [] }
 }
 
 function toolCallIdsFromAssistantMessage(message: AssistantMessage): string[] {
@@ -373,24 +353,36 @@ export function recordDshTodoUnitAnchor(
   return { ...core, anchorSha256 }
 }
 
-export function applyTodoUnitFoldAndPrefetch(
-  session: Session,
-  policy: TodoUnitFoldPolicy | undefined,
-  request: TodoUnitFoldRequest,
-  storedAnchor?: TodoUnitAnchor,
-): TodoUnitFoldOutcome {
-  const receipt = request.completionReceipt
-  const preservedFailureFacts = cleanFacts(receipt?.failureFacts ?? request.failureFacts, 32)
-  const preservedOpenObligations = cleanFacts(receipt?.openObligations ?? request.openObligations, 64)
+export type TodoUnitFoldPreflight =
+  | {
+    readonly ok: true
+    readonly policy: TodoUnitFoldPolicy
+    readonly anchor: TodoUnitAnchor
+    readonly receipt: TodoUnitCompletionReceipt
+    readonly livePrefixDigest: string
+    readonly shadowedSeqs: readonly SessionSeq[]
+    readonly startSeq: SessionSeq
+    readonly endSeq: SessionSeq
+    readonly preservedFailureFacts: readonly string[]
+    readonly preservedOpenObligations: readonly string[]
+  }
+  | {
+    readonly ok: false
+    readonly outcome: TodoUnitFoldOutcome
+  }
 
-  const keepRawOutcome = (
-    status: 'disabled' | 'fallback_keep_raw',
-    reason: string,
-    baselineTokens: number | null = request.baselineTokens ?? null,
-    replacementTokens: number | null = request.replacementTokens ?? null,
-    prefixDigest: string | null = null,
-    obsMeta: TodoUnitFoldOutcome['obsNextCmd'] = null,
-  ): TodoUnitFoldOutcome => ({
+function buildKeepRawOutcome(
+  request: TodoUnitFoldRequest,
+  status: 'disabled' | 'fallback_keep_raw',
+  reason: string,
+  preservedFailureFacts: readonly string[],
+  preservedOpenObligations: readonly string[],
+  baselineTokens: number | null = request.baselineTokens ?? null,
+  replacementTokens: number | null = request.replacementTokens ?? null,
+  prefixDigest: string | null = null,
+  obsMeta: TodoUnitFoldOutcome['obsNextCmd'] = null,
+): TodoUnitFoldOutcome {
+  return {
     schemaVersion: TODO_UNIT_FOLD_SCHEMA_VERSION,
     operator: 'KeepRaw',
     status,
@@ -416,19 +408,59 @@ export function applyTodoUnitFoldAndPrefetch(
     errorObservation: status === 'disabled'
       ? null
       : `Todo-unit fold rolled back atomically to KeepRaw (${reason}).`,
+  }
+}
+
+export function preflightTodoUnitFoldForObs(
+  session: Session,
+  policy: TodoUnitFoldPolicy | undefined,
+  request: TodoUnitFoldRequest,
+  storedAnchor?: TodoUnitAnchor,
+): TodoUnitFoldPreflight {
+  const receipt = request.completionReceipt
+  const preservedFailureFacts = mergeSemanticUnitFactLists(receipt?.failureFacts, request.failureFacts)
+  const preservedOpenObligations = mergeSemanticUnitFactLists(receipt?.openObligations, request.openObligations)
+
+  const failPreflight = (
+    status: 'disabled' | 'fallback_keep_raw',
+    reason: string,
+    prefixDigest: string | null = null,
+  ): TodoUnitFoldPreflight => ({
+    ok: false,
+    outcome: buildKeepRawOutcome(
+      request,
+      status,
+      reason,
+      preservedFailureFacts,
+      preservedOpenObligations,
+      undefined,
+      undefined,
+      prefixDigest,
+    ),
   })
 
   if (policy?.enabled !== true) {
-    return keepRawOutcome('disabled', 'disabled')
+    return failPreflight('disabled', 'disabled')
+  }
+  const effectiveHostId = request.hostId ?? 'dsh'
+  const effectiveSurfaceOp = request.surfaceOp ?? (effectiveHostId === 'dsh' ? 'replace' : undefined)
+  const erasureSafety = evaluateHostHistoryErasureSafety({
+    hostId: effectiveHostId,
+    supportedCapabilities: request.supportedCapabilities ?? DEFAULT_CAPABILITIES_BY_HOST[effectiveHostId] ?? [],
+    surfaceOp: effectiveSurfaceOp,
+    iterationContext: request.iterationContext,
+    sessionAction: request.sessionAction,
+    forcedSessionMode: request.forcedSessionMode,
+  })
+  if (!erasureSafety.erasesNativeHistory) {
+    return failPreflight('fallback_keep_raw', erasureSafety.fallbackReason ?? 'native_resume_retains_history')
   }
   if (request.quiescentBoundary === false) {
-    return keepRawOutcome('fallback_keep_raw', 'non_quiescent_boundary')
+    return failPreflight('fallback_keep_raw', request.nonQuiescentReason ?? 'non_quiescent_boundary')
   }
 
   const anchor = request.anchor ?? storedAnchor
-  if (!anchor) {
-    return keepRawOutcome('fallback_keep_raw', 'missing_anchor')
-  }
+  if (!anchor) return failPreflight('fallback_keep_raw', 'missing_anchor')
   const expectedAnchorCore = {
     schemaVersion: anchor.schemaVersion,
     todoId: anchor.todoId,
@@ -441,101 +473,154 @@ export function applyTodoUnitFoldAndPrefetch(
     prefixDigest: anchor.prefixDigest,
   }
   if (anchor.anchorSha256 !== sha256Hex(JSON.stringify(expectedAnchorCore))) {
-    return keepRawOutcome('fallback_keep_raw', 'anchor_digest_mismatch')
+    return failPreflight('fallback_keep_raw', 'anchor_digest_mismatch')
   }
-  if (anchor.todoId !== request.todoId) {
-    return keepRawOutcome('fallback_keep_raw', 'todo_id_mismatch')
-  }
-  if (anchor.turnInstanceId !== request.turnInstanceId) {
-    return keepRawOutcome('fallback_keep_raw', 'turn_instance_mismatch')
-  }
-  if (anchor.contextEpoch !== request.contextEpoch) {
-    return keepRawOutcome('fallback_keep_raw', 'context_epoch_mismatch')
-  }
+  if (anchor.todoId !== request.todoId) return failPreflight('fallback_keep_raw', 'todo_id_mismatch')
+  if (anchor.turnInstanceId !== request.turnInstanceId) return failPreflight('fallback_keep_raw', 'turn_instance_mismatch')
+  if (anchor.contextEpoch !== request.contextEpoch) return failPreflight('fallback_keep_raw', 'context_epoch_mismatch')
   if (!Number.isSafeInteger(request.nowStepIndex) || request.nowStepIndex < anchor.anchorStepIndex) {
-    return keepRawOutcome('fallback_keep_raw', 'invalid_reclaim_range')
+    return failPreflight('fallback_keep_raw', 'invalid_reclaim_range')
   }
 
   const nodes = session.surface.nodes
   if (nodes.length <= anchor.prefixNodeCount) {
-    return keepRawOutcome('fallback_keep_raw', 'empty_reclaim_suffix')
+    return failPreflight('fallback_keep_raw', 'empty_reclaim_suffix')
   }
   const currentPrefixSeqs = nodes.slice(0, anchor.prefixNodeCount)
   if (
     currentPrefixSeqs.length !== anchor.prefixSurfaceSeqs.length
     || currentPrefixSeqs.some((seq, i) => seq !== anchor.prefixSurfaceSeqs[i])
   ) {
-    return keepRawOutcome('fallback_keep_raw', 'prefix_kv_not_preserved')
+    return failPreflight('fallback_keep_raw', 'prefix_kv_not_preserved')
   }
   const livePrefixDigest = deriveMessagesPrefixDigest(session, anchor.prefixNodeCount)
   if (livePrefixDigest !== anchor.prefixDigest) {
-    return keepRawOutcome('fallback_keep_raw', 'prefix_digest_mismatch', undefined, undefined, livePrefixDigest)
+    return failPreflight('fallback_keep_raw', 'prefix_digest_mismatch', livePrefixDigest)
   }
 
   const shadowedSeqs = nodes.slice(anchor.prefixNodeCount)
+  if (
+    request.expectedTailSeqs !== undefined
+    && (
+      shadowedSeqs.length !== request.expectedTailSeqs.length
+      || shadowedSeqs.some((seq, i) => seq !== request.expectedTailSeqs![i])
+    )
+  ) {
+    return failPreflight('fallback_keep_raw', 'tail_changed_during_prefetch', livePrefixDigest)
+  }
   const startSeq = shadowedSeqs[0]
   const endSeq = shadowedSeqs.at(-1)
   if (startSeq === undefined || endSeq === undefined) {
-    return keepRawOutcome('fallback_keep_raw', 'empty_reclaim_suffix', undefined, undefined, livePrefixDigest)
+    return failPreflight('fallback_keep_raw', 'empty_reclaim_suffix', livePrefixDigest)
   }
   if (anchor.anchorSurfaceSeq !== undefined && anchor.anchorSurfaceSeq !== startSeq) {
-    return keepRawOutcome('fallback_keep_raw', 'invalid_reclaim_range', undefined, undefined, livePrefixDigest)
+    return failPreflight('fallback_keep_raw', 'invalid_reclaim_range', livePrefixDigest)
   }
   if (anchor.prefixNodeCount === 0) {
     const firstEv = session.snapshotEvents().find(ev => ev.seq === startSeq)
     if (firstEv?.type === 'system/message') {
-      return keepRawOutcome('fallback_keep_raw', 'prefix_kv_not_preserved', undefined, undefined, livePrefixDigest)
+      return failPreflight('fallback_keep_raw', 'prefix_kv_not_preserved', livePrefixDigest)
     }
   }
   if (!hasValidDshToolCallPairing(session, anchor.prefixNodeCount)) {
-    return keepRawOutcome('fallback_keep_raw', 'unpaired_tool_calls', undefined, undefined, livePrefixDigest)
+    return failPreflight('fallback_keep_raw', 'unpaired_tool_calls', livePrefixDigest)
   }
 
-  if (!receipt) {
-    return keepRawOutcome('fallback_keep_raw', 'missing_completion_receipt', undefined, undefined, livePrefixDigest)
-  }
+  if (!receipt) return failPreflight('fallback_keep_raw', 'missing_completion_receipt', livePrefixDigest)
   if (!receipt.todoId.trim() || !receipt.completionReceiptId.trim()) {
-    return keepRawOutcome('fallback_keep_raw', 'invalid_completion_receipt', undefined, undefined, livePrefixDigest)
+    return failPreflight('fallback_keep_raw', 'invalid_completion_receipt', livePrefixDigest)
   }
   if (receipt.todoId.trim() !== request.todoId) {
-    return keepRawOutcome('fallback_keep_raw', 'receipt_todo_mismatch', undefined, undefined, livePrefixDigest)
+    return failPreflight('fallback_keep_raw', 'receipt_todo_mismatch', livePrefixDigest)
   }
   if (!BARE_SHA256_RE.test(receipt.sha256)) {
-    return keepRawOutcome('fallback_keep_raw', 'invalid_completion_sha256', undefined, undefined, livePrefixDigest)
+    return failPreflight('fallback_keep_raw', 'invalid_completion_sha256', livePrefixDigest)
   }
   if (!receipt.sourceRef.path.trim() || !BARE_SHA256_RE.test(receipt.sourceRef.sha256)) {
-    return keepRawOutcome('fallback_keep_raw', 'missing_source_ref', undefined, undefined, livePrefixDigest)
+    return failPreflight('fallback_keep_raw', 'missing_source_ref', livePrefixDigest)
   }
   if (!Number.isSafeInteger(receipt.exitCode) || receipt.exitCode !== 0) {
-    return keepRawOutcome('fallback_keep_raw', 'command_error', undefined, undefined, livePrefixDigest)
+    return failPreflight('fallback_keep_raw', 'command_error', livePrefixDigest)
+  }
+  if (exceedsSemanticUnitFactBudget(preservedFailureFacts, MAX_TODO_FOLD_FAILURE_FACTS)) {
+    return failPreflight('fallback_keep_raw', 'failure_facts_budget_exceeded', livePrefixDigest)
+  }
+  if (exceedsSemanticUnitFactBudget(preservedOpenObligations, MAX_TODO_FOLD_OPEN_OBLIGATIONS)) {
+    return failPreflight('fallback_keep_raw', 'open_obligations_budget_exceeded', livePrefixDigest)
   }
 
-  const maxObsBytes = policy.maxObsOutputBytes ?? DEFAULT_TODO_FOLD_MAX_OBS_BYTES
-  const rejectTruncation = policy.rejectOnTruncation ?? true
+  return {
+    ok: true,
+    policy,
+    anchor,
+    receipt,
+    livePrefixDigest,
+    shadowedSeqs,
+    startSeq,
+    endSeq,
+    preservedFailureFacts,
+    preservedOpenObligations,
+  }
+}
+
+export function applyTodoUnitFoldAndPrefetch(
+  session: Session,
+  policy: TodoUnitFoldPolicy | undefined,
+  request: TodoUnitFoldRequest,
+  storedAnchor?: TodoUnitAnchor,
+): TodoUnitFoldOutcome {
+  const preflight = preflightTodoUnitFoldForObs(session, policy, request, storedAnchor)
+  if (!preflight.ok) {
+    return preflight.outcome
+  }
+  const {
+    policy: activePolicy,
+    anchor,
+    receipt,
+    livePrefixDigest,
+    shadowedSeqs,
+    startSeq,
+    endSeq,
+    preservedFailureFacts,
+    preservedOpenObligations,
+  } = preflight
+
+  const keepRaw = (
+    reason: string,
+    baselineTokens: number | null = request.baselineTokens ?? null,
+    replacementTokens: number | null = request.replacementTokens ?? null,
+    obsMeta: TodoUnitFoldOutcome['obsNextCmd'] = null,
+  ): TodoUnitFoldOutcome => buildKeepRawOutcome(
+    request,
+    'fallback_keep_raw',
+    reason,
+    preservedFailureFacts,
+    preservedOpenObligations,
+    baselineTokens,
+    replacementTokens,
+    livePrefixDigest,
+    obsMeta,
+  )
+
   let obsMeta: TodoUnitFoldOutcome['obsNextCmd'] = null
   let obsText: string | null = null
   if (request.obsNextCmd !== undefined) {
-    const obs = request.obsNextCmd
-    const safety = validateReadOnlyObsCommand(obs.command, obs.initiator ?? 'turn_driver')
-    const exitCode = obs.exitCode ?? null
-    const truncated = obs.truncated === true
-    const output = obs.output ?? ''
-    let obsFail: string | null = null
-    if (!safety.allowed) obsFail = safety.reason
-    else if (obs.timedOut === true) obsFail = 'obs_command_timeout'
-    else if (exitCode === null || exitCode !== 0) obsFail = 'command_error'
-    else if ((obs.rejectOnTruncation ?? rejectTruncation) && truncated) obsFail = 'output_truncated'
-    else if (Buffer.byteLength(output, 'utf8') > maxObsBytes) obsFail = 'output_overflow'
-    obsMeta = {
-      allowed: safety.allowed,
-      exitCode,
-      truncated,
-      output: obsFail === null ? output : null,
+    const evalObs = evaluateObsNextCommand(request.obsNextCmd, {
+      maxOutputBytes: activePolicy.maxObsOutputBytes ?? DEFAULT_TODO_FOLD_MAX_OBS_BYTES,
+      rejectOnTruncation: activePolicy.rejectOnTruncation ?? true,
+    })
+    if (evalObs !== null) {
+      obsMeta = {
+        allowed: evalObs.reason === null || !evalObs.reason.startsWith('policy_violation:'),
+        exitCode: evalObs.exit_code,
+        truncated: evalObs.truncated,
+        output: evalObs.ok ? evalObs.output : null,
+      }
+      if (!evalObs.ok) {
+        return keepRaw(evalObs.reason ?? 'command_error', undefined, undefined, obsMeta)
+      }
+      obsText = evalObs.output.length > 0 ? evalObs.output : null
     }
-    if (obsFail !== null) {
-      return keepRawOutcome('fallback_keep_raw', obsFail, undefined, undefined, livePrefixDigest, obsMeta)
-    }
-    obsText = output.length > 0 ? output : null
   }
 
   const reclaimRange: readonly [number, number] = [anchor.anchorStepIndex, request.nowStepIndex]
@@ -555,41 +640,36 @@ export function applyTodoUnitFoldAndPrefetch(
     openObligations: preservedOpenObligations,
     sourceRef: receipt.sourceRef,
   }
-  const lines = [
-    '[Semantic-Unit Fold Receipt mu | trust=tool]',
-    `todo_id: ${receiptMu.todoId}`,
-    `completion_receipt_id: ${receiptMu.completionReceiptId}`,
-    `completion_sha256: ${receiptMu.sha256}`,
-    `turn_instance_id: ${receiptMu.turnInstanceId}`,
-    `context_epoch: ${receiptMu.contextEpoch}`,
-    `prefix_digest: ${receiptMu.prefixDigest}`,
-    `reclaim_range: [${reclaimRange[0]}..${reclaimRange[1]}]`,
-    `exit_code: ${receiptMu.exitCode}`,
-    `source_ref: ${receiptMu.sourceRef.path} (sha256:${receiptMu.sourceRef.sha256})`,
-    `failure_facts: ${JSON.stringify(receiptMu.failureFacts)}`,
-    `open_obligations: ${JSON.stringify(receiptMu.openObligations)}`,
-  ]
-  if (obsText !== null) {
-    lines.push('--- obs_next_cmd ---', obsText)
-  }
-  const replacementText = lines.join('\n')
+  const replacementText = formatSemanticUnitReceiptText({
+    todoId: receiptMu.todoId,
+    completionReceiptId: receiptMu.completionReceiptId,
+    sha256: receiptMu.sha256,
+    turnInstanceId: receiptMu.turnInstanceId,
+    contextEpoch: receiptMu.contextEpoch,
+    prefixDigest: receiptMu.prefixDigest,
+    reclaimRange,
+    exitCode: receiptMu.exitCode,
+    sourceRefPath: receiptMu.sourceRef.path,
+    sourceRefSha256: receiptMu.sourceRef.sha256,
+    failureFacts: receiptMu.failureFacts,
+    openObligations: receiptMu.openObligations,
+    obsOutput: obsText,
+  })
 
   const suffixDerivedMessages = session.deriveMessages().slice(anchor.prefixNodeCount)
-  const baselineTokens = request.baselineTokens ?? approximateTokens(JSON.stringify(suffixDerivedMessages))
-  const replacementTokens = request.replacementTokens ?? approximateTokens(replacementText)
-  const minSavings = policy.minNetSavingsTokens ?? DEFAULT_TODO_FOLD_MIN_NET_SAVINGS_TOKENS
-  const amortization =
-    policy.coldPrefillAmortizationTokens
-    ?? Math.ceil(replacementTokens / DEFAULT_TODO_FOLD_AMORTIZATION_DIVISOR)
-  const rawNet = baselineTokens - replacementTokens
-  const amortizedNet = rawNet - amortization
-  if (rawNet <= 0 || amortizedNet < minSavings) {
-    return keepRawOutcome(
-      'fallback_keep_raw',
-      'negative_net_savings',
+  const baselineTokens = request.baselineTokens ?? approximateUtf8Tokens(JSON.stringify(suffixDerivedMessages))
+  const replacementTokens = request.replacementTokens ?? approximateUtf8Tokens(replacementText)
+  const tokenGate = evaluateSemanticUnitTokenBudget({
+    baselineTokens,
+    replacementTokens,
+    minNetSavingsTokens: activePolicy.minNetSavingsTokens ?? DEFAULT_TODO_FOLD_MIN_NET_SAVINGS_TOKENS,
+    coldPrefillAmortizationTokens: activePolicy.coldPrefillAmortizationTokens,
+  })
+  if (!tokenGate.passed) {
+    return keepRaw(
+      tokenGate.fallback_reason ?? 'negative_net_savings',
       baselineTokens,
       replacementTokens,
-      livePrefixDigest,
       obsMeta,
     )
   }
@@ -619,14 +699,7 @@ export function applyTodoUnitFoldAndPrefetch(
       sourceEventSeqs: [...shadowedSeqs],
     })
   } catch {
-    return keepRawOutcome(
-      'fallback_keep_raw',
-      'surface_replace_rejected',
-      baselineTokens,
-      replacementTokens,
-      livePrefixDigest,
-      obsMeta,
-    )
+    return keepRaw('surface_replace_rejected', baselineTokens, replacementTokens, obsMeta)
   }
 
   const postPrefixDigest = deriveMessagesPrefixDigest(session, anchor.prefixNodeCount)
@@ -652,8 +725,8 @@ export function applyTodoUnitFoldAndPrefetch(
     preservedOpenObligations,
     baselineTokens,
     replacementTokens,
-    netSavingsTokens: rawNet,
-    amortizedNetSavingsTokens: amortizedNet,
+    netSavingsTokens: tokenGate.net_savings_tokens,
+    amortizedNetSavingsTokens: tokenGate.amortized_net_savings_tokens,
     errorObservation: null,
   }
 }
@@ -675,6 +748,115 @@ export function validateTodoUnitObsForExecution(
   if (obs.output !== undefined && obs.exitCode !== undefined) return null
   const safety = validateReadOnlyObsCommand(obs.command, obs.initiator ?? 'turn_driver')
   return safety.allowed ? safety.argv : null
+}
+
+function asObj(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined
+}
+
+export function extractTodoIdFromQuotaAndHeartbeat(
+  quota: Record<string, unknown>,
+  heartbeat?: Record<string, unknown>,
+): string | undefined {
+  const receiptIdentity = asObj(asObj(quota.heartbeat_receipt)?.settlement_identity)
+  const candidates = [
+    receiptIdentity?.todo_id,
+    asObj(quota.selected_todo)?.todo_id,
+    asObj(heartbeat?.selected_todo)?.todo_id,
+    heartbeat?.todo_id,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim()
+    }
+  }
+  return undefined
+}
+
+export type DecodedQuotaSettlement =
+  | { readonly verified: true; readonly completionReceipt: TodoUnitCompletionReceipt }
+  | { readonly verified: false; readonly reason: string }
+
+export function decodeQuotaSettlementReadback(
+  payload: Record<string, unknown>,
+  expectedGoalId: string,
+  expectedAgentId: string,
+  expectedTurnInstanceId: string,
+  expectedTodoId?: string,
+): DecodedQuotaSettlement {
+  if (
+    payload.schema_version !== 'quota_receipt_readback_v0'
+    || payload.ok !== true
+    || payload.goal_id !== expectedGoalId
+    || payload.agent_id !== expectedAgentId
+    || payload.turn_instance_id !== expectedTurnInstanceId
+  ) {
+    return { verified: false, reason: 'invalid_settlement_identity' }
+  }
+  if (payload.settlement_verified !== true) {
+    return {
+      verified: false,
+      reason: typeof payload.settlement_conflict_reason === 'string'
+        ? payload.settlement_conflict_reason
+        : 'unsettled_turn',
+    }
+  }
+  const raw = asObj(payload.completion_receipt)
+  const rawSource = asObj(raw?.source_ref)
+  const todoId = typeof raw?.todo_id === 'string' ? raw.todo_id.trim() : ''
+  const receiptId = typeof raw?.completion_receipt_id === 'string' ? raw.completion_receipt_id.trim() : ''
+  const sha256 = typeof raw?.sha256 === 'string' ? raw.sha256 : ''
+  const sourcePath = typeof rawSource?.path === 'string' ? rawSource.path.trim() : ''
+  const sourceSha = typeof rawSource?.sha256 === 'string' ? rawSource.sha256 : ''
+  if (
+    !todoId
+    || (expectedTodoId !== undefined && expectedTodoId !== todoId)
+    || !receiptId
+    || raw?.exit_code !== 0
+    || !BARE_SHA256_RE.test(sha256)
+    || !sourcePath
+    || !BARE_SHA256_RE.test(sourceSha)
+  ) {
+    return { verified: false, reason: 'invalid_completion_receipt' }
+  }
+  return {
+    verified: true,
+    completionReceipt: {
+      todoId,
+      completionReceiptId: receiptId,
+      exitCode: 0,
+      sha256,
+      failureFacts: mergeSemanticUnitFactLists(Array.isArray(raw?.failure_facts) ? raw.failure_facts : undefined),
+      openObligations: mergeSemanticUnitFactLists(Array.isArray(raw?.open_obligations) ? raw.open_obligations : undefined),
+      sourceRef: { path: sourcePath, sha256: sourceSha },
+    },
+  }
+}
+
+export function createDefaultDshObsRunner(runner: FileRunner): TodoUnitObsRunner {
+  return async (argv, cwd) => {
+    const file = argv[0]
+    if (!file) {
+      return { exitCode: 127, output: '' }
+    }
+    try {
+      const res = await runner(file, argv.slice(1), {
+        cwd,
+        timeoutMs: 5_000,
+        maxOutputBytes: DEFAULT_TODO_FOLD_MAX_OBS_BYTES,
+      })
+      return {
+        exitCode: res.exitCode,
+        output: res.stdout,
+        timedOut: false,
+        truncated: Buffer.byteLength(res.stdout, 'utf8') > DEFAULT_TODO_FOLD_MAX_OBS_BYTES,
+      }
+    } catch {
+      return { exitCode: null, output: '', timedOut: true }
+    }
+  }
 }
 
 export type { FileRunner, LoopXCommand }

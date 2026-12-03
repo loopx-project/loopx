@@ -95,6 +95,14 @@ def _copy_runs(runtime_a: Path, runtime_b: Path) -> tuple[Path, bytes]:
     return target, (target / "index.jsonl").read_bytes()
 
 
+def _spent_event(spend_at):
+    return {
+        "event_type": "quota_slot_spent",
+        "slots": 2,
+        "run_generated_at": spend_at.isoformat(),
+    }
+
+
 def test_copied_runtime_spend_and_void_stay_in_the_ledger(tmp_path: Path) -> None:
     now = datetime.now(timezone.utc)
     spend_at = now - timedelta(minutes=20)
@@ -114,11 +122,7 @@ def test_copied_runtime_spend_and_void_stay_in_the_ledger(tmp_path: Path) -> Non
         "effect-void",
         VOID_DIGEST,
     )
-    spend_event = {
-        "event_type": "quota_slot_spent",
-        "slots": 2,
-        "run_generated_at": spend_at.isoformat(),
-    }
+    spend_event = _spent_event(spend_at)
     void_event = {
         "event_type": "quota_slot_voided",
         "slots": 1,
@@ -344,11 +348,7 @@ def test_in_directory_symlink_cannot_zero_a_quota_debit(tmp_path: Path) -> None:
         "effect-spend",
         REQUEST_DIGEST,
     )
-    event = {
-        "event_type": "quota_slot_spent",
-        "slots": 2,
-        "run_generated_at": spend_at.isoformat(),
-    }
+    event = _spent_event(spend_at)
     record = {
         "generated_at": spend_at.isoformat(),
         "goal_id": GOAL_ID,
@@ -429,11 +429,7 @@ def test_in_directory_hard_link_cannot_zero_a_quota_debit(tmp_path: Path) -> Non
         "effect-spend",
         REQUEST_DIGEST,
     )
-    event = {
-        "event_type": "quota_slot_spent",
-        "slots": 2,
-        "run_generated_at": spend_at.isoformat(),
-    }
+    event = _spent_event(spend_at)
     record = {
         "generated_at": spend_at.isoformat(),
         "goal_id": GOAL_ID,
@@ -516,11 +512,7 @@ def test_relocated_hard_link_cannot_zero_a_quota_debit(tmp_path: Path) -> None:
         "effect-spend",
         REQUEST_DIGEST,
     )
-    event = {
-        "event_type": "quota_slot_spent",
-        "slots": 2,
-        "run_generated_at": spend_at.isoformat(),
-    }
+    event = _spent_event(spend_at)
     record = {
         "generated_at": spend_at.isoformat(),
         "goal_id": GOAL_ID,
@@ -615,11 +607,7 @@ def test_copied_commit_digest_must_match_before_the_slots_count(tmp_path: Path) 
         "effect-conflicted",
         "digest-original",
     )
-    matched_event = {
-        "event_type": "quota_slot_spent",
-        "slots": 2,
-        "run_generated_at": spend_at.isoformat(),
-    }
+    matched_event = _spent_event(spend_at)
     conflicted_event = {
         "event_type": "quota_slot_spent",
         "slots": 2,

@@ -4,7 +4,7 @@ The model is a synthetic app-server that computes an independently checked
 artifact. These cases do not qualify live-model understanding or production
 deadlines, and do not enroll any user's existing conversation.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import http.client
 import json
@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from test_native_steward_private import steward as steward_fixture, finish
-from test_native_steward_turn_host import managed_fixture, cli
+from test_native_steward_turn_host import cli, linked_goal_registry, managed_fixture
 from loopx.capabilities.native_chat.steward_monitor import pump_steward_monitors
 from loopx.capabilities.native_chat.session_calendar_tasks import SessionCalendarTasks
 from loopx.capabilities.periodic_report.cadence_journal import read_cadence_journal
@@ -42,15 +42,13 @@ def settings_server(steward):
     thread.start()
     def request(path, body, origin=None, *, method="POST"):
         connection = http.client.HTTPConnection(*server.server_address, timeout=20)
-        try:
+        with closing(connection):
             headers = {"Content-Type": "application/json"}
             if origin:
                 headers["Origin"] = origin
             connection.request(method, path, None if body is None else json.dumps(body), headers=headers)
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
     try:
         yield request
     finally:
@@ -187,6 +185,37 @@ def test_original_session_discovers_repeatable_tasks_without_enrolling_or_replay
         assert status == 200, archived
         assert archived["calendar_task_sources"]["sources"] == [{**chosen, "archived": True}]
         assert archived["scheduled_task"]["completion_verified"] and capture.read_bytes() == calls
+        from loopx.control_plane.runtime.effect_client_errors import (
+            EffectRuntimeResponseAmbiguous,
+            EffectRuntimeTransientIOError,
+        )
+        from loopx.control_plane.turn_driver import loop_controller
+
+        project_receipt = loop_controller.effect_runtime_projection_result
+        original_schedule = archived["scheduled_task"]
+        history, writes = store.messages(sid), list(bot.writes)
+        for error in (
+            EffectRuntimeResponseAmbiguous("turn.controller", timeout=0.1),
+            EffectRuntimeTransientIOError("receipt reader temporarily unavailable", diagnostic_code="EAGAIN"),
+        ):
+            def temporarily_unavailable(method, params, failure=error):
+                if method == "turn.controller" and params.get("operation") == "receipt":
+                    raise failure
+                return project_receipt(method, params)
+
+            with monkeypatch.context() as unavailable:
+                unavailable.setattr(loop_controller, "effect_runtime_projection_result", temporarily_unavailable)
+                status, pending = request(url + "?calendar_task_sources=true", None, method="GET")
+                assert status == 200, pending
+                assert pending["calendar_task_sources"] == archived["calendar_task_sources"]
+                schedule = pending["scheduled_task"]
+                assert schedule["configured"]
+                assert schedule["schedule"] == original_schedule["schedule"] and schedule["task"] == original_schedule["task"]
+                assert schedule["turn_id"] == original_schedule["turn_id"]
+                assert schedule["completion_verified"] is False and schedule["completion"] is None
+        status, restored = request(url, None, method="GET")
+        assert status == 200 and restored["scheduled_task"]["completion"] == original_schedule["completion"]
+        assert capture.read_bytes() == calls and store.messages(sid) == history and bot.writes == writes
         assert next(row for row in StewardMonitor(runtime).todos(actor) if row["todo_id"] == unrelated)["status"] == "open"
 
 
@@ -517,17 +546,54 @@ def test_original_user_work_and_withdrawn_authority_win_without_model(steward, t
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_completed_task_and_original_body_reconcile_after_runtime_restart(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("linked", [False, True])
+def test_completed_task_and_original_body_reconcile_after_runtime_restart(
+    steward, tmp_path, monkeypatch, provider, linked, request,
+):
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
     import loopx.capabilities.native_chat.session_calendar_tasks as module
-    session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, provider)
+    from tests.control_plane.test_quota_settlement_cli import _spend_run_count
+
+    session, actor, _, capture, workspace, config = setup_task(steward, tmp_path, monkeypatch, provider)
+    sid, goal_id = session["session_id"], actor["goal_id"]
     fixed_clock(monkeypatch)
     store, runtime, bot, *_ = steward
-    with settings_server(steward) as request:
-        apply_configuration(request, actor["goal_id"], config)
+    source_registry, source_root = runtime.registry_path, runtime.coordination_runtime_root
+    registry_path = linked_goal_registry(runtime, tmp_path) if linked else source_registry
+    with settings_server(steward) as call:
+        apply_configuration(call, goal_id, config)
+    calls, spend = capture.read_bytes(), _spend_run_count(source_root, goal_id=goal_id)
+    (workspace / "total.json").unlink()
+    if linked:
+        runtime = ChatRuntimeController(store=store, codex_bin=runtime.codex_bin,
+            project_contexts=runtime.project_contexts, registry_path=registry_path)
+        request.addfinalizer(runtime.close)
+        service = ManagedSessionTurn(runtime)
+        parked_registry = source_registry.with_suffix(".parked")
+        source_registry.rename(parked_registry)
+        try:
+            assert service.inspect(sid)["available"] is False
+            assert not pump_steward_monitors(runtime)
+            assert capture.read_bytes() == calls
+            assert _spend_run_count(source_root, goal_id=goal_id) == spend
+            assert read_cadence_journal(runtime_root=source_root, goal_id=goal_id) is None
+            assert not (registry_path.parent / "goals" / goal_id).exists()
+        finally:
+            parked_registry.rename(source_registry)
+        inspector = service.inspect(sid, include_calendar_task_sources=True)
+        assert inspector["scheduled_task"]["configured"]
+        assert {row["source_todo_id"] for row in inspector["calendar_task_sources"]["sources"]} == {
+            config["task"]["source_todo_id"]
+        }
+        runtime._steward_monitor_next_check.clear()
     completed = finish(runtime, pump_steward_monitors(runtime)[0])
     assert completed["response"]["native_loopx"]["status"] == "committed"
+    assert json.loads((workspace / "total.json").read_text()) == {"total": 42}
+    requests = capture.read_bytes()[len(calls):].splitlines()
+    assert sum(json.loads(line)["method"] == "turn/start" for line in requests) == 1
+    assert _spend_run_count(source_root, goal_id=goal_id) == spend + 1
     original = module.record_cadence_task_completion
     def lost_response(**kwargs):
         original(**kwargs)
@@ -537,15 +603,109 @@ def test_completed_task_and_original_body_reconcile_after_runtime_restart(stewar
     assert not pump_steward_monitors(runtime)
     monkeypatch.setattr(module, "record_cadence_task_completion", original)
     runtime.close()
-    before = capture.read_bytes(), store.messages(session["session_id"]), list(bot.writes)
+    before = capture.read_bytes(), store.messages(sid), list(bot.writes)
     recovered = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
         project_contexts=runtime.project_contexts, registry_path=runtime.registry_path)
-    try:
-        assert SessionCalendarTasks(recovered).frontier(session["session_id"]) == (None, False)
-        assert SessionCalendarTasks(recovered).health(session["session_id"])["completion_verified"]
-        assert (capture.read_bytes(), recovered.store.messages(session["session_id"]), list(bot.writes)) == before
-    finally:
-        recovered.close()
+    with closing(recovered):
+        assert SessionCalendarTasks(recovered).frontier(sid) == (None, False)
+        health = SessionCalendarTasks(recovered).health(sid)
+        assert health["completion_verified"]
+        journal = read_cadence_journal(runtime_root=source_root, goal_id=goal_id)
+        assert journal["task_completion"] == health["completion"]
+        assert [row["message_id"] for row in recovered.store.messages(sid)
+            if row.get("turn_id") == completed["turn_id"] and row["role"] == "agent"] == [
+            health["completion"]["message_id"]
+        ]
+        assert (capture.read_bytes(), recovered.store.messages(sid), list(bot.writes)) == before
+        assert _spend_run_count(source_root, goal_id=goal_id) == spend + 1
+        if linked:
+            assert not (registry_path.parent / "goals" / goal_id).exists()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("fault", ["unknown-schema", "unavailable-proof"])
+def test_calendar_first_reply_waits_for_original_core_receipt(steward, tmp_path, monkeypatch, provider, fault):
+    from loopx.capabilities.native_chat import steward_turn_execution
+    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat_store import ChatSessionStore
+    from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+    from loopx.control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
+
+    session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, provider)
+    fixed_clock(monkeypatch)
+    store, runtime, bot, *_ = steward
+    sid = session["session_id"]
+    returned = threading.Event()
+    execute, observe = runtime._run_turn, steward_turn_execution._append_native_result_with_readback
+    check_receipt = ValidatedTurnReceipt.from_execution
+    native_returned = False
+
+    def observe_result(host, **kwargs):
+        nonlocal native_returned
+        if fault == "unknown-schema":
+            kwargs["result"]["schema_version"] = "unsupported-test-execution"
+        observe(host, **kwargs)
+        native_returned = True
+
+    def check_or_timeout(_cls, execution):
+        if native_returned and fault == "unavailable-proof":
+            raise EffectRuntimeResponseAmbiguous("turn.controller.validate_receipt", timeout=0.01)
+        return check_receipt(execution)
+
+    def run_and_signal(**kwargs):
+        try:
+            return execute(**kwargs)
+        finally:
+            returned.set()
+
+    with settings_server(steward) as request:
+        apply_configuration(request, actor["goal_id"], config)
+        with monkeypatch.context() as unavailable:
+            unavailable.setattr(steward_turn_execution, "_append_native_result_with_readback", observe_result)
+            unavailable.setattr(ValidatedTurnReceipt, "from_execution", classmethod(check_or_timeout))
+            unavailable.setattr(runtime, "_run_turn", run_and_signal)
+            calls_before = capture.read_bytes()
+            turn = pump_steward_monitors(runtime)[0]
+            assert returned.wait(20) and native_returned
+            tid = turn["turn_id"]
+            pending = store.load_turn(sid, tid)
+            assert pending["status"] == "completing"
+            assert pending["response"]["native_loopx"]["status"] == "committed"
+            assert pending["response"]["message"] == "The independently validated total is 42."
+            assert not any(row["role"] == "agent" and row.get("turn_id") == tid for row in store.messages(sid))
+            events = store.events_after(sid, tid, None)
+            assert not any(row["kind"] in {"answer.delta", "assistant.delta", "answer.final", "turn.completed"} for row in events)
+            code, snapshot = request("/api/chat/sessions/" + sid, None, method="GET")
+            assert code == 200 and snapshot["active_turn"]["turn_id"] == tid
+            assert not snapshot["active_turn"].get("response")
+            assert not SessionCalendarTasks(runtime).health(sid)["completion_verified"]
+            calls, writes = capture.read_bytes(), list(bot.writes)
+            native_calls = [json.loads(line) for line in calls[len(calls_before):].splitlines()]
+            assert sum(row.get("method") == "turn/start" for row in native_calls) == 1
+            assert not pump_steward_monitors(runtime)
+            assert capture.read_bytes() == calls and bot.writes == writes
+            runtime.close()
+
+    recovered = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
+        project_contexts=runtime.project_contexts, registry_path=runtime.registry_path)
+    with closing(recovered):
+        assert recovered.store.load_turn(sid, tid) == pending
+        assert not pump_steward_monitors(recovered)
+        service = SessionCalendarTasks(recovered)
+        if fault == "unknown-schema":
+            assert not service.health(sid)["completion_verified"]
+            assert recovered.store.load_turn(sid, tid) == pending
+        else:
+            assert service.frontier(sid) == (None, False)
+            completed = finish(recovered, turn)
+            assert completed["loopx_request"] == pending["loopx_request"]
+            assert completed["response"] == pending["response"]
+            receipt = service.health(sid)["completion"]
+            assert receipt["turn_instance_id"] == pending["loopx_request"]["turn_instance_id"]
+            assert receipt["message_id"] == f"managed.{tid}.completed"
+            replies = [row for row in recovered.store.messages(sid) if row.get("turn_id") == tid and row["role"] == "agent"]
+            assert [row["text"] for row in replies] == [pending["response"]["message"]]
+        assert capture.read_bytes() == calls and bot.writes == writes
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -588,7 +748,7 @@ def test_same_calendar_task_lifecycle_retains_results_and_rejects_late_dispatch(
     transport = LarkPrivateConversations(controller=recovered, runtime_root=store.root.parent,
         runner=bot, cli_bin="lark-cli")
     resumed = (recovered.store, recovered, bot, transport, binding, capture, original_workspace)
-    try:
+    with closing(recovered):
         service = SessionCalendarTasks(recovered)
         assert service.selected(sid)["actor"] == actor
         assert service.health(sid)["completion"] == completion and not service.health(sid)["enabled"]
@@ -654,8 +814,6 @@ def test_same_calendar_task_lifecycle_retains_results_and_rejects_late_dispatch(
                 replies = [row for row in messages if row["role"] == "agent" and row.get("turn_id") == turn["turn_id"]]
                 assert len(replies) == 1 and replies[0]["text"] == turn["response"]["message"]
             assert bot.writes == initial[2]
-    finally:
-        recovered.close()
 
 
 def _resume_calendar_process(request):
@@ -677,7 +835,7 @@ def _resume_calendar_process(request):
         project_contexts=ChatProjectContexts([Path(request["workspace"])]))
     sid, actor = request["session_id"], request["actor"]
     capture = Path(request["capture"])
-    try:
+    with closing(runtime):
         service = SessionCalendarTasks(runtime)
         assert service.selected(sid)["actor"] == actor
         before = capture.read_bytes(), runtime.store.messages(sid)
@@ -703,8 +861,6 @@ def _resume_calendar_process(request):
         else:
             assert not service.health(sid).get("enabled")
         print(json.dumps(result))
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -818,7 +974,7 @@ def test_calendar_completion_requires_complete_unambiguous_original_return(
     runtime.close()
     recovered = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
         project_contexts=runtime.project_contexts, registry_path=runtime.registry_path)
-    try:
+    with closing(recovered):
         service = SessionCalendarTasks(recovered)
         assert service.frontier(sid) == (None, False)
         receipt = read_cadence_journal(runtime_root=recovered.coordination_runtime_root,
@@ -833,8 +989,6 @@ def test_calendar_completion_requires_complete_unambiguous_original_return(
         assert finish(recovered, turn)["response"]["native_loopx"]["status"] == "committed"
         assert json.loads((workspace / "total.json").read_text()) == {"total": 42}
         assert bot.writes == writes
-    finally:
-        recovered.close()
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -1014,10 +1168,16 @@ def test_lost_result_ack_requires_one_exact_readable_commit(steward, tmp_path, m
         assert store.load_turn(session["session_id"], failed["turn_id"]) == failed
 
 
-def test_partial_progress_keeps_period_open_without_an_automatic_retry(steward, tmp_path, monkeypatch):
-    session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, "sqlite")
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_partial_progress_keeps_period_open_without_an_automatic_retry(steward, tmp_path, monkeypatch, provider):
+    from tests.control_plane.test_quota_settlement_cli import _spend_run_count
+
+    session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, provider)
     fixed_clock(monkeypatch)
     _, runtime, *_ = steward
+    source_root = runtime.coordination_runtime_root
+    spend_before = _spend_run_count(source_root, goal_id=actor["goal_id"])
+    assert spend_before > 0
     script = tmp_path / "calendar-model.py"
     script.write_text(script.read_text().replace('"result_kind": "validated_completion"', '"result_kind": "validated_progress"'))
     with settings_server(steward) as request:
@@ -1028,12 +1188,12 @@ def test_partial_progress_keeps_period_open_without_an_automatic_retry(steward, 
         # as a completed calendar period or permission to invoke it again.
         native = completed["response"]["native_loopx"]
         assert native["ok"] is False and native.get("status") != "committed", completed
-        assert native["journal_observation"]["recorded_effects"]["quota_spent"] is False
         service = SessionCalendarTasks(runtime)
         assert not service.health(session["session_id"])["completion_verified"]
         calls = capture.read_bytes()
         runtime._steward_monitor_next_check.clear()
         assert not pump_steward_monitors(runtime) and capture.read_bytes() == calls
+        assert _spend_run_count(source_root, goal_id=actor["goal_id"]) == spend_before
         journal = read_cadence_journal(runtime_root=runtime.coordination_runtime_root, goal_id=actor["goal_id"])
         assert not journal.get("task_completion") and journal["publication"] is None
         assert service._todo(service.selected(session["session_id"])["actor"], journal["window"])["status"] == "open"

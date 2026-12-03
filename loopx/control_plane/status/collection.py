@@ -21,6 +21,7 @@ from ..goals.activation import (
     goal_activation_state,
     normalize_goal_activation_state,
 )
+from ..runtime.effect_client_errors import EffectRuntimeNodeProbeError, node_probe_diagnostic_fields
 from ..runtime.runtime_projection_route import (
     collect_runtime_projection_route_diagnostics,
     resolve_goal_source_runtime_route,
@@ -89,8 +90,10 @@ def collect_status(
     activation_state_filter: GoalActivationState | str | None = None,
     agent_lane_id: str | None = None,
     allow_missing_registry: bool = False,
+    allow_unsealed_empty_status: bool = False,
     include_presentation_projections: bool = True,
     tolerate_malformed_settlement_history: bool = False,
+    include_global_member_ids: bool = False,
 ) -> dict[str, Any]:
     """Collect the status read model.
 
@@ -125,6 +128,7 @@ def collect_status(
         registry_path=registry_path,
         runtime_root=runtime_root,
         current_registry=registry,
+        include_member_ids=include_global_member_ids,
     )
     global_registry_read_at = now_utc_iso()
     include_runtime_goals = bool(global_registry.get("current_registry_is_global"))
@@ -349,36 +353,51 @@ def collect_status(
         )
     attach_goal_acceptance_observations(payload, history=history)
     attach_goal_artifact_lifecycle_projections(payload, history=history)
-    payload["projection_envelope"] = seal_projection_envelope(
-        projection="status",
-        observed_at=now_utc_iso(),
-        sources=[
-            source_fact("registry", last_read_at=registry_read_at, item_count=len(registry_goals(registry))),
-            source_fact(
-                "global_registry",
-                read_status="read" if global_registry.get("available") else global_registry.get("read_status", "missing"),
-                last_read_at=global_registry_read_at if global_registry.get("available") else None,
-                required=False,
-                item_count=global_registry.get("global_goal_count"),
-            ),
-            _run_index_source(history, read_at=history_read_at),
-            source_fact("goal_state_contract", last_read_at=contract_read_at),
-            source_fact(
-                "runtime_projection_routes",
-                read_status="read" if runtime_projection_routes.get("available") else "missing",
-                last_read_at=routes_read_at if runtime_projection_routes.get("available") else None,
-                required=False,
-                item_count=runtime_projection_route_health["goal_count"],
-            ),
-        ],
-        coverage=_status_coverage(
-            registry,
-            history=history,
-            queue=queue,
-            goal_filter=goal_filter,
-            activation_filter=activation_filter,
+    registry_members = registry_goals(registry)
+    sources = [
+        source_fact("registry", last_read_at=registry_read_at, item_count=len(registry_members)),
+        source_fact(
+            "global_registry",
+            read_status="read" if global_registry.get("available") else global_registry.get("read_status", "missing"),
+            last_read_at=global_registry_read_at if global_registry.get("available") else None,
+            required=False,
+            item_count=global_registry.get("global_goal_count"),
         ),
+        _run_index_source(history, read_at=history_read_at),
+        source_fact("goal_state_contract", last_read_at=contract_read_at),
+        source_fact(
+            "runtime_projection_routes",
+            read_status="read" if runtime_projection_routes.get("available") else "missing",
+            last_read_at=routes_read_at if runtime_projection_routes.get("available") else None,
+            required=False,
+            item_count=runtime_projection_route_health["goal_count"],
+        ),
+    ]
+    coverage = _status_coverage(
+        registry,
+        history=history,
+        queue=queue,
+        goal_filter=goal_filter,
+        activation_filter=activation_filter,
     )
+    try:
+        payload["projection_envelope"] = seal_projection_envelope(
+            projection="status", observed_at=now_utc_iso(), sources=sources, coverage=coverage,
+        )
+    except EffectRuntimeNodeProbeError as exc:
+        # A fresh Core install can read an empty status without a runtime.
+        # Only the TypeScript owner can attest freshness and coverage.
+        if (
+            not allow_unsealed_empty_status
+            or exc.diagnostic_code != "node_unavailable"
+            or not payload["ok"]
+            or registry_members
+            or payload["goal_count"] != 0
+            or queue.get("item_count") != 0
+            or coverage["expected_count"] != 0
+        ):
+            raise
+        payload.update(node_probe_diagnostic_fields(exc))
     return payload
 
 

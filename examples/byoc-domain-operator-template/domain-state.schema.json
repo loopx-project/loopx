@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Example order allocation",
+  "type": "object",
+  "required": ["order", "requested", "reserved", "store_identity"],
+  "additionalProperties": false,
+  "properties": {
+    "order": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"},
+    "requested": {"type": "integer", "minimum": 0, "maximum": 1000000},
+    "reserved": {"type": "integer", "minimum": 0, "maximum": 1000000},
+    "store_identity": {"type": "string", "pattern": "^postgresql:[0-9a-f]{32}$"}
+  }
+}

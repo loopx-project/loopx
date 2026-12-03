@@ -1903,6 +1903,17 @@ def _connected_agy_project(tmp_path: Path, name: str = "project") -> tuple[Path,
     return project, registry_path, runtime_root
 
 
+def _isolated_node_and_python(tmp_path, node_bin):
+    node_dir = tmp_path / "node-only-bin"
+    node_dir.mkdir()
+    (node_dir / "node").symlink_to(node_bin)
+
+    provider_venv = tmp_path / "provider-venv"
+    venv.EnvBuilder(symlinks=True, with_pip=False).create(provider_venv)
+    provider_python = provider_venv / "bin" / "python"
+    return node_dir, provider_python
+
+
 def test_real_cli_shim_activation_survives_old_snapshot_deletion_with_or_without_path(
     tmp_path: Path,
 ) -> None:
@@ -1911,13 +1922,7 @@ def test_real_cli_shim_activation_survives_old_snapshot_deletion_with_or_without
     repo_root = Path(__file__).resolve().parents[1]
     node_bin = shutil.which("node")
     assert node_bin is not None, "node is required for agent-onboard CLI probe"
-    node_dir = tmp_path / "node-only-bin"
-    node_dir.mkdir()
-    (node_dir / "node").symlink_to(node_bin)
-
-    provider_venv = tmp_path / "provider-venv"
-    venv.EnvBuilder(symlinks=True, with_pip=False).create(provider_venv)
-    provider_python = provider_venv / "bin" / "python"
+    node_dir, provider_python = _isolated_node_and_python(tmp_path, node_bin)
 
     v1 = tmp_path / "releases" / "v1"
     v2 = tmp_path / "releases" / "v2"
@@ -2245,13 +2250,7 @@ def test_invoked_release_shim_overrides_different_install_on_path(
     repo_root = Path(__file__).resolve().parents[1]
     node_bin = shutil.which("node")
     assert node_bin is not None, "node is required for agent-onboard CLI probe"
-    node_dir = tmp_path / "node-only-bin"
-    node_dir.mkdir()
-    (node_dir / "node").symlink_to(node_bin)
-
-    provider_venv = tmp_path / "provider-venv"
-    venv.EnvBuilder(symlinks=True, with_pip=False).create(provider_venv)
-    provider_python = provider_venv / "bin" / "python"
+    node_dir, provider_python = _isolated_node_and_python(tmp_path, node_bin)
 
     install_a = tmp_path / "install-a" / "release"
     install_b = tmp_path / "install-b" / "release"
@@ -2469,13 +2468,7 @@ def test_direct_release_invocation_picks_later_matching_shim_on_path(
     repo_root = Path(__file__).resolve().parents[1]
     node_bin = shutil.which("node")
     assert node_bin is not None, "node is required for agent-onboard CLI probe"
-    node_dir = tmp_path / "node-only-bin"
-    node_dir.mkdir()
-    (node_dir / "node").symlink_to(node_bin)
-
-    provider_venv = tmp_path / "provider-venv"
-    venv.EnvBuilder(symlinks=True, with_pip=False).create(provider_venv)
-    provider_python = provider_venv / "bin" / "python"
+    node_dir, provider_python = _isolated_node_and_python(tmp_path, node_bin)
 
     install_a_v1 = tmp_path / "install-a" / "releases" / "v1"
     install_a_v2 = tmp_path / "install-a" / "releases" / "v2"
@@ -2753,13 +2746,7 @@ def test_archive_rollback_to_pre_consolidation_release_preserves_saved_commands(
     repo_root = Path(__file__).resolve().parents[1]
     node_bin = shutil.which("node")
     assert node_bin is not None, "node is required for agent-onboard CLI probe"
-    node_dir = tmp_path / "node-only-bin"
-    node_dir.mkdir()
-    (node_dir / "node").symlink_to(node_bin)
-
-    provider_venv = tmp_path / "provider-venv"
-    venv.EnvBuilder(symlinks=True, with_pip=False).create(provider_venv)
-    provider_python = provider_venv / "bin" / "python"
+    node_dir, provider_python = _isolated_node_and_python(tmp_path, node_bin)
 
     home_dir = tmp_path / "fake-home"
     releases_dir = home_dir / ".local" / "share" / "loopx" / "releases"
@@ -2958,7 +2945,7 @@ def test_archive_rollback_to_pre_consolidation_release_preserves_saved_commands(
             check=False,
         )
         assert tick_help.returncode == 0, (label, tick_help.stderr)
-        assert "loopx.agy_goal_mode.host_runtime" in tick_help.stdout
+        assert "--cli-bin" in tick_help.stdout
 
     # Incomplete pre-#9510 snapshot missing host_runtime.py must still fail closed.
     (prev_release / "loopx" / "agy_goal_mode" / "host_runtime.py").unlink()
@@ -2994,3 +2981,100 @@ def test_archive_rollback_to_pre_consolidation_release_preserves_saved_commands(
     )
     assert failed_tick.returncode != 0
     assert "release root not found" in failed_tick.stderr
+
+
+def test_probe_cascade_summary_prefers_conversation_service_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import urllib.error
+    from loopx.capabilities.native_chat import antigravity_adapter as provider
+    from loopx.capabilities.native_chat import antigravity_discovery as discovery
+
+    calls: list[str] = []
+    next_response: dict[str, object] = {}
+
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._buf = io.BytesIO(body)
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return self._buf.read()
+
+    def fake_open(req: object, timeout: float = 0.0) -> _FakeResp:
+        full_url = str(getattr(req, "full_url", ""))
+        headers = {k.lower(): v for k, v in getattr(req, "header_items", lambda: [])()}
+        assert full_url.endswith("/product.v1.ConversationService/GetConversation")
+        assert headers.get("x-antigravity-csrf-token") == "csrf-fast"
+        assert timeout > 0
+        calls.append("ConversationService/GetConversation")
+        exc = next_response.get("raise")
+        if isinstance(exc, BaseException):
+            raise exc
+        return _FakeResp(json.dumps(next_response["body"]).encode("utf-8"))
+
+    fallback_calls: list[str] = []
+
+    def fake_rpc_post(
+        _url: str, _token: str, method: str, _payload: object, **_k: object
+    ) -> dict[str, object]:
+        fallback_calls.append(method)
+        return {
+            "trajectorySummaries": {
+                "conv-fast-1": {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "lastModifiedTime": "2026-12-01T10:00:00Z",
+                }
+            }
+        }
+
+    monkeypatch.setattr(discovery._NO_PROXY_OPENER, "open", fake_open)
+    monkeypatch.setattr(provider, "_rpc_post", fake_rpc_post)
+
+    # 1. Fast path hits ConversationService and avoids GetAllCascadeTrajectories completely.
+    for run_state, expected_status in (
+        ("RUN_STATE_IDLE", "CASCADE_RUN_STATUS_IDLE"),
+        ("RUN_STATE_RUNNING", "CASCADE_RUN_STATUS_RUNNING"),
+        ("RUN_STATE_CANCELLING", "CASCADE_RUN_STATUS_CANCELLING"),
+    ):
+        next_response = {
+            "body": {
+                "id": "conv-fast-1",
+                "state": {
+                    "runState": run_state,
+                    "updateTime": "2026-12-01T12:00:00Z",
+                },
+            }
+        }
+        probed = host_runtime._probe_cascade_summary(
+            "http://127.0.0.1:4100", "csrf-fast", "conv-fast-1"
+        )
+        assert probed is not None
+        assert probed[0] == expected_status
+        assert probed[1] == host_runtime._parse_iso_epoch("2026-12-01T12:00:00Z")
+    assert fallback_calls == []
+    assert len(calls) == 3
+
+    # 2. Fallbacks: transport error, wrong id, unknown runState, or IDLE without updateTime.
+    for bad in (
+        {"raise": urllib.error.URLError("unsupported")},
+        {"body": {"id": "other-conv", "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-01T12:00:00Z"}}},
+        {"body": {"id": "conv-fast-1", "state": {"runState": "RUN_STATE_UNKNOWN"}}},
+        {"body": {"id": "conv-fast-1", "state": {"runState": "RUN_STATE_IDLE"}}},
+    ):
+        fallback_calls.clear()
+        next_response = bad
+        probed = host_runtime._probe_cascade_summary(
+            "http://127.0.0.1:4100", "csrf-fast", "conv-fast-1"
+        )
+        assert probed == (
+            "CASCADE_RUN_STATUS_IDLE",
+            host_runtime._parse_iso_epoch("2026-12-01T10:00:00Z"),
+        )
+        assert fallback_calls == ["GetAllCascadeTrajectories"]

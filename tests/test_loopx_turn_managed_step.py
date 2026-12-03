@@ -544,7 +544,7 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     from tests.capabilities.test_pr_wait_observation import _invoke_turn
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_codex_cli import _fake_codex
-    from tests.test_loopx_turn_driver import _write_live_fixture
+    from tests.test_loopx_turn_driver import _link_fixture_goal_source, _write_live_fixture
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
@@ -562,6 +562,7 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     run = [*prefix, "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
         "--host", "codex-cli", "--codex-bin", str(executable), "--project", str(project),
+        "--codex-model", "fixture-model",
         "--validation-command-json", json.dumps([sys.executable, "-c",
             "from pathlib import Path; assert Path('validated-artifact').read_text() == 'independent marker'"]),
         "--no-global-sync", "--execute"]
@@ -573,7 +574,19 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     events_path = rollout_event_log_path(runtime, "loopx-turn-fixture")
     events = load_rollout_events(events_path)
     task = list_goal_todos(registry_path=registry, goal_id="loopx-turn-fixture", todo_id="todo_fixture0001")
-    managed = [*prefix, "turn", "managed-step", "--goal-id", "loopx-turn-fixture",
+    shared_runtime, shared_registry = _link_fixture_goal_source(tmp_path, registry)
+    linked = ["--registry", str(shared_registry), "--format", "json"]
+    inspect = ["turn", "inspect-journal", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--turn-key", turn_key]
+    direct_code, direct_inspection = _invoke_turn([*prefix, *inspect])
+    linked_code, linked_inspection = _invoke_turn([*linked, *inspect])
+    assert direct_code == linked_code == 0 and direct_inspection == linked_inspection
+    assert linked_inspection["journal_status"] == "failed"
+    assert linked_inspection["host_attempt_usage"] == {
+        "recorded_attempts": 1, "unobserved_attempts": 1, "measurements": [],
+    }
+
+    managed = [*linked, "turn", "managed-step", "--goal-id", "loopx-turn-fixture",
         "--agent-id", "codex-fixture", "--host", "codex-cli", "--turn-key", turn_key]
     code, continuation = _invoke_turn([*managed, "--observed-attempt", "1", "--observed-max-attempts", "3"])
     assert code == 0 and continuation["disposition"] == "wait", continuation
@@ -587,6 +600,10 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     assert len(invocations.read_text().splitlines()) == 1
 
     monkeypatch.setenv("FAKE_CODEX_FAIL", "0")
+    monkeypatch.setenv("FAKE_CODEX_TURN_EVENTS", json.dumps([
+        {"type": "turn.started"},
+        {"type": "turn.completed", "usage": {"input_tokens": 150, "cached_input_tokens": 12, "output_tokens": 9}},
+    ]))
     original_spend = turn_run_once.spend_quota_slot
     lost = []
 
@@ -599,6 +616,7 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
         return result
 
     monkeypatch.setattr(turn_run_once, "spend_quota_slot", lose_response)
+    run = [*linked, *run[len(prefix):]]
     code, committed = _invoke_turn([*run, "--resume-turn-key", turn_key, "--retry-failed-turn"])
     if lost_spend_response:
         assert code == 1 and "synthetic response lost" in json.dumps(committed), committed
@@ -607,6 +625,11 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     assert code == 0 and committed["status"] == "committed", json.dumps(committed)
     saved = load_turn_journal(path)
     assert saved["turn_key"] == turn_key and saved["host_attempt_count"] == 2
+    assert "resume" in json.loads(invocations.read_text().splitlines()[-1])
+    code, inspection = _invoke_turn([*linked, *inspect])
+    assert code == 0 and inspection["host_attempt_usage"] == {
+        "recorded_attempts": 2, "unobserved_attempts": 2, "measurements": [],
+    }
     assert [receipt["step_kind"] for receipt in saved["settlement_result"]["receipts"]] == [
         "validation", "durable_writeback", "quota_spend"]
     identity = saved["receipt"]["settlement_effect_id"]
@@ -617,3 +640,16 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     assert replay["effects"]["state_written"] is False and replay["effects"]["quota_spent"] is False
     assert len(invocations.read_text().splitlines()) == 2
     assert sum(event["event_kind"] == "quota_spend" for event in load_rollout_events(events_path)) == 1
+
+    stop_code, stopped = _invoke_turn([*prefix, "goal-lifecycle", "--goal-id", "loopx-turn-fixture",
+        "--operation", "stop", "--actor-kind", "owner", "--execute"])
+    assert stop_code == 0 and stopped["ok"], stopped
+    stopped_turn = [*run[len(linked):], "--turn-instance-id", "linked-stopped-new-turn"]
+    direct_code, direct_blocked = _invoke_turn([*prefix, *stopped_turn])
+    linked_code, linked_blocked = _invoke_turn([*linked, *stopped_turn])
+    assert direct_code == linked_code == 1
+    assert linked_blocked["error"] == direct_blocked["error"]
+    assert linked_blocked["effects"] == direct_blocked["effects"]
+    assert len(invocations.read_text().splitlines()) == 2
+    assert sum(event["event_kind"] == "quota_spend" for event in load_rollout_events(events_path)) == 1
+    assert not (shared_runtime / "goals" / "loopx-turn-fixture").exists()
