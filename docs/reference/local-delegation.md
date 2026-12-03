@@ -1555,7 +1555,9 @@ official source `2fbf4359` plus explicit npm runtime
 SDK/bundled runtime `0.1.5rc1` cannot resume across processes. Do not substitute
 `--dsh-runner`, a replacement home/session, or a changed provider endpoint.
 The native module, SDK/runtime closure, effective profile, patch and endpoint
-hash are compared again before model input. Missing/corrupt history refuses.
+hash are compared again before model input. Both the initial DSH process and
+the process started after confirmation load the selected native module and apply
+the supplied Cordis patch. Missing/corrupt history refuses.
 
 `--operation-source-route-json '{"host_surface":"registered-surface","thread_id":"registered-thread"}'`
 selects an already registered return audience when required. The original
@@ -1570,6 +1572,7 @@ Ordinary DSH and legacy Codex paths retain their existing behavior.
 中文：DSH 候选通过正常 CLI 显式加载绝对路径原生模块，并把相同参数保留在原
 delegation binding。保持原 runtime/home/patch、provider、模型/深度、token
 预算及 endpoint；不能换 session 绕过恢复失败。缺失/损坏历史在模型输入前拒绝。
+首次启动和确认后唤醒的 DSH 进程都会加载指定的原生模块，并应用传入的 Cordis 配置。
 配置可用不等于运行资格；夹具确认、派发、规范结果、原卡回传和真实交易分别验收。
 移除模块开关只关闭后续 Turn 的该 transport，不取消旧操作或解除未知结果；保留
 旧 pin 供回滚与原操作恢复，不改全局安装。
