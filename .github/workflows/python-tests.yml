@@ -6,6 +6,12 @@ on:
   # Inert until the main ruleset enables a merge queue; queue runs are full.
   merge_group:
   workflow_dispatch:
+    inputs:
+      retain_synthetic_visual_artifacts:
+        description: Retain synthetic browser screenshots
+        type: boolean
+        required: false
+        default: true
   schedule:
     # Complete default-branch qualification and next-Node probe, independent of pushes.
     - cron: "17 20 * * *"
@@ -216,7 +222,7 @@ jobs:
           python -m pip install --disable-pip-version-check -e ".[test]"
           node apps/presentation/dashboard/smoke/team-task-revalidation-smoke.mjs
       - name: Preserve synthetic original-task recovery views
-        if: always() && matrix.shard == 2
+        if: always() && matrix.shard == 2 && (github.event_name != 'workflow_dispatch' || inputs.retain_synthetic_visual_artifacts)
         uses: actions/upload-artifact@v7
         with:
           name: task-revalidation-${{ github.sha }}
@@ -529,7 +535,7 @@ jobs:
           retention-days: 3
 
       - name: Upload text document visual evidence
-        if: always() && hashFiles('output/playwright/personal-workspace/document-*.png') != ''
+        if: always() && hashFiles('output/playwright/personal-workspace/document-*.png') != '' && (github.event_name != 'workflow_dispatch' || inputs.retain_synthetic_visual_artifacts)
         uses: actions/upload-artifact@v7
         with:
           name: text-document-evidence-${{ matrix.shard }}
