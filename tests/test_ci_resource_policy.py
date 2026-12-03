@@ -414,14 +414,17 @@ def test_package_smoke_prepares_each_distribution_output_once_before_workspace()
     steps = jobs["core-companions"]["steps"] if "core-companions" in dependencies else core["steps"]
     prepare_outputs: list[str] = []
     distributions: set[str] = set()
-    prepare = ["uv", "run", "--extra", "test", "python", "packages/loopx-core/prepare.py"]
+    python_prefix = ["uv", "run", "--extra", "test", "python"]
+    prepare_script = (ROOT / "packages/loopx-core/prepare.py").resolve()
     for step in steps:
         normalized = re.sub(r"\\\n\s*", " ", str(step.get("run", "")))
         for line in normalized.splitlines():
-            if not line.lstrip().startswith("uv run "):
+            if not re.match(r"^\s*uv\s+run(?:\s|$)", line):
                 continue
             command = shlex.split(line)
-            if command[:len(prepare)] != prepare:
+            if command[:5] != python_prefix or len(command) <= len(python_prefix):
+                continue
+            if (ROOT / command[len(python_prefix)]).resolve() != prepare_script:
                 continue
             distribution = (
                 command[command.index("--distribution") + 1] if "--distribution" in command else "loopx-core"
