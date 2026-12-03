@@ -1,7 +1,7 @@
 import {ContextHelp} from "./context-help";
 import {useEffect, useRef, useState} from "react";
 import {Pause, Play, Settings2, Users, X} from "lucide-react";
-import {fetchLoopXMode, updateLoopXMode, fetchManagedTaskEntry, readManagedTaskValidation, startManagedTaskTurn,
+import {fetchLoopXMode, updateLoopXMode, fetchManagedTaskEntry, readManagedTaskOutcome, startManagedTaskTurn,
   type ManagedConversationTarget, type ManagedTaskEntry, type ManagedTaskTurn, type LoopXModeSnapshot, type LoopXModeSettings} from "../../data/chat";
 import {useWorkspaceI18n} from "./i18n";
 import {GoalTeamWork} from "./goal-team-work";
@@ -132,8 +132,10 @@ function ManagedTaskMode({target, onObserve}: NonNullable<GoalLoopXModeProps["ma
   // A fresh view can bind to the creation request even after a later Turn
   // completed the Task. Read the authoritative completion separately.
   const checkTurn = completedTask ? completedTask.completion_turn : attemptedTurn;
-  const observedCheck = !busy && checkTurn ? readManagedTaskValidation(checkTurn) : undefined;
+  const outcome = !busy && checkTurn ? readManagedTaskOutcome(checkTurn) : undefined;
+  const observedCheck = outcome?.validation;
   const validation = completedTask && observedCheck?.status !== "passed" ? undefined : observedCheck;
+  const quotaSlotsSpent = completedTask ? outcome?.quotaSlotsSpent : undefined;
   const creationPending = Boolean(originalCreation && !turn);
   const awaitingCheck = originalCreation && creationPending && read?.available && read.task.state === "unbound";
   const waiting = creationPending || Boolean(turn && !terminalTaskTurn(turn.status));
@@ -205,6 +207,9 @@ function ManagedTaskMode({target, onObserve}: NonNullable<GoalLoopXModeProps["ma
     </div>
     {validation ? <p role="status" className="goal-loopx-task-check" data-status={validation.status}>
       {t(`task.latestCheck.${validation.status}`)}
+      {quotaSlotsSpent === undefined ? null : <>{" · "}{t(
+        quotaSlotsSpent === 1 ? "task.completionQuota.one" : "task.completionQuota.other", {count: quotaSlotsSpent},
+      )}</>}
     </p> : null}
     {error ? <p className="personal-composer-error" role="alert">{error}</p> : null}
     {read && !ready && (!waiting || creationPending && read.task.state === "ready") && !read.task.canonical_done

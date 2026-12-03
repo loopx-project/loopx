@@ -4,9 +4,11 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+from ..effect_runtime import effect_runtime_request_scope
 from .replan_semantics_codec import project_replan_semantics
 
 
+@effect_runtime_request_scope()
 def receipt_bound_lifecycle_candidate(
     *,
     selected_obligation_id: str,

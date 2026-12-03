@@ -6,7 +6,7 @@ import type { Agent, AgentStatus, PreStepDecision } from '@deepseek-ai/dsh-agent
 import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionSeq, UserMessage } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, UserMessage } from '@deepseek-ai/dsh-session'
 import {
   LoopXCliError,
   cliErrorFields,
@@ -30,14 +30,22 @@ import type {
   GoalBarContinuationAdmissionV1,
 } from './goalbar/protocol.ts'
 import {
-  applyTodoUnitFoldAndPrefetch,
   createDefaultDshObsRunner,
-  decodeQuotaSettlementReadback,
   extractTodoIdFromQuotaAndHeartbeat,
-  preflightTodoUnitFoldForObs,
-  recordDshTodoUnitAnchor,
-  validateTodoUnitObsForExecution,
 } from './todo-unit-fold.ts'
+import {
+  anchorQueuedTodoUnit,
+  anchorTodoUnitOnSession,
+  clearTodoUnitSessionRetention,
+  foldSettledActiveTodoUnit,
+  noteTodoUnitSessionEvent,
+  rollbackQueuedTodoUnitAnchor,
+  settleTodoUnitWithCoalescing,
+} from './todo-unit-fold-coordinator.ts'
+import type {
+  TodoUnitFoldCoordinatorHost,
+  TodoUnitFoldRetentionSlice,
+} from './todo-unit-fold-coordinator.ts'
 import type {
   LoopXTodoFoldMessageSource,
   TodoUnitAnchor,
@@ -125,31 +133,12 @@ interface Reservation extends Binding {
   preserveAcrossPause: boolean
 }
 
-interface ActiveTodoUnitState {
-  readonly goalId: string
-  readonly agentId: string
-  readonly todoId?: string | undefined
-  readonly turnInstanceId: string
-  readonly contextEpoch: string
-  readonly startStepIndex: number
-  endStepIndex: number
-  anchor?: TodoUnitAnchor | undefined
-  admittedSeq?: SessionSeq | undefined
-  completedCleanly?: boolean | undefined
-}
-
-interface SessionDriverRetention {
+interface SessionDriverRetention extends TodoUnitFoldRetentionSlice {
   readonly agent: Agent
   paused: boolean
   goalBarPaused?: boolean
   admissionFailure?: GoalBarAdmissionFailureCategoryV1 | undefined
   reservation?: Reservation | undefined
-  todoUnitContextEpoch?: string | undefined
-  todoUnitStepCount?: number | undefined
-  activeTodoUnit?: ActiveTodoUnitState | undefined
-  todoUnitAnchors?: Map<string, TodoUnitAnchor> | undefined
-  todoUnitFolds?: Map<string, TodoUnitFoldOutcome> | undefined
-  todoUnitFoldsInFlight?: Map<string, Promise<TodoUnitFoldOutcome>> | undefined
 }
 
 // HMR can replace this module while the same Agent and Session keep running.
@@ -209,103 +198,6 @@ interface QueuePlan extends Binding {
   readonly taskBody: string
   readonly selectionRequired: boolean
   readonly todoId?: string | undefined
-}
-
-interface TodoUnitPrefetchPin {
-  readonly session: Agent['session']
-  readonly activationSession: Agent['session']
-  readonly activeUnit: ActiveTodoUnitState | undefined
-  readonly anchor: TodoUnitAnchor | undefined
-  readonly storedAnchor: TodoUnitAnchor | undefined
-  readonly stepCount: number
-  readonly nodes: readonly SessionSeq[]
-  readonly tailSeqs: readonly SessionSeq[]
-  readonly eventCount: number
-  readonly lastEventSeq: number
-}
-
-function isTodoUnitDriverQuiescent(agent: Agent, state: DriverState): boolean {
-  return agent.status === 'idle'
-    && !state.competing
-    && state.commands.size === 0
-    && !inboxHasPending(agent.inbox)
-    && state.activation.pendingModelCalls.size === 0
-    && agent.id === agent.session.id
-    && agent.id === agent.session.header.id
-}
-
-function captureTodoUnitPrefetchPin(
-  agent: Agent,
-  state: DriverState,
-  retained: SessionDriverRetention,
-  todoId: string,
-  anchor: TodoUnitAnchor | undefined,
-): TodoUnitPrefetchPin {
-  const session = agent.session
-  const nodes = [...session.surface.nodes]
-  const events = session.snapshotEvents()
-  const prefixCount = anchor?.prefixNodeCount ?? 0
-  return {
-    session,
-    activationSession: state.activation.session,
-    activeUnit: retained.activeTodoUnit,
-    anchor,
-    storedAnchor: todoId ? retained.todoUnitAnchors?.get(todoId) : undefined,
-    stepCount: retained.todoUnitStepCount ?? 0,
-    nodes,
-    tailSeqs: nodes.slice(prefixCount),
-    eventCount: events.length,
-    lastEventSeq: Number(events.at(-1)?.seq ?? 0),
-  }
-}
-
-function detectTodoUnitPrefetchInterference(
-  driverDisposed: boolean,
-  agent: Agent,
-  state: DriverState,
-  retained: SessionDriverRetention,
-  todoId: string,
-  anchorOverride: TodoUnitAnchor | undefined,
-  pin: TodoUnitPrefetchPin,
-): string | null {
-  if (
-    driverDisposed || state.stopping || agent.session !== pin.session
-    || state.activation.session !== pin.activationSession
-    || agent.id !== agent.session.id || agent.id !== agent.session.header.id
-  ) {
-    return 'session_changed_during_prefetch'
-  }
-  if (retained.activeTodoUnit !== pin.activeUnit) {
-    return 'active_unit_changed_during_prefetch'
-  }
-  const currentStoredAnchor = todoId ? retained.todoUnitAnchors?.get(todoId) : undefined
-  const currentAnchor = anchorOverride ?? currentStoredAnchor
-  if (
-    currentAnchor !== pin.anchor
-    || currentStoredAnchor !== pin.storedAnchor
-    || (retained.todoUnitStepCount ?? 0) !== pin.stepCount
-  ) {
-    return 'segment_advanced_during_prefetch'
-  }
-  const events = pin.session.snapshotEvents()
-  const newEvents = events.filter((ev, idx) => idx >= pin.eventCount || Number(ev.seq) > pin.lastEventSeq)
-  if (newEvents.some(ev => ev.type === 'user/message')) {
-    return 'user_message_during_prefetch'
-  }
-  if (newEvents.some(ev => (
-    ev.type === 'step/start' || ev.type === 'turn/start'
-    || ev.type === 'assistant/message' || ev.type === 'tool/call' || ev.type === 'tool/result'
-  ))) {
-    return 'segment_advanced_during_prefetch'
-  }
-  const liveNodes = pin.session.surface.nodes
-  if (liveNodes.length !== pin.nodes.length || liveNodes.some((seq, idx) => seq !== pin.nodes[idx])) {
-    return 'tail_changed_during_prefetch'
-  }
-  if (!isTodoUnitDriverQuiescent(agent, state)) {
-    return 'non_quiescent_boundary'
-  }
-  return null
 }
 
 interface WaitPlan {
@@ -1017,15 +909,25 @@ export class LoopXContinuationDriver {
         : undefined)
   }
 
+  private todoUnitCoordinatorHost(state: DriverState): TodoUnitFoldCoordinatorHost {
+    return {
+      policy: this.todoUnitFold,
+      runObsCommand: this.runObsCommand,
+      runner: this.runner,
+      isDisposed: () => this.disposed,
+      warn: message => this.warn(message),
+      ensureReady: (signal, session) => this.ensureReady(state, signal, session),
+    }
+  }
+
   /** Record a Todo semantic-unit anchor pinning parent KV prefix Q before exploratory steps. */
   anchorTodoUnit(agent: Agent, input: TodoUnitAnchorInput): TodoUnitAnchor | null {
-    if (this.todoUnitFold?.enabled !== true) return null
-    if (typeof agent.session.deriveMessages !== 'function') return null
-    const anchor = recordDshTodoUnitAnchor(agent.session, input)
-    const retained = retainedState(agent, agent.session)
-    retained.todoUnitAnchors ??= new Map()
-    retained.todoUnitAnchors.set(anchor.todoId, anchor)
-    return anchor
+    return anchorTodoUnitOnSession(
+      agent,
+      retainedState(agent, agent.session),
+      this.todoUnitFold,
+      input,
+    )
   }
 
   /**
@@ -1034,137 +936,15 @@ export class LoopXContinuationDriver {
    * quiescent boundaries while keeping parent prefix Q byte-identical and tool pairing valid.
    */
   onTodoUnitSettled(agent: Agent, request: TodoUnitFoldRequest): Promise<TodoUnitFoldOutcome> {
-    const policy = this.todoUnitFold
-    if (policy?.enabled !== true) {
-      return Promise.resolve(applyTodoUnitFoldAndPrefetch(agent.session, policy, request))
-    }
     const state = this.stateFor(agent)
     const retained = retainedState(agent, agent.session)
-    const foldKey = request.completionReceipt?.completionReceiptId
-      ? `${request.todoId}:${request.turnInstanceId}:${request.completionReceipt.completionReceiptId}:${request.contextEpoch}`
-      : undefined
-    const cached = foldKey !== undefined ? retained.todoUnitFolds?.get(foldKey) : undefined
-    if (cached !== undefined) {
-      return Promise.resolve(cached)
-    }
-    if (foldKey !== undefined) {
-      const inFlight = retained.todoUnitFoldsInFlight?.get(foldKey)
-      if (inFlight !== undefined) {
-        return inFlight
-      }
-      const inFlightMap = retained.todoUnitFoldsInFlight ??= new Map()
-      let resolveExecution!: (outcome: TodoUnitFoldOutcome) => void
-      let rejectExecution!: (reason: unknown) => void
-      const execution = new Promise<TodoUnitFoldOutcome>((resolve, reject) => {
-        resolveExecution = resolve
-        rejectExecution = reject
-      })
-      // Register before invoking executeTodoUnitSettled so synchronous re-entry
-      // inside runObsCommand joins the single in-flight observation execution.
-      inFlightMap.set(foldKey, execution)
-      void this.executeTodoUnitSettled(agent, state, retained, policy, request, foldKey).then(
-        outcome => {
-          if (inFlightMap.get(foldKey) === execution) {
-            inFlightMap.delete(foldKey)
-          }
-          resolveExecution(outcome)
-        },
-        reason => {
-          if (inFlightMap.get(foldKey) === execution) {
-            inFlightMap.delete(foldKey)
-          }
-          rejectExecution(reason)
-        },
-      )
-      return execution
-    }
-    return this.executeTodoUnitSettled(agent, state, retained, policy, request, undefined)
-  }
-
-  private async executeTodoUnitSettled(
-    agent: Agent,
-    state: DriverState,
-    retained: SessionDriverRetention,
-    policy: TodoUnitFoldPolicy,
-    request: TodoUnitFoldRequest,
-    foldKey: string | undefined,
-  ): Promise<TodoUnitFoldOutcome> {
-    const quiescent = isTodoUnitDriverQuiescent(agent, state)
-      && typeof agent.session.header.cwd === 'string'
-      && agent.session.header.cwd.length > 0
-      && request.quiescentBoundary !== false
-    const sessionCwd = agent.session.header.cwd
-    let storedAnchor = retained.todoUnitAnchors?.get(request.todoId)
-    let effectiveRequest: TodoUnitFoldRequest = {
-      ...request,
-      quiescentBoundary: quiescent,
-    }
-    let foldSession = agent.session
-    const preflight = preflightTodoUnitFoldForObs(agent.session, policy, effectiveRequest, storedAnchor)
-    if (!preflight.ok) {
-      return preflight.outcome
-    }
-    if (
-      typeof sessionCwd === 'string'
-      && sessionCwd.length > 0
-      && this.runObsCommand !== undefined
-    ) {
-      const safeArgv = validateTodoUnitObsForExecution(request.obsNextCmd)
-      if (safeArgv !== null && request.obsNextCmd !== undefined) {
-        const prefetchPin = captureTodoUnitPrefetchPin(agent, state, retained, request.todoId, preflight.anchor)
-        const obsRes = await this.runObsCommand(safeArgv, sessionCwd)
-        const interferenceReason = detectTodoUnitPrefetchInterference(
-          this.disposed,
-          agent,
-          state,
-          retained,
-          request.todoId,
-          request.anchor,
-          prefetchPin,
-        )
-        const obsNextCmd = {
-          ...request.obsNextCmd,
-          command: safeArgv,
-          exitCode: obsRes.exitCode,
-          output: obsRes.output,
-          timedOut: obsRes.timedOut,
-          truncated: obsRes.truncated,
-        }
-        if (interferenceReason !== null) {
-          if (
-            interferenceReason === 'user_message_during_prefetch'
-            || interferenceReason === 'active_unit_changed_during_prefetch'
-            || interferenceReason === 'tail_changed_during_prefetch'
-          ) {
-            retained.todoUnitAnchors?.delete(request.todoId)
-          }
-          foldSession = prefetchPin.session
-          storedAnchor = prefetchPin.storedAnchor
-          effectiveRequest = {
-            ...effectiveRequest,
-            quiescentBoundary: false,
-            nonQuiescentReason: interferenceReason,
-            expectedTailSeqs: prefetchPin.tailSeqs,
-            obsNextCmd,
-          }
-        } else {
-          effectiveRequest = {
-            ...effectiveRequest,
-            expectedTailSeqs: prefetchPin.tailSeqs,
-            obsNextCmd,
-          }
-        }
-      }
-    }
-    const outcome = applyTodoUnitFoldAndPrefetch(foldSession, policy, effectiveRequest, storedAnchor)
-    if (outcome.operator === 'FoldToReceipt') {
-      retained.todoUnitAnchors?.delete(request.todoId)
-      if (foldKey !== undefined) {
-        retained.todoUnitFolds ??= new Map()
-        retained.todoUnitFolds.set(foldKey, outcome)
-      }
-    }
-    return outcome
+    return settleTodoUnitWithCoalescing(
+      this.todoUnitCoordinatorHost(state),
+      agent,
+      state,
+      retained,
+      request,
+    )
   }
 
   /** Named alias matching FoldAndPrefetch hook semantics on the real Driver. */
@@ -1195,12 +975,7 @@ export class LoopXContinuationDriver {
     state.schedulerToken = ''
     state.unchangedPolls = 0
     state.commands.clear()
-    const retained = retainedState(agent, agent.session)
-    retained.todoUnitAnchors?.clear()
-    retained.todoUnitFolds?.clear()
-    retained.activeTodoUnit = undefined
-    retained.todoUnitContextEpoch = undefined
-    retained.todoUnitStepCount = 0
+    clearTodoUnitSessionRetention(retainedState(agent, agent.session))
     state.activation = foldSessionActivation(agent.session)
     this.requestEvaluation(state)
   }
@@ -1354,30 +1129,22 @@ export class LoopXContinuationDriver {
       }
       return
     }
-    if (event.type === 'user/message'
+    const matchedReservation = event.type === 'user/message'
       && state.reservation !== undefined
-      && event.data.id === state.reservation.messageId) {
+      && event.data.id === state.reservation.messageId
+    if (matchedReservation && state.reservation !== undefined) {
       state.reservation.phase = 'admitted'
-      const retained = retainedState(agent, agent.session)
-      if (retained.activeTodoUnit?.turnInstanceId === state.reservation.turnInstanceId) {
-        retained.activeTodoUnit.admittedSeq = event.seq
-      }
+    }
+    noteTodoUnitSessionEvent(
+      retainedState(agent, agent.session),
+      event,
+      state.reservation?.turnInstanceId,
+      matchedReservation,
+    )
+    if (matchedReservation) {
       return
     }
-    if (event.type === 'user/message' && event.data.source?.kind === 'user') {
-      retainedState(agent, agent.session).activeTodoUnit = undefined
-    }
-    if (event.type === 'step/start') {
-      const retained = retainedState(agent, agent.session)
-      retained.todoUnitStepCount = (retained.todoUnitStepCount ?? 0) + 1
-    }
     if (event.type === 'turn/end') {
-      const retained = retainedState(agent, agent.session)
-      const active = retained.activeTodoUnit
-      if (active !== undefined && active.completedCleanly === undefined) {
-        active.endStepIndex = Math.max(active.startStepIndex, retained.todoUnitStepCount ?? active.startStepIndex)
-        active.completedCleanly = event.data.reason.kind === 'completed'
-      }
       if (event.data.reason.kind === 'max-tokens' || event.data.reason.kind === 'aborted') {
         this.setErrorPause(state, true)
         this.cancelPending(state)
@@ -1675,30 +1442,15 @@ export class LoopXContinuationDriver {
     this.clearAdmissionFailure(state)
     if (!this.ready(state) || state.agent.session !== plan.session) return true
     const message = automaticMessage(plan)
-    if (this.todoUnitFold?.enabled === true) {
-      const retained = retainedState(state.agent, plan.session)
-      const contextEpoch = retained.todoUnitContextEpoch
-        ??= `dsh:${plan.session.header.id}:${randomUUID()}`
-      const startStepIndex = retained.todoUnitStepCount ?? 0
-      const anchor = plan.todoId !== undefined
-        ? this.anchorTodoUnit(state.agent, {
-          todoId: plan.todoId,
-          turnInstanceId: plan.turnInstanceId,
-          contextEpoch,
-          anchorStepIndex: startStepIndex,
-        })
-        : null
-      retained.activeTodoUnit = {
-        goalId: plan.goalId,
-        agentId: plan.agentId,
-        todoId: plan.todoId,
-        turnInstanceId: plan.turnInstanceId,
-        contextEpoch,
-        startStepIndex,
-        endStepIndex: startStepIndex,
-        anchor: anchor ?? undefined,
-      }
-    }
+    anchorQueuedTodoUnit({
+      agent: state.agent,
+      retained: retainedState(state.agent, plan.session),
+      policy: this.todoUnitFold,
+      goalId: plan.goalId,
+      agentId: plan.agentId,
+      turnInstanceId: plan.turnInstanceId,
+      todoId: plan.todoId,
+    })
     const reservation: Reservation = {
       messageId: message.id,
       content: message.content,
@@ -1715,13 +1467,7 @@ export class LoopXContinuationDriver {
       state.agent.followup(message)
     } catch (error: unknown) {
       if (this.todoUnitFold?.enabled === true) {
-        const retained = retainedState(state.agent, plan.session)
-        if (retained.activeTodoUnit?.turnInstanceId === plan.turnInstanceId) {
-          if (retained.activeTodoUnit.todoId !== undefined) {
-            retained.todoUnitAnchors?.delete(retained.activeTodoUnit.todoId)
-          }
-          retained.activeTodoUnit = undefined
-        }
+        rollbackQueuedTodoUnitAnchor(retainedState(state.agent, plan.session), plan.turnInstanceId)
       }
       this.retireReservation(state)
       this.warn(`dsh-loopx-driver: could not queue same-session work: ${renderThrown(error)}`)
@@ -2036,110 +1782,16 @@ export class LoopXContinuationDriver {
     quota: Record<string, unknown>,
     signal: AbortSignal,
   ): Promise<void> {
-    const policy = this.todoUnitFold
-    if (policy?.enabled !== true) return
-    const retained = retainedState(state.agent, state.activation.session)
-    const active = retained.activeTodoUnit
-    if (
-      active === undefined
-      || active.goalId !== binding.goalId
-      || active.agentId !== binding.agentId
-      || active.completedCleanly !== true
-      || state.activation.pendingSelection !== undefined
-      || state.pauseAfterTurnError
-    ) {
-      return
-    }
-    const recovery = record(quota.unsettled_host_turn_recovery)
-    if (
-      recovery?.schema_version === 'unsettled_host_turn_recovery_v0'
-      && recovery.state === 'attention_required'
-    ) {
-      retained.activeTodoUnit = undefined
-      return
-    }
-    const receiptAnchor = active.anchor
-      ?? (active.todoId !== undefined ? retained.todoUnitAnchors?.get(active.todoId) : undefined)
-    const receiptPin = captureTodoUnitPrefetchPin(
-      state.agent,
+    await foldSettledActiveTodoUnit({
+      host: this.todoUnitCoordinatorHost(state),
+      command,
+      agent: state.agent,
       state,
-      retained,
-      active.todoId ?? '',
-      receiptAnchor,
-    )
-    try {
-      const readback = await runJsonCommand(command, [
-        '--registry', '.loopx/registry.json', '--format', 'json', 'quota', 'receipt',
-        '--include-settlement',
-        '--goal-id', binding.goalId, '--agent-id', binding.agentId,
-        '--turn-instance-id', active.turnInstanceId,
-      ], {
-        runner: this.runner,
-        cwd: state.agent.session.header.cwd,
-        signal,
-      })
-      this.ensureReady(state, signal, state.activation.session)
-      if (
-        detectTodoUnitPrefetchInterference(
-          this.disposed,
-          state.agent,
-          state,
-          retained,
-          active.todoId ?? '',
-          active.anchor,
-          receiptPin,
-        ) !== null
-      ) {
-        return
-      }
-      const decoded = decodeQuotaSettlementReadback(
-        readback,
-        binding.goalId,
-        binding.agentId,
-        active.turnInstanceId,
-        active.todoId,
-      )
-      if (!decoded.verified) {
-        retained.activeTodoUnit = undefined
-        return
-      }
-      const receipt = decoded.completionReceipt
-      if (active.anchor === undefined && active.admittedSeq !== undefined) {
-        this.anchorTodoUnit(state.agent, {
-          todoId: receipt.todoId,
-          turnInstanceId: active.turnInstanceId,
-          contextEpoch: active.contextEpoch,
-          anchorStepIndex: active.startStepIndex,
-          anchorSurfaceSeq: active.admittedSeq,
-        })
-      }
-      const nextTodoId = extractTodoIdFromQuotaAndHeartbeat(quota)
-      const obsNextCmd = policy.resolveObsNextCmd?.({
-        goalId: binding.goalId,
-        agentId: binding.agentId,
-        settledTodoId: receipt.todoId,
-        nextTodoId,
-        quota,
-      }) ?? policy.obsNextCmd
-      await this.onTodoUnitSettled(state.agent, {
-        todoId: receipt.todoId,
-        turnInstanceId: active.turnInstanceId,
-        contextEpoch: active.contextEpoch,
-        nowStepIndex: Math.max(active.startStepIndex, active.endStepIndex),
-        completionReceipt: receipt,
-        obsNextCmd,
-        failureFacts: policy.defaultFailureFacts,
-        openObligations: policy.defaultOpenObligations,
-        quiescentBoundary: true,
-      })
-    } catch (error: unknown) {
-      if (error instanceof LoopXCliError && error.kind === 'aborted') throw error
-      this.warn(`dsh-loopx-driver: todo_unit_fold_kept_raw error=${renderThrown(error)}`)
-    } finally {
-      if (retained.activeTodoUnit === active) {
-        retained.activeTodoUnit = undefined
-      }
-    }
+      retained: retainedState(state.agent, state.activation.session),
+      binding,
+      quota,
+      signal,
+    })
   }
 
   private async readSelectionReceipt(
