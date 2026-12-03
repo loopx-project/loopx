@@ -28,6 +28,7 @@ from ...file_lock import (
     LockAcquisitionPolicy,
     LockAcquireTimeoutError,
     exclusive_file_lock,
+    write_bytes_atomic,
 )
 from ...control_plane.collaboration import conversation_scope
 from ...control_plane.collaboration.goal_instance_scope import (
@@ -50,6 +51,7 @@ from ...control_plane.collaboration.inbox import (
     reply_status as reply_status,
 )
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
+from ...control_plane.runtime.file_paths import windows_extended_path
 from ...control_plane.collaboration.source_chat_observation import original_delivery_facts
 from ..native_chat.file_discovery import file_change_fingerprint
 
@@ -867,9 +869,27 @@ def _delivery_fingerprint(path: Path) -> tuple[int, ...] | None:
 class _TerminalReturnScanCache:
     """Retain verified terminal fingerprints and the hosted scan position between ticks."""
 
-    def __init__(self) -> None:
+    def __init__(self, position_path: Path | None = None) -> None:
         self._terminal: dict[tuple[bool, Path], tuple[int, ...]] = {}
+        self._position_path = position_path
         self.after_request_id: str | None = None
+        if position_path is not None:
+            try:
+                with position_path.open("rb") as stream:
+                    saved = stream.read(66).decode("ascii").removesuffix("\n")
+                if BARE_SHA256_PATTERN.fullmatch(saved):
+                    self.after_request_id = saved
+            except (OSError, UnicodeError):
+                pass  # The scan can start from the beginning without a scheduling hint.
+
+    def advance(self, request_id: str) -> None:
+        self.after_request_id = request_id
+        if self._position_path is not None:
+            try:
+                write_bytes_atomic(self._position_path, (request_id + "\n").encode("ascii"),
+                                   directory_mode=0o700, fsync_directory=True, replace_retry_seconds=0.5)
+            except OSError:
+                logging.getLogger(__name__).warning("Manager return scan position unavailable")
 
     def matches(self, key: tuple[bool, Path], fp: tuple[int, ...]) -> bool:
         return self._terminal.get(key) == fp
@@ -984,7 +1004,7 @@ def drain(root, registry, store, external_sender, *, now=None, cancelled=lambda:
             logging.getLogger(__name__).warning("Manager return transaction unavailable")
         if processed >= 20:
             if scan_cache is not None:
-                scan_cache.after_request_id = path.parent.name
+                scan_cache.advance(path.parent.name)
             break
     return processed
 
@@ -1047,7 +1067,9 @@ class ReturnService:
     def __init__(self, root, registry, store, external_sender):
         self.args = (root, registry, store, external_sender)
         self.stop = threading.Event()
-        self._scan_cache = _TerminalReturnScanCache()
+        scope = _hash([str(root.resolve()), str(registry.resolve())])
+        position = windows_extended_path(store.root / "manager-return-scan" / (scope + ".txt"))
+        self._scan_cache = _TerminalReturnScanCache(position)
         self._execution_pump = None
         self._return_worker = HostedWorker(target=self.run, stop=self.stop,
                                           name="loopx-manager-returns", retry_seconds=3)

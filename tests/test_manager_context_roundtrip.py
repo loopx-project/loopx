@@ -1,6 +1,6 @@
 """One delegation automatically returns a conclusion without a second question."""
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 import json
 import os
 import threading
@@ -2111,7 +2111,8 @@ def test_return_service_can_close_before_start(flow):
     assert not service.thread.is_alive()
 
 
-def test_busy_return_service_reaches_later_requests_on_the_next_tick(flow):
+@pytest.mark.parametrize("restart", [False, True], ids=["same-service", "restarted-service"])
+def test_busy_return_service_reaches_later_requests_on_the_next_tick(flow, restart):
     root, registry, store, create = flow
     routes = {}
     for _ in range(21):
@@ -2132,12 +2133,17 @@ def test_busy_return_service_reaches_later_requests_on_the_next_tick(flow):
     def no_provider(*_):
         pytest.fail("local results must not be dispatched through a provider")
 
-    with closing(ReturnService(root, registry, store, no_provider)) as service:
+    with ExitStack() as services:
+        service = services.enter_context(closing(ReturnService(root, registry, store, no_provider)))
         service._return_step()
         assert all(len(returned(rid)) == 1 for rid in busy)
         assert returned(waiting) == []
         for rid in busy:
             report(root, "research", "worker", rid, "conclusion", "A new update.", update_id="update-1")
+        if restart:
+            service.close()
+            store = ChatSessionStore(store.root.parent)
+            service = services.enter_context(closing(ReturnService(root, registry, store, no_provider)))
 
         service._return_step()
         assert len(returned(waiting)) == 1
