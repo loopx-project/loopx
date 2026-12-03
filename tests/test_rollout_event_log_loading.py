@@ -219,6 +219,17 @@ def test_strict_rollout_read_still_reports_the_original_line(
         list(iter_rollout_events(log, strict=True))
 
 
+def _quota_run_event(*, run_id, recorded_at):
+    return build_rollout_event(
+        goal_id="goal-a",
+        event_kind="quota_should_run",
+        agent_id="agent-a",
+        run_id=run_id,
+        status="run",
+        recorded_at=recorded_at,
+    )
+
+
 @pytest.mark.parametrize("idempotent", [False, True])
 @pytest.mark.parametrize(
     "torn_record",
@@ -234,27 +245,13 @@ def test_append_starts_a_new_row_after_a_torn_final_record(
     torn_record: bytes,
 ) -> None:
     log_path = tmp_path / "rollout-event-log.jsonl"
-    existing = build_rollout_event(
-        goal_id="goal-a",
-        event_kind="quota_should_run",
-        agent_id="agent-a",
-        run_id="turn-before",
-        status="run",
-        recorded_at="2026-09-22T00:00:00Z",
-    )
+    existing = _quota_run_event(run_id="turn-before", recorded_at="2026-09-22T00:00:00Z")
     log_path.write_bytes(
         json.dumps(existing, sort_keys=True).encode("utf-8")
         + b"\n"
         + torn_record
     )
-    event = build_rollout_event(
-        goal_id="goal-a",
-        event_kind="quota_should_run",
-        agent_id="agent-a",
-        run_id="turn-a",
-        status="run",
-        recorded_at="2026-09-23T00:00:00Z",
-    )
+    event = _quota_run_event(run_id="turn-a", recorded_at="2026-09-23T00:00:00Z")
 
     if idempotent:
         written, appended = append_rollout_event_once(
@@ -277,14 +274,7 @@ def test_unterminated_json_row_is_not_an_existing_record(
 ) -> None:
     """A row missing its committing newline is not a deduplication record."""
     log_path = tmp_path / "rollout-event-log.jsonl"
-    event = build_rollout_event(
-        goal_id="goal-a",
-        event_kind="quota_should_run",
-        agent_id="agent-a",
-        run_id="turn-a",
-        status="run",
-        recorded_at="2026-09-23T00:00:00Z",
-    )
+    event = _quota_run_event(run_id="turn-a", recorded_at="2026-09-23T00:00:00Z")
     encoded = json.dumps(event, sort_keys=True, ensure_ascii=False).encode("utf-8")
     log_path.write_bytes(encoded)
     # The diagnostic reader still sees the decodable tail row.
@@ -357,14 +347,7 @@ def test_append_replays_an_event_before_a_mid_utf8_torn_record(
     idempotent: bool,
 ) -> None:
     log_path = tmp_path / "rollout-event-log.jsonl"
-    event = build_rollout_event(
-        goal_id="goal-a",
-        event_kind="quota_should_run",
-        agent_id="agent-a",
-        run_id="turn-a",
-        status="run",
-        recorded_at="2026-09-23T00:00:00Z",
-    )
+    event = _quota_run_event(run_id="turn-a", recorded_at="2026-09-23T00:00:00Z")
     torn_record = b'{"summary":"' + "雪".encode()[:2]
     original = (
         json.dumps(event, sort_keys=True, ensure_ascii=False).encode("utf-8")

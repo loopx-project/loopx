@@ -1,13 +1,15 @@
 # RFC: Session and Quota Fabric for Single-Workbench Convergence (v0)
 
-- **RFC status:** Accepted
+- **RFC status:** Superseded
 - **Supersedes / closes:** none
-- **Delivery maturity:** Partial (M0 L0 contract increment). The pre-PR baseline (`45c015ffd9`) provides `ssh_host_catalog_v0`, `CHAT_SESSION_MODES` (`managed_runtime`, `attached_host`), and `GoalAgentWorkPage`; this PR's M0 increment adds `session_quota_fabric_contract.ts`, `session_quota_fabric.ts`, `effect_runtime_handlers.ts` registrations, optional `ssh_host_catalog_v0` observation pass-through, and `vocabulary_v0.json` entries. Host runtime adapters (M1) and dashboard UI composition (M2) remain staged follow-on slices.
+- **Superseded by:** [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) — P0-1 Single-Workbench Convergence
+- **Delivery maturity:** Partial; the M0 L0 contract increment shipped and remains reusable, while the frontend convergence direction is superseded by Issue #9852 P0-1 Single-Workbench Convergence.
 - **Authors / owners:** Architecture convergence workgroup; control-plane ownership, package boundaries, and merge authorization belong to LoopX maintainers
 - **Created:** 2026-11-17
-- **Last normative revision:** 2026-11-24
-- **Implementation baseline:** `45c015ffd9` (pre-PR baseline audited before adding this M0 L0 contract slice)
+- **Last normative revision:** 2026-12-02
+- **Implementation baseline:** `45c015ffd9` for the shipped M0 L0 contract increment; `a49c9a084` for the P0-1 supersession record
 - **Related contracts:**
+  [Steward unified entry](steward-unified-entry-v0.md),
   [Agent session execution modes](agent-session-execution-modes-v0.md),
   [Desktop execution frontends](desktop-execution-frontends-v0.md),
   [Single-owner local daemon](single-owner-local-daemon-v0.md),
@@ -20,13 +22,28 @@
 
 ## Document map and maintenance contract
 
-Sections 1–10 define the durable design and acceptance contract. Section 11
-defines the normative delivery plan. Section 12 records open decisions where
-recommendations are non-binding until accepted by maintainers. No dated log
-headings appear above appendices; historical checkpoints belong in
-[`ledger/`](ledger/README.md). This English specification and its
-[Chinese mirror](./session-and-quota-fabric-v0.zh-CN.md) are semantic mirrors and stay synchronized for
-all normative rules.
+This RFC is **Superseded** by [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) P0-1 Single-Workbench Convergence. The Supersession Disposition section below records the retained L0 contract boundary, the superseded frontend-shell decision, and the P0-1 single-stack convergence plan with V1 acceptance criteria. Sections 1–10 preserve the retained L0 contract and safety invariants alongside historical frontend-shell clauses that no longer govern. Sections 11–12 record historical delivery milestones and open decisions. No dated log headings appear above appendices; historical checkpoints belong in [`ledger/`](ledger/README.md). This English specification and its [Chinese mirror](./session-and-quota-fabric-v0.zh-CN.md) are semantic mirrors and stay synchronized for all normative rules.
+
+## Supersession disposition and P0-1 convergence scope
+
+### Superseded direction versus retained L0 contracts
+
+1. **Superseded frontend convergence direction.** This RFC's original frontend convergence decision designating `apps/presentation/dashboard` as the sole frontend entry point and rejecting `apps/workbench` is superseded by **[Issue #9852](https://github.com/loopx-project/loopx/issues/9852) P0-1 Single-Workbench Convergence**. Under P0-1, `apps/workbench` — combining a persistent TypeScript Daemon and a unified React Web frontend — is the sole local interaction and control-plane host.
+2. **Retained L0 contracts and safety invariants.** All shipped M0 L0 control-plane primitives and safety invariants remain active and reusable under `apps/workbench`:
+   - **L0 contract modules:** Typed L0 codecs, projections, and handover evaluators in [`session_quota_fabric_contract.ts`](../../../loopx/control_plane/collaboration/session_quota_fabric_contract.ts) and [`session_quota_fabric.ts`](../../../loopx/control_plane/collaboration/session_quota_fabric.ts), together with `effect_runtime_handlers.ts` registrations, optional `ssh_host_catalog_v0` observation pass-through, and `vocabulary_v0.json` entries.
+   - **I1 — Single Core authority and fail-closed SSH catalog validation:** Fail-closed SSH catalog validation against authoritative `ssh_host_catalog_v0` aliases and single Core write authority over Goal, Todo, claim, lease, quota, Turn, and Gate state.
+   - **I2 — Opaque `profile_id` privacy boundary:** Opaque `profile_id` identifiers and public-safe text validation via `assertPublicSafeFabricText`.
+   - **I3–I5 — Shared Gate, Turn/lease fencing, and feature-off parity:** Shared Gate confirmation, Turn and lease fencing across handover prohibiting implicit `attached_host` <-> `managed_runtime` mode switching, and feature-off byte parity with `unknown` quota protection.
+
+### P0-1 Single-Workbench Convergence phased scope and V1 acceptance criteria
+
+| Phase | Priority | Convergence scope |
+| --- | --- | --- |
+| **V1 Foundation Must-Converge** | P0 | 1. **Complete Todo read/write and governance:** create, claim, edit, and blocked recovery, Todo Inspector, completed-history search, and `DeliveryWorkMap`.<br>2. **Unified `TypedActions` approval cards:** integrate all 15 `TypedActions` types into single-column `StewardInlineCards`, including HTTP `409` stale-revision regeneration.<br>3. **Control-plane transport, lifecycle, and Goal creation alignment:** align proxy ports and wire the 4 exclusive `status_server` API groups, coordinate `loopx workbench start` with Core lifecycle, remove the hardcoded `1.4.2` version lock in `ext-loopx`, and lift the `--scan-path` and 4-agent restrictions on Goal creation.<br>4. **Dual-track ledger unification and single-owner promotion:** build on Steward S1–S3 to present `steward_tasks` and Core `Goals/Todos` in one unified view with explicit one-way promotion adhering to the single-owner fence in [`steward-unified-entry-v0.md` §5.6](steward-unified-entry-v0.md#56-progressive-promotion-to-long-horizon-loopx-goals). |
+| **Phase 2** | P1 | Research, Explore, and trajectory deep-dive; delivery review and periodic reports; Goal-level governance settings; consolidation of the three Lark channel paths. |
+| **Follow-on** | P2 | Benchmark and Frontstage tools; C2 retirement of the four Python `ThreadingHTTPServer` instances; C4 slimming of the Tauri Desktop wrapper. |
+
+**V1 acceptance criteria:** Running `apps/workbench` alone completes the daily Goal lifecycle end to end: create, inspect, approve, and modify.
 
 ---
 
@@ -38,43 +55,43 @@ all normative rules.
    evaluation (`governed_session_handover_proposal_v0`) into a standalone L0
    control-plane contract implemented in
    [`session_quota_fabric.ts`](../../../loopx/control_plane/collaboration/session_quota_fabric.ts),
-   independently deliverable without waiting for a new frontend shell.
+   independently deliverable and reusable across hosts.
 2. **What stays unchanged.** `loopx-core` remains the sole writer of Goal, Todo,
-   claim, lease, quota, Turn, and Gate state; `ssh_host_catalog_v0` remains the
-   authoritative SSH alias catalog; the single Goal Workbench in
-   `apps/presentation/dashboard` remains the official presentation entry point.
+   claim, lease, quota, Turn, and Gate state, and `ssh_host_catalog_v0` remains the
+   authoritative SSH alias catalog. The original clause keeping
+   `apps/presentation/dashboard` as the sole presentation entry point is
+   superseded by Issue #9852 P0-1 Single-Workbench Convergence onto
+   `apps/workbench`.
 3. **Default and opt-in boundary.** Feature-off behavior is byte-for-byte
    identical to baseline: when L0 observations are absent,
    `ssh_host_catalog_v0` emits `{ alias }` entries only, and governed handover
-   never executes without explicit Turn/lease fencing or (when enabled) shared
-   Gate confirmation.
-4. **Principal safety and UI convergence constraint.** No 40k–192k LOC second
-   frontend application (`apps/presentation/calli-workbench/`, `apps/workbench/`)
-   or duplicated task/daemon authority is introduced. Session, host, quota, and
-   triage surfaces embed directly into the existing Goal Workbench views.
+   never executes without explicit Turn/lease fencing or shared Gate confirmation
+   when enabled.
+4. **Principal safety and UI convergence constraint.** The original rule
+   rejecting `apps/workbench` in favor of embedding into
+   `apps/presentation/dashboard` is superseded by Issue #9852 P0-1
+   Single-Workbench Convergence, which converges local interaction onto the
+   `apps/workbench` persistent TypeScript Daemon and unified React Web frontend.
+   The authority constraint remains intact: no parallel daemon may duplicate
+   Core's Goal/Todo write authority, and promotion from `steward_tasks` to Core
+   `Goals/Todos` follows the single-owner fence in
+   [`steward-unified-entry-v0.md` §5.6](steward-unified-entry-v0.md#56-progressive-promotion-to-long-horizon-loopx-goals).
 5. **What this RFC does not approve.** Automatic credential migration, silent
    `attached_host` <-> `managed_runtime` mode switching, parallel Node Todo
-   daemons, or automatic quota spend on failed/unknown windows remain rejected.
+   write authority over Core state, or automatic quota spend on failed/unknown
+   windows remain rejected.
 
 ## 2. Problem and motivation
 
 Multi-host, multi-CLI workbench proposals (#8778, #8782–#8784, #8843) demonstrated
 strong demand for unifying local and SSH-remote agent sessions alongside quota-aware
-profile switching. However, shipping that capability via a standalone 40k–192k LOC
-frontend and parallel Node daemon (`apps/presentation/calli-workbench/` in
-#8783/#8784; `apps/workbench/` across 881 files in #8843) fragments the product:
-
-- Users are forced between the official Goal Workbench (`apps/presentation/dashboard`)
-  and a second unrelated shell with separate proxy paths, CSS tokens, and routes.
-- Existing baseline seams — `configured_ssh_host_aliases` (`ssh_host_catalog_v0`),
-  `/api/chat/codex-attached`, and `GoalAgentWorkPage` — are duplicated instead
-  of extended.
-- Daemon-local state stores (`todos`, schedules, revert handlers) race with Core's
-  single-owner lease and Turn fencing guarantees.
-
-Decomposing L0 host/session/quota primitives away from frontend chrome lets LoopX
-land the real substrate gaps first and embed the UI cleanly inside the existing
-single Goal Workbench.
+profile switching. The original M0 slice decoupled L0 host, session, and quota
+primitives from frontend chrome so the substrate contract could land independently
+before frontend-shell convergence was finalized. The original frontend-shell
+recommendation targeting `apps/presentation/dashboard` is superseded by
+[Issue #9852](https://github.com/loopx-project/loopx/issues/9852) P0-1
+Single-Workbench Convergence onto `apps/workbench`, while the five L0 invariants
+below remain binding.
 
 ### Invariants
 
@@ -97,19 +114,24 @@ single Goal Workbench.
 
 ### In scope
 
-- Typed TypeScript L0 codecs and evaluators for additive SSH readiness
+- Retained: Typed TypeScript L0 codecs and evaluators for additive SSH readiness
   observations (`session_fabric_ssh_observation_v0`), opaque quota windows
   (`session_quota_window_observation_v0`), and fenced handover proposals
   (`governed_session_handover_proposal_v0`) in `loopx/control_plane/collaboration/session_quota_fabric.ts`.
-- Architectural convergence rules embedding multi-host, session, and triage
-  surfaces into `apps/presentation/dashboard` instead of adding a second app.
+- Superseded: The original rule confining multi-host, session, and triage UI
+  surfaces to `apps/presentation/dashboard` is superseded by
+  [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) P0-1
+  Single-Workbench Convergence onto `apps/workbench`.
 
 ### Non-goals
 
-- Importing a standalone `apps/workbench/` or `apps/presentation/calli-workbench/`
-  package, Node SQLite daemon, or browser build toolchain.
-- Bypassing `loopx/presentation/codex_attached_api.py` ownership boundaries or
-  shipping concrete OpenSSH child-process supervisors inside this RFC slice.
+- Superseded: The original exclusion of `apps/workbench/` is superseded by
+  Issue #9852 P0-1 Single-Workbench Convergence, which adopts `apps/workbench`
+  as the sole local interaction and control-plane host while preserving Core's
+  single write authority over `Goals/Todos`.
+- Retained: Bypassing `loopx/presentation/codex_attached_api.py` ownership
+  boundaries or shipping concrete OpenSSH child-process supervisors inside the
+  M0 L0 contract slice remains out of scope.
 
 ## 4. Current-system contract (baseline `45c015ffd9`) and M0 increment
 
@@ -152,7 +174,7 @@ single Goal Workbench.
 | L0 SSH & quota observation | Optional host provider implementing `session_quota_fabric.ts` | Emits `session_fabric_ssh_observation_v0` & `session_quota_window_observation_v0` |
 | L1 Work, quota & handover fence | `loopx-core` (`control_plane/collaboration/`, `quota/`) | Validates handover via `evaluateGovernedSessionHandover`, enforces lease/Turn fence |
 | L1/L2 Attached API generalization | [`codex_attached_api.py`](../../../loopx/presentation/codex_attached_api.py) follow-on | Broadens `host_surface` filter by registered capability rather than hardcoding `"codex-app"` |
-| L3 Single Goal Workbench | `apps/presentation/dashboard` | Embeds host selector, session timeline, quota indicator, and Gate triage drawer |
+| L3 Single-Workbench Host | `apps/workbench` under Issue #9852 P0-1, superseding `apps/presentation/dashboard` | Persistent TypeScript Daemon and unified React Web frontend hosting host selector, session timeline, quota indicator, `StewardInlineCards`, and Todo/Goal governance surfaces |
 
 ### State model and schema
 
@@ -181,13 +203,13 @@ single Goal Workbench.
 
 ## 6. Alternatives and design choices
 
-Directly answers open convergence review question D1/D2 across #8778, #8782–#8784, and #8843:
+Historical M0 decision matrix across #8778, #8782–#8784, and #8843:
 
-| Option | Verdict | Architectural trade-off |
-| --- | --- | --- |
-| A. Ad-hoc per-CLI patches inside existing views | Rejected | Repeats SSH error handling and quota logic across dashboard hooks with no shared contract |
-| B. **Independent L0 Session & Quota Fabric + single Goal Workbench embedding** | **Chosen** | Delivers validated SSH/quota/handover contracts immediately without waiting on UI overhaul; avoids duplicating app shells or daemons; keeps incremental PRs < 1k LOC |
-| C. Separate 40k–192k LOC frontend/daemon (`calli-workbench` / `apps/workbench`) | Rejected | Splits navigation, styling, proxy security, and daemon ownership; duplicates existing `ssh-host-catalog.ts` and `GoalAgentWorkPage`; large review surface |
+| Option | Historical M0 verdict | Current disposition | Architectural trade-off |
+| --- | --- | --- | --- |
+| A. Ad-hoc per-CLI patches inside existing views | Rejected | Rejected | Repeats SSH error handling and quota logic across frontend hooks with no shared contract |
+| B. Independent L0 Session & Quota Fabric + `apps/presentation/dashboard` embedding | Chosen | L0 fabric retained; `apps/presentation/dashboard` embedding superseded by Issue #9852 P0-1 | Delivers validated SSH/quota/handover contracts independently and remains reusable across hosts |
+| C. Single-stack convergence on `apps/workbench` persistent TypeScript Daemon + unified React Web frontend | Rejected in M0 | Adopted under Issue #9852 P0-1 with Core single-owner authority | Converges daily Goal and session workflows onto one local host while enforcing Core Goal/Todo write authority and the `steward-unified-entry-v0` §5.6 single-owner promotion fence |
 
 ## 7. Safety, privacy, and compatibility
 
@@ -210,10 +232,7 @@ Directly answers open convergence review question D1/D2 across #8778, #8782–#8
 
 ## 8. Migration and rollback
 
-Existing `apps/presentation/dashboard` workflows continue unmodified. Each L0
-slice (`session_quota_fabric.ts`, optional backend endpoints, optional dashboard
-drawer panels) is purely additive and reversible via standard commit revert with
-no persisted schema migration required.
+Each L0 contract slice — `session_quota_fabric.ts` and optional `ssh_host_catalog_v0` observation pass-through — remains purely additive and reversible via standard commit revert with no persisted schema migration required. Frontend convergence and legacy server retirement proceed under [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) P0-1 phased delivery across V1 P0, P1, and P2 rather than adding panels to `apps/presentation/dashboard`.
 
 ## 9. Validation and acceptance
 
@@ -232,15 +251,17 @@ Goal-scoped projections; failures emit deterministic typed errors.
 
 ## 11. Normative delivery plan
 
-| Milestone | Shipped behavior | Entry gate | Exit evidence | Rollback |
+Historical M0–M2 plan and P0-1 supersession mapping:
+
+| Milestone | Shipped or planned behavior | Entry gate | Exit evidence | Rollback |
 | --- | --- | --- | --- | --- |
-| **M0 Convergence RFC + L0 Contract** | Bilingual RFC (`session-and-quota-fabric-v0`) + `session_quota_fabric_contract.ts` / `session_quota_fabric.ts` + `effect_runtime_handlers.ts` wiring + `ssh_host_catalog.py` / `ssh-host-catalog.ts` pass-through + `vocabulary_v0.json` registration | Accepted M0 RFC + pre-PR baseline `45c015ffd9` | `session_quota_fabric.test.ts`, `status-source-catalog-smoke.ts`, `test_status_server_ssh_hosts.py`, `docs-governance-smoke.py`, `test_semantic_vocabulary_drift.py` | Revert RFC, registration & L0 handlers |
-| **M1 Attached API & Host Provider** | Generalize `codex_attached_api.py` `host_surface` routing + opt-in SSH probe wiring into `ssh_host_catalog_v0` | M0 merged | Feature-off parity test + seven SSH failure-code fixture tests | Disable provider flag |
-| **M2 Single Goal Workbench UI & Handover Wire-up** | Embed host readiness, quota window badge, and Gate-bound handover trigger inside `GoalAgentWorkPage` (`apps/presentation/dashboard`) | M1 merged | Playwright desktop/narrow viewport smoke + visual evidence + turn-fence handoff integration test | Revert UI panel slice |
+| **M0 Convergence RFC + L0 Contract** | Shipped and retained: bilingual RFC (`session-and-quota-fabric-v0`) + `session_quota_fabric_contract.ts` / `session_quota_fabric.ts` + `effect_runtime_handlers.ts` wiring + `ssh_host_catalog.py` / `ssh-host-catalog.ts` pass-through + `vocabulary_v0.json` registration | Accepted M0 RFC + pre-PR baseline `45c015ffd9` | `session_quota_fabric.test.ts`, `status-source-catalog-smoke.ts`, `test_status_server_ssh_hosts.py`, `docs-governance-smoke.py`, `test_semantic_vocabulary_drift.py` | Revert registration & L0 handlers |
+| **M1 Attached API & Host Provider** | Retained follow-on reusing L0 contract: generalize `codex_attached_api.py` `host_surface` routing + opt-in SSH probe wiring into `ssh_host_catalog_v0` | M0 merged | Feature-off parity test + seven SSH failure-code fixture tests | Disable provider flag |
+| **M2 UI Convergence & Handover Wire-up** | Superseded by Issue #9852 P0-1 Single-Workbench Convergence: `apps/presentation/dashboard` embedding is replaced by `apps/workbench` V1 P0 foundation convergence, P1 follow-on, and P2 retirement slices defined above | Issue #9852 P0-1 V1 P0 scope | Running `apps/workbench` alone completes the daily Goal create, inspect, approve, and modify loop | Revert individual P0-1 slices |
 
 ## 12. Open decisions
 
 | Id | Question | Owner | Recommendation | Dependent milestone |
 | --- | --- | --- | --- | --- |
 | D1 | Exact generalization list for non-Codex `host_surface` names in `codex_attached_api.py` | Maintainers | Resolve dynamically from registered `agent_capabilities` host surfaces | M1 |
-| D2 | Default `ask_before_switch` policy for quota handover | Maintainers | Default `true` (`user_gate_required`) until operator explicitly opts into fenced auto-switch | M2 |
+| D2 | Default `ask_before_switch` policy for quota handover | Maintainers | Default `true`, routing to `user_gate_required` via shared Gate and `StewardInlineCards`, until operator explicitly opts into fenced auto-switch | Issue #9852 P0-1 follow-on |

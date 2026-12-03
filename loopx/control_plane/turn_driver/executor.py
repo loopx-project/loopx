@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from contextlib import AbstractContextManager, nullcontext
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -53,9 +54,10 @@ from .epoch_prefetch import (
     UNSET_HOST_INPUT_RENDERER,
     attach_epoch_metadata_to_journal,
     attach_turn_replay_epoch_metadata,
+    finalize_turn_epoch_prefetch_request,
     prepare_turn_execution_epoch_context,
+    project_epoch_prefetch_receipt,
     reset_failed_turn_journal_with_epoch_metadata,
-    strip_internal_epoch_prefetch_audit_fields,
 )
 from .quiet_turn_store import (
     assert_no_conflicting_quiet_turn_skip,
@@ -66,7 +68,12 @@ from .quiet_turn_store import (
     resolve_turn_request_or_quiet_wait,
 )
 from .execution_readback import execution_payload
-from .host_process_transport import run_host_process
+from .host_process_transport import (
+    HOST_RESULT_MAX_BYTES,
+    HostRequestFinalizer,
+    run_generic_cli_host as _run_host,
+    serialize_generic_cli_host_input as serialize_generic_cli_host_input,
+)
 from .host_binding import (
     managed_executor_unavailable_payload,
 )
@@ -130,7 +137,6 @@ __all__ = [
 LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION = "loopx_turn_host_request_v0"
 LOOPX_TURN_JOURNAL_INSPECTION_SCHEMA_VERSION = "loopx_turn_journal_inspection_v1"
 LOOPX_TURN_TASK_VALIDATION_SCHEMA_VERSION = "loopx_turn_task_validation_v0"
-HOST_RESULT_MAX_BYTES = 12_000
 HOST_AGENT_VISION_JSON_MAX_CHARS = 3_200
 HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS = 4_096
 HOST_REWARD_MEMORY_REFLECTION_JSON_MAX_CHARS = 2_400
@@ -182,6 +188,15 @@ Scheduler = Callable[[dict[str, Any]], dict[str, Any]]
 HostRunner = Callable[[Mapping[str, Any]], dict[str, Any]]
 JournalPersist = Callable[[Mapping[str, Any]], None]
 
+
+@dataclass(frozen=True)
+class LaunchFinalizingHostRunner:
+    """A built-in Host that can finalize its request inside its launch guard."""
+
+    run: Callable[[Mapping[str, Any], HostRequestFinalizer | None], dict[str, Any]]
+
+    def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        return self.run(request, None)
 
 
 def build_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]:
@@ -892,99 +907,20 @@ def _host_failure(
     }
 
 
-def serialize_generic_cli_host_input(request: Mapping[str, Any]) -> str:
-    """Serialize the exact JSON payload delivered on stdin to a generic-cli host."""
-    host_input: Mapping[str, Any] = captured_turn_host_input(request) if "work_contract" in request else request
-    if isinstance(host_input.get("epoch_prefetch"), Mapping):
-        host_input = {
-            **dict(host_input),
-            "epoch_prefetch": strip_internal_epoch_prefetch_audit_fields(host_input["epoch_prefetch"]),
-        }
-    return json.dumps(host_input, ensure_ascii=False, separators=(",", ":"))
-
-
-def _run_host(
-    request: Mapping[str, Any],
-    *,
-    argv: Sequence[str],
-    project: Path,
-    timeout_seconds: float | None,
-    launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
-) -> dict[str, Any]:
-    # Dispatch has checked the source and its internal effect adapter before
-    # journal/cadence admission. External stdin gets the same single complete
-    # input as native model prompts, not another executable authority carrier.
-    stdout: list[str] = []
-    stderr_chars = 0
-
-    def count_stderr(text: str) -> None:
-        nonlocal stderr_chars
-        stderr_chars += len(text)
-
-    try:
-        observed = run_host_process(
-            argv,
-            project=project,
-            input_text=serialize_generic_cli_host_input(request),
-            timeout_seconds=timeout_seconds,
-            stdout_limit_bytes=HOST_RESULT_MAX_BYTES,
-            on_stdout=stdout.append,
-            on_stderr=count_stderr,
-            launch_guard=launch_guard,
-        )
-    except FirstPartyHostRuntimeRejected:
-        raise
-    except (OSError, RuntimeError, ValueError) as exc:
-        return {"ok": False, "reason": type(exc).__name__, "returncode": None}
-    if observed["outcome"] == "output_limit":
-        return {
-            "ok": False,
-            "reason": "host stdout exceeded the result budget",
-            "returncode": observed["returncode"],
-        }
-    if observed["outcome"] != "exited":
-        return {
-            "ok": False,
-            "reason": "host process " + observed["outcome"],
-            "returncode": observed["returncode"],
-        }
-    if not observed["output_complete"]:
-        return {
-            "ok": False,
-            "reason": "host output observation incomplete",
-            "returncode": observed["returncode"],
-        }
-    if observed["returncode"] != 0:
-        return {
-            "ok": False,
-            "reason": "host command returned non-zero",
-            "returncode": observed["returncode"],
-            "stderr_chars": stderr_chars,
-        }
-    try:
-        value = json.loads("".join(stdout))
-    except json.JSONDecodeError:
-        return {
-            "ok": False,
-            "reason": "host stdout is not one JSON value",
-            "returncode": 0,
-        }
-    if not isinstance(value, dict):
-        return {
-            "ok": False,
-            "reason": "host stdout must be one JSON object",
-            "returncode": 0,
-        }
-    return {"ok": True, "value": value, "returncode": 0}
-
-
 def _run_host_runner(
     request: Mapping[str, Any],
     *,
     runner: HostRunner,
+    finalize_request: HostRequestFinalizer | None = None,
 ) -> dict[str, Any]:
+    if isinstance(runner, LaunchFinalizingHostRunner):
+        invoke = partial(runner.run, request, finalize_request)
+    else:
+        if finalize_request is not None:
+            request = finalize_request(request)
+        invoke = partial(runner, request)
     try:
-        value = runner(request)
+        value = invoke()
     except BuiltInHostError as exc:
         return {
             "ok": False,
@@ -1045,6 +981,7 @@ def _host_result_stage(
     usage_runtime_root: Path | None = None,
     usage_goal_id: str = "",
     host_launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
+    finalize_request: HostRequestFinalizer | None = None,
 ) -> tuple[dict[str, Any] | None, list[str], dict[str, Any] | None]:
     completed_phases = list(journal.get("completed_phases") or [])
     from_journal = "typed_result" in completed_phases
@@ -1075,7 +1012,11 @@ def _host_result_stage(
                 host=str((plan.get("host") or {}).get("kind") or "unknown"),
             ):
                 host_observation = (
-                    _run_host_runner(request, runner=host_runner)
+                    _run_host_runner(
+                        request,
+                        runner=host_runner,
+                        finalize_request=finalize_request,
+                    )
                     if host_runner is not None
                     else _run_host(
                         request,
@@ -1083,6 +1024,7 @@ def _host_result_stage(
                         project=project,
                         timeout_seconds=timeout_seconds,
                         launch_guard=host_launch_guard,
+                        finalize_request=finalize_request,
                     )
                 )
         except FirstPartyHostRuntimeRejected as exc:
@@ -1646,21 +1588,16 @@ def run_loopx_turn_once(
     host_launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
     epoch_prefetch: Mapping[str, Any] | None = None,
     quiet_turn: bool | Mapping[str, Any] = False,
+    semantic_unit_fold: Mapping[str, Any] | None = None,
     host_input_renderer: HostInputRenderer | None | object = UNSET_HOST_INPUT_RENDERER,
 ) -> dict[str, Any]:
-    argv, host_projection = _prepare_host_invocation(
-        plan, host_argv=host_argv, host_runner=host_runner,
-        resume_existing_turn=resume_existing_turn,
-    )
-    transaction_plan = (
-        plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {}
-    )
+    argv, host_projection = _prepare_host_invocation(plan, host_argv=host_argv, host_runner=host_runner, resume_existing_turn=resume_existing_turn)
+    transaction_plan = plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {}
     settlement_lineage = _ensure_turn_settlement_plan(plan, transaction_plan)
     planned_host = plan.get("host") if isinstance(plan.get("host"), Mapping) else {}
     quiet_options = {
-        "epoch_prefetch": epoch_prefetch,
-        "quiet_turn": quiet_turn,
-        "decision_capture_payload": decision_capture_payload,
+        "epoch_prefetch": epoch_prefetch, "quiet_turn": quiet_turn,
+        "semantic_unit_fold": semantic_unit_fold, "decision_capture_payload": decision_capture_payload,
         "host": "generic-cli" if argv is not None else str(planned_host.get("kind") or ""),
         "host_input_renderer": host_input_renderer,
     }
@@ -1861,13 +1798,10 @@ def run_loopx_turn_once(
                 )
         if capture is not None:
             plan, request = capture.publish_for_host(request)
+        original_request = request
         epoch_metadata, request = prepare_turn_execution_epoch_context(
-            plan=plan, request=request, journal_path=journal_path,
-            goal_id=goal_id, turn_key=turn_key, project=project,
-            settlement_lineage=settlement_lineage,
-            options=quiet_options,
-            existing_journal=journal, capture=capture, needs_host=needs_host,
-        )
+            plan=plan, request=request, journal_path=journal_path, goal_id=goal_id, turn_key=turn_key,
+            project=project, settlement_lineage=settlement_lineage, options=quiet_options, existing_journal=journal, capture=capture, needs_host=needs_host)
         if journal is not None and recovery_decision is not None:
             journal["recovery_audit"] = build_turn_recovery_audit(
                 recovery_decision, journal, status="started", host_invoked=None,
@@ -1903,6 +1837,16 @@ def run_loopx_turn_once(
 
         effects = dict(empty_effects)
 
+        def finalize_host_request(dispatch_request: Mapping[str, Any]) -> Mapping[str, Any]:
+            finalized, receipt = finalize_turn_epoch_prefetch_request(
+                dispatch_request, original_request, epoch_metadata["epoch_prefetch"], options=quiet_options,
+            )
+            if receipt is not None:
+                epoch_metadata["epoch_prefetch"] = receipt
+                journal["epoch_prefetch"] = project_epoch_prefetch_receipt(receipt)
+                persist_journal(journal)
+            return finalized
+
         def finish_recovery(payload: dict[str, Any]) -> dict[str, Any]:
             if recovery_decision is None:
                 return payload
@@ -1916,6 +1860,8 @@ def run_loopx_turn_once(
             payload["recovery"] = dict(journal["recovery_audit"])
             return payload
 
+        prefetch = request.get("epoch_prefetch")
+        has_staged_prefetch = isinstance(epoch_metadata.get("epoch_prefetch"), Mapping)
         result, completed_phases, terminal = _host_result_stage(
             plan,
             request,
@@ -1938,6 +1884,11 @@ def run_loopx_turn_once(
             effects=effects,
             confirm_start=confirm_start if reserved_start else None,
             host_launch_guard=host_launch_guard,
+            finalize_request=finalize_host_request if (
+                has_staged_prefetch
+                and isinstance(prefetch, Mapping)
+                and prefetch.get("operator") == "EpochReset"
+            ) else None,
         )
         if terminal is not None:
             return finish_recovery(terminal)
@@ -1993,5 +1944,6 @@ def run_loopx_turn_once(
             settled=settled, epoch_metadata=epoch_metadata, plan=plan,
             journal_path=journal_path, goal_id=goal_id,
             settlement_lineage=settlement_lineage, options=quiet_options,
+            result=result, journal=journal,
         )
         return finish_recovery(settled)

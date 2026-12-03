@@ -1,4 +1,5 @@
 """Explicit creation destinations must not be overridden by conversation routing."""
+from contextlib import closing
 import hashlib
 import json
 
@@ -205,13 +206,11 @@ def test_project_list_survives_unreadable_goal_registry_while_creation_refuses(t
 
     def request(path, body=None):
         connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
-        try:
+        with closing(connection):
             connection.request("GET" if body is None else "POST", path,
                 None if body is None else json.dumps(body), {"Content-Type": "application/json"})
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
 
     create = {"action_kind": "goal.create", "summary": "Create a Goal", "idempotency_key": "registry-recovery",
               "context": {"kind": "manager", "goal_id": None},
@@ -307,13 +306,11 @@ def test_first_creation_persists_under_the_serving_chat_runtime_root(tmp_path, m
 
     def request(path, body=None):
         connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
-        try:
+        with closing(connection):
             connection.request("GET" if body is None else "POST", path,
                 None if body is None else json.dumps(body), {"Content-Type": "application/json"})
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
 
     def create(key, goal_id):
         return {"action_kind": "goal.create", "summary": "Create a Goal", "idempotency_key": key,
@@ -401,13 +398,11 @@ def test_first_goal_preview_refuses_an_unavailable_agent_as_a_typed_gate(tmp_pat
 
     def request(path, body=None):
         connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
-        try:
+        with closing(connection):
             connection.request("GET" if body is None else "POST", path,
                 None if body is None else json.dumps(body), {"Content-Type": "application/json"})
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
 
     create = {"action_kind": "goal.create", "summary": "Create a Goal", "idempotency_key": "no-agent",
               "context": {"kind": "manager", "goal_id": None},
@@ -535,12 +530,10 @@ def test_available_first_agent_retains_its_real_eligibility_refusal(tmp_path, re
     encoded = json.dumps(request)
     def preview():
         connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
-        try:
+        with closing(connection):
             connection.request("POST", "/api/actions/preview", encoded, {"Content-Type": "application/json"})
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
     try:
         assert endpoints.get("remote-first").available()
         status, rejected = preview()
@@ -598,12 +591,10 @@ def test_goal_create_without_a_session_returns_the_managed_agent_address(tmp_pat
 
     def request(path, body=None):
         connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
-        try:
+        with closing(connection):
             connection.request("POST", path, json.dumps(body or {}), {"Content-Type": "application/json"})
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
 
     def create(**extra):
         return {"action_kind": "goal.create", "summary": "Create a Goal", "idempotency_key": "no-session",
@@ -715,7 +706,7 @@ def test_goal_create_preview_keeps_reselection_gate_when_workspace_vanishes_mid_
 
     def post_preview():
         connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
-        try:
+        with closing(connection):
             connection.request(
                 "POST", "/api/actions/preview",
                 json.dumps({
@@ -728,8 +719,6 @@ def test_goal_create_preview_keeps_reselection_gate_when_workspace_vanishes_mid_
             )
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
 
     try:
         # Control: both directories remain present.

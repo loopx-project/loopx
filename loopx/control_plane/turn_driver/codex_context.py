@@ -27,6 +27,7 @@ from .decision_capture import (
 from .native_context_profile import (
     NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, NATIVE_CONTEXT_PAGE_BYTES, NATIVE_CONTEXT_PAGE_OUTPUT_BYTES,
     NATIVE_CONTEXT_LARGE_OUTPUT_BYTES, NATIVE_CONTEXT_HISTORY_TOKENS, NATIVE_CONTEXT_OUTPUT_ENV,
+    NATIVE_CONTEXT_STDIO_CONFIG_KEY,
     native_context_page_budget, private_capture_supported,
 )
 from ..content_digest import BARE_SHA256_PATTERN
@@ -468,7 +469,7 @@ def codex_context_configuration(directory: str, *, goal_id: str, agent_id: str,
     # The App shell sandbox can deny even loopback TCP. Use the existing local
     # pipe transport for POSIX App shell calls without opening sandbox networking.
     if scenario == "codex_app_heartbeat" and os.name == "posix":
-        config_overrides["shell_environment_policy.set.LOOPX_EFFECT_RUNTIME_TRANSPORT"] = "stdio"
+        config_overrides[NATIVE_CONTEXT_STDIO_CONFIG_KEY] = "stdio"
     # Native Interrupt handlers have a 3s ceiling. Declare the effective value
     # rather than letting discovery silently clamp a different configuration.
     return {"config_overrides": config_overrides,
@@ -1112,6 +1113,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                           captured_file_session: str | None = None,
                           saved_capture: bool = False,
                           publication_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
+                          include_vision_detail: bool = False,
                           include_goal_acceptance_detail: bool = False,
                           include_agent_todos_detail: bool = False,
                           ) -> NativeContextPreparation:
@@ -1140,6 +1142,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
             selection_command_args_template=selection_command_args_template,
             captured_decision=captured_decision,
             max_page_output_bytes=max_page_output_bytes,
+            include_vision_detail=include_vision_detail,
             include_goal_acceptance_detail=include_goal_acceptance_detail,
             include_agent_todos_detail=include_agent_todos_detail,
         )[0])
@@ -1230,6 +1233,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                             "command_template": recovery["command"] + " --select '<pointer>'",
                         } if presentation else None, consumed_pointers=state.get("consumed_pointers"),
                         observe_first_read=progressive and not file_backed_only,
+                        include_vision_detail=include_vision_detail,
                         include_goal_acceptance_detail=include_goal_acceptance_detail,
                         include_agent_todos_detail=include_agent_todos_detail)
                 except (EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:

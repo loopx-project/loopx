@@ -1,0 +1,218 @@
+"""SQLite storage for immutable messages exchanged by registered peers.
+
+A request addresses the receiving agent and each result addresses its requester.
+Scope checks and turn-bound read authorization remain with collaboration.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import tempfile
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+from ..runtime.document_io import fsync_state_directory
+
+DATABASE = Path("peer-mailbox-v1/messages.sqlite3")
+_QUERIES = json.loads(Path(__file__).with_name("peer_message_queries.json").read_text(encoding="utf-8"))
+_SCHEMA = """
+CREATE TABLE requests (
+    request_id TEXT PRIMARY KEY,
+    sender_scope TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    receiver_scope TEXT NOT NULL,
+    delivered_at TEXT NOT NULL,
+    receiver_override TEXT CHECK (receiver_override IS NULL OR length(CAST(receiver_override AS BLOB)) <= 128000),
+    body TEXT NOT NULL CHECK (length(CAST(body AS BLOB)) <= 128000),
+    UNIQUE(sender_scope, operation)
+);
+CREATE INDEX inbox ON requests(receiver_scope, request_id);
+CREATE TABLE results (
+    request_id TEXT NOT NULL REFERENCES requests(request_id),
+    result_key TEXT NOT NULL,
+    sender_scope TEXT NOT NULL,
+    recipient_scope TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    body TEXT NOT NULL CHECK (length(CAST(body AS BLOB)) <= 128000),
+    consumed TEXT,
+    PRIMARY KEY(request_id, result_key)
+);
+CREATE INDEX result_inbox ON results(recipient_scope, operation, result_key) WHERE consumed IS NULL;
+"""
+
+
+def _database(root: Path, *, create: bool = False) -> Path | None:
+    path = root / DATABASE
+    if path.parent.exists():
+        if not path.is_file():
+            raise OSError("peer mailbox database is missing")
+        return path
+    if not create:
+        return None
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root) as temporary:
+        # Publish a completely initialized directory so readers never observe
+        # an empty database. Only the concurrent initializer that wins renames it.
+        staging = Path(temporary) / path.parent.name
+        staging.mkdir(mode=0o700)
+        database = staging / path.name
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(_SCHEMA)
+        fsync_state_directory(database)
+        try:
+            staging.rename(path.parent)
+        except OSError:
+            if not path.is_file():
+                raise
+        fsync_state_directory(path.parent)
+    return path
+
+
+@contextmanager
+def _connection(path: Path, *, write: bool = False):
+    mode = "rw" if write else "ro"
+    try:
+        with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode={mode}", uri=True)) as db, db:
+            if write:
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("PRAGMA synchronous=FULL")
+            yield db
+    except sqlite3.Error as exc:
+        raise OSError("peer mailbox transaction failed") from exc
+
+
+def _body(value: dict) -> str:
+    data = json.dumps(value, ensure_ascii=False, allow_nan=False)
+    if len(data.encode("utf-8")) > 128_000:
+        raise ValueError("manager context record too large")
+    return data
+
+
+def _read(root: Path, query: str, args: tuple):
+    path = _database(root)
+    if path is None:
+        return []
+    with _connection(path) as db:
+        return db.execute(query, args).fetchall()
+
+
+def _decode(body: str) -> dict:
+    if not isinstance(body, str) or len(body.encode("utf-8")) > 128_000:
+        raise ValueError("invalid peer mailbox message")
+    value = json.loads(body)
+    if not isinstance(value, dict):
+        raise ValueError("invalid peer mailbox message")
+    return value
+
+
+def read_message(path: Path) -> dict | None:
+    if (len(path.parents) < 4 or path.parents[2].name != "manager-context"
+            or path.parents[3].name != ".local" or path.suffix != ".json"):
+        return None
+    lane = path.parent.parent.name
+    if lane == "entries" and re.fullmatch(r"[0-9a-f]{64}", path.stem):
+        return receiver_entry(path)
+    if lane == "peer-operations" and re.fullmatch(r"[0-9a-f]{64}", path.stem):
+        return operation(path)
+    if lane == "replies" and re.fullmatch(r"conclusion(?:-[0-9]{8})?", path.stem):
+        return result(path)
+    return None
+
+
+def operation(path: Path) -> dict | None:
+    rows = _read(path.parents[2], _QUERIES["operation"],
+                 (path.parent.name, path.stem))
+    return _decode(rows[0][0]) if rows else None
+
+
+def addresses(root: Path, request_id: str | None):
+    query = "SELECT receiver_scope, request_id FROM requests"
+    rows = _read(root, query + " WHERE request_id=?", (request_id,)) if request_id else _read(root, query, ())
+    for receiver, rid in rows:
+        if not all(isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) for key in (receiver, rid)):
+            raise ValueError("invalid peer mailbox address")
+        yield receiver, rid
+
+
+def receiver_entry(path: Path) -> dict | None:
+    rows = _read(path.parents[2], _QUERIES["receiver"], (path.parent.name, path.stem))
+    if not rows:
+        return None
+    body, delivered_at = rows[0]
+    entry = _decode(body)
+    return entry if delivered_at is None else {**entry, "delivered_at": delivered_at}
+
+
+def update_receiver(path: Path, value: dict) -> None:
+    database = _database(path.parents[2])
+    if database is not None:
+        with _connection(database, write=True) as db:
+            identity = (path.parent.name, path.stem)
+            if db.execute("SELECT 1 FROM requests WHERE receiver_scope=? AND request_id=?", identity).fetchone():
+                db.execute(_QUERIES["updateReceiver"],
+                           (_body(value), *identity))
+
+
+def publish(path: Path, value: dict, receiver_scope: str, entry: dict) -> None:
+    database = _database(path.parents[2], create=True)
+    assert database is not None
+    stamp = entry["delivered_at"]
+    override = None if entry == {**value, "delivered_at": stamp} else _body(entry)
+    with _connection(database, write=True) as db:
+        try:
+            db.execute("""INSERT INTO requests
+                (request_id, sender_scope, operation, receiver_scope, delivered_at, receiver_override, body)
+                VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (value["request_id"], path.parent.name, path.stem, receiver_scope, stamp, override, _body(value)))
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("peer request operation identity conflict") from exc
+
+
+def result_keys(folder: Path) -> list[str]:
+    keys = [row[0] for row in _read(folder.parents[1],
+            _QUERIES["resultKeys"], (folder.name,))]
+    if any(not isinstance(key, str) or not re.fullmatch(r"conclusion(?:-[0-9]{8})?", key) for key in keys):
+        raise ValueError("invalid peer result key")
+    return keys
+
+
+def result(path: Path) -> dict | None:
+    rows = _read(path.parents[2], _QUERIES["result"],
+                 (path.parent.name, path.stem))
+    return _decode(rows[0][0]) if rows else None
+
+
+def publish_result(path: Path, value: dict) -> bool:
+    root = path.parents[2]
+    database = _database(root)
+    if database is None:
+        return False
+    with _connection(database, write=True) as db:
+        written = db.execute("""
+            INSERT INTO results (request_id, result_key, body, sender_scope, recipient_scope, operation)
+            SELECT request_id, ?, ?, receiver_scope, sender_scope, operation FROM requests
+            WHERE request_id=?
+        """, (path.stem, _body(value), path.parent.name)).rowcount
+        return bool(written)
+
+
+def consumption(path: Path) -> dict | None:
+    rows = _read(path.parents[2],
+                 _QUERIES["consumption"],
+                 (path.parent.name, path.name.removesuffix(".consumed.json")))
+    return _decode(rows[0][0]) if rows else None
+
+
+def consume(path: Path, value: dict) -> None:
+    database = _database(path.parents[2])
+    if database is None:
+        return
+    with _connection(database, write=True) as db:
+        key = path.name.removesuffix(".consumed.json")
+        updated = db.execute("""
+            UPDATE results SET consumed=? WHERE request_id=? AND result_key=? AND consumed IS NULL
+        """, (_body(value), path.parent.name, key))
+        if not updated.rowcount and db.execute(
+                "SELECT 1 FROM results WHERE request_id=? AND result_key=?", (path.parent.name, key)).fetchone():
+            raise ValueError("peer consumption receipt already committed; retry the original disposition")

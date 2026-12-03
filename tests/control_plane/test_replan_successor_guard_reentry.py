@@ -111,6 +111,35 @@ def _add(call, obligation_id: str):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_linked_replan_successor_uses_the_original_turn(tmp_path, monkeypatch, provider):
+    from loopx.global_registry import sync_project_registry_to_global
+
+    call, _, _ = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
+    guard = _guard(call)
+    identity = guard["heartbeat_receipt"]["settlement_identity"]
+    projection = sync_project_registry_to_global(
+        registry_path=tmp_path / "registry.json", runtime_root_override=str(tmp_path / "shared-runtime"),
+        goal_id=GOAL,
+    )
+    assert projection["ok"], projection
+    command = [str(Path(sys.executable).parent / "loopx"), "--registry", projection["global_registry"],
+               "--format", "json", "todo", "add", "--goal-id", GOAL, "--role", "agent",
+               "--claimed-by", AGENT, "--text", "Independently verify the source artifact",
+               "--task-class", "advancement_task", "--action-kind", "validate", "--target-key",
+               "independent-source-artifact", "--operation-id", "linked-source-successor",
+               "--replan-obligation-id", identity["replan_obligation_id"], "--turn-instance-id", TURN]
+    first = subprocess.run(command, cwd=tmp_path / "project", capture_output=True, text=True, timeout=60)
+    assert first.returncode == 0, first.stdout + first.stderr
+    accepted = json.loads(first.stdout)
+    assert accepted["settlement_identity"] == identity
+    assert accepted["replan_transition"]["turn_boundary"] == "settle_original_turn_before_end"
+    second = subprocess.run(command, cwd=tmp_path / "project", capture_output=True, text=True, timeout=60)
+    assert second.returncode == 1 and "no open replan obligation" in json.loads(second.stdout)["error"]
+    saved = call("todo", "list", "--goal-id", GOAL, "--todo-id", accepted["todo_id"])
+    assert saved["todo"]["replan_obligation_id"] == identity["replan_obligation_id"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_projected_successor_closeout_guard_executes_original_turn(tmp_path, monkeypatch, provider):
     from loopx.command_invocation import loopx_cli_route
     from loopx.control_plane.scheduler.execution_context import scheduler_execution_context_for_runtime_profile

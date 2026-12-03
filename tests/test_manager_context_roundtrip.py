@@ -1,5 +1,6 @@
 """One delegation automatically returns a conclusion without a second question."""
 
+from contextlib import closing
 import json
 import os
 import threading
@@ -97,7 +98,7 @@ def private_snapshot(frozen_private_reply, tmp_path):
 
     def read(*, expected_status=200, session_id=session["session_id"], headers=None, path=None, raw=False, **query):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request("GET", path or f"/api/chat/sessions/{session_id}?{urlencode(query)}",
                                headers=headers or {})
             response = connection.getresponse()
@@ -107,8 +108,6 @@ def private_snapshot(frozen_private_reply, tmp_path):
             payload = json.loads(body)
             assert response.status == expected_status, payload
             return payload
-        finally:
-            connection.close()
 
     try:
         yield read
@@ -1048,10 +1047,7 @@ def test_legacy_route_is_recovered_only_from_exact_persisted_chat_receipt(flow):
     )
 
 
-def test_ambiguous_provider_write_is_not_blindly_resent(flow):
-    root, registry, store, create = flow
-    _, _, r = create(True)
-    rid = r["request_id"]
+def _adopt_research_reply(root, rid):
     acknowledge(root, "research", "worker", rid, "adopt", "Checked")
     report(
         root,
@@ -1061,6 +1057,13 @@ def test_ambiguous_provider_write_is_not_blindly_resent(flow):
         "conclusion",
         "Processed with a recorded validation result.",
     )
+
+
+def test_ambiguous_provider_write_is_not_blindly_resent(flow):
+    root, registry, store, create = flow
+    _, _, r = create(True)
+    rid = r["request_id"]
+    _adopt_research_reply(root, rid)
     calls = []
 
     def ambiguous(*args):
@@ -1148,6 +1151,16 @@ def test_accepted_return_with_missing_original_route_terminates_without_resend(f
     assert sender.sends == 1 and path.read_bytes() == saved
 
 
+def _provider_reply_attempt():
+    return {
+        "schema_version": "manager_return_delivery_attempt_v0",
+        "provider": "lark",
+        "message_ref": "om_provider_reply",
+        "intent_digest": "sha256:" + "a" * 64,
+        "provider_receipt": "sha256:" + "b" * 64,
+    }
+
+
 def test_known_provider_locator_is_verified_after_restart_without_resend(flow, monkeypatch):
     from loopx.capabilities.manager_context import roundtrip
 
@@ -1163,15 +1176,7 @@ def test_known_provider_locator_is_verified_after_restart_without_resend(flow, m
     root, registry, store, create = flow
     session, _, receipt = create(True)
     rid = receipt["request_id"]
-    acknowledge(root, "research", "worker", rid, "adopt", "Checked")
-    report(
-        root,
-        "research",
-        "worker",
-        rid,
-        "conclusion",
-        "Processed with a recorded validation result.",
-    )
+    _adopt_research_reply(root, rid)
 
     class Transport:
         def __init__(self):
@@ -1181,13 +1186,7 @@ def test_known_provider_locator_is_verified_after_restart_without_resend(flow, m
         def send_with_attempt(self, route, session, turn, text, record_attempt):
             self.send_calls += 1
             record_attempt(
-                {
-                    "schema_version": "manager_return_delivery_attempt_v0",
-                    "provider": "lark",
-                    "message_ref": "om_provider_reply",
-                    "intent_digest": "sha256:" + "a" * 64,
-                    "provider_receipt": "sha256:" + "b" * 64,
-                }
+                _provider_reply_attempt()
             )
             raise RuntimeError("synthetic process interruption after provider send")
 
@@ -1384,12 +1383,10 @@ def returned_file_http(returned_file_history):
 
     def get(path, headers=None):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request("GET", path, headers=headers or {})
             response = connection.getresponse()
             return response.status, dict(response.getheaders()), response.read()
-        finally:
-            connection.close()
 
     try:
         yield get
@@ -1768,13 +1765,7 @@ def test_provider_verification_outage_retries_read_only_without_resend(flow):
         def send_with_attempt(self, route, session, turn, text, record_attempt):
             self.send_calls += 1
             record_attempt(
-                {
-                    "schema_version": "manager_return_delivery_attempt_v0",
-                    "provider": "lark",
-                    "message_ref": "om_provider_reply",
-                    "intent_digest": "sha256:" + "a" * 64,
-                    "provider_receipt": "sha256:" + "b" * 64,
-                }
+                _provider_reply_attempt()
             )
             return {"external_write_performed": True, "reply_verified": False}
 
@@ -1846,13 +1837,7 @@ def test_provider_verification_stops_after_return_authority_revocation(flow):
 
         def send_with_attempt(self, route, session, turn, text, record_attempt):
             record_attempt(
-                {
-                    "schema_version": "manager_return_delivery_attempt_v0",
-                    "provider": "lark",
-                    "message_ref": "om_provider_reply",
-                    "intent_digest": "sha256:" + "a" * 64,
-                    "provider_receipt": "sha256:" + "b" * 64,
-                }
+                _provider_reply_attempt()
             )
             return {"external_write_performed": True, "reply_verified": False}
 
@@ -1913,13 +1898,7 @@ def test_legacy_verification_required_without_locator_is_never_resent(flow):
 
 
 def accepted_attempt():
-    return {
-        "schema_version": "manager_return_delivery_attempt_v0",
-        "provider": "lark",
-        "message_ref": "om_provider_reply",
-        "intent_digest": "sha256:" + "a" * 64,
-        "provider_receipt": "sha256:" + "b" * 64,
-    }
+    return _provider_reply_attempt()
 
 
 @pytest.mark.parametrize(
@@ -2063,10 +2042,8 @@ def test_background_service_delivers_without_another_agent_or_query(flow, monkey
 
     service = ReturnService(root, registry, store, transport)
     service.start()
-    try:
+    with closing(service):
         assert sent.wait(timeout=5)
-    finally:
-        service.close()
     state = json.loads(
         (_root(root) / "replies" / rid / "conclusion.delivery.json").read_text()
     )
@@ -2119,10 +2096,8 @@ def test_host_recovery_returns_the_original_result_once(flow, monkeypatch):
     service = ReturnService(root, registry, store, transport)
     service.start()
     service.start()
-    try:
+    with closing(service):
         assert sent.wait(10)
-    finally:
-        service.close()
     drain(root, registry, store, transport)
     assert sends == [True]
     assert starts == [True], "Step recovery must retain its scope instead of replaying startup discovery"
@@ -2156,10 +2131,8 @@ def test_host_recovery_retains_the_queued_source_probe_backoff(flow, monkeypatch
     monkeypatch.setattr(execution, "QueuedSourcePump", make_pump)
     service = ReturnService(root, registry, store, lambda *_: pytest.fail("No send is authorized"))
     service.start()
-    try:
+    with closing(service):
         assert recovered.wait(10)
-    finally:
-        service.close()
     assert len(created) == 1 and deadlines[0] == deadlines[1]
     assert store.list_sessions() == [], "Host recovery cannot enroll a new Turn"
 
@@ -2196,15 +2169,7 @@ def test_provider_write_without_a_locator_is_terminal_and_not_repeated(flow):
     root, registry, store, create = flow
     session, _, receipt = create(True)
     rid = receipt["request_id"]
-    acknowledge(root, "research", "worker", rid, "adopt", "Checked")
-    report(
-        root,
-        "research",
-        "worker",
-        rid,
-        "conclusion",
-        "Processed with a recorded validation result.",
-    )
+    _adopt_research_reply(root, rid)
 
     class Transport:
         def __init__(self):
