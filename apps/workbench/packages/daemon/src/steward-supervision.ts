@@ -1702,7 +1702,11 @@ export class StewardSupervisionService {
     const closeout = replyText ? parseWorkerCloseout(replyText) : null;
     const gitEvidence = await this.collectReadonlyGitEvidence(task.resolvedCwd);
 
-    const sup = this.getTaskSup(task.id) ?? {
+    const existingSup = this.getTaskSup(task.id);
+    const initialSupReviewStatus = existingSup?.review_status ?? null;
+    const initialSupReviewedTurnId = existingSup?.last_reviewed_turn_id ?? null;
+    const initialSupUpdatedAt = existingSup?.updated_at ?? null;
+    const sup = existingSup ?? {
       task_id: task.id,
       rework_count: 0,
       review_status: 'pending',
@@ -1775,15 +1779,53 @@ export class StewardSupervisionService {
       const commitCheck = this.verifyAutomaticReviewCommit(task.id, latestTurnId, initialGrantFingerprint);
       if (!commitCheck.ok) {
         const abortAt = new Date(this.now()).toISOString();
-        const latestSup = this.getTaskSup(task.id) ?? sup;
+        const liveTask = this.opts.dispatch.getTask(task.id);
+        const latestSup = this.getTaskSup(task.id);
         const abortSummary = `自动验收结果已中止提交（${commitCheck.reason}），保持待核验`;
-        latestSup.review_status = 'pending_verification';
-        // Preserve previous last_reviewed_turn_id so user-intervened or re-authorized turns remain reviewable.
-        latestSup.last_summary = abortSummary;
-        latestSup.last_findings_json = JSON.stringify(findings);
-        latestSup.escalated_at = null;
-        latestSup.updated_at = abortAt;
-        this.upsertTaskSup(latestSup);
+        const alreadySettledOrChanged =
+          liveTask?.status === 'completed' ||
+          liveTask?.status === 'cancelled' ||
+          latestSup?.review_status === 'accepted' ||
+          latestSup?.review_status === 'escalated' ||
+          (latestSup?.review_status ?? null) !== initialSupReviewStatus ||
+          (latestSup?.last_reviewed_turn_id ?? null) !== initialSupReviewedTurnId ||
+          (latestSup?.updated_at ?? null) !== initialSupUpdatedAt;
+        if (!alreadySettledOrChanged) {
+          // CAS update so a concurrent explicit owner review is never overwritten by a stale automatic abort.
+          if (existingSup) {
+            this.opts.store.db
+              .prepare(
+                `UPDATE steward_task_supervision
+                 SET review_status = 'pending_verification',
+                     last_summary = ?,
+                     last_findings_json = ?,
+                     escalated_at = NULL,
+                     updated_at = ?
+                 WHERE task_id = ?
+                   AND review_status = ?
+                   AND COALESCE(last_reviewed_turn_id, '') = ?
+                   AND updated_at = ?`,
+              )
+              .run(
+                abortSummary,
+                JSON.stringify(findings),
+                abortAt,
+                task.id,
+                initialSupReviewStatus,
+                initialSupReviewedTurnId ?? '',
+                initialSupUpdatedAt,
+              );
+          } else {
+            this.opts.store.db
+              .prepare(
+                `INSERT OR IGNORE INTO steward_task_supervision (
+                   task_id, rework_count, review_status, last_reviewed_turn_id,
+                   last_summary, last_findings_json, escalated_at, updated_at
+                 ) VALUES (?, ?, 'pending_verification', NULL, ?, ?, NULL, ?)`,
+              )
+              .run(task.id, sup.rework_count, abortSummary, JSON.stringify(findings), abortAt);
+          }
+        }
         this.logEvent('review_commit_aborted', abortSummary, {
           taskId: task.id,
           threadId,
