@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, cast
 
 from datetime import datetime, timezone
@@ -95,16 +96,25 @@ REQUIRED_INSTALLED_SKILL_PHRASES = {
 }
 
 
+def _safe_path_check(path: Path, predicate: Callable[[Path], bool]) -> bool:
+    try:
+        return predicate(path)
+    except OSError:
+        return False
+
+
 def _path_exists(path: Path) -> bool:
     """``Path.exists()`` that reports an unsearchable parent as absent instead of raising.
 
     Doctor diagnoses broken environments (for example a host sandbox that denies
     ``~/.codex`` or a project ``.loopx``); one unreadable path must not abort the run.
     """
-    try:
-        return path.exists()
-    except OSError:
-        return False
+    return _safe_path_check(path, Path.exists)
+
+
+def _path_is_file(path: Path) -> bool:
+    """``Path.is_file()`` that reports an unsearchable parent as absent instead of raising."""
+    return _safe_path_check(path, Path.is_file)
 
 
 def user_local_bin() -> Path:
@@ -559,9 +569,10 @@ def add_promotion_readiness_freshness(
 
 
 def skill_has_required_phrases(skill_path: Path, phrases: tuple[str, ...]) -> bool:
-    if not skill_path.exists():
+    try:
+        text = " ".join(skill_path.read_text(encoding="utf-8").split())
+    except OSError:
         return False
-    text = " ".join(skill_path.read_text(encoding="utf-8").split())
     return all(phrase in text for phrase in phrases)
 
 
@@ -679,7 +690,9 @@ def _promotion_artifact_exists(
 def latest_promotion_readiness_event(runtime_root: Path, goal_id: str | None = None) -> dict[str, Any]:
     goals_dir = runtime_root / "goals"
     runtime_index = runtime_root / PROMOTION_READINESS_RUNTIME_INDEX
-    if not goals_dir.exists() and not runtime_index.is_file():
+    goals_exists = _path_exists(goals_dir)
+    runtime_index_is_file = _path_is_file(runtime_index)
+    if not goals_exists and not runtime_index_is_file:
         return {
             "available": False,
             "runtime_root": str(runtime_root),
@@ -689,14 +702,17 @@ def latest_promotion_readiness_event(runtime_root: Path, goal_id: str | None = N
     runtime_matches: list[dict[str, Any]] = []
     legacy_matches: list[dict[str, Any]] = []
     indexes: list[tuple[Path, str | None, str]] = []
-    if runtime_index.is_file():
+    if runtime_index_is_file:
         indexes.append((runtime_index, None, "runtime_release_ledger"))
-    if goals_dir.exists():
+    if goals_exists:
         index_glob = f"{goal_id}/runs/index.jsonl" if goal_id else "*/runs/index.jsonl"
-        indexes.extend(
-            (path, path.parent.parent.name, "goal_run_history_legacy")
-            for path in goals_dir.glob(index_glob)
-        )
+        try:
+            indexes.extend(
+                (path, path.parent.parent.name, "goal_run_history_legacy")
+                for path in goals_dir.glob(index_glob)
+            )
+        except OSError:
+            pass
     for index_path, current_goal_id, source in indexes:
         try:
             lines = index_path.read_text(encoding="utf-8").split("\n")
@@ -1433,7 +1449,7 @@ def collect_doctor(
             item.get("required_phrases") or name in workflow_skill_ids
             for name, item in agy_facades.items()
         )
-        legacy_loopx_exists = (legacy_agy_home / "skills" / "loopx.md").is_file()
+        legacy_loopx_exists = _path_is_file(legacy_agy_home / "skills" / "loopx.md")
         agy_ready = bool(
             agy_workflow_readback.get("ready")
             or agy_facades_ready
@@ -1449,17 +1465,17 @@ def collect_doctor(
             "command_facades_ready": agy_facades_ready,
             "legacy_cli_loopx_skill_exists": legacy_loopx_exists,
             "mcp_config_path": str(agy_cfg_home / ANTIGRAVITY_MCP_CONFIG_FILENAME),
-            "mcp_config_exists": (
+            "mcp_config_exists": _path_is_file(
                 agy_cfg_home / ANTIGRAVITY_MCP_CONFIG_FILENAME
-            ).is_file(),
+            ),
             "hooks_config_path": str(agy_cfg_home / ANTIGRAVITY_HOOKS_CONFIG_FILENAME),
-            "hooks_config_exists": (
+            "hooks_config_exists": _path_is_file(
                 agy_cfg_home / ANTIGRAVITY_HOOKS_CONFIG_FILENAME
-            ).is_file(),
+            ),
             "sidecar_config_path": str(agy_cfg_home / "sidecars" / "loopx-antigravity-heartbeat" / ANTIGRAVITY_SIDECAR_FILENAME),
-            "sidecar_config_exists": (
+            "sidecar_config_exists": _path_is_file(
                 agy_cfg_home / "sidecars" / "loopx-antigravity-heartbeat" / ANTIGRAVITY_SIDECAR_FILENAME
-            ).is_file(),
+            ),
             "repair_commands": [
                 "loopx workflow-skills --install --host-surface antigravity-app",
                 "loopx slash-commands --install --surface antigravity-app --with-agy-mcp --with-agy-hooks",

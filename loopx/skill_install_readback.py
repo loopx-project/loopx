@@ -257,30 +257,45 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
 def hash_skill_tree(
     root: Path,
     *,
     ignored_relative_paths: Sequence[str] = (),
 ) -> dict[str, Any]:
-    if not root.is_dir():
-        return {
-            "available": False,
-            "sha256": None,
-            "file_count": 0,
-        }
+    unavailable = {
+        "available": False,
+        "sha256": None,
+        "file_count": 0,
+    }
     digest = hashlib.sha256()
     file_count = 0
     ignored = set(ignored_relative_paths)
-    for path in sorted(item for item in root.rglob("*") if item.is_file()):
-        relative = path.relative_to(root).as_posix()
-        if relative in ignored:
-            continue
-        file_hash = _sha256_file(path)
-        digest.update(relative.encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(file_hash.encode("ascii"))
-        digest.update(b"\n")
-        file_count += 1
+    try:
+        if not root.is_dir():
+            return unavailable
+        files: list[Path] = []
+        for dirpath, _dirnames, filenames in os.walk(root, onerror=_raise_walk_error):
+            parent = Path(dirpath)
+            for name in filenames:
+                candidate = parent / name
+                if candidate.is_file():
+                    files.append(candidate)
+        for path in sorted(files):
+            relative = path.relative_to(root).as_posix()
+            if relative in ignored:
+                continue
+            file_hash = _sha256_file(path)
+            digest.update(relative.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(file_hash.encode("ascii"))
+            digest.update(b"\n")
+            file_count += 1
+    except OSError:
+        return unavailable
     return {
         "available": True,
         "sha256": digest.hexdigest(),

@@ -665,7 +665,10 @@ def test_doctor_survives_unreadable_skill_roots_and_project_state(tmp_path: Path
 
 
 @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permission bits")
-def test_doctor_survives_unreadable_antigravity_skill_root(tmp_path: Path) -> None:
+@pytest.mark.parametrize("unreadable_target", ["skills", "home"])
+def test_doctor_survives_unreadable_antigravity_skill_root(
+    tmp_path: Path, unreadable_target: str
+) -> None:
     import subprocess
     import sys
 
@@ -684,7 +687,8 @@ def test_doctor_survives_unreadable_antigravity_skill_root(tmp_path: Path) -> No
             "LOOPX_RELEASE_ROOT",
         }
     }
-    skills.chmod(0o000)
+    locked = skills if unreadable_target == "skills" else agy_home
+    locked.chmod(0o000)
     try:
         result = subprocess.run(
             [
@@ -709,6 +713,37 @@ def test_doctor_survives_unreadable_antigravity_skill_root(tmp_path: Path) -> No
             timeout=180,
         )
     finally:
-        skills.chmod(0o700)
+        locked.chmod(0o700)
     assert "Traceback" not in result.stderr
     assert isinstance(json.loads(result.stdout), dict)
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permission bits")
+def test_doctor_and_skill_readback_helpers_survive_unreadable_targets(tmp_path: Path) -> None:
+    from loopx import skill_install_readback
+
+    runtime_root = tmp_path / "runtime"
+    (runtime_root / "goals").mkdir(parents=True)
+    runtime_root.chmod(0o000)
+    try:
+        event = doctor.latest_promotion_readiness_event(runtime_root)
+    finally:
+        runtime_root.chmod(0o700)
+    assert event["available"] is False
+
+    skill_dir = tmp_path / "skill"
+    skill_dir.mkdir()
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text("required phrase\n", encoding="utf-8")
+
+    for locked_target, restore_mode in ((skill_md, 0o600), (skill_dir, 0o700)):
+        locked_target.chmod(0o000)
+        try:
+            assert doctor.skill_has_required_phrases(skill_md, ("required phrase",)) is False
+            assert skill_install_readback.hash_skill_tree(skill_dir) == {
+                "available": False,
+                "sha256": None,
+                "file_count": 0,
+            }
+        finally:
+            locked_target.chmod(restore_mode)
