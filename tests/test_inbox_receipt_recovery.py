@@ -29,13 +29,16 @@ def exchange(tmp_path):
     report(tmp_path, "delivery", "receiver", rid, "conclusion", "Draft ready; not published.")
     # Reconstruct the pre-SQLite on-disk layout for these legacy file damage cases.
     import sqlite3
+    from loopx.control_plane.collaboration.peer_mailbox import route_for_request
     from contextlib import closing
     from loopx.control_plane.collaboration.inbox import _root, _write
     store = _root(tmp_path)
     database = store / "peer-mailbox-v1/messages.sqlite3"
     with closing(sqlite3.connect(database)) as db:
         for target, operation, body in db.execute("SELECT sender_scope, operation, body FROM requests"):
-            _write(store / "peer-operations" / target / (operation + ".json"), json.loads(body))
+            row = json.loads(body)
+            _write(store / "peer-operations" / target / (operation + ".json"), row)
+            _write(store / "roundtrips" / (row["request_id"] + ".json"), route_for_request(row))
         for request_id, key, body in db.execute("SELECT request_id, result_key, body FROM results"):
             _write(store / "replies" / request_id / (key + ".json"), json.loads(body))
     database.unlink()

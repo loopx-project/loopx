@@ -123,6 +123,25 @@ def _read_file(path: Path) -> dict:
     return value
 
 
+def _read_peer_return_route(path: Path, *, require_local: bool = False) -> dict:
+    """Resolve the route for a peer action, including older File peers."""
+    try:
+        prior = _read_file(path)
+    except FileNotFoundError:
+        stored = peer_mailbox.return_route(path)
+        if stored is None:
+            raise
+        return stored
+    local_peer = prior.get("kind") == "peer" and "recipient" not in prior
+    if require_local and (not local_peer or prior.get("channel_id") != "peer"):
+        raise ValueError("peer return route identity conflict")
+    if local_peer:
+        stored = peer_mailbox.return_route(path)
+        if stored is not None and stored != prior:
+            raise ValueError("peer return route identity conflict")
+    return prior
+
+
 def _project_peer_entry(path: Path, entry: dict) -> None:
     """Repair a missing view or a prior state of the same controlled request."""
     try:
@@ -433,14 +452,16 @@ def _now() -> str:
 
 
 def _entry(root: Path, goal_id: str | None, agent_id: str | None, request_id: str, *,
-           scope: CollaborationGoalScope | None = None, recipient: dict | None = None) -> dict[str, Any]:
+           scope: CollaborationGoalScope | None = None, recipient: dict | None = None,
+           include_peer: bool = True) -> dict[str, Any]:
     if not isinstance(request_id, str) or not BARE_SHA256_PATTERN.fullmatch(request_id):
         raise ValueError("invalid context request id")
     if recipient is None and (not isinstance(goal_id, str) or not isinstance(agent_id, str)):
         raise ValueError("a Goal receiver needs its original Goal and Agent identity")
     target = {"recipient": recipient} if recipient is not None else _target(goal_id, agent_id, scope)
     identity = {"recipient": recipient} if recipient is not None else _record_identity(goal_id, agent_id, scope)
-    row = _read(_root(root) / "entries" / _hash(target) / (request_id + ".json"))
+    read = _read if include_peer else _read_file
+    row = read(_root(root) / "entries" / _hash(target) / (request_id + ".json"))
     if any(
         row.get(k) != v
         for k, v in {**identity, "request_id": request_id}.items()
@@ -506,9 +527,9 @@ def _receipt(root: Path, lane: str, row: dict[str, Any]) -> tuple[dict[str, Any]
         return {}, lane + "_unreadable_or_conflicting"
 
 
-def _observe_receipt(path: Path) -> dict:
+def _observe_receipt(path: Path, *, include_peer: bool = True) -> dict:
     try:
-        value = _read(path)
+        value = _read(path) if include_peer else _read_file(path)
         # Python's JSON reader accepts non-finite numbers; the typed bridge
         # does not. Keep a damaged record local to its request, not its batch.
         json.dumps(value, allow_nan=False)
@@ -587,15 +608,17 @@ def result_paths(folder: Path, *, include_peer: bool = True):
                                           path.stem != "decision", path.stem))
 
 
-def inspect_result_identity(reply, row, path):
+def inspect_result_identity(reply, row, path, *, include_peer=True):
     from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 
     try:
         observations = [_result_observation(path.stem, reply)]
         if reply.get("update_id") is not None or reply.get("phase") == "decision":
-            observations = [_result_observation(candidate.stem, _read(candidate))
-                            for candidate in result_paths(path.parent)]
-        legacy = _observe_receipt(path.parent.parent.parent / "decisions" / (row["request_id"] + ".json")) if (
+            read = _read if include_peer else _read_file
+            observations = [_result_observation(candidate.stem, read(candidate))
+                            for candidate in result_paths(path.parent, include_peer=include_peer)]
+        legacy = _observe_receipt(path.parent.parent.parent / "decisions" / (row["request_id"] + ".json"),
+                                  include_peer=include_peer) if (
             "request_control" in row or "request_revision" in reply) else {}
         inspected = effect_runtime_result("collaboration.result.plan_publication", {
             "request": row, "phase": reply.get("phase"), "text": reply.get("text"),
@@ -644,21 +667,22 @@ DELIVERY_STATUSES = set(_delivery_contract["delivery_statuses"])
 DELIVERY_ERRORS = set(_delivery_contract["delivery_errors"])
 
 
-def reply_status(root, row, *, include_result_key=None, observe_result=None):
+def reply_status(root, row, *, include_result_key=None, observe_result=None, include_peer=True):
     """Read current delivery state, optionally selecting result identities first.
 
     The selector narrows IO only; retained results use the same validation and
     unreadable-state handling. No result content or status is cached.
     """
     result = []
-    for path in result_paths(_root(root) / "replies" / row["request_id"]):
+    read = _read if include_peer else _read_file
+    for path in result_paths(_root(root) / "replies" / row["request_id"], include_peer=include_peer):
         if include_result_key is not None and not include_result_key(path.stem):
             continue
         phase = "decision" if path.stem == "decision" or path.stem.startswith("decision-") else "conclusion"
         state_path = path.with_name(path.stem + ".delivery.json")
         try:
-            reply = _read(path)
-            state = _read(state_path) if state_path.exists() else {}
+            reply = read(path)
+            state = read(state_path) if state_path.exists() else {}
         except (OSError, ValueError):
             result.append({
                 "phase": phase, "status": "explicit_unverified",

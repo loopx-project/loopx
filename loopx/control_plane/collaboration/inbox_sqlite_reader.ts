@@ -53,16 +53,28 @@ export function peerMessage(path: string): JsonObject | null {
   if (!sql) return null;
   const row = db.prepare(sql).get(basename(folder), consumed ? key.slice(0, -".consumed".length) : key);
   if (!row) return null;
-  if (typeof row.body !== "string" || Buffer.byteLength(row.body) > 128000) throw new EffectRuntimeRequestError("invalid peer message body");
+  const message = decodeMessage(row.body);
+  return lane === "entries" && row.delivered_at != null ? {...message, delivered_at: row.delivered_at} : message;
+}
+
+export function peerReturnRoute(id: string): JsonObject | null {
+  const row = readers.getStore()?.prepare(queries.requestById).get(id);
+  if (!row) return null;
+  const request = decodeMessage(row.body);
+  return {kind: "peer", channel_id: "peer", ...Object.fromEntries(
+    queries.routeFields.filter(field => Object.hasOwn(request, field)).map(field => [field, request[field]]))};
+}
+
+function decodeMessage(body: unknown): JsonObject {
+  if (typeof body !== "string" || Buffer.byteLength(body) > 128000) throw new EffectRuntimeRequestError("invalid peer message body");
   let value: unknown;
   try {
-    value = JSON.parse(row.body, (_, field) => {
+    value = JSON.parse(body, (_, field) => {
       if (typeof field === "number" && !Number.isFinite(field)) throw new SyntaxError();
       return field;
     });
   } catch { throw new EffectRuntimeRequestError("invalid peer message body"); }
-  const message = requireJsonObject(value, "peer message");
-  return lane === "entries" && row.delivered_at != null ? {...message, delivered_at: row.delivered_at} : message;
+  return requireJsonObject(value, "peer message");
 }
 
 export function updatePeerReceiver(path: string, entry: JsonObject): void {

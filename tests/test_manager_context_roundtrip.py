@@ -382,6 +382,89 @@ def flow(tmp_path):
     return tmp_path, registry, store, create
 
 
+@pytest.mark.parametrize("peer_database", ["exclusive_writer", "unavailable"])
+@pytest.mark.parametrize("exact", [False, True], ids=["legacy", "source-session"])
+def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_database, exact, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.capabilities.manager_context.roundtrip import _route, register
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import request
+
+    root, registry, store, create = flow
+    config = json.loads(registry.read_text())
+    if exact:
+        config.update(profile_id="source_session_v1", session_bindings=[], session_receipts=[], lifetime_receipts=[])
+        config["goals"][0].update(status="active", goal_instance_id="ginst_" + "a" * 32)
+    config["goals"][0]["coordination"]["registered_agents"].append("reviewer")
+    registry.write_text(json.dumps(config))
+    session, turn, chat = create()
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Check an independent input",
+             "context": "Keep the original route", "constraints": [], "inputs": [],
+             "acceptance": ["Inspect the evidence"], "return_requirement": "Return the finding"}
+    peer = request(root, registry, "research", "worker", "reviewer", "independent-peer", brief)
+    assert peer["request_id"] != chat["request_id"]
+    path = _root(root) / "roundtrips" / (chat["request_id"] + ".json")
+    saved = path.read_bytes()
+    database = _root(root) / DATABASE
+    rid = chat["request_id"]
+    sid = session["session_id"]
+    acknowledge(root, "research", "worker", rid, "adopt", "Review the original input", registry=registry)
+    report(root, "research", "worker", rid, "conclusion", "Verified the original evidence", registry=registry)
+
+    class InterruptedAfterAppend(BaseException):
+        pass
+
+    def no_external_delivery(*_):
+        pytest.fail("An owner-only return cannot send an external message")
+
+    append_message = store.append_message
+
+    def interrupt_after_append(*args, **kwargs):
+        message = append_message(*args, **kwargs)
+        if kwargs.get("origin") == "manager_followup":
+            raise InterruptedAfterAppend()
+        return message
+
+    initial_clock = datetime.now(timezone.utc)
+    recovery_clock = initial_clock + timedelta(minutes=2)
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(store, "append_message", interrupt_after_append)
+        with pytest.raises(InterruptedAfterAppend):
+            drain(root, registry, store, no_external_delivery, now=initial_clock)
+    [committed] = [message for message in store.messages(sid) if message.get("origin") == "manager_followup"]
+
+    def original_readback():
+        register(root, chat, session, turn)
+        route = _route(root, chat)
+        assert route["session_id"] == session["session_id"]
+        assert route["client_turn_id"] == turn["client_turn_id"]
+        assert path.read_bytes() == saved
+        reopened = ChatSessionStore(root)
+        assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 1
+        assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 0
+        messages = project_chat_return_deliveries(root, sid, reopened.messages(sid), source_store=reopened, registry=registry)
+        [returned] = [message for message in messages if message.get("origin") == "manager_followup"]
+        assert returned["message_id"] == committed["message_id"] and returned["turn_id"] == turn["turn_id"]
+        assert returned["return_delivery"]["status"] == "delivered"
+
+    if peer_database == "exclusive_writer":
+        with closing(sqlite3.connect(database)) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            try:
+                original_readback()
+            finally:
+                writer.rollback()
+    else:
+        offline = database.with_suffix(".offline")
+        database.rename(offline)
+        try:
+            original_readback()
+        finally:
+            offline.rename(database)
+
+
 @pytest.mark.parametrize("external", [False, True], ids=["owner", "original-audience"])
 def test_handoff_reader_retains_partial_scope_after_delivery_and_later_results(flow, external):
     from loopx.capabilities.manager_context.inspection import ManagerInspection, TOOL_NAME
@@ -1592,14 +1675,14 @@ def test_history_fallback_reads_only_visible_result_states(returned_history, mon
             })
     expected = {"schema_version": "manager_return_delivery_status_v0", **reply_status(root, receipt)[0]}
     before = {path: path.read_bytes() for path in root.rglob("*.json")}
-    original_read, reads = inbox._read, []
+    original_read, reads = inbox._read_file, []
 
     def read(path):
         if path.parent.parent == replies:
             reads.append(path)
         return original_read(path)
 
-    monkeypatch.setattr(inbox, "_read", read)
+    monkeypatch.setattr(inbox, "_read_file", read)
     messages = store.messages(sid)
     projected = project_chat_return_deliveries(root, sid, messages, source_store=store)
     returned = [message for message in projected if message.get("return_delivery")]
@@ -1662,14 +1745,14 @@ def test_paged_history_filters_result_io_and_rereads_late_state(frozen_private_r
         if index == 0:
             for filler in range(205):
                 store.append_message(sid, role="agent", message_id=f"filler-{filler}", text=f"Earlier row {filler}")
-    original_read, reads = inbox._read, []
+    original_read, reads = inbox._read_file, []
 
     def read(path):
         if path.parent == replies:
             reads.append(path.name)
         return original_read(path)
 
-    monkeypatch.setattr(inbox, "_read", read)
+    monkeypatch.setattr(inbox, "_read_file", read)
     first = private_snapshot(message_limit=200)
     assert set(reads) == {"decision.json", "decision.delivery.json"}
     assert next(message for message in first["messages"] if message.get("return_delivery"))["text"] == body
