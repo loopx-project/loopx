@@ -906,12 +906,7 @@ def _sync_project_registry_to_global_once(
             return write_denied(exc)
 
     try:
-        if dry_run:
-            if collisions and allow_route_replacement:
-                backup_path = str(
-                    _global_registry_backup_path(global_path, "route-collision-backup")
-                )
-        else:
+        if not dry_run:
             mutation = (
                 _mutate_global_registry_locked(global_path, reduce_current)
                 if _global_registry_lock_held
@@ -923,6 +918,8 @@ def _sync_project_registry_to_global_once(
                 mutation["receipt"]
             )
             backup_path = mutation["backup_path"]
+        elif collisions and allow_route_replacement:
+            backup_path = str(_global_registry_backup_path(global_path, "route-collision-backup"))
     except OSError as exc:
         if not is_write_denied_error(exc):
             raise
@@ -943,6 +940,8 @@ def _sync_project_registry_to_global_once(
         "route_replacement_allowed": allow_route_replacement,
         "backup_path": backup_path,
         "updated_at": synced_at,
+        # Unchanged Goals retain the timestamp from their committed projection.
+        **({"goal_synced_at": _goals_by_id(merged_goals)[goal_id].get("synced_at")} if goal_id else {}),
         "wrote": not dry_run,
         "global_registry_writability": writability or {},
     }
