@@ -38,6 +38,9 @@ function receiverFollowthrough(value: unknown): JsonObject {
     : decision === null ? "assess_request"
     : decision === "adopt" ? "review_request_work"
     : "return_answer";
+  const reportHandoff = kind === "awaiting_conclusion" && step === "review_request_work"
+    && work.some(item => item.handoff_confirmed === true);
+  const remaining = work.some(item => item.status !== "done" && item.handoff_confirmed !== true);
   return {
     step,
     assessment_required: decision === null,
@@ -46,6 +49,11 @@ function receiverFollowthrough(value: unknown): JsonObject {
     evidence_refs: refs,
     answer_owed: kind !== "settled",
     request_completion: "not_established_by_receipts_or_todo_status",
+    ...(reportHandoff ? {next_action: remaining
+      ? "Report only the confirmed Todo handoffs as progress to the original requester and include remaining_work. "
+        + "Continue the open work you still own and verify unresolved links before returning a final conclusion."
+      : "Review the confirmed Todo handoffs and report the handoff to the original requester. "
+        + "Preserve the original adoption and work links."} : {}),
   };
 }
 
