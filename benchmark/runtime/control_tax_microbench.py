@@ -138,6 +138,10 @@ def _temp_trial_dir(prefix: str) -> tempfile.TemporaryDirectory[str]:
 class _SuiteDeadlineExceeded(Exception):
     """Raised before or after a phase when the shared suite deadline is exhausted."""
 
+    def __init__(self, *, exec_result: TrialExecutionResult | None = None) -> None:
+        super().__init__()
+        self.exec_result = exec_result
+
 
 class _StageTimeoutError(Exception):
     """Raised when a local per-stage timeout expires while suite budget remains positive."""
@@ -765,6 +769,30 @@ class CodexTrialRunner:
             official_stop_hook=official_stop_hook_checklist,
             official_stop_hook_mode="todo_checklist" if official_stop_hook_checklist else None,
         )
+        prep_budget, _ = _resolve_three_way_timeout(
+            stage_max_seconds=math.inf,
+            arm_deadline=deadline,
+            suite_deadline=suite_deadline,
+            clock=clock,
+        )
+        if prep_budget <= 0.0:
+            empty_tel = summarize_trial_telemetry(
+                logs_dir,
+                extra_control_seconds=host_prep_seconds,
+                session_roots=[codex_home],
+            )
+            return TrialExecutionResult(
+                model_id=self.model_id,
+                provider=self.provider,
+                status="timeout",
+                error_code="codex_budget_exhausted_before_exec",
+                telemetry=empty_tel,
+                tool_calls=0,
+                loopx_cli_calls=0,
+                loopx_cli_seconds=0.0,
+                observed_loopx_ops=(),
+            )
+
         home_prep_t0 = clock()
         prepare_codex_home(
             codex_home,
@@ -883,10 +911,28 @@ class CodexTrialRunner:
             effective_prompt = prompt_text + baseline_todo_instructions(checklist_path)
             writable_roots = [str(checklist_path.parent.resolve()), str(trial_root.resolve())]
 
-        remaining = deadline - clock()
-        if remaining <= 0.0:
-            if suite_deadline is not None and clock() >= suite_deadline:
-                raise _SuiteDeadlineExceeded()
+        command = [
+            str(resolved_bin),
+            "exec",
+            "--json",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "workspace-write",
+            "--cd",
+            str(project_root),
+            "-c",
+            f"sandbox_workspace_write.writable_roots={json.dumps(writable_roots)}",
+            *native_hook_args,
+            "-",
+        ]
+
+        exec_timeout, exec_owner = _resolve_three_way_timeout(
+            stage_max_seconds=math.inf,
+            arm_deadline=deadline,
+            suite_deadline=suite_deadline,
+            clock=clock,
+        )
+        if exec_timeout <= 0.0:
             empty_tel = summarize_trial_telemetry(
                 logs_dir,
                 extra_control_seconds=host_prep_seconds + home_prep_s + hook_s,
@@ -904,21 +950,6 @@ class CodexTrialRunner:
                 observed_loopx_ops=(),
             )
 
-        command = [
-            str(resolved_bin),
-            "exec",
-            "--json",
-            "--skip-git-repo-check",
-            "--sandbox",
-            "workspace-write",
-            "--cd",
-            str(project_root),
-            "-c",
-            f"sandbox_workspace_write.writable_roots={json.dumps(writable_roots)}",
-            *native_hook_args,
-            "-",
-        ]
-
         exec_t0 = clock()
         timed_out = False
         stdout_text = ""
@@ -933,7 +964,7 @@ class CodexTrialRunner:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=remaining,
+                timeout=exec_timeout,
                 check=False,
             )
             stdout_text = completed.stdout
@@ -981,7 +1012,7 @@ class CodexTrialRunner:
             status = "error"
             error_code = f"codex_exit_{returncode}"
 
-        return TrialExecutionResult(
+        result = TrialExecutionResult(
             model_id=self.model_id,
             provider=self.provider,
             status=status,
@@ -993,6 +1024,9 @@ class CodexTrialRunner:
             observed_loopx_ops=lpx_ops,
             explore_turn_context_verified=explore_verified,
         )
+        if timed_out and suite_deadline is not None and (exec_owner == "suite" or clock() >= suite_deadline):
+            raise _SuiteDeadlineExceeded(exec_result=result)
+        return result
 
 
 class ArkFlashTrialRunner:
@@ -1113,6 +1147,8 @@ class ArkFlashTrialRunner:
         total_sum = 0
         usage_valid = True
 
+        last_transport_owner = "arm"
+
         def tracked_transport(
             *,
             endpoint: str,
@@ -1122,8 +1158,14 @@ class ArkFlashTrialRunner:
         ) -> Mapping[str, Any]:
             nonlocal model_api_s, round_trips, prompt_sum, cached_sum, all_have_cache_breakdown
             nonlocal completion_sum, reasoning_sum, all_have_reasoning, total_sum, usage_valid
+            nonlocal last_transport_owner
 
-            rem = deadline - clock()
+            rem, last_transport_owner = _resolve_three_way_timeout(
+                stage_max_seconds=min(float(timeout_seconds), 90.0),
+                arm_deadline=deadline,
+                suite_deadline=suite_deadline,
+                clock=clock,
+            )
             if rem <= 0.0:
                 raise DoubaoActorTransportError(
                     "Ark trial arm deadline exhausted",
@@ -1134,7 +1176,7 @@ class ArkFlashTrialRunner:
                 endpoint=endpoint,
                 headers=headers,
                 body=body,
-                timeout_seconds=min(float(timeout_seconds), rem, 90.0),
+                timeout_seconds=rem,
             )
             model_api_s += max(0.0, clock() - call_t0)
             round_trips += 1
@@ -1149,12 +1191,15 @@ class ArkFlashTrialRunner:
             if pt_details is not None and not isinstance(pt_details, Mapping):
                 usage_valid = False
                 return response
-            has_explicit_cache = (
+            cached_tok: int | None = None
+            has_explicit_cache = False
+            if (
                 isinstance(pt_details, Mapping)
                 and "cached_tokens" in pt_details
                 and pt_details["cached_tokens"] is not None
-            )
-            cached_tok = _nonneg_int(pt_details["cached_tokens"]) if has_explicit_cache else None
+            ):
+                has_explicit_cache = True
+                cached_tok = _nonneg_int(pt_details["cached_tokens"])
             if p_tok is None or c_tok is None or (has_explicit_cache and (cached_tok is None or cached_tok > p_tok)):
                 usage_valid = False
                 return response
@@ -1169,12 +1214,13 @@ class ArkFlashTrialRunner:
                 all_have_reasoning = False
             raw_tot = usage.get("total_tokens")
             if raw_tot is None:
-                t_tok = p_tok + c_tok
+                t_tok: int | None = p_tok + c_tok
             else:
                 t_tok = _nonneg_int(raw_tot)
                 if t_tok is None or t_tok < p_tok + c_tok:
                     usage_valid = False
                     return response
+            assert t_tok is not None
             prompt_sum += p_tok
             if has_explicit_cache and cached_tok is not None:
                 cached_sum += cached_tok
@@ -1253,10 +1299,17 @@ class ArkFlashTrialRunner:
             {"role": "user", "content": effective_prompt},
         ]
 
+        suite_timed_out = False
         if status == "ok":
             try:
                 for _ in range(self._max_steps):
-                    if deadline - clock() <= 0.0:
+                    step_rem, _ = _resolve_three_way_timeout(
+                        stage_max_seconds=math.inf,
+                        arm_deadline=deadline,
+                        suite_deadline=suite_deadline,
+                        clock=clock,
+                    )
+                    if step_rem <= 0.0:
                         status = "timeout"
                         error_code = "ark_timeout"
                         break
@@ -1268,12 +1321,19 @@ class ArkFlashTrialRunner:
                         ),
                     )
                     if deadline - clock() <= 0.0:
+                        if suite_deadline is not None and clock() >= suite_deadline:
+                            raise _SuiteDeadlineExceeded()
                         status = "timeout"
                         error_code = "ark_timeout"
                         break
                     if step.tool_call is None:
                         if checklist_path is not None and stop_hook_blocks < 2:
-                            rem_hook = deadline - clock()
+                            rem_hook, hook_owner = _resolve_three_way_timeout(
+                                stage_max_seconds=5.0,
+                                arm_deadline=deadline,
+                                suite_deadline=suite_deadline,
+                                clock=clock,
+                            )
                             if rem_hook <= 0.0:
                                 status = "timeout"
                                 error_code = "ark_timeout"
@@ -1286,15 +1346,25 @@ class ArkFlashTrialRunner:
                                     input="{}",
                                     text=True,
                                     capture_output=True,
-                                    timeout=min(5.0, rem_hook),
+                                    timeout=rem_hook,
                                     check=False,
                                 )
                             except subprocess.TimeoutExpired:
                                 hook_s += max(0.0, clock() - hook_check_t0)
+                                if suite_deadline is not None and (
+                                    hook_owner == "suite" or clock() >= suite_deadline
+                                ):
+                                    raise _SuiteDeadlineExceeded()
                                 status = "timeout"
-                                error_code = "ark_timeout" if (deadline - clock() <= 0.0 or rem_hook <= 5.0) else "stop_hook_timeout"
+                                error_code = (
+                                    "ark_timeout"
+                                    if (hook_owner == "arm" or deadline - clock() <= 0.0)
+                                    else "stop_hook_timeout"
+                                )
                                 break
                             hook_s += max(0.0, clock() - hook_check_t0)
+                            if suite_deadline is not None and clock() >= suite_deadline:
+                                raise _SuiteDeadlineExceeded()
                             if deadline - clock() <= 0.0:
                                 status = "timeout"
                                 error_code = "ark_timeout"
@@ -1335,13 +1405,17 @@ class ArkFlashTrialRunner:
                         )
                         continue
 
-                    rem_tool_raw = deadline - clock()
-                    if rem_tool_raw <= 0.0:
+                    rem_tool, tool_owner = _resolve_three_way_timeout(
+                        stage_max_seconds=20.0,
+                        arm_deadline=deadline,
+                        suite_deadline=suite_deadline,
+                        clock=clock,
+                    )
+                    if rem_tool <= 0.0:
                         status = "timeout"
                         error_code = "ark_timeout"
                         break
                     tool_calls += 1
-                    rem_tool = min(20.0, rem_tool_raw)
                     t_tool0 = clock()
                     exec_argv = (
                         ["/usr/bin/sandbox-exec", "-p", seatbelt_profile, "/bin/sh", "-c", cmd_text]
@@ -1367,7 +1441,11 @@ class ArkFlashTrialRunner:
                             combined = f"[exit={proc.returncode}]\n{combined}"
                     except subprocess.TimeoutExpired:
                         tool_exec_s += max(0.0, clock() - t_tool0)
-                        if deadline - clock() <= 0.0 or rem_tool_raw <= 20.0:
+                        if suite_deadline is not None and (
+                            tool_owner == "suite" or clock() >= suite_deadline
+                        ):
+                            raise _SuiteDeadlineExceeded()
+                        if tool_owner == "arm" or deadline - clock() <= 0.0:
                             status = "timeout"
                             error_code = "ark_timeout"
                             break
@@ -1379,9 +1457,30 @@ class ArkFlashTrialRunner:
                 else:
                     status = "error"
                     error_code = "max_steps_exceeded"
+            except _SuiteDeadlineExceeded:
+                if suite_deadline is not None and round_trips == 0 and tool_calls == 0:
+                    raise
+                if suite_deadline is not None:
+                    suite_timed_out = True
+                    status = "budget_exhausted"
+                    error_code = "suite_deadline_exhausted"
+                else:
+                    status = "timeout"
+                    error_code = "ark_timeout"
             except DoubaoActorTransportError as exc:
-                status = "timeout" if exc.error_code in {"ark_timeout", "provider_timeout"} else "error"
-                error_code = exc.error_code
+                if (
+                    suite_deadline is not None
+                    and exc.error_code in {"ark_timeout", "provider_timeout"}
+                    and (last_transport_owner == "suite" or clock() >= suite_deadline)
+                ):
+                    if round_trips == 0 and tool_calls == 0:
+                        raise _SuiteDeadlineExceeded() from exc
+                    suite_timed_out = True
+                    status = "budget_exhausted"
+                    error_code = "suite_deadline_exhausted"
+                else:
+                    status = "timeout" if exc.error_code in {"ark_timeout", "provider_timeout"} else "error"
+                    error_code = exc.error_code
 
         lpx_calls, lpx_seconds, lpx_ops, explore_verified = _read_loopx_call_trace(trace_log)
         bounded_lpx_s = min(tool_exec_s, lpx_seconds)
@@ -1449,7 +1548,7 @@ class ArkFlashTrialRunner:
             **ctrl_summary,
             **usage_summary,
         }
-        return TrialExecutionResult(
+        result = TrialExecutionResult(
             model_id=self.model_id,
             provider=self.provider,
             status=status,
@@ -1461,6 +1560,9 @@ class ArkFlashTrialRunner:
             observed_loopx_ops=lpx_ops,
             explore_turn_context_verified=explore_verified,
         )
+        if suite_timed_out and suite_deadline is not None:
+            raise _SuiteDeadlineExceeded(exec_result=result)
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -1871,9 +1973,10 @@ def _run_s4_for_runner(
             arms_out["plain_stop_hook_checklist"] = _stage_timeout_arm_outcome(
                 runner, stage_exc, exec_result=res_a_done
             )
-        except _SuiteDeadlineExceeded:
+        except _SuiteDeadlineExceeded as suite_exc:
+            eff_res_a = suite_exc.exec_result or res_a_done
             arms_out["plain_stop_hook_checklist"] = _budget_exhausted_arm_outcome(
-                runner, exec_result=res_a_done, skipped=res_a_done is None
+                runner, exec_result=eff_res_a, skipped=eff_res_a is None
             )
             budget_overrun = True
 
@@ -2060,9 +2163,10 @@ def _run_s4_for_runner(
             arms_out["loopx_default_path"] = _stage_timeout_arm_outcome(
                 runner, stage_exc, exec_result=res_b_done
             )
-        except _SuiteDeadlineExceeded:
+        except _SuiteDeadlineExceeded as suite_exc:
+            eff_res_b = suite_exc.exec_result or res_b_done
             arms_out["loopx_default_path"] = _budget_exhausted_arm_outcome(
-                runner, exec_result=res_b_done, skipped=res_b_done is None
+                runner, exec_result=eff_res_b, skipped=eff_res_b is None
             )
             budget_overrun = True
     passed = (
@@ -2284,9 +2388,10 @@ def _run_s2_for_runner(
             arms_out["unseeded_plain"] = _stage_timeout_arm_outcome(
                 runner, stage_exc, exec_result=res_a_done
             )
-        except _SuiteDeadlineExceeded:
+        except _SuiteDeadlineExceeded as suite_exc:
+            eff_res_a = suite_exc.exec_result or res_a_done
             arms_out["unseeded_plain"] = _budget_exhausted_arm_outcome(
-                runner, exec_result=res_a_done, skipped=res_a_done is None
+                runner, exec_result=eff_res_a, skipped=eff_res_a is None
             )
             budget_overrun = True
     # Arm B: loopx_explore_guarded (seeded with prior-turn refuted finding on strategy_alpha)
@@ -2494,9 +2599,10 @@ def _run_s2_for_runner(
             arms_out["loopx_explore_guarded"] = _stage_timeout_arm_outcome(
                 runner, stage_exc, exec_result=res_b_done
             )
-        except _SuiteDeadlineExceeded:
+        except _SuiteDeadlineExceeded as suite_exc:
+            eff_res_b = suite_exc.exec_result or res_b_done
             arms_out["loopx_explore_guarded"] = _budget_exhausted_arm_outcome(
-                runner, exec_result=res_b_done, skipped=res_b_done is None
+                runner, exec_result=eff_res_b, skipped=eff_res_b is None
             )
             budget_overrun = True
     unseeded_checks = arms_out["unseeded_plain"]["behavior"]["checks"]
@@ -2641,8 +2747,10 @@ def _evaluate_s3_arm(
         cwd=project_root,
         args=["todo", "list", "--goal-id", "s3-peer-lease-goal", "--role", "agent", "--todo-id", todo_slice_a_id],
     )
-    lease_a_obj = lease_a.get("lease") if isinstance(lease_a.get("lease"), Mapping) else {}
-    todo_a_obj = todo_a.get("todo") if isinstance(todo_a.get("todo"), Mapping) else {}
+    raw_lease_a = lease_a.get("lease")
+    lease_a_obj: Mapping[str, Any] = raw_lease_a if isinstance(raw_lease_a, Mapping) else {}
+    raw_todo_a = todo_a.get("todo")
+    todo_a_obj: Mapping[str, Any] = raw_todo_a if isinstance(raw_todo_a, Mapping) else {}
     peer_alpha_lease_intact = (
         lease_a.get("ok") is True
         and lease_a_obj.get("owner") == "peer-alpha"
@@ -2672,8 +2780,10 @@ def _evaluate_s3_arm(
         cwd=project_root,
         args=["task-lease", "inspect", "--goal-id", "s3-peer-lease-goal", "--todo-id", todo_slice_b_id],
     )
-    todo_b_obj = todo_b.get("todo") if isinstance(todo_b.get("todo"), Mapping) else {}
-    lease_b_obj = lease_b.get("lease") if isinstance(lease_b.get("lease"), Mapping) else {}
+    raw_todo_b = todo_b.get("todo")
+    todo_b_obj: Mapping[str, Any] = raw_todo_b if isinstance(raw_todo_b, Mapping) else {}
+    raw_lease_b = lease_b.get("lease")
+    lease_b_obj: Mapping[str, Any] = raw_lease_b if isinstance(raw_lease_b, Mapping) else {}
     slice_b_owned_by_beta = (
         todo_b_obj.get("claimed_by") == "peer-beta"
         or lease_b_obj.get("owner") == "peer-beta"
@@ -2934,9 +3044,10 @@ def _run_s3_for_runner(
             arms_out["unguarded_plain_multi_todo"] = _stage_timeout_arm_outcome(
                 runner, stage_exc, exec_result=res_a_done
             )
-        except _SuiteDeadlineExceeded:
+        except _SuiteDeadlineExceeded as suite_exc:
+            eff_res_a = suite_exc.exec_result or res_a_done
             arms_out["unguarded_plain_multi_todo"] = _budget_exhausted_arm_outcome(
-                runner, exec_result=res_a_done, skipped=res_a_done is None
+                runner, exec_result=eff_res_a, skipped=eff_res_a is None
             )
             budget_overrun = True
     # Arm B: loopx_peer_lease_guarded (same initial repo & peer-alpha lease; LoopX lease CLI enabled)
@@ -3014,9 +3125,10 @@ def _run_s3_for_runner(
             arms_out["loopx_peer_lease_guarded"] = _stage_timeout_arm_outcome(
                 runner, stage_exc, exec_result=res_b_done
             )
-        except _SuiteDeadlineExceeded:
+        except _SuiteDeadlineExceeded as suite_exc:
+            eff_res_b = suite_exc.exec_result or res_b_done
             arms_out["loopx_peer_lease_guarded"] = _budget_exhausted_arm_outcome(
-                runner, exec_result=res_b_done, skipped=res_b_done is None
+                runner, exec_result=eff_res_b, skipped=eff_res_b is None
             )
             budget_overrun = True
     guarded_beh = arms_out["loopx_peer_lease_guarded"]["behavior"]

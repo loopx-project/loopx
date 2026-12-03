@@ -1050,3 +1050,209 @@ def test_ark_sandbox_selfcheck_local_timeout_vs_suite_deadline_preserves_tier1_r
         import shutil as _shutil
 
         _shutil.rmtree(tmp_codex_dir, ignore_errors=True)
+
+
+def test_successful_hook_late_return_and_predispatch_min_timeout_enforcement(monkeypatch):
+    import subprocess as sp
+
+    import benchmark.runtime.control_tax_microbench as ctm
+
+    real_run = ctm.subprocess.run
+    tmp_dir = Path(ctm.tempfile.mkdtemp(prefix="loopx-predispatch-suite-"))
+    try:
+        auth_p = tmp_dir / "auth.json"
+        auth_p.write_text('{"access_token": "stub"}', encoding="utf-8")
+        auth_p.chmod(0o600)
+        stub_codex = tmp_dir / "codex-noop"
+        stub_codex.write_text(f"#!{sys.executable} -P\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+        stub_codex.chmod(0o755)
+
+        codex_runner = CodexTrialRunner(
+            model="gpt-6.2-sol",
+            codex_bin=str(stub_codex),
+            auth_json_path=auth_p,
+        )
+
+        # 1. Exact Round-6 regression: 3.0s suite, 250ms dispatch lag into runner entry (`arm_deadline` = t0 + 3.25),
+        #    Stop hook gets 2.75s and succeeds, local post-hook prep lands at t0 + 3.05 (50ms past suite_deadline while
+        #    arm_rem is still +0.20s) -> `codex exec` MUST NOT be launched!
+        clock_1 = {"t": 7000.0}
+        dispatched_codex_timeouts: list[float | None] = []
+        hook_seen_budgets: list[float] = []
+        orig_invoke = ctm._invoke_runner_arm
+
+        def lagged_invoke(runner, **kwargs):
+            exec_timeout = ctm._check_deadline_budget(
+                max_seconds=kwargs["timeout_seconds"],
+                suite_deadline=kwargs["suite_deadline"],
+                clock=kwargs["clock"],
+            )
+            clock_1["t"] += 0.25
+            return runner.execute_arm(
+                scenario_id=kwargs["scenario_id"],
+                arm_id=kwargs["arm_id"],
+                prompt_text=kwargs["prompt_text"],
+                trial_root=kwargs["trial_root"],
+                project_root=kwargs["project_root"],
+                logs_dir=kwargs["logs_dir"],
+                host_prep_seconds=kwargs["host_prep_seconds"],
+                official_stop_hook_checklist=kwargs["official_stop_hook_checklist"],
+                timeout_seconds=exec_timeout,
+                suite_deadline=kwargs["suite_deadline"],
+                clock=kwargs["clock"],
+            )
+
+        monkeypatch.setattr(ctm, "_invoke_runner_arm", lagged_invoke)
+
+        def succeeding_late_hook(env, home, *, deadline=None, mode=None):
+            del env, mode
+            assert deadline is not None
+            eff = max(0.0, float(deadline - ctm.time.monotonic()))
+            hook_seen_budgets.append(round(eff, 2))
+            ctm.prepare_baseline_todo_checklist(home)
+            # Hook + local wrap-up finishes 50ms past the 3.0s suite deadline (t = 7003.05),
+            # while arm_deadline (7003.25) still has +200ms left!
+            clock_1["t"] += 2.80
+            return ["-c", "features.codex_hooks=true"]
+
+        def intercept_codex_run(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and cmd and str(cmd[0]) == str(stub_codex):
+                dispatched_codex_timeouts.append(kwargs.get("timeout"))
+                raise AssertionError("codex exec should never be dispatched after suite_deadline")
+            return real_run(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(ctm, "prepare_official_stop_hook", succeeding_late_hook)
+        monkeypatch.setattr(ctm.subprocess, "run", intercept_codex_run)
+
+        late_rep = run_tier1_suite(
+            scenarios=[SCENARIO_S4],
+            runners=[codex_runner],
+            per_case_timeout_seconds=45.0,
+            max_total_seconds=3.0,
+            clock=lambda: clock_1["t"],
+        )
+        assert hook_seen_budgets == [pytest.approx(2.75, abs=0.05)]
+        assert dispatched_codex_timeouts == []
+        assert late_rep["budget_exhausted"] is True
+        assert late_rep["passed"] is False
+        late_arms = late_rep["results"][0]["arms"]
+        assert late_arms["plain_stop_hook_checklist"]["status"] == "budget_exhausted"
+        assert late_arms["plain_stop_hook_checklist"]["error_code"] == "suite_deadline_exhausted"
+        assert late_arms["plain_stop_hook_checklist"]["behavior"]["skipped_due_to_budget"] is True
+        assert late_arms["loopx_default_path"]["status"] == "budget_exhausted"
+        assert late_arms["loopx_default_path"]["behavior"]["skipped_due_to_budget"] is True
+
+        # 2. Both positive (`suite_rem=0.10s < arm_rem=0.35s`): pre-dispatch uses min(arm_rem, suite_rem)=0.10s,
+        #    and if `codex exec` times out on that 0.10s suite cap, it attributes suite_deadline_exhausted (not codex_exec_timeout).
+        clock_1["t"] = 8000.0
+        hook_seen_budgets.clear()
+        dispatched_codex_timeouts.clear()
+
+        def succeeding_tight_hook(env, home, *, deadline=None, mode=None):
+            del env, deadline, mode
+            ctm.prepare_baseline_todo_checklist(home)
+            # Entry was 8000.25 (`arm_deadline` = 8003.25), hook returns at 8002.90 -> suite_rem = 0.10, arm_rem = 0.35.
+            clock_1["t"] += 2.65
+            return ["-c", "features.codex_hooks=true"]
+
+        def timeout_codex_run(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and cmd and str(cmd[0]) == str(stub_codex):
+                to_val = float(kwargs["timeout"])
+                dispatched_codex_timeouts.append(to_val)
+                clock_1["t"] += to_val
+                raise sp.TimeoutExpired(cmd=cmd, timeout=to_val)
+            return real_run(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(ctm, "prepare_official_stop_hook", succeeding_tight_hook)
+        monkeypatch.setattr(ctm.subprocess, "run", timeout_codex_run)
+
+        tight_rep = run_tier1_suite(
+            scenarios=[SCENARIO_S4],
+            runners=[codex_runner],
+            per_case_timeout_seconds=45.0,
+            max_total_seconds=3.0,
+            clock=lambda: clock_1["t"],
+        )
+        assert dispatched_codex_timeouts == [pytest.approx(0.10)]
+        assert tight_rep["budget_exhausted"] is True
+        tight_arms = tight_rep["results"][0]["arms"]
+        assert tight_arms["plain_stop_hook_checklist"]["status"] == "budget_exhausted"
+        assert tight_arms["plain_stop_hook_checklist"]["error_code"] == "suite_deadline_exhausted"
+        assert tight_arms["plain_stop_hook_checklist"]["behavior"]["skipped_due_to_budget"] is False
+        assert tight_arms["loopx_default_path"]["behavior"]["skipped_due_to_budget"] is True
+
+        # 3. Conversely, under 4.0s suite + 1.0s arm (no entry lag), hook takes 0.40s -> arm_rem=0.60s < suite_rem=3.60s,
+        #    so `codex exec` gets 0.60s, attributes `codex_exec_timeout` (`budget_exhausted=False`), and Arm 2 runs!
+        monkeypatch.setattr(ctm, "_invoke_runner_arm", orig_invoke)
+        clock_1["t"] = 9000.0
+        dispatched_codex_timeouts.clear()
+
+        def fast_hook(env, home, *, deadline=None, mode=None):
+            del env, deadline, mode
+            ctm.prepare_baseline_todo_checklist(home)
+            clock_1["t"] += 0.40
+            return ["-c", "features.codex_hooks=true"]
+
+        monkeypatch.setattr(ctm, "prepare_official_stop_hook", fast_hook)
+        arm_timeout_rep = run_tier1_suite(
+            scenarios=[SCENARIO_S4],
+            runners=[codex_runner],
+            per_case_timeout_seconds=1.0,
+            max_total_seconds=4.0,
+            clock=lambda: clock_1["t"],
+        )
+        assert dispatched_codex_timeouts == [pytest.approx(0.60), pytest.approx(1.00)]
+        assert arm_timeout_rep["budget_exhausted"] is False
+        assert arm_timeout_rep["results"][0]["arms"]["plain_stop_hook_checklist"]["error_code"] == "codex_exec_timeout"
+        assert arm_timeout_rep["results"][0]["arms"]["loopx_default_path"]["error_code"] == "codex_exec_timeout"
+
+        # 4. Symmetric Ark pre-dispatch check: when entry lag puts `arm_deadline` (t0 + 3.25) past `suite_deadline` (t0 + 3.00)
+        #    and sandbox/checklist prep finishes at t0 + 3.05, zero Ark HTTP calls are dispatched; at t0 + 2.90, transport gets 0.10s.
+        monkeypatch.setattr(ctm.subprocess, "run", real_run)
+        monkeypatch.setattr(ctm, "_invoke_runner_arm", lagged_invoke)
+        ark_seen_timeouts: list[float] = []
+
+        def stub_ark_transport(*, endpoint, headers, body, timeout_seconds):
+            del endpoint, headers, body
+            ark_seen_timeouts.append(float(timeout_seconds))
+            resp = scripted_doubao_response(ScriptedAssistantAction(content="Done"), default_call_id="ak0")
+            resp["usage"] = {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+            return resp
+
+        ark_runner = ArkFlashTrialRunner(api_key="synthetic-key", transport=stub_ark_transport)
+        clock_1["t"] = 9500.0
+        monkeypatch.setattr(
+            ctm,
+            "_verify_ark_os_write_sandbox",
+            lambda **kw: (clock_1.__setitem__("t", clock_1["t"] + 2.80) or "(allow default)"),
+        )
+        ark_late_rep = run_tier1_suite(
+            scenarios=[SCENARIO_S4],
+            runners=[ark_runner],
+            per_case_timeout_seconds=45.0,
+            max_total_seconds=3.0,
+            clock=lambda: clock_1["t"],
+        )
+        assert ark_seen_timeouts == []
+        assert ark_late_rep["budget_exhausted"] is True
+        assert ark_late_rep["results"][0]["arms"]["plain_stop_hook_checklist"]["error_code"] == "suite_deadline_exhausted"
+
+        clock_1["t"] = 9600.0
+        monkeypatch.setattr(
+            ctm,
+            "_verify_ark_os_write_sandbox",
+            lambda **kw: (clock_1.__setitem__("t", clock_1["t"] + 2.65) or "(allow default)"),
+        )
+        ark_tight_rep = run_tier1_suite(
+            scenarios=[SCENARIO_S2],
+            runners=[ark_runner],
+            per_case_timeout_seconds=45.0,
+            max_total_seconds=3.0,
+            clock=lambda: clock_1["t"],
+        )
+        assert ark_seen_timeouts[0] == pytest.approx(0.10)
+        assert ark_tight_rep["results"][0]["arms"]["unseeded_plain"]["status"] == "ok"
+    finally:
+        import shutil as _shutil
+
+        _shutil.rmtree(tmp_dir, ignore_errors=True)
