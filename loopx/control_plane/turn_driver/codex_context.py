@@ -27,6 +27,7 @@ from .decision_capture import (
 from .native_context_profile import (
     NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, NATIVE_CONTEXT_PAGE_BYTES, NATIVE_CONTEXT_PAGE_OUTPUT_BYTES,
     NATIVE_CONTEXT_LARGE_OUTPUT_BYTES, NATIVE_CONTEXT_HISTORY_TOKENS, NATIVE_CONTEXT_OUTPUT_ENV,
+    NATIVE_CONTEXT_STDIO_CONFIG_KEY,
     native_context_page_budget, private_capture_supported,
 )
 from ..content_digest import BARE_SHA256_PATTERN
@@ -468,7 +469,7 @@ def codex_context_configuration(directory: str, *, goal_id: str, agent_id: str,
     # The App shell sandbox can deny even loopback TCP. Use the existing local
     # pipe transport for POSIX App shell calls without opening sandbox networking.
     if scenario == "codex_app_heartbeat" and os.name == "posix":
-        config_overrides["shell_environment_policy.set.LOOPX_EFFECT_RUNTIME_TRANSPORT"] = "stdio"
+        config_overrides[NATIVE_CONTEXT_STDIO_CONFIG_KEY] = "stdio"
     # Native Interrupt handlers have a 3s ceiling. Declare the effective value
     # rather than letting discovery silently clamp a different configuration.
     return {"config_overrides": config_overrides,
