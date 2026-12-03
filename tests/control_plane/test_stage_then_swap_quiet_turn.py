@@ -2580,12 +2580,16 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
         return res, seen[0], project, runtime, registry
 
     # 1. Baseline uncompacted generic-cli stdin payload (without --epoch-prefetch-json).
-    baseline_res, baseline_host_entry, _, _, _ = _run_in_isolated_fixture("lane_baseline")
+    baseline_res, baseline_host_entry, _, baseline_runtime, _ = _run_in_isolated_fixture("lane_baseline")
     assert baseline_res["status"] == "committed"
-    baseline_stdin = baseline_host_entry["raw_stdin"]
-    baseline_tok_pair = count_verifiable_tokens(baseline_stdin, encoding_name="o200k_base")
-    assert baseline_tok_pair is not None
-    baseline_stdin_tokens, _ = baseline_tok_pair
+    baseline_journal = json.loads(
+        turn_journal_path(
+            baseline_runtime, goal_id="loopx-turn-fixture", turn_key=baseline_res["resume_turn_key"],
+        ).read_text(encoding="utf-8")
+    )
+    assert baseline_host_entry["raw_stdin"] == serialize_generic_cli_host_input(
+        build_loopx_turn_host_request(baseline_journal["plan"])
+    )
 
     # 2. Reviewer's counterexample: min_net_savings_tokens=3241, cold_prefill_amortization_tokens=128.
     # Codex prompt clears >= 3241 (~3425 tokens), while actual generic-cli stdin JSON falls short (< 3241)!
@@ -2831,8 +2835,8 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     assert pos_host_entry["epoch_prefetch"]["operator"] == "EpochReset"
     assert pos_host_entry["stdin_utf8_bytes"] == pos_ep["rendered_prompt_delivered_bytes"]
     assert pos_stdin_tokens == pos_ep["rendered_prompt_delivered_tokens"]
-    assert baseline_host_entry["stdin_utf8_bytes"] == pos_ep["rendered_prompt_baseline_bytes"]
-    assert abs(baseline_stdin_tokens - pos_ep["rendered_prompt_baseline_tokens"]) < 64
+    # Measure the positive lane against its own saved plan. Independent lanes
+    # carry different receipt identities and can tokenize those fields differently.
     pos_journal = json.loads(
         turn_journal_path(
             pos_runtime, goal_id="loopx-turn-fixture", turn_key=pos_res["resume_turn_key"],
