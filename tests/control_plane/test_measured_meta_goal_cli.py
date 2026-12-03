@@ -1,6 +1,7 @@
 """A bound review promotes evidence for the current question and returns actual verification."""
 
 import json
+import shlex
 import subprocess
 import sys
 from copy import deepcopy
@@ -9,7 +10,10 @@ from hashlib import sha256
 import pytest
 
 from canonical_authority_fixture import isolate_sqlite_runtime
-from loopx.control_plane.turn_driver.decision_capture import write_decision_capture, write_initial_context_read_reference
+from loopx.control_plane.turn_driver.codex_context import _context_pages, _verified_context_pages, codex_context_hook
+from loopx.control_plane.turn_driver.decision_capture import (
+    read_context_read_reference, write_decision_capture, write_initial_context_read_reference,
+)
 from research_comparison_fixture import vision
 import test_quota_settlement_cli as fixture
 
@@ -53,6 +57,33 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
         page = cli("quota", "context-read", "--capture-file", str(capture), "--capture-sha256", digest,
                    "--initial-read", "--page-bytes", "6200", "--max-page-output-bytes", "12000")
         return capture, page
+
+    def check_native_probe(capture, turn, digest, advice):
+        journal = tmp_path / "native-reader"
+        journal.mkdir(mode=0o700)
+        with monkeypatch.context() as host:
+            host.setenv("CODEX_THREAD_ID", "fixture-yardstick")
+            codex_context_hook(str(journal), {"session_id": "fixture-yardstick", "cwd": str(project),
+                "hook_event_name": "SessionStart", "source": "startup"})
+            navigation = cli("quota", "context-project", "--codex-app", "--context-delivery", "on", *identity,
+                "--codex-context-dir", str(journal), "--turn-instance-id", turn,
+                "--capture-file", str(capture), "--capture-sha256", digest, "--max-page-output-bytes", "12000")
+            argv = shlex.split(navigation["first_read_command"])
+            fmt = argv.index("--format") + 1
+            assert argv[fmt] == "markdown" and "--reference-file" in argv
+            rendered = subprocess.run(argv, cwd=project, capture_output=True, text=True)
+            assert rendered.returncode == 0, rendered.stderr
+            assert len(rendered.stdout.encode()) <= 12000 and rendered.stdout.splitlines()[1:] == ["", advice]
+            [page] = _context_pages(rendered.stdout)
+            assert "next_probe_instruction" not in page
+            argv[fmt] = "json"
+            machine = json.loads(subprocess.check_output(argv, cwd=project, text=True))
+            assert machine.pop("next_probe_instruction") == advice and machine == page
+            _, source = read_context_read_reference(navigation["recovery"]["reference_file"])
+            assert _verified_context_pages({"recovery": source, "source_recovery": source}, [page], selected_only=True)
+            if not page["eof"]:
+                continuation = shlex.split(page["next_command"])
+                assert continuation[continuation.index("--format") + 1] == "json"
 
     def review(turn):
         packet = fixture._bind_selected_replan_guard(registry, state, project, turn, goal_id=g, agent_id=a, todo_id=todo)
@@ -149,6 +180,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
                         pinned_page = cli("quota", "context-read", "--reference-file", str(pinned),
                                           "--page-bytes", "6200", "--max-page-output-bytes", "12000")
                         assert pinned_page["next_probe_instruction"] == read["next_probe_instruction"]
+                        check_native_probe(capture, turn, read["sha256"], read["next_probe_instruction"])
         path = tmp_path / "observation.json"
         path.write_text(json.dumps(dict(schema_version="explore_result_attachment_v0", status="confirmed",
             question=turn, applicability="Use the declared input and evaluator.", input_revision="batch-v2",
