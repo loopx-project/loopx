@@ -1,6 +1,3 @@
-import {createHash} from "node:crypto";
-
-import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {
@@ -10,12 +7,26 @@ import {
   requireJsonObject,
   requireNonEmptyString,
 } from "../runtime_decode.ts";
+import {
+  BARE_SHA256_RE as BARE_SHA256_PATTERN,
+  MAX_TODO_FOLD_FAILURE_FACTS,
+  MAX_TODO_FOLD_OPEN_OBLIGATIONS,
+  SEMANTIC_UNIT_ANCHOR_SCHEMA_VERSION,
+  SEMANTIC_UNIT_FOLD_SWAP_SCHEMA_VERSION,
+  evaluateHostHistoryErasureSafety,
+  evaluateObsNextCommand,
+  exceedsSemanticUnitFactBudget,
+  formatSemanticUnitReceiptText,
+  mergeSemanticUnitFactLists,
+  sha256Hex,
+  validateReadOnlyObsCommand,
+} from "../turn_driver/semantic_unit_fold_core.ts";
+import {resolveSemanticUnitSupportedCapabilities} from "../turn_driver/semantic_unit_fold_settlement.ts";
 
 export const STAGE_THEN_SWAP_POLICY_SCHEMA_VERSION = "loopx_stage_then_swap_policy_v0";
 export const EPOCH_PREFETCH_RECEIPT_SCHEMA_VERSION = "loopx_epoch_prefetch_receipt_v0";
 export const QUIET_TURN_METADATA_SCHEMA_VERSION = "loopx_quiet_turn_v0";
-export const SEMANTIC_UNIT_ANCHOR_SCHEMA_VERSION = "loopx_semantic_unit_anchor_v0";
-export const SEMANTIC_UNIT_FOLD_SWAP_SCHEMA_VERSION = "loopx_semantic_unit_fold_swap_v0";
+export {SEMANTIC_UNIT_ANCHOR_SCHEMA_VERSION, SEMANTIC_UNIT_FOLD_SWAP_SCHEMA_VERSION};
 export const CONTEXT_POLICY_OPERATORS = ["KeepRaw", "FoldToReceipt", "EpochReset"] as const;
 
 export const DEFAULT_PREFETCH_TIMEOUT_MS = 5000;
@@ -56,26 +67,6 @@ export interface NormalizedStageThenSwapPolicy {
   tokenizer_encoding: string;
   reject_on_truncation: boolean;
   replace_exploratory_context: boolean;
-}
-
-const DISALLOWED_SHELL_OPERATORS = new Set([";", "|", "&", "&&", "||", ">", ">>", "<", "<<", "<<<", "(", ")"]);
-const READ_ONLY_PROBES = new Set(["cat", "head", "tail", "wc", "ls", "stat", "pwd", "rg", "grep"]);
-const GIT_READ_ONLY_SUBCOMMANDS = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files", "grep", "branch"]);
-const GIT_READ_ONLY_BRANCH_FLAGS = new Set(["--list", "--show-current", "-a", "--all", "-r", "--remotes", "-v", "--verbose", "-vv"]);
-const GIT_FORBIDDEN_OUTPUT_FLAGS = new Set(["--output", "--ext-diff", "--open-files-in-pager", "-O", "--exec"]);
-const FIND_MUTATING_PREDICATES = new Set(["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf"]);
-const LOOPX_READ_ONLY_SUBCOMMANDS = new Set(["status", "doctor", "version"]);
-const LOOPX_QUOTA_READ_SUBCOMMANDS = new Set(["context-read", "receipt"]);
-const DISALLOWED_LOOPX_FLAGS = new Set(["--execute"]);
-const PASSIVE_PLUGIN_INITIATORS = new Set([
-  "history_view_policy",
-  "plugin",
-  "passive_policy",
-  "external_policy_plugin",
-]);
-
-function sha256Hex(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
 function optionalObject(value: unknown, label: string): JsonObject | null {
@@ -205,251 +196,11 @@ export function normalizeStageThenSwapConfig(value: unknown): NormalizedStageThe
   };
 }
 
-function parsePosixWords(command: string): {ok: true; argv: string[]} | {ok: false; reason: string} {
-  if (/[\r\n\0]/.test(command)) return {ok: false, reason: "policy_violation:multiline_or_nul"};
-  const argv: string[] = [];
-  let current = "";
-  let inToken = false;
-  let quote: "'" | '"' | null = null;
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i]!;
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      else current += ch;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '"') {
-        quote = null;
-      } else if (ch === "\\") {
-        if (i + 1 >= command.length) return {ok: false, reason: "policy_violation:dangling_escape"};
-        current += command[++i]!;
-      } else if (ch === "$" || ch === "`") {
-        return {ok: false, reason: "policy_violation:shell_expansion"};
-      } else {
-        current += ch;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      inToken = true;
-    } else if (ch === "\\") {
-      if (i + 1 >= command.length) return {ok: false, reason: "policy_violation:dangling_escape"};
-      current += command[++i]!;
-      inToken = true;
-    } else if (/\s/.test(ch)) {
-      if (inToken) {
-        argv.push(current);
-        current = "";
-        inToken = false;
-      }
-    } else if (";|&><()$ `*?[]{}".includes(ch)) {
-      return {ok: false, reason: "policy_violation:shell_metacharacter"};
-    } else {
-      current += ch;
-      inToken = true;
-    }
-  }
-  if (quote !== null) return {ok: false, reason: "policy_violation:unterminated_quote"};
-  if (inToken) argv.push(current);
-  if (!argv.length) return {ok: false, reason: "policy_violation:empty_command"};
-  return {ok: true, argv};
-}
-
-function normalizePrefetchArgv(command: unknown): {ok: true; argv: string[]} | {ok: false; reason: string} {
-  if (typeof command === "string") {
-    return parsePosixWords(command.trim());
-  }
-  if (Array.isArray(command)) {
-    if (!command.length || command.some((part) => typeof part !== "string" || !part)) {
-      return {ok: false, reason: "policy_violation:empty_command"};
-    }
-    for (const part of command) {
-      if (/[\r\n\0]/.test(part)) return {ok: false, reason: "policy_violation:multiline_or_nul"};
-      if (DISALLOWED_SHELL_OPERATORS.has(part) || part.includes("$(") || part.includes("`")) {
-        return {ok: false, reason: "policy_violation:shell_metacharacter"};
-      }
-    }
-    return {ok: true, argv: [...command]};
-  }
-  return {ok: false, reason: "policy_violation:missing_command"};
-}
-
-function isLoopxReadOnlyArgs(args: readonly string[]): PrefetchSafetyDecision | null {
-  let cursor = 0;
-  while (cursor < args.length && args[cursor]!.startsWith("-")) {
-    const flag = args[cursor]!;
-    if (DISALLOWED_LOOPX_FLAGS.has(flag)) {
-      return null;
-    }
-    if (["--registry", "--runtime-root", "--format"].includes(flag)) {
-      cursor += 2;
-      continue;
-    }
-    if (flag.startsWith("--registry=") || flag.startsWith("--runtime-root=") || flag.startsWith("--format=")) {
-      cursor += 1;
-      continue;
-    }
-    return null;
-  }
-  if (args.some((arg) => DISALLOWED_LOOPX_FLAGS.has(arg))) return null;
-  const remaining = args.slice(cursor);
-  if (!remaining.length) return null;
-  if (remaining[0] === "quota") {
-    const sub = remaining[1];
-    if (!sub || !LOOPX_QUOTA_READ_SUBCOMMANDS.has(sub)) return null;
-    return {allowed: true, reason: null, argv: [], command_sha256: null};
-  }
-  if (remaining[0] === "turn" && remaining[1] === "inspect") {
-    return {allowed: true, reason: null, argv: [], command_sha256: null};
-  }
-  if (remaining[0] === "todo" && remaining[1] === "list") {
-    return {allowed: true, reason: null, argv: [], command_sha256: null};
-  }
-  if (remaining[0] === "task-lease" && remaining[1] === "inspect") {
-    return {allowed: true, reason: null, argv: [], command_sha256: null};
-  }
-  if (LOOPX_READ_ONLY_SUBCOMMANDS.has(remaining[0]!)) {
-    return {allowed: true, reason: null, argv: [], command_sha256: null};
-  }
-  return null;
-}
-
 export function validatePrefetchCommandSafety(params: {
   prefetch_command: unknown;
   initiator?: unknown;
 }): PrefetchSafetyDecision {
-  const initiator = typeof params.initiator === "string" && params.initiator.trim()
-    ? params.initiator.trim()
-    : "turn_driver";
-  if (PASSIVE_PLUGIN_INITIATORS.has(initiator)) {
-    return {
-      allowed: false,
-      reason: "policy_violation:passive_policy_cannot_emit_command",
-      argv: [],
-      command_sha256: null,
-    };
-  }
-  const parsed = normalizePrefetchArgv(params.prefetch_command);
-  if (!parsed.ok) {
-    return {allowed: false, reason: parsed.reason, argv: [], command_sha256: null};
-  }
-  const argv = parsed.argv;
-  const cmdHash = sha256Hex(JSON.stringify(argv));
-  const exe = argv[0]!.split(/[/\\]/).pop() ?? "";
-  const args = argv.slice(1);
-
-  if (exe === "loopx") {
-    if (isLoopxReadOnlyArgs(args)?.allowed) {
-      return {allowed: true, reason: null, argv, command_sha256: cmdHash};
-    }
-    return {
-      allowed: false,
-      reason: "policy_violation:loopx_subcommand_not_read_only",
-      argv,
-      command_sha256: cmdHash,
-    };
-  }
-  if (/^python(?:\d+(?:\.\d+)?)?$/.test(exe)) {
-    if (args[0] === "-m" && (args[1] === "loopx" || args[1] === "loopx.cli" || args[1] === "loopx.entrypoint")) {
-      if (isLoopxReadOnlyArgs(args.slice(2))?.allowed) {
-        return {allowed: true, reason: null, argv, command_sha256: cmdHash};
-      }
-      return {
-        allowed: false,
-        reason: "policy_violation:loopx_subcommand_not_read_only",
-        argv,
-        command_sha256: cmdHash,
-      };
-    }
-    if (args[0] === "-m" && args[1] === "pytest" && args.includes("--collect-only")) {
-      return {allowed: true, reason: null, argv, command_sha256: cmdHash};
-    }
-    return {
-      allowed: false,
-      reason: "policy_violation:executable_not_read_only_allowlisted",
-      argv,
-      command_sha256: cmdHash,
-    };
-  }
-  if (exe === "git") {
-    let idx = 0;
-    while (idx < args.length && (args[idx] === "-C" || args[idx] === "--git-dir" || args[idx] === "--work-tree")) {
-      idx += 2;
-    }
-    const sub = args[idx];
-    if (!sub || !GIT_READ_ONLY_SUBCOMMANDS.has(sub)) {
-      return {
-        allowed: false,
-        reason: "policy_violation:git_subcommand_not_read_only",
-        argv,
-        command_sha256: cmdHash,
-      };
-    }
-    const gitSubArgs = args.slice(idx + 1);
-    if (
-      gitSubArgs.some(
-        (flag) =>
-          GIT_FORBIDDEN_OUTPUT_FLAGS.has(flag)
-          || flag.startsWith("-O")
-          || flag.startsWith("--output=")
-          || flag.startsWith("--ext-diff=")
-          || flag.startsWith("--open-files-in-pager=")
-          || flag.startsWith("--exec="),
-      )
-    ) {
-      return {
-        allowed: false,
-        reason: "policy_violation:git_output_or_external_diff_forbidden",
-        argv,
-        command_sha256: cmdHash,
-      };
-    }
-    if (sub === "branch") {
-      const hasListFlag = gitSubArgs.includes("--list");
-      const branchAllowed = gitSubArgs.every((arg) =>
-        arg.startsWith("-") ? GIT_READ_ONLY_BRANCH_FLAGS.has(arg) : hasListFlag
-      );
-      if (!branchAllowed) {
-        return {
-          allowed: false,
-          reason: "policy_violation:git_branch_mutation_forbidden",
-          argv,
-          command_sha256: cmdHash,
-        };
-      }
-    }
-    return {allowed: true, reason: null, argv, command_sha256: cmdHash};
-  }
-  if (exe === "find") {
-    if (args.some((arg) => FIND_MUTATING_PREDICATES.has(arg))) {
-      return {
-        allowed: false,
-        reason: "policy_violation:find_mutation_forbidden",
-        argv,
-        command_sha256: cmdHash,
-      };
-    }
-    return {allowed: true, reason: null, argv, command_sha256: cmdHash};
-  }
-  if (READ_ONLY_PROBES.has(exe)) {
-    if ((exe === "rg" || exe === "grep") && args.some((a) => a === "--pre" || a.startsWith("--pre="))) {
-      return {
-        allowed: false,
-        reason: "policy_violation:probe_preprocessor_forbidden",
-        argv,
-        command_sha256: cmdHash,
-      };
-    }
-    return {allowed: true, reason: null, argv, command_sha256: cmdHash};
-  }
-  return {
-    allowed: false,
-    reason: "policy_violation:executable_not_read_only_allowlisted",
-    argv,
-    command_sha256: cmdHash,
-  };
+  return validateReadOnlyObsCommand(params.prefetch_command, params.initiator);
 }
 
 export function planStageThenSwapPrefetch(rawRequest: JsonObject): JsonObject {
@@ -1305,90 +1056,23 @@ export function recordSemanticUnitAnchor(rawRequest: JsonObject): JsonObject {
   };
 }
 
-function normalizeObsNextCommand(rawObs: unknown): {
-  ok: boolean;
-  reason: string | null;
-  command: string[];
-  command_sha256: string | null;
-  exit_code: number | null;
-  truncated: boolean;
-  output: string;
-  latency_ms: number;
-} | null {
-  if (rawObs === undefined || rawObs === null) return null;
+function normalizeObsNextCommand(rawObs: unknown) {
   const obj = jsonObject(rawObs);
-  if (!obj) {
-    return {
-      ok: false,
-      reason: "invalid_obs_next_cmd",
-      command: [],
-      command_sha256: null,
-      exit_code: null,
-      truncated: false,
-      output: "",
-      latency_ms: 0,
-    };
+  if (obj !== null) {
+    optionalInt(
+      obj.max_output_bytes,
+      "obs_next_cmd.max_output_bytes",
+      MIN_PREFETCH_MAX_OUTPUT_BYTES,
+      MAX_PREFETCH_MAX_OUTPUT_BYTES,
+    );
+    optionalInt(obj.exit_code, "obs_next_cmd.exit_code", -128, 255);
+    optionalInt(obj.latency_ms, "obs_next_cmd.latency_ms", 0, 3_600_000);
   }
-  const initiator = optionalNonEmptyString(obj.initiator, "obs_next_cmd.initiator") ?? "turn_driver";
-  const rawCommand = obj.prefetch_command ?? obj.command;
-  const safety = validatePrefetchCommandSafety({prefetch_command: rawCommand, initiator});
-  const timedOut = obj.timed_out === true;
-  const truncated = obj.truncated === true;
-  const rejectOnTruncation = obj.reject_on_truncation === undefined ? true : obj.reject_on_truncation === true;
-  const maxBytes = optionalInt(
-    obj.max_output_bytes,
-    "obs_next_cmd.max_output_bytes",
-    MIN_PREFETCH_MAX_OUTPUT_BYTES,
-    MAX_PREFETCH_MAX_OUTPUT_BYTES,
-  ) ?? DEFAULT_PREFETCH_MAX_OUTPUT_BYTES;
-  const exitCode = obj.exit_code === undefined || obj.exit_code === null
-    ? null
-    : optionalInt(obj.exit_code, "obs_next_cmd.exit_code", -128, 255);
-  const output = typeof obj.output === "string" ? obj.output : "";
-  const latencyMs = optionalInt(obj.latency_ms, "obs_next_cmd.latency_ms", 0, 3_600_000) ?? 0;
-  let reason: string | null = null;
-  if (!safety.allowed) reason = safety.reason;
-  else if (timedOut) reason = "obs_command_timeout";
-  else if (exitCode === null || exitCode !== 0) reason = "command_error";
-  else if (rejectOnTruncation && truncated) reason = "output_truncated";
-  else if (Buffer.byteLength(output, "utf8") > maxBytes) reason = "output_overflow";
-  return {
-    ok: reason === null,
-    reason,
-    command: safety.argv,
-    command_sha256: safety.command_sha256,
-    exit_code: exitCode,
-    truncated,
-    output: reason === null ? output : "",
-    latency_ms: latencyMs,
-  };
+  return evaluateObsNextCommand(rawObs);
 }
 
-function buildSemanticUnitReceiptText(params: {
-  mu: JsonObject;
-  sourceRefText: string;
-  obsOutput: string | null;
-}): string {
-  const mu = params.mu;
-  const range = mu.reclaim_range as number[];
-  const lines = [
-    "[Semantic-Unit Fold Receipt mu | trust=tool]",
-    `todo_id: ${String(mu.todo_id)}`,
-    `completion_receipt_id: ${String(mu.completion_receipt_id)}`,
-    `completion_sha256: ${String(mu.sha256)}`,
-    `turn_instance_id: ${String(mu.turn_instance_id)}`,
-    `context_epoch: ${String(mu.context_epoch)}`,
-    `prefix_digest: ${String(mu.prefix_digest)}`,
-    `reclaim_range: [${range[0]}..${range[1]}]`,
-    `exit_code: ${String(mu.exit_code)}`,
-    `source_ref: ${params.sourceRefText}`,
-    `failure_facts: ${JSON.stringify(mu.failure_facts)}`,
-    `open_obligations: ${JSON.stringify(mu.open_obligations)}`,
-  ];
-  if (params.obsOutput !== null && params.obsOutput.length > 0) {
-    lines.push("--- obs_next_cmd ---", params.obsOutput);
-  }
-  return lines.join("\n");
+function asStringOrUndefinedArray(value: unknown): readonly unknown[] | null {
+  return Array.isArray(value) ? value : null;
 }
 
 export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
@@ -1397,8 +1081,14 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
   const turn_instance_id = requireNonEmptyString(rawRequest.turn_instance_id, "turn_instance_id");
   const context_epoch = requireNonEmptyString(rawRequest.context_epoch, "context_epoch");
   const rawReceipt = jsonObject(rawRequest.completion_receipt);
-  const receiptFailureFacts = cleanTextList(rawReceipt?.failure_facts ?? rawRequest.failure_facts, 32);
-  const receiptOpenObligations = cleanTextList(rawReceipt?.open_obligations ?? rawRequest.open_obligations, 64);
+  const receiptFailureFacts = mergeSemanticUnitFactLists(
+    asStringOrUndefinedArray(rawReceipt?.failure_facts),
+    asStringOrUndefinedArray(rawRequest.failure_facts),
+  );
+  const receiptOpenObligations = mergeSemanticUnitFactLists(
+    asStringOrUndefinedArray(rawReceipt?.open_obligations),
+    asStringOrUndefinedArray(rawRequest.open_obligations),
+  );
 
   const minSavingsTokens =
     optionalInt(rawRequest.min_net_savings_tokens, "min_net_savings_tokens", 1, 1_000_000)
@@ -1528,9 +1218,48 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
       : null;
 
   const obsCheck = normalizeObsNextCommand(rawRequest.obs_next_cmd);
+  const hostId = optionalNonEmptyString(rawRequest.host_id, "host_id");
+  const iterationContext =
+    rawRequest.iteration_context === "resume" || rawRequest.iteration_context === "fresh"
+      ? rawRequest.iteration_context
+      : null;
+  const forcedSessionMode =
+    rawRequest.forced_session_mode === "dynamic"
+    || rawRequest.forced_session_mode === "resume_locked"
+    || rawRequest.forced_session_mode === "fresh_only"
+      ? rawRequest.forced_session_mode
+      : null;
+  const surfaceOp =
+    rawRequest.surface_op === "replace" || rawRequest.surface_op === "append"
+      ? rawRequest.surface_op
+      : null;
+  const sessionAction = optionalNonEmptyString(rawRequest.session_action, "session_action");
+  const hasHostErasureSignal =
+    hostId !== null
+    || iterationContext !== null
+    || sessionAction !== null
+    || forcedSessionMode !== null
+    || surfaceOp !== null
+    || Array.isArray(rawRequest.supported_capabilities);
+  const erasureSafety = hasHostErasureSignal
+    ? evaluateHostHistoryErasureSafety({
+        hostId,
+        supportedCapabilities: resolveSemanticUnitSupportedCapabilities(
+          hostId,
+          rawRequest.supported_capabilities,
+        ),
+        surfaceOp,
+        iterationContext,
+        sessionAction,
+        forcedSessionMode,
+      })
+    : null;
 
   let fallbackReason: string | null = null;
   if (!quiescentBoundary) fallbackReason = "non_quiescent_boundary";
+  else if (erasureSafety !== null && !erasureSafety.erasesNativeHistory) {
+    fallbackReason = erasureSafety.fallbackReason ?? "native_resume_retains_history";
+  }
   else if (anchorValidError !== null || anchor === null) fallbackReason = anchorValidError ?? "missing_anchor";
   else if (prefixDigestInvalid || prefixDigest === null) fallbackReason = "invalid_prefix_digest";
   else if (anchor.todo_id !== todo_id) fallbackReason = "todo_id_mismatch";
@@ -1553,11 +1282,16 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
   else if (receiptSha === null) fallbackReason = "invalid_completion_sha256";
   else if (sourceRefInvalid || sourceRef === null) fallbackReason = "missing_source_ref";
   else if (receiptExitCode === null || receiptExitCode !== 0) fallbackReason = "command_error";
-  else if (obsCheck !== null && !obsCheck.ok) fallbackReason = obsCheck.reason;
+  else if (exceedsSemanticUnitFactBudget(receiptFailureFacts, MAX_TODO_FOLD_FAILURE_FACTS)) {
+    fallbackReason = "failure_facts_budget_exceeded";
+  } else if (exceedsSemanticUnitFactBudget(receiptOpenObligations, MAX_TODO_FOLD_OPEN_OBLIGATIONS)) {
+    fallbackReason = "open_obligations_budget_exceeded";
+  } else if (obsCheck !== null && !obsCheck.ok) fallbackReason = obsCheck.reason;
 
   const anchorStep = anchor ? (anchor.anchor_step_index as number) : 0;
   const anchorSurfaceSeq = anchor ? ((anchor.anchor_surface_seq as number | null) ?? null) : null;
-  const reclaimRange = fallbackReason === null && nowStepIndex !== null ? [anchorStep, nowStepIndex] : null;
+  const reclaimRange: [number, number] | null =
+    fallbackReason === null && nowStepIndex !== null ? [anchorStep, nowStepIndex] : null;
   const reclaimBounds: JsonObject | null = reclaimRange
     ? {
         start_step: anchorStep,
@@ -1587,24 +1321,48 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
 
   const obsOutputText = obsCheck && obsCheck.ok && obsCheck.output ? obsCheck.output : null;
   const replacementText =
-    receiptMu !== null && sourceRef !== null
-      ? buildSemanticUnitReceiptText({
-          mu: receiptMu,
-          sourceRefText: `${sourceRef.path} (sha256:${sourceRef.sha256})`,
+    receiptMu !== null && reclaimRange !== null && sourceRef !== null && receiptSha !== null && receiptId !== null && prefixDigest !== null && receiptExitCode !== null
+      ? formatSemanticUnitReceiptText({
+          todoId: todo_id,
+          completionReceiptId: receiptId,
+          sha256: receiptSha,
+          turnInstanceId: turn_instance_id,
+          contextEpoch: context_epoch,
+          prefixDigest,
+          reclaimRange,
+          exitCode: receiptExitCode,
+          sourceRefPath: sourceRef.path,
+          sourceRefSha256: sourceRef.sha256,
+          failureFacts: receiptFailureFacts,
+          openObligations: receiptOpenObligations,
           obsOutput: obsOutputText,
         })
       : null;
 
-  const tokenGate = evaluateNetTokenSavingsGate({
-    min_net_savings_tokens: minSavingsTokens,
-    cold_prefill_amortization_tokens: coldAmortizationTokens,
-    tokenizer_encoding: tokenizerEncoding,
-    baseline_tokens: baselineTokens,
-    delivered_tokens: replacementTokens,
-    rebased_prompt_tokens: replacementTokens,
-    tokenizer: rawRequest.tokenizer,
-    require_token_gate: fallbackReason === null,
-  });
+  const historyRetained = fallbackReason === "native_resume_retains_history";
+  const tokenGate = historyRetained
+    ? {
+        evaluated: false,
+        passed: false,
+        fallback_reason: "native_resume_retains_history",
+        baseline_tokens: baselineTokens,
+        delivered_tokens: replacementTokens,
+        raw_net_savings_tokens: null,
+        cold_prefill_amortization_tokens: null,
+        amortized_net_savings_tokens: null,
+        min_net_savings_tokens: minSavingsTokens,
+        tokenizer: null,
+      }
+    : evaluateNetTokenSavingsGate({
+        min_net_savings_tokens: minSavingsTokens,
+        cold_prefill_amortization_tokens: coldAmortizationTokens,
+        tokenizer_encoding: tokenizerEncoding,
+        baseline_tokens: baselineTokens,
+        delivered_tokens: replacementTokens,
+        rebased_prompt_tokens: replacementTokens,
+        tokenizer: rawRequest.tokenizer,
+        require_token_gate: fallbackReason === null,
+      });
 
   if (fallbackReason === null && !tokenGate.passed) {
     fallbackReason = tokenGate.fallback_reason ?? "negative_net_savings";
@@ -1618,6 +1376,7 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
     amortized_net_savings_tokens: tokenGate.amortized_net_savings_tokens,
     min_net_savings_tokens: tokenGate.min_net_savings_tokens,
     tokenizer: tokenGate.tokenizer,
+    ...(erasureSafety !== null ? {history_erasure_mode: erasureSafety.executionMode} : {}),
   };
 
   if (fallbackReason !== null) {

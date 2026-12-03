@@ -449,6 +449,19 @@ def _agent_item_text(message: dict[str, Any]) -> str:
     return str(item.get("text") or "")
 
 
+def materialize_codex_thread(
+    session: CodexChatAgentSession,
+    *,
+    name: str,
+    write_guard: Callable[[], AbstractContextManager[None]] | None = None,
+) -> None:
+    """Persist an empty native thread without sending a model Turn."""
+    session._request(
+        "thread/name/set", {"threadId": session.thread_id, "name": name},
+        **({"write_guard": write_guard} if write_guard is not None else {}),
+    )
+
+
 @dataclass
 class CodexChatAgentSession:
     process: subprocess.Popen[str]

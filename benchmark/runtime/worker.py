@@ -1012,8 +1012,75 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                         ) from exc
                     receipt["turn_execution"] = result
                     receipt["ok"] = receipt["ok"] and result.get("ok") is True
+                    had_resume_key = bool(pending.get("resume_turn_key"))
+                    effects = result.get("effects") if isinstance(result.get("effects"), Mapping) else {}
+                    validation = result.get("validation") if isinstance(result.get("validation"), Mapping) else {}
+                    frozen_postcondition_failed = (
+                        had_resume_key
+                        and result.get("result_kind") == "validation_failed"
+                        and result.get("validation_stage") == "task_postcondition"
+                        and effects.get("host_invoked") is False
+                        and validation.get("status") == "failed"
+                    )
+                    journal_obs = (
+                        result.get("journal_observation")
+                        if isinstance(result.get("journal_observation"), Mapping)
+                        else {}
+                    )
+                    recovery_section = (
+                        result.get("recovery")
+                        if isinstance(result.get("recovery"), Mapping)
+                        else {}
+                    )
+                    recovery_decision = (
+                        journal_obs.get("recovery_decision")
+                        if isinstance(journal_obs.get("recovery_decision"), Mapping)
+                        else (
+                            result.get("recovery_decision")
+                            if isinstance(result.get("recovery_decision"), Mapping)
+                            else (
+                                recovery_section.get("planned")
+                                if isinstance(recovery_section.get("planned"), Mapping)
+                                else {}
+                            )
+                        )
+                    )
+                    frozen_writeback_failed = had_resume_key and (
+                        (
+                            effects.get("host_invoked") is False
+                            and result.get("result_kind") == "writeback_failed"
+                        )
+                        or (
+                            effects.get("host_invoked") in (False, None)
+                            and result.get("error_code") == "refresh_task_lease_unavailable"
+                            and recovery_decision.get("resume_from") == "durable_writeback"
+                            and recovery_decision.get("reinvoke_host") is False
+                        )
+                    )
                     if receipt["ok"]:
                         pending_path.unlink()
+                    elif frozen_postcondition_failed:
+                        if recovery_decision.get("can_continue") is False:
+                            pending_path.unlink(missing_ok=True)
+                            receipt["pending_turn_retired_reason"] = "frozen_task_postcondition_failed"
+                        else:
+                            # Preserve the original Turn while signaling an unattended
+                            # scheduler stop so identical retries do not spin.
+                            from loopx.control_plane.runtime.document_io import (
+                                atomic_write_private_json,
+                            )
+
+                            pending["resume_turn_key"] = (
+                                result.get("resume_turn_key") or pending["resume_turn_key"]
+                            )
+                            pending["frozen_postcondition_failures"] = (
+                                int(pending.get("frozen_postcondition_failures") or 0) + 1
+                            )
+                            atomic_write_private_json(pending_path, pending)
+                            receipt["frozen_postcondition_paused"] = True
+                    elif frozen_writeback_failed:
+                        pending_path.unlink(missing_ok=True)
+                        receipt["pending_turn_retired_reason"] = "frozen_writeback_failed"
                     elif result.get("resume_turn_key"):
                         # Product recovery owns eligibility and retry limits.
                         # Never disguise a failed transaction as a fresh Turn.
@@ -1093,7 +1160,8 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(receipt))
     if receipt.get("native_goal_outcome") == "cancelled":
         return 130
-    if receipt.get("budget_exhausted") and receipt["mode"] in {"heartbeat", "turn"}:
+    if ((receipt.get("budget_exhausted") or receipt.get("frozen_postcondition_paused"))
+            and receipt["mode"] in {"heartbeat", "turn"}):
         from benchmark.runtime.scheduler import BUDGET_EXHAUSTED_EXIT_CODE
 
         return BUDGET_EXHAUSTED_EXIT_CODE
