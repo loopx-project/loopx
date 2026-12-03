@@ -12,7 +12,12 @@ import {
 } from "../runtime_decode.ts";
 
 export const HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION =
+  "loopx_host_harness_capabilities_v1";
+const LEGACY_HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION =
   "loopx_host_harness_capabilities_v0";
+type HostHarnessCapabilitiesSchemaVersion =
+  | typeof HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION
+  | typeof LEGACY_HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION;
 
 export const HOST_INTEGRATION_TIERS = [
   "boundary_cli",
@@ -21,7 +26,7 @@ export const HOST_INTEGRATION_TIERS = [
 ] as const;
 export type HostIntegrationTier = (typeof HOST_INTEGRATION_TIERS)[number];
 
-export const HOST_HARNESS_CAPABILITY_FLAGS = [
+const LEGACY_HOST_HARNESS_CAPABILITY_FLAGS = [
   "session_fork",
   "epoch_reset",
   "fold_and_prefetch",
@@ -30,6 +35,16 @@ export const HOST_HARNESS_CAPABILITY_FLAGS = [
   "verifier_hook",
   "native_context_budget",
   "managed_thread_resume",
+] as const;
+export const HOST_HARNESS_CAPABILITY_FLAGS = [
+  ...LEGACY_HOST_HARNESS_CAPABILITY_FLAGS,
+  "local_file_pointer_read",
+  "session_identity_binding",
+  "delta_captured_file",
+  "delta_lifecycle_hook",
+  "subagent_branch_fold",
+  "in_tree_span_fold",
+  "trajectory_size_observation",
 ] as const;
 export type HostHarnessCapabilityFlag =
   (typeof HOST_HARNESS_CAPABILITY_FLAGS)[number];
@@ -65,10 +80,11 @@ const FLAG_ORDER = new Map<HostHarnessCapabilityFlag, number>(
 const HOOK_CAPABILITY_FLAGS: ReadonlySet<HostHarnessCapabilityFlag> = new Set([
   "compact_hook",
   "verifier_hook",
+  "delta_lifecycle_hook",
 ]);
 
 export interface HostHarnessCapabilities {
-  readonly schema_version: typeof HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION;
+  readonly schema_version: HostHarnessCapabilitiesSchemaVersion;
   readonly host_id: string;
   readonly integration_tier: HostIntegrationTier;
   readonly adapter_module: string;
@@ -81,7 +97,7 @@ export interface HostHarnessCapabilities {
 }
 
 export interface HostHarnessCapabilitiesInput {
-  readonly schema_version?: typeof HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION;
+  readonly schema_version?: HostHarnessCapabilitiesSchemaVersion;
   readonly host_id: string;
   readonly integration_tier: HostIntegrationTier;
   readonly adapter_module: string;
@@ -225,7 +241,8 @@ export function validateHostHarnessCapabilities(
     record.schema_version,
     "schema_version",
   );
-  if (schemaVersion !== HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION) {
+  if (schemaVersion !== HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION
+      && schemaVersion !== LEGACY_HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION) {
     throw new EffectRuntimeRequestError(
       `unsupported host harness capabilities schema_version: ${schemaVersion}`,
     );
@@ -237,6 +254,10 @@ export function validateHostHarnessCapabilities(
   const supportedCapabilities = validateCapabilityFlags(
     record.supported_capabilities,
   );
+  if (schemaVersion === LEGACY_HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION
+      && supportedCapabilities.some((flag) => !isStringLiteral(flag, LEGACY_HOST_HARNESS_CAPABILITY_FLAGS))) {
+    throw new EffectRuntimeRequestError("v1 host harness capability flags require a v1 descriptor");
+  }
   const hookEvents = validateHookEvents(record.hook_events);
   const requiresUtf8Stdio = requireBoolean(
     record.requires_utf8_stdio,
@@ -268,12 +289,12 @@ export function validateHostHarnessCapabilities(
     && hookEvents.length === 0
   ) {
     throw new EffectRuntimeRequestError(
-      "compact_hook and verifier_hook capabilities require non-empty hook_events",
+      "host harness hook capabilities require non-empty hook_events",
     );
   }
 
   return Object.freeze({
-    schema_version: HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION,
+    schema_version: schemaVersion,
     host_id: hostId,
     integration_tier: integrationTier,
     adapter_module: adapterModule,
@@ -378,13 +399,27 @@ export const AGY_HOST_CAPABILITIES: HostHarnessCapabilities =
     host_id: "agy",
     integration_tier: "orchestrated_app",
     adapter_module: "loopx.hosts.agy",
-    supported_capabilities: [],
+    supported_capabilities: ["session_identity_binding"],
     hook_events: ["Stop"],
     requires_utf8_stdio: true,
     native_goal_primitive: true,
     native_scheduler_primitive: true,
     description:
       "Antigravity CLI and App orchestrated adapter with native /goal, schedule wake tools, Stop EOF recovery hook, and ANTIGRAVITY_CONVERSATION_ID binding.",
+  });
+
+export const ANTIGRAVITY_APP_HOST_CAPABILITIES: HostHarnessCapabilities =
+  defineHostHarnessCapabilities({
+    host_id: "antigravity-app",
+    integration_tier: "orchestrated_app",
+    adapter_module: "loopx.hosts.agy",
+    supported_capabilities: ["session_identity_binding"],
+    hook_events: ["Stop"],
+    requires_utf8_stdio: true,
+    native_goal_primitive: true,
+    native_scheduler_primitive: true,
+    description:
+      "Antigravity App with native Goal and heartbeat scheduling, Stop recovery, and Antigravity conversation identity binding.",
   });
 
 export const CLAUDE_HOST_CAPABILITIES: HostHarnessCapabilities =
@@ -406,7 +441,7 @@ export const CODEX_APP_HOST_CAPABILITIES: HostHarnessCapabilities =
     host_id: "codex-app",
     integration_tier: "orchestrated_app",
     adapter_module: "loopx.codex_app_thread_activity",
-    supported_capabilities: [],
+    supported_capabilities: ["local_file_pointer_read", "session_identity_binding", "delta_captured_file"],
     hook_events: [],
     requires_utf8_stdio: true,
     native_goal_primitive: false,
@@ -420,7 +455,7 @@ export const CODEX_APP_SERVER_HOST_CAPABILITIES: HostHarnessCapabilities =
     host_id: "codex-app-server",
     integration_tier: "orchestrated_app",
     adapter_module: "loopx.control_plane.turn_driver.codex_operation_host",
-    supported_capabilities: ["session_fork", "managed_thread_resume"],
+    supported_capabilities: ["session_fork", "managed_thread_resume", "session_identity_binding"],
     hook_events: [],
     requires_utf8_stdio: true,
     native_goal_primitive: false,
@@ -438,6 +473,8 @@ export const CODEX_CLI_HOST_CAPABILITIES: HostHarnessCapabilities =
       "epoch_reset",
       "quiet_turn",
       "managed_thread_resume",
+      "local_file_pointer_read",
+      "session_identity_binding",
     ],
     hook_events: [],
     requires_utf8_stdio: true,
@@ -457,6 +494,9 @@ export const CODEX_CLI_HOOKS_HOST_CAPABILITIES: HostHarnessCapabilities =
       "fold_and_prefetch",
       "quiet_turn",
       "compact_hook",
+      "local_file_pointer_read",
+      "session_identity_binding",
+      "delta_lifecycle_hook",
     ],
     hook_events: [
       "SessionStart",
@@ -477,28 +517,55 @@ export const DSH_HOST_CAPABILITIES: HostHarnessCapabilities =
     host_id: "dsh",
     integration_tier: "in_tree_codesigned",
     adapter_module: "loopx.hosts.dsh",
-    supported_capabilities: [],
+    supported_capabilities: ["local_file_pointer_read", "session_identity_binding"],
     hook_events: [],
     requires_utf8_stdio: true,
     native_goal_primitive: false,
     native_scheduler_primitive: false,
     description:
-      "DeepSeek Harness in-tree Turn adapter with typed failure mapping and per-request max_tokens output limit only (no native input/context budget management).",
+      "DeepSeek Harness in-tree Turn adapter with native workspace file reads, lineage-bound local sessions, typed failure mapping, and a per-request max_tokens output limit.",
+  });
+
+export const TRAE_APP_HOST_CAPABILITIES: HostHarnessCapabilities =
+  defineHostHarnessCapabilities({
+    host_id: "trae-app",
+    integration_tier: "orchestrated_app",
+    adapter_module: "loopx.host_loop_activation",
+    supported_capabilities: ["session_identity_binding"],
+    requires_utf8_stdio: true,
+    native_goal_primitive: false,
+    native_scheduler_primitive: true,
+    description:
+      "Trae App heartbeat scheduling with TRAECLI_THREAD_ID binding and LoopX-owned Goal admission.",
   });
 
 export const CANONICAL_HOST_HARNESS_CAPABILITIES: readonly HostHarnessCapabilities[] =
   Object.freeze([
     AGY_HOST_CAPABILITIES,
+    ANTIGRAVITY_APP_HOST_CAPABILITIES,
     CLAUDE_HOST_CAPABILITIES,
     CODEX_APP_HOST_CAPABILITIES,
     CODEX_APP_SERVER_HOST_CAPABILITIES,
     CODEX_CLI_HOST_CAPABILITIES,
     CODEX_CLI_HOOKS_HOST_CAPABILITIES,
     DSH_HOST_CAPABILITIES,
+    TRAE_APP_HOST_CAPABILITIES,
   ]);
 
 export const DEFAULT_HOST_CAPABILITIES_REGISTRY: HostCapabilitiesRegistry =
   createHostCapabilitiesRegistry(CANONICAL_HOST_HARNESS_CAPABILITIES);
+
+// Scheduler surfaces and the visible Turn selector have existing public IDs.
+// Resolve only their exact aliases. A distinct surface needs its own facts.
+const RUNTIME_HOST_ALIASES: ReadonlyMap<string, string> = new Map([
+  ["antigravity_app", "antigravity-app"],
+  ["claude-code", "claude"],
+  ["claude_code", "claude"],
+  ["codex_app", "codex-app"],
+  ["codex_app_server", "codex-app-server"],
+  ["codex_cli", "codex-cli"],
+  ["trae_app", "trae-app"],
+]);
 
 export function registerHostCapabilities(
   descriptor: unknown,
@@ -516,7 +583,8 @@ export function getHostCapabilities(
   options: { readonly registry?: HostCapabilitiesRegistry } = {},
 ): HostHarnessCapabilities | null {
   const registry = options.registry ?? DEFAULT_HOST_CAPABILITIES_REGISTRY;
-  return registry.get(hostId);
+  const alias = RUNTIME_HOST_ALIASES.get(hostId);
+  return registry.get(hostId) ?? (alias === undefined ? null : registry.get(alias));
 }
 
 export function hostSupportsCapability(
@@ -524,8 +592,8 @@ export function hostSupportsCapability(
   capability: HostHarnessCapabilityFlag | string,
   options: { readonly registry?: HostCapabilitiesRegistry } = {},
 ): boolean {
-  const registry = options.registry ?? DEFAULT_HOST_CAPABILITIES_REGISTRY;
-  return registry.supports(hostId, capability);
+  const flag = validateHostHarnessCapabilityFlag(capability);
+  return getHostCapabilities(hostId, options)?.supported_capabilities.includes(flag) ?? false;
 }
 
 export function listHostCapabilities(

@@ -750,3 +750,148 @@ def test_turn_report_requires_the_same_validator_argv(trial, profile_digest):
     else:
         with pytest.raises(ValueError, match="validator argv"):
             export(runs, selection, output, observed_at="2026-01-02T00:00:00+00:00")
+
+
+@pytest.mark.parametrize(
+    "receipt_digest,profile_digest,expected_valid",
+    [
+        (None, None, True),
+        ("d" * 64, "d" * 64, True),
+        ("d" * 64, None, False),
+        (None, "d" * 64, False),
+        ("d" * 64, "e" * 64, False),
+        ("not-a-sha256", "not-a-sha256", False),
+    ],
+)
+def test_report_validates_and_preserves_semantic_unit_fold_digest(
+    trial, receipt_digest, profile_digest, expected_valid
+):
+    runs, selection, output, _ = trial
+    task = runs / "run" / "case"
+    for name, role_key, fold_digest in (
+        ("runtime-receipt", "worker", receipt_digest),
+        ("worker-profile", "profile", profile_digest),
+    ):
+        path = task / (name + ".json")
+        record = json.loads(path.read_text())
+        record[role_key] = "turn-resume"
+        record["validation_argv_sha256"] = "a" * 64
+        if fold_digest is not None:
+            record["semantic_unit_fold_sha256"] = fold_digest
+        write(path, record)
+    if not expected_valid:
+        with pytest.raises(ValueError, match="semantic_unit_fold_sha256|Semantic unit fold digest"):
+            export(runs, selection, output, observed_at="2026-01-02T00:00:00+00:00")
+        assert not output.exists()
+        return
+
+    export(runs, selection, output, observed_at="2026-01-02T00:00:00+00:00")
+    assert verify(output)["verified"] is True
+    config = json.loads((output / "settings/run.json").read_text())
+    for field in ("runner", "worker_profile"):
+        if receipt_digest is None:
+            assert "semantic_unit_fold_sha256" not in config[field]
+        else:
+            assert config[field]["semantic_unit_fold_sha256"] == receipt_digest
+
+    if receipt_digest is not None:
+        settings_path = output / "settings/run.json"
+        tampered = json.loads(settings_path.read_text())
+        tampered["worker_profile"]["semantic_unit_fold_sha256"] = "f" * 64
+        write(settings_path, tampered)
+        reseal(output, "settings/run.json")
+        with pytest.raises(ValueError, match="Semantic unit fold digest"):
+            verify(output)
+
+
+def test_report_rejects_semantic_unit_fold_digest_on_non_turn_worker(trial):
+    runs, selection, output, _ = trial
+    task = runs / "run" / "case"
+
+    # Historical/unconfigured single worker without semantic_unit_fold_sha256 succeeds.
+    export(runs, selection, output, observed_at="2026-01-02T00:00:00+00:00")
+    assert verify(output)["verified"] is True
+    assert "semantic_unit_fold_sha256" not in json.loads((output / "settings/run.json").read_text())["runner"]
+
+    # Tampering settings/run.json to inject matching fold digests onto single + resealing fails --verify.
+    settings_path = output / "settings/run.json"
+    tampered = json.loads(settings_path.read_text())
+    tampered["runner"]["semantic_unit_fold_sha256"] = "d" * 64
+    tampered["worker_profile"]["semantic_unit_fold_sha256"] = "d" * 64
+    write(settings_path, tampered)
+    reseal(output, "settings/run.json")
+    with pytest.raises(ValueError, match="non-turn-resume"):
+        verify(output)
+    cli_verify = subprocess.run(
+        [sys.executable, "-m", "benchmark.edgebench.export_report", "--verify", str(output)],
+        capture_output=True,
+        text=True,
+    )
+    assert cli_verify.returncode != 0
+    assert "non-turn-resume" in cli_verify.stderr
+
+    # Exporting a single worker with matching fold digests on receipt & profile also rejects upfront.
+    for name in ("runtime-receipt", "worker-profile"):
+        path = task / (name + ".json")
+        record = json.loads(path.read_text())
+        record["semantic_unit_fold_sha256"] = "d" * 64
+        write(path, record)
+    bad_output = output.parent / "out-single-with-fold"
+    with pytest.raises(ValueError, match="non-turn-resume"):
+        export(runs, selection, bad_output, observed_at="2026-12-01T00:00:00+00:00")
+    assert not bad_output.exists()
+
+
+@pytest.mark.parametrize(
+    "runner_value,profile_value",
+    [
+        (None, "OMIT"),
+        ("OMIT", None),
+        (None, None),
+    ],
+)
+def test_report_rejects_explicit_null_semantic_unit_fold_digest_in_export_and_verify(
+    trial, runner_value, profile_value
+):
+    runs, selection, output, _ = trial
+    task = runs / "run" / "case"
+    for name, role_key in (("runtime-receipt", "worker"), ("worker-profile", "profile")):
+        path = task / (name + ".json")
+        record = json.loads(path.read_text())
+        record[role_key] = "turn-resume"
+        record["validation_argv_sha256"] = "a" * 64
+        write(path, record)
+
+    # 1. Valid baseline turn-resume export without fold digest succeeds; resealing explicit null fails --verify.
+    export(runs, selection, output, observed_at="2026-12-01T00:00:00+00:00")
+    assert verify(output)["verified"] is True
+    settings_path = output / "settings/run.json"
+    tampered = json.loads(settings_path.read_text())
+    if runner_value != "OMIT":
+        tampered["runner"]["semantic_unit_fold_sha256"] = runner_value
+    if profile_value != "OMIT":
+        tampered["worker_profile"]["semantic_unit_fold_sha256"] = profile_value
+    write(settings_path, tampered)
+    reseal(output, "settings/run.json")
+    with pytest.raises(ValueError, match="semantic_unit_fold_sha256|Semantic unit fold digest"):
+        verify(output)
+    cli_verify = subprocess.run(
+        [sys.executable, "-m", "benchmark.edgebench.export_report", "--verify", str(output)],
+        capture_output=True,
+        text=True,
+    )
+    assert cli_verify.returncode != 0
+    assert "semantic_unit_fold_sha256" in cli_verify.stderr or "Semantic unit fold digest" in cli_verify.stderr
+
+    # 2. Exporting turn-resume with explicit null on one or both sides rejects upfront.
+    for name, val in (("runtime-receipt", runner_value), ("worker-profile", profile_value)):
+        if val == "OMIT":
+            continue
+        path = task / (name + ".json")
+        record = json.loads(path.read_text())
+        record["semantic_unit_fold_sha256"] = val
+        write(path, record)
+    bad_output = output.parent / "out-explicit-null-fold"
+    with pytest.raises(ValueError, match="semantic_unit_fold_sha256|Semantic unit fold digest"):
+        export(runs, selection, bad_output, observed_at="2026-12-01T00:00:00+00:00")
+    assert not bad_output.exists()

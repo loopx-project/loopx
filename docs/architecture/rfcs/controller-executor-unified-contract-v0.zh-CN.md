@@ -4,7 +4,7 @@
 
 - **RFC 状态：** 已接受，适用于既有契约。Router、绑定单元及会话发现/共享环境扩展待评审。
 - **替代 / 关闭：** 无
-- **交付成熟度：** 单 Worker 的 EdgeBench 入口已合入。#8484 在 C1 上验收通用双角色 Turn；跨准入延续、多题效果与成本、对话产品接入待验证。
+- **交付成熟度：** 单 Worker 的 EdgeBench 入口已合入。[已关闭的双角色原型](https://github.com/loopx-project/loopx/pull/8484#issuecomment-7077914928)在旧 C1 分支上运行。[产品 CLI（`6760bd90c3`）](https://github.com/loopx-project/loopx/blob/6760bd90c3037ae0ff6fa4407d404789be7f1dac/loopx/cli_commands/turn_registration.py)尚无 Controller/Worker 拓扑选择参数。跨准入延续、多题效果与成本、对话产品接入待验证。
 - **作者 / 负责人：** LoopX 维护者、控制面与运行时 owner
 - **创建日期：** 2026-10-27
 - **最近规范性修订：** 2026-11-17
@@ -848,6 +848,18 @@ capture 拒绝/恢复及一次结算。本负载来源保真改善，冷态和�
 安装行为与打包 fixture 分开验收。保留原 quota 单会话门，随后在可选双会话组中测量
 新增交互和展现成本。
 
+在源码构建的 Workbench 上，通过现有 Goal 发起与加入入口，用 SQLite、Codex
+app-server 0.172.0 和本地固定模型响应验证。两条 Goal 对话各有独立的原生 ID 和历史。
+一条运行原生命令时，另一条正常回复。Workbench 只中断前者，daemon 重启后两条对话都
+恢复了原 ID 和历史。加入时提升权限也被拒绝。这组用例覆盖对话传输，同一 Turn 内的角色
+准入、世代防护和产物验收仍归 C3/C4。
+
+冷启动时，Workbench 在记录原生 ID 前持久化新 Goal 对话的标题。
+在首次原生 Turn 派发之前退出 provider，原路径会留下找不到原生会话的 ID。修复后重启
+daemon 能重接原 ID，并返回一次首轮结果。缺少命名 RPC 的 provider 沿用原启动行为。
+恢复时原生 ID 缺失或不匹配，会在下一条原生请求前停止启动。随后可重试打开原 ID。
+[Codex 适配器](../../../apps/workbench/packages/daemon/src/adapters/codex.ts)
+
 ### C1 基线边界与复用盘点
 
 完整字段、消费者与验证细节见[契约与上下文迁移附录](controller-executor-unified-contract-v0/contract-and-context.zh-CN.md#c1-基线边界与复用盘点)。
@@ -888,10 +900,7 @@ flowchart TB
 ```
 
 **首个调用方与对照。** 先用 EdgeBench 调用公开 Turn provider，保留标准
-`heartbeat-resume` 及其常规 quota 决策作对照。在同一 benchmark 入口的新准入上用
-`--turn-topology single-worker` 或 `controller-worker` 选择拓扑。独立产品入口为
-`loopx turn run-once --host codex-cli --execution-mode isolated-headless --topology controller-worker`。
-默认使用单 Worker。Turn 提供执行与恢复能力，benchmark 适配器传入拓扑、任务验证器和 judge 设置。
+`heartbeat-resume` 及其常规 quota 决策作对照。旧原型在准入时选择拓扑，当时的 benchmark 与产品 CLI 参数属于该次实验。可用 `loopx turn run-once --help` 核对产品支持的选项。默认使用单 Worker。Turn 提供执行与恢复能力，benchmark 适配器传入拓扑、任务验证器和 judge 设置。
 [单 Worker 接入](https://github.com/loopx-project/loopx/pull/8480) ·
 [产品 provider 与实验对照](https://github.com/loopx-project/loopx/pull/8484)
 

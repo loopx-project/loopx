@@ -725,7 +725,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         # A local queue hint does not perform this fallible authority read.
         # Fresh admission must establish the current manager scope before
         # spending a preparation attempt; dispatch checks the scope again.
-        from ...chat_manager_context import manager_authorization_scope_id_for_registry
+        from ...chat.manager_context import manager_authorization_scope_id_for_registry
 
         try:
             if runtime_preparation:
@@ -1787,7 +1787,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
 
                 scope_current = True
                 if current.get("steward_context") and capture.get("target_turn_id"):
-                    from ...chat_manager_context import manager_authorization_scope_is_current
+                    from ...chat.manager_context import manager_authorization_scope_is_current
                     scope_current = manager_authorization_scope_is_current(
                         controller.registry_path, controller.manager_scope_resolver, current,
                         current.get("manager_authorization_scope_id"), runtime_root=controller.coordination_runtime_root)

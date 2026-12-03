@@ -13,7 +13,7 @@ import {
   contextSourceIdentity, resolveQuotaSummaryLanes, type ProjectionSourceValues,
 } from "./diagnostic_projection.ts";
 import { EFFECTIVE_ACTIONS, EffectiveAction } from "./effective_action.generated.ts";
-import { scopedReplanYardstickReversal } from "./progressive_context.ts";
+import { scopedReplanMetaGoalMeasurements, scopedReplanYardstickReversal } from "./progressive_context.ts";
 import { resolveSettlementWorkspaceRequirement } from "./settlement_workspace_causality.ts";
 import {
   COMPLETE_TURN_DECISION_VERSION, COMPLETE_TURN_HASH_CODEC, canonicalHash, canonicalValue,
@@ -830,6 +830,9 @@ export function requireCompleteTurnDecision(value: unknown, numberTokens?: unkno
   if (typeof binding.scheduler_execution_args !== "string") {
     throw new EffectRuntimeRequestError("Turn scheduler execution binding must be a string");
   }
+  if (binding.include_vision_detail !== undefined && typeof binding.include_vision_detail !== "boolean") {
+    throw new EffectRuntimeRequestError("Turn include_vision_detail binding must be a boolean");
+  }
   const unsignedBinding = {...binding};
   delete unsignedBinding.content_hash;
   const content = {...decision, contract_binding: unsignedBinding};
@@ -859,6 +862,20 @@ export function replanView(request: JsonObject, resolveWriteback: WritebackResol
   const precision = replanReadPrecision(payload, request.source_number_tokens);
   const view = projectReplanView(request, payload, sourceHash, resolveWriteback, precision);
   return precision ? contextProjectionChanges(payload, view, precision.values, {}) : view;
+}
+
+function reviewTodoMetaGoals(payload: JsonObject, entries: unknown): unknown[] | undefined {
+  if (!Array.isArray(entries)) return undefined;
+  const bound = scopedReplanMetaGoalMeasurements(payload)?.entry;
+  return entries.map(value => {
+    const entry = jsonObject(value);
+    if (!entry || entry === bound || !Array.isArray(entry.evidence)
+      || !entry.evidence.some(row => (object(row).measurement_preview || object(row).verification_result))) return value;
+    return {...entry, evidence: entry.evidence.map(value => {
+      const {measurement_preview: _measurements, verification_result: _verification, ...evidence} = object(value);
+      return evidence;
+    })};
+  });
 }
 
 function projectReplanView(
@@ -989,6 +1006,7 @@ function projectReplanView(
   const explore = jsonObject(context.explore_basis) ?? {};
   const yardstickCount = Array.isArray(explore.work_yardsticks) ? explore.work_yardsticks.length : 0;
   const reversal = reads ? scopedReplanYardstickReversal(payload) : undefined;
+  const todoMetaGoals = reviewTodoMetaGoals(payload, context.todo_meta_goals);
   const decisionValueReview = jsonObject(jsonObject(packet.stride_control)?.decision_value_review);
   const review = retain({...common,
     core_goal: core,
@@ -999,7 +1017,7 @@ function projectReplanView(
     ...(acceptanceIndex ? {acceptance_index: acceptanceIndex} : {}),
     triggers: obligation.triggers,
     decision_followthrough: Object.keys(follow).length ? follow : null,
-    ...(Array.isArray(context.todo_meta_goals) ? {todo_meta_goals: context.todo_meta_goals} : {}),
+    ...(todoMetaGoals ? {todo_meta_goals: todoMetaGoals} : {}),
     planning_horizon: payload.planning_horizon == null ? null : horizon,
     action_portfolio: payload.action_portfolio ?? null,
     ...(context.explore_basis ? {capabilities: {explore: retain({
@@ -1192,7 +1210,8 @@ export function nativeReplanPresentation(request: JsonObject): JsonObject | unde
           Object.hasOwn(source, "contract_binding"))) return undefined;
   }
   // Preserve a bound reversal in the opening, before candidate choice.
-  if (scopedReplanYardstickReversal(source)) return undefined;
+  const question = scopedReplanMetaGoalMeasurements(source);
+  if (scopedReplanYardstickReversal(source) || question?.hasCue || question?.hasResult) return undefined;
   const packet = object(source.replan_action_packet);
   const review = object(object(source.autonomous_replan_obligation).replan_context);
   // Existing staged files are presentation inputs. Do not derive a new source

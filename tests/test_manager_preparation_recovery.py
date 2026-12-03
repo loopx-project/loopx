@@ -7,11 +7,11 @@ import pytest
 from test_antigravity_steward_adapter import language_server  # noqa: F401
 from test_native_steward_private import steward, finish  # noqa: F401
 from loopx.chat_store import _read_json
-from loopx.chat_manager_context import unavailable_manager_context
+from loopx.chat.manager_context import unavailable_manager_context
 
 
 def prepare_failure(data, monkeypatch, endpoint):
-    import loopx.chat_manager_context as context
+    import loopx.chat.manager_context as context
     store, runtime, provider, transport, binding, capture, workspace = data
     if endpoint == "antigravity":
         from loopx.capabilities.steward_executor import effective_steward_executor_defaults, STEWARD_EXECUTOR_SCHEMA

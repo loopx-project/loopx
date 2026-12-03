@@ -277,6 +277,14 @@ def _predecessor_todo(
     return todo
 
 
+def _empty_todos():
+    return {
+        "total_count": 0,
+        "open_count": 0,
+        "items": [],
+    }
+
+
 def _predecessor_projection(
     *,
     predecessor_count: int,
@@ -304,11 +312,7 @@ def _predecessor_projection(
                 "open_count": 1,
                 "items": items,
             },
-            "user_todos": {
-                "total_count": 0,
-                "open_count": 0,
-                "items": [],
-            },
+            "user_todos": _empty_todos(),
         },
         goal={"id": "task-graph-predecessor-budget"},
     )
@@ -420,11 +424,7 @@ def assert_diamond_dag_predecessor_edges() -> None:
                 "open_count": 1,
                 "items": [root, a, b, shared],
             },
-            "user_todos": {
-                "total_count": 0,
-                "open_count": 0,
-                "items": [],
-            },
+            "user_todos": _empty_todos(),
         },
         goal={"id": "task-graph-diamond-dag"},
     )
@@ -483,11 +483,7 @@ def assert_evidence_only_for_done_predecessor() -> None:
                 "open_count": 1,
                 "items": [root, done_pred, open_pred],
             },
-            "user_todos": {
-                "total_count": 0,
-                "open_count": 0,
-                "items": [],
-            },
+            "user_todos": _empty_todos(),
         },
         goal={"id": "task-graph-evidence-done-only"},
     )
@@ -543,11 +539,7 @@ def assert_handoff_for_both_open_and_done_predecessor() -> None:
                 "open_count": 1,
                 "items": [root, done_handoff, open_handoff],
             },
-            "user_todos": {
-                "total_count": 0,
-                "open_count": 0,
-                "items": [],
-            },
+            "user_todos": _empty_todos(),
         },
         goal={"id": "task-graph-handoff-both"},
     )
@@ -596,11 +588,7 @@ def assert_handoff_missing_status_not_default_to_done() -> None:
                 "open_count": 1,
                 "items": [root, open_handoff],
             },
-            "user_todos": {
-                "total_count": 0,
-                "open_count": 0,
-                "items": [],
-            },
+            "user_todos": _empty_todos(),
         },
         goal={"id": "task-graph-handoff-no-status"},
     )
@@ -646,11 +634,7 @@ def assert_cycle_predecessor_safety() -> None:
                 "open_count": 1,
                 "items": [root, a, b],
             },
-            "user_todos": {
-                "total_count": 0,
-                "open_count": 0,
-                "items": [],
-            },
+            "user_todos": _empty_todos(),
         },
         goal={"id": "task-graph-cycle"},
     )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 import re
@@ -54,7 +55,7 @@ def _write_toml(path: Path) -> None:
 
 def _write_db(path: Path, *, rrule: str = "FREQ=MINUTELY;INTERVAL=3") -> None:
     connection = sqlite3.connect(str(path))
-    try:
+    with closing(connection):
         connection.execute(
             "CREATE TABLE automations ("
             "id TEXT PRIMARY KEY, name TEXT, prompt TEXT, status TEXT, "
@@ -77,8 +78,6 @@ def _write_db(path: Path, *, rrule: str = "FREQ=MINUTELY;INTERVAL=3") -> None:
             ),
         )
         connection.commit()
-    finally:
-        connection.close()
 
 
 def _hint_payload(*, apply_needed: bool, ack_needed: bool = False) -> dict:
@@ -318,12 +317,10 @@ def test_apply_updates_toml_db_and_runs_ack(
         encoding="utf-8"
     )
     connection = sqlite3.connect(str(db_path))
-    try:
+    with closing(connection):
         row = connection.execute(
             "SELECT rrule FROM automations WHERE id='loopx'"
         ).fetchone()
-    finally:
-        connection.close()
     assert row == ("FREQ=MINUTELY;INTERVAL=5",)
     assert calls and calls[0][0] == "loopx"
     assert any("scheduler-ack-current" in call for call in calls)
@@ -363,12 +360,10 @@ def test_dry_run_writes_nothing(tmp_path: Path, monkeypatch) -> None:
         encoding="utf-8"
     )
     connection = sqlite3.connect(str(db_path))
-    try:
+    with closing(connection):
         row = connection.execute(
             "SELECT rrule FROM automations WHERE id='loopx'"
         ).fetchone()
-    finally:
-        connection.close()
     assert row == ("FREQ=MINUTELY;INTERVAL=3",)
     assert not list(tmp_path.glob("codex-dev.db.bak-*"))
     assert all("scheduler-ack-current" not in call for call in calls)
@@ -427,12 +422,10 @@ def test_update_toml_and_sqlite_helpers(tmp_path: Path) -> None:
     )
     assert (tmp_path / "store.db.bak").exists()
     connection = sqlite3.connect(str(db_path))
-    try:
+    with closing(connection):
         row = connection.execute(
             "SELECT rrule FROM automations WHERE id='loopx'"
         ).fetchone()
-    finally:
-        connection.close()
     assert row == ("FREQ=MINUTELY;INTERVAL=10",)
 
 
@@ -521,13 +514,11 @@ def test_apply_creates_missing_automation_toml_and_sqlite(
     )
 
     connection = sqlite3.connect(str(db_path))
-    try:
+    with closing(connection):
         row = connection.execute(
             "SELECT id, rrule, prompt, cwds FROM automations "
             "WHERE id='loopx-goal-agent'"
         ).fetchone()
-    finally:
-        connection.close()
     assert row is not None
     assert row[1] == "FREQ=MINUTELY;INTERVAL=5"
     assert "Advance `goal`" in row[2]

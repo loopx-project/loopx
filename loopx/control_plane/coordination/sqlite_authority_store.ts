@@ -2,6 +2,10 @@ import {AuthorityJournalScan} from "./authority_journal_scan.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, statSync } from "node:fs";
 import {sqliteAuthorityRuntime} from "./sqlite_runtime.ts";
+import {
+  acquireSqliteAuthorityHandle,
+  type SqliteAuthorityPooledHandle,
+} from "./sqlite_authority_pool.ts";
 import { dirname, join } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 
@@ -176,42 +180,94 @@ export class SqliteAuthorityStore implements AuthorityStore {
     if (this.existingOnly) this.readAuthoritySnapshot = this.readSnapshot.bind(this);
   }
 
-  private open(write: boolean): DatabaseSync | null {
-    const {driver: sqlite} = sqliteAuthorityRuntime();
-    if (!write && !existsSync(this.path)) return null;
-    if (write && this.existingOnly && !existsSync(this.path)) protocol("Selected SQLite authority database is missing");
-    if (write) mkdirSync(dirname(this.path), {recursive: true, mode: 0o700});
-    const db = new sqlite.DatabaseSync(this.path, {readOnly: !write});
+  private ensureWalMode(db: DatabaseSync): void {
+    const mode = String(db.prepare("PRAGMA journal_mode").get()?.journal_mode ?? "").toLowerCase();
+    if (mode !== "wal") db.exec("PRAGMA journal_mode = WAL;");
+  }
+
+  private openReadOnly(): SqliteAuthorityPooledHandle | null {
+    return acquireSqliteAuthorityHandle(this.path, "ro", () => {
+      const {driver: sqlite} = sqliteAuthorityRuntime();
+      if (!existsSync(this.path)) return null;
+      const db = new sqlite.DatabaseSync(this.path, {readOnly: true});
+      try {
+        db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+        return db;
+      } catch (error) { db.close(); throw error; }
+    });
+  }
+
+  private releaseReadHandle(
+    handle: SqliteAuthorityPooledHandle | null,
+    inTransaction: boolean,
+    healthy: boolean,
+  ): void {
+    if (!handle) return;
+    let ok = healthy;
+    if (inTransaction) {
+      try { handle.db.exec("ROLLBACK"); } catch { ok = false; }
+    }
+    handle.release(ok);
+  }
+
+  /**
+   * Open a write handle, optionally keeping its `BEGIN IMMEDIATE` transaction open.
+   *
+   * On an existing v2 store this avoids opening a redundant initialization
+   * transaction before the caller's write. Uninitialized stores (`user_version === 0`)
+   * still commit their one-time schema bootstrap before starting the caller's
+   * transaction so a rolled-back or conflicting first write never leaves an
+   * unversioned file on disk.
+   */
+  private openWriteTransaction(
+    keepTransactionOpen: boolean,
+  ): {handle: SqliteAuthorityPooledHandle; identity: string} {
+    const handle = acquireSqliteAuthorityHandle(this.path, "rw", () => {
+      const {driver: sqlite} = sqliteAuthorityRuntime();
+      if (this.existingOnly && !existsSync(this.path)) protocol("Selected SQLite authority database is missing");
+      mkdirSync(dirname(this.path), {recursive: true, mode: 0o700});
+      const db = new sqlite.DatabaseSync(this.path, {readOnly: false});
+      try {
+        db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;");
+        this.ensureWalMode(db);
+        return db;
+      } catch (error) { db.close(); throw error; }
+    })!;
+    const db = handle.db;
+    let inTransaction = false;
     try {
-      db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
-      if (write) {
-        db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
-        let inTransaction = false;
-        try {
-          db.exec("BEGIN IMMEDIATE");
-          inTransaction = true;
-          const version = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
-          if (version === 0) {
-            // Never adopt an unrelated/unversioned database.
-            if (db.prepare("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get()) {
-              protocol("SQLite database is not an empty LoopX authority database");
-            }
-            db.exec(INSTALL);
-            db.prepare("INSERT INTO metadata VALUES (1, ?, ?, ?)").run(
-              SQLITE_AUTHORITY_STORE_SCHEMA, this.goalId, `sqlite:${randomUUID().replaceAll("-", "")}`);
-          }
-          this.identity(db);
-          db.exec("COMMIT");
-          inTransaction = false;
-        } catch (error) {
-          if (inTransaction) {
-            try { db.exec("ROLLBACK"); } catch { /* close abandons active transaction */ }
-          }
-          throw error;
+      db.exec("BEGIN IMMEDIATE");
+      inTransaction = true;
+      const version = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
+      let initialized = false;
+      if (version === 0) {
+        // Never adopt an unrelated/unversioned database.
+        if (db.prepare("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get()) {
+          protocol("SQLite database is not an empty LoopX authority database");
         }
-      } else this.identity(db);
-      return db;
-    } catch (error) { db.close(); throw error; }
+        db.exec(INSTALL);
+        db.prepare("INSERT INTO metadata VALUES (1, ?, ?, ?)").run(
+          SQLITE_AUTHORITY_STORE_SCHEMA, this.goalId, `sqlite:${randomUUID().replaceAll("-", "")}`);
+        initialized = true;
+      }
+      const identity = this.identity(db);
+      if (!keepTransactionOpen) {
+        db.exec(initialized ? "COMMIT" : "ROLLBACK");
+        inTransaction = false;
+      } else if (initialized) {
+        db.exec("COMMIT");
+        inTransaction = false;
+        db.exec("BEGIN IMMEDIATE");
+        inTransaction = true;
+      }
+      return {handle, identity};
+    } catch (error) {
+      if (inTransaction) {
+        try { db.exec("ROLLBACK"); } catch { /* close abandons active transaction */ }
+      }
+      handle.release(false);
+      throw error;
+    }
   }
 
   private identity(db: DatabaseSync): string {
@@ -326,8 +382,9 @@ export class SqliteAuthorityStore implements AuthorityStore {
    * when `verifyAuthorityHistory` audits the complete archive.
    */
   private verifiedRange(db: DatabaseSync, from: bigint, to: bigint,
-    consume: (row: SqliteCommitRow, replay: AuthorityStateReplay, identity: string) => void): void {
-    const identity = this.identity(db);
+    consume: (row: SqliteCommitRow, replay: AuthorityStateReplay, identity: string) => void,
+    knownIdentity?: string): void {
+    const identity = knownIdentity ?? this.identity(db);
     const checkpoint = this.loadCheckpoint(db, from);
     const rows = this.windowRows(db, checkpoint.cursor, to);
     let state = checkpoint;
@@ -340,9 +397,9 @@ export class SqliteAuthorityStore implements AuthorityStore {
   }
 
   /** The live head, proven without materializing retained history. */
-  private current(db: DatabaseSync):
+  private current(db: DatabaseSync, knownIdentity?: string):
   {state: SqliteStateCursor; provider_revision: string; identity: string} | null {
-    const identity = this.identity(db);
+    const identity = knownIdentity ?? this.identity(db);
     // The live head is proven from its own evidence instead of by replaying how
     // it was reached: the head row's digest covers the live projection, the
     // retained transaction at that cursor must carry the same state digest and
@@ -406,70 +463,87 @@ export class SqliteAuthorityStore implements AuthorityStore {
   }
 
   async storeIdentity(): Promise<AuthorityStoreIdentityResult> {
-    let db: DatabaseSync | null = null;
+    let handle: SqliteAuthorityPooledHandle | null = null;
+    let inTransaction = false;
+    let healthy = true;
     try {
-      db = this.open(!this.existingOnly);
-      if (!db) return {status: "unavailable", reason_code: "store_identity_unavailable", reason: "SQLite authority database is missing"};
-      return {status: "available", store_identity: this.identity(db)};
+      if (this.existingOnly) {
+        handle = this.openReadOnly();
+        if (!handle) return {status: "unavailable", reason_code: "store_identity_unavailable", reason: "SQLite authority database is missing"};
+        handle.db.exec("BEGIN");
+        inTransaction = true;
+        return {status: "available", store_identity: this.identity(handle.db)};
+      }
+      const opened = this.openWriteTransaction(false);
+      handle = opened.handle;
+      return {status: "available", store_identity: opened.identity};
     }
-    catch (error) { return readFailure(error); }
-    finally { db?.close(); }
+    catch (error) { healthy = false; return readFailure(error); }
+    finally { this.releaseReadHandle(handle, inTransaction, healthy); }
   }
 
   async loadAuthority(): Promise<AuthorityStoreLoadResult> {
-    let db: DatabaseSync | null = null;
+    let handle: SqliteAuthorityPooledHandle | null = null;
+    let inTransaction = false;
+    let healthy = true;
     try {
-      db = this.open(false);
-      if (!db) return {status: "missing"};
-      db.exec("BEGIN");
-      const current = this.current(db);
+      handle = this.openReadOnly();
+      if (!handle) return {status: "missing"};
+      handle.db.exec("BEGIN");
+      inTransaction = true;
+      const current = this.current(handle.db);
       if (current === null) return {status: "missing"};
       return {status: "loaded", cursor: current.state.cursor.toString(),
         provider_revision: current.provider_revision, head: current.state.projection};
-    } catch (error) { return readFailure(error); }
-    finally { db?.close(); }
+    } catch (error) { healthy = false; return readFailure(error); }
+    finally { this.releaseReadHandle(handle, inTransaction, healthy); }
   }
 
   private async readSnapshot(): Promise<AuthorityStoreSnapshotResult> {
-    let db: DatabaseSync | null = null;
+    let handle: SqliteAuthorityPooledHandle | null = null;
+    let inTransaction = false;
+    let healthy = true;
     let identity: AuthorityStoreIdentityResult = {status: "unavailable",
       reason_code: "store_identity_unavailable", reason: "SQLite authority database is missing"};
     try {
-      db = this.open(false);
-      if (!db) return {identity, authority: {status: "missing"}};
-      db.exec("BEGIN");
-      identity = {status: "available", store_identity: this.identity(db)};
-      const current = this.current(db);
+      handle = this.openReadOnly();
+      if (!handle) return {identity, authority: {status: "missing"}};
+      handle.db.exec("BEGIN");
+      inTransaction = true;
+      const storeIdentity = this.identity(handle.db);
+      identity = {status: "available", store_identity: storeIdentity};
+      const current = this.current(handle.db, storeIdentity);
       return {identity, authority: current === null ? {status: "missing"} : {
         status: "loaded", cursor: current.state.cursor.toString(),
         provider_revision: current.provider_revision, head: current.state.projection}};
     } catch (error) {
+      healthy = false;
       const failure = readFailure(error);
       return {identity: identity.status === "available" ? identity : failure, authority: failure};
-    } finally { db?.close(); }
-    // No await while the transaction owns the connection. Neither the opened
-    // handle nor its head survives this method; final identity reopens the path.
+    } finally { this.releaseReadHandle(handle, inTransaction, healthy); }
+    // No await while the transaction owns the connection. No transaction or
+    // head survives this method; pooled handles revalidate path inode on checkout.
   }
 
   /** No await between BEGIN and ROLLBACK: another DatabaseSync request must not
    * block this event loop while the transaction holder awaits filesystem I/O.
    * The transaction excludes writers; it cannot roll back external run files. */
   async withCheckpointHead(save: (head: AuthorityStoreHead, identity: string) => JsonObject): Promise<JsonObject> {
-    const db = this.open(true);
-    if (!db) throw new Error("checkpoint authority is missing");
-    let active = false;
+    const opened = this.openWriteTransaction(true);
+    const handle = opened.handle;
+    let healthy = true;
     try {
-      db.exec("BEGIN IMMEDIATE");
-      active = true;
-      const current = this.current(db);
+      const current = this.current(handle.db, opened.identity);
       if (!current) throw new Error("checkpoint authority head is missing");
       const result = save({head: current.state.projection,
         provider_revision: current.provider_revision, cursor: current.state.cursor.toString()}, current.identity);
       if (result instanceof Promise) throw new Error("checkpoint save must be synchronous");
       return result;
+    } catch (error) {
+      healthy = false;
+      throw error;
     } finally {
-      try { if (active) db.exec("ROLLBACK"); }
-      finally { db.close(); }
+      this.releaseReadHandle(handle, true, healthy);
     }
   }
 
@@ -485,14 +559,17 @@ export class SqliteAuthorityStore implements AuthorityStore {
       }
     } catch (error) { return {status: "failed", reason_code: "invalid_commit_request",
       reason: error instanceof Error ? error.message : "Invalid commit"}; }
-    let db: DatabaseSync | null = null;
+    let handle: SqliteAuthorityPooledHandle | null = null;
     let transactionOpen = false;
     let committing = false;
+    let healthy = true;
     try {
-      db = this.open(true)!;
-      db.exec("BEGIN IMMEDIATE");
+      const opened = this.openWriteTransaction(true);
+      handle = opened.handle;
+      const db = handle.db;
       transactionOpen = true;
-      const current = this.current(db);
+      const identity = opened.identity;
+      const current = this.current(db, identity);
       const cursor = current?.state.cursor ?? null;
       const revision = current?.provider_revision ?? null;
       let conflict: "provider_revision_mismatch" | "operation_id_exists" | null = null;
@@ -504,16 +581,16 @@ export class SqliteAuthorityStore implements AuthorityStore {
         const retained = this.decodeCommitRow(existingRow);
         let verified = false;
         let replayResult: AuthorityStoreCommitResult | null = null;
-        this.verifiedRange(db, retained.cursor, retained.cursor, (row, _replay, identity) => {
+        this.verifiedRange(db, retained.cursor, retained.cursor, (row, _replay, verifiedIdentity) => {
           if (row.operation_id !== normalized.operation_id) {
             protocol("SQLite replay is not part of its retained window");
           }
           verified = true;
-          const digest = commitDigest(identity, row.cursor, normalized.operation_id,
+          const digest = commitDigest(verifiedIdentity, row.cursor, normalized.operation_id,
             normalized.next_projection, normalized.events, normalized.receipts);
           if (digest === row.commit_digest) replayResult = {status: "applied",
-            provider_revision: `${identity}:${row.cursor}`, cursor: row.cursor.toString()};
-        });
+            provider_revision: `${verifiedIdentity}:${row.cursor}`, cursor: row.cursor.toString()};
+        }, identity);
         if (!verified) protocol("SQLite replay is not part of its retained window");
         if (replayResult) {
           db.exec("ROLLBACK"); transactionOpen = false;
@@ -527,7 +604,6 @@ export class SqliteAuthorityStore implements AuthorityStore {
         return {status: "conflict", conflict_kind: conflict, current_provider_revision: revision,
           current_cursor: cursor?.toString() ?? null};
       }
-      const identity = current?.identity ?? this.identity(db);
       const next = (cursor ?? 0n) + 1n;
       if (next > MAX_SEQUENCE) protocol("SQLite authority sequence exhausted");
       const before = current?.state ?? {cursor: 0n, projection: {}, digest: ""};
@@ -560,13 +636,14 @@ export class SqliteAuthorityStore implements AuthorityStore {
       db.exec("COMMIT"); transactionOpen = false;
       return {status: "applied", provider_revision: `${identity}:${next}`, cursor: next.toString()};
     } catch (error) {
-      if (transactionOpen) { try { db?.exec("ROLLBACK"); } catch { /* close also abandons the transaction */ } }
+      healthy = false;
+      if (transactionOpen) { try { handle?.db.exec("ROLLBACK"); } catch { /* close also abandons the transaction */ } }
       if (committing) return {status: "ambiguous", reason_code: "commit_outcome_unknown",
         reason: "SQLite COMMIT outcome is unknown; reconcile by operation receipt"};
       return {status: "failed", reason_code: error instanceof AuthorityStoreProtocolError || error instanceof SyntaxError
         ? "provider_protocol_violation" : "provider_transaction_failed",
       reason: error instanceof AuthorityStoreProtocolError || error instanceof SyntaxError ? error.message : "SQLite transaction failed before COMMIT"};
-    } finally { db?.close(); }
+    } finally { handle?.release(healthy && !transactionOpen); }
   }
 
   async readReceipt(operationId: string): Promise<AuthorityStoreReceiptResult> {
@@ -578,7 +655,9 @@ export class SqliteAuthorityStore implements AuthorityStore {
    * index still resolves each requested ID; scanned data never substitutes for
    * lookup, and no verified state escapes this transaction as a cache. */
   async readReceipts(operationIds: readonly string[]): Promise<AuthorityStoreReceiptBatchResult> {
-    let db: DatabaseSync | null = null;
+    let handle: SqliteAuthorityPooledHandle | null = null;
+    let inTransaction = false;
+    let healthy = true;
     try {
       if (!Array.isArray(operationIds) || operationIds.length < 1 || operationIds.length > 64) {
         protocol("receipt batch requires 1..64 operations");
@@ -586,9 +665,11 @@ export class SqliteAuthorityStore implements AuthorityStore {
       for (const id of operationIds) requireAuthorityStoreId(id, "operation id");
       const missing = (): AuthorityStoreReceiptBatchResult => ({status: "receipts",
         results: operationIds.map(() => ({status: "missing"}))});
-      db = this.open(false);
-      if (!db) return missing();
+      handle = this.openReadOnly();
+      if (!handle) return missing();
+      const db = handle.db;
       db.exec("BEGIN");
+      inTransaction = true;
       const head = this.current(db);
       if (head === null) return missing();
       const ranges = new Map<bigint, {from: bigint; to: bigint}>();
@@ -611,7 +692,7 @@ export class SqliteAuthorityStore implements AuthorityStore {
         this.verifiedRange(db, from, to, (row, _replay, identity) => {
           if (wanted.has(row.operation_id)) verified.set(row.operation_id, {status: "found", cursor: row.cursor.toString(),
             provider_revision: `${identity}:${row.cursor}`, receipts: row.receipts});
-        });
+        }, head.identity);
       }
       const results = operationIds.map((id, index): AuthorityStoreReceiptResult => {
         const cursor = selected[index];
@@ -623,18 +704,22 @@ export class SqliteAuthorityStore implements AuthorityStore {
         return result;
       });
       return {status: "receipts", results};
-    } catch (error) { return readFailure(error); }
-    finally { db?.close(); }
+    } catch (error) { healthy = false; return readFailure(error); }
+    finally { this.releaseReadHandle(handle, inTransaction, healthy); }
   }
 
   async scanCommitted(afterCursor: string | null, limit: number): Promise<AuthorityStoreScanResult> {
     const scan = AuthorityJournalScan.prepare(afterCursor, limit);
     if (!(scan instanceof AuthorityJournalScan)) return scan;
-    let db: DatabaseSync | null = null;
+    let handle: SqliteAuthorityPooledHandle | null = null;
+    let inTransaction = false;
+    let healthy = true;
     try {
-      db = this.open(false);
-      if (!db) return scan.page([], null);
+      handle = this.openReadOnly();
+      if (!handle) return scan.page([], null);
+      const db = handle.db;
       db.exec("BEGIN");
+      inTransaction = true;
       const head = this.current(db);
       const range = scan.rangeFailure(head?.state.cursor.toString() ?? null);
       if (range) return range;
@@ -648,11 +733,11 @@ export class SqliteAuthorityStore implements AuthorityStore {
         BigInt(String(rows[rows.length - 1]!.sequence)), (row, replay, identity) => {
           verified.push({cursor: row.cursor.toString(), provider_revision: `${identity}:${row.cursor}`,
             operation_id: row.operation_id, projection: replay.snapshot(), events: row.events, receipts: row.receipts});
-        });
+        }, head?.identity);
       return scan.page(verified, head === null ? null : {cursor: head.state.cursor.toString(),
         provider_revision: head.provider_revision, head: head.state.projection});
-    } catch (error) { return readFailure(error); }
-    finally { db?.close(); }
+    } catch (error) { healthy = false; return readFailure(error); }
+    finally { this.releaseReadHandle(handle, inTransaction, healthy); }
   }
 
   /**
@@ -664,15 +749,19 @@ export class SqliteAuthorityStore implements AuthorityStore {
    * archive without making every read pay for all history.
    */
   async verifyAuthorityHistory(): Promise<SqliteAuthorityHistoryAudit | AuthorityStoreReadFailure> {
-    let db: DatabaseSync | null = null;
+    let handle: SqliteAuthorityPooledHandle | null = null;
+    let inTransaction = false;
+    let healthy = true;
     try {
-      db = this.open(false);
-      if (!db) {
+      handle = this.openReadOnly();
+      if (!handle) {
         return {status: "failed", reason_code: "provider_read_unavailable", reason: "SQLite authority database is missing"};
       }
+      const db = handle.db;
       db.exec("BEGIN");
+      inTransaction = true;
       const identity = this.identity(db);
-      const head = this.current(db);
+      const head = this.current(db, identity);
       if (head === null) {
         return {schema_version: "loopx_sqlite_authority_history_audit_v0", status: "verified", commits: 0, checkpoints: 0};
       }
@@ -710,19 +799,23 @@ export class SqliteAuthorityStore implements AuthorityStore {
       }
       return {schema_version: "loopx_sqlite_authority_history_audit_v0", status: "verified", commits,
         checkpoints: Number(counted?.count ?? 0)};
-    } catch (error) { return readFailure(error); }
-    finally { db?.close(); }
+    } catch (error) { healthy = false; return readFailure(error); }
+    finally { this.releaseReadHandle(handle, inTransaction, healthy); }
   }
 
   /** Retained-byte and recovery-bound evidence for the local profile. */
   async boundedProfile(): Promise<SqliteAuthorityBoundedProfile | AuthorityStoreReadFailure> {
-    let db: DatabaseSync | null = null;
+    let handle: SqliteAuthorityPooledHandle | null = null;
+    let inTransaction = false;
+    let healthy = true;
     try {
-      db = this.open(false);
-      if (!db) {
+      handle = this.openReadOnly();
+      if (!handle) {
         return {status: "failed", reason_code: "provider_read_unavailable", reason: "SQLite authority database is missing"};
       }
+      const db = handle.db;
       db.exec("BEGIN");
+      inTransaction = true;
       const head = this.current(db);
       if (head === null) {
         return {status: "failed", reason_code: "provider_read_unavailable", reason: "SQLite authority database is empty"};
@@ -751,8 +844,8 @@ export class SqliteAuthorityStore implements AuthorityStore {
         wal_bytes: fileBytes(`${this.path}-wal`),
         shm_bytes: fileBytes(`${this.path}-shm`),
       };
-    } catch (error) { return readFailure(error); }
-    finally { db?.close(); }
+    } catch (error) { healthy = false; return readFailure(error); }
+    finally { this.releaseReadHandle(handle, inTransaction, healthy); }
   }
 }
 

@@ -13,16 +13,20 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from ...command_invocation import current_loopx_cli_argv
 from ...control_plane.quota.turn_envelope import COMPLETE_TURN_HOST_REQUEST_SCHEMA
 from ...control_plane.runtime.document_io import atomic_write_state_text
 from ...control_plane.turn_driver.decision_capture import (
+    context_capture_read_command,
     context_selection_view,
     decision_capture_sha256,
     private_capture_uid,
     read_context_capture_file,
 )
 from ...control_plane.turn_driver.journal_store import TURN_KEY_RE
+from ...control_plane.turn_driver.native_context_profile import native_context_page_budget
 from ...file_lock import _open_lock_descriptor, _try_acquire_kernel_lock, _try_exclusive_lock
+from ..dsh_capabilities import DSH_CONTEXT_READ_OUTPUT_BYTES
 
 
 # The native SDK clips long individual lines. A 768-byte window leaves room
@@ -31,16 +35,22 @@ _SOURCE_BYTES_PER_LINE = 768
 _LINES_PER_READ = 4
 _MAX_REAP_ENTRIES = 48
 
+DSH_CAPTURE_RECOVERY_INSTRUCTION = (
+    "For specific missing facts, run detail_ref.full_decision with --select '<pointer>' once "
+    "per known field in the same command. For unknown pointers, use --list on the nearest known parent. "
+    "If a pointer is rejected, follow recovery_command for the same capture and correct the selection. "
+    "Use this same verified reader if DSH pages are missing or clipped. "
+    "Follow next_command until the needed selection is complete. "
+    "Check Goal/Agent/Turn and source_decision_hash against detail_ref.captured_decision. "
+)
 DSH_CAPTURE_READ_INSTRUCTION = (
-    "For required additional detail, use DSH read with detail_ref.dsh_read.file_path. "
+    "To browse captured context, use DSH read with detail_ref.dsh_read.file_path. "
     "Start at initial.offset for the shared first-read selection. Use original.offset "
     "for facts outside that selection. Offsets in these two ranges are 1-based lines. "
     "Read up to max_lines_per_read lines at a time within the chosen range, and join "
     "each JSON line's decoded content in byte-offset order. Finish the needed range "
     "before depending on it. These pages come from the original observation identified "
-    "by detail_ref.captured_decision and are available during this attempt. If a read "
-    "is missing or clipped, recover using detail_ref.full_decision for this same "
-    "capture when available. Verify Goal/Agent/Turn and source_decision_hash. "
+    "by detail_ref.captured_decision and are available during this attempt. "
 )
 
 
@@ -141,21 +151,31 @@ def _attempt_directory(capture_dir: Path) -> Iterator[Path]:
 @contextmanager
 def dsh_context_pages(
     request: Mapping[str, Any], *, capture_dir: Path,
-) -> Iterator[dict[str, Any] | None]:
-    """Expose native reads only while this checked, in-process attempt runs."""
+) -> Iterator[tuple[str, dict[str, Any] | None] | None]:
+    """Keep verified recovery available when optional native pages cannot be staged."""
+    original = _original_capture(request, capture_dir)
+    if original is None:
+        yield None
+        return
+    path, digest = original
+    page_bytes, output_bytes = native_context_page_budget(DSH_CONTEXT_READ_OUTPUT_BYTES)
+    reader = context_capture_read_command(
+        path, digest, page_bytes=page_bytes, max_page_output_bytes=output_bytes,
+        reader_argv=current_loopx_cli_argv(),
+    )
     with ExitStack() as cleanup:
         try:
-            native_read = _prepare_pages(request, capture_dir, cleanup)
+            path, raw, document = read_context_capture_file(str(path), digest, private=True)
+            directory = cleanup.enter_context(_attempt_directory(path.parent))
+            native_read = _write_pages(directory, raw, digest, document)
         except (OSError, RuntimeError, ValueError):
-            # Delivery is optional. Retain the checked inline task and the
-            # original recovery reference if this projection cannot be built.
+            # Keep the original expected digest even when the file is missing
+            # or changed. The recovery reader must refuse replacement bytes.
             native_read = None
-        yield native_read
+        yield reader, native_read
 
 
-def _prepare_pages(
-    request: Mapping[str, Any], capture_dir: Path, cleanup: ExitStack,
-) -> dict[str, Any] | None:
+def _original_capture(request: Mapping[str, Any], capture_dir: Path) -> tuple[Path, str] | None:
     if request.get("schema_version") != COMPLETE_TURN_HOST_REQUEST_SCHEMA:
         return None
     observation = request["work_contract"]
@@ -177,7 +197,4 @@ def _prepare_pages(
         or capture.get("agent_id") != observation["agent_identity"]["agent_id"]
     ):
         return None
-    digest = decision_capture_sha256(observation)
-    path, raw, document = read_context_capture_file(str(path), digest, private=True)
-    directory = cleanup.enter_context(_attempt_directory(path.parent))
-    return _write_pages(directory, raw, digest, document)
+    return path, decision_capture_sha256(observation)

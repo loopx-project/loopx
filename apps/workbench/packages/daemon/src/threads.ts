@@ -1,3 +1,4 @@
+import { RouterSignalConflict, routerSignalKeys, routerSourceRef } from './router-signal-receipts.js';
 import { applyModelPreference, readModelPreferences, type DraftModelPreference, type DraftModelPreferences, type ModelPreferencePatch } from './model-preferences.js';
 import { PreviewNotes } from './preview-notes.js';
 import { ContextReferences, referenceBody, referenceDisplay } from './context-references.js';
@@ -160,6 +161,7 @@ export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
 };
 
 interface QueuedTurn {
+  routerSignalKeys?: string[];
   assistantSay?: string;
   displayText?: string;
   channel?: TurnChannel;
@@ -393,6 +395,7 @@ export class ThreadManager {
   private readonly syncing = new Set<string>();
   /** Messages waiting for the running turn of their thread to finish. Kept in memory only. */
   private readonly queues = new Map<string, QueuedTurn[]>();
+  private closing = false;
   /** Private replay evidence, never inferred from a channel, fromUser flag, or protocol text. */
   private readonly queuedReferenceInputs = new WeakMap<object, string[]>();
   /** Latest provider queue position per thread. Kept in memory; it is only meaningful while a turn runs. */
@@ -2368,13 +2371,6 @@ export class ThreadManager {
     return effort as EffortLevel;
   }
 
-  /** A Goal conversation runs under the Goal's own permission, not one of the three levels; codex enforces it with its sandbox. */
-  private sessionPermission(thread: ThreadRecord, adapter: AgentAdapter): PermissionMode {
-    const goal = this.loopx?.binding(thread.id);
-    if (goal && adapter.id === 'codex') return `loopx_${goal.permission}` as PermissionMode;
-    return thread.permissionMode as PermissionMode;
-  }
-
   /** Checks a permission level against what the thread's agent supports. */
   private validatePermissionMode(agent: string, mode: string): PermissionMode {
     const adapter = this.adapters.get(agent);
@@ -2918,7 +2914,7 @@ export class ThreadManager {
 
   private async startTurnReady(
     threadId: string,
-    input: { voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean },
+    input: { [routerSignalKeys]?: string[]; voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean },
     delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void },
     fromQueue = false,
     reservedTurnId?: string,
@@ -2974,15 +2970,22 @@ export class ThreadManager {
       const batch = input.coalesce ? { ...input.coalesce, body: referenceBody(input.coalesce.body) } : undefined;
       const ids = [...new Set([...(tail?.references ?? []), ...reference.references.map(value => value.id)])];
       const merged = batch && tail?.coalesce && !tail.error && ids.length <= 12 ? mergeBatches(tail.coalesce, batch) : null;
+      const signalKeys = input[routerSignalKeys];
       if (tail && merged) {
         const shape = batchShape(merged.parts);
         const displayText = referenceDisplay(shape.displayText, this.references.prepare(threadId, '', true, undefined, ids).references);
-        this.setQueue(threadId, [...queue.slice(0, -1), { ...tail, ...shape, displayText, text: merged.body + merged.context, references: ids, coalesce: merged, fromUser: merged.parts.some(part => part.kind === 'person') }]);
+        if (signalKeys?.length) this.store.transaction(() => this.store.routerSignals.record(signalKeys, threadId, tail.id, 'queued', thread.cwd));
+        const routerSignalKeys = [...new Set([...(tail.routerSignalKeys ?? []), ...(signalKeys ?? [])])];
+        this.setQueue(threadId, [...queue.slice(0, -1), { ...tail, ...(routerSignalKeys.length ? { routerSignalKeys } : {}), ...shape, displayText, text: merged.body + merged.context, references: ids, coalesce: merged, fromUser: merged.parts.some(part => part.kind === 'person') }]);
         return { queued: true, id: tail.id };
       }
       if (queue.length >= MAX_QUEUED) throw new HttpError(409, `at most ${MAX_QUEUED} messages can wait in a thread`);
       this.attachments.check(rawImages); // a bad image is refused now, not when its turn comes
       const queued: QueuedTurn = { ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: randomUUID(), text: reference.displayText, displayText: referenceDisplay(input.displayText ?? reference.displayText, reference.references), channel: input.channel, ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}) };
+      if (signalKeys?.length) {
+        this.store.transaction(() => this.store.routerSignals.record(signalKeys, threadId, queued.id, 'queued', thread.cwd));
+        queued.routerSignalKeys = signalKeys;
+      }
       this.queues.set(threadId, [...queue, queued]);
       this.emitThreadEvent(threadId, null, 'thread.updated', {});
       return { queued: true, id: queued.id };
@@ -3058,6 +3061,10 @@ export class ThreadManager {
     const restoreSeat = input.handoverFrom ? this.coordination?.handoverCheckpoint(input.handoverFrom) : undefined;
     try {
       this.store.transaction(() => {
+        if (input[routerSignalKeys]?.length) {
+          this.lark.checkRouterAdmission(threadId, input[routerSignalKeys]);
+          this.store.routerSignals.record(input[routerSignalKeys], threadId, turnId, 'started', thread.cwd);
+        }
         delivery?.claim();
         this.references.grant(threadId, reference.references);
         personalControl?.authorize?.();
@@ -3080,6 +3087,7 @@ export class ThreadManager {
         this.emitThreadEvent(threadId, turnId, 'turn.started', {
           text: promptText,
           ...(input.channel ? { channel: input.channel } : {}),
+          ...(input[routerSignalKeys]?.length ? { routerSignalRefs: input[routerSignalKeys].map(routerSourceRef) } : {}),
           ...(input.displayText !== undefined ? { hiddenPrompt: true } : {}),
           ...(bare ? { background: true } : {}),
           ...(input.voiceSummary ? { voiceSummary: input.voiceSummary } : {}),
@@ -3235,6 +3243,7 @@ export class ThreadManager {
    * messages, references, linked todos, and (for collaboration leads/members) the collaboration seat.
    */
   async executeAutoFork(id: string, target: HandoverTarget, failedTurnId?: string): Promise<ThreadView> {
+    const routerBasis = this.personal.router.handoverBasis(id);
     this.quotaResume.drop(id);
     await this.stopBackgroundTurn(id);
     const teamMeta = this.coordination?.metadata(id);
@@ -3256,8 +3265,15 @@ export class ThreadManager {
     if (isTeamLead) this.store.reparentForkGroup(id, fork.id);
     this.autoHandover.inherit(id, fork.id);
     const queue = this.queues.get(id) ?? [];
+    if (queue.length) this.attachments.copyThread(id, fork.id);
+    if (routerBasis) {
+      this.store.transaction(() => {
+        if (this.personal.router.handoverBasis(id) !== routerBasis || fork.cwd !== this.personal.directory()) return;
+        for (const item of queue) if (item.routerSignalKeys) this.store.routerSignals.move(item.routerSignalKeys, id, fork.id, item.id);
+        this.personal.router.adopt(fork.id, routerBasis);
+      });
+    }
     if (queue.length) {
-      this.attachments.copyThread(id, fork.id);
       this.setQueue(id, []);
       this.setQueue(fork.id, [...(this.queues.get(fork.id) ?? []), ...queue]);
       this.startNextQueued(fork.id);
@@ -3272,6 +3288,7 @@ export class ThreadManager {
     const taken = queue.find((q) => q.id === queuedId);
     if (!taken) throw new HttpError(404, 'no such waiting message');
     const videos = this.attachments.videos(threadId, taken.videos);
+    this.withdrawRouterSignals(threadId, [taken]);
     this.setQueue(threadId, queue.filter((q) => q.id !== queuedId));
     this.startNextQueued(threadId);
     return { text: taken.displayText ?? taken.text, images: taken.images, ...(videos.length ? { videos } : {}), ...(taken.mentions ? { mentions: taken.mentions } : {}) };
@@ -3292,6 +3309,17 @@ export class ThreadManager {
     else this.startNextQueued(threadId);
   }
 
+  queuedRouterSignal(threadId: string, key: string): boolean {
+    return this.queues.get(threadId)?.some(item => !item.error && item.routerSignalKeys?.includes(key)) ?? false;
+  }
+
+  private withdrawRouterSignals(threadId: string, items: QueuedTurn[]): void {
+    for (const item of items) {
+      const keys = item.routerSignalKeys;
+      if (keys?.length) this.store.transaction(() => this.store.routerSignals.withdraw(keys, threadId, this.getThread(threadId).cwd, item.id));
+    }
+  }
+
   private setQueue(threadId: string, queue: QueuedTurn[]): void {
     if (queue.length) this.queues.set(threadId, queue);
     else this.queues.delete(threadId);
@@ -3300,7 +3328,7 @@ export class ThreadManager {
 
   /** Sends the next waiting message, if there is one. Called whenever a turn has finished. */
   private startNextQueued(threadId: string): void {
-    if (this.autoHandover.queuePaused(threadId) || this.running.has(threadId) || this.startingTurns.has(threadId) || this.dispatchingQueues.has(threadId)) return;
+    if (this.closing || this.autoHandover.queuePaused(threadId) || this.running.has(threadId) || this.startingTurns.has(threadId) || this.dispatchingQueues.has(threadId)) return;
     const queue = this.queues.get(threadId);
     const next = queue?.find(q => !q.error);
     if (!queue || !next) return;
@@ -3308,9 +3336,11 @@ export class ThreadManager {
     this.dispatchingQueues.add(threadId);
     if (rest.length) this.queues.set(threadId, rest);
     else this.queues.delete(threadId);
-    const input = { workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser };
+    const input = { [routerSignalKeys]: next.routerSignalKeys, workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser };
     if (next.references !== undefined) this.queuedReferenceInputs.set(input, next.references);
     this.startTurn(threadId, input, undefined, true, undefined, undefined, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
+      // The source archive retries the unclaimed remainder of a channel-only batch.
+      if (err instanceof RouterSignalConflict && next.coalesce?.parts.every(part => part.kind === 'lark')) return;
       // The thread was archived or deleted in the meantime, or the message is no longer acceptable.
       console.error(`could not send a queued message: ${err instanceof Error ? err.message : err}`);
       if (this.store.getThread(threadId)) this.setQueue(threadId, [
@@ -3338,7 +3368,11 @@ export class ThreadManager {
     opts.authorize?.();
     const mentions = opts.keepQueue ? [] : (this.queues.get(threadId) ?? []).flatMap(q => q.mentions ?? []);
     const dropped = opts.keepQueue ? [] : (this.queues.get(threadId) ?? []).map((q) => q.displayText ?? q.text).filter(Boolean);
-    if (!opts.keepQueue && this.queues.has(threadId)) this.setQueue(threadId, []);
+    if (!opts.keepQueue) {
+      const keys = this.store.routerSignals.waiting(threadId);
+      if (keys.length) this.store.transaction(() => this.store.routerSignals.withdraw(keys, threadId, this.getThread(threadId).cwd));
+      if (this.queues.has(threadId)) this.setQueue(threadId, []);
+    }
     await this.stopTurn(threadId);
     return { dropped, ...(mentions.length ? { mentions } : {}) };
   }
@@ -3381,6 +3415,7 @@ export class ThreadManager {
 
   /** Closes live agent processes. Threads and events stay in the store. */
   async shutdown(): Promise<void> {
+    this.closing = true;
     await this.personal.explore.dispose();
     await this.lark.dispose();
     this.autoHandover.close();
@@ -3389,7 +3424,7 @@ export class ThreadManager {
     this.coordination?.suspendAll();
     // The file mirror must finish its queued writes before callers remove the data directory.
     await this.personal.flushMirror().catch(() => undefined);
-    for (const threadId of [...this.running.keys()]) await this.cancelTurn(threadId).catch(() => undefined);
+    for (const threadId of [...this.running.keys()]) await this.cancelTurn(threadId, { keepQueue: true }).catch(() => undefined);
     const deadline = Date.now() + 3000;
     while (this.running.size > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
     await Promise.allSettled([...this.settlingHandovers]);
@@ -3696,6 +3731,7 @@ export class ThreadManager {
       if (existing.setWorkMode) await existing.setWorkMode(thread.workMode ?? 'execute');
       return existing;
     }
+    const goal = adapter.id === 'codex' ? this.loopx?.binding(thread.id) : undefined;
     const session = await adapter.start({
       borrowedTool: this.borrowing?.toolForThread(thread.id),
       coordinationEnv: this.backgroundThreads.has(thread.id) ? {} : { ...this.coordination?.environment(thread.id), ...this.borrowing?.environment(thread.id), ...this.personal.environment(thread.id) },
@@ -3706,7 +3742,8 @@ export class ThreadManager {
         this.store.updateThread(thread.id, { agentSessionId: id });
         this.emitThreadEvent(thread.id, null, 'thread.updated', {});
       },
-      permissionMode: this.sessionPermission(thread, adapter),
+      permissionMode: (goal ? `loopx_${goal.permission}` : thread.permissionMode) as PermissionMode,
+      ...(goal ? { newSessionTitle: thread.title } : {}),
       speed: thread.speed,
       workMode: thread.workMode ?? 'execute',
       onGoal: (goal) => this.applyGoal(thread.id, goal),

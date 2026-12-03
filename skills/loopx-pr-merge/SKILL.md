@@ -36,8 +36,10 @@ authorized: a diff read, green CI, or pull-request metadata is not a substitute.
    waiting or authorized admin bypass. Working-tree changes cannot satisfy it.
 4. Record the readiness result immediately before merge: run `loopx --format
    json pr-review --repo OWNER/REPO --check-merge-readiness NUMBER@HEAD_OID`.
-   `ready=true` permits the normal merge path. With explicit maintainer
-   authorization, admin bypass may override a readiness or GitHub policy hold.
+   Normal merge requires `ready=true` and `admin_bypass_required=false`.
+   If the packet requires bypass, resolve the repository hold for a normal
+   merge. With explicit maintainer authorization, admin bypass may override
+   a readiness or GitHub policy hold.
    The bypass does not replace valid exact-head review,
    required validation, complete review threads without unresolved findings, an
    open unchanged mergeable head, or the separately granted merge authority.
@@ -112,11 +114,10 @@ when all these conditions hold:
 - the diff is easy to review and required checks/focused smokes passed;
 - its exact head has the published review, and
   `uv run --extra test loopx pr-review --check-merge-readiness NUMBER@HEAD_OID`
-  returned `ready=true` for that unchanged head (always pass `--registry` and
-  `--goal-id GOAL` for already Goal-managed work so `wait_for_ci=false` is
-  honored without waiting on remote CI; `ready=true` clears CI waiting only and
-  never turns ordinary/low-risk PRs into automatic self-merges without
-  owner/maintainer authorization; standalone delivery requires no Goal);
+  returned `ready=true` and `admin_bypass_required=false` for that unchanged
+  head. For Goal-managed work, pass `--registry` and `--goal-id GOAL` so
+  `wait_for_ci=false` is honored without waiting on remote CI. Standalone
+  delivery requires no Goal. Owner or maintainer authorization remains required.
 - no private state, raw benchmark evidence, credentials, local paths or
   generated logs are included;
 - no runtime behavior, benchmark adapter, permission, destructive Git or public
