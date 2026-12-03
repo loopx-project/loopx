@@ -22,6 +22,8 @@ from loopx.control_plane.quota.execution_preparation import (
     apply_selected_todo_execution_preparation,
     guard_first_writeback_execution,
     prepared_lease_receipt_fields,
+    project_selected_todo_execution_preparation,
+    read_active_task_lease_epoch,
 )
 
 
@@ -1896,3 +1898,57 @@ def test_inconclusive_claim_reply_remains_recoverable(tmp_path, case):
     with pytest.raises(RuntimeError):
         _run_json(["todo", "claim"], registry_path=tmp_path / "registry.json", runtime_root=None,
             cwd=tmp_path, timeout=1, runner=lambda *args, **kwargs: reply, claim_identity=identity)
+
+
+def test_execution_preparation_chains_share_one_effect_runtime_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.quota import execution_preparation
+
+    current = {**_lease(), "idempotency_key": f"{AGENT}-execution", "version": 3, "lease_epoch": 1}
+    make_settlement, run_guard = _writeback_guard_fixture(
+        tmp_path, monkeypatch, todo_status="open", leases=[current],
+    )
+    runtime = tmp_path / "runtime"
+
+    fingerprints: list[str] = []
+    rpc_methods: list[str] = []
+    orig_fp = effect_runtime._runtime_fingerprint
+    orig_rpc = execution_preparation.effect_runtime_result
+
+    def spy_fp() -> str:
+        value = orig_fp()
+        fingerprints.append(value)
+        return value
+
+    def spy_rpc(method: str, *args: object, **kwargs: object) -> object:
+        rpc_methods.append(method)
+        return orig_rpc(method, *args, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fp)
+    monkeypatch.setattr(execution_preparation, "effect_runtime_result", spy_rpc)
+
+    projected = project_selected_todo_execution_preparation(
+        runtime_root=runtime, goal_id=GOAL, selected_todo=_todo(), agent_id=AGENT,
+    )
+    assert projected is not None and projected["state"] == "ready"
+    assert len(fingerprints) == 1
+    assert len(rpc_methods) >= 2
+
+    actual_proof = projected["lease_proof"]
+    prepared = prepared_lease_receipt_fields(actual_proof, lease_epoch=1)
+    settlement = make_settlement(prepared_lease=prepared, prepared_lease_required=True)
+    before_epoch_rpcs = len(rpc_methods)
+    epoch = read_active_task_lease_epoch(
+        runtime_root=runtime, goal_id=GOAL, todo_id=TODO, agent_id=AGENT,
+        requested_proof=actual_proof,
+    )
+    assert epoch == 1
+    assert len(fingerprints) == 2
+    assert len(rpc_methods) - before_epoch_rpcs >= 2
+
+    before_guard_rpcs = len(rpc_methods)
+    assert run_guard(requested_proof=actual_proof, settlement=settlement) is True
+    assert len(fingerprints) == 3
+    assert len(rpc_methods) - before_guard_rpcs >= 2
