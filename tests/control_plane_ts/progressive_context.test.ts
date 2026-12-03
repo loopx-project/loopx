@@ -929,6 +929,35 @@ test("progressiveContextPlan handles agent_review basis_digest, defers large man
     "/interaction_contract/agent_channel/work_context/sources/0/content/unfinished_delegations/incoming_count",
   ));
 
+  // The native opening is selected from the projected view, after the rows moved.
+  const agendaPath = "/interaction_contract/agent_channel/work_context/sources/0/content/unfinished_delegations";
+  const attention = {count: 1, omitted_count: 0, items: [{
+    step: "consume_peer_result", request_id: "returned", unconsumed_return_count: 1, returns: [{consumed: false}],
+  }]};
+  const {items: _items, ...summary} = managerSource.content.unfinished_delegations;
+  const compact = {...summary, supporting_material_pointer: agendaPath, return_attention: attention};
+  const source = {path: "complete.json", sha256: "pinned-source"};
+  const details = {...source, instruction: "Read the pinned source before dependent work.",
+    unread_context_index: {source, pointers: [agendaPath + "/items"], coverage_confirmed: false, read_before_dependent_work: true}};
+  function opening(agenda: Record<string, unknown>, contextDetails = details) {
+    const channel = payload.interaction_contract.agent_channel;
+    return initialContextReadPointers({...payload, context_details: contextDetails, interaction_contract: {
+      ...payload.interaction_contract, agent_channel: {...channel, work_context: {sources: [
+        {...managerSource, content: {...managerSource.content, unfinished_delegations: agenda}}, exploreSource,
+      ]}},
+    }}, ["ok", "goal_id"]);
+  }
+  const first = opening(compact);
+  const cue = first.indexOf(agendaPath + "/return_attention");
+  assert.ok(cue >= 0 && cue < first.indexOf(agendaPath + "/incoming_count"));
+  assert.ok(first.includes("/interaction_contract/agent_channel/required_reads") && !first.includes(agendaPath));
+  for (const changed of [
+    {...compact, supporting_material_pointer: agendaPath + "/other"},
+    {...compact, incoming_count: -1}, {...compact, future_gate: true},
+    {...compact, return_attention: {...attention, future_gate: true}},
+  ]) assert.ok(opening(changed).includes(agendaPath));
+  assert.ok(opening(compact, {...details, sha256: "other-source"}).includes(agendaPath));
+
   // When selected_todo explicitly requires explore, keep Explore graph history & templates inline.
   const exploreTurn = structuredClone(payload);
   exploreTurn.selected_todo = {todo_id: "todo-active", required_capabilities: ["explore"]};

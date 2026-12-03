@@ -12,6 +12,34 @@ from tests.control_plane.test_turn_host_decision_capture import (
 )
 
 
+@pytest.mark.parametrize("host", ["dsh", "codex-cli"])
+def test_managed_session_keeps_selected_transport_across_resume_and_restore(tmp_path, host):
+    lineage = {"goal_id": "fixture", "agent_id": "operator", "todo_id": "task"}
+
+    def select(action, transport, *, fresh=False):
+        session = {"action": action}
+        if fresh:
+            session["context_policy"] = {"mode": "fresh"}
+        return codex_sessions.select_managed_operation_session(
+            tmp_path, request={"session": session}, lineage=lineage, host=host,
+            transport=transport, profile_digest="a" * 64, model="model", reasoning_effort="high",
+        )
+
+    select("start_new", "transport-a").store("first")
+    original = select("resume", "transport-a").binding
+    assert original["session_id"] == "first"
+    with pytest.raises(ValueError, match="operation profile changed"):
+        select("resume", "transport-b")
+
+    select("start_new", "transport-b", fresh=True).store("second")
+    replacement = select("resume", "transport-b").binding
+    assert codex_sessions.restore_codex_cli_session_if_current(
+        tmp_path, lineage=lineage, host=host, restored_document=original,
+        expected_current_document=replacement,
+    )
+    assert select("resume", "transport-a").binding == original
+
+
 @pytest.mark.parametrize("host", ["codex-cli", "dsh"])
 @pytest.mark.parametrize("scope", ["todo", "agent"])
 def test_source_only_lookup_reuses_the_original_native_session(
@@ -65,6 +93,26 @@ def test_source_only_lookup_refuses_bad_source_without_a_legacy_fallback(
     # The existing historical API and its exact session namespace still work.
     assert codex_sessions.codex_cli_session_binding(runtime,
         request["turn_envelope"])["todo_id"] == lineage["todo_id"]
+
+
+def test_legacy_ordinary_dsh_lookup_preserves_the_selected_file(complete_host_request, tmp_path):
+    from loopx.hosts.capabilities import DEFAULT_NATIVE_SESSION_FILE
+    from loopx.hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
+
+    request, contract = complete_host_request
+    lineage = turn_host_lineage(request)
+    codex_sessions._store_codex_cli_session(
+        tmp_path, lineage=lineage, host="dsh", session_id="ordinary-session",
+        session_profile_digest="a" * 64, session_file=DSH_SDK_SESSION_FILE,
+    )
+    lookup = codex_sessions.codex_cli_session_binding
+    expected = {"schema_version": "loopx_turn_session_binding_v0", **lineage}
+    assert lookup(tmp_path, work_contract=contract, host="dsh", ordinary_dsh=True) == expected
+    assert lookup(tmp_path, work_contract=contract, host="dsh", session_file=DSH_SDK_SESSION_FILE) == expected
+    assert lookup(tmp_path, work_contract=contract, host="dsh") is None
+    with pytest.raises(ValueError, match="conflicts with the selected native session file"):
+        lookup(tmp_path, work_contract=contract, host="dsh", ordinary_dsh=True,
+               session_file=DEFAULT_NATIVE_SESSION_FILE)
 
 
 @pytest.mark.parametrize("adapter", [None, {}, False, "wrong-goal"])
@@ -397,3 +445,39 @@ def test_historical_retry_callback_keeps_its_recorded_envelope(complete_host_req
     assert error is None and check["outcome"] == "passed"
     assert observed == [legacy["turn_envelope"]]
     assert recovered["session"]["action"] == "resume" and legacy == before
+
+
+def test_dsh_initialization_compares_the_binding_used_for_resume(
+    complete_host_request, tmp_path, monkeypatch,
+):
+    request, _ = complete_host_request
+    lineage = turn_host_lineage(request)
+    runtime = tmp_path / "sessions"
+    profile = "a" * 64
+
+    def write(session_id):
+        codex_sessions._store_codex_cli_session(
+            runtime, lineage=lineage, host="dsh", session_id=session_id,
+            operation_profile_digest=profile, operation_model="model",
+            operation_reasoning_effort="high",
+        )
+
+    write("selected")
+    read = codex_sessions._read_codex_cli_session_document
+
+    def read_then_replace(*args, **kwargs):
+        document = read(*args, **kwargs)
+        monkeypatch.setattr(codex_sessions, "_read_codex_cli_session_document", read)
+        write("replacement")
+        return document
+
+    monkeypatch.setattr(codex_sessions, "_read_codex_cli_session_document", read_then_replace)
+    selected = codex_sessions.select_managed_operation_session(
+        runtime, request={"session": {"action": "resume"}}, lineage=lineage, host="dsh",
+        transport="dsh-native-operation-tools-v0", profile_digest=profile,
+        model="model", reasoning_effort="high",
+    )
+    assert selected.binding["session_id"] == "selected"
+    with pytest.raises(ValueError, match="DSH binding changed during SDK initialization"):
+        selected.store("initialized")
+    assert read(runtime, lineage=lineage)["session_id"] == "replacement"

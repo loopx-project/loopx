@@ -13,6 +13,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -115,9 +116,23 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
     thread.start()
     monkeypatch.setenv("DEEPSEEK_API_KEY", "loopback-fixture-placeholder")
     monkeypatch.setenv("DEEPSEEK_BASE_URL", f"http://127.0.0.1:{server.server_port}/anthropic")
+    module_marker = root / "operation-module-loaded"
+    patch_marker = root / "cordis-patch-loaded"
+    selected_module = root / "selected-operation.mjs"
+    selected_module.write_text(
+        "import { writeFileSync } from 'node:fs';\n"
+        f"import * as native from {json.dumps(Path(module).resolve().as_uri())};\n"
+        "export const name = native.name;\n"
+        "export function apply(...args) {\n"
+        f"  writeFileSync({json.dumps(str(module_marker))}, 'loaded');\n"
+        "  return native.apply(...args);\n"
+        "}\n"
+    )
     patch_module = root / "restrict.mjs"
     patch_module.write_text(
+        "import { writeFileSync } from 'node:fs';\n"
         "export const name='fixture-operation-only';\nexport function apply(ctx){"
+        f"writeFileSync({json.dumps(str(patch_marker))}, 'loaded');\n"
         "ctx.on('agent/created',({agent})=>{agent.ctx.tools.presentAs('native');"
         "agent.ctx.tools.restrict({allow:['loopx_operation']})})}\n"
     )
@@ -126,7 +141,7 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
     config = json.loads(runner.config.read_text())
     binding = config["bindings"][0]
     binding["timeout_seconds"] = 120
-    binding["host_args"] = ["--host", "dsh", "--dsh-operation-module", module,
+    binding["host_args"] = ["--host", "dsh", "--dsh-operation-module", str(selected_module),
         "--dsh-runtime-bin", runtime, "--dsh-home", str(root / "sdk-home"),
         "--dsh-cordis", str(patch), "--dsh-provider", "deepseek-official",
         "--dsh-model", "fixture-model", "--dsh-reasoning-effort", "high", "--dsh-max-tokens", "1024"]
@@ -158,6 +173,9 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
         result = json.loads(first.stdout)
         assert first.returncode == 0 and result["ok"] and result["status"] == "stopped", (result, errors)
         assert len(steps) == 4 and not errors, (steps, errors)
+        for marker in (module_marker, patch_marker):
+            assert marker.is_file(), f"initial Turn did not load {marker.name}"
+            marker.unlink()
         session = load_codex_cli_session(runner.root, lineage=lineage, host="dsh")
         proposal = operation()
         assert proposal["operation"].get("agent_handoff") is None
@@ -228,6 +246,8 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
             completion = wait(runner, receipt["operation_id"])
         stored = store.load(proposal["proposal_id"])
         resumed = load_codex_cli_session(runner.root, lineage=lineage, host="dsh")
+        for marker in (module_marker, patch_marker):
+            assert marker.is_file(), f"confirmed wake did not reload {marker.name}"
         assert resumed["session_id"] == session["session_id"]
         assert resumed["operation_profile_digest"] == session["operation_profile_digest"]
         assert len(steps) == 9 and not errors, (completion, steps, errors)

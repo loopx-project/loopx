@@ -562,6 +562,7 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     run = [*prefix, "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
         "--host", "codex-cli", "--codex-bin", str(executable), "--project", str(project),
+        "--codex-model", "fixture-model",
         "--validation-command-json", json.dumps([sys.executable, "-c",
             "from pathlib import Path; assert Path('validated-artifact').read_text() == 'independent marker'"]),
         "--no-global-sync", "--execute"]
@@ -581,6 +582,9 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     linked_code, linked_inspection = _invoke_turn([*linked, *inspect])
     assert direct_code == linked_code == 0 and direct_inspection == linked_inspection
     assert linked_inspection["journal_status"] == "failed"
+    assert linked_inspection["host_attempt_usage"] == {
+        "recorded_attempts": 1, "unobserved_attempts": 1, "measurements": [],
+    }
 
     managed = [*linked, "turn", "managed-step", "--goal-id", "loopx-turn-fixture",
         "--agent-id", "codex-fixture", "--host", "codex-cli", "--turn-key", turn_key]
@@ -596,6 +600,10 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     assert len(invocations.read_text().splitlines()) == 1
 
     monkeypatch.setenv("FAKE_CODEX_FAIL", "0")
+    monkeypatch.setenv("FAKE_CODEX_TURN_EVENTS", json.dumps([
+        {"type": "turn.started"},
+        {"type": "turn.completed", "usage": {"input_tokens": 150, "cached_input_tokens": 12, "output_tokens": 9}},
+    ]))
     original_spend = turn_run_once.spend_quota_slot
     lost = []
 
@@ -617,6 +625,11 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     assert code == 0 and committed["status"] == "committed", json.dumps(committed)
     saved = load_turn_journal(path)
     assert saved["turn_key"] == turn_key and saved["host_attempt_count"] == 2
+    assert "resume" in json.loads(invocations.read_text().splitlines()[-1])
+    code, inspection = _invoke_turn([*linked, *inspect])
+    assert code == 0 and inspection["host_attempt_usage"] == {
+        "recorded_attempts": 2, "unobserved_attempts": 2, "measurements": [],
+    }
     assert [receipt["step_kind"] for receipt in saved["settlement_result"]["receipts"]] == [
         "validation", "durable_writeback", "quota_spend"]
     identity = saved["receipt"]["settlement_effect_id"]

@@ -1,10 +1,57 @@
 """Native read-only handle semantics, independent of activity classification."""
 
+import hashlib
+import json
 import os
 
 import pytest
 
-from loopx.hosts.codex_rollout_file import open_rollout
+from loopx.hosts.codex_rollout_file import open_rollout, read_completed_exec_turn_message
+
+
+@pytest.mark.parametrize("case", [
+    "complete", "wrong_session", "wrong_workspace", "wrong_input", "wrong_end", "nested",
+    "aborted", "unfinished", "later_turn", "duplicate_delivery", "error",
+])
+def test_completed_exec_result_requires_latest_exact_delivery(tmp_path, case):
+    def record(kind, **payload):
+        return {"type": kind, "payload": payload}
+
+    session = record("session_meta", id="original", cwd="/work", source="exec")
+    started = record("event_msg", type="task_started", turn_id="native-1", root_turn_id="native-1",
+        turn_attribution={"turn_id": "native-1", "root_turn_id": "native-1", "turn_trigger": "exec"})
+    delivery = record("response_item", type="message", role="user",
+        content=[{"type": "input_text", "text": "exact continuation"}])
+    ended = record("event_msg", type="task_complete", turn_id="native-1", root_turn_id="native-1",
+        last_agent_message="original result")
+    records = [session, started, delivery, ended]
+    if case == "wrong_session":
+        session["payload"]["id"] = "another"
+    elif case == "wrong_workspace":
+        session["payload"]["cwd"] = "/somewhere-else"
+    elif case == "wrong_input":
+        delivery["payload"]["content"][0]["text"] = "a different continuation"
+    elif case == "wrong_end":
+        ended["payload"]["turn_id"] = "native-2"
+    elif case == "nested":
+        started["payload"]["turn_attribution"]["parent_turn_id"] = "parent"
+    elif case == "aborted":
+        ended["payload"]["type"] = "turn_aborted"
+    elif case == "unfinished":
+        records.pop()
+    elif case == "later_turn":
+        records.append(record("event_msg", type="task_started", turn_id="native-2", root_turn_id="native-2"))
+    elif case == "duplicate_delivery":
+        records.insert(3, delivery)
+    elif case == "error":
+        ended["payload"]["error"] = {"message": "native failure"}
+    path = tmp_path / "rollout.jsonl"
+    original = "".join(json.dumps(row) + "\n" for row in records)
+    path.write_text(original, encoding="utf-8")
+    message = read_completed_exec_turn_message(path, session_id="original", workspace="/work",
+        input_sha256=hashlib.sha256(b"exact continuation").hexdigest())
+    assert message == ("original result" if case == "complete" else None)
+    assert path.read_text(encoding="utf-8") == original
 
 
 def test_reader_is_binary_read_only_and_not_inherited(tmp_path):

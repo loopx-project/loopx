@@ -157,6 +157,14 @@ def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_go
                 return json.loads(content)
             offset, command = page["next_offset"], page["next_command"]
 
+    # The shell output limit also applies to stateless reads. Disabling Delta
+    # must not require a conversation cursor or admit a work Turn.
+    stateless = invoke("quota", "should-run", *route, "--context-delivery", "auto", "--delta-delivery", "off")
+    stateless_current = read(stateless["recovery"]["command"])
+    assert stateless_current["goal_id"] == "goal-acceptance"
+    assert "heartbeat_receipt" not in stateless_current
+    assert "baseline_reference" not in stateless
+
     bootstrap = invoke("bootstrap-command-pack", "--project", str(project),
         "--host-surface", "antigravity-app", "--goal-id", "goal-acceptance",
         "--agent-id", "agent-a", global_args=["--format", "json"])

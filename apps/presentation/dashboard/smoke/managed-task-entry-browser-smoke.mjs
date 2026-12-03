@@ -82,6 +82,31 @@ try {
     assert.deepEqual(p.writes, []); await p.finish();
   }
   {
+    const completedTurn = native("completed-original", "completed");
+    completedTurn.loopx_request.actor.goal_instance_id = session.goal_instance_id;
+    const receipt = {schema_version: "loopx_turn_execution_v0", dry_run: false, status: "committed",
+      validation_stage: "task_postcondition", quota_slot_spend_count: 1,
+      receipt: {ok: true, lineage: {goal_id: session.goal_id, agent_id: session.managed_agent_id, todo_id: ready.todo_id}},
+      validation: {schema_version: "loopx_turn_task_validation_v0", status: "passed", ok: true, summary: "Checks passed"}};
+    completedTurn.response = {native_loopx: receipt};
+    const p = await probe({task: {...ready, canonical_done: true, completion_turn: completedTurn}});
+    const check = p.section.getByText("Latest independent check passed", {exact: false});
+    await check.waitFor();
+    assert.match(await check.textContent(), /1 quota slot used for this completion/);
+    await p.page.reload();
+    await check.waitFor();
+    assert.match(await check.textContent(), /1 quota slot used for this completion/);
+    for (const changed of [{quota_slot_spend_count: undefined}, {quota_slot_spend_count: "1"}, {status: "stopped"}]) {
+      completedTurn.response.native_loopx = {...receipt, ...changed};
+      await p.page.reload();
+      await check.waitFor();
+      assert.doesNotMatch(await check.textContent(), /quota slot/,
+        "An unavailable debit preserves the independent check without inventing an amount");
+    }
+    assert.deepEqual(p.writes, []);
+    await p.finish();
+  }
+  {
     const p = await probe(); await p.button.waitFor();
     assert.equal(await p.button.isDisabled(), false, "A ready definition permits repair despite a failed baseline");
     await p.page.clock.fastForward(16000); await p.page.clock.runFor(30);
