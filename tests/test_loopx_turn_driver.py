@@ -1930,12 +1930,18 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch)
     }
     created = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
     assert created is not None and created.store_created is not None
-    created.store_created()
+    created.store_created("native-assigned-session")
 
     assert session_action() == "resume"
     request["session"]["action"] = "resume"
     restored = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
-    assert restored is not None and restored.resume_existing
+    assert restored is not None and restored.session_id == "native-assigned-session"
+    assert restored.confirm_resume is not None
+    restored.confirm_resume()
+    ordinary_path = _session_path(runtime, lineage, ordinary_dsh=True)
+    ordinary_path.unlink()
+    with pytest.raises(turn_dsh_host.BuiltInHostError, match="dsh_session_binding_changed"):
+        restored.confirm_resume()
     assert session_action("--iteration-context", "fresh") == "start_new"
     assert operation_path.read_bytes() == original_operation
     assert load_codex_cli_session(runtime, lineage=lineage, host="dsh")["session_id"] == "operation-session"
