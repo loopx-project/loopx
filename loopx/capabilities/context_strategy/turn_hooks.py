@@ -28,7 +28,6 @@ from ...control_plane.quota.turn_envelope import (
 from ...control_plane.runtime.document_io import atomic_write_private_json
 from ...paths import validate_goal_id_path_segment
 from ...control_plane.turn_driver.codex_sessions import (
-    DEFAULT_NATIVE_SESSION_FILE,
     _read_codex_cli_session_document,
     _session_path,
     restore_codex_cli_session_if_current,
@@ -42,7 +41,7 @@ from ...control_plane.turn_driver.epoch_prefetch import (
 from ...control_plane.turn_driver.post_settlement import PostSettlementHookRegistration
 from ...control_plane.turn_driver.quiet_turn_store import init_turn_prefetch_sqlite_db
 from ...file_lock import exclusive_file_lock
-from ...hosts.capabilities import DEFAULT_HOST_CAPABILITIES_REGISTRY
+from ...hosts.capabilities import DEFAULT_HOST_CAPABILITIES_REGISTRY, builtin_native_session_file
 
 CONTEXT_STRATEGY_MODES = ("off", "auto")
 CONTEXT_STRATEGY_CAPABILITY_ID = "context-strategy"
@@ -53,14 +52,6 @@ HOST_CONTEXT_STRATEGY_PROPOSAL_JSON_MAX_CHARS = 2_400
 _DEFAULT_PREFETCH_TIMEOUT_MS = 5_000
 _DEFAULT_PREFETCH_MAX_OUTPUT_BYTES = 16_384
 _MAX_ROLLOUT_INSPECT_BYTES = 8 * 1024 * 1024
-
-
-def _native_session_file(host_id: str):
-    if host_id == "dsh":
-        from ...hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
-
-        return DSH_SDK_SESSION_FILE
-    return DEFAULT_NATIVE_SESSION_FILE
 
 
 def _now_iso() -> str:
@@ -431,7 +422,7 @@ def verify_staged_handoff_provenance(
                     goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
                 ),
                 session_scope=session_scope,
-                session_file=_native_session_file(host_id),
+                session_file=builtin_native_session_file(host_id),
             )
         except Exception:  # noqa: BLE001
             return False, "native_session_read_failed"
@@ -569,7 +560,7 @@ def prepare_planned_iteration_context_for_strategy(
                     goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
                 )
                 ordinary_dsh = host == "dsh"
-                session_file = _native_session_file(host)
+                session_file = builtin_native_session_file(host)
                 sess_file = _session_path(
                     runtime_root, lineage, session_scope, session_file=session_file,
                 )
@@ -687,7 +678,7 @@ def restore_session_binding_on_unsettled_epoch_reset(
             lineage=lineage,
             session_scope=b_scope,
             host=host,
-            session_file=_native_session_file(host),
+            session_file=builtin_native_session_file(host),
             restored_document=doc,
             expected_current_document=expected_candidate,
         )
@@ -1056,7 +1047,7 @@ def evaluate_and_commit_turn_context_strategy(
                     runtime_root,
                     lineage=_session_lineage_for_backup(goal_id=goal_id, agent_id=agent_id, todo_id=todo_id),
                     session_scope=session_scope,
-                    session_file=_native_session_file(host_id),
+                    session_file=builtin_native_session_file(host_id),
                 )
                 if isinstance(doc, Mapping) and isinstance(doc.get("session_id"), str):
                     active_session_id = doc["session_id"]
