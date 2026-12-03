@@ -4,7 +4,6 @@ import {AsyncLocalStorage} from "node:async_hooks";
 import {lstatSync, statSync} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {DatabaseSync} from "node:sqlite";
-import {pathToFileURL} from "node:url";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
 import type {JsonObject} from "../effect_program.ts";
@@ -28,8 +27,10 @@ export async function withPeerMailbox<T>(root: string, writable: boolean, read: 
         present(folder) || present(join(root, "peer-mailbox-v1.initialized"))) throw err;
     return readers.run(null, read);
   }
-  const database = pathToFileURL(path);
-  database.searchParams.set("mode", writable ? "rw" : "ro");
+  // SQLite URI modes keep writable readers from creating a replacement file.
+  // Encode the exact path, including Windows extended-length prefixes.
+  const mode = writable ? "rw" : "ro";
+  const database = `file:${encodeURIComponent(path)}?mode=${mode}`;
   const db = new DatabaseSync(database, {readOnly: !writable});
   try {
     db.exec("PRAGMA busy_timeout=5000");
