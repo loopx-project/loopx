@@ -1434,9 +1434,10 @@ export class CodexAppServerAdapter implements AgentAdapter {
           ...toolConfig,
           ...(mode ? { sandbox: mode.sandbox, approvalPolicy: mode.approvalPolicy, approvalsReviewer: mode.approvalsReviewer } : {}),
         });
+        if (res?.thread?.id !== opts.resumeId) throw new Error('Codex did not confirm the original native session on resume');
+        threadId = opts.resumeId;
         nativeModel = res?.model;
         nativeEffort = res?.reasoningEffort;
-        threadId = String(res?.thread?.id ?? opts.resumeId);
       } else {
         const res = await peer.request('thread/start', {
           cwd: opts.cwd,
@@ -1448,6 +1449,14 @@ export class CodexAppServerAdapter implements AgentAdapter {
         nativeEffort = res?.reasoningEffort;
         threadId = String(res?.thread?.id ?? '');
         if (!threadId) throw new Error('Codex did not return a thread id');
+        if (opts.newSessionTitle) {
+          // A bare thread/start can return an id before its native rollout exists.
+          // Materialize it before the hub can save the binding or dispatch a prompt.
+          await peer.request('thread/name/set', { threadId, name: opts.newSessionTitle }).catch((error: unknown) => {
+            // Older providers can still start ordinary work without the naming RPC.
+            if (!(error instanceof RpcError && error.code === -32601)) throw error;
+          });
+        }
       }
 
       const session = new CodexSession(threadId, peer, opts.cwd, nativeModel, nativeEffort, this.name, computer, this.inlineImages);
