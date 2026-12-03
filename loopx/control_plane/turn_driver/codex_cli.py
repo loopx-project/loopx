@@ -21,6 +21,7 @@ from .subagent_execution_topology import (
 )
 from ...extensions.codex_native_child import native_child_observer
 from .codex_input_trace import capture_codex_input_source
+from .codex_resume_usage import CodexResumeUsageCapture, codex_usage_counts
 from .codex_sessions import (
     CODEX_CLI_SESSION_SCHEMA_VERSION as CODEX_CLI_SESSION_SCHEMA_VERSION,
     _discard_codex_cli_session,
@@ -1010,6 +1011,68 @@ def _run_codex_exec(
     return observation
 
 
+def _codex_exec_usage(event_usage: Any, model: str | None) -> dict[str, Any] | None:
+    """Select verified aggregate counters from the native terminal event."""
+    counters = codex_usage_counts(event_usage)
+    if counters is None or not isinstance(model, str) or not model.strip():
+        return None
+    # Codex emits zero defaults if it received no token usage notification.
+    if not (counters["input_tokens"] or counters["output_tokens"]):
+        return None
+    return {**counters, "model": model}
+
+
+class _CodexExecUsageObservation:
+    """Observe one completed Codex exec turn from its native evidence."""
+
+    def __init__(
+        self, model: str | None, record: Callable[[Mapping[str, Any]], None] | None, *,
+        session_id: str | None, project: Path,
+    ) -> None:
+        self.model = model
+        self.record = record
+        self.resumed = session_id is not None
+        self.source = (
+            CodexResumeUsageCapture.before_launch(project, session_id)
+            if session_id and model and record is not None
+            else None
+        )
+        self.starts = 0
+        self.completions = 0
+        self.valid = True
+        self.terminal_usage: dict[str, Any] | None = None
+
+    def observe(self, event: Any, session_count: int) -> None:
+        if self.record is None:
+            return
+        event_type = event.get("type") if isinstance(event, dict) else None
+        if event_type == "turn.started":
+            self.starts += 1
+            self.valid = self.valid and session_count == 1
+        elif event_type == "turn.completed":
+            self.completions += 1
+            if self.starts == self.completions == session_count == 1:
+                self.terminal_usage = _codex_exec_usage(event.get("usage"), self.model)
+        elif event_type == "turn.failed" or not isinstance(event_type, str):
+            self.valid = False
+
+    def invalid_line(self, text: str) -> None:
+        if text.strip():
+            self.valid = False
+
+    def finish(self, *, session_count: int, stream_complete: bool, prompt: str | None) -> None:
+        if (
+            self.record is not None and self.valid and stream_complete
+            and self.starts == self.completions == session_count == 1
+            and self.terminal_usage is not None
+        ):
+            usage = self.terminal_usage
+            if self.resumed:
+                usage = self.source.read_attempt(prompt, usage) if self.source is not None and prompt is not None else None
+            if usage is not None:
+                self.record(usage)
+
+
 def run_codex_cli_host(
     request: Mapping[str, Any],
     *,
@@ -1025,6 +1088,7 @@ def run_codex_cli_host(
     registry_path: Path | None = None,
     write_directory: Path | None = None,
     on_session_stored: Callable[[dict[str, Any]], None] | None = None,
+    on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
     finalize_request: HostRequestFinalizer | None = None,
 ) -> dict[str, Any]:
     assert_turn_host_request_version(request)
@@ -1179,12 +1243,16 @@ def run_codex_cli_host(
             ),
         )
         observed_session: list[str] = []
+        usage = _CodexExecUsageObservation(
+            model, on_usage_observed, session_id=session_id, project=project,
+        )
         failures = CodexFailureObservation()
 
         def observe_event(line: str) -> None:
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
+                usage.invalid_line(line)
                 return
             if isinstance(event, dict):
                 candidate = codex_cli_event_session_id(event)
@@ -1201,6 +1269,7 @@ def run_codex_cli_host(
                     else:
                         goal_admission.accept_result(record_child)
                 failures.observe_event(event)
+            usage.observe(event, len(observed_session))
 
         def observe_stderr(line: str) -> None:
             failures.observe_stderr(line)
@@ -1231,6 +1300,11 @@ def run_codex_cli_host(
             raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
         if session_id and any(candidate != session_id for candidate in observed_session):
             raise BuiltInHostError("codex_cli_resume_session_identity_changed")
+        usage.finish(
+            session_count=len(observed_session),
+            stream_complete=not (timed_out or output_observation_incomplete),
+            prompt=prepared_input,
+        )
         if timed_out:
             if observed_session:
                 store_session(observed_session[0])

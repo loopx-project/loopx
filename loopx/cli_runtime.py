@@ -48,6 +48,7 @@ _REGISTRY_OPTIONAL_COMMANDS = frozenset(
 		"sync-global",
 		"uninstall-project",
 		"version",
+		"lark-bridge",
 		"workbench",
 		"host-mode-plan",
 		"migrate-local-state",
