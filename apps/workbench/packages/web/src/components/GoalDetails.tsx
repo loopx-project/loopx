@@ -56,7 +56,7 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
   const bound = goalConversation(goalId, threads);
   return <div className="goal-details" data-goal-detail={goalId}>
     <GoalDetailSection label={t('loopx.tabOverview')} initiallyOpen={section === 'overview'}><GoalOverviewRead token={token} goalId={goalId} goal={goal} /></GoalDetailSection>
-    <GoalDetailSection label={t('loopx.tabTasks')} initiallyOpen={section === 'tasks'}><GoalTasks token={token} goalId={goalId} refreshKey={refreshKey} /></GoalDetailSection>
+    <GoalDetailSection label={t('loopx.tabTasks')} initiallyOpen={section === 'tasks'}><GoalTasks token={token} goalId={goalId} refreshKey={refreshKey} readOnly={!bound} /></GoalDetailSection>
     <GoalDetailSection label={t('loopx.tabFiles')} initiallyOpen={section === 'files'}><GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} /></GoalDetailSection>
     <GoalDetailSection label={t('loopx.accept.title')} initiallyOpen={section === 'acceptance'}>{goal ? <GoalAcceptance token={token} goal={goal} readOnly={!bound} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>}</GoalDetailSection>
   </div>;

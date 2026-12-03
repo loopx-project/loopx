@@ -1140,7 +1140,7 @@ effect ref 在推进 journal 前被拦截。Unknown 保留 prepared；确认 abs
 首次两 provider 结算由三次 RPC 变成五次（preflight，加每步返回值准入及
 持久化确认）；完整重放仍为一次。这是 Python 仍负责 IO 时明确接受的正确性成本，
 不是延迟优化；PR 证据需比较相同 base/head 工作负载。验证范围见
-[有界恢复 checkpoint](composable-state-machines-recovery-verification-v0.zh-CN.md#turn-结算资格范围)。
+[有界恢复 checkpoint](verify-tree-v0.zh-CN.md#turn-结算资格范围)。
 
 M7.4：只有在移除重复知识并切换真实生产 caller 时，才一次扩展一个 bounded 状态族。Todo、monitor、capability、scheduler 和 gate 状态机保留自己的 domain transition invariants。它们迁移后可以通过同一个 managed runtime 执行，但不能仅仅因为 packet 字段相似就移到一个通用状态协议后面。CLI 原生迁到 TypeScript 后，CLI-only 在进程内 import kernel；daemon 只在 App/多 client 共享 authority 时可选保留，而不是每个状态族一个必选 server。
 
@@ -1211,7 +1211,7 @@ transaction 与 settlement step。Agent／capability 推理提出领域结果，
 Adapter conformance 比较可观察 effect 顺序、短路点、receipt、权限拒绝与恢复，
 不能只比较返回值。Identity／associativity 适用于同一有序程序的重新分组，不允许
 重排或投机并行。维持既有不建设万能 executor 的决定，直到真实共享权威边界能
-证明需要。跨域序列采用[组合验证](composable-state-machines-recovery-verification-v0.zh-CN.md)，
+证明需要。跨域序列采用[组合验证](verify-tree-v0.zh-CN.md)，
 受保护外部效果采用[provider acceptance](provider-effect-acceptance-v0.zh-CN.md)；
 两者都不意味着跨系统 exactly-once。
 

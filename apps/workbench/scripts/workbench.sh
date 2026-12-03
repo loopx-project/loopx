@@ -77,7 +77,7 @@ detach(){
 # The LoopX core (Python chat server) the daemon proxies to. A Goal can only be created in a directory the
 # core has been given, one --scan-path each, the way the dashboard is started. Add projects with
 # LOOPX_GOAL_WORKSPACES=/path/a,/path/b and restart the core: scripts/workbench.sh core restart
-CORE_PORT="${LOOPX_CORE_PORT:-8792}"
+CORE_PORT="${LOOPX_CORE_PORT:-8767}"
 CORE_PIDF="$STATE/core.pid"
 core_alive(){ [ -f "$CORE_PIDF" ] && kill -0 "$(cat "$CORE_PIDF")" 2>/dev/null; }
 core_start(){
@@ -124,7 +124,7 @@ case "${1:-start}" in
       RAH_WEB_DIR RAH_TOKEN RAH_AGENTS_JSON RAH_HUB_URL RAH_HUB_TOKEN RAH_BIN_DIR \
       LIMI_SOCKET LIMI_KEY LIMI_TOOLS_KEY
     # LoopX Goal conversations: the core (Python chat server) is reached over HTTP, status is read through the CLI.
-    LOOCHAT_LOOPX_CORE_URL="${LOOCHAT_LOOPX_CORE_URL:-http://127.0.0.1:8792}" \
+    LOOCHAT_LOOPX_CORE_URL="${LOOCHAT_LOOPX_CORE_URL:-http://127.0.0.1:8767}" \
     LOOCHAT_LOOPX_CMD="${LOOCHAT_LOOPX_CMD:-python3 -m loopx.cli}" LOOCHAT_LOOPX_CWD="${LOOCHAT_LOOPX_CWD:-$REPO_ROOT}" \
     LOOCHAT_LOOPX_REGISTRY="${LOOCHAT_LOOPX_REGISTRY:-$HOME/.loopx/registry.global.json}" \
     LOOCHAT_ENV_FILE="$ENVF" LOOCHAT_HOST="${WORKBENCH_HOST:-127.0.0.1}" LOOCHAT_PORT="$PORT" LOOCHAT_PREVIEW_PORT=$((PORT+1)) \

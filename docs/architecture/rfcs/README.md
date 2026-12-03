@@ -140,15 +140,18 @@ Paired diffs do not certify translation accuracy.
     `execution_authority_granted=false`. M2 capture consistency and M3 controlled
     reactivation remain open; verification grants no activation or live-state mutation.
 
-- [Composable State Machines and Recovery Verification v0](composable-state-machines-recovery-verification-v0.md)
-  ([中文版](composable-state-machines-recovery-verification-v0.zh-CN.md))
+- [Verify Tree: Layered Verification for Semantic State Machines and System Evolution v0](verify-tree-v0.md)
+  ([中文版](verify-tree-v0.zh-CN.md))
   - **Delivery on `main`:** Bounded Turn/provider/File-journal recovery is
     implemented and exercised through the production Turn entrypoint with a
-    synthetic provider ledger; full M2 composition qualification remains open.
-  - **Current boundary:** Typed provider admission, exact retry and readback
-    retain prepared intent and prevent duplicate effects in that slice. Lease
-    transfer, stale-owner races, PostgreSQL authority, successor scheduling and
-    App/Lark delivery need separate qualification; no new runtime or state writer.
+    synthetic provider ledger; Steward exact-head review Lean proofs (`#9546`)
+    and Verify Tree architecture (`#9664`) are merged; full M2 composition and
+    live Verify Tree fold-gate cutover remain open.
+  - **Current boundary:** Organizes user outcomes, single-owner semantic state
+    constraints, replayable counterexamples and versioned evidence across types,
+    TLA+/TLC, Lean 4, production replay and behavior-first efficiency probes,
+    governing task improvement, tree evolution and subtractive refactoring
+    without adding a second runtime or state writer.
 
 - [Monorepo Distribution and Small-Kernel Runtime Composition v0](monorepo-distribution-split-v0.md)
   ([中文版](monorepo-distribution-split-v0.zh-CN.md))

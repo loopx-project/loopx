@@ -7,7 +7,7 @@
 - **Created:** 2026-10-08
 - **Last normative revision:** 2026-10-08
 - **Implementation baseline:** `82d1b837479dd5eb64b581bb0ca36d8c1ff1f0cc`
-- **Related contracts:** [Issue #5940](https://github.com/loopx-project/loopx/issues/5940), [Goal instance identity and orphan recovery](goal-instance-identity-and-orphan-recovery-v0.md), [shared authority](shared-goal-authority-state-provider-v0.md), [composable recovery verification](composable-state-machines-recovery-verification-v0.md), [Effect Interpreter](agent-loop-effect-interpreter-v0.md), [configuration backup](../../reference/configuration-backup.md)
+- **Related contracts:** [Issue #5940](https://github.com/loopx-project/loopx/issues/5940), [Goal instance identity and orphan recovery](goal-instance-identity-and-orphan-recovery-v0.md), [shared authority](shared-goal-authority-state-provider-v0.md), [composable recovery verification](verify-tree-v0.md), [Effect Interpreter](agent-loop-effect-interpreter-v0.md), [configuration backup](../../reference/configuration-backup.md)
 - **Language mirror:** [Chinese semantic mirror](complete-state-recovery-v0.zh-CN.md)
 
 ## Document map and maintenance contract
@@ -263,7 +263,7 @@ This RFC composes existing owners; it does not replace them:
 | --- | --- |
 | [Goal instance identity](goal-instance-identity-and-orphan-recovery-v0.md) | Decides whether a restored Goal remains historical, is imported under a new lifetime, or may continue only after exclusive replacement fencing. Recovery cannot mint or reuse a Goal instance on its own. |
 | [Shared authority](shared-goal-authority-state-provider-v0.md) | Owns authority export/import, operation receipts, provider lineage, store-incarnation rotation, writer fencing, and source selection. An extracted authority database is not selected authority. |
-| [Composable recovery](composable-state-machines-recovery-verification-v0.md) | Owns bounded cross-domain recovery verification and independent oracles. This RFC supplies the backup/restore lifecycle to exercise. |
+| [Composable recovery](verify-tree-v0.md) | Owns bounded cross-domain recovery verification and independent oracles. This RFC supplies the backup/restore lifecycle to exercise. |
 | [Effect Interpreter](agent-loop-effect-interpreter-v0.md) | Owns effect identity, settlement, unknown-outcome readback, and replay decisions. Recovery only routes original evidence to it. |
 | [Configuration backup](../../reference/configuration-backup.md) | Keeps configuration in an isolated checkpoint. Adoption continues through machine and Goal configuration owners. |
 

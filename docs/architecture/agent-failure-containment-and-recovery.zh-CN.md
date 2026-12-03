@@ -91,7 +91,7 @@ Note 能保留尝试过的路径与下一步，但 summary 仍由发送者提供
 RFC 将以下三项整合路径分别记录为独立 checkpoint：
 
 1. [显式委派来源链的当前使用检查](rfcs/shared-goal-alignment-and-governed-amendment-v0.zh-CN.md#38-失效证据与受影响消费者)：声明依据不可用时拒绝新的依赖使用，保留历史完成，限制遍历与验证成本。
-2. [原任务修复与复验](rfcs/composable-state-machines-recovery-verification-v0.zh-CN.md#基于源码的实现顺序)：把独立失败依据传入可操作恢复路径，按当前 criterion 复验，再对账原效果。
+2. [原任务修复与复验](rfcs/verify-tree-v0.zh-CN.md#基于源码的实现顺序)：把独立失败依据传入可操作恢复路径，按当前 criterion 复验，再对账原效果。
 3. [绑定 criterion 的 shadow 评估](rfcs/optional-semantic-assistance-jev-v0.zh-CN.md#检测结果与所属规则的衔接)：显示实际证据覆盖、缺失依据和独立判断维度，不能把未触发信号升级为正确性证明。
 
-[Composable recovery RFC](rfcs/composable-state-machines-recovery-verification-v0.zh-CN.md)保留完整 M2 recovery 的开放边界；[Reliability diagnostics RFC](rfcs/long-running-agent-reliability-diagnostics-governed-delivery-v0.zh-CN.md)拥有 observer 资格验证与受控干预；[Alignment RFC §3.7](rfcs/shared-goal-alignment-and-governed-amendment-v0.zh-CN.md#37-当前工作与-goal-要求)保留 full-requirement ledger 与 global closeout 的未完成范围。本地图不关闭这些验收，也不另建平行路线图。
+[Composable recovery RFC](rfcs/verify-tree-v0.zh-CN.md)保留完整 M2 recovery 的开放边界；[Reliability diagnostics RFC](rfcs/long-running-agent-reliability-diagnostics-governed-delivery-v0.zh-CN.md)拥有 observer 资格验证与受控干预；[Alignment RFC §3.7](rfcs/shared-goal-alignment-and-governed-amendment-v0.zh-CN.md#37-当前工作与-goal-要求)保留 full-requirement ledger 与 global closeout 的未完成范围。本地图不关闭这些验收，也不另建平行路线图。

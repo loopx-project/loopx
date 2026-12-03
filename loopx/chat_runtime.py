@@ -30,6 +30,7 @@ from .capabilities.native_chat.codex_adapter import (
     CodexAppServerAdapter as CodexAppServerAdapter,
     start_attachment_turn,
 )
+from .capabilities.native_chat.session_queue import notify_steward_lane_waiters
 from .capabilities.native_chat.steward_managed_mode import require_managed_agent_session
 from .capabilities.native_chat.turn_release import TurnReleaseWakeup
 from .control_plane.collaboration import conversation_scope
@@ -1389,6 +1390,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             event_buffer = self.turn_event_buffers.get((session_id, turn_id))
             done_event = self.turn_done_events.get((session_id, turn_id))
             self.cancelled_turns.add((session_id, turn_id))
+        notify_steward_lane_waiters(self)
         try:
             if target_is_active:
                 with self._session_adapter_lock(session_id):
@@ -1406,7 +1408,13 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                             adapter.interrupt_turn(upstream_turn_id)
                     elif adapter is not None:
                         adapter.interrupt_turn(upstream_turn_id or None)
-                    elif upstream_turn_id or queued_interrupt is None and turn.get("status") in {"running", "interrupting"}:
+                    elif upstream_turn_id or (
+                        queued_interrupt is None
+                        and (
+                            turn.get("status") == "running"
+                            or (turn.get("status") == "interrupting" and turn.get("started_at") is not None)
+                        )
+                    ):
                         raise RuntimeError("active Turn transport is unavailable")
             if done_event is not None and not done_event.wait(timeout=5.0):
                 raise TimeoutError("Turn worker has not acknowledged stop")
@@ -1474,6 +1482,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
     def close(self) -> None:
         self.closed.set()
         self.turn_release_wakeup.notify()
+        notify_steward_lane_waiters(self)
         with self.lock:
             adapters = list(self.adapters.values())
             event_buffers = list(self.turn_event_buffers.values())
