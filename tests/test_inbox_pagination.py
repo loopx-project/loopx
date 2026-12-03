@@ -11,7 +11,8 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from loopx.control_plane.collaboration.inbox import acknowledge
+from loopx.control_plane.collaboration import peer_mailbox
+from loopx.control_plane.collaboration.inbox import _read, _write, acknowledge
 from loopx.control_plane.collaboration.peers import read_inbox, request
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
 from loopx.control_plane.goals.activation import GoalActivationState, build_goal_activation
@@ -36,11 +37,11 @@ def inbox(tmp_path):
         "return_requirement": "Return findings and remaining gaps",
     }
 
-    def seed(count):
+    def seed(count, *, start=0):
         return sorted(
             request(tmp_path, registry, "delivery", "sender", "receiver",
                     f"review-{number}", brief)["request_id"]
-            for number in range(count)
+            for number in range(start, start + count)
         )
 
     return tmp_path, registry, seed, brief
@@ -182,23 +183,29 @@ def test_cli_rejects_wrong_scope_and_malformed_cursors_before_receipts(inbox):
 
 def test_new_arrivals_before_cursor_are_found_by_fresh_scan(inbox):
     root, registry, seed, _ = inbox
-    expected = seed(45)
-    entry = next((root / ".local/manager-context/entries").glob(f"*/{expected[0]}.json"))
-    original = entry.read_bytes()
-    entry.unlink()
+    original = seed(45)
     first = cli(root, registry)
-    assert ids(first) == expected[1:21]
-    entry.write_bytes(original)
+    assert ids(first) == original[:20] and first["has_more"]
+    boundary = ids(first)[-1]
+    arrivals = seed(10, start=45)
+    assert any(request_id < boundary for request_id in arrivals)
+    expected = sorted(original + arrivals)
     second = cli(root, registry, "read", "--cursor", first["next_cursor"])
-    assert ids(second) == expected[21:41]
-    assert expected[0] in ids(cli(root, registry))
+    assert ids(second) == [request_id for request_id in expected if request_id > boundary][:20]
+    assert ids(cli(root, registry)) == expected[:20]
 
 
 def test_receipt_batch_lookahead_cannot_make_a_later_page_block_the_current_page(inbox):
     root, registry, seed, _ = inbox
     expected = seed(45)
-    entry = next((root / ".local/manager-context/entries").glob(f"*/{expected[25]}.json"))
-    entry.write_text("{damaged")
+    database = peer_mailbox._database(root / ".local/manager-context")
+    assert database is not None
+    with peer_mailbox._connection(database, write=True) as connection:
+        updated = connection.execute(
+            "UPDATE requests SET receiver_override=? WHERE request_id=?",
+            ("{damaged", expected[25]),
+        )
+        assert updated.rowcount == 1
     first = cli(root, registry)
     assert ids(first) == expected[:20] and first["has_more"]
     assert not cli(root, registry, "read", "--cursor", first["next_cursor"], ok=False)["ok"]
@@ -216,9 +223,9 @@ def test_unreadable_or_conflicting_entries_fail_without_read_receipts(inbox, dam
         folder.rmdir()
         folder.write_text("not a directory")
     else:
-        row = json.loads(entry.read_text())
+        row = _read(entry)
         row["request_id" if damage == "identity" else "schema_version"] = "invalid"
-        entry.write_text(json.dumps(row))
+        _write(entry, row)
     assert not cli(root, registry, ok=False)["ok"]
     assert read_ids(root) == set()
 
