@@ -1687,6 +1687,36 @@ def test_cold_file_export_rejects_misattributed_sqlite_records(scenario, damage)
     assert database.read_bytes() == before
 
 
+@pytest.mark.parametrize("backend", ["sqlite", "file"])
+@pytest.mark.parametrize("field", ["recipient_scope", "sender_scope", "operation"])
+def test_cold_conversion_rejects_a_result_indexed_under_the_wrong_peer(scenario, backend, field):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.capabilities.manager_context import acknowledge
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.collaboration.peers import return_result
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "rollback-index", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Check original evidence")
+    return_result(root, "delivery", "reviewer", rid, "Verified", registry=registry)
+    owner = _root(root)
+    database = owner / peer_mailbox.DATABASE
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute(f"UPDATE results SET {field}=? WHERE request_id=?", ("f" * 64, rid))
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    before = database.read_bytes()
+
+    output = root / "converted"
+    with pytest.raises(ValueError, match="peer result routing index disagrees with its request"):
+        convert(owner, output, backend)
+    assert not output.exists()
+    assert database.read_bytes() == before
+
+
 def test_cold_sqlite_conversion_rejects_missing_database_and_orphaned_result(tmp_path):
     from contextlib import closing
     import sqlite3

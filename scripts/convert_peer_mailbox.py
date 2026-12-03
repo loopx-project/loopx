@@ -43,6 +43,20 @@ def _validate_database(db: sqlite3.Connection) -> None:
         raise ValueError("SQLite mailbox integrity check failed")
 
 
+def _validate_result_routes(db: sqlite3.Connection) -> None:
+    # Return discovery uses these columns before it opens the request body.
+    invalid = db.execute("""
+        SELECT 1 FROM results AS result
+        JOIN requests AS request USING (request_id)
+        WHERE result.sender_scope IS NOT request.receiver_scope
+           OR result.recipient_scope IS NOT request.sender_scope
+           OR result.operation IS NOT request.operation
+        LIMIT 1
+    """).fetchone()
+    if invalid is not None:
+        raise ValueError("peer result routing index disagrees with its request")
+
+
 def _addresses(owner: Path, sender: str, operation: str, row: dict):
     rid = row["request_id"]
     if not all(isinstance(key, str) and BARE_SHA256_PATTERN.fullmatch(key) for key in (sender, operation, rid)):
@@ -165,6 +179,7 @@ def _export(owner: Path) -> tuple[int, int]:
     count = results = 0
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
         _validate_database(db)
+        _validate_result_routes(db)
         for sender, key, rid, body in db.execute("SELECT sender_scope, operation, request_id, body FROM requests"):
             row = json.loads(body)
             if row.get("request_id") != rid:
@@ -259,6 +274,8 @@ def convert(source: Path, output: Path, backend: str) -> tuple[int, int]:
             counts = _import(stage)
             database = peer_mailbox._database(stage)
             if database is not None:
+                with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+                    _validate_result_routes(db)
                 peer_mailbox.prepare_agenda_history(stage)
                 _index_receiver_history(stage, database)
                 with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:

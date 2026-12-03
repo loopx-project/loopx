@@ -108,7 +108,13 @@ Keep network calls outside transactions. A short write transaction claims due wo
 
 Replay identical inputs in isolated File and SQLite runtimes. Compare what both agents observe per request, including full text, order, page boundaries, decisions, results and delivery state. Inventory every direct reader and writer, including App, CLI, MCP, pumps and older processes. Quiesce admissions and pumps, drain in-flight calls and install a version fence covering every writer. Defer cutover where an old writer cannot be excluded. Keep a cold backup, import all historical identities and receipts into a staging database, then verify counts, canonical digests, references and continuation from old cursors. Unexplained partial records or conflicts block cutover and retain their originals. Atomically publish the backend selector before reopening admissions. Enable one writer backend at a time.
 
+Both directions verify that each SQLite result's indexed sender, recipient and operation match the original request. Those columns determine who can discover the result before any message body is opened. A routing mismatch blocks publication of the staged directory and preserves the input snapshot.
+
 Before the first SQLite write, revert the selector directly. Afterwards, fence writers again and reverse-export changes, including unverified send attempts. Verify that the old reader can resume from those exact states before switching back. If export cannot represent a state or parity fails, stay paused and recover from the database. Restoring a stale backup would discard new mail.
+
+A cold rehearsal used the ordinary CLI and bound MCP to move an isolated mailbox from the original File runtime to v3 SQLite, back to File and then to v3 again. Three pending results kept their read tokens through rollback. The old runtime completed a retained request and accepted a new one during the rollback. The result it produced kept its token on re-upgrade. After consumption, all seven results had terminal receipts and a fresh read was empty. The source SQLite bytes were unchanged by the reverse export, and SQLite integrity and foreign-key checks passed after re-upgrade.
+
+On the existing 100,000-result snapshot, the routing guard took 2.39 s on its first read-only pass and 166–168 ms on three warmed passes. The measurement covers the validation query alone.
 
 ## Performance qualification and review
 
