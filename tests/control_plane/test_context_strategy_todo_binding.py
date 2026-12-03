@@ -15,7 +15,8 @@ from tests.test_loopx_turn_driver import _write_live_fixture
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_interleaved_todos_keep_their_own_epoch_reset(tmp_path, monkeypatch, capsys, provider):
+@pytest.mark.parametrize("later_fresh", [False, True], ids=["adopt-handoff", "independent-fresh"])
+def test_interleaved_todos_keep_their_own_epoch_reset(tmp_path, monkeypatch, capsys, provider, later_fresh):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(
         tmp_path,
@@ -89,12 +90,12 @@ def test_interleaved_todos_keep_their_own_epoch_reset(tmp_path, monkeypatch, cap
     '''))
     binary.chmod(0o700)
 
-    def run(turn, todo, *, validate=True):
+    def run(turn, todo, *, validate=True, iteration="resume"):
         code = main([
             "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
             "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
             "--agent-id", "codex-fixture", "--todo-id", todo, "--session-scope", "todo",
-            "--scheduler-owner", "outer_controller", "--iteration-context", "resume",
+            "--scheduler-owner", "outer_controller", "--iteration-context", iteration,
             "--context-strategy-mode", "auto", "--turn-instance-id", turn,
             "--project", str(project), "--codex-bin", str(binary),
             "--validation-command-json", json.dumps([sys.executable, "-c", f"raise SystemExit({0 if validate else 7})"]),
@@ -134,6 +135,22 @@ def test_interleaved_todos_keep_their_own_epoch_reset(tmp_path, monkeypatch, cap
     assert session_id(alpha) == "todo-session-1"
     assert session_id(beta) == "todo-session-2"
     assert state(alpha)["pending_handoff"] == pending
+
+    if later_fresh:
+        # This explicit fresh Turn owns its own session, even when its validation fails.
+        independent = run("alpha-independent-fresh", alpha, validate=False, iteration="fresh")
+        assert independent["effects"]["quota_spent"] is False
+        assert session_id(alpha) == "todo-session-4"
+        assert session_id(beta) == "todo-session-2"
+        run("beta-resume", beta)
+        run("alpha-resume", alpha)
+        resumed = [json.loads(line) for line in observations.read_text().splitlines()][-2:]
+        assert [(row["todo_id"], row["session_id"]) for row in resumed] == [
+            (beta, "todo-session-2"), (alpha, "todo-session-4"),
+        ]
+        assert all(row["resume"] and not row["alpha_handoff"] for row in resumed)
+        assert "prior_session_binding_backup" not in state(alpha)
+        return
 
     run("alpha-accepted-candidate", alpha)
     rows = [json.loads(line) for line in observations.read_text().splitlines()]
