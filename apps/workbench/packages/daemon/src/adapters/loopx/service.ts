@@ -70,6 +70,8 @@ export interface PendingGoalCreatePromotion {
   workspace: string;
   permission: LoopxPermission;
   startedAt: string;
+  /** Origin of the Core instance that issued `proposalId`; only this authority may clear the fence. */
+  coreOrigin?: string;
 }
 
 export type PendingGoalCreateReconcileResult =
@@ -622,26 +624,71 @@ export class LoopxService implements LoopxHooks {
     };
   }
 
+  private matchesPendingProposal(reviewed: any, pending: PendingGoalCreatePromotion): boolean {
+    if (!reviewed || typeof reviewed !== 'object') return false;
+    const returnedProposalId = typeof reviewed.proposal_id === 'string' ? reviewed.proposal_id.trim() : '';
+    if (returnedProposalId && returnedProposalId !== pending.proposalId) return false;
+    const returnedKey = typeof reviewed.idempotency_key === 'string' ? reviewed.idempotency_key.trim() : '';
+    if (returnedKey && pending.operationId && returnedKey !== `workbench-goal.create-${pending.operationId}`) {
+      return false;
+    }
+    const returnedGoalId =
+      typeof reviewed.normalized_parameters?.goal_id === 'string'
+        ? reviewed.normalized_parameters.goal_id.trim()
+        : '';
+    if (returnedGoalId && pending.goalId && returnedGoalId !== pending.goalId) return false;
+    return true;
+  }
+
   /**
    * Reconcile a persisted Core `goal.create` proposal after a crash, lost apply reply, or restart.
-   * Reads the original Core proposal receipt by `proposalId`; binds the thread when `applied`,
-   * reports `not_applied` only on definitive non-applied terminal states, and preserves uncertainty
-   * whenever Core cannot confirm the outcome.
+   * Binds reconciliation to the originating Core authority (`pending.coreOrigin`): mismatched Core
+   * origins or bare 404 (`proposal_not_found`) responses are treated as uncertain so the supervision
+   * fence and proposal journal remain intact until the original Core authority confirms the outcome.
    */
   async reconcilePendingGoalCreate(
     pending: PendingGoalCreatePromotion,
     threadId: string | null | undefined,
     opts: { applyIfRetryable?: boolean } = {},
   ): Promise<PendingGoalCreateReconcileResult> {
+    const currentOrigin = this.core.origin;
+    if (!pending.coreOrigin || pending.coreOrigin !== currentOrigin) {
+      return {
+        outcome: 'uncertain',
+        status: 'core_authority_mismatch',
+        error: new HttpError(409, 'task_promotion_core_mismatch', {
+          code: 'task_promotion_core_mismatch',
+          proposalId: pending.proposalId,
+          expectedCoreOrigin: pending.coreOrigin ?? null,
+          currentCoreOrigin: currentOrigin,
+        }),
+      };
+    }
+
     let reviewed: any;
     try {
       const loaded = await loadProposal(pending.proposalId, this.core);
       reviewed = loaded?.proposal;
     } catch (err) {
       if (err instanceof CoreError && err.status === 404) {
-        return { outcome: 'not_applied', status: 'not_found' };
+        // A bare 404 cannot prove the original Core never committed (e.g. a different Core instance
+        // now listens on the same origin or proposal storage was not loaded). Preserve fence & journal.
+        return { outcome: 'uncertain', status: 'proposal_not_found', error: err };
       }
       return { outcome: 'uncertain', status: null, error: err };
+    }
+
+    if (!this.matchesPendingProposal(reviewed, pending)) {
+      return {
+        outcome: 'uncertain',
+        status: 'core_authority_mismatch',
+        error: new HttpError(409, 'task_promotion_core_mismatch', {
+          code: 'task_promotion_core_mismatch',
+          proposalId: pending.proposalId,
+          expectedCoreOrigin: pending.coreOrigin,
+          currentCoreOrigin: currentOrigin,
+        }),
+      };
     }
 
     const status = typeof reviewed?.status === 'string' ? reviewed.status.trim().toLowerCase() : '';
@@ -695,6 +742,9 @@ export class LoopxService implements LoopxHooks {
         // Re-check the proposal once so a lost reply after Core commit still reconciles cleanly.
         try {
           const reloaded = (await loadProposal(pending.proposalId, this.core))?.proposal;
+          if (!this.matchesPendingProposal(reloaded, pending)) {
+            return { outcome: 'uncertain', status: 'core_authority_mismatch', error: applyErr };
+          }
           const reloadStatus = typeof reloaded?.status === 'string' ? reloaded.status.trim().toLowerCase() : '';
           if (reloadStatus === 'applied') {
             return { outcome: 'applied', ...this.finalizeAppliedGoalCreate(reloaded, pending, threadId) };
@@ -711,7 +761,7 @@ export class LoopxService implements LoopxHooks {
           return { outcome: 'uncertain', status: reloadStatus || null, error: applyErr };
         } catch (reloadErr) {
           if (reloadErr instanceof CoreError && reloadErr.status === 404) {
-            return { outcome: 'not_applied', status: 'not_found' };
+            return { outcome: 'uncertain', status: 'proposal_not_found', error: reloadErr };
           }
           return { outcome: 'uncertain', status: null, error: applyErr };
         }
@@ -781,16 +831,21 @@ export class LoopxService implements LoopxHooks {
       if (!proposal || typeof proposal.proposal_id !== 'string' || !proposal.proposal_id) {
         throw new HttpError(502, '核心未返回有效的 Goal 创建预览', { code: 'bad_proposal' });
       }
+      const resolvedGoalId =
+        typeof proposal.normalized_parameters?.goal_id === 'string' && proposal.normalized_parameters.goal_id.trim()
+          ? proposal.normalized_parameters.goal_id.trim()
+          : draft.goalId;
       const pending: PendingGoalCreatePromotion = {
         mode: 'create',
         proposalId: proposal.proposal_id,
         operationId,
-        goalId: draft.goalId,
+        goalId: resolvedGoalId,
         goalTitle: draft.title,
         goalAgentId,
         workspace: ws.path,
         permission,
         startedAt: new Date().toISOString(),
+        coreOrigin: this.core.origin,
       };
       // Persist the task <-> Core proposal correlation BEFORE applying so crashes or lost replies can reconcile.
       input.onProposalReady?.(pending);

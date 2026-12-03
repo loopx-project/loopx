@@ -331,6 +331,9 @@ function parsePendingPromotionJson(raw: string | null | undefined): PendingGoalC
       workspace: typeof parsed.workspace === 'string' ? parsed.workspace : '',
       permission: parsed.permission === 'read_only' ? 'read_only' : 'workspace_auto',
       startedAt: typeof parsed.startedAt === 'string' ? parsed.startedAt : new Date().toISOString(),
+      ...(typeof parsed.coreOrigin === 'string' && parsed.coreOrigin.trim()
+        ? { coreOrigin: parsed.coreOrigin.trim() }
+        : {}),
     };
   } catch {
     return null;

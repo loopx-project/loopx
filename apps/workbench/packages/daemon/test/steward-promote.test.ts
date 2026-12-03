@@ -310,6 +310,22 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
       return;
     }
 
+    const getActionMatch = /^\/api\/actions\/([^/]+)$/.exec(req.url ?? '');
+    if (getActionMatch && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          proposal: {
+            proposal_id: decodeURIComponent(getActionMatch[1]!),
+            action_kind: 'goal.create',
+            status: coreCreateApplyFail ? 'failed' : 'preview_ready',
+          },
+        }),
+      );
+      return;
+    }
+
     res.writeHead(404).end();
   });
 
@@ -1315,6 +1331,283 @@ test('S4 crash/lost-reply recovery reconciles confirmed Core goal.create on star
     if (d2) await d2.shutdown();
     if (d3) await d3.shutdown();
     await new Promise<void>((r) => mockCore.close(() => r()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('S4 promotion preserves fence and journal across another Core 404 and same-origin 404, then reconciles on original Core', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-s4-dual-core-'));
+  const workdir = join(dir, 'repo');
+  const dataDir = join(dir, 'data');
+  mkdirSync(workdir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  const registryPath = join(dir, 'registry.json');
+  writeFileSync(registryPath, JSON.stringify({ goals: [] }), 'utf8');
+  const fakeLoopx = join(dir, 'fake-loopx.mjs');
+  writeFileSync(
+    fakeLoopx,
+    `import { readFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const regIdx = args.indexOf('--registry');
+const reg = regIdx >= 0 ? JSON.parse(readFileSync(args[regIdx + 1], 'utf8')) : { goals: [] };
+process.stdout.write(JSON.stringify({ ok: true, goals: reg.goals || [] }));
+`,
+    'utf8',
+  );
+
+  const wsRef = workspaceRef(realpathSync(workdir));
+  const coreAProposals = new Map<string, any>();
+  let coreAPreviewCalls = 0;
+  let coreAApplyCalls = 0;
+  let coreADropReplyOnApply = false;
+  let coreAGetMode: 'normal' | 'fail_503' | 'not_found_404' = 'normal';
+
+  const coreA = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+
+    if (req.method === 'GET' && url.pathname === '/healthz') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/chat/projects') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ projects: [{ title: 'repo', goal_workspace_ref: wsRef }] }));
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/actions/preview') {
+      coreAPreviewCalls += 1;
+      const proposalId = `proposal-core-a-${coreAPreviewCalls}`;
+      const goalId = `goal-core-a-${coreAPreviewCalls}`;
+      const prop = {
+        proposal_id: proposalId,
+        idempotency_key: body.idempotency_key,
+        action_kind: 'goal.create',
+        status: 'preview_ready',
+        normalized_parameters: { ...(body.normalized_parameters ?? {}), goal_id: goalId },
+      };
+      coreAProposals.set(proposalId, prop);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proposal: prop }));
+      return;
+    }
+    const applyMatch = /^\/api\/actions\/([^/]+)\/apply$/.exec(url.pathname);
+    if (req.method === 'POST' && applyMatch) {
+      coreAApplyCalls += 1;
+      const proposalId = decodeURIComponent(applyMatch[1]!);
+      const existing = coreAProposals.get(proposalId);
+      if (!existing) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+        return;
+      }
+      const goalId = existing.normalized_parameters.goal_id;
+      const applied = {
+        ...existing,
+        status: 'applied',
+        receipt: { resource_ids: { goal_id: goalId, managed_agent_id: 'agent-a', goal_instance_id: 'inst-a' } },
+      };
+      coreAProposals.set(proposalId, applied);
+      const reg = JSON.parse(readFileSync(registryPath, 'utf8'));
+      reg.goals.push({ id: goalId, repo: realpathSync(workdir) });
+      writeFileSync(registryPath, JSON.stringify(reg), 'utf8');
+      if (coreADropReplyOnApply) {
+        coreADropReplyOnApply = false;
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proposal: applied, turn: null }));
+      return;
+    }
+    const getMatch = /^\/api\/actions\/([^/]+)$/.exec(url.pathname);
+    if (req.method === 'GET' && getMatch) {
+      if (coreAGetMode === 'fail_503') {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'core_temporarily_unavailable' }));
+        return;
+      }
+      if (coreAGetMode === 'not_found_404') {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'proposal_not_found' }));
+        return;
+      }
+      const proposalId = decodeURIComponent(getMatch[1]!);
+      const existing = coreAProposals.get(proposalId);
+      if (!existing) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proposal: existing }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  // Second completely separate Core instance (Core B) that knows nothing about Core A's proposal and returns 404.
+  let coreBProposalQueries = 0;
+  let coreBPreviewCalls = 0;
+  const coreB = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (req.method === 'GET' && url.pathname === '/healthz') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/chat/projects') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ projects: [{ title: 'repo', goal_workspace_ref: wsRef }] }));
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/actions/preview') {
+      coreBPreviewCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proposal: { proposal_id: 'unexpected-core-b-proposal', status: 'preview_ready' } }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname.startsWith('/api/actions/')) {
+      coreBProposalQueries += 1;
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((r) => coreA.listen(0, '127.0.0.1', r));
+  await new Promise<void>((r) => coreB.listen(0, '127.0.0.1', r));
+  const coreAUrl = new URL(`http://127.0.0.1:${(coreA.address() as AddressInfo).port}`);
+  const coreBUrl = new URL(`http://127.0.0.1:${(coreB.address() as AddressInfo).port}`);
+
+  const bootDaemonForCore = async (targetCore: URL) => {
+    const adapter = new ScriptedPromoteAdapter();
+    const adapters = new Map<string, AgentAdapter>([['codex', adapter]]);
+    const store = new Store(dataDir);
+    const workdirs = new Workdirs([workdir]);
+    const manager = new ThreadManager(store, adapters, workdirs, new AttachmentStore(dataDir));
+    const loopx = new LoopxService({
+      dataDir,
+      adapters,
+      dirs: workdirs,
+      core: targetCore,
+      cli: { command: [process.execPath, fakeLoopx], registry: registryPath },
+    });
+    loopx.attach(manager);
+    manager.loopx = loopx;
+    const ledger = new StewardLedgerService({
+      store,
+      manager,
+      adapters,
+      loopx,
+      coreUrl: targetCore,
+      dataDir,
+      supervision: { enabled: true, autoReviewOnIdle: true },
+    });
+    const httpServer = createHttpServer({
+      manager,
+      loopx,
+      coreUrl: targetCore,
+      stewardLedger: ledger,
+      trusted: true,
+      token: 'owner-tok',
+      webDir: null,
+      version: 'test',
+    });
+    await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', r));
+    const httpPort = (httpServer.address() as AddressInfo).port;
+    const shutdown = async () => {
+      await manager.shutdown();
+      await new Promise<void>((r) => httpServer.close(() => r()));
+      ledger.dispose();
+      store.close();
+    };
+    return { store, manager, loopx, ledger, httpPort, shutdown };
+  };
+
+  let d1: Awaited<ReturnType<typeof bootDaemonForCore>> | null = null;
+  let d2: Awaited<ReturnType<typeof bootDaemonForCore>> | null = null;
+  let d3: Awaited<ReturnType<typeof bootDaemonForCore>> | null = null;
+  let d4: Awaited<ReturnType<typeof bootDaemonForCore>> | null = null;
+
+  try {
+    // 1. Original Core A commits Goal, then drops reply before Workbench records it.
+    d1 = await bootDaemonForCore(coreAUrl);
+    const plan = await d1.ledger.dispatch.taskPlan({
+      tasks: [{ title: '双 Core 权威恢复测试', objective: '跨 Core 切换不得清除围栏', cwd: workdir, doneWhen: ['保持围栏'] }],
+    });
+    const task = plan.tasks[0]!;
+    await waitFor(() => d1!.ledger.dispatch.getTask(task.id)?.status === 'idle');
+    d1.ledger.supervision.grantTaskSupervision(task.id);
+
+    coreADropReplyOnApply = true;
+    coreAGetMode = 'fail_503';
+    const dropped = await fetch(`http://127.0.0.1:${d1.httpPort}/api/steward/tasks/${encodeURIComponent(task.id)}/promote-goal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'create', permission: 'workspace_auto' }),
+    });
+    assert.notEqual(dropped.status, 200);
+    assert.equal(d1.ledger.dispatch.getTask(task.id)?.supervisionFenced, true);
+    assert.equal(d1.ledger.dispatch.getTask(task.id)?.pendingPromotionProposalId, 'proposal-core-a-1');
+    await d1.shutdown();
+    d1 = null;
+
+    // 2. Restart Workbench against DIFFERENT Core B -> must NOT query Core B as authority, must NOT clear fence/proposal!
+    d2 = await bootDaemonForCore(coreBUrl);
+    await d2.ledger.dispatch.reconcilePendingPromotions();
+    const afterCoreBStart = d2.ledger.dispatch.getTask(task.id)!;
+    assert.equal(afterCoreBStart.supervisionFenced, true, 'switching to Core B must preserve supervision fence');
+    assert.equal(afterCoreBStart.promotedGoalId, null);
+    assert.equal(afterCoreBStart.pendingPromotionProposalId, 'proposal-core-a-1', 'Core B must NOT discard original proposal journal');
+    assert.equal(coreBProposalQueries, 0, 'must not query mismatched Core B for Core A proposal');
+
+    // Manual retry against Core B must return 503 uncertain, keep fence, and never create a duplicate Goal on Core B.
+    const coreBRetry = await fetch(`http://127.0.0.1:${d2.httpPort}/api/steward/tasks/${encodeURIComponent(task.id)}/promote-goal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'create', permission: 'workspace_auto' }),
+    });
+    assert.equal(coreBRetry.status, 503);
+    assert.equal(coreBPreviewCalls, 0);
+    assert.equal(d2.ledger.dispatch.getTask(task.id)?.supervisionFenced, true);
+    assert.equal(d2.ledger.dispatch.getTask(task.id)?.pendingPromotionProposalId, 'proposal-core-a-1');
+    await d2.shutdown();
+    d2 = null;
+
+    // 3. Restart on SAME origin (Core A) while it returns 404 (e.g. another empty Core bound to same port) -> STILL preserve fence & journal!
+    coreAGetMode = 'not_found_404';
+    d3 = await bootDaemonForCore(coreAUrl);
+    await d3.ledger.dispatch.reconcilePendingPromotions();
+    const afterSameOrigin404 = d3.ledger.dispatch.getTask(task.id)!;
+    assert.equal(afterSameOrigin404.supervisionFenced, true, 'bare 404 on same origin must NOT release fence');
+    assert.equal(afterSameOrigin404.pendingPromotionProposalId, 'proposal-core-a-1', 'bare 404 must preserve proposal journal');
+    await d3.shutdown();
+    d3 = null;
+
+    // 4. Restore original Core A -> startup reconciliation reads back the committed Goal without duplication!
+    coreAGetMode = 'normal';
+    d4 = await bootDaemonForCore(coreAUrl);
+    await waitFor(() => d4!.ledger.dispatch.getTask(task.id)?.promotedGoalId === 'goal-core-a-1');
+    const recovered = d4.ledger.dispatch.getTask(task.id)!;
+    assert.equal(recovered.promotedGoalId, 'goal-core-a-1');
+    assert.equal(recovered.supervisionFenced, true);
+    assert.equal(recovered.pendingPromotionProposalId, undefined);
+    assert.equal(d4.loopx.binding(task.threadId!)?.goalId, 'goal-core-a-1');
+    assert.equal(coreAPreviewCalls, 1);
+    assert.equal(coreAApplyCalls, 1);
+  } finally {
+    if (d1) await d1.shutdown();
+    if (d2) await d2.shutdown();
+    if (d3) await d3.shutdown();
+    if (d4) await d4.shutdown();
+    await new Promise<void>((r) => coreA.close(() => r()));
+    await new Promise<void>((r) => coreB.close(() => r()));
     rmSync(dir, { recursive: true, force: true });
   }
 });
