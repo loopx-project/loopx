@@ -335,6 +335,7 @@ def active_task_lease_matches_prepared_receipt(
     todo_id: str,
     agent_id: str,
     prepared_lease: Mapping[str, Any] | None,
+    allow_same_generation_lease_renewal: bool = True,
 ) -> bool:
     """Check that the admitted generation still grants live execution."""
     if not prepared_lease:
@@ -347,7 +348,8 @@ def active_task_lease_matches_prepared_receipt(
         return False
     epoch = current.get("lease_epoch") if "prepared_lease_epoch" in prepared_lease else None
     observed = prepared_lease_receipt_fields(current["lease_proof"], lease_epoch=epoch)
-    _clamp_admitted_lease_version(observed, prepared_lease=prepared_lease)
+    if allow_same_generation_lease_renewal:
+        _clamp_admitted_lease_version(observed, prepared_lease=prepared_lease)
     return observed == prepared_lease
 
 

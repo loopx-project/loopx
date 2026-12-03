@@ -1216,7 +1216,7 @@ def test_declared_minimum_core_without_presentation_api_can_import_and_doctor(
     )
 
 
-def test_dashboard_requires_only_public_presentation_api(
+def test_renderers_require_only_public_presentation_api(
     tmp_path: Path,
 ) -> None:
     """A Core with the public resolver need not preserve Core-private helpers."""
@@ -1234,13 +1234,15 @@ def test_dashboard_requires_only_public_presentation_api(
         (str(EXTENSION_SRC), str(core_package.parents[1]))
     )
 
-    dashboard_import = subprocess.run(
+    presentation_import = subprocess.run(
         [
             sys.executable,
             "-S",
             "-c",
             "from loopx_finance_value_discovery.dashboard import "
-            "build_finance_research_dashboard_packet",
+            "build_finance_research_dashboard_packet\n"
+            "from loopx_finance_value_discovery.lark_projection import "
+            "build_decision_research_lark_card",
         ],
         cwd=tmp_path,
         env=environment,
@@ -1248,7 +1250,7 @@ def test_dashboard_requires_only_public_presentation_api(
         text=True,
         check=False,
     )
-    assert dashboard_import.returncode == 0, dashboard_import.stderr
+    assert presentation_import.returncode == 0, presentation_import.stderr
 
 
 def test_provider_doctor_is_side_effect_free() -> None:
