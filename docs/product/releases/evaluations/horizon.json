@@ -1,19 +1,20 @@
 {
   "schema_version": "loopx_commander_horizon_v0",
-  "rubric_version": "rubric_v0",
+  "rubric_version": "rubric_v1",
+  "effective_from_series": "2.5.0",
   "scale_definitions": {
     "a_scale": {
       "name": "Global Cross-Generation Commander Scale",
       "name_zh": "全局跨代指挥官标尺（a-Scale）",
       "battleline_count": 41,
       "formula": "weighted sum over D1..D8 where each domain averages all its battlelines across 2.x, 3.x, and 4.x tiers",
-      "invariant": "Weights and battleline denominator remain constant across generations (v0.1.3 -> v4.0) so scores are strictly comparable over time."
+      "invariant": "41-battleline denominator remains constant across generations (v0.1.3 -> v4.0); historical <=2.4.x series validate against archived rubric_v0 while 2.5.0+ series validate against rubric_v1."
     },
     "b_scale": {
       "name": "Intra-Generation Core Readiness Scale",
       "name_zh": "代内核心战线就绪标尺（b-Scale）",
       "formula": "weighted sum over D1..D8 restricting each domain average to battlelines with target_generation_major <= active_major",
-      "invariant": "Measures execution completeness of the active generation (30 lines in 2.x; expands to 36 in 3.x and 41 in 4.x)."
+      "invariant": "Measures execution completeness of the active generation (31 lines in 2.x under rubric_v1 after promoting 2.5; expands to 36 in 3.x and 41 in 4.x)."
     },
     "dimensions": {
       "A": {
@@ -37,7 +38,120 @@
   "anti_bloat_caps": {
     "c_without_paired_public_evidence_max": 15.0,
     "d_when_default_off_max": 12.0,
-    "enforcement_rule": "Any battleline lacking reproducible paired public baseline evidence is capped at C <= 15/25; any capability shipped behind an opt-in or default-off flag is capped at D <= 12/25."
+    "b_when_dual_stack_or_ci_over_budget_max": 16.0,
+    "c_when_kv_cache_or_control_tax_regression_max": 12.0,
+    "enforcement_rule": "Any battleline lacking reproducible paired public baseline evidence is capped at C <= 15/25; any capability shipped behind an opt-in or default-off flag (including unretired dual stacks) is capped at D <= 12/25; any battleline carrying unretired Python/TS dual-stack twins or exceeding two-tier VerifyTree CI budgets (>8m PR or >40m Nightly) is capped at B <= 16/25; any battleline exhibiting measured KV-cache prefix destruction, >5% control-plane tax, or unresolved wall-clock regression is capped at C <= 12/25."
+  },
+  "archived_rubrics": {
+    "rubric_v0": {
+      "schema_version": "loopx_commander_rubric_snapshot_v0",
+      "rubric_version": "rubric_v0",
+      "effective_from_series": "2.3.0",
+      "frozen_note": "Initial Global Commander 4x25 / 8-domain / 41-battleline rubric frozen alongside release_evaluation_gate.py.",
+      "domain_weights": {
+        "D1": 0.16,
+        "D2": 0.16,
+        "D3": 0.15,
+        "D4": 0.14,
+        "D5": 0.12,
+        "D6": 0.1,
+        "D7": 0.1,
+        "D8": 0.07
+      },
+      "anti_bloat_caps": {
+        "c_without_paired_public_evidence_max": 15.0,
+        "d_when_default_off_max": 12.0,
+        "enforcement_rule": "Any battleline lacking reproducible paired public baseline evidence is capped at C <= 15/25; any capability shipped behind an opt-in or default-off flag is capped at D <= 12/25."
+      },
+      "battleline_ids": [
+        "1.1",
+        "1.2",
+        "1.3",
+        "1.4",
+        "1.5",
+        "1.6",
+        "2.1",
+        "2.2",
+        "2.3",
+        "2.4",
+        "2.5",
+        "2.6",
+        "3.1",
+        "3.2",
+        "3.3",
+        "3.4",
+        "3.5",
+        "4.1",
+        "4.2",
+        "4.3",
+        "4.4",
+        "4.5",
+        "4.6",
+        "5.1",
+        "5.2",
+        "5.3",
+        "5.4",
+        "5.5",
+        "6.1",
+        "6.2",
+        "6.3",
+        "6.4",
+        "6.5",
+        "6.6",
+        "7.1",
+        "7.2",
+        "7.3",
+        "8.1",
+        "8.2",
+        "8.3",
+        "8.4"
+      ],
+      "superseded_by": "rubric_v1",
+      "superseded_from_series": "2.5.0",
+      "battleline_target_generation_major": {
+        "1.1": 2,
+        "1.2": 2,
+        "1.3": 2,
+        "1.4": 2,
+        "1.5": 3,
+        "1.6": 4,
+        "2.1": 2,
+        "2.2": 2,
+        "2.3": 2,
+        "2.4": 2,
+        "2.5": 3,
+        "2.6": 4,
+        "3.1": 2,
+        "3.2": 2,
+        "3.3": 2,
+        "3.4": 3,
+        "3.5": 4,
+        "4.1": 2,
+        "4.2": 2,
+        "4.3": 2,
+        "4.4": 2,
+        "4.5": 3,
+        "4.6": 4,
+        "5.1": 2,
+        "5.2": 2,
+        "5.3": 2,
+        "5.4": 2,
+        "5.5": 4,
+        "6.1": 2,
+        "6.2": 2,
+        "6.3": 2,
+        "6.4": 2,
+        "6.5": 2,
+        "6.6": 2,
+        "7.1": 2,
+        "7.2": 2,
+        "7.3": 3,
+        "8.1": 2,
+        "8.2": 2,
+        "8.3": 2,
+        "8.4": 3
+      }
+    }
   },
   "domains": [
     {
@@ -71,8 +185,8 @@
         },
         {
           "id": "1.2",
-          "name": "Effect-program Turn kernel (EffectTurn), quota_settlement_plan_v2 & once-only idempotent settlement",
-          "name_zh": "Effect 程序 Turn 内核（EffectTurn）、quota_settlement_plan_v2 与幂等一次结算",
+          "name": "Effect-program Turn kernel (EffectTurn), once-only idempotent settlement & hard Token/USD/wall-clock budget circuit-breakers",
+          "name_zh": "Effect 程序 Turn 内核（EffectTurn）、幂等一次结算与真实 Token/USD/墙钟硬账本熔断",
           "target_generation_major": 2,
           "tier": "2.x_core",
           "open_source_license_scope": "apache_2_0_in_repo",
@@ -210,10 +324,10 @@
         },
         {
           "id": "2.5",
-          "name": "Decision-preserving compaction (FoldToReceipt / EpochReset) under native host compression",
-          "name_zh": "原生宿主压缩下的决策保真与验证回执恢复（FoldToReceipt / EpochReset）",
-          "target_generation_major": 3,
-          "tier": "3.x_horizon",
+          "name": "VerifyTree-gated semantic compaction (KeepRaw -> FoldToReceipt -> EpochReset / Stage-then-Swap) preserving parent KV-cache",
+          "name_zh": "Verify Tree 门控的语义单元折叠（KeepRaw -> FoldToReceipt -> EpochReset / Stage-then-Swap）与父前缀缓存保真",
+          "target_generation_major": 2,
+          "tier": "2.x_core",
           "open_source_license_scope": "apache_2_0_in_repo",
           "rfc_refs": [
             "S2",
@@ -437,7 +551,7 @@
       "id": "D5",
       "name": "Runtime/Model/Sandbox Neutrality & L1-L4 Adoption Connectors",
       "name_zh": "运行时/模型/沙箱双中立连接器与 L1-L4 渐进接入",
-      "weight": 0.12,
+      "weight": 0.1,
       "rfc_refs": [
         "S4",
         "S8",
@@ -460,8 +574,8 @@
         },
         {
           "id": "5.2",
-          "name": "dsh-loopx-plugin admission, PreStepDecision hook & version-fenced registry integration",
-          "name_zh": "dsh-loopx-plugin 准入、PreStepDecision 钩子与版本围栏注册集成",
+          "name": "Three-tier HostHarnessCapabilities neutral coordination & unified ACP/OAR driver (retiring host-specific scraping & duplicate polling)",
+          "name_zh": "HostHarnessCapabilities 三层宿主中立协同与 ACP/OAR 统一驱动（消除私有宿主抓取与重复轮询）",
           "target_generation_major": 2,
           "tier": "2.x_core",
           "open_source_license_scope": "apache_2_0_in_repo",
@@ -511,7 +625,7 @@
       "id": "D6",
       "name": "Omnichannel Human-Agent Workbench (Desktop, Web, Lark)",
       "name_zh": "全渠道人机共生工作台（Desktop、Web、Lark）",
-      "weight": 0.1,
+      "weight": 0.12,
       "rfc_refs": [
         "S1",
         "S4",
@@ -559,8 +673,8 @@
         },
         {
           "id": "6.4",
-          "name": "Research breakthrough workbench & 5-minute verifier-backed case diff inspection",
-          "name_zh": "研究突破工作台与 5 分钟人类可懂验证证据分析面",
+          "name": "Research & sandboxed HTML briefing center (preview.ts), viewed-vs-accepted closure & multi-arm case diff inspection",
+          "name_zh": "独立沙箱 HTML 战报中心（preview.ts）、已查看/已验收闭环与多臂实验同屏对比分析面",
           "target_generation_major": 2,
           "tier": "2.x_core",
           "open_source_license_scope": "apache_2_0_in_repo",
@@ -571,8 +685,8 @@
         },
         {
           "id": "6.5",
-          "name": "Experimental LooChat (@loopx/loochat) standalone web conversation surface",
-          "name_zh": "实验性 LooChat（@loopx/loochat）独立 Web 会话工作台",
+          "name": "Single-workbench convergence (workbench start --with-core, unified foreground Chat / background ManagedTurnRunner & legacy dashboard/HTTP retirement)",
+          "name_zh": "单一工作台收敛与最短数字员工闭环（workbench start --with-core、同身份前后台双轨与旧 dashboard / Python HTTP 退役）",
           "target_generation_major": 2,
           "tier": "2.x_core",
           "open_source_license_scope": "apache_2_0_in_repo",
@@ -582,8 +696,8 @@
         },
         {
           "id": "6.6",
-          "name": "Hardened Lark group / private channel cards & App-Lark cursor continuity",
-          "name_zh": "加固飞书群/私聊卡片交互与 App-Lark 同会话游标连续性",
+          "name": "Fast lark-bridge onboarding, flat main-group 3-point quiet collaboration, dual-mention dedup & busy-time 0-token fork",
+          "name_zh": "lark-bridge 快接飞书、主群平铺“三点发声中间静默”协作、双 @ 防重与忙时 0-Token Fork",
           "target_generation_major": 2,
           "tier": "2.x_core",
           "open_source_license_scope": "apache_2_0_in_repo",
@@ -670,8 +784,8 @@
         },
         {
           "id": "8.2",
-          "name": "Exact-head pr-review, risk canary, bilingual RFC parity, a/b eval gate & attested artifacts",
-          "name_zh": "精确头 pr-review、风险 Canary、双语 RFC 门禁、a/b 评估门与制品溯源签名",
+          "name": "Two-tier VerifyTree CI (<8m PR / <40m Nightly), subtraction ratchets, exact-head pr-review, a/b eval gate & attested artifacts",
+          "name_zh": "双层 Verify Tree 门禁（PR <8m / Nightly <40m）、架构减法棘轮、精确头 pr-review、a/b 评估门与制品签名",
           "target_generation_major": 2,
           "tier": "2.x_core",
           "open_source_license_scope": "apache_2_0_in_repo",
@@ -802,7 +916,7 @@
         "D7": 76.0,
         "D8": 78.0
       },
-      "target_b_scale": 79.8,
+      "target_b_scale": 79.6,
       "target_b_domain_scores": {
         "D1": 82.0,
         "D2": 79.2,
@@ -829,7 +943,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "1.2",
@@ -845,7 +961,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "1.3",
@@ -861,7 +979,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "1.4",
@@ -877,7 +997,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "1.5",
@@ -894,7 +1016,9 @@
           "evidence_refs": [
             "horizon:v3.0",
             "open_protocol_core"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "1.6",
@@ -910,7 +1034,9 @@
           "default_off": true,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "2.1",
@@ -926,7 +1052,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "2.2",
@@ -942,7 +1070,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "2.3",
@@ -958,7 +1088,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "2.4",
@@ -974,7 +1106,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "2.5",
@@ -990,7 +1124,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "2.6",
@@ -1006,7 +1142,9 @@
           "default_off": true,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "3.1",
@@ -1022,7 +1160,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "3.2",
@@ -1038,7 +1178,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "3.3",
@@ -1054,7 +1196,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "3.4",
@@ -1070,7 +1214,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "3.5",
@@ -1086,7 +1232,9 @@
           "default_off": true,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "4.1",
@@ -1102,7 +1250,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "4.2",
@@ -1118,7 +1268,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "4.3",
@@ -1134,7 +1286,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "4.4",
@@ -1150,7 +1304,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "4.5",
@@ -1167,7 +1323,9 @@
           "evidence_refs": [
             "horizon:v3.0",
             "open_protocol_core"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "4.6",
@@ -1184,7 +1342,9 @@
           "evidence_refs": [
             "horizon:v3.0",
             "open_protocol_core"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "5.1",
@@ -1200,7 +1360,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "5.2",
@@ -1216,7 +1378,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "5.3",
@@ -1232,7 +1396,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "5.4",
@@ -1248,7 +1414,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "5.5",
@@ -1264,7 +1432,9 @@
           "default_off": true,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "6.1",
@@ -1280,7 +1450,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "6.2",
@@ -1296,7 +1468,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "6.3",
@@ -1312,7 +1486,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "6.4",
@@ -1328,7 +1504,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "6.5",
@@ -1344,7 +1522,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "6.6",
@@ -1360,7 +1540,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "7.1",
@@ -1376,7 +1558,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "7.2",
@@ -1392,7 +1576,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "7.3",
@@ -1409,7 +1595,9 @@
           "evidence_refs": [
             "horizon:v3.0",
             "open_protocol_core"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "8.1",
@@ -1425,7 +1613,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "8.2",
@@ -1441,7 +1631,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "8.3",
@@ -1457,7 +1649,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v3.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "8.4",
@@ -1474,7 +1668,9 @@
           "evidence_refs": [
             "horizon:v3.0",
             "open_protocol_core"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         }
       ],
       "exit_gates": [
@@ -1505,7 +1701,7 @@
       "codename_zh": "自主长程工程与科学研究自治体系（北极星目标）",
       "status": "horizon",
       "target_version": "4.0.0",
-      "target_a_scale": 90.8,
+      "target_a_scale": 90.7,
       "target_a_domain_scores": {
         "D1": 91.0,
         "D2": 90.0,
@@ -1516,7 +1712,7 @@
         "D7": 91.0,
         "D8": 92.0
       },
-      "target_b_scale": 90.8,
+      "target_b_scale": 90.7,
       "target_b_domain_scores": {
         "D1": 91.0,
         "D2": 90.0,
@@ -1543,7 +1739,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "1.2",
@@ -1559,7 +1757,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "1.3",
@@ -1575,7 +1775,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "1.4",
@@ -1591,7 +1793,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "1.5",
@@ -1608,7 +1812,9 @@
           "evidence_refs": [
             "horizon:v4.0",
             "open_protocol_core"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "1.6",
@@ -1624,7 +1830,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "2.1",
@@ -1640,7 +1848,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "2.2",
@@ -1656,7 +1866,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "2.3",
@@ -1672,7 +1884,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "2.4",
@@ -1688,7 +1902,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "2.5",
@@ -1704,7 +1920,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "2.6",
@@ -1720,7 +1938,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "3.1",
@@ -1736,7 +1956,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "3.2",
@@ -1752,7 +1974,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "3.3",
@@ -1768,7 +1992,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "3.4",
@@ -1784,7 +2010,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "3.5",
@@ -1800,7 +2028,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "4.1",
@@ -1816,7 +2046,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "4.2",
@@ -1832,7 +2064,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "4.3",
@@ -1848,7 +2082,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "4.4",
@@ -1864,7 +2100,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "4.5",
@@ -1881,7 +2119,9 @@
           "evidence_refs": [
             "horizon:v4.0",
             "open_protocol_core"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "4.6",
@@ -1898,7 +2138,9 @@
           "evidence_refs": [
             "horizon:v4.0",
             "open_protocol_core"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "5.1",
@@ -1914,7 +2156,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "5.2",
@@ -1930,7 +2174,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "5.3",
@@ -1946,7 +2192,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "5.4",
@@ -1962,7 +2210,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "5.5",
@@ -1978,7 +2228,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "6.1",
@@ -1994,7 +2246,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "6.2",
@@ -2010,7 +2264,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "6.3",
@@ -2026,7 +2282,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "6.4",
@@ -2042,7 +2300,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "6.5",
@@ -2058,7 +2318,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "6.6",
@@ -2074,7 +2336,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "7.1",
@@ -2090,7 +2354,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "7.2",
@@ -2106,7 +2372,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "7.3",
@@ -2123,7 +2391,9 @@
           "evidence_refs": [
             "horizon:v4.0",
             "open_protocol_core"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "8.1",
@@ -2139,7 +2409,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "8.2",
@@ -2155,7 +2427,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "8.3",
@@ -2171,7 +2445,9 @@
           "default_off": false,
           "evidence_refs": [
             "horizon:v4.0"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         },
         {
           "id": "8.4",
@@ -2188,7 +2464,9 @@
           "evidence_refs": [
             "horizon:v4.0",
             "open_protocol_core"
-          ]
+          ],
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false
         }
       ],
       "exit_gates": []

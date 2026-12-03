@@ -41,19 +41,41 @@ def _load_json(path: Path) -> dict[str, object]:
 def _copy_ledger_subset(tmp_path: Path) -> Path:
     dest = tmp_path / "evaluations"
     hist = dest / "history"
+    rubrics = dest / "archive" / "rubrics"
     hist.mkdir(parents=True)
+    rubrics.mkdir(parents=True)
     (dest / "horizon.json").write_text(
         (EVAL_DIR / "horizon.json").read_text(encoding="utf-8"), encoding="utf-8"
     )
     (dest / "current.json").write_text(
         (EVAL_DIR / "current.json").read_text(encoding="utf-8"), encoding="utf-8"
     )
+    (rubrics / "rubric_v0.json").write_text(
+        (EVAL_DIR / "archive" / "rubrics" / "rubric_v0.json").read_text(
+            encoding="utf-8"
+        ),
+        encoding="utf-8",
+    )
     for name in ("v2.3.0.json", "v2.4.0.json"):
-        (hist / name).write_text((EVAL_DIR / "history" / name).read_text(encoding="utf-8"), encoding="utf-8")
+        (hist / name).write_text(
+            (EVAL_DIR / "history" / name).read_text(encoding="utf-8"), encoding="utf-8"
+        )
     return dest
 
 
-def _recompute_scales(payload: dict[str, object], horizon: dict[str, object], *, candidate_major: int) -> None:
+def _upgrade_battlelines_to_rubric_v1(payload: dict[str, object]) -> None:
+    payload["rubric_version"] = "rubric_v1"
+    for row in payload["battlelines"]:
+        row.setdefault("dual_stack_or_ci_over_budget", False)
+        row.setdefault("kv_cache_or_control_tax_regression", False)
+
+
+def _recompute_scales(
+    payload: dict[str, object],
+    horizon: dict[str, object],
+    *,
+    candidate_major: int,
+) -> None:
     weights = {d["id"]: float(d["weight"]) for d in horizon["domains"]}
     meta: dict[str, tuple[str, int]] = {}
     domain_lines: dict[str, list[str]] = {}
@@ -151,6 +173,7 @@ def test_repository_evaluation_ledger_closes_with_verified_git_tags() -> None:
         verify_git_tags=True,
     )
     assert receipt["ready"] is True
+    assert receipt["active_rubric_version"] == "rubric_v1"
     assert receipt["history_count"] == 15
     assert receipt["issues_by_file"] == {}
     assert receipt["checkout_version"] == __version__
@@ -169,6 +192,8 @@ def test_repository_evaluation_ledger_closes_with_verified_git_tags() -> None:
     assert gate["b_scale_score"] == 63.8
 
     horizon = _load_json(EVAL_DIR / "horizon.json")
+    assert horizon["rubric_version"] == "rubric_v1"
+    assert horizon["effective_from_series"] == "2.5.0"
     v013 = _load_json(EVAL_DIR / "history" / "v0.1.3.json")
     assert v013["evaluation_mode"] == "retrospective_git_audit"
     assert v013["generation_status"] == "eol"
@@ -253,23 +278,29 @@ def test_minor_transition_enforces_arithmetic_caps_and_git_identity(tmp_path: Pa
         "version_tag": "v2.5.0",
     }
 
-    missing = _validate_release_candidate(dest, candidate_source=candidate_source, prior_stable_version="2.4.0")
+    missing = _validate_release_candidate(
+        dest, candidate_source=candidate_source, prior_stable_version="2.4.0"
+    )
     assert missing["ready"] is False
     assert missing["issues"] == ["missing_release_evaluation:v2.5.0"]
 
     v250 = copy.deepcopy(v240)
+    _upgrade_battlelines_to_rubric_v1(v250)
     v250["generation_status"] = "candidate"
     v250["semver"] = {"major": 2, "minor": 5, "patch": 0}
     v250["source"] = dict(candidate_source)
     v250["battlelines"][0]["dimensions"]["A"] = 22
     _recompute_scales(v250, horizon, candidate_major=2)
+    assert v250["b_scale"]["battleline_count"] == 31
     v250["a_scale"]["delta_from_prior"] = round(
         float(v250["a_scale"]["score"]) - float(v240["a_scale"]["score"]), 1
     )
     eval_path = dest / "history" / "v2.5.0.json"
     eval_path.write_text(json.dumps(v250, indent=2), encoding="utf-8")
 
-    passed = _validate_release_candidate(dest, candidate_source=candidate_source, prior_stable_version="2.4.0")
+    passed = _validate_release_candidate(
+        dest, candidate_source=candidate_source, prior_stable_version="2.4.0"
+    )
     assert passed["ready"] is True
     assert passed["evaluation_path"] == "v2.5.0.json"
 
@@ -326,7 +357,7 @@ def test_minor_transition_enforces_arithmetic_caps_and_git_identity(tmp_path: Pa
     bad_math["a_scale"]["score"] = 99.9
     bad_math["a_scale"]["delta_from_prior"] = 99.0
     bad_math["battlelines"][0]["score"] = 1.0
-    bad_math["b_scale"]["battleline_count"] = 29
+    bad_math["b_scale"]["battleline_count"] = 30
     issues_math = validate_evaluation_document(
         bad_math,
         horizon=horizon,
@@ -344,11 +375,15 @@ def test_minor_transition_enforces_arithmetic_caps_and_git_identity(tmp_path: Pa
     repo = tmp_path / "git-repo"
     repo.mkdir()
     subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True
+    )
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
     (repo / "README.md").write_text("hi\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
-    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True
+    )
     subprocess.run(["git", "-C", str(repo), "tag", "v2.5.0"], check=True)
     tag_issues = validate_evaluation_document(
         v250,
@@ -368,7 +403,9 @@ def test_minor_transition_enforces_arithmetic_caps_and_git_identity(tmp_path: Pa
     bad_scope["battlelines"] = []
     bad_scope["b_scale"] = {"generation_major": 2, "score": None}
     eval_path.write_text(json.dumps(bad_scope, indent=2), encoding="utf-8")
-    scope_gate = _validate_release_candidate(dest, candidate_source=candidate_source, prior_stable_version="2.4.0")
+    scope_gate = _validate_release_candidate(
+        dest, candidate_source=candidate_source, prior_stable_version="2.4.0"
+    )
     assert scope_gate["ready"] is False
     assert "clean_gate_requires_full_41_battlelines" in scope_gate["issues"]
 
@@ -376,7 +413,9 @@ def test_minor_transition_enforces_arithmetic_caps_and_git_identity(tmp_path: Pa
     bad_delta_v250 = copy.deepcopy(v250)
     bad_delta_v250["a_scale"]["delta_from_prior"] = 999.0
     eval_path.write_text(json.dumps(bad_delta_v250, indent=2), encoding="utf-8")
-    patch_prior_gate = _validate_release_candidate(dest, candidate_source=candidate_source, prior_stable_version="2.4.1")
+    patch_prior_gate = _validate_release_candidate(
+        dest, candidate_source=candidate_source, prior_stable_version="2.4.1"
+    )
     assert patch_prior_gate["ready"] is False
     assert any(
         issue.startswith("delta_from_prior_mismatch:")
@@ -384,7 +423,6 @@ def test_minor_transition_enforces_arithmetic_caps_and_git_identity(tmp_path: Pa
     )
 
     eval_path.write_text(json.dumps(v250, indent=2), encoding="utf-8")
-    # Patch prior version (2.4.99) falls back cleanly to v2.4.0.json; missing series prior fails closed:
     missing_minor_prior = _validate_release_candidate(
         dest,
         candidate_source=candidate_source,
@@ -398,6 +436,114 @@ def test_minor_transition_enforces_arithmetic_caps_and_git_identity(tmp_path: Pa
     )
     assert missing_series_prior["ready"] is False
     assert missing_series_prior["issues"] == ["missing_prior_stable_evaluation:v2.2.0"]
+
+
+def test_rubric_v1_enforces_stale_rubric_dual_stack_ci_and_kv_regression_caps(
+    tmp_path: Path,
+) -> None:
+    dest = _copy_ledger_subset(tmp_path)
+    horizon = _load_json(dest / "horizon.json")
+    v240 = _load_json(dest / "history" / "v2.4.0.json")
+
+    candidate_source = {
+        "git_commit": "1" * 40,
+        "git_tree": "2" * 40,
+        "git_dirty": False,
+        "package_version": "2.5.0",
+        "version_tag": "v2.5.0",
+    }
+
+    # 1. Reusing rubric_v0 on v2.5.0+ is rejected as stale_rubric_version
+    stale_v250 = copy.deepcopy(v240)
+    stale_v250["generation_status"] = "candidate"
+    stale_v250["semver"] = {"major": 2, "minor": 5, "patch": 0}
+    stale_v250["source"] = dict(candidate_source)
+    stale_v250["a_scale"]["delta_from_prior"] = 0.0
+    stale_issues = validate_evaluation_document(
+        stale_v250,
+        horizon=horizon,
+        expected_version="2.5.0",
+        candidate_source=candidate_source,
+        prior_evaluation=v240,
+    )
+    assert "stale_rubric_version:rubric_v0:expected_rubric_v1" in stale_issues
+
+    # 2. Missing rubric_v1 flags on battlelines fail closed
+    missing_flags_v250 = copy.deepcopy(stale_v250)
+    missing_flags_v250["rubric_version"] = "rubric_v1"
+    _recompute_scales(missing_flags_v250, horizon, candidate_major=2)
+    missing_flags_v250["a_scale"]["delta_from_prior"] = round(
+        float(missing_flags_v250["a_scale"]["score"]) - float(v240["a_scale"]["score"]),
+        1,
+    )
+    flag_issues = validate_evaluation_document(
+        missing_flags_v250,
+        horizon=horizon,
+        expected_version="2.5.0",
+        candidate_source=candidate_source,
+        prior_evaluation=v240,
+    )
+    assert "missing_dual_stack_or_ci_over_budget_flag:1.1" in flag_issues
+    assert "missing_kv_cache_or_control_tax_regression_flag:1.1" in flag_issues
+
+    # 3. B <= 16 cap enforced when dual_stack_or_ci_over_budget == True (e.g. 8.2 at B=23)
+    #    and C <= 12 cap enforced when kv_cache_or_control_tax_regression == True (e.g. 2.1 at C=16)
+    unclamped_v250 = copy.deepcopy(stale_v250)
+    _upgrade_battlelines_to_rubric_v1(unclamped_v250)
+    for row in unclamped_v250["battlelines"]:
+        if row["id"] == "8.2":
+            row["dual_stack_or_ci_over_budget"] = True  # B is 23 > 16
+        if row["id"] == "2.1":
+            row["kv_cache_or_control_tax_regression"] = True  # C is 16 > 12
+    _recompute_scales(unclamped_v250, horizon, candidate_major=2)
+    unclamped_v250["a_scale"]["delta_from_prior"] = round(
+        float(unclamped_v250["a_scale"]["score"]) - float(v240["a_scale"]["score"]),
+        1,
+    )
+    cap_issues = validate_evaluation_document(
+        unclamped_v250,
+        horizon=horizon,
+        expected_version="2.5.0",
+        candidate_source=candidate_source,
+        prior_evaluation=v240,
+    )
+    assert "b_cap_exceeded_when_dual_stack_or_ci_over_budget:8.2" in cap_issues
+    assert "c_cap_exceeded_when_kv_cache_or_control_tax_regression:2.1" in cap_issues
+
+    # 4. Clamping B=16 on 8.2 and C=12 on 2.1 satisfies rubric_v1 cleanly
+    clamped_v250 = copy.deepcopy(unclamped_v250)
+    for row in clamped_v250["battlelines"]:
+        if row["id"] == "8.2":
+            row["dimensions"]["B"] = 16
+        if row["id"] == "2.1":
+            row["dimensions"]["C"] = 12
+    _recompute_scales(clamped_v250, horizon, candidate_major=2)
+    clamped_v250["a_scale"]["delta_from_prior"] = round(
+        float(clamped_v250["a_scale"]["score"]) - float(v240["a_scale"]["score"]),
+        1,
+    )
+    assert (
+        validate_evaluation_document(
+            clamped_v250,
+            horizon=horizon,
+            expected_version="2.5.0",
+            candidate_source=candidate_source,
+            prior_evaluation=v240,
+        )
+        == []
+    )
+
+    # 5. Archive parity drift in archive/rubrics/rubric_v0.json is caught by ledger tree check
+    rubric_v0_file = dest / "archive" / "rubrics" / "rubric_v0.json"
+    drifted = _load_json(rubric_v0_file)
+    drifted["domain_weights"]["D5"] = 0.11
+    drifted["domain_weights"]["D6"] = 0.11
+    rubric_v0_file.write_text(json.dumps(drifted, indent=2), encoding="utf-8")
+    drift_receipt = validate_evaluation_ledger_tree(dest)
+    assert drift_receipt["ready"] is False
+    assert drift_receipt["issues_by_file"]["archive/rubrics/rubric_v0.json"] == [
+        "archived_rubric_parity_mismatch:rubric_v0"
+    ]
 
 
 def test_major_promotion_gate_and_version_regression_rejection(tmp_path: Path) -> None:
@@ -416,6 +562,7 @@ def test_major_promotion_gate_and_version_regression_rejection(tmp_path: Path) -
         "version_tag": "v3.0.0",
     }
     v300 = copy.deepcopy(v240)
+    v300["rubric_version"] = "rubric_v1"
     v300["generation_status"] = "candidate"
     v300["semver"] = {"major": 3, "minor": 0, "patch": 0}
     v300["source"] = dict(v300_src)
@@ -431,7 +578,10 @@ def test_major_promotion_gate_and_version_regression_rejection(tmp_path: Path) -
     v300["major_promotion_gate"] = {
         "from_major": 2,
         "to_major": 3,
-        "breaking_migration_contract": {"verified": True, "doc": "docs/product/release-readiness.md"},
+        "breaking_migration_contract": {
+            "verified": True,
+            "doc": "docs/product/release-readiness.md",
+        },
         "exit_gates": [
             {"id": gid, "met": True, "evidence_ref": f"proof:{gid}"}
             for gid in gate_ids
@@ -440,17 +590,22 @@ def test_major_promotion_gate_and_version_regression_rejection(tmp_path: Path) -
     v300_path = dest / "history" / "v3.0.0.json"
     v300_path.write_text(json.dumps(v300, indent=2), encoding="utf-8")
 
-    ok = _validate_release_candidate(dest, candidate_source=v300_src, prior_stable_version="2.4.0")
+    ok = _validate_release_candidate(
+        dest, candidate_source=v300_src, prior_stable_version="2.4.0"
+    )
     assert ok["ready"] is True
     assert ok["transition_kind"] == "major"
     assert ok["a_scale_score"] == 76.1
+    assert ok["b_scale_score"] == 79.6
 
     bad_major = copy.deepcopy(v300)
     bad_major["major_promotion_gate"]["breaking_migration_contract"]["verified"] = False
     bad_major["major_promotion_gate"]["exit_gates"][1]["met"] = False
     bad_major["major_promotion_gate"]["exit_gates"][0]["evidence_ref"] = ""
     v300_path.write_text(json.dumps(bad_major, indent=2), encoding="utf-8")
-    failed = _validate_release_candidate(dest, candidate_source=v300_src, prior_stable_version="2.4.0")
+    failed = _validate_release_candidate(
+        dest, candidate_source=v300_src, prior_stable_version="2.4.0"
+    )
     assert failed["ready"] is False
     assert "breaking_migration_contract_unverified" in failed["issues"]
     assert f"major_promotion_gate_unmet:{gate_ids[1]}" in failed["issues"]
@@ -460,7 +615,9 @@ def test_major_promotion_gate_and_version_regression_rejection(tmp_path: Path) -
     no_prior_major = copy.deepcopy(v300)
     no_prior_major.pop("major_promotion_gate")
     v300_path.write_text(json.dumps(no_prior_major, indent=2), encoding="utf-8")
-    unprotected_major = _validate_release_candidate(dest, candidate_source=v300_src, prior_stable_version=None)
+    unprotected_major = _validate_release_candidate(
+        dest, candidate_source=v300_src, prior_stable_version=None
+    )
     assert unprotected_major["ready"] is False
     assert unprotected_major["transition_kind"] == "major"
     assert "missing_major_promotion_gate" in unprotected_major["issues"]
@@ -490,14 +647,26 @@ def test_release_commit_qualification_and_cli_integration_with_evaluations_dir(
     repo = tmp_path / "pkg-repo"
     (repo / "loopx").mkdir(parents=True)
     subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True
+    )
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
-    (repo / "pyproject.toml").write_text('[project]\nname = "loopx"\nversion = "2.4.1"\n', encoding="utf-8")
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "loopx"\nversion = "2.4.1"\n', encoding="utf-8"
+    )
     (repo / "loopx" / "__init__.py").write_text('__version__ = "2.4.1"\n', encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "pyproject.toml", "loopx/__init__.py"], check=True)
-    subprocess.run(["git", "-C", str(repo), "commit", "-m", "patch 2.4.1"], check=True, capture_output=True)
-    commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-    tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True).strip()
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "pyproject.toml", "loopx/__init__.py"], check=True
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "patch 2.4.1"], check=True, capture_output=True
+    )
+    commit = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+    tree = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True
+    ).strip()
 
     source = {
         "git_commit": commit,
@@ -549,7 +718,9 @@ def test_release_commit_qualification_and_cli_integration_with_evaluations_dir(
     # Failing evaluation gate blocks release readiness
     broken_dest = tmp_path / "broken-eval"
     broken_dest.mkdir()
-    (broken_dest / "horizon.json").write_text((dest / "horizon.json").read_text(encoding="utf-8"), encoding="utf-8")
+    (broken_dest / "horizon.json").write_text(
+        (dest / "horizon.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
     (broken_dest / "history").mkdir()
     fail_receipt = build_exact_release_commit_qualification(
         manifest,

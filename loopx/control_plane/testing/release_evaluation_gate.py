@@ -6,12 +6,14 @@ import json
 import re
 import subprocess
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from .release_metadata import checkout_release_metadata
 
 
 HORIZON_SCHEMA_VERSION = "loopx_commander_horizon_v0"
+RUBRIC_SNAPSHOT_SCHEMA_VERSION = "loopx_commander_rubric_snapshot_v0"
 RELEASE_EVALUATION_SCHEMA_VERSION = "loopx_release_evaluation_v0"
 RELEASE_EVALUATION_GATE_RECEIPT_SCHEMA_VERSION = (
     "release_evaluation_gate_receipt_v0"
@@ -27,6 +29,19 @@ _EVALUATION_MODES = ("retrospective_git_audit", "release_gate_qualified")
 _GENERATION_STATUSES = ("eol", "superseded", "active_stable", "candidate", "horizon")
 _BREAKDOWN_SCOPES = ("domain_aggregate", "full_41_battlelines")
 _DIMENSION_KEYS = ("A", "B", "C", "D")
+
+
+@dataclass(frozen=True)
+class _RubricSpec:
+    rubric_version: str
+    effective_from_series: str | None
+    weights: dict[str, float]
+    battleline_meta: dict[str, tuple[str, int]]
+    domain_battlelines: dict[str, list[str]]
+    c_cap: float
+    d_cap: float
+    b_dual_stack_ci_cap: float | None
+    c_regression_cap: float | None
 
 
 def parse_semver_tuple(version: str) -> tuple[int, int, int]:
@@ -82,6 +97,12 @@ def _as_float(value: object, *, field: str) -> float:
     return float(value)
 
 
+def _as_optional_float(value: object, *, field: str) -> float | None:
+    if value is None:
+        return None
+    return _as_float(value, field=field)
+
+
 def _as_int(value: object, *, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{field} must be an integer")
@@ -100,6 +121,12 @@ def _as_str(value: object, *, field: str) -> str:
     return value.strip()
 
 
+def _as_optional_str(value: object, *, field: str) -> str | None:
+    if value is None:
+        return None
+    return _as_str(value, field=field)
+
+
 def _as_mapping(value: object, *, field: str) -> Mapping[str, object]:
     if not isinstance(value, Mapping):
         raise ValueError(f"{field} must be an object")
@@ -112,30 +139,135 @@ def _as_sequence(value: object, *, field: str) -> Sequence[object]:
     return value
 
 
+def _parse_caps(
+    raw_caps: object,
+    *,
+    prefix: str,
+) -> tuple[float, float, float | None, float | None]:
+    caps = _as_mapping(raw_caps, field=f"{prefix}.anti_bloat_caps")
+    c_cap = _as_float(
+        caps.get("c_without_paired_public_evidence_max"),
+        field=f"{prefix}.anti_bloat_caps.c_without_paired_public_evidence_max",
+    )
+    d_cap = _as_float(
+        caps.get("d_when_default_off_max"),
+        field=f"{prefix}.anti_bloat_caps.d_when_default_off_max",
+    )
+    b_dual_stack_ci_cap = _as_optional_float(
+        caps.get("b_when_dual_stack_or_ci_over_budget_max"),
+        field=f"{prefix}.anti_bloat_caps.b_when_dual_stack_or_ci_over_budget_max",
+    )
+    c_regression_cap = _as_optional_float(
+        caps.get("c_when_kv_cache_or_control_tax_regression_max"),
+        field=f"{prefix}.anti_bloat_caps.c_when_kv_cache_or_control_tax_regression_max",
+    )
+    return c_cap, d_cap, b_dual_stack_ci_cap, c_regression_cap
+
+
+def _parse_archived_rubric_snapshot(
+    snapshot: Mapping[str, object],
+    *,
+    expected_rubric_version: str,
+    canonical_battleline_domains: Mapping[str, str],
+    canonical_domain_battlelines: Mapping[str, Sequence[str]],
+    prefix: str,
+) -> _RubricSpec:
+    if snapshot.get("schema_version") != RUBRIC_SNAPSHOT_SCHEMA_VERSION:
+        raise ValueError(
+            f"{prefix}.schema_version must be {RUBRIC_SNAPSHOT_SCHEMA_VERSION}"
+        )
+    rubric_version = _as_str(
+        snapshot.get("rubric_version"), field=f"{prefix}.rubric_version"
+    )
+    if rubric_version != expected_rubric_version:
+        raise ValueError(
+            f"{prefix}.rubric_version mismatch: expected {expected_rubric_version!r}, "
+            f"got {rubric_version!r}"
+        )
+    effective_from = _as_optional_str(
+        snapshot.get("effective_from_series"),
+        field=f"{prefix}.effective_from_series",
+    )
+    if effective_from is not None:
+        parse_semver_tuple(effective_from)
+
+    weights_map = _as_mapping(
+        snapshot.get("domain_weights"), field=f"{prefix}.domain_weights"
+    )
+    weights: dict[str, float] = {}
+    for did in _EXPECTED_DOMAIN_IDS:
+        weights[did] = _as_float(
+            weights_map.get(did), field=f"{prefix}.domain_weights.{did}"
+        )
+    if abs(sum(weights.values()) - 1.0) > 1e-6:
+        raise ValueError(f"{prefix} domain weights must sum to 1.0")
+
+    c_cap, d_cap, b_dual_stack_ci_cap, c_regression_cap = _parse_caps(
+        snapshot.get("anti_bloat_caps"), prefix=prefix
+    )
+    raw_ids = [
+        _as_str(item, field=f"{prefix}.battleline_ids")
+        for item in _as_sequence(
+            snapshot.get("battleline_ids"), field=f"{prefix}.battleline_ids"
+        )
+    ]
+    if set(raw_ids) != set(canonical_battleline_domains) or len(raw_ids) != 41:
+        raise ValueError(f"{prefix}.battleline_ids must match the 41 canonical battlelines")
+
+    raw_tiers = _as_mapping(
+        snapshot.get("battleline_target_generation_major"),
+        field=f"{prefix}.battleline_target_generation_major",
+    )
+    battleline_meta: dict[str, tuple[str, int]] = {}
+    for bid, did in canonical_battleline_domains.items():
+        tier = _as_int(
+            raw_tiers.get(bid),
+            field=f"{prefix}.battleline_target_generation_major.{bid}",
+        )
+        battleline_meta[bid] = (did, tier)
+
+    return _RubricSpec(
+        rubric_version=rubric_version,
+        effective_from_series=effective_from,
+        weights=weights,
+        battleline_meta=battleline_meta,
+        domain_battlelines={
+            did: list(ids) for did, ids in canonical_domain_battlelines.items()
+        },
+        c_cap=c_cap,
+        d_cap=d_cap,
+        b_dual_stack_ci_cap=b_dual_stack_ci_cap,
+        c_regression_cap=c_regression_cap,
+    )
+
+
 def _validate_horizon(
     horizon: Mapping[str, object],
 ) -> tuple[
-    dict[str, float],
-    dict[str, tuple[str, int]],
-    dict[str, list[str]],
-    float,
-    float,
+    _RubricSpec,
+    dict[str, _RubricSpec],
     dict[int, list[str]],
 ]:
     if horizon.get("schema_version") != HORIZON_SCHEMA_VERSION:
         raise ValueError(f"horizon.schema_version must be {HORIZON_SCHEMA_VERSION}")
-    caps = _as_mapping(horizon.get("anti_bloat_caps"), field="horizon.anti_bloat_caps")
-    c_cap = _as_float(
-        caps.get("c_without_paired_public_evidence_max"),
-        field="horizon.anti_bloat_caps.c_without_paired_public_evidence_max",
+    rubric_version = _as_str(
+        horizon.get("rubric_version", "rubric_v0"),
+        field="horizon.rubric_version",
     )
-    d_cap = _as_float(
-        caps.get("d_when_default_off_max"),
-        field="horizon.anti_bloat_caps.d_when_default_off_max",
+    effective_from = _as_optional_str(
+        horizon.get("effective_from_series"),
+        field="horizon.effective_from_series",
+    )
+    if effective_from is not None:
+        parse_semver_tuple(effective_from)
+
+    c_cap, d_cap, b_dual_stack_ci_cap, c_regression_cap = _parse_caps(
+        horizon.get("anti_bloat_caps"), prefix="horizon"
     )
     domains = _as_sequence(horizon.get("domains"), field="horizon.domains")
     weights: dict[str, float] = {}
     battleline_meta: dict[str, tuple[str, int]] = {}
+    battleline_domains: dict[str, str] = {}
     domain_battlelines: dict[str, list[str]] = {}
     for raw_domain in domains:
         domain = _as_mapping(raw_domain, field="horizon.domain")
@@ -153,6 +285,7 @@ def _validate_horizon(
             if bid in battleline_meta:
                 raise ValueError(f"duplicate battleline id in horizon: {bid}")
             battleline_meta[bid] = (did, tier)
+            battleline_domains[bid] = did
             domain_ids.append(bid)
         domain_battlelines[did] = domain_ids
 
@@ -162,6 +295,36 @@ def _validate_horizon(
         raise ValueError("horizon domain weights must sum to 1.0")
     if len(battleline_meta) != 41:
         raise ValueError(f"horizon must define 41 battlelines, found {len(battleline_meta)}")
+
+    active_spec = _RubricSpec(
+        rubric_version=rubric_version,
+        effective_from_series=effective_from,
+        weights=weights,
+        battleline_meta=battleline_meta,
+        domain_battlelines=domain_battlelines,
+        c_cap=c_cap,
+        d_cap=d_cap,
+        b_dual_stack_ci_cap=b_dual_stack_ci_cap,
+        c_regression_cap=c_regression_cap,
+    )
+
+    archived_specs: dict[str, _RubricSpec] = {}
+    raw_archived = horizon.get("archived_rubrics")
+    if raw_archived is not None:
+        archived_map = _as_mapping(raw_archived, field="horizon.archived_rubrics")
+        for archived_key, raw_snap in archived_map.items():
+            key_str = _as_str(archived_key, field="horizon.archived_rubrics.key")
+            if key_str == rubric_version:
+                raise ValueError(
+                    f"active rubric {rubric_version!r} must not duplicate in archived_rubrics"
+                )
+            archived_specs[key_str] = _parse_archived_rubric_snapshot(
+                _as_mapping(raw_snap, field=f"horizon.archived_rubrics.{key_str}"),
+                expected_rubric_version=key_str,
+                canonical_battleline_domains=battleline_domains,
+                canonical_domain_battlelines=domain_battlelines,
+                prefix=f"horizon.archived_rubrics.{key_str}",
+            )
 
     exit_gates_by_major: dict[int, list[str]] = {}
     for raw_gen in _as_sequence(horizon.get("generations"), field="horizon.generations"):
@@ -175,7 +338,36 @@ def _validate_horizon(
             gate_ids.append(_as_str(gate.get("id"), field="horizon.exit_gate.id"))
         exit_gates_by_major[major] = gate_ids
 
-    return weights, battleline_meta, domain_battlelines, c_cap, d_cap, exit_gates_by_major
+    return active_spec, archived_specs, exit_gates_by_major
+
+
+def _resolve_rubric_for_evaluation(
+    evaluation: Mapping[str, object],
+    *,
+    active_spec: _RubricSpec,
+    archived_specs: Mapping[str, _RubricSpec],
+    expected_version: str,
+    issues: list[str],
+) -> _RubricSpec | None:
+    eval_rubric = _as_str(
+        evaluation.get("rubric_version", "rubric_v0"),
+        field="evaluation.rubric_version",
+    )
+    if (
+        active_spec.effective_from_series is not None
+        and parse_semver_tuple(expected_version)
+        >= parse_semver_tuple(active_spec.effective_from_series)
+        and eval_rubric != active_spec.rubric_version
+    ):
+        issues.append(
+            f"stale_rubric_version:{eval_rubric}:expected_{active_spec.rubric_version}"
+        )
+    if eval_rubric == active_spec.rubric_version:
+        return active_spec
+    if eval_rubric in archived_specs:
+        return archived_specs[eval_rubric]
+    issues.append(f"unknown_rubric_version:{eval_rubric}")
+    return None
 
 
 def _validate_domain_map(
@@ -206,11 +398,7 @@ def _validate_domain_map(
 def _validate_battlelines(
     evaluation: Mapping[str, object],
     *,
-    weights: Mapping[str, float],
-    battleline_meta: Mapping[str, tuple[str, int]],
-    domain_battlelines: Mapping[str, Sequence[str]],
-    c_cap: float,
-    d_cap: float,
+    spec: _RubricSpec,
     a_domains: Mapping[str, float],
     candidate_major: int,
     issues: list[str],
@@ -227,7 +415,7 @@ def _validate_battlelines(
     for raw_line in raw_lines:
         line = _as_mapping(raw_line, field="evaluation.battleline")
         bid = _as_str(line.get("id"), field="evaluation.battleline.id")
-        if bid not in battleline_meta:
+        if bid not in spec.battleline_meta:
             issues.append(f"unknown_battleline:{bid}")
             continue
         if bid in seen_scores:
@@ -253,22 +441,46 @@ def _validate_battlelines(
             line.get("default_off"),
             field=f"battlelines.{bid}.default_off",
         )
-        if not paired and dim_values["C"] > c_cap:
+        if not paired and dim_values["C"] > spec.c_cap:
             issues.append(f"c_cap_exceeded_without_paired_evidence:{bid}")
-        if default_off and dim_values["D"] > d_cap:
+        if default_off and dim_values["D"] > spec.d_cap:
             issues.append(f"d_cap_exceeded_when_default_off:{bid}")
+        if spec.b_dual_stack_ci_cap is not None:
+            raw_dual_stack = line.get("dual_stack_or_ci_over_budget")
+            if raw_dual_stack is None:
+                issues.append(f"missing_dual_stack_or_ci_over_budget_flag:{bid}")
+            elif (
+                _as_bool(
+                    raw_dual_stack,
+                    field=f"battlelines.{bid}.dual_stack_or_ci_over_budget",
+                )
+                and dim_values["B"] > spec.b_dual_stack_ci_cap
+            ):
+                issues.append(f"b_cap_exceeded_when_dual_stack_or_ci_over_budget:{bid}")
+        if spec.c_regression_cap is not None:
+            raw_kv_regression = line.get("kv_cache_or_control_tax_regression")
+            if raw_kv_regression is None:
+                issues.append(f"missing_kv_cache_or_control_tax_regression_flag:{bid}")
+            elif (
+                _as_bool(
+                    raw_kv_regression,
+                    field=f"battlelines.{bid}.kv_cache_or_control_tax_regression",
+                )
+                and dim_values["C"] > spec.c_regression_cap
+            ):
+                issues.append(f"c_cap_exceeded_when_kv_cache_or_control_tax_regression:{bid}")
         if bid == "7.2" and not benchmark_uplift_claimed:
-            if paired or dim_values["C"] > c_cap:
+            if paired or dim_values["C"] > spec.c_cap:
                 issues.append("benchmark_uplift_claim_inconsistent:7.2")
         seen_scores[bid] = score
 
-    missing = sorted(set(battleline_meta) - set(seen_scores))
+    missing = sorted(set(spec.battleline_meta) - set(seen_scores))
     if missing:
         issues.append(f"missing_battlelines:{','.join(missing[:5])}")
         return
 
     for did in _EXPECTED_DOMAIN_IDS:
-        ids = domain_battlelines[did]
+        ids = spec.domain_battlelines[did]
         mean_a = round(sum(seen_scores[bid] for bid in ids) / len(ids), 1)
         if abs(mean_a - a_domains[did]) > 0.1:
             issues.append(f"domain_a_average_mismatch:{did}")
@@ -282,7 +494,7 @@ def _validate_battlelines(
         issues.append("b_scale_generation_major_mismatch")
     b_domains = _validate_domain_map(
         b_scale.get("domain_scores"),
-        weights=weights,
+        weights=spec.weights,
         reported_total=b_reported,
         label="b_scale",
         issues=issues,
@@ -291,8 +503,8 @@ def _validate_battlelines(
     for did in _EXPECTED_DOMAIN_IDS:
         core_ids = [
             bid
-            for bid in domain_battlelines[did]
-            if battleline_meta[bid][1] <= candidate_major
+            for bid in spec.domain_battlelines[did]
+            if spec.battleline_meta[bid][1] <= candidate_major
         ]
         core_count += len(core_ids)
         if core_ids:
@@ -446,9 +658,7 @@ def validate_evaluation_document(
     if status not in _GENERATION_STATUSES:
         issues.append(f"invalid_generation_status:{status}")
 
-    weights, battleline_meta, domain_battlelines, c_cap, d_cap, exit_gates_by_major = (
-        _validate_horizon(horizon)
-    )
+    active_spec, archived_specs, exit_gates_by_major = _validate_horizon(horizon)
     _validate_source_and_git(
         evaluation,
         expected_version=expected_version,
@@ -458,12 +668,21 @@ def validate_evaluation_document(
         enforce_clean_gate=enforce_clean_gate,
         issues=issues,
     )
+    resolved_spec = _resolve_rubric_for_evaluation(
+        evaluation,
+        active_spec=active_spec,
+        archived_specs=archived_specs,
+        expected_version=expected_version,
+        issues=issues,
+    )
+    if resolved_spec is None:
+        return sorted(set(issues))
 
     a_scale = _as_mapping(evaluation.get("a_scale"), field="evaluation.a_scale")
     a_reported = _as_float(a_scale.get("score"), field="evaluation.a_scale.score")
     a_domains = _validate_domain_map(
         a_scale.get("domain_scores"),
-        weights=weights,
+        weights=resolved_spec.weights,
         reported_total=a_reported,
         label="a_scale",
         issues=issues,
@@ -495,11 +714,7 @@ def validate_evaluation_document(
             candidate_major = parse_semver_tuple(expected_version)[0]
             _validate_battlelines(
                 evaluation,
-                weights=weights,
-                battleline_meta=battleline_meta,
-                domain_battlelines=domain_battlelines,
-                c_cap=c_cap,
-                d_cap=d_cap,
+                spec=resolved_spec,
                 a_domains=a_domains,
                 candidate_major=candidate_major,
                 issues=issues,
@@ -669,15 +884,97 @@ def validate_release_evaluation_gate(
     }
 
 
+def _validate_horizon_target_generations(
+    horizon: Mapping[str, object],
+    *,
+    active_spec: _RubricSpec,
+) -> list[str]:
+    issues: list[str] = []
+    for raw_gen in _as_sequence(horizon.get("generations"), field="horizon.generations"):
+        gen = _as_mapping(raw_gen, field="horizon.generation")
+        if "target_battlelines" not in gen:
+            continue
+        major = _as_int(gen.get("major"), field="horizon.generation.major")
+        synthetic_eval: dict[str, object] = {
+            "qualification_evidence": {"claims_net_benchmark_uplift": True},
+            "a_scale": {
+                "score": gen.get("target_a_scale"),
+                "domain_scores": gen.get("target_a_domain_scores"),
+            },
+            "b_scale": {
+                "generation_major": major,
+                "battleline_count": gen.get("target_b_battleline_count"),
+                "score": gen.get("target_b_scale"),
+                "domain_scores": gen.get("target_b_domain_scores"),
+            },
+            "battlelines": gen.get("target_battlelines"),
+        }
+        gen_issues: list[str] = []
+        a_domains = _validate_domain_map(
+            gen.get("target_a_domain_scores"),
+            weights=active_spec.weights,
+            reported_total=_as_float(
+                gen.get("target_a_scale"),
+                field=f"horizon.generation.{major}.target_a_scale",
+            ),
+            label=f"horizon_gen_{major}_a_scale",
+            issues=gen_issues,
+        )
+        _validate_battlelines(
+            synthetic_eval,
+            spec=active_spec,
+            a_domains=a_domains,
+            candidate_major=major,
+            issues=gen_issues,
+        )
+        issues.extend(f"horizon_target_gen_{major}:{item}" for item in gen_issues)
+    return sorted(set(issues))
+
+
+def _validate_archive_rubric_parity(
+    evaluations_dir: Path,
+    *,
+    active_spec: _RubricSpec,
+    archived_specs: Mapping[str, _RubricSpec],
+    all_issues: dict[str, list[str]],
+) -> None:
+    if not archived_specs:
+        return
+    canonical_domains = {
+        bid: meta[0] for bid, meta in active_spec.battleline_meta.items()
+    }
+    rubrics_dir = evaluations_dir / "archive" / "rubrics"
+    for rubric_id, expected_spec in sorted(archived_specs.items()):
+        rel_key = f"archive/rubrics/{rubric_id}.json"
+        snap_path = rubrics_dir / f"{rubric_id}.json"
+        if not snap_path.is_file():
+            all_issues[rel_key] = [f"missing_archived_rubric_file:{rubric_id}"]
+            continue
+        try:
+            disk_payload = _load_json_object(snap_path, label=rel_key)
+            disk_spec = _parse_archived_rubric_snapshot(
+                disk_payload,
+                expected_rubric_version=rubric_id,
+                canonical_battleline_domains=canonical_domains,
+                canonical_domain_battlelines=active_spec.domain_battlelines,
+                prefix=rel_key,
+            )
+        except ValueError as exc:
+            all_issues[rel_key] = [f"invalid_archived_rubric_snapshot:{exc}"]
+            continue
+        if disk_spec != expected_spec:
+            all_issues[rel_key] = [f"archived_rubric_parity_mismatch:{rubric_id}"]
+
+
 def validate_evaluation_ledger_tree(
     evaluations_dir: Path,
     *,
     repo_root: Path | None = None,
     verify_git_tags: bool = False,
 ) -> dict[str, object]:
-    """Validate horizon.json, all history/*.json snapshots, and current.json together."""
+    """Validate horizon.json, archived rubrics, all history/*.json, and current.json."""
     horizon = _load_json_object(evaluations_dir / "horizon.json", label="horizon")
-    _validate_horizon(horizon)
+    active_spec, archived_specs, _exit_gates = _validate_horizon(horizon)
     history_dir = evaluations_dir / "history"
     history_files = sorted(
         history_dir.glob("v*.json"),
@@ -687,6 +984,18 @@ def validate_evaluation_ledger_tree(
         raise ValueError("evaluations/history must contain at least one release evaluation")
 
     all_issues: dict[str, list[str]] = {}
+    horizon_target_issues = _validate_horizon_target_generations(
+        horizon, active_spec=active_spec
+    )
+    if horizon_target_issues:
+        all_issues["horizon.json"] = horizon_target_issues
+    _validate_archive_rubric_parity(
+        evaluations_dir,
+        active_spec=active_spec,
+        archived_specs=archived_specs,
+        all_issues=all_issues,
+    )
+
     prior_eval: Mapping[str, object] | None = None
     for path in history_files:
         version = path.stem.removeprefix("v")
@@ -731,6 +1040,7 @@ def validate_evaluation_ledger_tree(
     return {
         "schema_version": RELEASE_EVALUATION_GATE_RECEIPT_SCHEMA_VERSION,
         "ready": not all_issues,
+        "active_rubric_version": active_spec.rubric_version,
         "history_count": len(history_files),
         "issues_by_file": all_issues,
         "checkout_version": (

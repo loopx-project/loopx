@@ -1712,10 +1712,13 @@ Evaluation Ledger under
 [releases/evaluations/INDEX.md](releases/evaluations/INDEX.md)
 (`loopx/control_plane/testing/release_evaluation_gate.py`):
 
-- **`horizon.{json,md}`**: freezes the constant 8-domain (`D1..D8`, weights
-  `16/16/15/14/12/10/10/7%`) / 41-battleline rubric (`30` `2.x_core` + `11`
-  `3.x/4.x_horizon`), `4×25` dimension anti-bloat caps (`C <= 15` without
-  `paired_public_evidence`, `D <= 12` when `default_off`), `open_protocol_core`
+- **`horizon.{json,md}`**: freezes the active `rubric_v1` 8-domain (`D1..D8`,
+  weights `16/16/15/14/10/12/10/7%`, effective from `v2.5.0`) / 41-battleline
+  rubric (`31` `2.x_core` + `10` `3.x/4.x_horizon` after promoting `2.5` semantic
+  compaction into `2.x_core`), `4×25` dimension anti-bloat caps (`B <= 16` when
+  `dual_stack_or_ci_over_budget`, `C <= 15` without `paired_public_evidence`,
+  `C <= 12` when `kv_cache_or_control_tax_regression`, `D <= 12` when
+  `default_off`), archived `rubric_v0` parity for `<= v2.4.x`, `open_protocol_core`
   public-repo criteria, and Major `(a)` exit gates.
 - **`history/`**: maintains an unbroken, version-ordered record across every
   released `a.b` series (`v0.1.3` onward). Releases prior to `v2.3.0` carry
