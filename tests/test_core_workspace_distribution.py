@@ -17,6 +17,7 @@ from zipfile import ZipFile
 
 import pytest
 
+from loopx.paths import global_registry_path
 from tests.control_plane.codex_checkpoint_fixture import reference_metadata_oracle, read_cli_policy_payload
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from tests.control_plane.test_peer_source_store import source_request
@@ -211,7 +212,7 @@ def _read(port, path, *, status=200):
 
 
 @contextmanager
-def _running_workspace(python, cwd, arguments, log_path, port):
+def _running_workspace(python, cwd, arguments, log_path, port, *, ready_path="/api/chat/readiness"):
     with log_path.open("w", encoding="utf-8") as log, subprocess.Popen(
         [python, "-I", "-X", "importtime", "-m", "loopx.entrypoint", *arguments],
         cwd=cwd, env=_environment(python), stdout=log, stderr=log,
@@ -220,11 +221,11 @@ def _running_workspace(python, cwd, arguments, log_path, port):
             deadline = time.monotonic() + 25
             while process.poll() is None and time.monotonic() < deadline:
                 try:
-                    ready = json.loads(_read(port, "/api/chat/readiness"))
+                    ready = json.loads(_read(port, ready_path))
                 except (ConnectionError, TimeoutError):
                     time.sleep(0.1)
                 else:
-                    assert ready["state"] == "ready"
+                    assert ready.get("readiness", ready)["state"] == "ready"
                     yield ready["runtime_identity"]
                     return
             pytest.fail(log_path.read_text(encoding="utf-8", errors="replace")[-4000:])
@@ -257,8 +258,9 @@ def test_workspace_reads_the_original_task_and_core_replays_after_removal(core_p
 
     before = _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY)
     assert before["package_fingerprint"]
-    absent = _run(core_python, ["dashboard"], workspace, expected=2)
-    assert "install the matching loopx-workspace wheel" in absent.stderr
+    for command in ("dashboard", "serve-status"):
+        absent = _run(core_python, [command], workspace, expected=2)
+        assert "install the matching loopx-workspace wheel" in absent.stderr
     completed = json.loads(_run(core_python, arguments, workspace).stdout)
     turn_key = _assert_committed(core_python, workspace, runtime, completed)
     journal = runtime / "goals" / GOAL / "turns" / f"{turn_key.removeprefix('sha256:')}.json"
@@ -315,12 +317,14 @@ print(json.dumps({
                 for entry in group.get("commands", [])
                 if (match := re.match(r"loopx ([a-z0-9-]+)(?: |$)", entry.get("command", "")))
             }
-            assert not (listed_names & {"chat", "chat-endpoint", "dashboard"})
+            assert not (listed_names & {"chat", "chat-endpoint", "dashboard", "serve-status"})
             partial_identity = _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY)
             assert "package_fingerprint" not in partial_identity
             assert manager_view("agents") == agents
             assert manager_view("portfolio", expected=1)["reason"] == "missing_files"
-            for blocked in (["dashboard", "--help"], ["dashboard"], ["chat-endpoint", "--help"], ["chat"]):
+            for blocked in (
+                ["dashboard", "--help"], ["dashboard"], ["chat-endpoint", "--help"], ["chat"], ["serve-status"],
+            ):
                 denied = _run(core_python, blocked, workspace, expected=2)
                 assert "install the matching loopx-workspace wheel" in denied.stderr
         finally:
@@ -353,6 +357,23 @@ print(json.dumps([row["quota"]["spent_slots"] for group in status["groups"].valu
         options.extend([option, str(tmp_path / "unconfigured-host")])
     history_query = urlencode({"goal_id": GOAL, "agent_id": AGENT})
     detail_query = urlencode({"goal_id": GOAL, "todo_id": todo_id})
+    native_status_options = ["--host", "127.0.0.1", "--port", str(port), "--limit", "80"]
+    local_status = [*route, "serve-status", *native_status_options]
+    desktop_runtime = tmp_path / "desktop-runtime"
+    global_status = ["--runtime-root", str(desktop_runtime), "serve-status", "--global-registry", *native_status_options]
+    for argv, expected_registry, expected_runtime, goal_count in (
+        (local_status, registry, runtime, 1),
+        (global_status, global_registry_path(desktop_runtime), desktop_runtime, 0),
+    ):
+        with _running_workspace(
+            core_python, workspace, argv, tmp_path / "serve-status.log", port, ready_path="/?readiness=1",
+        ) as identity:
+            assert identity == combined
+            status = json.loads(_read(port, "/status.json"))
+            assert Path(status["registry"]).resolve() == expected_registry.resolve()
+            assert Path(status["runtime_root"]).resolve() == expected_runtime.resolve()
+            assert status["goal_count"] == goal_count
+
     observed = []
     for command in ("dashboard", "chat"):
         log = tmp_path / f"{command}.log"
@@ -397,6 +418,8 @@ print(json.dumps([row["quota"]["spent_slots"] for group in status["groups"].valu
     assert _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY) == before
     assert "loopx dashboard" not in _run(core_python, ["--help"], workspace).stdout
     _run(core_python, ["dashboard"], workspace, expected=2)
+    absent = _run(core_python, ["serve-status"], workspace, expected=2)
+    assert "install the matching loopx-workspace wheel" in absent.stderr
     replay = json.loads(_run(core_python, [*arguments, "--resume-turn-key", turn_key], workspace).stdout)
     assert not any(replay["effects"][name] for name in ("host_invoked", "state_written", "quota_spent"))
     assert _assert_committed(core_python, workspace, runtime, replay) == turn_key

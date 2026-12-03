@@ -117,7 +117,11 @@ def register_support_control_commands(
     register_workbench_command(subparsers, add_subcommand_format)
 
     _register_registry_inspection_commands(subparsers)
+    register_serve_status_command(subparsers)
+    register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
 
+
+def register_serve_status_command(subparsers: argparse._SubParsersAction) -> None:
     serve_status_parser = subparsers.add_parser(
         "serve-status", help="Serve live status JSON for the local dashboard."
     )
@@ -167,7 +171,6 @@ def register_support_control_commands(
     serve_status_parser.add_argument(
         "--verbose", action="store_true", help="Print HTTP request logs."
     )
-    register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
 
 
 def _start_failure_markdown(
