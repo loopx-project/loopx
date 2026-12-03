@@ -21,8 +21,8 @@ from tests.control_plane.test_turn_host_decision_capture import (
 
 
 def _captured_request(original, tmp_path):
-    request, source = original
-    plan = build_loopx_turn_plan(request["turn_envelope"], work_contract=source,
+    _legacy, source = original
+    plan = build_loopx_turn_plan(source,
         host="generic-cli", execution_mode="isolated-headless", turn_instance_id="complete-wire")
     plan = prepare_turn_decision_capture(plan, journal_path=tmp_path / "wire" / "journal.json",
         decision=source, existing_journal=False)
@@ -151,7 +151,7 @@ def test_complete_host_keeps_notification_and_execution_boundaries(
 
 def test_private_plan_lineage_is_not_a_host_wire(complete_host_request):
     request, source = complete_host_request
-    plan = build_loopx_turn_plan(request["turn_envelope"], work_contract=source,
+    plan = build_loopx_turn_plan(source,
         host="generic-cli", execution_mode="isolated-headless", turn_instance_id="private-plan")
     assert turn_host_lineage(plan) == turn_host_lineage(request)
     with pytest.raises(ValueError, match="host request schema"):
