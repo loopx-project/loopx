@@ -247,7 +247,8 @@ def _readback(
     target_payload = load_registry(target_registry)
     source_goal = _goal(source_payload, goal_id)
     target_goal = _goal(target_payload, goal_id)
-    synced_at = str(sync_payload.get("updated_at") or "").strip()
+    goal_synced_at = sync_payload.get("goal_synced_at")
+    synced_at = goal_synced_at if isinstance(goal_synced_at, str) else ""
     source_is_target = _same_path(source_registry, target_registry)
 
     expected_goal = source_goal
@@ -276,7 +277,8 @@ def _readback(
         source_is_target
         or (
             target_goal is not None
-            and str(target_goal.get("synced_at") or "") == synced_at
+            and synced_at.strip()
+            and target_goal.get("synced_at") == synced_at
         )
     )
     verified = bool(

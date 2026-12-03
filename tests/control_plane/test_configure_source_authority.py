@@ -8,6 +8,7 @@ import sys
 
 import pytest
 
+from loopx import global_registry
 from loopx.chat_action_store import ChatActionStore
 from loopx.chat_actions import ChatActionService
 from loopx.configuration_transaction import goal_capability_configuration_revision
@@ -222,6 +223,49 @@ def test_goal_configuration_locks_and_reads_back_symlinked_target(mirrored_goal)
     assert policy(source)["max_children"] == 4
     assert policy(mirror)["max_children"] == 4
     assert policy(backing)["max_children"] == 3
+
+
+@pytest.mark.parametrize("replace_timestamp", [False, True])
+def test_goal_configuration_verifies_the_retained_projection_timestamp(
+    mirrored_goal, monkeypatch, replace_timestamp,
+):
+    source, mirror, runtime = mirrored_goal
+    previous_source = source.read_bytes()
+    sync_time = "2026-01-01T00:00:01+00:00"
+    monkeypatch.setattr(global_registry, "now_local", lambda: sync_time)
+    options = dict(
+        registry_path=source, goal_id="example",
+        runtime_root_override=str(runtime), execute=True, max_children=4,
+    )
+    first = configure_goal_with_global_sync(**options)
+    assert first["ok"] is True
+    retained_time = json.loads(mirror.read_bytes())["goals"][0]["synced_at"]
+    assert retained_time == sync_time
+
+    source.write_bytes(previous_source)
+    sync_time = "2026-01-01T00:00:02+00:00"
+    if replace_timestamp:
+        def sync_and_replace_timestamp(**kwargs):
+            result = sync_project_registry_to_global(**kwargs)
+            if not kwargs.get("dry_run"):
+                projection = json.loads(mirror.read_bytes())
+                projection["goals"][0]["synced_at"] = sync_time
+                mirror.write_text(json.dumps(projection))
+            return result
+
+        monkeypatch.setattr(
+            configure_goal_service, "sync_project_registry_to_global", sync_and_replace_timestamp,
+        )
+
+    result = configure_goal_with_global_sync(**options)
+    receipt = result["global_sync"]
+    assert result["written"] is True
+    assert receipt["sync"]["updated_at"] == sync_time
+    assert receipt["sync"]["goal_synced_at"] == retained_time
+    assert receipt["readback"]["verified"] is not replace_timestamp
+    assert receipt["readback"]["synced_at_match"] is not replace_timestamp
+    assert result["ok"] is not replace_timestamp
+    assert policy(source) == policy(mirror)
 
 
 def test_stale_mirror_reads_source_and_rejects_stale_source_revision(mirrored_goal):
