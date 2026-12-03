@@ -11,6 +11,7 @@ import pytest
 from loopx.cli_commands.lark_inbox import _required_extension_permissions
 from loopx.extensions.lark import LARK_COLLECTOR_PERMISSION, LARK_INBOX_WRITE_PERMISSION
 from loopx.extensions.lark.bot_scopes import INBOX_BOT_SCOPES
+from loopx.extensions.lark.event_inbox import acknowledge_lark_event_inbox
 from loopx.extensions.lark.group_history import (
     catch_up_lark_group_history,
     project_lark_group_message_link_evidence,
@@ -946,6 +947,70 @@ def test_link_projection_deduplicates_urls_without_returning_message_body() -> N
     )
     assert evidence["owner_private_evidence_returned"] is True
     assert evidence["raw_message_content_returned"] is False
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_history_preserves_formatted_direct_parent_across_replay(tmp_path: Path, legacy: bool) -> None:
+    project, config = _project(tmp_path)
+    child = {**_message("om_child", "Please use that one."), "chat_id": "oc_fixture_a"}
+    inbox = project / ".loopx/inbox/requirements-a"
+    archive = inbox / "om_child.json"
+    if legacy:
+        result = ingest_routed_lark_event_inbox(project=project, config_path=config, events=[{
+            **child, "schema_version": "lark_event_inbox_event_v0",
+        }], execute=True)
+        assert result["accepted_count"] == 1
+        before = json.loads(archive.read_bytes())
+        before["sender_id"] = "ou_first_capture"
+        archive.write_text(json.dumps(before))
+        cfg = json.loads(config.read_text())["routes"][0]["event_inbox_config"]
+        acknowledge_lark_event_inbox(project=project, config_path=cfg, message_ids=["om_child"], execute=True)
+        processed = (inbox / "processed.json").read_bytes()
+    runner = PageRunner([{"messages": [{**child, "reply_to": "om_parent", "root_id": "om_topic",
+                                   "sender": {"sender_type": "user", "id": "ou_current_app"}}], "has_more": False}])
+    receipt = _catch_up(project, config, runner, execute=True)
+    assert receipt["ok"] is True
+    assert receipt["accepted_count"] == (0 if legacy else 1)
+    assert receipt["duplicate_count"] == int(legacy)
+    assert receipt["inbox_state_mutated"] is True
+    stored = json.loads((project / ".loopx/inbox/requirements-a/om_child.json").read_text())
+    assert stored["parent_id"] == "om_parent"
+    assert stored["reply_to_bot"] is False
+    assert stored["reply_context_verified"] is False
+    if legacy:
+        assert stored == {**before, "parent_id": "om_parent"}
+        assert (inbox / "processed.json").read_bytes() == processed
+
+
+@pytest.mark.parametrize("change", [
+    {"reply_to": "om_other", "parent_id": "om_parent"}, {"reply_to": "om_child"}, {"reply_to": 17},
+])
+def test_history_refuses_unusable_direct_parent_before_capture(tmp_path: Path, change) -> None:
+    project, config = _project(tmp_path)
+    runner = PageRunner([{"messages": [{**_message("om_child", "A short reply"), **change}], "has_more": False}])
+    receipt = _catch_up(project, config, runner, execute=True)
+    assert receipt["ok"] is False
+    assert receipt["cursor_state_mutated"] is False
+    assert not (project / ".loopx/inbox/requirements-a/om_child.json").exists()
+
+
+@pytest.mark.parametrize("retained_change", [
+    {"parent_id": "om_other"}, {"content": "Different capture"}, {"route_key": "other-source"},
+])
+def test_legacy_parent_recovery_requires_same_capture(tmp_path: Path, retained_change: dict[str, str]) -> None:
+    project, config = _project(tmp_path)
+    child = {**_message("om_child", "A short reply"), "chat_id": "oc_fixture_a"}
+    ingest_routed_lark_event_inbox(project=project, config_path=config, events=[{
+        **child, "schema_version": "lark_event_inbox_event_v0",
+    }], execute=True)
+    archive = project / ".loopx/inbox/requirements-a/om_child.json"
+    archive.write_text(json.dumps({**json.loads(archive.read_text()), **retained_change}))
+    original = archive.read_bytes()
+    runner = PageRunner([{"messages": [{**child, "reply_to": "om_parent"}], "has_more": False}])
+    result = _catch_up(project, config, runner, execute=True)
+    assert result["status"] == "group_history_inbox_readback_failed"
+    assert result["cursor_state_mutated"] is False
+    assert archive.read_bytes() == original
 
 
 def test_history_ingests_expanded_thread_replies_with_own_identity(

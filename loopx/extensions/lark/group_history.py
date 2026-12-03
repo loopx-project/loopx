@@ -33,6 +33,7 @@ from .group_history_cursor import (
     resolve_group_history_window,
     write_group_history_cursor,
 )
+from .identity_shapes import observed_direct_parent
 from .routed_inbox import ingest_routed_lark_event_inbox
 
 EVIDENCE_SCHEMA_VERSION = "lark_group_message_link_evidence_v0"
@@ -250,7 +251,10 @@ def _canonical_events(
             event["sender_type"] = sender_type
         if sender_id:
             event["sender_id"] = sender_id
-        for field in ("parent_id", "root_id", "thread_id"):
+        parent_id = observed_direct_parent(message)
+        if parent_id:
+            event["parent_id"] = parent_id
+        for field in ("root_id", "thread_id"):
             if message.get(field) not in (None, ""):
                 event[field] = message[field]
         # Preserve structured positive *and negative* mention evidence.  The
@@ -386,6 +390,7 @@ def _verify_inbox_events(
             or payload.get("message_id") != event["message_id"]
             or payload.get("route_key") != route["route_key"]
             or payload.get("content") != expected_content
+            or (event.get("parent_id") and payload.get("parent_id") != event["parent_id"])
         ):
             raise ValueError("Lark group-history inbox readback mismatch")
         verified += 1
@@ -538,6 +543,7 @@ def catch_up_lark_group_history(
         config_path=config["config_path"],
         events=events,
         execute=execute,
+        recover_history_parent=True,
     )
     if not execute:
         return {

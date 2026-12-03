@@ -361,6 +361,7 @@ def ingest_routed_lark_event_inbox(
     config_path: str | Path,
     events: Sequence[object],
     execute: bool = False,
+    recover_history_parent: bool = False,
 ) -> dict[str, Any]:
     """Backfill collector events by configured chat without cross-route fallback."""
 
@@ -371,6 +372,7 @@ def ingest_routed_lark_event_inbox(
             config_path=config_path,
             events=events,
             execute=execute,
+            recover_history_parent=recover_history_parent,
         )
     _, routes = _collector_routes(project=project, config_path=config_path)
     by_chat = {str(route["chat_id"]): route for route in routes}
@@ -395,6 +397,7 @@ def ingest_routed_lark_event_inbox(
             config_path=route_config,
             events=values,
             execute=execute,
+            recover_history_parent=recover_history_parent,
         )
         for route_config, values in grouped.items()
     ]

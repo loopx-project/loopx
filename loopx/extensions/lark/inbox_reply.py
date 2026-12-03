@@ -16,7 +16,7 @@ from .event_inbox import (
     _event_from_file,
     load_lark_event_inbox_config,
 )
-from .identity_shapes import LARK_APP_ID_PATTERN, LARK_OPEN_ID_PATTERN
+from .identity_shapes import LARK_APP_ID_PATTERN, LARK_OPEN_ID_PATTERN, reply_parent_observations
 from .inbox_reactions import complete_lark_event_inbox_reactions
 from .presentation.markdown_post import (
     lark_markdown_post_content,
@@ -370,24 +370,11 @@ def _result(
     return packet
 
 
-def _reply_parents(message: Mapping[str, Any]) -> list[str] | None:
-    """Read the raw parent and its CLI alias with malformed evidence kept unknown."""
-    parents = []
-    for field in ("parent_id", "reply_to"):
-        value = message.get(field)
-        if value in (None, ""):
-            continue
-        if not isinstance(value, str) or not MESSAGE_ID_PATTERN.fullmatch(value):
-            return None
-        parents.append(value)
-    return parents
-
-
 def _private_root_readback_matches(message: Mapping[str, Any], chat_id: str) -> bool | None:
     """A new result must be visible in its authorized main chat."""
     if not message.get("chat_id"):
         return None
-    parents = _reply_parents(message)
+    parents = reply_parent_observations(message)
     if message.get("chat_id") != chat_id or parents or message.get("root_id") not in (None, "", message.get("message_id")):
         return False
     if parents is None:
@@ -460,7 +447,7 @@ def _source_thread_readback_matches(
     position = "" if raw_position is None else str(raw_position).strip()
     if position == "-1":
         return False
-    parents = _reply_parents(message)
+    parents = reply_parent_observations(message)
     if parents and any(parent != source_message_id for parent in parents):
         return False
     if not parents or (position and re.fullmatch(r"[0-9]{1,12}", position) is None):

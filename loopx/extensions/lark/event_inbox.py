@@ -745,12 +745,31 @@ class LarkTopicInboxIntake:
             path.unlink(missing_ok=True)
 
 
+def _recover_history_parent(path: Path, event: Mapping[str, Any]) -> bool:
+    """Fill a missing parent only on a matching route-bound historical capture."""
+    if not path.is_file():
+        return False
+    saved = json.loads(path.read_bytes())
+    # The direct parent belongs to this message. A sender's Open ID is
+    # app-scoped and the first capture's attribution stays exactly as stored.
+    if (not isinstance(saved, dict) or "parent_id" in saved or saved.get("reply_to_bot")
+            or not event.get("route_key")
+            or saved.get("schema_version") != EVENT_SCHEMA_VERSION
+            or any(saved.get(key) != event.get(key) for key in ("message_id", "route_key", "content"))
+            or any(saved.get(key) and event.get(key) and saved[key] != event[key]
+                   for key in ("root_id", "thread_id", "sender_type", "create_time"))):
+        return False
+    write_private_json_atomic(path, {**saved, "parent_id": event["parent_id"]})
+    return True
+
+
 def ingest_lark_event_inbox(
     *,
     project: str | Path,
     config_path: str | Path,
     events: Sequence[object],
     execute: bool = False,
+    recover_history_parent: bool = False,
 ) -> dict[str, Any]:
     """Persist canonical compact events supplied by a host collector or backfill."""
 
@@ -766,6 +785,7 @@ def ingest_lark_event_inbox(
         if (event := _event_from_file(path)) is not None
     }
     accepted: dict[str, dict[str, Any]] = {}
+    parent_candidates: dict[str, dict[str, Any]] = {}
     invalid_count = 0
     duplicate_count = 0
     for payload in events:
@@ -780,19 +800,29 @@ def ingest_lark_event_inbox(
             invalid_count += 1
             continue
         message_id = event["message_id"]
+        if recover_history_parent and event.get("parent_id"):
+            parent_candidates[message_id] = event
         if message_id in existing_message_ids or message_id in accepted:
             duplicate_count += 1
             continue
         accepted[message_id] = event
 
-    if execute and accepted:
+    recovered = False
+    if execute and (accepted or parent_candidates):
         inbox.mkdir(parents=True, exist_ok=True)
         os.chmod(inbox, 0o700)
-        for event in accepted.values():
-            path = inbox / f"{event['message_id']}.json"
-            write_private_json_atomic(
-                path, {"schema_version": EVENT_SCHEMA_VERSION, **event},
-            )
+        # A concurrent first capture must not overwrite an already recovered parent.
+        with exclusive_file_lock(inbox / ".state" / "capture", operation="capture_lark_event_inbox"):
+            for message_id, event in list(accepted.items()):
+                path = inbox / f"{message_id}.json"
+                if path.exists() and _event_from_file(path) is not None:
+                    duplicate_count += 1
+                    del accepted[message_id]
+                    continue
+                write_private_json_atomic(path, {"schema_version": EVENT_SCHEMA_VERSION, **event})
+            for message_id in parent_candidates.keys() - accepted.keys():
+                path = inbox / f"{message_id}.json"
+                recovered |= _recover_history_parent(path, parent_candidates[message_id])
     return {
         "ok": True,
         "schema_version": "lark_event_inbox_ingest_v0",
@@ -801,7 +831,7 @@ def ingest_lark_event_inbox(
         "accepted_count": len(accepted),
         "invalid_count": invalid_count,
         "duplicate_count": duplicate_count,
-        "write_performed": bool(execute and accepted),
+        "write_performed": bool(execute and (accepted or recovered)),
         "local_private_content_returned": False,
         "external_reads_performed": False,
         "external_writes_performed": False,
