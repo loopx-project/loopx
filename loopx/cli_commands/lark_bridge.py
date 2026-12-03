@@ -29,10 +29,12 @@ def run(args: argparse.Namespace) -> dict:
     try:
         client = NativeChatClient(args.endpoint)
         if args.action == "list":
+            from ..chat_server import CHAT_CAPABILITIES_PATH
+
             return {"ok": True,
                     "projects": client.request("GET", "/api/chat/projects"),
                     "apps": client.request("GET", "/api/chat/lark/apps?verify=false"),
-                    "executors": client.request("GET", "/api/chat/capabilities"),
+                    "executors": client.request("GET", CHAT_CAPABILITIES_PATH),
                     "settings": client.settings()}
         settings = client.settings()
         if args.action == "status":
