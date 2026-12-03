@@ -8,6 +8,7 @@ import pytest
 
 from loopx.control_plane.collaboration.inbox import pending
 from loopx.control_plane.collaboration.peers import request, returns
+from scripts.convert_peer_mailbox import convert
 
 
 def test_sidecars(case_mktemp):
@@ -40,19 +41,11 @@ def test_sidecars(case_mktemp):
         tmp_path, registry, "delivery", "sender", "receiver", "review-1", brief
     )
     store = tmp_path / ".local" / "manager-context"
+    # Use a real File snapshot for the legacy operation and its sidecar.
+    assert convert(store.rename(store.with_name("sqlite-snapshot")), store, "file") == (1, 0)
     entry = next((store / "entries").glob(f"*/{receipt['request_id']}.json"))
     operation_id = json.loads(entry.read_text(encoding="utf-8"))["source_id"][5:]
-    # Older senders retain a file-backed operation and its lock sidecar.
-    from contextlib import closing
-    import sqlite3
-    database = store / "peer-mailbox-v1/messages.sqlite3"
-    with closing(sqlite3.connect(database)) as db:
-        scope, body = db.execute("SELECT sender_scope, body FROM requests WHERE operation=?", (operation_id,)).fetchone()
-    operation = store / "peer-operations" / scope / (operation_id + ".json")
-    operation.parent.mkdir(parents=True, exist_ok=True)
-    operation.write_text(body, encoding="utf-8")
-    database.unlink()
-    database.parent.rmdir()
+    operation, = (store / "peer-operations").glob(f"*/{operation_id}.json")
 
     for record in (entry, operation):
         sidecar = record.with_name(f"{record.stem}.lock.lock.holder.json")
