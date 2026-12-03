@@ -993,6 +993,34 @@ def test_turn_help_omits_legacy_agent_loop_entrypoint() -> None:
     assert "turn" in output.getvalue()
 
 
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        (["--host", "codex-cli", "--dsh-context-pages"], "--dsh-context-pages requires the ordinary DSH SDK host"),
+        (
+            ["--dsh-operation-module", "relative.js", "--dsh-runner", "unused.py"],
+            "--dsh-operation-module requires the dsh SDK host without --dsh-runner",
+        ),
+        (
+            ["--dsh-operation-module", "relative.js", "--dsh-runner", "unused.py", "--dsh-context-pages"],
+            "--dsh-context-pages requires the ordinary DSH SDK host",
+        ),
+    ],
+)
+def test_dsh_cli_rejects_conflicting_transport_options_before_launch(tmp_path, capsys, options, error):
+    project, runtime, registry = _write_live_fixture(tmp_path)
+    code = cli_main([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--host", "dsh", "--project", str(project), "--no-global-sync", "--execute", *options,
+    ])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 1 and payload["error"] == error
+    assert payload["effects"]["host_invoked"] is False
+    assert payload["effects"]["quota_spent"] is False
+
+
 def test_turn_plan_resumes_only_a_matching_session_binding() -> None:
     payload = build_loopx_turn_plan(
         _envelope(),
@@ -3417,6 +3445,8 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
         source = Path(capture["path"])
         checked["source"] = source
         checked["original"] = source.read_bytes()
+        checked["turn_key"] = capture["turn_key"]
+        checked["goal_ref"] = request.get("goal_ref")
         if mode == "wrong_turn":
             request = {**request, "detail_ref": {**request["detail_ref"],
                 "captured_decision": {**capture, "turn_key": "sha256:" + "0" * 64}}}
@@ -3434,7 +3464,18 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
                 source.chmod(0o600)
 
     def runner(*, prompt, before_prompt, **_options):
+        from loopx.control_plane.quota.heartbeat_receipt import find_heartbeat_receipt
+
+        def read_dispatch_key():
+            receipt = find_heartbeat_receipt(
+                runtime, goal_id="loopx-turn-fixture", agent_id="codex-fixture",
+                turn_instance_id="fixture-read-pages", goal_ref=checked["goal_ref"],
+            )
+            return (receipt or {}).get("details", {}).get("host_dispatch_turn_key")
+
+        assert read_dispatch_key() is None
         before_prompt()
+        assert read_dispatch_key() == checked["turn_key"]
         model_input, _ = json.JSONDecoder().raw_decode(prompt.split("\nTurn request:\n", 1)[1])
         detail = model_input["detail_ref"]
         assert model_input["task_context"]["selected_todo"]["todo_id"] == "todo_fixture0001"
@@ -5145,6 +5186,65 @@ def test_turn_run_once_cli_resumes_session_from_recoverable_failed_turn(
     # selected Todo has already completed and disappeared from the live route.
     assert session_binding_calls == 2
     assert session_sources[0] == session_sources[1]
+
+
+@pytest.mark.parametrize("replacement_stage", ["before_retry", "before_launch"])
+def test_failed_codex_turn_cannot_resume_a_replacement_native_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement_stage: str,
+) -> None:
+    from loopx.control_plane.runtime.document_io import atomic_write_private_json
+    from tests.test_loopx_turn_codex_cli import _fake_codex
+
+    project, runtime, registry = _write_live_fixture(tmp_path)
+    executable, log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    monkeypatch.setenv("FAKE_CODEX_FAIL", "1")
+    monkeypatch.setenv("FAKE_CODEX_FAILURE_CATEGORY", "capacity-stderr")
+    argv = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--host", "codex-cli", "--codex-bin", str(executable), "--project", str(project),
+        "--no-global-sync", "--execute",
+    ]
+
+    def invoke(extra: list[str]) -> tuple[int, dict[str, object]]:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            exit_code = cli_main([*argv, *extra])
+        return exit_code, json.loads(output.getvalue())
+
+    failed_code, failed = invoke([])
+    assert failed_code == 1 and failed["reason"] == "codex_cli_provider_capacity"
+    journal = _turn_journal(runtime)
+    witness = journal["host_recovery"]
+    assert isinstance(witness, dict) and witness["native_session_sha256"]
+    [binding_path] = (runtime / "goals" / "loopx-turn-fixture" / "turn-sessions").glob("*.json")
+    original = json.loads(binding_path.read_text())
+
+    def replace() -> None:
+        atomic_write_private_json(binding_path, {**original, "session_id": "newer-session"})
+
+    if replacement_stage == "before_retry":
+        replace()
+    else:
+        native_host = turn_run_once_command.run_codex_cli_host
+
+        def replace_and_launch(request, **options):
+            replace()
+            return native_host(request, **options)
+
+        monkeypatch.setattr(turn_run_once_command, "run_codex_cli_host", replace_and_launch)
+
+    retry = ["--resume-turn-key", str(failed["resume_turn_key"]), "--retry-failed-turn"]
+    retry_code, _ = invoke(retry)
+    assert retry_code != 0
+    assert len(log.read_text().splitlines()) == 1
+    assert _turn_journal(runtime)["host_recovery"] == witness
+    second_code, _ = invoke(retry)
+    assert second_code != 0
+    assert len(log.read_text().splitlines()) == 1
+    assert json.loads(binding_path.read_text())["session_id"] == "newer-session"
+    assert _turn_journal(runtime)["host_attempt_count"] == (1 if replacement_stage == "before_retry" else 2)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

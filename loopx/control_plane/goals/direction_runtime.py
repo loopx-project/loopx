@@ -15,7 +15,11 @@ from typing import Any, Iterator, Mapping
 from ...agent_registry import registered_agent_ids_for_goal
 from ...materials import MAX_REVIEW_MATERIAL_BYTES, resolve_review_material_path, read_bounded_material_file
 from ..coordination.local_authority import local_authority_is_promoted
-from ..effect_runtime import CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS, effect_runtime_result
+from ..effect_runtime import (
+    CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from .goal_ref_validation import exact_goal_ref
 from .source_session_registry_state import current_goal_ref
 from .source_session_turn_effects import source_turn_effect_gate_path
@@ -66,6 +70,7 @@ def _read(goal: dict[str, Any], root: Path, path: str) -> tuple[str, dict[str, A
         "source_ref_sha256": hashlib.sha256(path.encode()).hexdigest(), "byte_count": len(content_bytes)}
 
 
+@effect_runtime_request_scope()
 def execute_goal_direction(*, registry_path: Path, goal_id: str, goal_instance_id: str,
                            operation: str, agent_id: str | None = None,
                            parameters: Mapping[str, Any] | None = None, execute: bool = False) -> dict[str, Any]:

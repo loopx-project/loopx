@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 from ..control_plane.runtime.node_probe import probe_node
 
@@ -20,6 +21,8 @@ def register_workbench_command(subparsers, add_format) -> None:
             child.add_argument("--workbench-dir", help="Built apps/workbench directory (or LOOPX_WORKBENCH_DIR).")
             child.add_argument("--env-file", help="Existing Workbench .env; defaults to STATE/.env.")
             child.add_argument("--port", type=int, help="HTTP port on first start (default: WORKBENCH_PORT or 8796).")
+            child.add_argument("--with-core", action="store_true", help="Ensure a loopback LoopX Core is running (managed under this state dir if started here).")
+            child.add_argument("--core-port", type=int, help="LoopX Core HTTP port when --with-core is used (default: 8767).")
         if action == "stop":
             child.add_argument("--disable-autostart", action="store_true", help="Stop and remove this instance's login-start registration; keep its data.")
             child.add_argument("--force", action="store_true", help="Also interrupt running agent turns.")
@@ -33,7 +36,8 @@ def render_workbench(payload: dict) -> str:
             lines.append(f"{field}: {payload[field]}")
     core = payload.get("core")
     if core:
-        lines.append(f"Core: {'reachable' if core['reachable'] else 'unavailable (Goal features need Core)'} — {core['url']}")
+        ownership = " (managed)" if core.get("managed") else ""
+        lines.append(f"Core: {'reachable' if core['reachable'] else 'unavailable (Goal features need Core)'}{ownership} — {core['url']}")
     if auto := payload.get("autostart"):
         state = "unknown" if auto.get("enabled") is None else "enabled" if auto["enabled"] else "disabled"
         lines.append(f"Login autostart: {state}" + (f" ({auto['manager']})" if auto.get("manager") else ""))
@@ -56,6 +60,9 @@ def handle_workbench_command(args, *, print_payload, output_format) -> int:
             "appDir": getattr(args, "workbench_dir", None),
             "envFile": getattr(args, "env_file", None),
             "port": getattr(args, "port", None),
+            "withCore": getattr(args, "with_core", False),
+            "corePort": getattr(args, "core_port", None),
+            "pythonExecutable": sys.executable,
             "force": getattr(args, "force", False),
             "autostart": getattr(args, "autostart", False),
             "disableAutostart": getattr(args, "disable_autostart", False),

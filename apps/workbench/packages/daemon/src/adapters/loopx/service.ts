@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError } from '../../errors.js';
 import type { AgentAdapter, ApprovalRequest } from '../types.js';
@@ -71,7 +71,7 @@ export class LoopxService implements LoopxHooks {
    * the confirmation request says. Held in memory: after a restart the person previews again.
    */
   private readonly launching = new Map<string, Promise<unknown>>();
-  private readonly previews = new Map<string, { agent: string; goalAgentId: string; permission: LoopxPermission; path: string; ref: string }>();
+  private readonly previews = new Map<string, { agent: string; goalAgentId: string; permission: LoopxPermission; path: string; ref: string; granted: boolean }>();
 
   constructor(private readonly deps: LoopxDeps) {
     this.bindings = new LoopxBindings(join(deps.dataDir, 'loopx-threads.json'));
@@ -225,13 +225,12 @@ export class LoopxService implements LoopxHooks {
     return real;
   }
 
-  /** The directory must be allowed here and be one the core lets a Goal be created in, matched by the core's own reference. */
-  private async workspace(cwd: unknown): Promise<{ path: string; ref: string }> {
+  /** The directory must exist and stay within LOOCHAT_WORKDIRS. When Core has not pre-granted it via --scan-path, its verified path is passed through for loopback host-mode creation. */
+  private async workspace(cwd: unknown): Promise<{ path: string; ref: string; granted: boolean }> {
     const real = this.allowedDir(cwd);
     const granted = await grantedWorkspaces(this.core).catch((err) => { throw new HttpError(err instanceof CoreError ? err.status : 502, err.message, { code: err.code ?? 'loopx_core_unavailable' }); });
     const ref = workspaceRef(real);
-    if (!granted.some((g) => g.ref === ref)) throw new HttpError(409, '这个目录还没有授予 LoopX 核心，不能在这里创建 Goal', { code: 'workspace_not_granted', candidates: granted.map((g) => ({ title: g.title })) });
-    return { path: real, ref };
+    return { path: real, ref, granted: granted.some((g) => g.ref === ref) };
   }
 
   /**
@@ -267,11 +266,13 @@ export class LoopxService implements LoopxHooks {
     const draft: GoalDraft = {
       goalId: `goal-${operationId}`,
       title: (typeof input.title === 'string' && input.title.trim() ? input.title.trim() : Array.from(objective).slice(0, 80).join('')),
-      objective, completion, boundary, goalAgentId, workspaceRef: ws.ref, permission: corePermission(permission), operationId, locale: goalLocale(acceptLanguage),
+      objective, completion, boundary, goalAgentId, workspaceRef: ws.ref,
+      ...(ws.granted ? {} : { workspacePath: ws.path }),
+      permission: corePermission(permission), operationId, locale: goalLocale(acceptLanguage),
     };
     try {
       const { proposal } = await previewGoalCreate(draft, this.core);
-      this.previews.set(proposal.proposal_id, { agent: input.agent, goalAgentId, permission, path: ws.path, ref: ws.ref });
+      this.previews.set(proposal.proposal_id, { agent: input.agent, goalAgentId, permission, path: ws.path, ref: ws.ref, granted: ws.granted });
       return { proposalId: proposal.proposal_id as string, goalId: draft.goalId, title: draft.title, workspace: ws.path, agent: input.agent, goalAgent: goalAgentId, permission, objective, completion, boundary, status: proposal.status };
     } catch (err) { return this.fail(err); }
   }
@@ -314,7 +315,7 @@ export class LoopxService implements LoopxHooks {
       if (reviewed.action_kind !== 'goal.create' || params.open_session !== false || params.agent_id !== asked.goalAgentId
         || params.workspace_ref !== asked.ref || permission !== asked.permission) throw new HttpError(409, '这份预览不是这次发起的 Goal');
       const done = reviewed.status === 'applied' ? reviewed : await (async () => {
-        if (!(await grantedWorkspaces(this.core)).some((g) => g.ref === asked.ref)) throw new HttpError(409, '预览里的目录已不在核心授予的范围内', { code: 'workspace_not_granted' });
+        if (this.allowedDir(asked.path) !== asked.path) throw new HttpError(409, '预览里的目录已不在允许的工作区范围内', { code: 'workspace_not_granted' });
         return (await applyProposal(proposalId, this.core)).proposal;
       })();
       if (done.status !== 'applied' || done.receipt?.outcome !== 'goal_created') throw new HttpError(409, '核心没有创建这个 Goal（预览可能已过期），请重新预览', { code: 'proposal_not_applied', status: done.status });
@@ -431,7 +432,19 @@ export class LoopxService implements LoopxHooks {
     if (path === '/api/loopx/capabilities' && method === 'GET') { send(res, 200, { agents: this.capabilities() }); return true; }
     if (path === '/api/loopx/workspaces' && method === 'GET') {
       const granted = await grantedWorkspaces(this.core).catch((err) => { throw new HttpError(502, err.message, { code: 'loopx_core_unavailable' }); });
-      send(res, 200, { workspaces: granted.map((g) => ({ ...g, path: this.locate(g) })) });
+      const items = granted.map((g) => ({ ...g, path: this.locate(g) }));
+      const seenRefs = new Set(items.map((w) => w.ref));
+      const seenPaths = new Set(items.flatMap((w) => (w.path ? [w.path] : [])));
+      for (const root of this.deps.dirs.all()) {
+        let real: string;
+        try { real = realpathSync(root); if (!statSync(real).isDirectory()) continue; } catch { continue; }
+        const ref = workspaceRef(real);
+        if (seenRefs.has(ref) || seenPaths.has(real)) continue;
+        seenRefs.add(ref);
+        seenPaths.add(real);
+        items.push({ ref, title: basename(real) || real, path: real });
+      }
+      send(res, 200, { workspaces: items });
       return true;
     }
     if (path === '/api/loopx/launch/preview' && method === 'POST') { send(res, 200, await this.preview(await body(req), req.headers['accept-language'])); return true; }

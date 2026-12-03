@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {goalCreatedManagedSession} from "../src/features/personal-workspace/goal-created-session";
 import {preparedAcceptancePlan} from "../src/data/goal-acceptance-actions";
 import {conversationChannelId, conversationContextKey, createChatSession, fetchChatHistory,
-  readManagedTaskValidation, type ManagedTaskTurn, type TypedActionProposal} from "../src/data/chat";
+  readManagedTaskOutcome, type ManagedTaskTurn, type TypedActionProposal} from "../src/data/chat";
 
 const resources = {goal_id: "research", goal_instance_id: null, agent_id: "codex",
   managed_agent_id: "codex", channel_id: "agent.codex", session_id: "original-session"};
@@ -89,9 +89,9 @@ const postcondition = {schema_version: "loopx_turn_execution_v0", dry_run: false
   validation_stage: "task_postcondition", receipt: {ok: true, lineage}};
 const passingCheck = {schema_version: "loopx_turn_task_validation_v0", ok: true, status: "passed", summary: "Checks passed"};
 const checkedTurn = {...turn, response: {native_loopx: {...postcondition, validation: passingCheck}}};
-assert.equal(readManagedTaskValidation(checkedTurn)?.status, "passed");
-assert.equal(readManagedTaskValidation({...turn, response: {native_loopx: {...postcondition,
-  validation: {...passingCheck, ok: false, status: "failed", summary: "One required check failed"}}}})?.status, "failed",
+assert.equal(readManagedTaskOutcome(checkedTurn)?.validation.status, "passed");
+assert.equal(readManagedTaskOutcome({...turn, response: {native_loopx: {...postcondition,
+  validation: {...passingCheck, ok: false, status: "failed", summary: "One required check failed"}}}})?.validation.status, "failed",
   "A terminal conversation receipt can carry a failed independent check");
 for (const native_loopx of [
   {...postcondition, dry_run: true, validation: passingCheck},
@@ -99,11 +99,11 @@ for (const native_loopx of [
   {...postcondition, validation: {...passingCheck, ok: false}},
   {...postcondition, receipt: {ok: true, lineage: {...lineage, todo_id: "another-task"}}, validation: passingCheck},
 ]) {
-  assert.equal(readManagedTaskValidation({...turn, response: {native_loopx}}), undefined,
+  assert.equal(readManagedTaskOutcome({...turn, response: {native_loopx}}), undefined,
     "Simulation, unrelated lineage and inconsistent receipts cannot certify the selected Task");
 }
-assert.equal(readManagedTaskValidation(turn), undefined, "Legacy responses cannot attest a check");
-assert.equal(readManagedTaskValidation({...checkedTurn, status: "running"}), undefined);
+assert.equal(readManagedTaskOutcome(turn), undefined, "Legacy responses cannot attest a check");
+assert.equal(readManagedTaskOutcome({...checkedTurn, status: "running"}), undefined);
 const preparedCheck = (scope: Record<string, unknown>): TypedActionProposal => ({
   ...proposal, action_kind: "goal.acceptance.check", status: "preview_ready",
   context: {kind: "goal", goal_id: target.goalId},

@@ -360,9 +360,12 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
 
 
-    // LoopX core (goals, todos, steward, status): forwarded as is, behind this hub's own auth.
+    // LoopX core (goals, todos, steward, status): forwarded behind this hub's auth and workdir guard.
     const core = corePath(path);
-    if (core !== null) return proxyToCore(req, res, core, url.search);
+    if (core !== null) {
+      const allowedWorkdirs = Array.isArray(manager.allowedWorkdirs) ? manager.allowedWorkdirs : [];
+      return proxyToCore(req, res, core, url.search, undefined, { allowedWorkdirs });
+    }
     if (path.startsWith('/api/loopx/') && deps.loopx && await deps.loopx.handle(req, res, path, url)) return;
 
     const parts = path.split('/').filter(Boolean); // ['api', ...]
