@@ -8,7 +8,7 @@
 - **最近规范修订：** 2026-12-01
 - **实现基线：** `2d47ab9efa`
 - **相关协议：** [长程研究计划](long-horizon-harness-benchmark-research-program-v0.zh-CN.md#64-人类注意力) · [结果后记忆效用归因](post-outcome-memory-utility-attribution-v0.zh-CN.md)
-- **语言镜像：** [English](human-attention-feedback-evaluation-v0.md)
+- **语言镜像：** 本文与 [English](human-attention-feedback-evaluation-v0.md) 互为语义镜像。
 
 ## 文档维护
 

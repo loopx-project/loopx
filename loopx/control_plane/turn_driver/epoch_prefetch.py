@@ -1827,7 +1827,7 @@ def prepare_turn_execution_epoch_context(
         quiet_turn, decision_capture_payload, "quiet_turn", allow_bool_true=True,
     )
     semantic_unit_opted_in = (
-        extract_semantic_unit_fold_option(options, decision_capture_payload) is not None
+        extract_semantic_unit_fold_option(options) is not None
     )
     if not (epoch_opted_in or quiet_opted_in or semantic_unit_opted_in):
         return {}, dict(request)

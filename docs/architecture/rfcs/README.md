@@ -522,15 +522,19 @@ Paired diffs do not certify translation accuracy.
     rotation, and host promotion remain unapproved.
 - [Session and Quota Fabric for Single-Workbench Convergence v0](session-and-quota-fabric-v0.md)
   ([中文版](session-and-quota-fabric-v0.zh-CN.md))
-  - **Delivery on `main`:** Partial; typed L0 codecs, additive
-    `ssh_host_catalog_v0` readiness projection, and Turn/lease-fenced handover
-    guards (`loopx/control_plane/collaboration/session_quota_fabric.ts`) ship on
-    this baseline while downstream UI/daemon convergence milestones remain
-    staged.
-  - **Current boundary:** Extracts SSH host observation and quota-aware handover
-    from Calli/LooChat proposals into an optional L0 contract converging into
-    the single Goal Workbench (`apps/presentation/dashboard`) instead of a second
-    frontend shell or parallel Task authority.
+  - **Delivery on `main`:** Partial; the shipped M0 L0 contracts — typed codecs,
+    fail-closed `ssh_host_catalog_v0` readiness projection, opaque `profile_id`
+    privacy boundary, and Turn/lease-fenced handover guards in
+    `loopx/control_plane/collaboration/session_quota_fabric.ts` — remain active
+    and reusable on `main`.
+  - **Current boundary:** The frontend convergence direction targeting
+    `apps/presentation/dashboard` and rejecting `apps/workbench` is superseded
+    by [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) P0-1
+    Single-Workbench Convergence, which establishes the `apps/workbench`
+    persistent TypeScript daemon and unified React Web frontend as the sole
+    local interaction and control-plane host under Core write authority and the
+    [`steward-unified-entry-v0`](steward-unified-entry-v0.md#56-progressive-promotion-to-long-horizon-loopx-goals)
+    §5.6 single-owner promotion fence.
 - [Goal Channel Collaboration v0](goal-channel-collaboration-v0.md)
   ([中文版](goal-channel-collaboration-v0.zh-CN.md))
   - **Delivery on `main`:** Lark vertical implemented.
@@ -543,6 +547,17 @@ Paired diffs do not certify translation accuracy.
   - **Current boundary:** LoopX, IM, and OpenViking have adjacent
     implementations, but this three-owner collaboration contract has not
     shipped as an integrated path.
+- [SQLite-Backed Multi-Agent Collaboration Inbox and Outbox v0](sqlite-collaboration-mailbox-v0.md)
+  ([中文版](sqlite-collaboration-mailbox-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only; candidate Core peer mailbox SQLite
+    storage, offline bidirectional conversion, and bounded recovery/latency
+    measurements are under review in open PR
+    [#9880](https://github.com/loopx-project/loopx/pull/9880) (not yet merged
+    to `main`).
+  - **Current boundary:** Single-host Core peer requests and result returns
+    with rollback journaling and FULL synchronization remain proposed; live
+    admission fencing, production-scale migration, WAL concurrency
+    qualification, and default promotion remain open.
 
 ## Operator Experience And Observability
 

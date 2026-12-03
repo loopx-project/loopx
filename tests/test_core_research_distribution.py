@@ -691,15 +691,26 @@ def test_installed_c1_explore_readback_across_research_reinstall(tmp_path, monke
     original, original_read = capture("before-research-removal")
     installed = read(original_read)
     assert installed["result_page"]["total"] == len(findings) and installed["record_finding_template"]
+    stale_page = installed["result_page"]["next_command"]
+    cli("explore", "node", *binding, "--node-id", "fixture-question", "--kind", "question",
+        "--status", "resolved", "--title", "Check the existing projection")
+    revised = read(original_read)
+    assert revised["result_page"]["revision"] != installed["result_page"]["revision"]
     original_bytes = original.read_bytes()
     log = runtime / "goals" / GOAL / "explore-result-log.jsonl"
     goal_bytes, log_bytes = registry.read_bytes(), log.read_bytes()
 
     pip("uninstall", DISTRIBUTION)
     _, new_read = capture("after-research-removal")
+    stale = subprocess.run(stale_page, cwd=workspace, env=_environment(python),
+                           capture_output=True, text=True, timeout=45)
+    assert stale.returncode == 1
+    error = json.loads(stale.stdout)
+    assert error["schema_version"] == "loopx_explore_error_v0" and not error["ok"]
+    assert "restart at result_offset 0" in error["error"]
     for command in (original_read, new_read):
         first = read(command)
-        assert first["result_page"]["revision"] == installed["result_page"]["revision"]
+        assert first["result_page"]["revision"] == revised["result_page"]["revision"]
         second = read(first["result_page"]["next_command"])
         assert second["result_page"]["offset"] == 3
         observed = {row["finding_id"]: row["status"] for page in (first, second) for row in page["writeback_results"]}
@@ -712,7 +723,7 @@ def test_installed_c1_explore_readback_across_research_reinstall(tmp_path, monke
 
     pip("install", "--offline", research_wheel)
     restored = read(original_read)
-    assert restored["result_page"]["revision"] == installed["result_page"]["revision"]
+    assert restored["result_page"]["revision"] == revised["result_page"]["revision"]
     assert restored["record_finding_template"] == installed["record_finding_template"]
     summary = json.loads(cli("explore", "summary", "--goal-id", GOAL).stdout)
     assert summary["counts"]["finding_count"] == len(findings)

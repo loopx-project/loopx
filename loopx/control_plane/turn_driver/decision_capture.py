@@ -13,9 +13,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..quota.turn_envelope import COMPLETE_TURN_DECISION_VERSION, bind_turn_decision_capture
-from ..quota.error_codes import QuotaCommandValidationError
+from ...hosts.capabilities import host_supports_capability
 from ..content_digest import BARE_SHA256_PATTERN
+from ..quota.error_codes import QuotaCommandValidationError
+from ..quota.turn_envelope import COMPLETE_TURN_DECISION_VERSION, bind_turn_decision_capture
 from .native_context_profile import (
     NATIVE_CONTEXT_PAGE_BYTES as NATIVE_CONTEXT_PAGE_BYTES,
     NATIVE_CONTEXT_PAGE_OUTPUT_BYTES as NATIVE_CONTEXT_PAGE_OUTPUT_BYTES,
@@ -50,13 +51,17 @@ def decision_capture_sha256(payload: Mapping[str, Any]) -> str:
 
 def write_decision_capture(
     path: Path, payload: Mapping[str, Any], *, publish: Callable[[str, Path], None] = os.link,
+    expected_sha256: str | None = None,
 ) -> str:
     """Publish complete private JSON once and return its exact byte digest.
 
-    Digest the bytes we publish, rather than reopening the file solely to hash
-    it. Independent readers still verify the original bytes on every read.
+    Check any staged digest before publication. Independent readers verify the
+    original bytes on every read.
     """
     raw = _decision_json(payload).encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError("Turn decision capture bytes changed before publication")
     descriptor, temporary = tempfile.mkstemp(prefix=".decision-", dir=path.parent)
     try:
         with os.fdopen(descriptor, "wb") as stream:
@@ -64,7 +69,7 @@ def write_decision_capture(
             stream.flush()
             os.fsync(stream.fileno())
         publish(temporary, path)
-        return hashlib.sha256(raw).hexdigest()
+        return digest
     finally:
         Path(temporary).unlink(missing_ok=True)
 
@@ -96,7 +101,7 @@ def open_regular_capture(path: Path) -> int:
 
 
 def read_turn_observation_text(path: Path) -> str:
-    with os.fdopen(open_regular_capture(path), encoding="utf-8") as source:
+    with os.fdopen(open_regular_capture(path), encoding="utf-8", newline="") as source:
         return source.read()
 
 
@@ -108,6 +113,7 @@ class StagedTurnDecisionCapture:
     path: Path
     observation: dict[str, Any]
     existed: bool
+    expected_byte_digest: str | None = None
 
     def publish(self) -> dict[str, Any]:
         if self.path.is_symlink():
@@ -124,45 +130,15 @@ class StagedTurnDecisionCapture:
                 if (json.dumps(current, sort_keys=True, allow_nan=False)
                         != json.dumps(self.observation, sort_keys=True, allow_nan=False)):
                     raise ValueError("Turn decision capture changed before publication")
+            if (self.expected_byte_digest is not None
+                    and hashlib.sha256(text.encode("utf-8")).hexdigest() != self.expected_byte_digest):
+                raise ValueError("Original Turn decision capture bytes changed; restore the original observation")
         elif self.existed:
             raise ValueError("Original Turn decision capture is missing; restore the original observation")
         else:
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            write_decision_capture(self.path, self.observation)
+            write_decision_capture(self.path, self.observation, expected_sha256=self.expected_byte_digest)
         return self.plan
-
-    def publish_for_host(
-        self, request: Mapping[str, Any],
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Install the published original input without changing recovery bindings."""
-        plan = self.publish()
-        from ..quota.turn_envelope import COMPLETE_TURN_PLAN_SCHEMA_VERSION, turn_plan_host_source
-
-        if plan.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION:
-            bound_request = {**request, **turn_plan_host_source(plan)}
-            bound_request.pop("turn_envelope", None)
-            return plan, bound_request
-        bound_request = {**request, "turn_envelope": plan["turn_envelope"]}
-        if "work_contract" in plan:
-            contract = plan["work_contract"]
-            bound_request["work_contract"] = dict(contract) if isinstance(contract, Mapping) else contract
-        else:
-            # Only an original historical absence can clear the current input.
-            bound_request.pop("work_contract", None)
-        from ..quota.turn_envelope import COMPLETE_TURN_HOST_REQUEST_SCHEMA, captured_turn_host_input
-
-        if request.get("schema_version") == COMPLETE_TURN_HOST_REQUEST_SCHEMA:
-            if "work_contract" in plan:
-                bound_request = captured_turn_host_input(bound_request)
-            else:
-                # The immutable original observation, not a bad current source,
-                # owns restoration of a historical request version.
-                from ..quota.turn_envelope import LOOPX_TURN_HOST_REQUEST_SCHEMA
-
-                bound_request["schema_version"] = LOOPX_TURN_HOST_REQUEST_SCHEMA
-                bound_request.pop("source_decision_hash", None)
-                bound_request.pop("detail_ref", None)
-        return plan, bound_request
 
 
 def stage_turn_decision_capture(
@@ -188,8 +164,21 @@ def stage_turn_decision_capture(
     if path.is_symlink():
         raise ValueError("Turn decision capture must not be a symlink")
     existed = path.exists()
-    if existed:
-        observation = json.loads(read_turn_observation_text(path))
+    host = plan.get("host")
+    host_kind = host.get("kind") if isinstance(host, Mapping) else None
+    reader_admitted = current and (
+        host_kind == "generic-cli"
+        or (host_kind == "codex-cli" and host_supports_capability(host_kind, "local_file_pointer_read"))
+    )
+    expected_byte_digest = None
+    text = read_turn_observation_text(path) if existed else None
+    if text is not None:
+        if reader_admitted and isinstance(capture, Mapping) and "sha256" in capture:
+            expected_byte_digest = capture["sha256"]
+            if (not isinstance(expected_byte_digest, str)
+                    or hashlib.sha256(text.encode("utf-8")).hexdigest() != expected_byte_digest):
+                raise ValueError("Original Turn decision capture bytes changed; restore the original observation")
+        observation = json.loads(text)
     elif existing_journal or capture:
         raise ValueError("Original Turn decision capture is missing; restore the original "
                          "observation, do not rerun the guard to replace it")
@@ -217,7 +206,19 @@ def stage_turn_decision_capture(
         # Historical observations retain their original input contract. Never
         # pair an old capture with a freshly observed complete decision.
         restored.pop("work_contract", None)
-    return StagedTurnDecisionCapture(restored, path, observation, existed)
+    if expected_byte_digest is None and reader_admitted and not existing_journal and private_capture_supported():
+        expected_byte_digest = (
+            hashlib.sha256(text.encode("utf-8")).hexdigest() if text is not None
+            else decision_capture_sha256(observation)
+        )
+    if expected_byte_digest is not None:
+        # Prepare the original-reader commitment with the plan. Publication
+        # verifies those exact bytes before this request can reach the Host.
+        detail = restored["detail_ref"]
+        restored["detail_ref"] = {**detail, "captured_decision": {
+            **detail["captured_decision"], "sha256": expected_byte_digest,
+        }}
+    return StagedTurnDecisionCapture(restored, path, observation, existed, expected_byte_digest)
 
 
 def prepare_turn_decision_capture(
