@@ -24,11 +24,36 @@ import pytest
 from canonical_authority_fixture import isolate_sqlite_runtime
 from loopx.control_plane.coordination.cold_source_backup import read_cold_source_backup
 from loopx.state_backup import build_state_backup_plan, execute_state_backup_plan
+from managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
 from test_canonical_todo_writer_isolation import (
     isolated_todo_distribution, retirement_wheel,  # noqa: F401 -- distribution fixtures
 )
 
 REPO = Path(__file__).resolve().parents[2]
+_READONLY_RECEIVERS: dict[Path, Path] = {}
+_READONLY_RECEIVERS_ROOT: list[Path | None] = [None]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _isolated_cold_import_environment(tmp_path_factory: pytest.TempPathFactory):
+    """Share one isolated SQLite runtime & read-only receiver cache across module tests."""
+    sqlite_runtime_tmp = tmp_path_factory.mktemp("cold-import-sqlite-runtime")
+    receiver_cache_root = tmp_path_factory.mktemp("cold-import-receivers")
+    monkeypatch = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(sqlite_runtime_tmp, monkeypatch)
+    _READONLY_RECEIVERS.clear()
+    _READONLY_RECEIVERS_ROOT[0] = receiver_cache_root
+    try:
+        yield
+    finally:
+        captured = capture_disposable_effect_runtimes(sqlite_runtime_tmp)
+        _READONLY_RECEIVERS.clear()
+        _READONLY_RECEIVERS_ROOT[0] = None
+        monkeypatch.undo()
+        stop_disposable_effect_runtimes(sqlite_runtime_tmp, captured)
 
 
 def canonical_todos(runtime, receiver, env, cwd):
@@ -46,8 +71,23 @@ def canonical_todos(runtime, receiver, env, cwd):
     return result
 
 
-def workspace(tmp_path, monkeypatch, *, storage_target=None, retained_lease=None):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def _receiver_package(tmp_path: Path, package: Path, *, mutable_receiver: bool) -> Path:
+    resolved_package = package.resolve()
+    cache_root = _READONLY_RECEIVERS_ROOT[0]
+    if mutable_receiver or cache_root is None:
+        receiver = tmp_path / "receiver"
+        shutil.copytree(resolved_package, receiver / "loopx", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        return receiver
+    cached = _READONLY_RECEIVERS.get(resolved_package)
+    if cached is None:
+        cached = cache_root / f"receiver-{len(_READONLY_RECEIVERS)}"
+        shutil.copytree(resolved_package, cached / "loopx", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        _READONLY_RECEIVERS[resolved_package] = cached
+    return cached
+
+
+def workspace(tmp_path, monkeypatch, *, storage_target=None, retained_lease=None, mutable_receiver: bool = False):
+    del monkeypatch
     project, runtime = tmp_path / "project", tmp_path / "runtime"
     registry = project / ".loopx/registry.json"
     state = project / ".local/goals/cold/ACTIVE_GOAL_STATE.md"
@@ -78,9 +118,8 @@ def workspace(tmp_path, monkeypatch, *, storage_target=None, retained_lease=None
         output_dir=tmp_path / "backups", backup_id="cold-original", include_automations=False,
         include_skills=False, include_registry_projects=False, registry_path=registry))
     assert backup["ok"]
-    receiver = tmp_path / "receiver"
     package = Path(os.environ.get("LOOPX_COLD_IMPORT_PACKAGE", str(REPO / "loopx")))
-    shutil.copytree(package, receiver / "loopx", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    receiver = _receiver_package(tmp_path, package, mutable_receiver=mutable_receiver)
     env = {**os.environ, "PYTHONPATH": str(receiver)}
 
     def cli(action, *args, success=True, output_format="json", runtime_override=None):
@@ -290,7 +329,7 @@ def test_unconfigured_shadow_inspection_matches_full_cli_without_import(
     tmp_path, monkeypatch, readback_present, isolated_todo_distribution,  # noqa: F811 -- shared fixture
 ):
     monkeypatch.setenv("LOOPX_COLD_IMPORT_PACKAGE", str(isolated_todo_distribution[0]))
-    _, state, _, _, runtime, receiver, env = workspace(tmp_path, monkeypatch)
+    _, state, _, _, runtime, receiver, env = workspace(tmp_path, monkeypatch, mutable_receiver=not readback_present)
     if not readback_present:
         (receiver / "loopx/control_plane/coordination/local_authority_shadow_readback.py").unlink()
     registry = tmp_path / "project/.loopx/registry.json"
@@ -328,7 +367,7 @@ def test_explicit_shadow_action_uses_only_its_required_modules_without_writing(
     tmp_path, monkeypatch, command, action, missing, expected_ok, isolated_todo_distribution,  # noqa: F811 -- shared fixture
 ):
     monkeypatch.setenv("LOOPX_COLD_IMPORT_PACKAGE", str(isolated_todo_distribution[0]))
-    _, state, _, _, runtime, receiver, env = workspace(tmp_path, monkeypatch)
+    _, state, _, _, runtime, receiver, env = workspace(tmp_path, monkeypatch, mutable_receiver=True)
     registry = tmp_path / "project/.loopx/registry.json"
     data = json.loads(registry.read_text())
     data["goals"][0]["coordination"]["runtime_shadow"] = {
@@ -367,7 +406,9 @@ def test_explicit_shadow_action_uses_only_its_required_modules_without_writing(
 def test_cold_cli_import_and_source_free_original_recovery(
     tmp_path, monkeypatch, provider, source_modules_present,
 ):
-    cli, state, backup, body, runtime, receiver, env = workspace(tmp_path, monkeypatch)
+    cli, state, backup, body, runtime, receiver, env = workspace(
+        tmp_path, monkeypatch, mutable_receiver=not source_modules_present,
+    )
     if not source_modules_present:
         for path in ("todos.py", "bootstrap.py",
                      "control_plane/coordination/local_authority_shadow_outbox.py",
@@ -410,7 +451,9 @@ def test_cold_import_recovery_preserves_later_canonical_writes(
 ):
     target = ({"schema_version": "loopx_new_goal_storage_target_v0",
         "provider": "sqlite" if provider == "file" else "file"} if old_target else None)
-    cli, state, backup, body, runtime, receiver, env = workspace(tmp_path, monkeypatch, storage_target=target)
+    cli, state, backup, body, runtime, receiver, env = workspace(
+        tmp_path, monkeypatch, storage_target=target, mutable_receiver=not bridge_modules_present,
+    )
     if not bridge_modules_present:
         for path in ("control_plane/coordination/runtime_shadow.py",
                      "control_plane/coordination/local_authority_shadow_adapter.py",

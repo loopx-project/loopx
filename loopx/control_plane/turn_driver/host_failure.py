@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any
 
-from .session_recovery import require_host_recovery_kind
+from .session_recovery import native_session_digest, require_host_recovery_kind
 
 
 HOST_FAILURE_SCHEMA_VERSION = "loopx_turn_host_failure_v0"
@@ -34,7 +34,10 @@ class BuiltInHostError(RuntimeError):
         *,
         failure_kind: str = "unknown",
         recovery_kind: str | None = None,
+        native_session_id: str | None = None,
     ) -> None:
+        if native_session_id is not None and recovery_kind is None:
+            recovery_kind = "resume_session"
         if recovery_kind is not None:
             require_host_recovery_kind(recovery_kind)
         require_host_failure_kind(failure_kind)
@@ -42,6 +45,17 @@ class BuiltInHostError(RuntimeError):
         self.reason = reason
         self.failure_kind = failure_kind
         self.recovery_kind = recovery_kind
+        self.native_session_sha256 = native_session_digest(native_session_id) if native_session_id is not None else None
+
+
+def bind_recovery_native_session(request: Mapping[str, Any], session_id: str | None) -> Mapping[str, Any]:
+    """Check a saved native witness at launch and keep it out of the prompt."""
+    session = request.get("session")
+    if not isinstance(session, Mapping) or "native_session_sha256" not in session:
+        return request
+    if session_id is None or native_session_digest(session_id) != session["native_session_sha256"]:
+        raise BuiltInHostError("failed_turn_native_session_binding_changed", failure_kind="contract_rejected")
+    return {**request, "session": {field: value for field, value in session.items() if field != "native_session_sha256"}}
 
 
 def require_host_failure_kind(value: str) -> str:

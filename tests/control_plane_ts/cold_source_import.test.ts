@@ -11,6 +11,7 @@ import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {COLD_SOURCE_IMPORT_REQUEST_SCHEMA, executeColdSourceImport} from "../../loopx/control_plane/coordination/cold_source_import.ts";
 import {inspectColdCoordinationStorage, COLD_SOURCE_INSPECTION_REQUEST_SCHEMA} from "../../loopx/control_plane/coordination/cold_source_inspection.ts";
 import {FileAuthorityStore} from "../../loopx/control_plane/coordination/file_authority_store.ts";
+import {SqliteAuthorityStore} from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
 import {localAuthorityProviderPaths, openLocalAuthorityStoreHandle, selectLocalAuthorityTarget} from "../../loopx/control_plane/coordination/local_authority_provider.ts";
 import {checkLegacyCoordinationWriteAllowed, legacyCoordinationWriterFencePath,
   LEGACY_COORDINATION_WRITE_CHECK_REQUEST_SCHEMA} from "../../loopx/control_plane/coordination/legacy_writer_fence.ts";
@@ -329,4 +330,106 @@ test("released orphan lease bytes stay in the source witness without entering th
   if (head.status !== "loaded") throw new Error("head missing");
   assert.deepEqual(head.head.leases, []);
   assert.equal(await readFile(join(directory, "orphan.json"), "utf8"), old);
+});
+
+test("pre-commit backup verification rejects archive tampering before fence, between fence and target commit, and during resumed apply or recover", async t => {
+  const f1 = await fixture(t, "file");
+  const prepared1 = await executeColdSourceImport(f1.prepare);
+  assert.equal(prepared1.status, "prepared");
+  await writeFile(join(f1.f.root, "saved.tar.gz"), "Tampered before fence");
+  const refusedApply = await executeColdSourceImport(f1.operation("apply", prepared1.plan_sha256));
+  assert.equal(refusedApply.reason_code, "cold_import_backup_changed");
+  assert.equal(refusedApply.legacy_writer_fenced, false);
+
+  for (const provider of ["file", "sqlite"] as const) {
+    for (const fault of ["tampered", "missing"] as const) {
+      const f = await fixture(t, provider);
+      const prepared = await executeColdSourceImport(f.prepare);
+      assert.equal(prepared.status, "prepared");
+      const archivePath = String(f.prepare.source_backup.archive_path);
+      const originalArchive = await readFile(archivePath);
+      const fencePath = legacyCoordinationWriterFencePath(f.f.root, "goal-a");
+      const StoreClass = provider === "file" ? FileAuthorityStore : SqliteAuthorityStore;
+      const originalReadReceipt = StoreClass.prototype.readReceipt;
+      let faultInjected = false;
+      StoreClass.prototype.readReceipt = async function (operationId: string) {
+        if (!faultInjected) {
+          // Verify durable writer fence is already engaged before injecting post-fence backup fault.
+          await readFile(fencePath, "utf8");
+          if (fault === "tampered") {
+            const tampered = Buffer.from(originalArchive);
+            tampered[0] ^= 0xff;
+            assert.equal(tampered.length, originalArchive.length);
+            await writeFile(archivePath, tampered);
+          } else {
+            await rm(archivePath);
+          }
+          faultInjected = true;
+        }
+        return originalReadReceipt.call(this, operationId);
+      };
+      let refused: JsonObject;
+      try {
+        refused = await executeColdSourceImport(f.operation("apply", prepared.plan_sha256));
+      } finally {
+        StoreClass.prototype.readReceipt = originalReadReceipt;
+      }
+      assert.equal(faultInjected, true, `${provider}/${fault}: expected post-fence pre-commit hook to run`);
+      assert.equal(refused.ok, false, JSON.stringify(refused));
+      assert.equal(refused.status, "failed");
+      assert.equal(refused.reason_code, fault === "tampered" ? "cold_import_backup_changed" : "cold_import_unavailable");
+      assert.equal(refused.executed, false);
+      assert.equal(refused.authority_changed, false);
+      assert.equal(refused.legacy_writer_fenced, true);
+
+      const opened = await openLocalAuthorityStoreHandle(f.f.root, "goal-a");
+      assert.equal((await opened.store.loadAuthority()).status, "missing");
+      await assert.rejects(readFile(`${f.carrier}.completed.json`), {code: "ENOENT"});
+
+      const readback = await executeColdSourceImport({...f.operation("recover", prepared.plan_sha256), action: "readback"});
+      assert.equal(readback.ok, true, JSON.stringify(readback));
+      assert.equal(readback.status, "prepared");
+      assert.equal(readback.legacy_writer_fenced, true);
+      assert.equal(readback.authority_changed, false);
+
+      const retryBlocked = await executeColdSourceImport(f.operation("recover", prepared.plan_sha256));
+      assert.equal(retryBlocked.ok, false);
+      assert.equal(retryBlocked.reason_code, fault === "tampered" ? "cold_import_backup_changed" : "cold_import_unavailable");
+      assert.equal((await opened.store.loadAuthority()).status, "missing");
+
+      // Restoring the valid backup allows the fenced operation to recover cleanly.
+      await writeFile(archivePath, originalArchive);
+      const recovered = await executeColdSourceImport(f.operation("recover", prepared.plan_sha256));
+      assert.equal(recovered.ok, true, JSON.stringify(recovered));
+      assert.equal(recovered.status, "applied");
+      const head = await opened.store.loadAuthority();
+      assert.equal(head.status, "loaded");
+      if (head.status !== "loaded") throw new Error("recovered head missing");
+      assert.equal(head.cursor, "1");
+      assert.deepEqual(head.head.todos, [f.active, f.archived]);
+      const finalReadback = await executeColdSourceImport({...f.operation("recover", prepared.plan_sha256), action: "readback"});
+      assert.equal(finalReadback.status, "replayed");
+    }
+  }
+
+  const f2 = await fixture(t, "file");
+  const prepared2 = await executeColdSourceImport(f2.prepare);
+  assert.equal(prepared2.status, "prepared");
+  const fencePath = legacyCoordinationWriterFencePath(f2.f.root, "goal-a");
+  await mkdir(join(fencePath, ".."), {recursive: true});
+  await writeFile(fencePath, JSON.stringify({
+    schema_version: "loopx_cold_source_import_writer_fence_v0",
+    state: "engaged",
+    goal_id: "goal-a",
+    fence_id: `cold-import:${f2.prepare.operation_id}`,
+    import_operation_id: f2.prepare.operation_id,
+    import_plan_sha256: prepared2.plan_sha256,
+  }));
+  await writeFile(join(f2.f.root, "saved.tar.gz"), "Tampered while already fenced");
+  const refusedResumedApply = await executeColdSourceImport(f2.operation("apply", prepared2.plan_sha256));
+  assert.equal(refusedResumedApply.reason_code, "cold_import_backup_changed");
+  assert.equal(refusedResumedApply.legacy_writer_fenced, true);
+  const refusedRecover = await executeColdSourceImport(f2.operation("recover", prepared2.plan_sha256));
+  assert.equal(refusedRecover.reason_code, "cold_import_backup_changed");
+  assert.equal(refusedRecover.legacy_writer_fenced, true);
 });

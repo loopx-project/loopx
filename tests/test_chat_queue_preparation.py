@@ -852,3 +852,53 @@ def test_owned_queue_release_preserves_metadata_unless_explicitly_replaced(tmp_p
     )
     assert store.load_session(sid)["last_activity_at"] == "2026-10-23T01:00:00Z"
     assert store.load_session(sid)["last_error_code"] is None
+
+
+def test_reconcile_steering_delivery_shares_single_effect_runtime_request_scope(tmp_path, monkeypatch):
+    import queue
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat.queued_admission import reconcile_steering_delivery
+    from loopx.chat_agent import CodexChatAgentSession
+    from loopx.control_plane import effect_runtime
+
+    store, sid, controller = session_runtime(tmp_path)
+    turn, _ = store.create_turn(sid, client_turn_id="steer-base", message="Base turn")
+    store.create_ingress_receipt(
+        sid,
+        client_ingress_id="ingress-steer-1",
+        mode="steer",
+        message="Follow-up instruction",
+    )
+    native = CodexChatAgentSession(
+        process=SimpleNamespace(poll=lambda: None),
+        messages=queue.Queue(),
+        thread_id="public-thread",
+        work_dir=tmp_path,
+    )
+    adapter = CodexAppServerAdapter(native)
+    monkeypatch.setattr(adapter, "healthcheck", lambda: True)
+    monkeypatch.setattr(adapter, "steering_delivery_readback", lambda turn_id: [])
+    controller.adapters[sid] = adapter
+
+    seen_revisions: list[str | None] = []
+
+    def spy_result(effect, request, **kwargs):
+        assert effect == "chat.queue.steering_readback"
+        seen_revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        if request.get("inventory_complete"):
+            return {"action": "confirmed"}
+        return {"action": "read", "turn_id": "native-steer-1"}
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", spy_result)
+    receipt = {
+        "client_ingress_id": "ingress-steer-1",
+        "message": "Follow-up instruction",
+        "native_steering": {"local_turn_id": turn["turn_id"], "queued_turn_id": None, "origin": "web"},
+    }
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    matched = reconcile_steering_delivery(controller, store.load_session(sid), receipt)
+    assert matched is not None and matched["turn_id"] == turn["turn_id"]
+    assert len(seen_revisions) == 2
+    assert all(revision is not None for revision in seen_revisions)
+    assert len(set(seen_revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

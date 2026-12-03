@@ -27,6 +27,7 @@ from ...paths import effective_runtime_root
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
     EffectRuntimeResponseAmbiguous,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from .completion_policy import build_completion_policy_request
@@ -316,6 +317,7 @@ def _dispatch_terminal_with_validation(
             ) from error
 
 
+@effect_runtime_request_scope()
 def terminal_canonical_todo_if_promoted(
     *,
     registry_path: Path,
@@ -584,6 +586,7 @@ def terminal_canonical_todo_if_promoted(
     )
 
 
+@effect_runtime_request_scope()
 def archive_canonical_todos_if_promoted(
     *,
     registry_path: Path,
