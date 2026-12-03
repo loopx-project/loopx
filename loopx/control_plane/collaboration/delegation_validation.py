@@ -11,6 +11,7 @@ import json
 import stat
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
 from ...agent_registry import load_goal_from_registry
 from ...materials import goal_state_path
@@ -29,6 +30,10 @@ from ..goals.acceptance import (
     validation_effect_files_current,
 )
 from ..todos.completion_validation import resolve_private_completion_validation_declaration
+
+
+if TYPE_CHECKING:
+    from ...collaboration_mcp import Delegations
 
 
 def _observe_bound_workspace(path: Path) -> tuple[str, tuple[int, int, Path] | None]:
@@ -328,7 +333,7 @@ def record_revalidation_result(service, path, row, binding, result):
 
 def record_turn_result(
     service, path: Path, row: dict, result: dict, *, publish: bool = True,
-    already_locked: bool = False, unstarted_turn: bool = False,
+    already_locked: bool = False, unstarted_turn: bool = False, resuming_turn_key: str | None = None,
 ) -> None:
     """Persist native result facts through the existing typed observation/fence."""
     turn_key = result.get("resume_turn_key")
@@ -342,7 +347,7 @@ def record_turn_result(
         # remain with their original result instead of entering another RPC.
         observation = {key: result.get(key) for key in (
             "schema_version", "mode", "ok", "dry_run", "replayed", "status",
-            "reason", "result_kind", "quota_slot_spend_count", "effects",
+            "reason", "result_kind", "quota_slot_spend_count", "effects", "effects_scope", "error_code", "resume_turn_key",
         )}
         host = result.get("host")
         observation["host"] = {"executable": host.get("executable")} if isinstance(host, dict) else None
@@ -354,24 +359,29 @@ def record_turn_result(
             )}
         decision = effect_runtime_result("collaboration.delegation.observe", {
             "from": row["status"], "to": "turn_returned",
-            "turn_execution": observation, "unstarted_turn": unstarted_turn,
+            "turn_execution": observation, "unstarted_turn": unstarted_turn, "resuming_turn_key": resuming_turn_key,
         })
         row["status"] = decision["status"]
         if row["status"] == "prepared":
             row["error"] = result["reason"]
-    if turn_key and (not publish or row["status"] != "prepared"):
-        row["turn_key"] = turn_key
-    row["turn_result"] = {
-        key: result.get(key)
-        for key in (
-            "status",
-            "result_kind",
-            "resume_turn_key",
-            "reason",
-            "host_failure",
-            "error",
-        )
-    }
+    if publish and row["status"] == "running":
+        # The failed read is not a result from the original Host.
+        row["turn_key"] = resuming_turn_key
+        row["error"] = "Original Turn lock timed out; resume this operation to reconcile its result."
+    else:
+        if turn_key and (not publish or row["status"] != "prepared"):
+            row["turn_key"] = turn_key
+        row["turn_result"] = {
+            key: result.get(key)
+            for key in (
+                "status",
+                "result_kind",
+                "resume_turn_key",
+                "reason",
+                "host_failure",
+                "error",
+            )
+        }
     if already_locked:
         service._fenced_write_locked(path, row)
     else:
@@ -409,6 +419,25 @@ def matching_turn_key(service, row: dict, binding: dict) -> str | None:
         turn_instance_id=service._turn_instance_id(row),
         request_subject=ordinary_request_subject(service, row, binding, require_active=False),
     )
+
+
+def execution_turn_arguments(
+    service: "Delegations", row: dict[str, object], binding: dict[str, object],
+) -> tuple[str | None, list[str], tuple[str, ...]]:
+    """Reconcile an existing locator before selecting any fresh Host context."""
+    turn_key = matching_turn_key(service, row, binding)
+    pinned = row.get("turn_key")
+    if pinned is not None and pinned != turn_key:
+        raise ValueError("original delegation Turn journal is unavailable or changed")
+    if turn_key is not None:
+        return turn_key, ["--resume-turn-key", turn_key], ()
+
+    from .delegation_context import delegated_turn_context_arguments
+
+    todo_id = cast("str | None", binding["todo_id"])  # Validated operator binding.
+    selector = ["--todo-id", todo_id] if todo_id is not None else []
+    selector.extend(["--turn-instance-id", service._turn_instance_id(row)])
+    return None, selector, tuple(delegated_turn_context_arguments(service, row))
 
 
 def validated_turn_journal(service, row: dict, binding: dict) -> dict | None:

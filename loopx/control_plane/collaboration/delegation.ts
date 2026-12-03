@@ -7,7 +7,7 @@ import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts
 import {canonicalTaskValidationPlan} from "../goals/task_validation_plan.ts";
 import {normalizeTodoCompletionValidationDeclaration} from "../todos/completion_validation_declaration.ts";
 import {readTurnSelectionRejection, turnSelectionRejectionState} from "../turn_driver/selection_rejection.ts";
-import { BARE_SHA256_PATTERN } from "../content_digest.ts";
+import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {PROJECTION_ENVELOPE_SEAL_REQUEST, sealProjectionEnvelope} from "../projection_envelope.ts";
 import {readRequestControl, requestOriginalDigest, requestRevisionDigest} from "./request_control.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
@@ -641,6 +641,17 @@ export function transitionDelegationObservation(params: JsonObject): JsonObject 
   const from = params.from as Observation, to = params.to as Observation;
   requireThat(Object.hasOwn(transitions, from) && Object.hasOwn(transitions, to), "invalid delegation observation");
   requireThat(from === to || transitions[from].includes(to), "invalid delegation observation transition");
+  // Contention while resuming an identified Turn describes this CLI call; the original
+  // executor may still be working. Keep its locator even if the caller cannot read the journal.
+  if (from === "running" && to === "turn_returned" && params.unstarted_turn !== true
+      && typeof params.resuming_turn_key === "string"
+      && ENVELOPED_SHA256_PATTERN.test(params.resuming_turn_key)) {
+    const result = requireJsonObject(params.turn_execution, "native Turn execution");
+    if (result.schema_version === "loopx_turn_execution_v0" && result.mode === "run_once" && result.ok === false
+        && result.error_code === "lock_acquire_timeout" && result.effects_scope === "current_invocation"
+        && result.status == null && result.result_kind == null
+        && (result.resume_turn_key == null || result.resume_turn_key === params.resuming_turn_key)) return {status: "running"};
+  }
   // A native lane race or owner interval wait before this operation has a
   // Turn retains its original intent. Partial/resumed/unknown Turns keep normal
   // recovery; only an exact, effect-free native refusal can return to prepared.

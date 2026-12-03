@@ -1428,6 +1428,7 @@ the deadline when it arrives within the previously proved window.
 | --- | --- |
 | Requesting MCP conversation closes | The detached bounded worker continues; another connection reads the original operation. |
 | Duplicate start/resume while work runs | Operation identity, task lock and Turn journal prevent another concurrent execution. |
+| The delegation worker exits while its native Turn still holds the journal | A lock timeout on resume keeps the operation running and retains the original Turn key and Host input. Resume the same operation after the holder releases the journal. If the pinned journal is unavailable or its identity differs, restore the original evidence before resuming. |
 | Worker process or machine stops | Reconnect with the same operator configuration and credentials, then resume the original Turn. |
 | Member stopped on request | The worker acknowledges under its lock, its Turn child is ended and the host supervisor terminates the host group; only then is its hard lease resolved against canonical authority. `settled` needs that acknowledgement, free locks, an exited host group and the lease released or proven not owed, `unknown` means the holder vanished first. The record is `stopped`; resume refuses it. |
 | Ark is computing without local tools | The already-started cloud turn can continue. It is not dependent on the local conversation. |
