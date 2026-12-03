@@ -18,6 +18,7 @@ from .readiness_observation import (
 EXACT_HEAD_PATTERN = re.compile(
     r"^(?P<number>[1-9][0-9]*)@(?P<head>[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"
 )
+_GIT_OID_PATTERN = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 def _independently_reviewed(item: Mapping[str, Any]) -> bool:
@@ -74,9 +75,23 @@ def exact_head_key(item: Mapping[str, Any]) -> str | None:
     head_oid = str(item.get("head_oid") or "").strip().casefold()
     if not isinstance(number, int) or number < 1:
         return None
-    if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head_oid) is None:
+    if _GIT_OID_PATTERN.fullmatch(head_oid) is None:
         return None
     return f"{number}@{head_oid}"
+
+
+def normalize_merge_comparison(
+    comparison: object, *, head_oid: object,
+) -> dict[str, str] | None:
+    if not isinstance(comparison, Mapping) or comparison.get("head_oid") != head_oid:
+        return None
+    oids: dict[str, str] = {}
+    for key in ("base_oid", "head_oid", "merge_oid"):
+        oid = comparison.get(key)
+        if not isinstance(oid, str) or _GIT_OID_PATTERN.fullmatch(oid) is None:
+            return None
+        oids[key] = oid
+    return oids
 
 
 def materialize_review_execution(
@@ -153,6 +168,25 @@ def materialize_review_execution(
 
     number = item.get("number")
     actionable_item = dict(item) | result
+    comparison = normalize_merge_comparison(item.get("merge_comparison"), head_oid=item.get("head_oid"))
+    merge_evidence: list[str] = []
+    merge_guidance = ""
+    if comparison and type(number) is int and number > 0 and repository and re.fullmatch(
+        r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", repository,
+    ):
+        merge_oid = comparison["merge_oid"]
+        base_oid = comparison["base_oid"]
+        head_oid = comparison["head_oid"]
+        merge_evidence.append(
+            f"git fetch --no-tags --no-recurse-submodules https://github.com/{repository}.git refs/pull/{number}/merge"
+            f' && test "$(git --no-replace-objects rev-list --parents -n 1 FETCH_HEAD)" = "{merge_oid} {base_oid} {head_oid}"'
+            f" && git --no-replace-objects diff --no-ext-diff --no-textconv {base_oid} {merge_oid} --"
+        )
+        merge_guidance = (
+            " Use the PR patch for proposal review and the verified merge candidate for integration evidence. "
+            "Refresh the exact target with the same review settings before publication and use the "
+            "integration evidence only while the merge comparison matches."
+        )
     return result | {
         "review_goal": (
             "Run a fresh exact-head audit despite the valid prior conclusion. "
@@ -161,11 +195,13 @@ def materialize_review_execution(
             if cross_model_review_needed
             else ""
         ) + "Follow review_execution_contract.decision_procedure: establish the goal and "
-        "specification first, then execute this exact-head review_plan and its evidence commands.",
+        "specification first, then execute this exact-head review_plan and its evidence commands."
+        + merge_guidance,
         "evidence_commands": [
             f"gh pr view {number} --json title,body,files,commits,headRefOid,updatedAt" + (",statusCheckRollup" if item.get("wait_for_ci", True) else ""),
             f"gh pr diff {number} --name-only",
             f"gh pr diff {number} --patch",
+            *merge_evidence,
             f"gh pr view {number} --json headRefOid,updatedAt",
         ],
         "review_plan": build_review_plan(actionable_item),
