@@ -1252,6 +1252,23 @@ def test_peer_result_outbox_and_inbox_share_one_message_after_lost_ack(scenario,
     assert accept()["replay"] and receipt.exists()
 
 
+def test_cold_peer_export_preserves_extended_database_address(tmp_path):
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.runtime.file_paths import windows_extended_path
+    from scripts.convert_peer_mailbox import convert
+
+    source = tmp_path / ("a" * 108) / ("b" * 108) / "peer #1%"
+    output = source.with_name("export #1%")
+    database = peer_mailbox._database(windows_extended_path(source), create=True)
+    assert database is not None
+    original = database.read_bytes()
+
+    assert convert(source, output, "file") == (0, 0)
+    assert windows_extended_path(output).is_dir()
+    assert not (windows_extended_path(output) / peer_mailbox.DATABASE).exists()
+    assert database.read_bytes() == original
+
+
 def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario):
     from loopx.control_plane.collaboration.inbox import acknowledge
     from loopx.control_plane.collaboration.peers import return_result

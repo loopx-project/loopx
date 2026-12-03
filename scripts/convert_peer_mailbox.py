@@ -9,15 +9,14 @@ import argparse
 import json
 import re
 import shutil
-import sqlite3
 import tempfile
-from contextlib import closing
 from pathlib import Path
 
 from loopx.control_plane.collaboration import peer_mailbox
 from loopx.control_plane.collaboration.inbox import _hash, _project_peer_entry, _write_file
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
 from loopx.control_plane.runtime.document_io import fsync_state_directory
+from loopx.control_plane.runtime.file_paths import windows_extended_path
 
 
 def _record(path: Path) -> dict:
@@ -125,7 +124,7 @@ def _export(owner: Path) -> tuple[int, int]:
     if not database.parent.exists():
         return 0, 0
     count = results = 0
-    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+    with peer_mailbox._connection(database) as db:
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or db.execute("PRAGMA foreign_key_check").fetchone():
             raise ValueError("SQLite mailbox integrity check failed")
         for sender, key, rid, body in db.execute("SELECT sender_scope, operation, request_id, body FROM requests"):
@@ -159,9 +158,11 @@ def _export(owner: Path) -> tuple[int, int]:
 def convert(source: Path, output: Path, backend: str) -> tuple[int, int]:
     if backend not in {"sqlite", "file"}:
         raise ValueError("unknown mailbox backend")
-    source, output = source.resolve(strict=True), output.absolute()
+    source = windows_extended_path(source).resolve(strict=True)
+    output = windows_extended_path(output.absolute())
     if not source.is_dir() or output.exists() or output.is_symlink() or output.resolve().is_relative_to(source):
         raise ValueError("select a cold source directory and an unused destination outside it")
+    source = windows_extended_path(source)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         stage = Path(temp) / "manager-context"
         shutil.copytree(source, stage, symlinks=True)
