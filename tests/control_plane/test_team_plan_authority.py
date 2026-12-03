@@ -1,5 +1,6 @@
 """Actual Chat entrypoint against a fenced FileAuthorityStore and projection IO."""
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -12,6 +13,10 @@ import time
 import pytest
 
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
 from loopx.chat_actions import ChatActionService
 from loopx.chat_action_store import ChatActionStore
 from loopx.control_plane.work_items.governed_transition_proposal import (
@@ -29,10 +34,40 @@ from loopx.control_plane.coordination.local_authority_shadow_projection import c
 from loopx.control_plane.todos import provider_projection
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    sqlite_runtime_tmp = tmp_path_factory.mktemp("team-plan-sqlite-runtime")
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(sqlite_runtime_tmp, mp)
+    try:
+        yield sqlite_runtime_tmp
+    finally:
+        captured = capture_disposable_effect_runtimes(sqlite_runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(sqlite_runtime_tmp, captured)
+
+
+@pytest.fixture(scope="module")
+def _isolated_loopx_package(tmp_path_factory):
+    """Build one read-only isolated package copy shared by capture-free tests."""
+    import loopx
+
+    package_root = tmp_path_factory.mktemp("team-plan-isolated-package")
+    package = package_root / "loopx"
+    shutil.copytree(
+        Path(loopx.__file__).parent,
+        package,
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    assert not (
+        package / "control_plane/coordination/runtime_shadow_writer_adapter.py"
+    ).exists()
+    return package_root, package
+
+
 @pytest.fixture(params=["file", "sqlite"])
-def canonical_team(tmp_path, request, monkeypatch):
-    if request.param == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
+def canonical_team(tmp_path, request):
     runtime = tmp_path / "runtime"
     state = tmp_path / "state.md"
     state.write_text('# Goal\n\n## Agent Todo\n\n')
@@ -459,23 +494,17 @@ def test_canonical_agent_settlement_applies_against_its_bound_basis(canonical_te
 
 
 @pytest.fixture
-def capture_free_chat(canonical_team, tmp_path):
-    return _capture_free_chat(canonical_team, tmp_path)
+def capture_free_chat(canonical_team, tmp_path, _isolated_loopx_package):
+    with _capture_free_chat(canonical_team, tmp_path, _isolated_loopx_package) as invoke:
+        yield invoke
 
 
-def _capture_free_chat(team, tmp_path):
+@contextmanager
+def _capture_free_chat(team, tmp_path, package_pair):
     """Exercise the real Chat entrypoint from a physically isolated package."""
-    import loopx
-
     runtime, _state, service, original_preview = team
-    package_root = tmp_path / "package"
-    package = package_root / "loopx"
-    shutil.copytree(Path(loopx.__file__).parent, package,
-                    ignore=shutil.ignore_patterns("__pycache__"))
-    assert not (
-        package / "control_plane/coordination/runtime_shadow_writer_adapter.py"
-    ).exists()
-    script = r'''
+    package_root, package = package_pair
+    worker_script = r'''
 import json, sys
 from pathlib import Path
 import loopx
@@ -483,51 +512,98 @@ from loopx.chat_actions import ChatActionService
 from loopx.chat_action_store import ChatActionStore
 from loopx.control_plane.work_items import team_plan_adapter
 from loopx.control_plane.todos import provider_projection
-request = json.loads(sys.argv[1])
-assert Path(loopx.__file__).resolve() == Path(request['package']) / '__init__.py'
-service = ChatActionService(store=ChatActionStore(Path(request['runtime']) / 'chat/actions'),
-                          registry_path=Path(request['registry']))
-if request['operation'] == 'preview':
-    parameters = service.store.load(request['original'])['normalized_parameters']
-    for lane in parameters['plan']['lanes']:
-        lane['first_todo']['text'] = request['text']
-    result = service.preview({'action_kind': 'team.plan', 'summary': 'Assign work', 'context': {},
-        'normalized_parameters': parameters, 'idempotency_key': request['text'].replace(' ', '-')})
-elif request['operation'] == 'replay':
-    result = team_plan_adapter.effect_runtime_result('work_items.team_plan.commit',
-        json.loads(Path(request['capture']).read_text()))
-elif request['operation'] == 'historical':
-    proposal = service.store.load(request['original'])
-    result = team_plan_adapter.settle_team_plan(registry_path=service.registry_path,
-        goal_id='goal-a', agent_id=None,
-        proposal={**proposal['normalized_parameters']['plan'], 'proposal_id': proposal['proposal_id']},
-        expected_state_fingerprint=proposal['expected_state_fingerprint'], basis_agent_id='alpha')
-else:
-    original = team_plan_adapter.effect_runtime_result
-    def capture(method, payload):
-        if method == 'work_items.team_plan.commit' and request.get('capture'):
-            Path(request['capture']).write_text(json.dumps(payload))
-        return original(method, payload)
-    team_plan_adapter.effect_runtime_result = capture
-    if request.get('fail_display'):
-        def fail(*args, **kwargs):
-            raise OSError('display unavailable')
-        provider_projection.atomic_write_state_text = fail
-    result = service.apply(request['proposal'])
-print(json.dumps(result))
+
+expected_package = Path(sys.argv[1])
+assert Path(loopx.__file__).resolve() == expected_package / '__init__.py'
+original_effect = team_plan_adapter.effect_runtime_result
+original_atomic_write = provider_projection.atomic_write_state_text
+
+for raw_line in sys.stdin:
+    if not raw_line.strip():
+        continue
+    request = json.loads(raw_line)
+    service = ChatActionService(
+        store=ChatActionStore(Path(request['runtime']) / 'chat/actions'),
+        registry_path=Path(request['registry']),
+    )
+    try:
+        if request['operation'] == 'preview':
+            parameters = service.store.load(request['original'])['normalized_parameters']
+            for lane in parameters['plan']['lanes']:
+                lane['first_todo']['text'] = request['text']
+            result = service.preview({
+                'action_kind': 'team.plan', 'summary': 'Assign work', 'context': {},
+                'normalized_parameters': parameters,
+                'idempotency_key': request['text'].replace(' ', '-'),
+            })
+        elif request['operation'] == 'replay':
+            result = original_effect(
+                'work_items.team_plan.commit',
+                json.loads(Path(request['capture']).read_text()),
+            )
+        elif request['operation'] == 'historical':
+            proposal = service.store.load(request['original'])
+            result = team_plan_adapter.settle_team_plan(
+                registry_path=service.registry_path, goal_id='goal-a', agent_id=None,
+                proposal={**proposal['normalized_parameters']['plan'], 'proposal_id': proposal['proposal_id']},
+                expected_state_fingerprint=proposal['expected_state_fingerprint'], basis_agent_id='alpha',
+            )
+        else:
+            def capture(method, payload):
+                if method == 'work_items.team_plan.commit' and request.get('capture'):
+                    Path(request['capture']).write_text(json.dumps(payload))
+                return original_effect(method, payload)
+            team_plan_adapter.effect_runtime_result = capture
+            if request.get('fail_display'):
+                def fail(*args, **kwargs):
+                    raise OSError('display unavailable')
+                provider_projection.atomic_write_state_text = fail
+            result = service.apply(request['proposal'])
+    finally:
+        team_plan_adapter.effect_runtime_result = original_effect
+        provider_projection.atomic_write_state_text = original_atomic_write
+    sys.stdout.write(json.dumps(result) + '\n')
+    sys.stdout.flush()
 '''
+    worker = subprocess.Popen(
+        [sys.executable, "-c", worker_script, str(package.resolve())],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(package_root), "LOOPX_USAGE_PING": "0"},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert worker.stdin is not None and worker.stdout is not None and worker.stderr is not None
 
     def invoke(operation, **kwargs):
-        result = subprocess.run([sys.executable, "-c", script, json.dumps({
-            "operation": operation, "package": str(package.resolve()), "runtime": str(runtime),
+        payload = {
+            "operation": operation, "runtime": str(runtime),
             "registry": str(service.registry_path), "original": original_preview["proposal_id"],
             **{key: str(value) if isinstance(value, Path) else value for key, value in kwargs.items()},
-        })], cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(package_root)},
-            capture_output=True, text=True, timeout=45)
-        assert result.returncode == 0, result.stdout + result.stderr
-        return json.loads(result.stdout)
+        }
+        worker.stdin.write(json.dumps(payload) + "\n")
+        worker.stdin.flush()
+        line = worker.stdout.readline()
+        if not line:
+            stderr = worker.stderr.read()
+            raise AssertionError(f"isolated chat worker exited ({worker.poll()}): {stderr}")
+        return json.loads(line)
 
-    return invoke
+    try:
+        yield invoke
+    finally:
+        try:
+            worker.stdin.close()
+        except OSError:
+            pass
+        try:
+            worker.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            worker.wait(timeout=5)
+        worker.stdout.close()
+        worker.stderr.close()
 
 
 def test_capture_free_chat_preserves_newer_writes_and_provider_recovery(
@@ -585,11 +661,10 @@ def test_capture_free_chat_recovers_committed_projection(canonical_team, capture
 
 
 @pytest.fixture
-def historical_team(tmp_path, monkeypatch):
+def historical_team(tmp_path):
     """Persist the original typed receipt without calling a retired writer."""
     from loopx.control_plane.effect_runtime import effect_runtime_result
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime = tmp_path / "runtime"
     state = tmp_path / "state.md"
     state.write_text("# Goal\n\n## Agent Todo\n\n")
@@ -633,34 +708,34 @@ def historical_team(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_capture_free_chat_preserves_pre_promotion_receipt(
-    historical_team, tmp_path, provider,
+    historical_team, tmp_path, provider, _isolated_loopx_package,
 ):
     """Original history is read-only before import and after newer writes."""
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
     runtime, state, registry, service, preview, planned = historical_team
-    invoke = _capture_free_chat((runtime, state, service, preview), tmp_path)
-    before_import = state.read_bytes()
-    recovered = invoke("historical")
-    assert recovered["action"] == "reused"
-    assert recovered["lane_todo_ids"] == planned["result"]["lane_todo_ids"]
-    assert state.read_bytes() == before_import
-    assert not (runtime / "authority").exists()
+    with _capture_free_chat((runtime, state, service, preview), tmp_path, _isolated_loopx_package) as invoke:
+        before_import = state.read_bytes()
+        recovered = invoke("historical")
+        assert recovered["action"] == "reused"
+        assert recovered["lane_todo_ids"] == planned["result"]["lane_todo_ids"]
+        assert state.read_bytes() == before_import
+        assert not (runtime / "authority").exists()
 
-    projection = build_todo_runtime_shadow_projection(
-        goal_id="goal-a", todos=planned["todos"], handoff_mode="soft_claim",
-    )
-    initialize_canonical_authority(runtime, "goal-a", projection, state_path=state, provider=provider)
-    later = invoke("preview", text="New work after import")
-    later_apply = invoke("apply", proposal=later["proposal_id"])
-    assert later_apply["proposal"]["status"] == "applied", later_apply["proposal"].get("failure")
-    current = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a")
-    display = state.read_bytes()
-    replay = invoke("historical")
-    assert replay["action"] == "reused"
-    assert replay["lane_todo_ids"] == planned["result"]["lane_todo_ids"]
-    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a") == current
-    assert state.read_bytes() == display
+        projection = build_todo_runtime_shadow_projection(
+            goal_id="goal-a", todos=planned["todos"], handoff_mode="soft_claim",
+        )
+        initialize_canonical_authority(runtime, "goal-a", projection, state_path=state, provider=provider)
+        later = invoke("preview", text="New work after import")
+        later_apply = invoke("apply", proposal=later["proposal_id"])
+        assert later_apply["proposal"]["status"] == "applied", later_apply["proposal"].get("failure")
+        current = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a")
+        display = state.read_bytes()
+        replay = invoke("historical")
+        assert replay["action"] == "reused"
+        assert replay["lane_todo_ids"] == planned["result"]["lane_todo_ids"]
+        assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a") == current
+        assert state.read_bytes() == display
 
     # A selected but missing provider still refuses historical readback.
     # Use the actual failed store, not a mocked unpromoted observation.
@@ -720,3 +795,30 @@ def test_pre_cutoff_team_receipt_never_recreates_work(historical_team, history):
                         expected_state_fingerprint=preview["expected_state_fingerprint"])
     assert state.read_bytes() == before
     assert not (runtime / "authority").exists()
+
+
+def test_apply_team_plan_reuses_effect_runtime_request_scope(canonical_team, monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.work_items.team_plan_adapter import settle_team_plan
+
+    runtime, _state, service, preview = canonical_team
+    fingerprints: list[str] = []
+    original = effect_runtime._runtime_fingerprint
+
+    def count_fingerprint(*args, **kwargs):
+        value = original(*args, **kwargs)
+        fingerprints.append(value)
+        return value
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", count_fingerprint)
+    committed = settle_team_plan(
+        registry_path=service.registry_path,
+        goal_id="goal-a",
+        agent_id=None,
+        proposal={**preview["normalized_parameters"]["plan"], "proposal_id": preview["proposal_id"]},
+        expected_state_fingerprint=preview["expected_state_fingerprint"],
+        basis_agent_id="alpha",
+    )
+    assert len(committed["lane_todo_ids"]) == 2
+    assert len(fingerprints) == 1
+    assert len(read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a")["todos"]) == 2

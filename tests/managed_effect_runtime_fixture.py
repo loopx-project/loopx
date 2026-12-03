@@ -9,6 +9,9 @@ from uuid import uuid4
 from loopx.control_plane import effect_runtime
 
 
+_PRUNED_WALK_DIRS = frozenset({"__pycache__", ".git", "node_modules"})
+
+
 def capture_disposable_effect_runtimes(root: Path) -> list[tuple[Path, str]]:
     if root.is_symlink():
         return []
@@ -21,9 +24,14 @@ def capture_disposable_effect_runtimes(root: Path) -> list[tuple[Path, str]]:
 
     # Runtime retirement can remove a directory while this census traverses
     # it. Walk skips that vanished branch and still captures surviving owners.
-    for directory, _, names in os.walk(root, onerror=tolerate_retirement):
+    for directory, dirs, names in os.walk(root, onerror=tolerate_retirement):
         folder = Path(directory)
-        if folder == root or not folder.name.startswith("loopx-effect-runtime-"):
+        if folder != root and folder.name.startswith("loopx-effect-runtime-"):
+            # Locator JSON files live directly inside loopx-effect-runtime-*;
+            # never descend further beneath a runtime directory.
+            dirs[:] = []
+        else:
+            dirs[:] = [name for name in dirs if name not in _PRUNED_WALK_DIRS]
             continue
         for name in names:
             if not name.startswith("runtime-") or not name.endswith(".json"):

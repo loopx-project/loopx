@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,6 +14,10 @@ from canonical_authority_fixture import (
     initialize_canonical_authority,
     isolate_sqlite_runtime,
     promoted_create_fixture,
+)
+from managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.effect_runtime import (
@@ -30,12 +35,44 @@ from loopx.control_plane.coordination.local_authority import (
 from loopx.todos import add_goal_todo, complete_goal_todo, update_goal_todo
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    sqlite_runtime_tmp = tmp_path_factory.mktemp("canonical-update-sqlite-runtime")
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(sqlite_runtime_tmp, mp)
+    try:
+        yield sqlite_runtime_tmp
+    finally:
+        captured = capture_disposable_effect_runtimes(sqlite_runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(sqlite_runtime_tmp, captured)
+
+
+@pytest.fixture(scope="module")
+def _isolated_update_package(tmp_path_factory):
+    """Share one read-only isolated package copy for CLI provenance checks."""
+    package_root = tmp_path_factory.mktemp("canonical-update-package")
+    package = package_root / "loopx"
+    shutil.copytree(
+        Path(__file__).resolve().parents[2] / "loopx",
+        package,
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    (package_root / "sitecustomize.py").write_text(
+        "import importlib.util, os\nfrom pathlib import Path\n"
+        "target = os.environ.get('LOOPX_TEST_CLI_PROVENANCE')\n"
+        "if target:\n"
+        "    Path(target).write_text(importlib.util.find_spec('loopx').origin)\n"
+    )
+    return package_root, package
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("policy", ["primary_review", "review_handoff"])
-def test_imported_policy_requires_repair_before_copy_edit(tmp_path, monkeypatch, provider, policy):
+def test_imported_policy_requires_repair_before_copy_edit(tmp_path, provider, policy):
     from loopx.control_plane.testing.canary_harness import run_json_cli_result
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     root = tmp_path.resolve()
     runtime, state, registry = root / "runtime", root / "state.md", root / "registry.json"
     goal, target = "policy-repair", "todo_imported"
@@ -86,9 +123,8 @@ def test_imported_policy_requires_repair_before_copy_edit(tmp_path, monkeypatch,
 @pytest.mark.parametrize("operation_id", [None, "caller-owned-update"], ids=["generated", "explicit"])
 @pytest.mark.parametrize("commit", [True, False], ids=["committed", "no-receipt"])
 def test_ambiguous_cli_update_recovers_exact_receipt_without_another_write(
-    tmp_path, monkeypatch, provider, operation_id, commit,
+    tmp_path, provider, operation_id, commit,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     goal, target = "update-recovery", "todo_recovery"
     state.write_text("# Synthetic update recovery\n\n## Agent Todo\n", encoding="utf-8")
@@ -108,84 +144,80 @@ def test_ambiguous_cli_update_recovers_exact_receipt_without_another_write(
     initialize_canonical_authority(runtime, goal, projection, state_path=state, provider=provider)
     common = ["loopx", "--format", "json", "--registry", str(registry),
               "--runtime-root", str(runtime)]
+    env = {**os.environ, "LOOPX_USAGE_PING": "0"}
 
     def cli(argv, *, script=None):
         entry = ["-c", script] if script else ["-m", "loopx.entrypoint"]
         return subprocess.run([sys.executable, *entry, *argv[1:]],
-                              capture_output=True, text=True, encoding="utf-8", timeout=60)
+                              env=env, capture_output=True, text=True, encoding="utf-8", timeout=60)
 
-    try:
-        acquired = cli([*common, "task-lease", "acquire", "--goal-id", goal,
-                        "--todo-id", target, "--owner", "agent-a",
-                        "--idempotency-key", "update-proof", "--expected-version", "0"])
-        assert acquired.returncode == 0, acquired.stdout + acquired.stderr
-        lease = json.loads(acquired.stdout)["lease"]
-        before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal)
-        display = state.read_bytes()
-        dispatched = tmp_path / "dispatched.json"
-        # Inject response loss at the transport boundary, after the real typed
-        # owner has committed. The alternative represents an ambiguous request
-        # with no durable receipt; neither observation authorizes a new write.
-        script = (
-            "import json\nfrom pathlib import Path\n"
-            "from loopx.control_plane.todos import provider_update as adapter\n"
-            "from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous\n"
-            "from loopx.entrypoint import main\noriginal = adapter.effect_runtime_result\n"
-            "def lose_response(method, request, **kwargs):\n"
-            f"    result = original(method, request, **kwargs) if {commit!r} else None\n"
-            f"    Path({str(dispatched)!r}).write_text(json.dumps({{'request':request,'result':result}}), encoding='utf-8')\n"
-            "    raise EffectRuntimeResponseAmbiguous(method, timeout=kwargs['timeout'])\n"
-            "adapter.effect_runtime_result = lose_response\nraise SystemExit(main())\n"
-        )
-        update = [*common, "todo", "update", "--goal-id", goal, "--todo-id", target,
-                  "--agent-id", "agent-a", "--note", "Committed note 完整 🧭",
-                  "--task-lease-idempotency-key", "update-proof",
-                  "--task-lease-expected-version", str(lease["version"])]
-        if operation_id:
-            update += ["--update-operation-id", operation_id]
-        lost = cli(update, script=script)
-        assert lost.returncode == 1, lost.stdout + lost.stderr
-        observed = json.loads(dispatched.read_text(encoding="utf-8"))
-        current = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal)
-        inspected = cli([*common, "task-lease", "inspect", "--goal-id", goal, "--todo-id", target])
-        assert inspected.returncode == 0, inspected.stdout + inspected.stderr
-        assert json.loads(inspected.stdout)["lease"] == lease
-        if commit:
-            assert observed["result"]["status"] == "applied"
-            assert current["cursor"] == str(int(before["cursor"]) + 1)
-            assert current["todos"][0]["note"] == "Committed note 完整 🧭"
-        else:
-            assert current == before
-        # No projection is fabricated from an unverifiable response.
-        assert state.read_bytes() == display
-        failure = json.loads(lost.stdout)
-        assert failure["error_code"] == "runtime_response_ambiguous"
-        assert "missing receipt does not prove the original writer has stopped" in failure["error"]
-        assert failure["operation_id"] == observed["request"]["operation_id"]
-        if operation_id:
-            assert failure["operation_id"] == operation_id
-        else:
-            assert failure["operation_id"].startswith("todo-update:")
-        assert failure["recovery_command"] == [
-            *common, "todo", "receipt", "--goal-id", goal,
-            "--operation-id", failure["operation_id"],
-        ]
-        recovered = cli(failure["recovery_command"])
-        assert recovered.returncode == 0, recovered.stdout + recovered.stderr
-        receipt = json.loads(recovered.stdout)
-        assert receipt["status"] == ("found" if commit else "missing")
-        if commit:
-            assert observed["result"]["original_receipt"] in receipt["receipts"]
-        assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal) == current
-        assert state.read_bytes() == display
-    finally:
-        subprocess.run([sys.executable, "-c", "from loopx.control_plane.effect_runtime import effect_runtime_result; effect_runtime_result('runtime.shutdown',{},retry_safe=False)"],
-                       capture_output=True, text=True, encoding="utf-8", timeout=30, check=True)
+    acquired = cli([*common, "task-lease", "acquire", "--goal-id", goal,
+                    "--todo-id", target, "--owner", "agent-a",
+                    "--idempotency-key", "update-proof", "--expected-version", "0"])
+    assert acquired.returncode == 0, acquired.stdout + acquired.stderr
+    lease = json.loads(acquired.stdout)["lease"]
+    before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal)
+    display = state.read_bytes()
+    dispatched = tmp_path / "dispatched.json"
+    # Inject response loss at the transport boundary, after the real typed
+    # owner has committed. The alternative represents an ambiguous request
+    # with no durable receipt; neither observation authorizes a new write.
+    script = (
+        "import json\nfrom pathlib import Path\n"
+        "from loopx.control_plane.todos import provider_update as adapter\n"
+        "from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous\n"
+        "from loopx.entrypoint import main\noriginal = adapter.effect_runtime_result\n"
+        "def lose_response(method, request, **kwargs):\n"
+        f"    result = original(method, request, **kwargs) if {commit!r} else None\n"
+        f"    Path({str(dispatched)!r}).write_text(json.dumps({{'request':request,'result':result}}), encoding='utf-8')\n"
+        "    raise EffectRuntimeResponseAmbiguous(method, timeout=kwargs['timeout'])\n"
+        "adapter.effect_runtime_result = lose_response\nraise SystemExit(main())\n"
+    )
+    update = [*common, "todo", "update", "--goal-id", goal, "--todo-id", target,
+              "--agent-id", "agent-a", "--note", "Committed note 完整 🧭",
+              "--task-lease-idempotency-key", "update-proof",
+              "--task-lease-expected-version", str(lease["version"])]
+    if operation_id:
+        update += ["--update-operation-id", operation_id]
+    lost = cli(update, script=script)
+    assert lost.returncode == 1, lost.stdout + lost.stderr
+    observed = json.loads(dispatched.read_text(encoding="utf-8"))
+    current = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal)
+    inspected = cli([*common, "task-lease", "inspect", "--goal-id", goal, "--todo-id", target])
+    assert inspected.returncode == 0, inspected.stdout + inspected.stderr
+    assert json.loads(inspected.stdout)["lease"] == lease
+    if commit:
+        assert observed["result"]["status"] == "applied"
+        assert current["cursor"] == str(int(before["cursor"]) + 1)
+        assert current["todos"][0]["note"] == "Committed note 完整 🧭"
+    else:
+        assert current == before
+    # No projection is fabricated from an unverifiable response.
+    assert state.read_bytes() == display
+    failure = json.loads(lost.stdout)
+    assert failure["error_code"] == "runtime_response_ambiguous"
+    assert "missing receipt does not prove the original writer has stopped" in failure["error"]
+    assert failure["operation_id"] == observed["request"]["operation_id"]
+    if operation_id:
+        assert failure["operation_id"] == operation_id
+    else:
+        assert failure["operation_id"].startswith("todo-update:")
+    assert failure["recovery_command"] == [
+        *common, "todo", "receipt", "--goal-id", goal,
+        "--operation-id", failure["operation_id"],
+    ]
+    recovered = cli(failure["recovery_command"])
+    assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+    receipt = json.loads(recovered.stdout)
+    assert receipt["status"] == ("found" if commit else "missing")
+    if commit:
+        assert observed["result"]["original_receipt"] in receipt["receipts"]
+    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal) == current
+    assert state.read_bytes() == display
 
 
 @pytest.fixture(params=["file", "sqlite"])
-def update_workspace(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def update_workspace(tmp_path, request):
     registry, runtime, state = promoted_create_fixture(tmp_path, provider=request.param)
     created = add_goal_todo(registry_path=registry, goal_id="goal-a", role="agent",
                             text="Keep the authoritative record", agent_id="agent-a",
@@ -194,17 +226,12 @@ def update_workspace(tmp_path, monkeypatch, request):
 
 
 @pytest.fixture
-def cli_update(tmp_path, monkeypatch, update_workspace):
-    package_root = tmp_path / "package"
-    package = package_root / "loopx"
-    shutil.copytree(Path(__file__).resolve().parents[2] / "loopx", package,
-                    ignore=shutil.ignore_patterns("__pycache__"))
+def cli_update(tmp_path, monkeypatch, update_workspace, _isolated_update_package):
+    package_root, package = _isolated_update_package
     provenance = tmp_path / "cli-origin.txt"
-    (package_root / "sitecustomize.py").write_text(
-        "import importlib.util\nfrom pathlib import Path\n"
-        f"Path({str(provenance)!r}).write_text(importlib.util.find_spec('loopx').origin)\n"
-    )
     monkeypatch.setenv("PYTHONPATH", str(package_root))
+    monkeypatch.setenv("LOOPX_TEST_CLI_PROVENANCE", str(provenance))
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     registry, _runtime, _state, todo_id = update_workspace
 
     def invoke(*args):
