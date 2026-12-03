@@ -133,6 +133,9 @@ function callUnixSocket(
 }
 
 async function createSupervisionHarness(opts: {
+  enabled?: boolean;
+  omitEnabledOption?: boolean;
+  startTimer?: boolean;
   autoReviewOnIdle?: boolean;
   noProgressThreshold?: number;
   independentReviewer?: ConstructorParameters<typeof StewardLedgerService>[0]['supervision'] extends infer S
@@ -152,18 +155,22 @@ async function createSupervisionHarness(opts: {
   const attachments = new AttachmentStore(dataDir);
   const workdirs = new Workdirs([workdir]);
   const manager = new ThreadManager(store, adapters, workdirs, attachments);
+  const supervisionOpts: NonNullable<ConstructorParameters<typeof StewardLedgerService>[0]['supervision']> = {
+    startTimer: opts.startTimer ?? false,
+    autoReviewOnIdle: opts.autoReviewOnIdle ?? true,
+    noProgressThreshold: opts.noProgressThreshold ?? 5,
+    now: () => clockMs,
+    ...(opts.independentReviewer ? { independentReviewer: opts.independentReviewer } : {}),
+  };
+  if (!opts.omitEnabledOption) {
+    supervisionOpts.enabled = opts.enabled ?? true;
+  }
   const ledger = new StewardLedgerService({
     store,
     manager,
     adapters,
     dataDir,
-    supervision: {
-      enabled: false, // Driven deterministically via tick() in tests
-      autoReviewOnIdle: opts.autoReviewOnIdle ?? true,
-      noProgressThreshold: opts.noProgressThreshold ?? 5,
-      now: () => clockMs,
-      ...(opts.independentReviewer ? { independentReviewer: opts.independentReviewer } : {}),
-    },
+    supervision: supervisionOpts,
   });
   const sockServer = stewardServer(ledger);
   await listenPrivate(sockServer, ledger.socketPath);
@@ -309,6 +316,7 @@ test('30s rule-first tick: 429 exponential auto-retry applies only to Steward ta
     });
     const th429Id = plan429.tasks[0]!.threadId!;
     const task429Id = plan429.tasks[0]!.id;
+    h.ledger.supervision.grantTaskSupervision(task429Id);
     await waitFor(() => h.store.getThread(th429Id)?.status === 'error');
 
     const t1 = await h.ledger.supervision.tick(h.now());
@@ -359,6 +367,7 @@ test('30s rule-first tick: 429 exponential auto-retry applies only to Steward ta
       tasks: [{ title: 'Auth Error', objective: 'run auth task', cwd: h.workdir, readonly: true }],
     });
     const thAuthId = planAuth.tasks[0]!.threadId!;
+    h.ledger.supervision.grantTaskSupervision(planAuth.tasks[0]!.id);
     await waitFor(() => h.store.getThread(thAuthId)?.status === 'error');
 
     const t3 = await h.ledger.supervision.tick(h.now());
@@ -498,6 +507,7 @@ test('independent reviewer bounds auto-rework to <=2 rounds, escalates on 3rd fa
     });
     const taskId = plan.tasks[0]!.id;
     const threadId = plan.tasks[0]!.threadId!;
+    h.ledger.supervision.grantTaskSupervision(taskId);
 
     // Verify first worker prompt includes structured closeout contract and NEVER touches repo AGENTS.md/CLAUDE.md.
     await waitFor(() => h.adapter.prompts.length >= 1);
@@ -658,6 +668,7 @@ test('default daemon path without independent reviewer holds task pending_verifi
       ],
     });
     const taskId = plan.tasks[0]!.id;
+    h.ledger.supervision.grantTaskSupervision(taskId);
     await waitFor(() => h.ledger.dispatch.getTask(taskId)?.status === 'idle');
     assert.equal(existsSync(join(h.workdir, 'report.md')), false);
 
@@ -724,6 +735,7 @@ test('configured independent reviewer can accept verified deliverables and write
       tasks: [{ title: 'Verified delivery', objective: 'Ship verified patch', cwd: h.workdir, doneWhen: ['tests pass'] }],
     });
     const taskId = plan.tasks[0]!.id;
+    h.ledger.supervision.grantTaskSupervision(taskId);
     await waitFor(() => h.ledger.dispatch.getTask(taskId)?.status === 'idle');
 
     const tickRes = await h.ledger.supervision.tick(h.now());
@@ -738,5 +750,224 @@ test('configured independent reviewer can accept verified deliverables and write
     assert.equal(mem[0]!.verification, 'steward_accepted');
   } finally {
     await h.cleanup();
+  }
+});
+
+test('supervision admission: default off (unconfigured), explicit disabled, revoked/ungranted task, and enabled+granted task via HTTP tick', async () => {
+  // 1. Unconfigured default (matches production index.ts assembly: supervision.enabled omitted):
+  //    MUST read back enabled=false and HTTP tick MUST NOT schedule or submit retries.
+  const hDefault = await createSupervisionHarness({ omitEnabledOption: true, autoReviewOnIdle: false });
+  try {
+    const base = `http://127.0.0.1:${hDefault.port}`;
+    const gs = await fetch(`${base}/api/general-settings`).then((r) => r.json() as Promise<Record<string, any>>);
+    assert.equal(gs.supervisionEnabled, false);
+    const st = await fetch(`${base}/api/steward/supervision`).then((r) => r.json() as Promise<Record<string, any>>);
+    assert.equal(st.enabled, false);
+
+    hDefault.adapter.enqueue(async () => {
+      throw new Error('HTTP 429 Too Many Requests: rate_limit_exceeded');
+    });
+    const plan = await hDefault.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Unconfigured 429 task', objective: 'read logs', cwd: hDefault.workdir, readonly: true }],
+    });
+    const taskId = plan.tasks[0]!.id;
+    const threadId = plan.tasks[0]!.threadId!;
+    await waitFor(() => hDefault.store.getThread(threadId)?.status === 'error');
+    assert.equal(hDefault.store.listTurns(threadId).length, 1);
+
+    const tick1 = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    assert.equal(tick1.retriesScheduled, 0);
+    assert.equal(tick1.retriesTriggered, 0);
+    hDefault.advanceMs(120_000);
+    const tick2 = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    assert.equal(tick2.retriesScheduled, 0);
+    assert.equal(tick2.retriesTriggered, 0);
+    assert.equal(hDefault.store.listTurns(threadId).length, 1);
+
+    // Even with an explicit per-task grant, global switch still OFF blocks HTTP tick.
+    const grantRes = await fetch(`${base}/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/grant`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actions: ['retry'] }),
+    });
+    assert.equal(grantRes.status, 200);
+    const tick3 = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    assert.equal(tick3.retriesScheduled, 0);
+    assert.equal(tick3.retriesTriggered, 0);
+    assert.equal(hDefault.store.listTurns(threadId).length, 1);
+  } finally {
+    await hDefault.cleanup();
+  }
+
+  // 2. Explicitly disabled (`enabled: false`): HTTP tick MUST NOT schedule or submit retries even with a grant.
+  const hDisabled = await createSupervisionHarness({ enabled: false, autoReviewOnIdle: false });
+  try {
+    const base = `http://127.0.0.1:${hDisabled.port}`;
+    const st = await fetch(`${base}/api/steward/supervision`).then((r) => r.json() as Promise<Record<string, any>>);
+    assert.equal(st.enabled, false);
+
+    hDisabled.adapter.enqueue(async () => {
+      throw new Error('HTTP 429 Too Many Requests: rate_limit_exceeded');
+    });
+    const plan = await hDisabled.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Explicit off 429 task', objective: 'read logs', cwd: hDisabled.workdir, readonly: true }],
+    });
+    const taskId = plan.tasks[0]!.id;
+    const threadId = plan.tasks[0]!.threadId!;
+    await waitFor(() => hDisabled.store.getThread(threadId)?.status === 'error');
+    hDisabled.ledger.supervision.grantTaskSupervision(taskId, { actions: ['retry'] });
+
+    const tick1 = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    assert.equal(tick1.retriesScheduled, 0);
+    assert.equal(tick1.retriesTriggered, 0);
+    hDisabled.advanceMs(120_000);
+    const tick2 = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    assert.equal(tick2.retriesScheduled, 0);
+    assert.equal(tick2.retriesTriggered, 0);
+    assert.equal(hDisabled.store.listTurns(threadId).length, 1);
+  } finally {
+    await hDisabled.cleanup();
+  }
+
+  // 3 & 4. Live toggle via Workbench GeneralSettings: ungranted blocked, revoked blocks pending retry,
+  //        scope-excluded action blocked, turning switch off blocks pending retry, and enabled+granted runs cleanly.
+  const hLive = await createSupervisionHarness({ omitEnabledOption: true, autoReviewOnIdle: false });
+  try {
+    const base = `http://127.0.0.1:${hLive.port}`;
+
+    // Turn supervision ON through the real Workbench GeneralSettings HTTP owner.
+    const enableRes = await fetch(`${base}/api/general-settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ startupPage: 'new-thread', supervisionEnabled: true }),
+    });
+    assert.equal(enableRes.status, 200);
+    const stOn = await fetch(`${base}/api/steward/supervision`).then((r) => r.json() as Promise<Record<string, any>>);
+    assert.equal(stOn.enabled, true);
+
+    // 3a. Bound task WITHOUT a per-task supervision grant MUST NOT be retried even when globally enabled.
+    hLive.adapter.enqueue(async () => {
+      throw new Error('HTTP 429 Too Many Requests: rate_limit_exceeded');
+    });
+    const ungrantedPlan = await hLive.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Ungranted 429 task', objective: 'read only', cwd: hLive.workdir, readonly: true }],
+    });
+    const ungrantedThreadId = ungrantedPlan.tasks[0]!.threadId!;
+    await waitFor(() => hLive.store.getThread(ungrantedThreadId)?.status === 'error');
+    const tickUngranted = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    assert.equal(tickUngranted.retriesScheduled, 0);
+    assert.equal(tickUngranted.retriesTriggered, 0);
+    assert.equal(hLive.store.listTurns(ungrantedThreadId).length, 1);
+
+    // 3b. Task granted ONLY `['review']` (without `'retry'`) MUST NOT schedule or submit retries.
+    await fetch(`${base}/api/steward/tasks/${encodeURIComponent(ungrantedPlan.tasks[0]!.id)}/supervision/grant`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actions: ['review'] }),
+    });
+    const tickWrongAction = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    assert.equal(tickWrongAction.retriesScheduled, 0);
+    assert.equal(hLive.store.listTurns(ungrantedThreadId).length, 1);
+
+    // 3c. Revoking a task grant after a retry was scheduled MUST block and clear the pending retry.
+    hLive.adapter.enqueue(async () => {
+      throw new Error('HTTP 429 Too Many Requests: rate_limit_exceeded');
+    });
+    const revokePlan = await hLive.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Revoked 429 task', objective: 'check status', cwd: hLive.workdir, readonly: true }],
+    });
+    const revokeTaskId = revokePlan.tasks[0]!.id;
+    const revokeThreadId = revokePlan.tasks[0]!.threadId!;
+    await waitFor(() => hLive.store.getThread(revokeThreadId)?.status === 'error');
+
+    const grantOk = await fetch(`${base}/api/steward/tasks/${encodeURIComponent(revokeTaskId)}/supervision/grant`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actions: ['retry'] }),
+    });
+    assert.equal(grantOk.status, 200);
+    const tickScheduled = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    assert.equal(tickScheduled.retriesScheduled, 1);
+    assert.equal(hLive.ledger.supervision.status().scheduledRetries.length, 1);
+
+    // Revoke BEFORE the retry timer elapses.
+    const revokeRes = await fetch(`${base}/api/steward/tasks/${encodeURIComponent(revokeTaskId)}/supervision/revoke`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'owner_cancelled_supervision' }),
+    });
+    assert.equal(revokeRes.status, 200);
+    hLive.advanceMs(120_000);
+    const tickAfterRevoke = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    assert.equal(tickAfterRevoke.retriesTriggered, 0);
+    assert.equal(hLive.ledger.supervision.status().scheduledRetries.length, 0);
+    assert.equal(hLive.store.listTurns(revokeThreadId).length, 1);
+
+    // 4. Explicitly enabled + actively granted task schedules and executes retry cleanly,
+    //    while turning the global switch back OFF blocks any newly scheduled retry.
+    hLive.adapter.enqueue(
+      async () => {
+        throw new Error('HTTP 429 Too Many Requests: rate_limit_exceeded');
+      },
+      async (_input, hooks) => {
+        hooks.emit({ type: 'message.delta', data: { text: '已授权重试成功恢复' } });
+        return { stopReason: 'end_turn' };
+      },
+    );
+    const grantedPlan = await hLive.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Granted 429 task', objective: 'verify health', cwd: hLive.workdir, readonly: true }],
+    });
+    const grantedTaskId = grantedPlan.tasks[0]!.id;
+    const grantedThreadId = grantedPlan.tasks[0]!.threadId!;
+    await waitFor(() => hLive.store.getThread(grantedThreadId)?.status === 'error');
+    const grant2 = await fetch(`${base}/api/steward/tasks/${encodeURIComponent(grantedTaskId)}/supervision/grant`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actions: ['retry'] }),
+    });
+    assert.equal(grant2.status, 200);
+
+    const tickSched2 = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    assert.equal(tickSched2.retriesScheduled, 1);
+    assert.equal(hLive.store.listTurns(grantedThreadId).length, 1);
+
+    hLive.advanceMs(61_000);
+    const tickFire = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    assert.equal(tickFire.retriesTriggered, 1);
+    await waitFor(() => hLive.store.getThread(grantedThreadId)?.status === 'idle');
+    assert.equal(hLive.store.listTurns(grantedThreadId).length, 2);
+
+    // Turning global switch back OFF via GeneralSettings immediately stops subsequent ticks.
+    await fetch(`${base}/api/general-settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ startupPage: 'new-thread', supervisionEnabled: false }),
+    });
+    const stOff = await fetch(`${base}/api/steward/supervision`).then((r) => r.json() as Promise<Record<string, any>>);
+    assert.equal(stOff.enabled, false);
+  } finally {
+    await hLive.cleanup();
   }
 });

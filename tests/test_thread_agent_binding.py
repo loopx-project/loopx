@@ -118,17 +118,26 @@ def test_binding_lookup_is_fail_closed_without_thread_id() -> None:
     )
 
 
+def _bind_native_dsh_thread(*, registry_path, host_surface, thread_id, agent_id):
+    return bind_thread_agent_in_registry(
+        registry_path=registry_path,
+        goal_id="goal",
+        host_surface=host_surface,
+        thread_id=thread_id,
+        agent_id=agent_id,
+        execute=True,
+    )
+
+
 def test_project_binding_resolution_returns_one_exact_goal_and_agent(
     tmp_path: Path,
 ) -> None:
     path = _registry(tmp_path, ["agent-a"])
-    assert bind_thread_agent_in_registry(
+    assert _bind_native_dsh_thread(
         registry_path=path,
-        goal_id="goal",
         host_surface="deepseek-harness-native",
         thread_id="dsh-session-1",
         agent_id="agent-a",
-        execute=True,
     )["ok"] is True
 
     resolved = resolve_registry_thread_agent_binding(
@@ -157,13 +166,11 @@ def test_project_binding_resolution_returns_one_exact_goal_and_agent(
 
 def test_resolve_agent_thread_cli_is_read_only_and_path_free(tmp_path: Path) -> None:
     path = _registry(tmp_path, ["agent-a"])
-    assert bind_thread_agent_in_registry(
+    assert _bind_native_dsh_thread(
         registry_path=path,
-        goal_id="goal",
         host_surface="deepseek-harness-native",
         thread_id="dsh-session-1",
         agent_id="agent-a",
-        execute=True,
     )["ok"] is True
     before = path.read_bytes()
     output = io.StringIO()
@@ -236,13 +243,11 @@ def test_resolve_codex_deep_link_confirms_exact_bound_goal_and_agent(
     tmp_path: Path,
 ) -> None:
     path = _registry(tmp_path, ["agent-a"])
-    assert bind_thread_agent_in_registry(
+    assert _bind_native_dsh_thread(
         registry_path=path,
-        goal_id="goal",
         host_surface="codex-app",
         thread_id="thread-a",
         agent_id="agent-a",
-        execute=True,
     )["ok"] is True
 
     resolved = resolve_registry_thread_agent_binding(
@@ -284,13 +289,11 @@ def test_resolve_codex_deep_link_searches_codex_host_family(
     tmp_path: Path,
 ) -> None:
     path = _registry(tmp_path, ["agent-a"])
-    assert bind_thread_agent_in_registry(
+    assert _bind_native_dsh_thread(
         registry_path=path,
-        goal_id="goal",
         host_surface="codex-app-ssh",
         thread_id="thread-a",
         agent_id="agent-a",
-        execute=True,
     )["ok"] is True
 
     resolved = resolve_registry_thread_agent_binding(
@@ -530,13 +533,11 @@ def test_resolve_agent_thread_uses_canonical_project_registry_from_linked_worktr
     )
 
     source_path = _registry(primary, ["agent-a"])
-    assert bind_thread_agent_in_registry(
+    assert _bind_native_dsh_thread(
         registry_path=source_path,
-        goal_id="goal",
         host_surface="codex-app",
         thread_id="thread-a",
         agent_id="agent-a",
-        execute=True,
     )["ok"] is True
     runtime_root = tmp_path / "runtime"
     global_path = global_registry_path(runtime_root)
@@ -631,33 +632,27 @@ def test_project_binding_resolution_fails_closed_across_goals(tmp_path: Path) ->
 
 def test_binding_is_idempotent_and_conflicts_fail_closed(tmp_path: Path) -> None:
     path = _registry(tmp_path, ["agent-a", "agent-b"])
-    first = bind_thread_agent_in_registry(
+    first = _bind_native_dsh_thread(
         registry_path=path,
-        goal_id="goal",
         host_surface="codex-app",
         thread_id="thread-a",
         agent_id="agent-a",
-        execute=True,
     )
     assert first["ok"] is True
     assert first["written"] is True
-    second = bind_thread_agent_in_registry(
+    second = _bind_native_dsh_thread(
         registry_path=path,
-        goal_id="goal",
         host_surface="codex-app",
         thread_id="thread-a",
         agent_id="agent-a",
-        execute=True,
     )
     assert second["ok"] is True
     assert second["changed"] is False
-    conflict = bind_thread_agent_in_registry(
+    conflict = _bind_native_dsh_thread(
         registry_path=path,
-        goal_id="goal",
         host_surface="codex-app",
         thread_id="thread-a",
         agent_id="agent-b",
-        execute=True,
     )
     assert conflict["ok"] is False
     assert conflict["error_kind"] == "thread_agent_binding_conflict"
@@ -673,13 +668,11 @@ def test_unbind_removes_only_the_exact_thread_and_preserves_agent_registration(
 ) -> None:
     path = _registry(tmp_path, ["agent-a", "agent-b"])
     for thread_id in ("thread-current", "thread-other"):
-        bound = bind_thread_agent_in_registry(
+        bound = _bind_native_dsh_thread(
             registry_path=path,
-            goal_id="goal",
             host_surface="codex-app",
             thread_id=thread_id,
             agent_id="agent-b",
-            execute=True,
         )
         assert bound["ok"] is True
 
@@ -730,13 +723,11 @@ def test_unbind_removes_only_the_exact_thread_and_preserves_agent_registration(
         thread_id="thread-other",
     )["agent_id"] == "agent-b"
 
-    rebound = bind_thread_agent_in_registry(
+    rebound = _bind_native_dsh_thread(
         registry_path=path,
-        goal_id="goal",
         host_surface="codex-app",
         thread_id="thread-current",
         agent_id="agent-a",
-        execute=True,
     )
     assert rebound["ok"] is True
 
@@ -745,13 +736,11 @@ def test_unbind_is_idempotent_and_expected_agent_mismatch_fails_closed(
     tmp_path: Path,
 ) -> None:
     path = _registry(tmp_path, ["agent-a", "agent-b"])
-    assert bind_thread_agent_in_registry(
+    assert _bind_native_dsh_thread(
         registry_path=path,
-        goal_id="goal",
         host_surface="codex-app",
         thread_id="thread-current",
         agent_id="agent-b",
-        execute=True,
     )["ok"] is True
     before = path.read_bytes()
 
@@ -932,13 +921,11 @@ def test_agent_directory_withholds_a_credential_shaped_thread_from_the_packet(
     initialize_canonical_source_fixture(runtime, "goal", state_path=state)
     secret_thread = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz1234"
     assert (
-        bind_thread_agent_in_registry(
+        _bind_native_dsh_thread(
             registry_path=registry,
-            goal_id="goal",
             host_surface="codex-app",
             thread_id=secret_thread,
             agent_id="agent-a",
-            execute=True,
         )["ok"]
         is True
     )
@@ -1004,14 +991,7 @@ def test_antigravity_thread_bindings_bridge_agy_and_antigravity_app_with_conflic
 ) -> None:
     path = _registry(tmp_path, ["agent-a", "agent-b"])
     assert (
-        bind_thread_agent_in_registry(
-            registry_path=path,
-            goal_id="goal",
-            host_surface="agy",
-            thread_id="conv-1",
-            agent_id="agent-a",
-            execute=True,
-        )["ok"]
+        _bind_native_dsh_thread(registry_path=path, host_surface="agy", thread_id="conv-1", agent_id="agent-a")["ok"]
         is True
     )
     resolved = resolve_registry_thread_agent_binding(
@@ -1023,24 +1003,20 @@ def test_antigravity_thread_bindings_bridge_agy_and_antigravity_app_with_conflic
     assert resolved["agent_id"] == "agent-a"
     assert resolved["matches"] == [{"goal_id": "goal", "agent_id": "agent-a"}]
 
-    conflict = bind_thread_agent_in_registry(
+    conflict = _bind_native_dsh_thread(
         registry_path=path,
-        goal_id="goal",
         host_surface="antigravity-app",
         thread_id="conv-1",
         agent_id="agent-b",
-        execute=True,
     )
     assert conflict["ok"] is False
     assert conflict["error_kind"] == "thread_agent_binding_conflict"
 
-    same_agent = bind_thread_agent_in_registry(
+    same_agent = _bind_native_dsh_thread(
         registry_path=path,
-        goal_id="goal",
         host_surface="antigravity-app",
         thread_id="conv-1",
         agent_id="agent-a",
-        execute=True,
     )
     assert same_agent["ok"] is True
 

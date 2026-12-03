@@ -45,8 +45,8 @@ def _registry() -> dict[str, object]:
     }
 
 
-def _bind(store: ChatSessionStore) -> dict[str, object]:
-    packet = bind_attached_agent_session(
+def _bind_host_session(store):
+    return bind_attached_agent_session(
         store=store,
         registry=_registry(),
         goal_id=GOAL_ID,
@@ -56,6 +56,10 @@ def _bind(store: ChatSessionStore) -> dict[str, object]:
         executor_endpoint_id="codex",
         execute=True,
     )
+
+
+def _bind(store: ChatSessionStore) -> dict[str, object]:
+    packet = _bind_host_session(store)
     assert packet["created"] is True
     return packet
 
@@ -113,16 +117,7 @@ def test_bind_requires_exact_registered_thread_and_is_idempotent(tmp_path: Path)
         "reply_readback": True,
     }
 
-    duplicate = bind_attached_agent_session(
-        store=store,
-        registry=_registry(),
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        host_surface=HOST_SURFACE,
-        host_session_id=HOST_SESSION_ID,
-        executor_endpoint_id="codex",
-        execute=True,
-    )
+    duplicate = _bind_host_session(store)
     assert duplicate["created"] is False
     assert duplicate["session"]["session_id"] == session["session_id"]
 
@@ -139,6 +134,16 @@ def test_bind_requires_exact_registered_thread_and_is_idempotent(tmp_path: Path)
         )
 
 
+def _claim_host_turn(store, session_id, *, claim_id):
+    return claim_attached_agent_turn(
+        store=store,
+        session_id=session_id,
+        host_surface=HOST_SURFACE,
+        host_session_id=HOST_SESSION_ID,
+        claim_id=claim_id,
+    )
+
+
 def test_concurrent_bind_and_completion_are_duplicate_safe(tmp_path: Path) -> None:
     store = ChatSessionStore(tmp_path)
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -153,13 +158,7 @@ def test_concurrent_bind_and_completion_are_duplicate_safe(tmp_path: Path) -> No
         origin="web",
     )
     assert created
-    claim_attached_agent_turn(
-        store=store,
-        session_id=session_id,
-        host_surface=HOST_SURFACE,
-        host_session_id=HOST_SESSION_ID,
-        claim_id="shared-claim",
-    )
+    _claim_host_turn(store, session_id, claim_id="shared-claim")
 
     def complete(_index: int) -> dict[str, object]:
         return complete_attached_agent_turn(
@@ -194,13 +193,7 @@ def test_completion_id_reuse_across_turns_preserves_each_response(
             origin="web",
         )
         assert created
-        claim_attached_agent_turn(
-            store=store,
-            session_id=session_id,
-            host_surface=HOST_SURFACE,
-            host_session_id=HOST_SESSION_ID,
-            claim_id=f"completion-scope-claim-{index}",
-        )
+        _claim_host_turn(store, session_id, claim_id=f"completion-scope-claim-{index}")
         complete_attached_agent_turn(
             store=store,
             session_id=session_id,
@@ -231,13 +224,7 @@ def test_maximum_length_completion_id_does_not_strand_turn(tmp_path: Path) -> No
         message="complete with a valid opaque id",
         origin="web",
     )
-    claim_attached_agent_turn(
-        store=store,
-        session_id=session_id,
-        host_surface=HOST_SURFACE,
-        host_session_id=HOST_SESSION_ID,
-        claim_id="maximum-completion-id-claim",
-    )
+    _claim_host_turn(store, session_id, claim_id="maximum-completion-id-claim")
 
     completed = complete_attached_agent_turn(
         store=store,
@@ -338,16 +325,7 @@ def test_loopback_attach_api_binds_without_exposing_host_session(tmp_path: Path)
 
 
 def _bind_or_reuse(store: ChatSessionStore) -> dict[str, object]:
-    return bind_attached_agent_session(
-        store=store,
-        registry=_registry(),
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        host_surface=HOST_SURFACE,
-        host_session_id=HOST_SESSION_ID,
-        executor_endpoint_id="codex",
-        execute=True,
-    )
+    return _bind_host_session(store)
 
 
 def test_web_and_lark_share_ordered_attached_session_without_spawning(
@@ -376,22 +354,10 @@ def test_web_and_lark_share_ordered_attached_session_without_spawning(
     assert web_created and lark_created
     assert not runtime.adapters
 
-    first = claim_attached_agent_turn(
-        store=store,
-        session_id=session_id,
-        host_surface=HOST_SURFACE,
-        host_session_id=HOST_SESSION_ID,
-        claim_id="claim-web-1",
-    )
+    first = _claim_host_turn(store, session_id, claim_id="claim-web-1")
     assert first["turn"]["turn_id"] == web_turn["turn_id"]
     assert first["turn"]["origin"] == "web"
-    duplicate_claim = claim_attached_agent_turn(
-        store=store,
-        session_id=session_id,
-        host_surface=HOST_SURFACE,
-        host_session_id=HOST_SESSION_ID,
-        claim_id="claim-web-1",
-    )
+    duplicate_claim = _claim_host_turn(store, session_id, claim_id="claim-web-1")
     assert duplicate_claim["turn"]["turn_id"] == web_turn["turn_id"]
 
     completed = complete_attached_agent_turn(
@@ -420,13 +386,7 @@ def test_web_and_lark_share_ordered_attached_session_without_spawning(
         item["text"] for item in store.messages(session_id) if item["role"] == "agent"
     ] == ["web answer"]
 
-    second = claim_attached_agent_turn(
-        store=store,
-        session_id=session_id,
-        host_surface=HOST_SURFACE,
-        host_session_id=HOST_SESSION_ID,
-        claim_id="claim-lark-1",
-    )
+    second = _claim_host_turn(store, session_id, claim_id="claim-lark-1")
     assert second["turn"]["turn_id"] == lark_turn["turn_id"]
     assert second["turn"]["origin"] == "lark"
     messages = store.messages(session_id)
@@ -472,13 +432,7 @@ def test_attached_claimed_turn_interrupt_fails_closed(tmp_path: Path) -> None:
         client_turn_id="claimed-interrupt",
         message="keep host ownership",
     )
-    claim_attached_agent_turn(
-        store=store,
-        session_id=session_id,
-        host_surface=HOST_SURFACE,
-        host_session_id=HOST_SESSION_ID,
-        claim_id="claimed-interrupt",
-    )
+    _claim_host_turn(store, session_id, claim_id="claimed-interrupt")
 
     with pytest.raises(CodexChatAgentError) as raised:
         runtime.interrupt_turn(session_id=session_id, turn_id=str(turn["turn_id"]))
@@ -490,13 +444,7 @@ def test_attached_claimed_turn_interrupt_fails_closed(tmp_path: Path) -> None:
     assert current_session is not None and current_session["status"] == "busy"
     assert current_session["active_turn_id"] == turn["turn_id"]
     assert (
-        claim_attached_agent_turn(
-            store=store,
-            session_id=session_id,
-            host_surface=HOST_SURFACE,
-            host_session_id=HOST_SESSION_ID,
-            claim_id="next-claim",
-        )["claimed"]
+        _claim_host_turn(store, session_id, claim_id="next-claim")["claimed"]
         is False
     )
 
@@ -511,13 +459,7 @@ def test_attached_interrupt_endpoint_preserves_typed_failure(tmp_path: Path) -> 
         message="keep host ownership",
     )
     turn_id = str(turn["turn_id"])
-    claim_attached_agent_turn(
-        store=store,
-        session_id=session_id,
-        host_surface=HOST_SURFACE,
-        host_session_id=HOST_SESSION_ID,
-        claim_id="endpoint-interrupt",
-    )
+    _claim_host_turn(store, session_id, claim_id="endpoint-interrupt")
     responses: list[dict[str, object]] = []
 
     class Handler:
@@ -561,13 +503,7 @@ def test_attached_completion_uses_canonical_response_and_terminal_events(
         origin="web",
     )
     turn_id = str(turn["turn_id"])
-    claim_attached_agent_turn(
-        store=store,
-        session_id=session_id,
-        host_surface=HOST_SURFACE,
-        host_session_id=HOST_SESSION_ID,
-        claim_id="response-contract-claim",
-    )
+    _claim_host_turn(store, session_id, claim_id="response-contract-claim")
 
     complete_attached_agent_turn(
         store=store,
@@ -629,13 +565,7 @@ def test_attached_completion_replays_closeout_after_restart(
         origin="web",
     )
     turn_id = str(turn["turn_id"])
-    claim_attached_agent_turn(
-        store=store,
-        session_id=session_id,
-        host_surface=HOST_SURFACE,
-        host_session_id=HOST_SESSION_ID,
-        claim_id="attached-recovery-claim",
-    )
+    _claim_host_turn(store, session_id, claim_id="attached-recovery-claim")
     append_message = store.append_message
     append_events = store.append_completed_response_events
 
@@ -708,13 +638,7 @@ def test_attached_completion_recovery_rejects_ambiguous_agent_messages(
         origin="web",
     )
     turn_id = str(turn["turn_id"])
-    claim_attached_agent_turn(
-        store=store,
-        session_id=session_id,
-        host_surface=HOST_SURFACE,
-        host_session_id=HOST_SESSION_ID,
-        claim_id="wrong-origin-claim",
-    )
+    _claim_host_turn(store, session_id, claim_id="wrong-origin-claim")
     finalize = store.finalize_attached_turn_completion
 
     def crash_before_closeout(*_args: object, **_kwargs: object) -> None:
@@ -841,13 +765,7 @@ def test_attached_close_rejects_active_claim_and_preserves_completion(
         objective="sample objective",
     )
     turn_id = str(turn["turn_id"])
-    claim_attached_agent_turn(
-        store=store,
-        session_id=session_id,
-        host_surface=HOST_SURFACE,
-        host_session_id=HOST_SESSION_ID,
-        claim_id="close-active-claim",
-    )
+    _claim_host_turn(store, session_id, claim_id="close-active-claim")
 
     responses = _delete_session(runtime, session_id)
     assert responses == [
@@ -881,13 +799,7 @@ def test_attached_close_rejects_active_claim_and_preserves_completion(
     assert runtime.close_session(session_id) is True
     assert store.load_session(session_id)["status"] == "closed"  # type: ignore[index]
     with pytest.raises(KeyError, match="attached Agent session was not found"):
-        claim_attached_agent_turn(
-            store=store,
-            session_id=session_id,
-            host_surface=HOST_SURFACE,
-            host_session_id=HOST_SESSION_ID,
-            claim_id="claim-after-close",
-        )
+        _claim_host_turn(store, session_id, claim_id="claim-after-close")
 
     replay = complete_attached_agent_turn(
         store=store,
@@ -1095,13 +1007,7 @@ def test_lark_session_queue_waits_for_attached_host_reply_readback(tmp_path: Pat
     deadline = time.monotonic() + 2
     while not store.queued_turns(session_id) and time.monotonic() < deadline:
         time.sleep(0.01)
-    claimed = claim_attached_agent_turn(
-        store=store,
-        session_id=session_id,
-        host_surface=HOST_SURFACE,
-        host_session_id=HOST_SESSION_ID,
-        claim_id="claim-lark-reply",
-    )
+    claimed = _claim_host_turn(store, session_id, claim_id="claim-lark-reply")
     assert claimed["turn"]["origin"] == "lark"
     complete_attached_agent_turn(
         store=store,

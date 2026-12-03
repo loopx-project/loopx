@@ -306,3 +306,19 @@ def test_posix_connect_commands_are_valid_shell(tmp_path: Path) -> None:
             timeout=60,
         )
         assert completed.returncode == 0, completed.stderr
+
+
+def test_codex_cli_bootstrap_message_reports_an_unselectable_default_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from loopx import paths
+    from loopx.cli import main
+
+    current, legacy = tmp_path / ".loopx", tmp_path / ".codex" / "loopx"
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", current)
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", legacy)
+    for root in (current, legacy):
+        root.mkdir(parents=True)
+        (root / "registry.global.json").write_text('{"goals": []}', encoding="utf-8")
+    with pytest.raises(SystemExit, match="Both default LoopX registries exist"):
+        main(["--format", "json", "codex-cli-bootstrap-message", "--project", str(tmp_path)])

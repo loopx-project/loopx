@@ -172,21 +172,25 @@ def _turn_start_dispatch(
     return dispatch_turn_start_hooks(hooks)
 
 
+def _open_advancement_todo(*, todo_id, index, text):
+    return {
+        "todo_id": todo_id,
+        "index": index,
+        "text": text,
+        "role": "agent",
+        "status": "open",
+        "priority": "P1",
+        "task_class": "advancement_task",
+    }
+
+
 def _ordinary_status_payload() -> dict[str, object]:
     todo_text = "[P1] Keep advancing the selected task."
     return quota_status_payload(
         goal_id=GOAL_ID,
         status="active",
         agent_todo_items=[
-            {
-                "todo_id": "todo_ordinary_work",
-                "index": 1,
-                "text": todo_text,
-                "role": "agent",
-                "status": "open",
-                "priority": "P1",
-                "task_class": "advancement_task",
-            }
+            _open_advancement_todo(todo_id="todo_ordinary_work", index=1, text=todo_text)
         ],
         recommended_action=todo_text,
         next_action=todo_text,
@@ -199,15 +203,7 @@ def _ordinary_agent_status_payload(agent_id: str) -> dict[str, object]:
         goal_id=GOAL_ID,
         status="active",
         agent_todo_items=[
-            {
-                "todo_id": "todo_ordinary_work",
-                "index": 1,
-                "text": todo_text,
-                "role": "agent",
-                "status": "open",
-                "priority": "P1",
-                "task_class": "advancement_task",
-            }
+            _open_advancement_todo(todo_id="todo_ordinary_work", index=1, text=todo_text)
         ],
         recommended_action=todo_text,
         next_action=todo_text,
@@ -263,6 +259,14 @@ def _status_with_inbox(tmp_path: Path) -> dict[str, object]:
     return _ordinary_status_payload() | {"registry": str(registry_path)}
 
 
+def _interactive_scheduler():
+    return {
+        "host_surface": "generic_cli",
+        "scheduler_owner": "agent_cli_loop",
+        "execution_mode": "interactive",
+    }
+
+
 def test_live_quota_decision_maps_to_effect_turn(tmp_path: Path) -> None:
     todo_text = "[P1] Advance the bounded slice."
     payload = quota_status_payload(
@@ -290,11 +294,7 @@ def test_live_quota_decision_maps_to_effect_turn(tmp_path: Path) -> None:
         codex_app_current_rrule=None,
         registry_path=tmp_path / "registry.json",
         runtime_root=tmp_path / "runtime",
-        scheduler_execution_context={
-            "host_surface": "generic_cli",
-            "scheduler_owner": "agent_cli_loop",
-            "execution_mode": "interactive",
-        },
+        scheduler_execution_context=_interactive_scheduler(),
     )
     turn = interpret_quota_should_run_packet(
         packet,
@@ -425,11 +425,7 @@ def test_owner_cadence_wait_is_app_only_and_has_no_scheduler_side_effect(
         codex_app_current_rrule=None,
         registry_path=tmp_path / "registry.json",
         runtime_root=runtime_root,
-        scheduler_execution_context={
-            "host_surface": "generic_cli",
-            "scheduler_owner": "agent_cli_loop",
-            "execution_mode": "interactive",
-        },
+        scheduler_execution_context=_interactive_scheduler(),
     )
     assert generic["automation_cadence_readback"]["eligibility"]["state"] == "waiting"
     assert generic["decision"] == "run"
@@ -550,6 +546,14 @@ def test_cadence_read_failure_is_unknown_not_ready(
     assert "private owner failure" not in repr(packet)
 
 
+def _goal_registry(runtime_root, tmp_path, state_path):
+    return {
+        "common_runtime_root": str(runtime_root),
+        "goals": [{"id": GOAL_ID, "repo": str(tmp_path),
+                   "state_file": str(state_path)}],
+    }
+
+
 @pytest.mark.parametrize("reads", [False, True])
 def test_managed_turn_projects_prior_unsettled_heartbeat_recovery(
     tmp_path: Path, reads: bool,
@@ -565,11 +569,7 @@ def test_managed_turn_projects_prior_unsettled_heartbeat_recovery(
         "task_class=advancement_task -->\n",
         encoding="utf-8",
     )
-    (tmp_path / "registry.json").write_text(json.dumps({
-        "common_runtime_root": str(runtime_root),
-        "goals": [{"id": GOAL_ID, "repo": str(tmp_path),
-                   "state_file": str(state_path)}],
-    }), encoding="utf-8")
+    (tmp_path / "registry.json").write_text(json.dumps(_goal_registry(runtime_root, tmp_path, state_path)), encoding="utf-8")
     event = build_rollout_event(
         goal_id=GOAL_ID,
         event_kind="quota_should_run",
@@ -595,15 +595,7 @@ def test_managed_turn_projects_prior_unsettled_heartbeat_recovery(
         goal_id=GOAL_ID,
         status="active",
         agent_todo_items=[
-            {
-                "todo_id": todo_id,
-                "index": 1,
-                "text": todo_text,
-                "role": "agent",
-                "status": "open",
-                "priority": "P1",
-                "task_class": "advancement_task",
-            }
+            _open_advancement_todo(todo_id=todo_id, index=1, text=todo_text)
         ],
         recommended_action=todo_text,
         next_action=todo_text,
@@ -626,11 +618,7 @@ def test_managed_turn_projects_prior_unsettled_heartbeat_recovery(
         turn_start_hook_dispatch=_turn_start_dispatch(required=reads),
         route_source="loopx_turn_plan",
         turn_instance_id="managed-current-turn",
-        scheduler_execution_context={
-            "host_surface": "generic_cli",
-            "scheduler_owner": "agent_cli_loop",
-            "execution_mode": "interactive",
-        },
+        scheduler_execution_context=_interactive_scheduler(),
     )
 
     assert packet["runtime_root"] == str(runtime_root)
@@ -679,15 +667,7 @@ def test_settled_turn_defers_prior_turn_recovery_to_a_fresh_turn(
         goal_id=GOAL_ID,
         status="active",
         agent_todo_items=[
-            {
-                "todo_id": "todo_ordinary_work",
-                "index": 1,
-                "text": todo_text,
-                "role": "agent",
-                "status": "open",
-                "priority": "P1",
-                "task_class": "advancement_task",
-            }
+            _open_advancement_todo(todo_id="todo_ordinary_work", index=1, text=todo_text)
         ],
         recommended_action=todo_text,
         next_action=todo_text,
@@ -710,11 +690,7 @@ def test_settled_turn_defers_prior_turn_recovery_to_a_fresh_turn(
         route_source="loopx_turn_plan",
         receipt_bound_todo_id="todo_ordinary_work",
         turn_instance_id="managed-settled-turn",
-        scheduler_execution_context={
-            "host_surface": "generic_cli",
-            "scheduler_owner": "agent_cli_loop",
-            "execution_mode": "interactive",
-        },
+        scheduler_execution_context=_interactive_scheduler(),
     )
 
     assert packet["decision"] == "skip"
@@ -722,6 +698,22 @@ def test_settled_turn_defers_prior_turn_recovery_to_a_fresh_turn(
     assert packet["should_run"] is False
     assert packet.get("selected_todo") is None
     assert packet.get("unsettled_host_turn_recovery") is None
+
+
+def _live_shell_decision(status, agent_id, registry_path, runtime_root):
+    return build_live_quota_should_run_decision(
+        status,
+        goal_id=GOAL_ID,
+        agent_id=agent_id,
+        available_capabilities=["shell"],
+        include_scheduler_detail=False,
+        codex_app_current_rrule=None,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        route_source="loopx_turn_plan",
+        turn_instance_id="managed-current-turn",
+        scheduler_execution_context=_interactive_scheduler(),
+    )
 
 
 def test_managed_turn_accepts_exact_material_monitor_poll_closeout(
@@ -746,16 +738,7 @@ def test_managed_turn_accepts_exact_material_monitor_poll_closeout(
     )
     registry_path.write_text(
         json.dumps(
-            {
-                "common_runtime_root": str(runtime_root),
-                "goals": [
-                    {
-                        "id": GOAL_ID,
-                        "repo": str(tmp_path),
-                        "state_file": str(state_path),
-                    }
-                ],
-            }
+            _goal_registry(runtime_root, tmp_path, state_path)
         ),
         encoding="utf-8",
     )
@@ -809,15 +792,11 @@ def test_managed_turn_accepts_exact_material_monitor_poll_closeout(
         goal_id=GOAL_ID,
         status="active",
         agent_todo_items=[
-            {
-                "todo_id": "todo_visible",
-                "index": 2,
-                "text": "[P1] Continue independent work.",
-                "role": "agent",
-                "status": "open",
-                "priority": "P1",
-                "task_class": "advancement_task",
-            }
+            _open_advancement_todo(
+                todo_id="todo_visible",
+                index=2,
+                text="[P1] Continue independent work.",
+            )
         ],
         recommended_action="[P1] Continue independent work.",
         next_action="[P1] Continue independent work.",
@@ -825,23 +804,7 @@ def test_managed_turn_accepts_exact_material_monitor_poll_closeout(
         claim_scope_agent_id=agent_id,
     )
     initialize_canonical_source_fixture(runtime_root, GOAL_ID, state_path=state_path, provider="sqlite")
-    packet = build_live_quota_should_run_decision(
-        status,
-        goal_id=GOAL_ID,
-        agent_id=agent_id,
-        available_capabilities=["shell"],
-        include_scheduler_detail=False,
-        codex_app_current_rrule=None,
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        route_source="loopx_turn_plan",
-        turn_instance_id="managed-current-turn",
-        scheduler_execution_context={
-            "host_surface": "generic_cli",
-            "scheduler_owner": "agent_cli_loop",
-            "execution_mode": "interactive",
-        },
-    )
+    packet = _live_shell_decision(status, agent_id, registry_path, runtime_root)
 
     assert packet["effective_action"] != "unsettled_host_turn_recovery"
     assert packet["selected_todo"]["todo_id"] == "todo_visible"
@@ -868,16 +831,7 @@ def test_recovery_reads_lifecycle_when_status_summary_omits_bound_todo(
     )
     registry_path.write_text(
         json.dumps(
-            {
-                "common_runtime_root": str(runtime_root),
-                "goals": [
-                    {
-                        "id": GOAL_ID,
-                        "repo": str(tmp_path),
-                        "state_file": str(state_path),
-                    }
-                ],
-            }
+            _goal_registry(runtime_root, tmp_path, state_path)
         ),
         encoding="utf-8",
     )
@@ -906,15 +860,11 @@ def test_recovery_reads_lifecycle_when_status_summary_omits_bound_todo(
         goal_id=GOAL_ID,
         status="active",
         agent_todo_items=[
-            {
-                "todo_id": "todo_visible",
-                "index": 2,
-                "text": "[P1] Continue an unrelated visible item.",
-                "role": "agent",
-                "status": "open",
-                "priority": "P1",
-                "task_class": "advancement_task",
-            }
+            _open_advancement_todo(
+                todo_id="todo_visible",
+                index=2,
+                text="[P1] Continue an unrelated visible item.",
+            )
         ],
         recommended_action="[P1] Continue an unrelated visible item.",
         next_action="[P1] Continue an unrelated visible item.",
@@ -922,23 +872,7 @@ def test_recovery_reads_lifecycle_when_status_summary_omits_bound_todo(
         claim_scope_agent_id=agent_id,
     )
     initialize_canonical_source_fixture(runtime_root, GOAL_ID, state_path=state_path, provider="sqlite")
-    packet = build_live_quota_should_run_decision(
-        status,
-        goal_id=GOAL_ID,
-        agent_id=agent_id,
-        available_capabilities=["shell"],
-        include_scheduler_detail=False,
-        codex_app_current_rrule=None,
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        route_source="loopx_turn_plan",
-        turn_instance_id="managed-current-turn",
-        scheduler_execution_context={
-            "host_surface": "generic_cli",
-            "scheduler_owner": "agent_cli_loop",
-            "execution_mode": "interactive",
-        },
-    )
+    packet = _live_shell_decision(status, agent_id, registry_path, runtime_root)
 
     assert packet["effective_action"] != "unsettled_host_turn_recovery"
     assert packet["selected_todo"]["todo_id"] == "todo_visible"
@@ -1293,16 +1227,7 @@ def test_prior_closeout_identity_conflict_fails_closed(
     )
     registry_path.write_text(
         json.dumps(
-            {
-                "common_runtime_root": str(runtime_root),
-                "goals": [
-                    {
-                        "id": GOAL_ID,
-                        "repo": str(tmp_path),
-                        "state_file": str(state_path),
-                    }
-                ],
-            }
+            _goal_registry(runtime_root, tmp_path, state_path)
         ),
         encoding="utf-8",
     )
@@ -1337,15 +1262,7 @@ def test_prior_closeout_identity_conflict_fails_closed(
         goal_id=GOAL_ID,
         status="active",
         agent_todo_items=[
-            {
-                "todo_id": "todo_ordinary_work",
-                "index": 1,
-                "text": todo_text,
-                "role": "agent",
-                "status": "open",
-                "priority": "P1",
-                "task_class": "advancement_task",
-            }
+            _open_advancement_todo(todo_id="todo_ordinary_work", index=1, text=todo_text)
         ],
         recommended_action=todo_text,
         next_action=todo_text,
@@ -1357,23 +1274,7 @@ def test_prior_closeout_identity_conflict_fails_closed(
     )
     initialize_canonical_source_fixture(runtime_root, GOAL_ID, state_path=state_path, provider="sqlite")
     with pytest.raises(HeartbeatReceiptIdentityConflictError):
-        build_live_quota_should_run_decision(
-            status,
-            goal_id=GOAL_ID,
-            agent_id=agent_id,
-            available_capabilities=["shell"],
-            include_scheduler_detail=False,
-            codex_app_current_rrule=None,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            route_source="loopx_turn_plan",
-            turn_instance_id="managed-current-turn",
-            scheduler_execution_context={
-                "host_surface": "generic_cli",
-                "scheduler_owner": "agent_cli_loop",
-                "execution_mode": "interactive",
-            },
-        )
+        _live_shell_decision(status, agent_id, registry_path, runtime_root)
 
 
 @pytest.mark.parametrize("quota_state", ["eligible", "paused", "operator_gate", "exhausted"])
@@ -1389,11 +1290,11 @@ def test_current_quota_outputs_retire_packet_without_losing_signed_actions(
 
     status = quota_status_payload(
         goal_id=GOAL_ID, status="active", quota_state=quota_state,
-        agent_todo_items=[{
-            "todo_id": "todo_packet_retirement", "index": 1,
-            "text": "[P1] Verify the bounded change", "role": "agent",
-            "status": "open", "priority": "P1", "task_class": "advancement_task",
-        }],
+        agent_todo_items=[_open_advancement_todo(
+            todo_id="todo_packet_retirement",
+            index=1,
+            text="[P1] Verify the bounded change",
+        )],
         recommended_action="Verify the bounded change",
     )
     payload = build_live_quota_should_run_decision(

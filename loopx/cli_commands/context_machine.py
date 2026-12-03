@@ -146,9 +146,12 @@ def apply_context_machine_options(
             or bool(getattr(args, "begin_turn", False)))) or os.name != "posix") and explicit != "on":
         args.delta_delivery = "off"
     # Recovery does not activate a run mode or create a missing session.
+    captured_file = False
     if command != "context-read":
         try:
-            enabled = context_delivery_for_arguments(args, codex_machine_preference=explicit is None)["enabled"]
+            activation = context_delivery_for_arguments(args, codex_machine_preference=explicit is None)
+            enabled = activation["enabled"]
+            captured_file = bool(activation.get("captured_file_host"))
         except ValueError:
             if not using_default:
                 raise
@@ -182,8 +185,10 @@ def apply_context_machine_options(
         args._context_delivery_generation = hashlib.sha256(repr(generation).encode()).hexdigest()
     except FileNotFoundError:
         args._context_delivery_generation = None
-    location_missing = not (getattr(args, "codex_context_dir", None) or getattr(args, "codex_context_root", None)
-        or getattr(args, "decision_handoff_socket", None))
+    location_missing = not captured_file and not (
+        getattr(args, "codex_context_dir", None) or getattr(args, "codex_context_root", None)
+        or getattr(args, "decision_handoff_socket", None)
+    )
     capture_missing = (heartbeat or command == "should-run") and not (
         getattr(args, "decision_output_dir", None) or getattr(args, "decision_output_root", None)
     )

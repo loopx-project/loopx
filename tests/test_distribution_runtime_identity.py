@@ -327,8 +327,14 @@ def test_builtin_capability_requires_every_recorded_artifact(owned_package, monk
 def test_real_record_missing_asset_fails_closed_despite_filtered_dist_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    from importlib.metadata import Distribution, PackageNotFoundError
+    from importlib.metadata import PackageNotFoundError, PackagePath, PathDistribution
     from loopx import python_install_owner as install_owner
+
+    class ExistingFilesDistribution(PathDistribution):
+        @property
+        def files(self) -> list[PackagePath]:
+            # Exercise filtered listings with the original RECORD on every interpreter.
+            return [entry for entry in super().files or () if entry.locate().is_file()]
 
     site = tmp_path / "site-packages"
     package = site / "loopx"
@@ -352,7 +358,7 @@ def test_real_record_missing_asset_fails_closed_despite_filtered_dist_files(
         (dist_info / "RECORD").write_text(
             "".join(f"{entry},,\n" for entry in owned), encoding="utf-8"
         )
-        return Distribution.at(dist_info)
+        return ExistingFilesDistribution(dist_info)
 
     core = _make_dist("loopx-core", ["loopx/release_manifest.py", "loopx/python_install_owner.py"])
     workspace = _make_dist(

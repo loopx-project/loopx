@@ -442,12 +442,8 @@ def test_cursor_resumes_then_replays_completed_history_without_provider_read(
     assert replay_runner.calls == []
 
 
-@pytest.mark.parametrize("legacy_cursor", [False, True])
-def test_completed_cursor_fetches_new_messages_from_a_later_provider_window(
-    tmp_path: Path, legacy_cursor: bool
-) -> None:
-    project, config = _project(tmp_path)
-    initial = PageRunner(
+def _initial_context_page():
+    return PageRunner(
         [
             {
                 "messages": [_message("om_initial", "initial context")],
@@ -457,6 +453,14 @@ def test_completed_cursor_fetches_new_messages_from_a_later_provider_window(
             }
         ]
     )
+
+
+@pytest.mark.parametrize("legacy_cursor", [False, True])
+def test_completed_cursor_fetches_new_messages_from_a_later_provider_window(
+    tmp_path: Path, legacy_cursor: bool
+) -> None:
+    project, config = _project(tmp_path)
+    initial = _initial_context_page()
     completed = _catch_up(project, config, initial, execute=True)
     if legacy_cursor:
         cursor_path = project / ".loopx" / "inbox" / ".history" / "requirements-a.json"
@@ -528,16 +532,7 @@ def test_completed_cursor_compares_fractional_timestamp_bounds_chronologically(
         route_key="requirements-a",
         start=START,
         execute=True,
-        runner=PageRunner(
-            [
-                {
-                    "messages": [_message("om_initial", "initial context")],
-                    "total": 1,
-                    "has_more": False,
-                    "page_token": "",
-                }
-            ]
-        ),
+        runner=_initial_context_page(),
         now=initial_now,
     )
     fractional_now = initial_now.replace(microsecond=500_000)
@@ -569,25 +564,7 @@ def test_completed_cursor_compares_fractional_timestamp_bounds_chronologically(
     assert argv[argv.index("--end") + 1] == "2026-08-21T00:00:00.500000Z"
 
 
-def test_forward_window_resumes_pagination_with_original_requested_start(
-    tmp_path: Path,
-) -> None:
-    project, config = _project(tmp_path)
-    _catch_up(
-        project,
-        config,
-        PageRunner(
-            [
-                {
-                    "messages": [_message("om_initial", "initial context")],
-                    "total": 1,
-                    "has_more": False,
-                    "page_token": "",
-                }
-            ]
-        ),
-        execute=True,
-    )
+def _initial_history_page():
     later_now = datetime(2026, 8, 22, tzinfo=UTC)
     first_page = PageRunner(
         [
@@ -605,6 +582,20 @@ def test_forward_window_resumes_pagination_with_original_requested_start(
             }
         ]
     )
+    return later_now, first_page
+
+
+def test_forward_window_resumes_pagination_with_original_requested_start(
+    tmp_path: Path,
+) -> None:
+    project, config = _project(tmp_path)
+    _catch_up(
+        project,
+        config,
+        _initial_context_page(),
+        execute=True,
+    )
+    later_now, first_page = _initial_history_page()
     first_receipt = catch_up_lark_group_history(
         project=project,
         config_path=config,
@@ -659,16 +650,7 @@ def test_forward_window_after_earlier_backfill_resumes_from_covered_start(
     _catch_up(
         project,
         config,
-        PageRunner(
-            [
-                {
-                    "messages": [_message("om_initial", "initial context")],
-                    "total": 1,
-                    "has_more": False,
-                    "page_token": "",
-                }
-            ]
-        ),
+        _initial_context_page(),
         execute=True,
     )
     _catch_up(
@@ -687,23 +669,7 @@ def test_forward_window_after_earlier_backfill_resumes_from_covered_start(
         start="2026-08-19T00:00:00Z",
         execute=True,
     )
-    later_now = datetime(2026, 8, 22, tzinfo=UTC)
-    first_page = PageRunner(
-        [
-            {
-                "messages": [
-                    _message(
-                        "om_later_1",
-                        "first new page",
-                        create_time="2026-08-21T10:00:00Z",
-                    )
-                ],
-                "total": 2,
-                "has_more": True,
-                "page_token": "opaque-forward-page-2",
-            }
-        ]
-    )
+    later_now, first_page = _initial_history_page()
     catch_up_lark_group_history(
         project=project,
         config_path=config,

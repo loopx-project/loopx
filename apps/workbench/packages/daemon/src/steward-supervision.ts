@@ -8,7 +8,8 @@ import { HttpError } from './errors.js';
 import { replaceMessageTail, type StoredEvent } from './events.js';
 import type { Store } from './store.js';
 import type { StewardDispatchService, StewardTaskRecord } from './steward-dispatch.js';
-import type { ThreadManager, ThreadView } from './threads.js';
+import type { GeneralSettings, ThreadManager, ThreadView } from './threads.js';
+import { isWithinWorkdirs } from './workdirs.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -162,12 +163,41 @@ export interface StewardSupervisionTickResult {
   escalations: number;
 }
 
+export const STEWARD_SUPERVISION_ACTIONS = [
+  'retry',
+  'continue',
+  'review',
+  'rework',
+  'answer_choice',
+] as const;
+export type StewardSupervisionAction = (typeof STEWARD_SUPERVISION_ACTIONS)[number];
+
+export const DEFAULT_SUPERVISION_GRANT_ACTIONS: readonly StewardSupervisionAction[] = [
+  'retry',
+  'continue',
+  'review',
+  'rework',
+];
+
+export interface StewardSupervisionGrant {
+  taskId: string;
+  threadId: string | null;
+  actions: StewardSupervisionAction[];
+  scopeCwd: string;
+  scopeRevision: string;
+  grantedAt: string;
+  revokedAt: string | null;
+  revokedReason: string | null;
+  updatedAt: string;
+}
+
 export interface StewardSupervisionStatus {
   enabled: boolean;
   intervalMs: number;
   maxTransientRetries: number;
   maxReviewReworkRounds: number;
   noProgressThreshold: number;
+  activeGrants: StewardSupervisionGrant[];
   activeAlerts: StewardSupervisionAlert[];
   pendingQuestions: StewardFreeTextQuestionCard[];
   escalatedReviews: StewardReviewEscalationCard[];
@@ -214,7 +244,15 @@ export interface StewardSupervisionOptions {
   dispatch: StewardDispatchService;
   dataDir: string;
   intervalMs?: number;
+  /**
+   * Optional static override for automatic supervision:
+   * - `undefined` (production default): reads `generalSettings().supervisionEnabled` (defaults to `false`).
+   * - `false`: hard-disabled; neither periodic ticks nor explicit HTTP ticks may execute automatic effects.
+   * - `true`: enabled by default unless `generalSettings().supervisionEnabled` is explicitly set to `false`.
+   */
   enabled?: boolean;
+  /** Start the background interval timer when enabled. Defaults to true; set false in deterministic tests. */
+  startTimer?: boolean;
   autoReviewOnIdle?: boolean;
   noProgressThreshold?: number;
   now?: () => number;
@@ -769,15 +807,58 @@ interface SupervisionEventRow {
   created_at: string;
 }
 
+interface SupervisionGrantRow {
+  task_id: string;
+  thread_id: string | null;
+  allowed_actions_json: string;
+  scope_cwd: string;
+  scope_revision: string;
+  granted_at: string;
+  revoked_at: string | null;
+  revoked_reason: string | null;
+  updated_at: string;
+}
+
+function rowToGrant(row: SupervisionGrantRow): StewardSupervisionGrant {
+  return {
+    taskId: row.task_id,
+    threadId: row.thread_id,
+    actions: JSON.parse(row.allowed_actions_json) as StewardSupervisionAction[],
+    scopeCwd: row.scope_cwd,
+    scopeRevision: row.scope_revision,
+    grantedAt: row.granted_at,
+    revokedAt: row.revoked_at,
+    revokedReason: row.revoked_reason,
+    updatedAt: row.updated_at,
+  };
+}
+
+function normalizeSupervisionActions(input?: readonly unknown[]): StewardSupervisionAction[] {
+  if (input === undefined) return [...DEFAULT_SUPERVISION_GRANT_ACTIONS];
+  if (!Array.isArray(input) || input.length === 0) {
+    throw new HttpError(400, 'supervision_grant_actions_required');
+  }
+  const out: StewardSupervisionAction[] = [];
+  for (const raw of input) {
+    if (typeof raw !== 'string' || !STEWARD_SUPERVISION_ACTIONS.includes(raw as StewardSupervisionAction)) {
+      throw new HttpError(400, `invalid_supervision_action:${String(raw)}`);
+    }
+    const action = raw as StewardSupervisionAction;
+    if (!out.includes(action)) out.push(action);
+  }
+  return out;
+}
+
 /**
  * Autonomous rule-first Supervision, Worker Closeout, Independent Reviewer (<=2 rework rounds),
  * and Local Project Memory service for Workbench Steward (Slice 3).
  */
 export class StewardSupervisionService {
   readonly memory: StewardProjectMemoryStore;
-  private readonly timer: ReturnType<typeof setInterval> | null;
+  private timer: ReturnType<typeof setInterval> | null = null;
   private readonly intervalMs: number;
-  private readonly enabled: boolean;
+  private readonly explicitEnabled: boolean | undefined;
+  private readonly startTimer: boolean;
   private readonly autoReviewOnIdle: boolean;
   private readonly noProgressThreshold: number;
   private readonly now: () => number;
@@ -787,25 +868,49 @@ export class StewardSupervisionService {
   constructor(private readonly opts: StewardSupervisionOptions) {
     this.memory = new StewardProjectMemoryStore(opts.dataDir);
     this.intervalMs = Math.max(1_000, Math.trunc(opts.intervalMs ?? DEFAULT_SUPERVISION_INTERVAL_MS));
-    this.enabled = opts.enabled !== false;
+    this.explicitEnabled = opts.enabled;
+    this.startTimer = opts.startTimer !== false;
     this.autoReviewOnIdle = opts.autoReviewOnIdle !== false;
     this.noProgressThreshold = Math.max(2, Math.trunc(opts.noProgressThreshold ?? DEFAULT_NO_PROGRESS_THRESHOLD));
     this.now = opts.now ?? Date.now;
     this.initSchema();
+    this.syncTimer();
+  }
 
-    if (this.enabled) {
+  /**
+   * Effective supervision switch, wired to Workbench's `general.settings` owner (default OFF).
+   * Re-evaluated live before every automatic effect and on status readback.
+   */
+  isEnabled(): boolean {
+    if (this.disposed) return false;
+    if (this.explicitEnabled === false) return false;
+    const stored = this.opts.store.hubSetting<Partial<GeneralSettings> | null>('general.settings', null);
+    if (stored && typeof stored.supervisionEnabled === 'boolean') {
+      return stored.supervisionEnabled;
+    }
+    return this.explicitEnabled === true;
+  }
+
+  /** Synchronize the periodic timer with the current live `isEnabled()` setting. */
+  syncTimer(): void {
+    const shouldRun = !this.disposed && this.startTimer && this.isEnabled();
+    if (shouldRun && !this.timer) {
       this.timer = setInterval(() => {
         void this.tick().catch(() => undefined);
       }, this.intervalMs);
       this.timer.unref?.();
-    } else {
+    } else if (!shouldRun && this.timer) {
+      clearInterval(this.timer);
       this.timer = null;
     }
   }
 
   dispose(): void {
     this.disposed = true;
-    if (this.timer) clearInterval(this.timer);
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
   }
 
   private initSchema(): void {
@@ -868,6 +973,18 @@ export class StewardSupervisionService {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_steward_sup_events_created ON steward_supervision_events(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS steward_supervision_grants (
+        task_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        allowed_actions_json TEXT NOT NULL,
+        scope_cwd TEXT NOT NULL,
+        scope_revision TEXT NOT NULL,
+        granted_at TEXT NOT NULL,
+        revoked_at TEXT,
+        revoked_reason TEXT,
+        updated_at TEXT NOT NULL
+      );
     `);
   }
 
@@ -1069,6 +1186,119 @@ export class StewardSupervisionService {
   }
 
   /**
+   * Explicitly grant per-task automatic supervision authorization scoped to a specific
+   * set of actions and canonical working directory.
+   */
+  grantTaskSupervision(
+    taskIdRaw: string,
+    opts: { actions?: readonly unknown[]; scopeCwd?: string } = {},
+  ): StewardSupervisionGrant {
+    const taskId = (taskIdRaw ?? '').trim();
+    if (!taskId) throw new HttpError(400, 'missing_task_id');
+    const task = this.opts.dispatch.getTask(taskId);
+    if (!task) throw new HttpError(404, 'task_not_found');
+    if (task.supervisionFenced || task.promotedGoalId !== null) {
+      throw new HttpError(409, 'task_supervision_fenced', {
+        code: 'task_supervision_fenced',
+        taskId: task.id,
+        promotedGoalId: task.promotedGoalId,
+      });
+    }
+    if (
+      task.status === 'cancelled' ||
+      task.status === 'completed' ||
+      task.status === 'awaiting_approval' ||
+      task.status === 'user_intervened'
+    ) {
+      throw new HttpError(409, `task_not_supervisable:${task.status}`);
+    }
+    const actions = normalizeSupervisionActions(opts.actions);
+    const scopeCwd = canonicalDir(opts.scopeCwd?.trim() || task.resolvedCwd);
+    if (!isWithinWorkdirs(scopeCwd, this.opts.manager.allowedWorkdirs)) {
+      throw new HttpError(400, `supervision_scope_outside_workdirs:${scopeCwd}`);
+    }
+    const nowIso = new Date(this.now()).toISOString();
+    const scopeRevision = createHash('sha256')
+      .update(JSON.stringify({ taskId: task.id, threadId: task.threadId, scopeCwd, actions: [...actions].sort(), agent: task.agent, readonly: task.readonly }))
+      .digest('hex')
+      .slice(0, 16);
+    this.opts.store.db
+      .prepare(
+        `INSERT INTO steward_supervision_grants (
+          task_id, thread_id, allowed_actions_json, scope_cwd, scope_revision,
+          granted_at, revoked_at, revoked_reason, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?)
+        ON CONFLICT(task_id) DO UPDATE SET
+          thread_id = excluded.thread_id,
+          allowed_actions_json = excluded.allowed_actions_json,
+          scope_cwd = excluded.scope_cwd,
+          scope_revision = excluded.scope_revision,
+          granted_at = excluded.granted_at,
+          revoked_at = NULL,
+          revoked_reason = NULL,
+          updated_at = excluded.updated_at`,
+      )
+      .run(task.id, task.threadId, JSON.stringify(actions), scopeCwd, scopeRevision, nowIso, nowIso);
+    this.logEvent('supervision_grant_created', `已授权任务监督（actions=${actions.join(',')}）`, {
+      taskId: task.id,
+      threadId: task.threadId,
+    });
+    return this.getTaskGrant(task.id)!;
+  }
+
+  /**
+   * Revoke per-task automatic supervision authorization and immediately clear any pending
+   * scheduled retry so no further automated turn can fire for this task.
+   */
+  revokeTaskSupervision(taskIdRaw: string, reason?: string): StewardSupervisionGrant {
+    const taskId = (taskIdRaw ?? '').trim();
+    if (!taskId) throw new HttpError(400, 'missing_task_id');
+    const existing = this.getTaskGrant(taskId);
+    if (!existing) throw new HttpError(404, 'supervision_grant_not_found');
+    const nowIso = new Date(this.now()).toISOString();
+    const revokedReason = reason?.trim() || 'revoked_by_owner';
+    this.opts.store.db
+      .prepare(
+        `UPDATE steward_supervision_grants
+         SET revoked_at = COALESCE(revoked_at, ?), revoked_reason = COALESCE(revoked_reason, ?), updated_at = ?
+         WHERE task_id = ?`,
+      )
+      .run(nowIso, revokedReason, nowIso, taskId);
+    const task = this.opts.dispatch.getTask(taskId);
+    const threadIds = new Set<string>();
+    if (existing.threadId) threadIds.add(existing.threadId);
+    if (task?.threadId) threadIds.add(task.threadId);
+    for (const threadId of threadIds) {
+      const state = this.getState(threadId);
+      if (state && state.next_retry_at !== null) {
+        state.next_retry_at = null;
+        state.updated_at = nowIso;
+        this.upsertState(state);
+      }
+    }
+    this.logEvent('supervision_grant_revoked', `已撤回任务监督授权（${revokedReason}）`, {
+      taskId,
+      threadId: task?.threadId ?? existing.threadId,
+    });
+    return this.getTaskGrant(taskId)!;
+  }
+
+  getTaskGrant(taskId: string): StewardSupervisionGrant | null {
+    const row = this.opts.store.db
+      .prepare(`SELECT * FROM steward_supervision_grants WHERE task_id = ?`)
+      .get(taskId) as unknown as SupervisionGrantRow | undefined;
+    return row ? rowToGrant(row) : null;
+  }
+
+  listTaskGrants(opts: { activeOnly?: boolean } = {}): StewardSupervisionGrant[] {
+    const sql = opts.activeOnly
+      ? `SELECT * FROM steward_supervision_grants WHERE revoked_at IS NULL ORDER BY updated_at DESC`
+      : `SELECT * FROM steward_supervision_grants ORDER BY updated_at DESC`;
+    const rows = this.opts.store.db.prepare(sql).all() as unknown as SupervisionGrantRow[];
+    return rows.map(rowToGrant);
+  }
+
+  /**
    * Automatic supervision dispatch (transient retry continuations & error-recovery takeover) is
    * strictly scoped to threads explicitly bound to an active Steward task. Ordinary Workbench
    * chats keep their original failure state and are never auto-dispatched.
@@ -1082,11 +1312,39 @@ export class StewardSupervisionService {
       task.promotedGoalId !== null ||
       task.status === 'cancelled' ||
       task.status === 'completed' ||
-      task.status === 'awaiting_approval'
+      task.status === 'awaiting_approval' ||
+      task.status === 'user_intervened'
     ) {
       return null;
     }
     return task;
+  }
+
+  /**
+   * Unified commit-time admission check for every automatic supervision effect (scheduling retries,
+   * submitting retry turns, automatic review, and automatic rework). Enforces:
+   * 1. Current live global switch (`isEnabled()` === true).
+   * 2. Active non-archived/non-done thread within allowed workdirs.
+   * 3. Active non-terminal bound Steward task.
+   * 4. Active, non-revoked per-task SupervisionGrant covering the exact action and scope.
+   */
+  private checkAutomaticEffectAdmission(
+    thread: ThreadView,
+    action: StewardSupervisionAction,
+  ): { task: StewardTaskRecord; grant: StewardSupervisionGrant } | null {
+    if (!this.isEnabled()) return null;
+    if (thread.doneAt || thread.archivedAt) return null;
+    if (!isWithinWorkdirs(thread.cwd, this.opts.manager.allowedWorkdirs)) return null;
+    const task = this.authorizedStewardTask(thread.id);
+    if (!task) return null;
+    const grant = this.getTaskGrant(task.id);
+    if (!grant || grant.revokedAt !== null) return null;
+    if (!grant.actions.includes(action)) return null;
+    if (grant.threadId && grant.threadId !== thread.id) return null;
+    if (canonicalDir(thread.cwd) !== grant.scopeCwd) return null;
+    if (!isWithinWorkdirs(grant.scopeCwd, this.opts.manager.allowedWorkdirs)) return null;
+    if (task.readonly && action === 'rework') return null;
+    return { task, grant };
   }
 
   /** Execute one deterministic rule-first supervision tick (called every 30s or directly in tests/API). */
@@ -1103,7 +1361,7 @@ export class StewardSupervisionService {
       reworksSent: 0,
       escalations: 0,
     };
-    if (this.disposed || this.ticking) return result;
+    if (this.disposed || this.ticking || !this.isEnabled()) return result;
     this.ticking = true;
     try {
       const threads = this.opts.manager
@@ -1111,19 +1369,20 @@ export class StewardSupervisionService {
         .filter((t) => !this.isInternalThread(t));
       const threadMap = new Map(threads.map((t) => [t.id, t]));
 
-      // 1. Fire any due transient continuations ONLY for explicitly authorized Steward tasks.
+      // 1. Fire any due transient continuations ONLY when global switch and per-task grant still admit `retry`.
       const dueRows = this.opts.store.db
         .prepare(`SELECT * FROM steward_supervision_state WHERE next_retry_at IS NOT NULL AND next_retry_at <= ?`)
         .all(checkedAt) as unknown as SupervisionStateRow[];
       for (const row of dueRows) {
         const thread = threadMap.get(row.thread_id);
-        const authorizedTask = thread ? this.authorizedStewardTask(thread.id) : null;
-        if (!thread || !authorizedTask || thread.doneAt || thread.archivedAt) {
+        const admitted = thread ? this.checkAutomaticEffectAdmission(thread, 'retry') : null;
+        if (!thread || !admitted) {
           row.next_retry_at = null;
           row.updated_at = checkedAt;
           this.upsertState(row);
           continue;
         }
+        const authorizedTask = admitted.task;
         const latestTurnId = this.opts.store.listTurns(thread.id).at(-1)?.turnId ?? null;
         if (
           thread.status === 'running' ||
@@ -1132,6 +1391,13 @@ export class StewardSupervisionService {
           latestTurnId !== row.last_turn_id
         ) {
           // User intervened or a newer turn started: cancel stale retry without interfering.
+          row.next_retry_at = null;
+          row.updated_at = checkedAt;
+          this.upsertState(row);
+          continue;
+        }
+        // Final commit-time admission check right before dispatching the retry Turn.
+        if (!this.checkAutomaticEffectAdmission(thread, 'retry')) {
           row.next_retry_at = null;
           row.updated_at = checkedAt;
           this.upsertState(row);
@@ -1214,11 +1480,12 @@ export class StewardSupervisionService {
           continue;
         }
 
-        // 2c. Stopped turn with error: auto-retry and error takeover apply ONLY to authorized Steward tasks.
-        // Ordinary Workbench chats without a bound Steward task retain their original failure state untouched.
+        // 2c. Stopped turn with error: auto-retry and error takeover apply ONLY when both
+        // global supervision is enabled and the bound Steward task holds an active retry grant.
+        // Ordinary Workbench chats and ungranted/revoked tasks retain their original failure state untouched.
         if (turnInfo.errorMessage && turnInfo.doneStopReason !== 'cancelled') {
-          const authorizedTask = this.authorizedStewardTask(thread.id);
-          if (!authorizedTask) {
+          const admitted = this.checkAutomaticEffectAdmission(thread, 'retry');
+          if (!admitted) {
             continue;
           }
           const sameFailedTurn = state.last_turn_id === latestTurnId;
@@ -1337,9 +1604,10 @@ export class StewardSupervisionService {
           this.upsertState(state);
         }
 
-        // 2e. Auto-review idle writable steward tasks with `doneWhen` criteria.
+        // 2e. Auto-review idle writable steward tasks with `doneWhen` criteria ONLY when granted.
         if (this.autoReviewOnIdle && !thread.waiting && !this.hasNativePendingInteraction(thread.id)) {
-          const task = this.opts.dispatch.latestTaskForThread(thread.id);
+          const reviewAdmitted = this.checkAutomaticEffectAdmission(thread, 'review');
+          const task = reviewAdmitted?.task ?? null;
           if (
             task &&
             !task.supervisionFenced &&
@@ -1354,7 +1622,7 @@ export class StewardSupervisionService {
             const alreadySettled =
               taskSup?.review_status === 'accepted' || taskSup?.review_status === 'escalated';
             if (!alreadyReviewedTurn && !alreadySettled) {
-              const review = await this.reviewTask(task.id);
+              const review = await this.reviewTask(task.id, { automatic: true });
               result.reviewsRun += 1;
               if (review.verdict === 'rework') result.reworksSent += 1;
               if (review.verdict === 'escalated') result.escalations += 1;
@@ -1382,12 +1650,19 @@ export class StewardSupervisionService {
       findings?: StewardReviewFinding[];
       forceEscalate?: boolean;
       recordMemory?: boolean;
+      automatic?: boolean;
     } = {},
   ): Promise<StewardTaskReviewRecord> {
     const taskId = (taskIdRaw ?? '').trim();
     if (!taskId) throw new HttpError(400, 'missing_task_id');
     const task = this.opts.dispatch.getTask(taskId);
     if (!task) throw new HttpError(404, 'task_not_found');
+    if (opts.automatic === true) {
+      const targetThread = task.threadId ? this.opts.manager.threadView(task.threadId) : null;
+      if (!targetThread || !this.checkAutomaticEffectAdmission(targetThread, 'review')) {
+        throw new HttpError(403, 'supervision_not_authorized');
+      }
+    }
 
     const nowIso = new Date(this.now()).toISOString();
     const threadId = task.threadId;
@@ -1482,30 +1757,13 @@ export class StewardSupervisionService {
       } else {
         const nextRound = sup.rework_count + 1;
         const reworkPrompt = this.buildReworkMessage(task, nextRound, findings, summary);
-        try {
-          const sent = await this.opts.dispatch.agentSend({
-            threadId,
-            message: reworkPrompt,
-            expectedLastTurnId: latestTurnId,
-          });
-          this.opts.dispatch.markTaskReworkRunning(task.id, sent.turnId ?? latestTurnId);
-          sup.rework_count = nextRound;
-          sup.review_status = 'rework_requested';
+        const reworkThread = this.opts.manager.threadView(threadId);
+        if (opts.automatic === true && !this.checkAutomaticEffectAdmission(reworkThread, 'rework')) {
+          verdict = 'pending_verification';
+          sup.review_status = 'pending_verification';
           sup.last_reviewed_turn_id = latestTurnId;
-          sup.last_summary = `第 ${nextRound}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
+          sup.last_summary = '自动返工跳过（supervision_not_authorized）';
           sup.last_findings_json = JSON.stringify(findings);
-          sup.updated_at = nowIso;
-          this.upsertTaskSup(sup);
-          this.logEvent('review_rework_sent', sup.last_summary, {
-            taskId: task.id,
-            threadId,
-            turnId: sent.turnId ?? latestTurnId,
-          });
-        } catch (err) {
-          // 409 user_intervened: owner already replied; do not overwrite or escalate silently.
-          const errMsg = err instanceof Error ? err.message : String(err);
-          sup.last_reviewed_turn_id = latestTurnId;
-          sup.last_summary = `自动打回跳过（${errMsg}）`;
           sup.updated_at = nowIso;
           this.upsertTaskSup(sup);
           this.logEvent('review_rework_skipped', sup.last_summary, {
@@ -1513,6 +1771,39 @@ export class StewardSupervisionService {
             threadId,
             turnId: latestTurnId,
           });
+        } else {
+          try {
+            const sent = await this.opts.dispatch.agentSend({
+              threadId,
+              message: reworkPrompt,
+              expectedLastTurnId: latestTurnId,
+            });
+            this.opts.dispatch.markTaskReworkRunning(task.id, sent.turnId ?? latestTurnId);
+            sup.rework_count = nextRound;
+            sup.review_status = 'rework_requested';
+            sup.last_reviewed_turn_id = latestTurnId;
+            sup.last_summary = `第 ${nextRound}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
+            sup.last_findings_json = JSON.stringify(findings);
+            sup.updated_at = nowIso;
+            this.upsertTaskSup(sup);
+            this.logEvent('review_rework_sent', sup.last_summary, {
+              taskId: task.id,
+              threadId,
+              turnId: sent.turnId ?? latestTurnId,
+            });
+          } catch (err) {
+            // 409 user_intervened: owner already replied; do not overwrite or escalate silently.
+            const errMsg = err instanceof Error ? err.message : String(err);
+            sup.last_reviewed_turn_id = latestTurnId;
+            sup.last_summary = `自动打回跳过（${errMsg}）`;
+            sup.updated_at = nowIso;
+            this.upsertTaskSup(sup);
+            this.logEvent('review_rework_skipped', sup.last_summary, {
+              taskId: task.id,
+              threadId,
+              turnId: latestTurnId,
+            });
+          }
         }
       }
     } else if (verdict === 'pending_verification') {
@@ -1932,11 +2223,12 @@ export class StewardSupervisionService {
       .prepare(`SELECT * FROM steward_supervision_events ORDER BY id DESC LIMIT 30`)
       .all() as unknown as SupervisionEventRow[];
     return {
-      enabled: this.enabled,
+      enabled: this.isEnabled(),
       intervalMs: this.intervalMs,
       maxTransientRetries: MAX_TRANSIENT_RETRIES,
       maxReviewReworkRounds: MAX_REVIEW_REWORK_ROUNDS,
       noProgressThreshold: this.noProgressThreshold,
+      activeGrants: this.listTaskGrants({ activeOnly: true }),
       activeAlerts: this.getActiveAlerts(),
       pendingQuestions: this.getPendingFreeTextQuestions(),
       escalatedReviews: this.getEscalatedReviews(),

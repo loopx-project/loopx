@@ -84,6 +84,8 @@ export interface GeneralSettings {
   autoImportLocal: boolean;
   /** Include non-Goal Workbench threads and local sessions in the Steward read-only open-work ledger. */
   ledgerCapture: boolean;
+  /** Enable automatic Steward supervision (transient retries and automatic review/rework) for explicitly granted tasks. Defaults to false. */
+  supervisionEnabled: boolean;
 }
 
 function storedAutoArchiveDays(value: unknown): AutoArchiveDays {
@@ -1482,6 +1484,7 @@ export class ThreadManager {
       autoArchiveDays: storedAutoArchiveDays(value?.autoArchiveDays),
       autoImportLocal: value?.autoImportLocal !== false,
       ledgerCapture: value?.ledgerCapture !== false,
+      supervisionEnabled: value?.supervisionEnabled === true,
     };
   }
 
@@ -1496,7 +1499,9 @@ export class ThreadManager {
     const autoImportLocal = Object.hasOwn(raw, 'autoImportLocal') ? raw.autoImportLocal === true : current.autoImportLocal;
     if (Object.hasOwn(raw, 'ledgerCapture') && typeof raw.ledgerCapture !== 'boolean') throw new HttpError(400, 'invalid ledger-capture setting');
     const ledgerCapture = Object.hasOwn(raw, 'ledgerCapture') ? raw.ledgerCapture === true : current.ledgerCapture;
-    const value: GeneralSettings = { startupPage, autoArchiveDays, autoImportLocal, ledgerCapture };
+    if (Object.hasOwn(raw, 'supervisionEnabled') && typeof raw.supervisionEnabled !== 'boolean') throw new HttpError(400, 'invalid supervision-enabled setting');
+    const supervisionEnabled = Object.hasOwn(raw, 'supervisionEnabled') ? raw.supervisionEnabled === true : current.supervisionEnabled;
+    const value: GeneralSettings = { startupPage, autoArchiveDays, autoImportLocal, ledgerCapture, supervisionEnabled };
     this.store.saveHubSetting('general.settings', value);
     return value;
   }
@@ -2395,13 +2400,6 @@ export class ThreadManager {
     return effort as EffortLevel;
   }
 
-  /** A Goal conversation runs under the Goal's own permission, not one of the three levels; codex enforces it with its sandbox. */
-  private sessionPermission(thread: ThreadRecord, adapter: AgentAdapter): PermissionMode {
-    const goal = this.loopx?.binding(thread.id);
-    if (goal && adapter.id === 'codex') return `loopx_${goal.permission}` as PermissionMode;
-    return thread.permissionMode as PermissionMode;
-  }
-
   /** Checks a permission level against what the thread's agent supports. */
   private validatePermissionMode(agent: string, mode: string): PermissionMode {
     const adapter = this.adapters.get(agent);
@@ -2943,9 +2941,17 @@ export class ThreadManager {
     return next;
   }
 
+  private assertExpectedLastTurn(threadId: string, expectedLastTurnId: string | null | undefined): void {
+    if (expectedLastTurnId === undefined) return;
+    const actualLastTurnId = this.store.listTurns(threadId).at(-1)?.turnId ?? null;
+    if (actualLastTurnId !== expectedLastTurnId) {
+      throw new HttpError(409, 'user_intervened');
+    }
+  }
+
   private async startTurnReady(
     threadId: string,
-    input: { [routerSignalKeys]?: string[]; voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean },
+    input: { [routerSignalKeys]?: string[]; voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; expectedLastTurnId?: string | null },
     delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void },
     fromQueue = false,
     reservedTurnId?: string,
@@ -2969,6 +2975,7 @@ export class ThreadManager {
     if (storedVideos.length && /^\/\S+/.test(rawText)) throw new HttpError(400, '视频和文件请随普通消息发送，不能附在斜杠命令后');
     if (!rawText && !reference.references.length && rawImages.length === 0 && !storedVideos.length) throw new HttpError(400, 'text is empty');
     personalControl?.authorize?.();
+    this.assertExpectedLastTurn(threadId, input.expectedLastTurnId);
     if (thread.archivedAt && !this.backgroundThreads.has(threadId)) throw new HttpError(409, 'this thread is archived; restore it first');
     if (this.running.has(threadId) || this.autoHandover.held(threadId) && !input.handover && !input.autoContinuation || !fromQueue && this.queues.get(threadId)?.some(q => !q.error)) {
       const goalAction = originalText === '/goal' ? 'show' : originalText === '/goal pause' ? 'pause' : originalText === '/goal clear' ? 'clear' : null;
@@ -3099,6 +3106,7 @@ export class ThreadManager {
         delivery?.claim();
         this.references.grant(threadId, reference.references);
         personalControl?.authorize?.();
+        this.assertExpectedLastTurn(threadId, input.expectedLastTurnId);
         beforeStart?.(turnId);
         context?.commit();
         // New work reopens a thread the person had marked done.
@@ -3762,6 +3770,7 @@ export class ThreadManager {
       if (existing.setWorkMode) await existing.setWorkMode(thread.workMode ?? 'execute');
       return existing;
     }
+    const goal = adapter.id === 'codex' ? this.loopx?.binding(thread.id) : undefined;
     const session = await adapter.start({
       borrowedTool: this.borrowing?.toolForThread(thread.id),
       coordinationEnv: this.backgroundThreads.has(thread.id) ? {} : { ...this.coordination?.environment(thread.id), ...this.borrowing?.environment(thread.id), ...this.personal.environment(thread.id) },
@@ -3772,7 +3781,8 @@ export class ThreadManager {
         this.store.updateThread(thread.id, { agentSessionId: id });
         this.emitThreadEvent(thread.id, null, 'thread.updated', {});
       },
-      permissionMode: this.sessionPermission(thread, adapter),
+      permissionMode: (goal ? `loopx_${goal.permission}` : thread.permissionMode) as PermissionMode,
+      ...(goal ? { newSessionTitle: thread.title } : {}),
       speed: thread.speed,
       workMode: thread.workMode ?? 'execute',
       onGoal: (goal) => this.applyGoal(thread.id, goal),

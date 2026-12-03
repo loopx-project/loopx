@@ -338,7 +338,7 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
     loopx,
     coreUrl,
     dataDir: join(dir, 'data'),
-    supervision: { enabled: false, autoReviewOnIdle: true, now: () => nowMs },
+    supervision: { enabled: true, autoReviewOnIdle: true, now: () => nowMs },
   });
   ledgerRef = ledger;
 
@@ -359,13 +359,15 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
   const cred = JSON.parse(readFileSync(ledger.credentialPath, 'utf8')) as { token: string; socketPath: string };
 
   try {
-    // Prepare Task 1: active idle task with a pending retry row in steward_supervision_state + autoReviewOnIdle eligible.
+    // Prepare Task 1: active idle task with an explicit per-task supervision grant + pending retry row + autoReviewOnIdle eligible.
     const plan1 = await ledger.dispatch.taskPlan({
       tasks: [{ title: '迁移导出模块', objective: '迁移到流式导出', cwd: workdir, doneWhen: ['单测通过'] }],
     });
     const task1 = plan1.tasks[0]!;
     assert.ok(task1.threadId);
     await waitFor(() => ledger.dispatch.getTask(task1.id)?.status === 'idle');
+    const grantBefore = ledger.supervision.grantTaskSupervision(task1.id);
+    assert.equal(grantBefore.revokedAt, null);
     store.db
       .prepare(
         `INSERT INTO steward_supervision_state (thread_id, retry_count, next_retry_at, updated_at)
@@ -423,7 +425,15 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
     assert.equal(loopx.binding(task1.threadId!)?.permission, 'read_only');
     assert.equal(loopx.binding(task1.threadId!)?.workspace, realWorkdir);
 
-    // 3. Advance clock past due retry and run 30s supervision tick -> MUST skip fenced task completely (0 retries, 0 reviews)!
+    // 3. Advance clock past due retry and run 30s supervision tick (with global supervision enabled!) ->
+    //    MUST skip fenced task completely (0 retries, 0 reviews), revoke its grant, and refuse re-granting!
+    const grantAfterPromote = ledger.supervision.getTaskGrant(task1.id);
+    assert.ok(grantAfterPromote?.revokedAt, 'promoting to Goal must revoke active per-task supervision grant');
+    assert.equal(grantAfterPromote?.revokedReason, 'promoted_to_goal');
+    assert.throws(
+      () => ledger.supervision.grantTaskSupervision(task1.id),
+      (err: any) => err.status === 409 && err.details?.code === 'task_supervision_fenced',
+    );
     const promptsBeforeTick = adapter.prompts.length;
     nowMs += 120_000;
     const tAfterFence = await ledger.supervision.tick(nowMs);

@@ -597,23 +597,44 @@ export class StewardInboxService {
     if (!existing) throw new HttpError(404, 'concern_not_found');
     if (existing.status !== 'open') throw new HttpError(409, `concern_already_${existing.status}`);
     const now = new Date().toISOString();
-    this.deps.store.db
+    const res = this.deps.store.db
       .prepare(
         `UPDATE steward_concerns SET status = 'reported', report_text = ?, report_evidence = ?,
-         updated_at = ?, closed_at = ? WHERE id = ?`,
+         acknowledged_at = NULL, updated_at = ?, closed_at = ? WHERE id = ? AND status = 'open'`,
       )
       .run(summary, input.evidence?.trim() || null, now, now, id);
+    if (Number(res.changes ?? 0) === 0) {
+      const latest = this.getConcern(id);
+      if (!latest) throw new HttpError(404, 'concern_not_found');
+      throw new HttpError(409, `concern_already_${latest.status}`);
+    }
     return this.getConcern(id)!;
   }
 
   acknowledgeConcern(idRaw: string): StewardConcernRecord {
     const id = (idRaw ?? '').trim();
+    if (!id) throw new HttpError(400, 'concern_id_required');
     const existing = this.getConcern(id);
     if (!existing) throw new HttpError(404, 'concern_not_found');
+    if (existing.status !== 'reported') {
+      throw new HttpError(409, `concern_not_reported:${existing.status}`);
+    }
+    if (existing.acknowledgedAt !== null) {
+      return existing;
+    }
     const now = new Date().toISOString();
-    this.deps.store.db
-      .prepare(`UPDATE steward_concerns SET acknowledged_at = ?, updated_at = ? WHERE id = ?`)
+    const res = this.deps.store.db
+      .prepare(
+        `UPDATE steward_concerns
+         SET acknowledged_at = COALESCE(acknowledged_at, ?), updated_at = ?
+         WHERE id = ? AND status = 'reported'`,
+      )
       .run(now, now, id);
+    if (Number(res.changes ?? 0) === 0) {
+      const latest = this.getConcern(id);
+      if (!latest) throw new HttpError(404, 'concern_not_found');
+      throw new HttpError(409, `concern_not_reported:${latest.status}`);
+    }
     return this.getConcern(id)!;
   }
 

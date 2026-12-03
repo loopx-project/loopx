@@ -83,6 +83,14 @@ def read_json_if_exists(path: Path) -> dict[str, Any]:
     return payload
 
 
+def _same_directory(path: str, project: Path) -> bool:
+    candidate = Path(path)
+    try:
+        return candidate.is_absolute() and candidate.samefile(project)
+    except (OSError, ValueError):
+        return False
+
+
 def resolve_project_path(project: Path, path: Path | None) -> Path | None:
     if path is None:
         return None
@@ -380,19 +388,26 @@ def bootstrap_project(
     project = project.expanduser().resolve()
     goal_id = validate_goal_id_path_segment(goal_id or default_goal_id(project))
     registry_path = registry_path.expanduser()
-    if not registry_path.is_absolute():
-        registry_path = project / registry_path
+    project_registry = None if registry_path.is_absolute() else registry_path
+    if project_registry is not None:
+        registry_path = project / project_registry
+    registry = read_json_if_exists(registry_path)
+    registered_repo = (find_registry_goal(registry, goal_id) or {}).get("repo")
+    if isinstance(registered_repo, str) and _same_directory(registered_repo, project):
+        # A Goal registered under another spelling of this directory keeps it;
+        # its canonical creation binding records that spelling.
+        project = Path(registered_repo)
+        if project_registry is not None:
+            registry_path = project / project_registry
     explicit_state_file = state_file is not None
-    state_file = state_file or registered_goal_state_file(
-        project, goal_id, read_json_if_exists(registry_path)
-    )
+    state_file = state_file or registered_goal_state_file(project, goal_id, registry)
     if not explicit_state_file:
         require_single_goal_state_route(project, goal_id, state_file)
     state_file = state_file.expanduser()
     if not state_file.is_absolute():
         state_file = project / state_file
     goal_doc = resolve_project_path(project, goal_doc)
-    runtime_root = resolve_runtime_root(read_json_if_exists(registry_path), str(runtime_root) if runtime_root else None, registry_path=registry_path).resolve()
+    runtime_root = resolve_runtime_root(registry, str(runtime_root) if runtime_root else None, registry_path=registry_path).resolve()
     updated_at = now_iso()
     execution_profile = build_execution_profile(
         minimum_scale=execution_minimum_scale,
@@ -405,7 +420,6 @@ def bootstrap_project(
         turn_granularity=execution_turn_granularity,
     )
 
-    registry = read_json_if_exists(registry_path)
     registry.setdefault("schema_version", "0.1")
     registry["updated_at"] = updated_at.split("T")[0]
     registry.setdefault("common_runtime_root", str(runtime_root))
@@ -465,7 +479,7 @@ def bootstrap_project(
     if canonical_existing:
         registered_state = resolve_state_file(Path(previous_goal["repo"]), previous_goal["state_file"])
         if (registered_state is None or registered_state.resolve(strict=False) != state_file.resolve(strict=False)
-            or Path(previous_goal["repo"]).expanduser().resolve() != project):
+            or Path(previous_goal["repo"]).expanduser().resolve() != project.resolve()):
             raise ValueError("Canonical reconnect must use its registered project and state route")
     if canonical_creation:
         goal_entry["creation_operation_id"] = creation_operation_id or (previous_goal or {}).get("creation_operation_id") or f"goal-create:{uuid4().hex}"

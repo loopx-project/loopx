@@ -27,6 +27,7 @@ export const STEWARD_TASK_STATUSES = [
   'completed',
   'failed',
   'cancelled',
+  'user_intervened',
 ] as const;
 export type StewardTaskStatus = (typeof STEWARD_TASK_STATUSES)[number];
 
@@ -63,6 +64,7 @@ export interface StewardTaskRecord {
   threadId: string | null;
   status: StewardTaskStatus;
   lastTurnId: string | null;
+  expectedLastTurnId?: string | null;
   returnRoute: StewardReturnRoute | null;
   queueSeq: number | null;
   errorMessage: string | null;
@@ -208,6 +210,8 @@ interface StewardTaskRow {
   thread_id: string | null;
   status: string;
   last_turn_id: string | null;
+  has_expected_last_turn_id: number;
+  expected_last_turn_id: string | null;
   return_route_json: string | null;
   queue_seq: number | null;
   error_message: string | null;
@@ -317,6 +321,7 @@ function rowToTask(row: StewardTaskRow): StewardTaskRecord {
     threadId: row.thread_id,
     status: row.status as StewardTaskStatus,
     lastTurnId: row.last_turn_id,
+    ...(row.has_expected_last_turn_id === 1 ? { expectedLastTurnId: row.expected_last_turn_id } : {}),
     returnRoute: row.return_route_json ? (JSON.parse(row.return_route_json) as StewardReturnRoute) : null,
     queueSeq: row.queue_seq,
     errorMessage: row.error_message,
@@ -412,6 +417,8 @@ export class StewardDispatchService {
         thread_id TEXT,
         status TEXT NOT NULL,
         last_turn_id TEXT,
+        has_expected_last_turn_id INTEGER NOT NULL DEFAULT 0,
+        expected_last_turn_id TEXT,
         return_route_json TEXT,
         queue_seq INTEGER,
         error_message TEXT,
@@ -427,13 +434,18 @@ export class StewardDispatchService {
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_thread ON steward_tasks(thread_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_lock_status ON steward_tasks(lock_dir, status, queue_seq);
     `);
-
-    // Idempotent ALTER TABLE migration for existing SQLite databases created before S4 promotion columns.
+    // Idempotent ALTER TABLE migrations for existing SQLite databases created before S2/S4 columns.
     const cols = new Set(
       (this.deps.store.db.prepare(`PRAGMA table_info(steward_tasks)`).all() as Array<{ name: string }>).map(
-        (c) => c.name,
+        (col) => col.name,
       ),
     );
+    if (!cols.has('has_expected_last_turn_id')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN has_expected_last_turn_id INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!cols.has('expected_last_turn_id')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN expected_last_turn_id TEXT`);
+    }
     if (!cols.has('promoted_goal_id')) {
       this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN promoted_goal_id TEXT`);
     }
@@ -502,10 +514,11 @@ export class StewardDispatchService {
           id, plan_id, title, objective, done_when_json, readonly, owner_step,
           agent, model, effort, source_cwd, resolved_cwd, lock_dir,
           workspace_policy, workspace_resolved_json, thread_id, status,
-          last_turn_id, return_route_json, queue_seq, error_message,
+          last_turn_id, has_expected_last_turn_id, expected_last_turn_id,
+          return_route_json, queue_seq, error_message,
           created_at, updated_at, started_at, settled_at,
           promoted_goal_id, promoted_at, supervision_fenced
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         task.id,
@@ -526,6 +539,8 @@ export class StewardDispatchService {
         task.threadId,
         task.status,
         task.lastTurnId,
+        task.expectedLastTurnId !== undefined ? 1 : 0,
+        task.expectedLastTurnId ?? null,
         task.returnRoute ? JSON.stringify(task.returnRoute) : null,
         task.queueSeq,
         task.errorMessage,
@@ -737,6 +752,20 @@ export class StewardDispatchService {
         )
         .run(goalId, promotedAt, promotedAt, existing.id);
 
+      try {
+        this.deps.store.db
+          .prepare(
+            `UPDATE steward_supervision_grants
+             SET revoked_at = COALESCE(revoked_at, ?),
+                 revoked_reason = COALESCE(revoked_reason, 'promoted_to_goal'),
+                 updated_at = ?
+             WHERE task_id = ? AND revoked_at IS NULL`,
+          )
+          .run(promotedAt, promotedAt, existing.id);
+      } catch {
+        // Supervision grants table may not be initialized in dispatch-only unit harnesses.
+      }
+
       const updated = this.getTask(existing.id)!;
       return {
         task: updated,
@@ -935,8 +964,9 @@ export class StewardDispatchService {
 
   private failTaskLaunch(task: StewardTaskRecord, err: unknown, suppressAutoDrain: boolean): void {
     const now = new Date().toISOString();
-    task.status = 'failed';
-    task.errorMessage = err instanceof Error ? err.message : String(err);
+    const userIntervened = err instanceof HttpError && err.status === 409 && err.message === 'user_intervened';
+    task.status = userIntervened ? 'user_intervened' : 'failed';
+    task.errorMessage = userIntervened ? 'user_intervened' : (err instanceof Error ? err.message : String(err));
     task.settledAt = now;
     task.updatedAt = now;
     task.workspaceResolved = {
@@ -965,6 +995,7 @@ export class StewardDispatchService {
     },
   ): Promise<{ task: StewardTaskRecord; turnId: string | null; queuedId: string | null }> {
     const now = new Date().toISOString();
+    const prevStartedAt = task.startedAt;
     try {
       const targetThreadId = opts.existingThreadId ?? task.threadId;
       const thread: ThreadView = targetThreadId
@@ -1014,6 +1045,7 @@ export class StewardDispatchService {
       const started = await this.deps.manager.startTurn(thread.id, {
         text: promptText,
         queue: opts.queueIfThreadBusy === true,
+        ...(task.expectedLastTurnId !== undefined ? { expectedLastTurnId: task.expectedLastTurnId } : {}),
       });
       const turnId = 'turnId' in started ? started.turnId : null;
       const queuedId = 'queued' in started ? started.id : null;
@@ -1022,6 +1054,7 @@ export class StewardDispatchService {
       this.updateTask(task);
       return { task, turnId, queuedId };
     } catch (err) {
+      task.startedAt = prevStartedAt;
       this.failTaskLaunch(task, err, opts.suppressAutoDrain === true);
       throw err;
     }
@@ -1315,6 +1348,14 @@ export class StewardDispatchService {
       throw new HttpError(400, `cwd_outside_workdirs:${thread.cwd}`);
     }
 
+    if (
+      input.expectedLastTurnId !== undefined &&
+      input.expectedLastTurnId !== null &&
+      typeof input.expectedLastTurnId !== 'string'
+    ) {
+      throw new HttpError(400, 'invalid_expected_last_turn_id');
+    }
+
     // Optimistic concurrency fence: fail-closed with 409 user_intervened if newer turn landed.
     const actualLastTurnId = this.deps.store.listTurns(thread.id).at(-1)?.turnId ?? null;
     if (input.expectedLastTurnId !== undefined && input.expectedLastTurnId !== actualLastTurnId) {
@@ -1349,6 +1390,7 @@ export class StewardDispatchService {
       threadId: thread.id,
       status: 'awaiting_approval',
       lastTurnId: actualLastTurnId,
+      ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}),
       returnRoute: input.returnRoute ?? null,
       queueSeq: null,
       errorMessage: null,
@@ -1399,6 +1441,13 @@ export class StewardDispatchService {
     if (!isWithinWorkdirs(thread.cwd, this.deps.manager.allowedWorkdirs)) {
       throw new HttpError(400, `cwd_outside_workdirs:${thread.cwd}`);
     }
+    if (
+      input.expectedLastTurnId !== undefined &&
+      input.expectedLastTurnId !== null &&
+      typeof input.expectedLastTurnId !== 'string'
+    ) {
+      throw new HttpError(400, 'invalid_expected_last_turn_id');
+    }
     const previousLastTurnId = this.deps.store.listTurns(threadId).at(-1)?.turnId ?? null;
     if (input.expectedLastTurnId !== undefined && input.expectedLastTurnId !== previousLastTurnId) {
       throw new HttpError(409, 'user_intervened');
@@ -1406,6 +1455,7 @@ export class StewardDispatchService {
     const started = await this.deps.manager.startTurn(threadId, {
       text: message,
       queue: input.queue === true,
+      ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}),
     });
     return {
       threadId,
@@ -1552,7 +1602,8 @@ export class StewardDispatchService {
           });
           return res.task;
         } catch {
-          // launchThreadTurn already settled nextTask as 'failed'; continue to the next FIFO item.
+          // launchThreadTurn already settled nextTask ('user_intervened' or 'failed')
+          // and released directory occupancy; continue to the next FIFO item.
         }
       }
       return null;
