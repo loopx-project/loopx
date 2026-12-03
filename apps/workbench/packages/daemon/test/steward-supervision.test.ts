@@ -972,8 +972,8 @@ test('supervision admission: default off (unconfigured), explicit disabled, revo
   }
 });
 
-test('in-flight automatic review re-verifies grant, global switch, and turn before committing acceptance', async () => {
-  const runScenario = async (intervention: 'revoke' | 'disable_global' | 'user_turn' | 'none') => {
+test('in-flight automatic review re-verifies grant, global switch, turn, and explicit manual acceptance before committing', async () => {
+  const runScenario = async (intervention: 'revoke' | 'disable_global' | 'user_turn' | 'manual_accept' | 'none') => {
     let releaseReview!: () => void;
     let enteredReview!: () => void;
     const reviewEntered = new Promise<void>((r) => { enteredReview = r; });
@@ -1055,6 +1055,13 @@ test('in-flight automatic review re-verifies grant, global switch, and turn befo
           body: JSON.stringify({ startupPage: 'new-thread', supervisionEnabled: false }),
         });
         assert.equal(res.status, 200);
+      } else if (intervention === 'manual_accept') {
+        const res = await fetch(`${base}/api/steward/tasks/${encodeURIComponent(taskId)}/review`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ verdict: 'accepted', summary: '人工明确验收通过' }),
+        });
+        assert.equal(res.status, 200);
       } else if (intervention === 'user_turn') {
         h.adapter.enqueue(async (_input, hooks) => {
           hooks.emit({
@@ -1093,6 +1100,21 @@ test('in-flight automatic review re-verifies grant, global switch, and turn befo
         assert.equal(reviewsAfter.length, 1);
         assert.equal(reviewsAfter[0]!.verdict, 'accepted');
         assert.ok(memoriesAfter.some((m) => m.verification === 'steward_accepted'));
+      } else if (intervention === 'manual_accept') {
+        assert.equal(taskAfter.status, 'completed', 'explicit owner acceptance must stay completed');
+        assert.equal(reviewsAfter.length, 1, 'stale automatic callback must not append a second review');
+        assert.equal(reviewsAfter[0]!.verdict, 'accepted');
+        assert.equal(reviewsAfter[0]!.summary, '人工明确验收通过');
+        const supRow = h.store.db
+          .prepare(`SELECT review_status, last_summary, last_reviewed_turn_id FROM steward_task_supervision WHERE task_id = ?`)
+          .get(taskId) as { review_status: string; last_summary: string; last_reviewed_turn_id: string | null } | undefined;
+        assert.equal(supRow?.review_status, 'accepted', 'stale automatic abort must NOT overwrite accepted status');
+        assert.equal(supRow?.last_summary, '人工明确验收通过', 'stale automatic abort must NOT overwrite manual summary');
+        assert.ok(supRow?.last_reviewed_turn_id, 'manual acceptance last_reviewed_turn_id must be preserved');
+        const abortEvent = h.store.db
+          .prepare(`SELECT kind, detail FROM steward_supervision_events WHERE task_id = ? AND kind = 'review_commit_aborted'`)
+          .get(taskId) as { kind: string; detail: string } | undefined;
+        assert.ok(abortEvent, 'stale automatic abort should still be logged as a diagnostic event');
       } else {
         assert.notEqual(taskAfter.status, 'completed', `${intervention} must not commit completed status`);
         assert.equal(reviewsAfter.length, 0, `${intervention} must not persist accepted review record`);
@@ -1118,5 +1140,6 @@ test('in-flight automatic review re-verifies grant, global switch, and turn befo
   await runScenario('revoke');
   await runScenario('disable_global');
   await runScenario('user_turn');
+  await runScenario('manual_accept');
   await runScenario('none');
 });
