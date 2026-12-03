@@ -1105,13 +1105,45 @@ def _execute_python_distribution_update(
     previous_identity = release_runtime_identity(Path(__file__).resolve().parents[1])
     installed_identity: dict[str, Any] = {}
     results: dict[str, subprocess.CompletedProcess[str]] = {}
+    pinned_artifact = ""
+    if driver == "python_pip":
+        from .cli_commands.update_source import pin_pip_update_target
+
+        progress("Checking the Python package selected by pip")
+        try:
+            requirement = pin_pip_update_target(
+                install_command, installed_version=previous_identity.get("package_version")
+                or payload.get("current", {}).get("current_version"),
+                timeout_seconds=timeout_seconds,
+            )
+        except ValueError as exc:
+            reason = str(exc)
+            return {
+                **payload, "ok": False, "changes_applied": False,
+                "error": reason, "recommended_action": reason,
+                "plan": {**payload.get("plan", {}), "apply_supported": False,
+                         "blocked_reason": reason, "mutates_release_install": False},
+                "next_action": {"kind": "review_update_target", "command": None,
+                                "mutating": False, "requires_explicit_approval": False, "reason": reason},
+            }
+        install_command = [*install_command[:-1], requirement]
+        pinned_artifact = requirement.partition(" @ ")[2].partition("#")[0]
     progress("Updating CLI through its Python package manager")
-    results["install"] = subprocess.run(
-        commands["install"],
-        text=True, encoding="utf-8", errors="replace",
-        capture_output=True,
-        timeout=timeout_seconds,
-    )
+    try:
+        results["install"] = subprocess.run(
+            install_command,
+            text=True, encoding="utf-8", errors="replace",
+            capture_output=True,
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise subprocess.TimeoutExpired(commands["install"], exc.timeout) from None
+    if pinned_artifact:
+        # pip can mention a signed download URL in its output. Keep it out of
+        # the persisted operation receipt.
+        result = results["install"]
+        result.stdout = result.stdout.replace(pinned_artifact, "<verified LoopX package>")
+        result.stderr = result.stderr.replace(pinned_artifact, "<verified LoopX package>")
     if results["install"].returncode == 0:
         for step in ("installation_readback", *host_steps):
             progress(f"Validating updated runtime: {step}")

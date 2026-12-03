@@ -687,6 +687,7 @@ def test_update_keeps_install_readback_but_does_not_claim_deferred_service_is_se
         "scope": "installation_only", "service_runtime_identity": installed}), "")
     with (
         mock.patch("loopx.self_update.release_runtime_identity", return_value=previous),
+        mock.patch("loopx.cli_commands.update_source.pin_pip_update_target", return_value="loopx==2.4.0"),
         mock.patch(
             "loopx.self_update.run_archive_installer", return_value=(passed, {})
         ),

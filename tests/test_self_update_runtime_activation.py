@@ -38,6 +38,11 @@ def python_package_readback(monkeypatch):
             "package_version": __version__, "package_fingerprint": "sha256:" + fingerprint * 64}
 
     monkeypatch.setattr("loopx.self_update.release_runtime_identity", lambda *_: identity("1"))
+    # These lifecycle tests start after pip has checked a same-layout target.
+    monkeypatch.setattr(
+        "loopx.cli_commands.update_source.pin_pip_update_target",
+        lambda _command, **_: f"loopx=={__version__}",
+    )
 
     def doctor(fingerprint="2"):
         body = {"ok": True, "scope": "installation_only", "service_runtime_identity": identity(fingerprint)}
@@ -505,7 +510,7 @@ def test_python_distribution_apply_uses_the_owning_interpreter_pip(python_packag
         "pip",
         "install",
         "--upgrade",
-        "loopx",
+        f"loopx=={__version__}",
     ]
     assert run.call_args_list[1].args[0][-2:] == ["doctor", "--installation-only"]
     assert run.call_args_list[2].args[0][-4:] == ["authority-archive", "upgrade", "--all-known", "--execute"]
@@ -620,6 +625,54 @@ def test_real_windows_console_refuses_before_starting_installer(tmp_path: Path) 
     refusal = json.loads(result.stdout)
     assert refusal["execution"] is None
     assert "loopx.entrypoint" in refusal["next_action"]["command"]
+
+
+@pytest.mark.parametrize("core_already_present", [False, True])
+def test_pip_apply_refuses_split_target_before_starting_install(monkeypatch, core_already_present):
+    rows = [{
+        "metadata": {"name": "loopx", "requires_dist": ["LoopX_Core (==2.4.2rc1)"]},
+    }]
+    if not core_already_present:
+        rows.append({"metadata": {"name": "loopx-core"}})
+    report = subprocess.CompletedProcess([], 0, json.dumps({"version": "1", "install": rows}), "")
+    run = mock.Mock(return_value=report)
+    monkeypatch.setattr("loopx.self_update.subprocess.run", run)
+
+    result = execute_update_plan(apply_plan_for_driver("python_pip"))
+
+    run.assert_called_once()
+    assert "--dry-run" in run.call_args.args[0]
+    assert result["ok"] is False and result["changes_applied"] is False
+    assert result["plan"]["mutates_release_install"] is False
+    assert result["execution"] is None
+    assert result["next_action"]["kind"] == "review_update_target"
+    assert "separate environment" in result["error"]
+
+
+@pytest.mark.parametrize("legacy_report", [False, True])
+def test_pip_update_installs_the_verified_artifact_and_redacts_its_url(monkeypatch, legacy_report):
+    version = __version__
+    artifact = f"https://packages.example.invalid/loopx-{version}-py3-none-any.whl?access=fixture"
+    digest = "a" * 64
+    archive = {"hash": "sha256=" + digest} if legacy_report else {"hashes": {"sha256": digest}}
+    target = {"metadata": {"name": "loopx", "version": version},
+              "download_info": {"url": artifact, "archive_info": archive}}
+    report_version = "0" if legacy_report else "1"
+    report = subprocess.CompletedProcess([], 0, json.dumps({"version": report_version, "install": [target]}), "")
+    # Failing at the package-manager boundary isolates the next command and its
+    # error receipt from the unrelated post-install reconciliation steps.
+    refused = subprocess.CompletedProcess([], 1, "", f"File changed at {artifact}#sha256={digest}")
+    run = mock.Mock(side_effect=[report, refused])
+    monkeypatch.setattr("loopx.self_update.subprocess.run", run)
+    monkeypatch.setattr("loopx.self_update.restart_services_for_runtime_activation", lambda **_: {})
+
+    result = execute_update_plan(apply_plan_for_driver("python_pip"))
+
+    assert run.call_count == 2
+    assert run.call_args.args[0][-1] == f"loopx @ {artifact}#sha256={digest}"
+    assert result["ok"] is False and result["changes_applied"] is False
+    assert artifact not in json.dumps(result)
+    assert "<verified LoopX package>" in result["execution"]["install_stderr_tail"]
 
 
 def test_pipx_distribution_apply_preserves_the_pipx_environment(python_package_readback) -> None:

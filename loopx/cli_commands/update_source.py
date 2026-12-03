@@ -7,10 +7,71 @@ existing self_update owner and does not add Goal lifecycle vocabulary.
 
 from __future__ import annotations
 
+import json
+import re
+import subprocess
 from typing import Any
+from urllib.parse import urlsplit
 
 from .update_artifact import resolve_artifact, target_direction
 from ..activation_qualification import runtime_activation_qualification
+from ..python_install_owner import SPLIT_UPDATE_GUIDANCE
+
+
+def pin_pip_update_target(
+    command: list[str], *, installed_version: object, timeout_seconds: int,
+) -> str:
+    """Resolve the real pip target and return an immutable install requirement."""
+    result = subprocess.run(
+        [*command[:-1], "--dry-run", "--quiet", "--disable-pip-version-check", "--report", "-", command[-1]],
+        text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=timeout_seconds,
+    )
+    if result.returncode:
+        raise ValueError("pip could not resolve the in-place update target. Inspect the pip installation source.")
+
+    unverified = "pip could not verify the exact LoopX package for an in-place update."
+    try:
+        report = json.loads(result.stdout)
+        if report["version"] not in {"0", "1"} or not isinstance(report["install"], list):
+            raise ValueError
+        packages = {
+            re.sub(r"[-_.]+", "-", item["metadata"]["name"].lower()): item
+            for item in report["install"]
+        }
+        if len(packages) != len(report["install"]):
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ValueError(unverified) from None
+
+    target = packages.get("loopx")
+    requirements = target["metadata"].get("requires_dist", []) if target is not None else []
+    if not isinstance(requirements, list) or not all(isinstance(item, str) for item in requirements):
+        raise ValueError(unverified)
+    if "loopx-core" in packages or any(
+        re.match(r"^\s*loopx[-_.]+core(?=$|[\s\[(;@<>=!~])", item, re.IGNORECASE)
+        for item in requirements
+    ):
+        raise ValueError(f"The selected LoopX package changes file ownership to the split layout. {SPLIT_UPDATE_GUIDANCE}")
+
+    if target is None:
+        # Keep the existing distribution selected while preserving pip's normal
+        # dependency handling and the runtime's post-install validation.
+        if not isinstance(installed_version, str) or not re.fullmatch(r"[0-9A-Za-z.!+_-]+", installed_version):
+            raise ValueError(unverified)
+        return f"loopx=={installed_version}"
+    try:
+        download = target["download_info"]
+        url = download["url"].partition("#")[0]
+        archive = download["archive_info"]
+        legacy = re.fullmatch(r"sha256=([0-9a-fA-F]{64})", archive.get("hash", ""))
+        digest = archive.get("hashes", {}).get("sha256") or (legacy[1] if legacy else "")
+        if urlsplit(url).scheme not in {"https", "http", "file"} or any(character.isspace() for character in url):
+            raise ValueError
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ValueError(unverified) from None
+    return f"loopx @ {url}#sha256={digest}"
 
 
 def prepare_target(payload: dict[str, Any], *, freshness: dict, resolve_remote: bool,
