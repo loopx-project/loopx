@@ -267,6 +267,15 @@ original capture, registry and result log remained byte-identical, with zero
 quota debit. This qualifies the local installation and readback boundary.
 [Installed regression](../../../tests/test_core_research_distribution.py#L628)
 
+A local C1 composition also ran the native Codex CLI with fixed loopback
+responses on File and SQLite. The first Turn settled with both wheels
+installed. After Research removal, a newly admitted Turn reused the same
+Controller and Worker sessions and settled independently. Both saved execution
+captures paged the same four findings, and the old cursor refused the new
+revision. Matching reinstallation restored the summary and recording template.
+Readback and reinstallation added zero model requests or debits and preserved
+both captures, the Goal registry and the Explore result log byte for byte.
+
 For an original managed App Session opened through a local global registry, the
 native command transport resolves the registered Goal to its source registry and
 runtime. Todo selection, lease preparation, declared validation and settlement

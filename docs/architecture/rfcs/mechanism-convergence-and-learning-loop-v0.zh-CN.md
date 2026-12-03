@@ -259,6 +259,12 @@ Turn 的原命令与新 Turn 捕获的命令均可分页读取同一 Goal 已确
 记录命令。原捕获、注册表和结果日志逐字节一致，扣额为零。此结果覆盖本地安装和
 补读边界。[实装回归](../../../tests/test_core_research_distribution.py#L628)
 
+C1 本地组合还在 File 和 SQLite 上用固定回环响应执行了原生 Codex CLI。首个 Turn 在
+两只 wheel 均已安装时结算。卸载 Research 后，新准入的 Turn 复用同一对 Controller 和
+Worker 会话并独立结算。两份执行捕获都能分页读到同一组四条证据，旧游标在修订变化后被
+拒绝。重装同版恢复了汇总和记录模板。补读和重装共新增零次模型请求、零次扣额，两份捕获、
+Goal 注册表和 Explore 结果日志逐字节保留。
+
 App 通过本机全局注册表打开原托管会话时，原生命令按注册信息解析 Goal 的来源注册表和
 runtime。Todo 选择、租约准备、声明的验证和结算均使用该来源。重放返回原 Turn，来源缺失
 时会在登记新 Turn 前拒绝。[App 托管会话回归](../../../tests/test_native_steward_turn_host.py)
