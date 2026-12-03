@@ -1,4 +1,4 @@
-name: Python shard failure differential
+name: Python shard and Vision closeout follow-up
 on:
   workflow_dispatch:
 permissions:
@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: dc0505ea3ad16a755deb583de9aec1e00330fe62
+          ref: acdf45d64e35e8e552c6e7bf6068c1004c80898b
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
@@ -46,8 +46,8 @@ jobs:
       - name: Stage the selected cases outside the checkout
         run: |
           cp -R .github/qualification/rfc-shard-differential "$RUNNER_TEMP/"
-          git fetch --no-tags --depth=1 origin dc0505ea3ad16a755deb583de9aec1e00330fe62 acdf45d64e35e8e552c6e7bf6068c1004c80898b
-          git switch --detach dc0505ea3ad16a755deb583de9aec1e00330fe62
+          git fetch --no-tags --depth=1 origin acdf45d64e35e8e552c6e7bf6068c1004c80898b d543314252cc98839d9f91521ef73de18046286f
+          git switch --detach acdf45d64e35e8e552c6e7bf6068c1004c80898b
       - uses: actions/download-artifact@v7
         with:
           name: differential-chat-bundle
@@ -86,6 +86,11 @@ jobs:
         env:
           CASE_GROUP: ${{ matrix.group }}
         run: uv run --no-sync python "$RUNNER_TEMP/rfc-shard-differential/differential.py" "$CASE_GROUP"
+      - name: Verify the complete Vision closeout suite on the patched candidate
+        if: ${{ matrix.group == 2 }}
+        run: >-
+          uv run --no-sync python -m pytest -q -n 2 --dist load
+          tests/control_plane/test_required_vision_closeout_behavior.py
       - uses: actions/upload-artifact@v7
         if: always()
         with:
