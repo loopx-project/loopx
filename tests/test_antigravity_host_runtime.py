@@ -37,6 +37,32 @@ def bound(tmp_path):
     )
 
 
+def test_watchdog_resolves_bound_source_session_goal(tmp_path):
+    from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
+
+    args = bound(tmp_path)
+    registry = tmp_path / "registry.json"
+    root = tmp_path / "runtime"
+    args.registry, args.runtime_root = str(registry), str(root)
+    instance = "ginst_" + "a" * 32
+    with source_session_registry_transaction(registry, operation="setup_watchdog_binding", create=lambda: {
+        "profile_id": "source_session_v1",
+        "goals": [{"id": args.goal_id, "repo": str(tmp_path), "status": "active",
+                   "goal_instance_id": instance,
+                   "coordination": {"registered_agents": [args.agent_id], "thread_agent_bindings": [
+                       {"host_surface": "agy", "thread_id": args.conversation_id, "agent_id": args.agent_id},
+                   ]}}],
+        "session_bindings": [], "session_receipts": [], "lifetime_receipts": [],
+    }) as transaction:
+        transaction.commit(transaction.payload_copy())
+
+    route = runtime._watchdog_route(args)
+    assert route is not None
+    assert (route.registry, route.runtime_root, route.goal_instance_id) == (registry, root, instance)
+    args.conversation_id = "unrelated-conversation"
+    assert runtime._watchdog_route(args) is None
+
+
 def event(**changes):
     return {
         "conversationId": "native-chat",

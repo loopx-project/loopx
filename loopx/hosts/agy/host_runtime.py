@@ -122,7 +122,7 @@ def _watchdog_route(args: argparse.Namespace) -> _WatchdogRoute | None:
     from ...agent_registry import registered_agent_ids_for_goal
     from ...cli_runtime import resolve_cli_registry
     from ...control_plane.collaboration.goal_instance_scope import goal_accepts_collaboration
-    from ...control_plane.projects.registry_codec import load_registry
+    from ...control_plane.projects.registry_codec import load_project_registry
     from ...paths import default_registry_path, resolve_runtime_root
     from ...registry import find_registry_goal
     from ...thread_agent_binding import resolve_registry_thread_agent_binding
@@ -138,7 +138,7 @@ def _watchdog_route(args: argparse.Namespace) -> _WatchdogRoute | None:
             ["--registry", configured_registry] if configured_registry else [],
         )
         registry_path = registry_path.resolve()
-        snapshot = load_registry(registry_path)
+        snapshot = load_project_registry(registry_path)
         goal = find_registry_goal(snapshot, args.goal_id)
         if (
             goal is None or not goal_accepts_collaboration(goal)
