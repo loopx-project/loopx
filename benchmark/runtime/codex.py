@@ -260,6 +260,11 @@ class Execution:
             ).hexdigest(),
         }
 
+    def context_strategy_receipt(self) -> dict[str, str]:
+        if self.context_strategy_mode == "off":
+            return {}
+        return {"context_strategy_mode": self.context_strategy_mode}
+
     @property
     def uses_loopx(self) -> bool:
         return self.mode in {"heartbeat", "turn", "loopx-goal"}
@@ -522,5 +527,7 @@ def process_environment(
         if type(context_strategy_mode) is not str or context_strategy_mode not in CONTEXT_STRATEGY_MODES:
             raise ValueError(f"context_strategy_mode supports only {CONTEXT_STRATEGY_MODES}")
         env[LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV] = context_strategy_mode
+    else:
+        env.pop(LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV, None)
     _prepend_existing_runtime_dirs(env)
     return env

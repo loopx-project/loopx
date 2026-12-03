@@ -24,8 +24,9 @@ from .codex_offline import MODEL_CATALOG_REMOTE, CodexOffline, stage_portable_py
 from .codex import (
     DEFAULT_REPLAN_AFTER_TURNS,
     Execution,
-    aggregate_control_telemetry,
+    LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV,
     LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
+    aggregate_control_telemetry,
     normalize_claim_ttl_seconds,
 )
 from .layout import _ROOT, _SRC, _CONTROL, _CODEX_HOME, _REGISTRY, _LOOPX_RUNTIME
@@ -93,6 +94,7 @@ class BenchmarkCodex(CodexOffline):
         official_stop_hook_mode=None,
         claim_ttl_seconds=None,
         semantic_unit_fold_json=None,
+        context_strategy_mode="off",
         **kwargs,
     ):
         if "research_loop" in kwargs:
@@ -122,6 +124,7 @@ class BenchmarkCodex(CodexOffline):
             official_stop_hook=official_stop_hook,
             official_stop_hook_mode=official_stop_hook_mode,
             semantic_unit_fold_json=semantic_unit_fold_json,
+            context_strategy_mode=context_strategy_mode,
         )
         if type(provider_request_admission) is not bool:
             raise ValueError("provider_request_admission must be a boolean opt-in")
@@ -449,6 +452,7 @@ class BenchmarkCodex(CodexOffline):
             **({"official_stop_hook": True} if self.execution.official_stop_hook else {}),
             **({"official_stop_hook_mode": self.execution.official_stop_hook_mode}
                if self.execution.official_stop_hook_mode is not None else {}),
+            **self.execution.context_strategy_receipt(),
             **({"provider_request_admission": "on"} if self.provider_request_admission else {}),
             "home_scope": "trial",
             "loopx_usage_ping_enabled": False,
@@ -704,6 +708,8 @@ class BenchmarkCodex(CodexOffline):
             env["PATH"] = self._task_path
         if self.execution.semantic_unit_fold_json is None:
             env.pop(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV, None)
+        if self.execution.context_strategy_mode == "off":
+            env.pop(LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV, None)
         env.update(
             {
                 "PYTHONPATH": _SRC,
@@ -744,6 +750,8 @@ class BenchmarkCodex(CodexOffline):
                    if self.claim_ttl_seconds is not None else {}),
                 **({LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV: self.execution.semantic_unit_fold_json}
                    if self.execution.semantic_unit_fold_json is not None else {}),
+                **({LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: self.execution.context_strategy_mode}
+                   if self.execution.context_strategy_mode != "off" else {}),
                 "CODEX_BIN": "/usr/local/bin/codex",
                 "MODEL_NAME": (self.model_name or "").split("/", 1)[-1],
                 "REASONING_EFFORT": str(
@@ -917,6 +925,7 @@ class BenchmarkCodex(CodexOffline):
             **({"official_stop_hook": True} if self.execution.official_stop_hook else {}),
             **({"official_stop_hook_mode": self.execution.official_stop_hook_mode}
                if self.execution.official_stop_hook_mode is not None else {}),
+            **self.execution.context_strategy_receipt(),
             **({"provider_request_admission": "on"} if self.provider_request_admission else {}),
             "home_scope": "trial",
             **self._replan_receipt(),

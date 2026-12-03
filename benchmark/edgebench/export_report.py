@@ -61,6 +61,25 @@ def _validate_semantic_unit_fold(runner, profile):
         raise ValueError("Semantic unit fold digest mismatch between runner and profile")
 
 
+def _validate_context_strategy_mode(runner, profile):
+    key = "context_strategy_mode"
+    has_runner = key in runner
+    has_profile = key in profile
+    if not has_runner and not has_profile:
+        return
+    if runner.get("worker") != "turn-resume":
+        raise ValueError("Unexpected context_strategy_mode on non-turn-resume worker")
+    if not has_runner or not has_profile:
+        raise ValueError("Context strategy mode missing on one side")
+    runner_mode = runner[key]
+    profile_mode = profile[key]
+    for mode_value in (runner_mode, profile_mode):
+        if type(mode_value) is not str or mode_value != "auto":
+            raise ValueError("Invalid context_strategy_mode receipt value")
+    if runner_mode != profile_mode:
+        raise ValueError("Context strategy mode mismatch between runner and profile")
+
+
 def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -163,6 +182,7 @@ def _validate_run_data(row, config, summary, points):
     _validate_feedback_payload(runner, profile)
     _validate_turn_validator(runner, profile)
     _validate_semantic_unit_fold(runner, profile)
+    _validate_context_strategy_mode(runner, profile)
     if (
         runner["runner_commit"] != row["runner_revision"]
         or runner["model"] != row["model_id"]
@@ -292,6 +312,7 @@ def export(runs_root: Path, selection: list, output: Path, *, observed_at: str):
         _validate_feedback_payload(receipt, profile)
         _validate_turn_validator(receipt, profile)
         _validate_semantic_unit_fold(receipt, profile)
+        _validate_context_strategy_mode(receipt, profile)
         if receipt.get("planning_horizon_goal") != profile.get("planning_horizon_goal"):
             raise ValueError("Profile disagrees with runtime: planning_horizon_goal")
         for source in (receipt, profile):
@@ -386,6 +407,9 @@ def export(runs_root: Path, selection: list, output: Path, *, observed_at: str):
         if "semantic_unit_fold_sha256" in receipt:
             config["runner"]["semantic_unit_fold_sha256"] = receipt["semantic_unit_fold_sha256"]
             config["worker_profile"]["semantic_unit_fold_sha256"] = profile["semantic_unit_fold_sha256"]
+        if "context_strategy_mode" in receipt:
+            config["runner"]["context_strategy_mode"] = receipt["context_strategy_mode"]
+            config["worker_profile"]["context_strategy_mode"] = profile["context_strategy_mode"]
         row["status"], row["observed_at"] = "completed", observed_at
         row["metrics"]["best_score"] = {
             "value": final["best_score"],

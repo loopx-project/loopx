@@ -895,3 +895,47 @@ def test_report_rejects_explicit_null_semantic_unit_fold_digest_in_export_and_ve
     with pytest.raises(ValueError, match="semantic_unit_fold_sha256|Semantic unit fold digest"):
         export(runs, selection, bad_output, observed_at="2026-12-01T00:00:00+00:00")
     assert not bad_output.exists()
+
+
+def test_report_preserves_and_validates_context_strategy_mode_in_export_and_verify(trial):
+    runs, selection, output, _ = trial
+    task = runs / "run" / "case"
+    for name, role_key in (("runtime-receipt", "worker"), ("worker-profile", "profile")):
+        path = task / (name + ".json")
+        record = json.loads(path.read_text())
+        record[role_key] = "turn-resume"
+        record["validation_argv_sha256"] = "b" * 64
+        record["context_strategy_mode"] = "auto"
+        write(path, record)
+
+    export(runs, selection, output, observed_at="2026-12-03T00:00:00+00:00")
+    assert verify(output)["verified"] is True
+    settings = json.loads((output / "settings/run.json").read_text())
+    assert settings["runner"]["context_strategy_mode"] == "auto"
+    assert settings["worker_profile"]["context_strategy_mode"] == "auto"
+
+    # Tampering settings to mismatch, explicit "off", null, or non-turn-resume fails verify().
+    for bad_runner, bad_profile, bad_worker in (
+        ("auto", None, "turn-resume"),
+        ("off", "off", "turn-resume"),
+        ("bogus", "bogus", "turn-resume"),
+        ("auto", "auto", "heartbeat-resume"),
+    ):
+        tampered = copy.deepcopy(settings)
+        tampered["runner"]["worker"] = bad_worker
+        tampered["worker_profile"]["profile"] = bad_worker
+        if bad_worker != "turn-resume":
+            tampered["runner"].pop("validation_argv_sha256", None)
+            tampered["worker_profile"].pop("validation_argv_sha256", None)
+        if bad_runner is None:
+            tampered["runner"].pop("context_strategy_mode", None)
+        else:
+            tampered["runner"]["context_strategy_mode"] = bad_runner
+        if bad_profile is None:
+            tampered["worker_profile"].pop("context_strategy_mode", None)
+        else:
+            tampered["worker_profile"]["context_strategy_mode"] = bad_profile
+        write(output / "settings/run.json", tampered)
+        reseal(output, "settings/run.json")
+        with pytest.raises(ValueError, match="context_strategy_mode|Context strategy mode"):
+            verify(output)
