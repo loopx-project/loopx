@@ -144,7 +144,9 @@ export function managedOperationBindingCurrent(input: JsonObject): JsonObject {
       : session.schema_version === "loopx_codex_cli_session_v1" && (session.host == null || session.host === "codex-cli"))
     && session.goal_id === parameters.goal_id && session.agent_id === parameters.agent_id
     && session.todo_id === executor.todo_id && session.session_id === executor.session_id
-    && session.operation_transport === (managedHost(executor) === "dsh" ? "dsh-native-operation-tools-v0" : "app-server-operation-tools-v0")
+    && (managedHost(executor) === "dsh"
+      ? session.operation_transport === "dsh-native-operation-tools-v0" || session.operation_transport === "oar-dsh-operation-mcp-v0"
+      : session.operation_transport === "app-server-operation-tools-v0" || session.operation_transport === "oar-codex-operation-mcp-v0")
     && session.operation_profile_digest === executor.profile_digest
     && session.operation_model === executor.model && session.operation_reasoning_effort === executor.reasoning_effort
     && sameGoalRef};

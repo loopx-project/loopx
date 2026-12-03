@@ -8,6 +8,7 @@ callback wired directly to ``managed_operation_host.operation_tool_handler``.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack, suppress
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -212,7 +213,7 @@ def run_oar_operation_host(
     )
 
     client = oar_client or default_oar_client()
-    with _LoopbackOperationCallbackServer(handler) as callback:
+    with _LoopbackOperationCallbackServer(handler) as callback, ExitStack() as cleanup:
         if runtime_id == "dsh":
             assert dsh_home is not None
             dsh_home.mkdir(parents=True, exist_ok=True)
@@ -254,7 +255,17 @@ def run_oar_operation_host(
 
         opened = client.open_session(open_params)
         session_key = str(opened["session_key"])
-        native_session_id = str(opened.get("native_session_id") or session_id)
+        # The handle is live before binding and prompt preparation can fail.
+        @cleanup.callback
+        def close_opened_session() -> None:
+            with suppress(Exception):
+                client.close_session(session_key)
+
+        native_session_id = opened.get("native_session_id")
+        if not isinstance(native_session_id, str) or not native_session_id.strip() or (
+            binding and native_session_id != session_id
+        ):
+            raise ValueError("OAR did not return the selected native operation session")
         if not binding:
             session_id = native_session_id
             route = operations.operation_executor_route(
@@ -334,11 +345,6 @@ def run_oar_operation_host(
                 failure_kind=exc.failure_kind or "unknown",
                 recovery_kind="resume_session",
             ) from exc
-        finally:
-            try:
-                client.close_session(session_key)
-            except Exception:
-                pass
 
     raw_outcome = prompt_result.get("outcome")
     outcome: dict[str, Any] = raw_outcome if isinstance(raw_outcome, dict) else {}
