@@ -111,3 +111,23 @@ def test_cli_does_not_repurpose_codex_operation_flag_for_a_dsh_executor(service)
     assert "--codex-operation-tools requires the codex-cli host" in result["error"]
     assert not (root / "host-started").exists()
     assert before == (runner.config.read_bytes(), runner.registry.read_bytes())
+
+
+@pytest.mark.parametrize(("limit", "reason"), [(1024, "oar_dsh_output_token_limit_unsupported"), (32_768, "oar_dsh_output_token_limit_unsupported"), (32_769, "invalid_output_token_limit")])
+def test_dsh_operation_budget_matches_cli_inspection(service, monkeypatch, limit, reason):
+    from loopx.control_plane.turn_driver.host_binding import managed_executor_binding_from_host_args
+
+    root, runner = service
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-token")
+    argv = ["--host=dsh", "--dsh-operation-module", str(root / "operation.js"),
+            "--dsh-max-tokens", str(limit)]
+    config = json.loads(runner.config.read_text())
+    config["bindings"][0]["host_args"] = argv
+    runner.config.write_text(json.dumps(config))
+    planned = managed_executor_binding_from_host_args(argv)
+
+    status, inspected = cli(runner, "inspect", "--binding-id", "analysis")
+    assert status == 0, inspected
+    assert inspected["executor"]["reason"] == planned["unavailable_reason"] == reason
+    assert inspected["executor"]["available"] is planned["available"]
+    assert not (root / "host-started").exists()

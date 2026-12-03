@@ -1191,6 +1191,18 @@ paths, credential/endpoint configuration, or provider payloads.
 或原 runner 配置，再重新核验。模块可用不证明凭据、profile、任务验收或远端容量；
 此检查不暴露解释器路径、凭据/endpoint 配置或 provider 原始数据。
 
+For DSH operations using OAR, inspection reports `owned_oar_mcp` and a null
+runtime probe. Output limits outside 1–32,768 tokens fail with
+`invalid_output_token_limit`. A valid limit still requires a transport that
+can apply it to each Messages request. The pinned OAR DSH bridge lacks this
+control. New and confirmed operations return `oar_dsh_output_token_limit_unsupported`
+before opening the model session. Existing proposals keep their original binding.
+
+DSH 的 OAR 操作入口读回 `owned_oar_mcp`，运行时探测值为 `null`。每次请求的
+输出上限超出 1 至 32,768 时返回 `invalid_output_token_limit`。当前 OAR DSH
+桥接层无法将合法上限传给模型服务，因此首次执行和确认后唤醒均在打开会话前返回
+`oar_dsh_output_token_limit_unsupported`。已有提案保留原绑定。
+
 ### Inspect accepted evidence and return
 
 Enabled MCP exposes `inspect_execution_binding`; newly enrolled Goal Chat tools

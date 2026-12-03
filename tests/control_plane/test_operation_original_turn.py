@@ -124,8 +124,16 @@ def test_reserved_intent_refuses_configuration_drift_and_unconfirmed_expired_inp
             "turn_instance_id": "operation-wake-original", "configuration_digest": hashlib.sha256(b"operator config").hexdigest()},
         "launch_context": {"host": "codex-cli", "operation_tools": True, "iteration_context": "resume"},
         "executor_route": route}
+    options["launch_context"]["executor_available"] = False
+    refused = store.reserve_agent_operation_turn(proposal["proposal_id"], **options)
+    assert refused["status"] == "authorized_pending" and not refused["launch_new_turn"]
+    assert store.load(proposal["proposal_id"]) == proposal
+    options["launch_context"]["executor_available"] = True
     first = store.reserve_agent_operation_turn(proposal["proposal_id"], **options)
     assert first["launch_new_turn"] is True
+    options["launch_context"]["executor_available"] = False
+    replay = store.reserve_agent_operation_turn(proposal["proposal_id"], **options)
+    assert not replay["launch_new_turn"] and replay["turn_launch"] == first["turn_launch"]
     options["turn_launch"]["configuration_digest"] = "b" * 64
     with pytest.raises(ActionConflictError, match="launch changed"):
         store.reserve_agent_operation_turn(proposal["proposal_id"], **options)

@@ -19,7 +19,6 @@ from typing import Any
 import uuid
 
 from ...hosts.dsh.turn_host_adapter import (
-    build_oar_dsh_session_params,
     build_result,
     extract_turn_authority,
     parse_model_json,
@@ -32,6 +31,7 @@ from ..goals.first_party_host_admission import (
 )
 from . import managed_operation_host as operations
 from .codex_sessions import _lineage, select_managed_operation_session
+from .host_binding import OAR_DSH_OUTPUT_LIMIT_UNSUPPORTED, dsh_output_token_budget
 from .host_candidate import assert_turn_host_request_version
 from .host_failure import BuiltInHostError
 from .operation_requests import operation_request_source, request_reference_instruction
@@ -142,8 +142,7 @@ def run_oar_operation_host(
         raise ValueError("an explicit managed operation profile is required")
     if host == "dsh" and (
         max_tokens is None
-        or type(max_tokens) is not int
-        or not 1 <= max_tokens <= 32768
+        or not dsh_output_token_budget(max_tokens, operation=True)["valid"]
         or not 0 < timeout_seconds <= 600
     ):
         raise ValueError("DSH operation run requires bounded token and time budgets")
@@ -155,6 +154,12 @@ def run_oar_operation_host(
     )
     if not all(lineage.values()):
         raise ValueError("managed operation tools require a Todo-bound Turn")
+
+    # OAR's DSH bridge forwards model and effort, but neither create nor
+    # resume passes a maxTokens option to the provider. Refuse before opening
+    # a session, including when resuming a binding written by an older build.
+    if runtime_id == "dsh":
+        raise BuiltInHostError(OAR_DSH_OUTPUT_LIMIT_UNSUPPORTED, failure_kind="contract_rejected")
 
     transport = OAR_DSH_OPERATION_TRANSPORT if host == "dsh" else OAR_CODEX_OPERATION_TRANSPORT
     request_source = operation_request_source(operation_request_file, operation_request_sha256)
@@ -214,32 +219,16 @@ def run_oar_operation_host(
 
     client = oar_client or default_oar_client()
     with _LoopbackOperationCallbackServer(handler) as callback, ExitStack() as cleanup:
-        if runtime_id == "dsh":
-            assert dsh_home is not None
-            dsh_home.mkdir(parents=True, exist_ok=True)
-            open_params = build_oar_dsh_session_params(
-                provider=provider,
-                model=model,
-                reasoning_effort=reasoning_effort,
-                workspace=project.resolve(),
-                dsh_home=dsh_home.resolve(),
-                max_tokens=max_tokens,
-                cordis=None,
-                runtime_bin=str(runtime_bin.resolve()) if runtime_bin else None,
-                env=env,
-                resume_session_id=session_id if binding else None,
-            )
-        else:
-            open_params = {
-                "runtimeId": runtime_id,
-                "cwd": str(project.resolve()),
-                "permissionMode": "read_only" if sandbox == "read-only" else "workspace_write",
-                "model": model,
-                "effort": reasoning_effort,
-                **({"resume": session_id} if binding else {}),
-                **({"executablePath": str(runtime_bin.resolve())} if runtime_bin else {}),
-                **({"env": dict(env)} if env else {}),
-            }
+        open_params = {
+            "runtimeId": runtime_id,
+            "cwd": str(project.resolve()),
+            "permissionMode": "read_only" if sandbox == "read-only" else "workspace_write",
+            "model": model,
+            "effort": reasoning_effort,
+            **({"resume": session_id} if binding else {}),
+            **({"executablePath": str(runtime_bin.resolve())} if runtime_bin else {}),
+            **({"env": dict(env)} if env else {}),
+        }
         open_params["attachControlPlaneMcp"] = True
         open_params["callbackTools"] = [
             {

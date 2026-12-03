@@ -392,7 +392,7 @@ def test_oar_refuses_missing_or_replaced_native_session_before_prompt(tmp_path, 
     service, store = fixtures.service(tmp_path)
     client = Client()
     request = _managed_operation_turn_request()
-    options = dict(host="dsh", runtime_id="dsh", runtime_root=store.root.parent.parent,
+    options = dict(host="dsh", runtime_id="scripted", runtime_root=store.root.parent.parent,
                    registry_path=service.registry_path, project=tmp_path / "project",
                    dsh_home=tmp_path / "dsh", max_tokens=64, provider="deepseek-official",
                    model="fixture-model", reasoning_effort="high", oar_client=client)
@@ -426,7 +426,7 @@ def test_oar_closes_opened_session_when_another_writer_wins_initialization(tmp_p
     client.open_session.side_effect = open_then_replace
     with pytest.raises(ValueError, match="binding changed during"):
         run_oar_operation_host(
-            request, host=host, runtime_id="dsh" if host == "dsh" else "codex",
+            request, host=host, runtime_id="scripted" if host == "dsh" else "codex",
             runtime_root=runtime, registry_path=service.registry_path, project=tmp_path,
             dsh_home=tmp_path / "dsh", max_tokens=256, provider="fixture-provider",
             model="fixture-model", reasoning_effort="high", oar_client=client,

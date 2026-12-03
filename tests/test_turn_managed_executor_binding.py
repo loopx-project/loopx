@@ -17,6 +17,7 @@ from loopx.control_plane.turn_driver.host_binding import (
     EXECUTOR_KIND_INDIVIDUAL,
     EXECUTOR_KIND_MANAGED,
     INDIVIDUAL_TURN_HOST,
+    INVALID_OUTPUT_TOKEN_LIMIT,
     MANAGED_EXECUTOR_BINDING_SCHEMA_VERSION,
     MANAGED_RUNTIME_PROBE_SCHEMA_VERSION,
     MANAGED_TURN_HOST,
@@ -182,24 +183,68 @@ def test_configured_dsh_model_does_not_qualify_operation_transport_or_change_hos
     assert "fixture-token" not in json.dumps([ordinary, blocked, payload])
 
 
-def test_explicit_dsh_native_transport_uses_resolved_profile_without_claiming_qualification():
+def test_explicit_dsh_oar_transport_skips_the_sdk_probe_and_defers_runtime_qualification():
     kwargs = dict(
         environ={"DEEPSEEK_API_KEY": "fixture-token"}, module_probe=_RUNTIME,
         provider="deepseek-official", model="fixture-model", reasoning_effort="high",
     )
     ordinary = managed_executor_binding("dsh", **kwargs)
+    kwargs["module_probe"] = lambda module: pytest.fail(f"OAR preflight probed {module}")
     observed = managed_executor_binding("dsh", dsh_operation_module_configured=True, **kwargs)
     assert "operation_transport" not in ordinary
-    assert observed["available"] is True
+    assert observed["available"] is False
+    assert observed["unavailable_reason"] == "oar_dsh_output_token_limit_unsupported"
+    assert observed["unavailable_remediation"] == ["select_budget_capable_operation_transport"]
+    assert observed["runtime_probe"] is None
     assert observed["execution_profile"] == ordinary["execution_profile"]
     transport = observed["operation_transport"]
-    assert transport["kind"] == "owned_native_sdk"
-    assert transport["revision"] == "dsh-native-operation-tools-v0"
+    assert transport["kind"] == "owned_oar_mcp"
+    assert transport["revision"] == "oar-dsh-operation-mcp-v0"
     assert transport["configuration_valid"] is True
     assert transport["runtime_qualified"] is False
     assert transport["human_confirmation_required"] is True
     assert transport["first_consumption_required"] is True
     assert transport["source_conversation_is_executor"] is False
+
+
+@pytest.mark.parametrize(("overrides", "reason"), [
+    ({"environ": {}}, OPERATOR_CREDENTIAL_UNCONFIGURED),
+    ({"max_tokens": 0}, INVALID_OUTPUT_TOKEN_LIMIT),
+    ({"max_tokens": 32_769}, INVALID_OUTPUT_TOKEN_LIMIT),
+    ({"reasoning_effort": "turbo"}, "operation_transport_profile_required"),
+])
+def test_oar_preflight_preserves_configuration_refusals(overrides, reason):
+    options = {"environ": {"DEEPSEEK_API_KEY": "fixture-token"}, **overrides}
+    binding = managed_executor_binding(
+        "dsh", dsh_operation_module_configured=True, module_probe=_NO_RUNTIME, **options,
+    )
+    assert binding["available"] is False
+    assert binding["unavailable_reason"] == reason
+    assert binding["runtime_probe"] is None
+
+
+@pytest.mark.parametrize(("options", "limit"), [
+    ([], DEFAULT_DSH_OUTPUT_TOKEN_LIMIT),
+    (["--dsh-max-tokens", "1"], 1),
+    (["--dsh-max-tokens=32769", "--dsh-max-tokens=32768"], 32_768),
+    (["--dsh-max-tokens=32769"], None),
+    (["--dsh-max-tokens=invalid", "--dsh-max-tokens=1"], None),
+    (["--dsh-max-tokens"], None),
+])
+def test_planned_oar_args_use_the_operation_budget(options, limit):
+    binding = managed_executor_binding_from_host_args(
+        ["--host=dsh", "--dsh-operation-module=/fixture.js", *options],
+        environ={"DEEPSEEK_API_KEY": "fixture-token"},
+    )
+    assert binding["output_token_budget"]["max_tokens"] == limit
+    assert binding["output_token_budget"]["valid"] is (limit is not None)
+    assert binding["unavailable_reason"] == (INVALID_OUTPUT_TOKEN_LIMIT if limit is None else "oar_dsh_output_token_limit_unsupported")
+
+
+def test_ordinary_dsh_keeps_its_existing_token_budget():
+    binding = managed_executor_binding("dsh", dsh_runner_configured=True, max_tokens=32_769)
+    assert binding["available"] is True
+    assert binding["output_token_budget"]["max_tokens"] == 32_769
 
 
 def test_managed_executor_reports_the_operator_credential_and_endpoint():

@@ -30,6 +30,7 @@ reject.
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 from collections.abc import Mapping, Sequence
 from typing import Any, Callable
@@ -60,8 +61,10 @@ TURN_HOST_SOURCE_NO_OPERATOR_CREDENTIAL = "no_operator_credential"
 MANAGED_EXECUTOR_BINDING_SCHEMA_VERSION = "managed_executor_binding_v0"
 DSH_OUTPUT_TOKEN_BUDGET_SCHEMA_VERSION = "dsh_output_token_budget_v0"
 DEFAULT_DSH_OUTPUT_TOKEN_LIMIT = 16_384
+MAX_DSH_OPERATION_OUTPUT_TOKENS = 32_768
 OUTPUT_TOKEN_LIMIT_SCOPE = "per_model_request"
 INVALID_OUTPUT_TOKEN_LIMIT = "invalid_output_token_limit"
+OAR_DSH_OUTPUT_LIMIT_UNSUPPORTED = "oar_dsh_output_token_limit_unsupported"
 # Executor kinds name where a Turn's model work is billed and bounded rather
 # than which adapter is launched: a managed executor runs on an
 # operator-supplied credential, an individual executor on one person's own CLI
@@ -151,6 +154,8 @@ def _managed_unavailable_remediation(reason: str | None) -> list[str]:
 
     if reason is None:
         return []
+    if reason == OAR_DSH_OUTPUT_LIMIT_UNSUPPORTED:
+        return ["select_budget_capable_operation_transport"]
     remedy_by_reason = {
         DSH_RUNTIME_UNAVAILABLE: REMEDY_CONFIGURE_DSH_RUNTIME,
         OPERATOR_CREDENTIAL_UNCONFIGURED: REMEDY_CONFIGURE_OPERATOR_CREDENTIAL,
@@ -161,10 +166,12 @@ def _managed_unavailable_remediation(reason: str | None) -> list[str]:
     ]
 
 
-def dsh_output_token_budget(max_tokens: int | None = None) -> dict[str, Any]:
+def dsh_output_token_budget(max_tokens: int | None = None, *, operation: bool = False) -> dict[str, Any]:
     """Resolve the per-request limit shared by execution and its readback."""
     limit = DEFAULT_DSH_OUTPUT_TOKEN_LIMIT if max_tokens is None else max_tokens
     valid = isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+    if operation:
+        valid = type(limit) is int and 1 <= limit <= MAX_DSH_OPERATION_OUTPUT_TOKENS
     return {
         "schema_version": DSH_OUTPUT_TOKEN_BUDGET_SCHEMA_VERSION,
         "scope": OUTPUT_TOKEN_LIMIT_SCOPE,
@@ -238,7 +245,9 @@ def managed_executor_binding(
 
     if host == MANAGED_HOST:
         credential_env = configured_operator_credential(environ)
-        runtime_available = bool(
+        # OAR checks its executable when opening a session. A passive plan
+        # cannot infer its availability from the legacy Python SDK.
+        runtime_available = None if dsh_operation_module_configured else (
             dsh_runner_configured or dsh_runtime_importable(module_probe)
         )
         operator_credential_bound = bool(credential_env or dsh_runner_configured)
@@ -249,13 +258,15 @@ def managed_executor_binding(
             reasoning_effort=reasoning_effort,
         )
         profile_reason = managed_profile_unavailable_reason(profile)
-        output_token_budget = dsh_output_token_budget(max_tokens)
-        if not runtime_available:
+        output_token_budget = dsh_output_token_budget(max_tokens, operation=dsh_operation_module_configured)
+        if runtime_available is False:
             unavailable_reason: str | None = DSH_RUNTIME_UNAVAILABLE
         elif not operator_credential_bound:
             unavailable_reason = OPERATOR_CREDENTIAL_UNCONFIGURED
         elif not output_token_budget["valid"]:
             unavailable_reason = INVALID_OUTPUT_TOKEN_LIMIT
+        elif dsh_operation_module_configured and profile_reason is None:
+            unavailable_reason = OAR_DSH_OUTPUT_LIMIT_UNSUPPORTED
         else:
             unavailable_reason = profile_reason
         binding = {
@@ -270,12 +281,12 @@ def managed_executor_binding(
             # operator-credential-bound only when the credential or an explicit
             # runner hook is configured here.
             "operator_credential_bound": operator_credential_bound,
-            "available": unavailable_reason is None,
+            "available": runtime_available if unavailable_reason is None else False,
             "unavailable_reason": unavailable_reason,
             "unavailable_remediation": _managed_unavailable_remediation(
                 unavailable_reason
             ),
-            "runtime_probe": {
+            "runtime_probe": None if runtime_available is None else {
                 "schema_version": MANAGED_RUNTIME_PROBE_SCHEMA_VERSION,
                 "scope": "configured_runner" if dsh_runner_configured else RUNTIME_PROBE_SCOPE_INTERPRETER,
                 "module": None if dsh_runner_configured else DSH_RUNTIME_MODULE,
@@ -355,6 +366,16 @@ def managed_executor_binding_from_host_args(
     """
 
     host = turn_host_arg_option(host_args, "--host") or "unknown"
+    operation_module = bool(turn_host_arg_option(host_args, "--dsh-operation-module"))
+    max_tokens = None
+    if host == MANAGED_HOST and operation_module:
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+        parser.add_argument("--dsh-max-tokens", type=int)
+        try:
+            options, _ = parser.parse_known_args(host_args)
+            max_tokens = options.dsh_max_tokens
+        except argparse.ArgumentError:
+            max_tokens = 0  # Report an invalid explicit limit through the budget owner.
     return managed_executor_binding(
         host,
         environ=environ,
@@ -379,7 +400,8 @@ def managed_executor_binding_from_host_args(
             else None
         ),
         codex_operation_tools="--codex-operation-tools" in host_args,
-        dsh_operation_module_configured=bool(turn_host_arg_option(host_args, "--dsh-operation-module")),
+        dsh_operation_module_configured=operation_module,
+        max_tokens=max_tokens,
         codex_sandbox=turn_host_arg_option(host_args, "--codex-sandbox") or "read-only",
     )
 
