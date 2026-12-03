@@ -117,6 +117,13 @@ export type SemanticUnitVerifierGateEvaluation = Readonly<{
   outcome: JsonObject | null;
 }>;
 
+export type SemanticUnitVerifierReplayValidation = Readonly<{
+  enabled: boolean;
+  valid: boolean;
+  fallback_reason: string | null;
+  outcome: JsonObject | null;
+}>;
+
 const scopeIdentityFields = [
   "goal_id", "todo_id", "parent_epoch_ref", "child_scope_ref",
   "candidate_sha", "acceptance_digest", "verifier_version",
@@ -652,7 +659,16 @@ export function evaluateSemanticUnitVerifierGate(
   } else if (overlap !== "low") {
     fallbackReason = "verifier_overlap_not_low";
   } else {
-    fallbackReason = "missing_verifier_evidence";
+    const requiredEvidence: readonly [string, VerifiedScopeEvidence["role"]][] = [
+      [receipt.oracle_evidence_ref, "oracle_evidence"],
+      [receipt.source_ref, "source"],
+      [receipt.summary_ref, "summary"],
+    ];
+    const hasScopeMismatch = requiredEvidence.some(([ref, role]) => {
+      const item = evidenceMap.get(ref);
+      return item !== undefined && (item.role !== role || !matchesScope(identity, item.identity));
+    });
+    fallbackReason = hasScopeMismatch ? "verifier_scope_mismatch" : "missing_verifier_evidence";
   }
 
   return {
@@ -668,5 +684,201 @@ export function evaluateSemanticUnitVerifierGate(
       receiptRef,
       falsificationRefs: receipt?.falsification_refs,
     }),
+  };
+}
+
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((item, idx) => item === b[idx]);
+}
+
+function hasExplicitVerifierGatePayload(rawGate: JsonObject | null): boolean {
+  if (rawGate === null) return false;
+  const rawReq = jsonObject(rawGate.request) ?? rawGate;
+  return (
+    rawGate.request !== undefined
+    || rawGate.receipt !== undefined
+    || rawGate.external_provider_result !== undefined
+    || rawGate.extension_run_receipt !== undefined
+    || rawGate.evidence !== undefined
+    || rawGate.evidence_records !== undefined
+    || rawGate.evidence_refs !== undefined
+    || rawReq.identity !== undefined
+    || rawReq.receipt_ref !== undefined
+    || rawReq.overlap !== undefined
+    || rawReq.open_obligations !== undefined
+  );
+}
+
+/**
+ * Single TS control-plane validator for reusing a cached or previously committed
+ * semantic-unit `FoldToReceipt` under an active `verifier_gate`.
+ *
+ * - `same_scope_replay` (Hook & settlement cache): always re-evaluates the current
+ *   `verifier_gate` through `evaluateSemanticUnitVerifierGate` and requires both
+ *   a passing current verdict AND exact identity/ref parity with the cached receipt.
+ *   Any R1 -> R2 acceptance digest drift, failed verdict under the same receipt ref,
+ *   or missing/mismatched evidence rejects replay so the caller fails closed to KeepRaw
+ *   (or recomputes R2 cleanly if R2 passed).
+ * - `next_turn_projection` (Turn 2 projection over Turn 1's committed fold): when
+ *   the next turn supplies explicit verifier payloads targeting the folded todo,
+ *   enforces the same full TS gate re-validation; when Turn 2 supplies bare
+ *   `{ enabled: true }` (or a different Todo's verifier_gate), verifies the committed
+ *   fold's `VerifiedScopeIdentity`, epoch, refs, and any current `acceptance_digest`.
+ */
+export function validateReplayedSemanticUnitVerifierGate(params: {
+  readonly cached_fold: unknown;
+  readonly verifier_gate: unknown;
+  readonly context: Readonly<{
+    todo_id: string;
+    context_epoch: string;
+    goal_id?: string | null;
+    has_open_obligations: boolean;
+  }>;
+  readonly mode?: "same_scope_replay" | "next_turn_projection";
+}): SemanticUnitVerifierReplayValidation {
+  const mode = params.mode ?? "same_scope_replay";
+  const rawGateObj = params.verifier_gate === true
+    ? ({ enabled: true } as JsonObject)
+    : jsonObject(params.verifier_gate);
+  if (rawGateObj === null || rawGateObj.enabled !== true) {
+    return {
+      enabled: false,
+      valid: true,
+      fallback_reason: null,
+      outcome: null,
+    };
+  }
+
+  const cachedFoldObj = jsonObject(params.cached_fold);
+  const cachedVg = jsonObject(cachedFoldObj?.verifier_gate);
+  const cachedIdentity = cachedVg !== null ? normalizeVerifiedScopeIdentity(cachedVg.identity) : null;
+
+  const rawReq = jsonObject(rawGateObj.request) ?? rawGateObj;
+  const reqIdentityObj = jsonObject(rawReq.identity);
+  const reqTodoId =
+    reqIdentityObj !== null && hasReference(reqIdentityObj.todo_id)
+      ? reqIdentityObj.todo_id.trim()
+      : null;
+  const reqAcceptanceDigest =
+    reqIdentityObj !== null && hasReference(reqIdentityObj.acceptance_digest)
+      ? reqIdentityObj.acceptance_digest.trim()
+      : (hasReference(rawReq.acceptance_digest) ? rawReq.acceptance_digest.trim() : null);
+
+  const shouldRunFullGate =
+    mode === "same_scope_replay"
+    || (
+      hasExplicitVerifierGatePayload(rawGateObj)
+      && (reqTodoId === null || reqTodoId === params.context.todo_id)
+    );
+
+  if (shouldRunFullGate) {
+    const currentEval = evaluateSemanticUnitVerifierGate(params.verifier_gate, params.context);
+    if (!currentEval.passed || currentEval.outcome === null || currentEval.outcome.action !== "FoldToReceipt") {
+      return {
+        enabled: true,
+        valid: false,
+        fallback_reason: currentEval.fallback_reason ?? "verifier_gate_keep_raw",
+        outcome: currentEval.outcome,
+      };
+    }
+    if (cachedVg === null || cachedVg.action !== "FoldToReceipt" || cachedVg.verdict !== "passed") {
+      return {
+        enabled: true,
+        valid: false,
+        fallback_reason: "missing_verifier_receipt",
+        outcome: currentEval.outcome,
+      };
+    }
+    const currentIdentity = normalizeVerifiedScopeIdentity(currentEval.outcome.identity);
+    if (
+      cachedIdentity === null
+      || currentIdentity === null
+      || !matchesScope(currentIdentity, cachedIdentity)
+      || cachedVg.receipt_ref !== currentEval.outcome.receipt_ref
+      || cachedVg.source_ref !== currentEval.outcome.source_ref
+      || cachedVg.summary_ref !== currentEval.outcome.summary_ref
+      || !sameStringList(
+        cleanPublicRefs(cachedVg.falsification_refs),
+        cleanPublicRefs(currentEval.outcome.falsification_refs),
+      )
+    ) {
+      return {
+        enabled: true,
+        valid: false,
+        fallback_reason: "verifier_scope_mismatch",
+        outcome: currentEval.outcome,
+      };
+    }
+    return {
+      enabled: true,
+      valid: true,
+      fallback_reason: null,
+      outcome: currentEval.outcome,
+    };
+  }
+
+  // `next_turn_projection` with bare `{ enabled: true }` or a downstream Todo's verifier_gate:
+  // validate the committed fold's verified identity, refs, epoch, open obligations, and any current acceptance_digest.
+  if (cachedVg === null || cachedVg.action !== "FoldToReceipt" || cachedVg.verdict !== "passed") {
+    return {
+      enabled: true,
+      valid: false,
+      fallback_reason: "missing_verifier_receipt",
+      outcome: cachedVg,
+    };
+  }
+  if (
+    cachedIdentity === null
+    || cachedIdentity.todo_id !== params.context.todo_id
+    || (hasReference(params.context.goal_id) && cachedIdentity.goal_id !== params.context.goal_id.trim())
+  ) {
+    return {
+      enabled: true,
+      valid: false,
+      fallback_reason: "verifier_scope_mismatch",
+      outcome: cachedVg,
+    };
+  }
+  if (cachedIdentity.parent_epoch_ref !== params.context.context_epoch) {
+    return {
+      enabled: true,
+      valid: false,
+      fallback_reason: "verifier_epoch_mismatch",
+      outcome: cachedVg,
+    };
+  }
+  if (
+    !hasReference(cachedVg.receipt_ref)
+    || !hasReference(cachedVg.source_ref)
+    || !hasReference(cachedVg.summary_ref)
+  ) {
+    return {
+      enabled: true,
+      valid: false,
+      fallback_reason: "missing_verifier_evidence",
+      outcome: cachedVg,
+    };
+  }
+  if (reqAcceptanceDigest !== null && reqAcceptanceDigest !== cachedIdentity.acceptance_digest) {
+    return {
+      enabled: true,
+      valid: false,
+      fallback_reason: "verifier_scope_mismatch",
+      outcome: cachedVg,
+    };
+  }
+  if (params.context.has_open_obligations) {
+    return {
+      enabled: true,
+      valid: false,
+      fallback_reason: "verifier_open_obligations",
+      outcome: cachedVg,
+    };
+  }
+  return {
+    enabled: true,
+    valid: true,
+    fallback_reason: null,
+    outcome: cachedVg,
   };
 }

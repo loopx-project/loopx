@@ -24,6 +24,7 @@ import {
 import {
   evaluateSemanticUnitVerifierGate,
   normalizeExternalVerifierScopeReceipt,
+  validateReplayedSemanticUnitVerifierGate,
 } from "../turn_driver/verifier_hook_contract.ts";
 import { EffectiveAction, type QuotaEffectiveActionValue } from "./effective_action.generated.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
@@ -2003,6 +2004,26 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
       passed: evalResult.passed,
       fallback_reason: evalResult.fallback_reason,
       outcome: evalResult.outcome,
+    };
+  }
+  if (operation === "verifier_fold_replay_validate") {
+    const mode = request.mode === "next_turn_projection" ? "next_turn_projection" : "same_scope_replay";
+    const validation = validateReplayedSemanticUnitVerifierGate({
+      cached_fold: request.cached_fold,
+      verifier_gate: request.verifier_gate,
+      context: {
+        todo_id: typeof request.todo_id === "string" ? request.todo_id : "",
+        context_epoch: typeof request.context_epoch === "string" ? request.context_epoch : "",
+        goal_id: typeof request.goal_id === "string" ? request.goal_id : null,
+        has_open_obligations: request.has_open_obligations === true,
+      },
+      mode,
+    });
+    return {
+      enabled: validation.enabled,
+      valid: validation.valid,
+      fallback_reason: validation.fallback_reason,
+      outcome: validation.outcome,
     };
   }
   if (operation === "quiet_turn_evaluate") return evaluateQuietTurn(request);

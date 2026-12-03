@@ -1019,3 +1019,27 @@ def evaluate_semantic_unit_verifier_gate(
     if goal_id is not None:
         payload["goal_id"] = goal_id
     return _turn_envelope_result("verifier_fold_gate_evaluate", **payload)
+
+
+def validate_replayed_semantic_unit_verifier_gate(
+    *,
+    cached_fold: Mapping[str, Any],
+    verifier_gate: Mapping[str, Any] | bool | None,
+    todo_id: str,
+    context_epoch: str,
+    goal_id: str | None = None,
+    has_open_obligations: bool = False,
+    mode: str = "same_scope_replay",
+) -> dict[str, Any]:
+    """Validate a cached FoldToReceipt against the current verifier_gate via the single TS owner."""
+    payload: dict[str, Any] = {
+        "cached_fold": dict(cached_fold),
+        "verifier_gate": dict(verifier_gate) if isinstance(verifier_gate, Mapping) else verifier_gate,
+        "todo_id": todo_id,
+        "context_epoch": context_epoch,
+        "has_open_obligations": bool(has_open_obligations),
+        "mode": mode,
+    }
+    if goal_id is not None:
+        payload["goal_id"] = goal_id
+    return _turn_envelope_result("verifier_fold_replay_validate", **payload)

@@ -16,6 +16,8 @@ import {
 import {updateNativeContextLifecycle} from '../../loopx/control_plane/quota/native_context_lifecycle.ts';
 import {evaluateTurnEnvelope} from '../../loopx/control_plane/quota/turn_envelope.ts';
 import {summarizeTrajectoryCodexUsage} from '../../loopx/control_plane/capabilities/trajectory_codex_usage.ts';
+import {planNextTurnSemanticUnitFoldProjection} from '../../loopx/control_plane/turn_driver/semantic_unit_fold_settlement.ts';
+import {validateReplayedSemanticUnitVerifierGate} from '../../loopx/control_plane/turn_driver/verifier_hook_contract.ts';
 
 test('stage-then-swap prefetch is default-off with zero behavior drift', () => {
   for (const config of [undefined, null, false, {enabled: false, prefetch_command: ['cat', 'a.txt']}]) {
@@ -1048,4 +1050,317 @@ test('buildSemanticUnitFoldSwap verifier_gate closes ordinary completion_receipt
   assert.equal(directWithNullExternal.operator, 'FoldToReceipt');
   assert.equal(directWithNullExternal.status, 'committed');
   assert.equal((directWithNullExternal.verifier_gate as Record<string, unknown>).receipt_ref, evidenceRefs.receipt_ref);
+});
+
+test('buildSemanticUnitFoldSwap preserves exact default-off parity when verifier_gate is omitted or disabled', () => {
+  const prefixDigest = 'a'.repeat(64);
+  const anchor = recordSemanticUnitAnchor({
+    goal_id: 'goal_parity_1',
+    todo_id: 'todo_parity_1',
+    turn_instance_id: 'turn_parity_1',
+    anchor_step_index: 1,
+    anchor_surface_seq: 4,
+    prefix_digest: prefixDigest,
+    context_epoch: 'epoch-parity-1',
+  });
+  const baseInput = {
+    enabled: true,
+    anchor,
+    todo_id: 'todo_parity_1',
+    turn_instance_id: 'turn_parity_1',
+    context_epoch: 'epoch-parity-1',
+    prefix_digest: prefixDigest,
+    now_step_index: 6,
+    now_surface_seq: 12,
+    completion_receipt: {
+      todo_id: 'todo_parity_1',
+      completion_receipt_id: 'cqr_parity_1',
+      exit_code: 0,
+      sha256: 'b'.repeat(64),
+      failure_facts: [],
+      open_obligations: [],
+      source_ref: {path: 'runtime/turn-parity-1.json', sha256: 'e'.repeat(64)},
+    },
+    failure_facts: ['req-failure-1'],
+    open_obligations: ['req-obligation-1'],
+    baseline_tokens: 1800,
+    replacement_tokens: 220,
+    baseline_bytes: 7200,
+    min_net_savings_tokens: 64,
+    tokenizer_encoding: 'o200k_base',
+    tokenizer: {name: 'tiktoken', encoding: 'o200k_base'},
+  };
+
+  const omitted = buildSemanticUnitFoldSwap(baseInput);
+  const explicitFalseObj = buildSemanticUnitFoldSwap({...baseInput, verifier_gate: {enabled: false}});
+  const explicitFalseBool = buildSemanticUnitFoldSwap({...baseInput, verifier_gate: false});
+
+  assert.equal(omitted.operator, 'FoldToReceipt');
+  assert.equal(omitted.verifier_gate, undefined);
+  assert.equal((omitted.receipt_mu as Record<string, unknown>).verifier_gate, undefined);
+  assert.equal(String(omitted.replacement_text).includes('verifier_receipt_ref:'), false);
+  assert.deepEqual(explicitFalseObj, omitted);
+  assert.deepEqual(explicitFalseBool, omitted);
+  assert.equal(explicitFalseObj.replacement_text, omitted.replacement_text);
+  assert.equal(explicitFalseObj.receipt_sha256, omitted.receipt_sha256);
+  assert.deepEqual(explicitFalseObj.preserved_failure_facts, omitted.preserved_failure_facts);
+  assert.deepEqual(explicitFalseObj.preserved_open_obligations, omitted.preserved_open_obligations);
+});
+
+test('buildSemanticUnitFoldSwap rejects missing, unreadable, and mismatched-scope verifier evidence and R1->R2 replay drift', () => {
+  const prefixDigest = 'a'.repeat(64);
+  const candidateSha = 'sha256:' + 'c'.repeat(64);
+  const r1Digest = '1'.repeat(64);
+  const r2Digest = '2'.repeat(64);
+  const anchor = recordSemanticUnitAnchor({
+    goal_id: 'goal_neg_1',
+    todo_id: 'todo_neg_1',
+    turn_instance_id: 'turn_neg_1',
+    anchor_step_index: 2,
+    anchor_surface_seq: 6,
+    prefix_digest: prefixDigest,
+    context_epoch: 'epoch-neg-1',
+  });
+  const sharedRefs = {
+    receipt_ref: 'verifier:shared:ref:1',
+    oracle_evidence_ref: 'verifier:shared:oracle:1',
+    source_ref: 'capture:shared:raw:1',
+    summary_ref: 'capture:shared:summary:r1',
+    counterexample_ref: 'verifier:shared:ce:r2',
+  };
+  const r1Identity = {
+    goal_id: 'goal_neg_1',
+    todo_id: 'todo_neg_1',
+    parent_epoch_ref: 'epoch-neg-1',
+    child_scope_ref: 'scope:neg:1',
+    candidate_sha: candidateSha,
+    acceptance_digest: r1Digest,
+    verifier_version: 'verifier:v1',
+  };
+  const r2Identity = {...r1Identity, acceptance_digest: r2Digest};
+  const baseSwap = {
+    enabled: true,
+    goal_id: 'goal_neg_1',
+    anchor,
+    todo_id: 'todo_neg_1',
+    turn_instance_id: 'turn_neg_1',
+    context_epoch: 'epoch-neg-1',
+    prefix_digest: prefixDigest,
+    now_step_index: 9,
+    now_surface_seq: 18,
+    completion_receipt: {
+      todo_id: 'todo_neg_1',
+      completion_receipt_id: 'cqr_neg_1',
+      exit_code: 0,
+      sha256: 'b'.repeat(64),
+      failure_facts: [],
+      open_obligations: [],
+      source_ref: {path: 'runtime/turn-neg-1.json', sha256: 'e'.repeat(64)},
+    },
+    baseline_tokens: 2000,
+    replacement_tokens: 240,
+    baseline_bytes: 8000,
+    min_net_savings_tokens: 64,
+    tokenizer_encoding: 'o200k_base',
+    tokenizer: {name: 'tiktoken', encoding: 'o200k_base'},
+  };
+
+  const r1PassedGate = {
+    enabled: true,
+    identity: r1Identity,
+    receipt_ref: sharedRefs.receipt_ref,
+    overlap: 'low',
+    open_obligations: false,
+    receipt: {
+      identity: r1Identity,
+      oracle_evidence_ref: sharedRefs.oracle_evidence_ref,
+      source_ref: sharedRefs.source_ref,
+      falsification_refs: [],
+      verdict: 'passed',
+      summary_ref: sharedRefs.summary_ref,
+    },
+    evidence_records: [
+      {ref: sharedRefs.oracle_evidence_ref, role: 'oracle_evidence', identity: r1Identity},
+      {ref: sharedRefs.source_ref, role: 'source', identity: r1Identity},
+      {ref: sharedRefs.summary_ref, role: 'summary', identity: r1Identity},
+    ],
+  };
+
+  // 1. Missing required evidence fails closed.
+  const missingEvidence = buildSemanticUnitFoldSwap({
+    ...baseSwap,
+    verifier_gate: {
+      ...r1PassedGate,
+      evidence_records: [
+        {ref: sharedRefs.oracle_evidence_ref, role: 'oracle_evidence', identity: r1Identity},
+        {ref: sharedRefs.source_ref, role: 'source', identity: r1Identity},
+      ],
+    },
+  });
+  assert.equal(missingEvidence.operator, 'KeepRaw');
+  assert.equal(missingEvidence.fallback_reason, 'missing_verifier_evidence');
+
+  // 2. Unreadable / malformed evidence fails closed.
+  const unreadableEvidence = buildSemanticUnitFoldSwap({
+    ...baseSwap,
+    verifier_gate: {
+      ...r1PassedGate,
+      evidence_records: [
+        {ref: sharedRefs.oracle_evidence_ref, role: 'oracle_evidence', identity: r1Identity},
+        {ref: sharedRefs.source_ref, role: 'source', identity: r1Identity},
+        {ref: sharedRefs.summary_ref, role: 'summary', identity: null},
+      ],
+    },
+  });
+  assert.equal(unreadableEvidence.operator, 'KeepRaw');
+  assert.equal(unreadableEvidence.fallback_reason, 'missing_verifier_evidence');
+
+  // 3. Mismatched-scope evidence (summary bound to R2 while receipt is R1) fails closed with verifier_scope_mismatch.
+  const mismatchedEvidence = buildSemanticUnitFoldSwap({
+    ...baseSwap,
+    verifier_gate: {
+      ...r1PassedGate,
+      evidence_records: [
+        {ref: sharedRefs.oracle_evidence_ref, role: 'oracle_evidence', identity: r1Identity},
+        {ref: sharedRefs.source_ref, role: 'source', identity: r1Identity},
+        {ref: sharedRefs.summary_ref, role: 'summary', identity: r2Identity},
+      ],
+    },
+  });
+  assert.equal(mismatchedEvidence.operator, 'KeepRaw');
+  assert.equal(mismatchedEvidence.fallback_reason, 'verifier_scope_mismatch');
+
+  // 4. Failed verdict with mismatched-scope counterexample evidence still fails closed and omits unverified counterexample_ref.
+  const failedMismatchedCe = buildSemanticUnitFoldSwap({
+    ...baseSwap,
+    verifier_gate: {
+      enabled: true,
+      identity: r2Identity,
+      receipt_ref: sharedRefs.receipt_ref,
+      overlap: 'low',
+      open_obligations: false,
+      receipt: {
+        identity: r2Identity,
+        oracle_evidence_ref: sharedRefs.oracle_evidence_ref,
+        source_ref: sharedRefs.source_ref,
+        falsification_refs: ['check:allocation'],
+        verdict: 'failed',
+        counterexample_ref: sharedRefs.counterexample_ref,
+      },
+      evidence_records: [
+        {ref: sharedRefs.oracle_evidence_ref, role: 'oracle_evidence', identity: r2Identity},
+        {ref: sharedRefs.source_ref, role: 'source', identity: r2Identity},
+        {ref: sharedRefs.counterexample_ref, role: 'counterexample', identity: r1Identity},
+      ],
+    },
+  });
+  assert.equal(failedMismatchedCe.operator, 'KeepRaw');
+  assert.equal(failedMismatchedCe.fallback_reason, 'verifier_verdict_failed');
+  assert.equal((failedMismatchedCe.verifier_gate as Record<string, unknown>).counterexample_ref, null);
+
+  // 5. Same-ref replay validation: identical R1 replays cleanly; R2 failed or R2 passed drift invalidates R1 cache.
+  const committedR1 = buildSemanticUnitFoldSwap({...baseSwap, verifier_gate: r1PassedGate});
+  assert.equal(committedR1.operator, 'FoldToReceipt');
+
+  const sameR1Replay = validateReplayedSemanticUnitVerifierGate({
+    cached_fold: committedR1,
+    verifier_gate: r1PassedGate,
+    context: {todo_id: 'todo_neg_1', context_epoch: 'epoch-neg-1', goal_id: 'goal_neg_1', has_open_obligations: false},
+    mode: 'same_scope_replay',
+  });
+  assert.equal(sameR1Replay.valid, true);
+
+  const r2FailedGate = {
+    enabled: true,
+    identity: r2Identity,
+    receipt_ref: sharedRefs.receipt_ref,
+    overlap: 'low',
+    open_obligations: false,
+    receipt: {
+      identity: r2Identity,
+      oracle_evidence_ref: sharedRefs.oracle_evidence_ref,
+      source_ref: sharedRefs.source_ref,
+      falsification_refs: ['check:r2'],
+      verdict: 'failed',
+      counterexample_ref: sharedRefs.counterexample_ref,
+    },
+    evidence_records: [
+      {ref: sharedRefs.oracle_evidence_ref, role: 'oracle_evidence', identity: r2Identity},
+      {ref: sharedRefs.source_ref, role: 'source', identity: r2Identity},
+      {ref: sharedRefs.counterexample_ref, role: 'counterexample', identity: r2Identity},
+    ],
+  };
+  const r2FailedReplay = validateReplayedSemanticUnitVerifierGate({
+    cached_fold: committedR1,
+    verifier_gate: r2FailedGate,
+    context: {todo_id: 'todo_neg_1', context_epoch: 'epoch-neg-1', goal_id: 'goal_neg_1', has_open_obligations: false},
+    mode: 'same_scope_replay',
+  });
+  assert.equal(r2FailedReplay.valid, false);
+  assert.equal(r2FailedReplay.fallback_reason, 'verifier_verdict_failed');
+  assert.equal((r2FailedReplay.outcome as Record<string, unknown>).counterexample_ref, sharedRefs.counterexample_ref);
+
+  const r2PassedGate = {
+    enabled: true,
+    identity: r2Identity,
+    receipt_ref: sharedRefs.receipt_ref,
+    overlap: 'low',
+    open_obligations: false,
+    receipt: {
+      identity: r2Identity,
+      oracle_evidence_ref: sharedRefs.oracle_evidence_ref,
+      source_ref: sharedRefs.source_ref,
+      falsification_refs: [],
+      verdict: 'passed',
+      summary_ref: 'capture:shared:summary:r2',
+    },
+    evidence_records: [
+      {ref: sharedRefs.oracle_evidence_ref, role: 'oracle_evidence', identity: r2Identity},
+      {ref: sharedRefs.source_ref, role: 'source', identity: r2Identity},
+      {ref: 'capture:shared:summary:r2', role: 'summary', identity: r2Identity},
+    ],
+  };
+  const r2PassedReplay = validateReplayedSemanticUnitVerifierGate({
+    cached_fold: committedR1,
+    verifier_gate: r2PassedGate,
+    context: {todo_id: 'todo_neg_1', context_epoch: 'epoch-neg-1', goal_id: 'goal_neg_1', has_open_obligations: false},
+    mode: 'same_scope_replay',
+  });
+  assert.equal(r2PassedReplay.valid, false);
+  assert.equal(r2PassedReplay.fallback_reason, 'verifier_scope_mismatch');
+
+  // 6. Next-turn projection rejects R2 failed (same ref) AND downstream acceptance_digest drift R1 -> R2.
+  const projReq = {parent_prefix: {policy: 'keep'}, exploratory_context: []};
+  const projR2Failed = planNextTurnSemanticUnitFoldProjection({
+    request: projReq,
+    latest_fold: committedR1,
+    fold_cfg: {enabled: true, verifier_gate: r2FailedGate},
+    goal_id: 'goal_neg_1',
+    agent_id: 'agent-1',
+    context_epoch: 'epoch-neg-1',
+    host_id: 'dsh',
+    surface_op: 'replace',
+  });
+  assert.equal(projR2Failed.decision, 'keep_raw');
+  assert.equal((projR2Failed.fold_payload as Record<string, unknown>).fallback_reason, 'verifier_verdict_failed');
+
+  const projDownstreamR2 = planNextTurnSemanticUnitFoldProjection({
+    request: projReq,
+    latest_fold: committedR1,
+    fold_cfg: {
+      enabled: true,
+      todo_id: 'todo_neg_2',
+      verifier_gate: {
+        enabled: true,
+        identity: {...r2Identity, todo_id: 'todo_neg_2'},
+      },
+    },
+    goal_id: 'goal_neg_1',
+    agent_id: 'agent-1',
+    context_epoch: 'epoch-neg-1',
+    host_id: 'dsh',
+    surface_op: 'replace',
+  });
+  assert.equal(projDownstreamR2.decision, 'keep_raw');
+  assert.equal((projDownstreamR2.fold_payload as Record<string, unknown>).fallback_reason, 'verifier_scope_mismatch');
 });
