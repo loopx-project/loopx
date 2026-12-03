@@ -43,6 +43,7 @@ from ...presentation.public_safety import scan_public_boundary_text
 from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_request_scope, effect_runtime_result
 
 from ...control_plane.collaboration.inbox import (
+    _read_file,
     _read_peer_return_route,
     _request_lock,
     iter_result_paths,
@@ -278,11 +279,11 @@ def _chat_return_files(root, route, path, reply, message, store, registry):
         return []
     with (collaboration_goal_scope(registry, goal_id=route["goal_id"], agents=(),
             caller_goal_ref=route.get("goal_ref")) if route.get("goal_ref") else nullcontext(None)) as scope:
-        row = _entry(root, route["goal_id"], route["agent_id"], route["request_id"], scope=scope)
+        row = _entry(root, route["goal_id"], route["agent_id"], route["request_id"], scope=scope, include_peer=False)
         if any(row.get(key) != route.get(key) for key in ("request_id", "goal_id", "agent_id", "source_id", "goal_ref")):
             return []
         from ...control_plane.collaboration.inbox import inspect_result_identity
-        inspected = inspect_result_identity(reply, row, path)
+        inspected = inspect_result_identity(reply, row, path, include_peer=False)
         if inspected is None:
             return []
         attachments = inspected["value"].get("attachments") or []
@@ -387,7 +388,7 @@ def project_chat_return_deliveries(root, session_id, messages, *, source_store=N
     for path in candidate_paths():
         try:
             route = _read(path)
-            if (route.get("session_id") != session_id
+            if (route.get("kind") == "peer" or route.get("session_id") != session_id
                     or (source_store is not None and not is_source_chat_host(root, route, source_store))):
                 continue
             request_id = str(route.get("request_id") or "")
@@ -409,6 +410,7 @@ def project_chat_return_deliveries(root, session_id, messages, *, source_store=N
                 root, route,
                 include_result_key=lambda key: "handoff." + _hash([request_id, key]) in pending_message_ids,
                 observe_result=observe_result,
+                include_peer=False,
             ):
                 message_id = "handoff." + _hash([request_id, item.get("result_key", item["phase"])])
                 if message_id not in pending_message_ids:
@@ -639,7 +641,10 @@ def _return_source(host, path, frozen_route, original_grant=None):
     root, registry, store, exact = (host[key] for key in ("root", "registry", "store", "exact"))
     with ExitStack() as guards:
         try:
-            reply = _read(path)
+            if frozen_route.get("kind") == "peer":
+                raise ValueError("peer return cannot be admitted by the conversation pump")
+            # Original conversation results and their source entries belong to File.
+            reply = _read_file(path)
             scope = guards.enter_context(collaboration_goal_scope(
                 registry, goal_id=reply["goal_id"],
                 agents=(reply["agent_id"],) if exact else (),
@@ -647,7 +652,7 @@ def _return_source(host, path, frozen_route, original_grant=None):
             ))
             if exact:
                 guards.enter_context(_request_lock(root, reply["request_id"], scope, path.with_suffix(".lock")))
-            row = _entry(root, reply["goal_id"], reply["agent_id"], reply["request_id"], scope=scope)
+            row = _entry(root, reply["goal_id"], reply["agent_id"], reply["request_id"], scope=scope, include_peer=False)
             route = _route(root, row, scope=scope)
             if route != frozen_route:
                 raise ValueError("context return route changed during admission")
@@ -1014,7 +1019,7 @@ def recover_source_chat_provenance(root, registry, store, *, cancelled=lambda: F
                 registry, goal_id=route["goal_id"], agents=(route["agent_id"],),
                 caller_goal_ref=route.get("goal_ref"), require_active=True,
             ) as scope:
-                row = _entry(root, scope.goal_id, route["agent_id"], route["request_id"], scope=scope)
+                row = _entry(root, scope.goal_id, route["agent_id"], route["request_id"], scope=scope, include_peer=False)
                 if any(route.get(key) != row.get(key) for key in
                        ("request_id", "goal_id", "agent_id", "source_id", "goal_ref")):
                     continue
