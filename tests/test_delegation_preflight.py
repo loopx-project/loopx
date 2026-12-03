@@ -51,7 +51,7 @@ def test_turn_decision_preserves_goal_instance_and_host_workspace_facts(
         args, registry_path=tmp_path / "registry.json",
         runtime_root=tmp_path / "runtime", status_payload={},
         scheduler_execution_context={}, operator_inbox_urgency_projector=lambda **_: {},
-        goal_ref=goal_ref,
+        goal_ref=goal_ref, turn_instance_id="fixture-turn",
     )
     assert decide(requested_action_todo_id="todo_fixture0001") == {"read_only": True}
     assert len(observed) == 1
@@ -548,7 +548,7 @@ def test_real_cli_preflight_preserves_unknown_runtime_and_state(service):
     assert not list((root / "runtime" / "goals").glob("*/turns/*.json"))
 
 
-def test_real_cli_dsh_preflight_preserves_interpreter_probe_without_launch(service):
+def test_real_cli_ordinary_dsh_preflight_defers_oar_runtime_check_without_launch(service):
     root, runner = service
     config = json.loads(runner.config.read_text())
     config["bindings"][0]["host_args"] = ["--host", "dsh"]
@@ -557,15 +557,8 @@ def test_real_cli_dsh_preflight_preserves_interpreter_probe_without_launch(servi
     status, result = cli(runner, "inspect", "--binding-id", "analysis")
     assert status == 0, result
     executor = result["executor"]
-    probe = executor["runtime_probe"]
-    assert probe["schema_version"] == "managed_runtime_probe_v0"
-    assert probe["scope"] == "probing_interpreter"
-    assert probe["module"] == "deepseek_harness"
-    assert isinstance(probe["available"], bool)
-    if not probe["available"]:
-        assert executor["available"] is False
-        assert executor["reason"] == "dsh_runtime_unavailable"
-        assert executor["unavailable_remediation"] == ["configure_dsh_runtime", "select_individual_host"]
+    assert executor["runtime_probe"] is None
+    assert executor["reason"] in (None, "operator_credential_unconfigured")
     assert "credential_env" not in executor and "endpoint_env" not in executor
     assert not any(result["effects"].values())
     assert runner.registry.read_bytes() == before
@@ -914,7 +907,7 @@ def test_selected_dsh_profile_is_not_replaced_by_the_default(service):
     assert result["executor"]["host"] == "dsh"
     assert "synthetic-model" in result["executor"]["profile"]
     assert "high" in result["executor"]["profile"]
-    assert result["state"] in {"launchable", "runtime_unavailable"}
+    assert result["state"] in {"runtime_unverified", "runtime_unavailable"}
     assert not any(result["effects"].values())
     assert not (root / "host-started").exists()
 

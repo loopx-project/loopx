@@ -234,6 +234,25 @@ def test_dsh_turn_host_adapter_runs_real_oar_session_end_to_end(tmp_path: Path) 
         client.close_transport()
 
 
+@pytest.mark.parametrize("resume", [False, True])
+def test_dsh_open_reports_missing_executable_before_session_restore(tmp_path: Path, resume: bool):
+    client = _scripted_client(tmp_path)
+    try:
+        with pytest.raises(host_failure.BuiltInHostError) as caught:
+            turn_host_adapter.run_dsh_turn(
+                prompt="unused", session_id="fixture", workspace=tmp_path,
+                session_root=tmp_path / "sessions", provider="deepseek-official",
+                model="deepseek-reasoner", reasoning_effort="high", max_tokens=2048,
+                cordis=None, runtime_bin=str(tmp_path / "missing-dsh"),
+                request_timeout_seconds=5, resume_existing=resume, oar_client=client,
+            )
+        assert caught.value.reason == "oar_runtime_unavailable"
+        assert caught.value.failure_kind == "contract_rejected"
+    finally:
+        client.shutdown()
+        client.close_transport()
+
+
 def test_oar_failure_mapping_surfaces_into_dsh_host_failure_map() -> None:
     auth_err = OarHostError("oar_auth", "expired token", failure_kind="auth_failed")
     assert classify_dsh_failure(auth_err) == "auth_failed"

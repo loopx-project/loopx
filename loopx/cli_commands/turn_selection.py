@@ -100,6 +100,7 @@ def managed_executor_cli_binding(
         # to export: the readback above the launch and the launch itself
         # have to name the same credential.
         environ=environ,
+        ordinary_dsh_uses_oar=True,
         dsh_runner_configured=bool(getattr(args, "dsh_runner", None)),
         provider=(
             getattr(args, "dsh_provider", None)

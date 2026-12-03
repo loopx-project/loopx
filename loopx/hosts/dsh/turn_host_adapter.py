@@ -268,6 +268,8 @@ def run_dsh_turn(
     try:
         opened = client.open_session(open_params)
     except OarHostError as exc:
+        if exc.code == "oar_runtime_unavailable":
+            raise BuiltInHostError(exc.code, failure_kind="contract_rejected") from exc
         if resume_existing:
             raise BuiltInHostError(
                 "dsh_session_restore_failed", failure_kind="contract_rejected",
