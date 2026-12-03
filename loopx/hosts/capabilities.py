@@ -689,6 +689,16 @@ def get_builtin_host_capabilities(host_id: str) -> HostHarnessCapabilities | Non
     return _resolve_loaded_builtin_descriptor(host_id, importlib.import_module(module))
 
 
+def builtin_captured_file_host(surface: str) -> str | None:
+    """Resolve a scheduler surface to its installed file-continuity adapter."""
+    host = get_builtin_host_capabilities(_RUNTIME_HOST_ALIASES.get(surface, surface))
+    if host is not None and all(host.supports(flag) for flag in (
+        "local_file_pointer_read", "session_identity_binding", "delta_captured_file",
+    )):
+        return host.host_id
+    return None
+
+
 def host_supports_capability(
     host_id: str,
     capability: HostHarnessCapabilityFlag | str,

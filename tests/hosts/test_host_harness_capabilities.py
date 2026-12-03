@@ -296,6 +296,10 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
 def test_runtime_aliases_keep_file_and_hook_continuity_independent() -> None:
     antigravity = get_host_capabilities("antigravity_app")
     assert antigravity is not None and antigravity.host_id == "antigravity-app"
+    assert antigravity.supports("local_file_pointer_read")
+    assert antigravity.supports("delta_captured_file")
+    assert not antigravity.supports("delta_lifecycle_hook")
+    assert not host_supports_capability("agy", "delta_captured_file")
     trae = get_host_capabilities("trae_app")
     assert trae is not None and trae.host_id == "trae-app"
     assert get_host_capabilities("claude-code") == get_host_capabilities("claude")
