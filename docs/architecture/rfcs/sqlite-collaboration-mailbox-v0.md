@@ -35,6 +35,10 @@ The first implementation retains file-backed authorization routes, adoption deci
 
 The immutable SQLite request now carries the original sender and recipient fields used to reconstruct its local return route. The request and its route become readable in the same commit. New local peer requests need no separate route file. File-backed requests and external destinations keep their route records. Cold reverse export reconstructs the matching legacy route from the immutable request and rejects conflicting route files in the snapshot. Adoption and Turn read receipts continue through their existing owners.
 
+When the stored request identifies a local peer, the report entry point requires a local peer route before writing a result. A legacy route with a different route kind, channel or conversation recipient is a conflict. Restore the original route before retrying the same result.
+
+A process-kill rehearsal used the ordinary CLI with a local rollback-journal database. On the mainline comparison, interrupting a request before commit left one route file. The candidate left zero. After a kill immediately following commit, the receiver reported a result before the compatibility entry had been materialized. Retrying publication and reporting preserved the same request and one result. An installed composition with v3 receipts also verified rollback before the consumption commit and replay of the original receipt after it.
+
 ## Proposed transaction boundaries
 
 Keep a dedicated database in each local runtime's private manager-context directory, with foreign keys, WAL, FULL synchronization and the existing directory permissions. Place a storage adapter alongside the TypeScript collaboration owner. Python peers and roundtrip callers use the same transaction entry point. Reuse the identity checks, planners, public states, cursor formats and command contracts. File, SQLite and PostgreSQL Goal backends supply the existing scope and authority. This design covers a single-host runtime.

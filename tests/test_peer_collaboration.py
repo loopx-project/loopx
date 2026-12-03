@@ -529,6 +529,35 @@ def test_peer_request_rollback_leaves_no_route_or_receiver_entry(scenario, monke
     assert [item["request_id"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == [rid]
 
 
+@pytest.mark.parametrize("changed_fields", [
+    {"kind": "unknown"},
+    {"channel_id": "unknown"},
+    {"recipient": None},
+])
+def test_peer_report_rejects_incompatible_legacy_route(scenario, changed_fields):
+    from loopx.control_plane.collaboration import peer_mailbox
+
+    root, registry, brief, *_ = scenario
+    published = request(root, registry, "delivery", "builder", "reviewer", "route-shape", brief)
+    rid = published["request_id"]
+    cli(root, registry, "reviewer", "acknowledge", "--request-id", rid,
+        "--decision", "adopt", "--reason", "Review the request")
+    owner = _root(root)
+    path = owner / "roundtrips" / (rid + ".json")
+    canonical = peer_mailbox.return_route(path)
+    assert canonical is not None
+    path.write_text(json.dumps({**canonical, **changed_fields}))
+    failed = cli(root, registry, "reviewer", "report", "--request-id", rid,
+        "--reply-text", "Review complete", ok=False)
+    assert "peer return route identity conflict" in failed["error"]
+    assert peer_mailbox.result_keys(owner / "replies" / rid) == []
+
+    path.unlink()
+    result = cli(root, registry, "reviewer", "report", "--request-id", rid, "--reply-text", "Review complete")
+    assert result["status"] == "queued_for_requester"
+    assert [item["request_id"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == [rid]
+
+
 def test_operation_replay_conflicts_and_independent_requests(scenario):
     root, registry, brief, _, _, _, parent = scenario
 

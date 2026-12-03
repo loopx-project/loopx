@@ -133,7 +133,7 @@ def register(root, row, session, turn, *, scope=None, source_store=None):
 def _route(root, row, *, scope=None):
     path = _root(root) / "roundtrips" / (row["request_id"] + ".json")
     try:
-        value = (_read_peer_return_route(path) if row.get("source_kind") == "peer" and "recipient" not in row
+        value = (_read_peer_return_route(path, require_local=True) if row.get("source_kind") == "peer" and "recipient" not in row
                  else _read(path))
     except FileNotFoundError:
         if scope is not None and scope.exact:

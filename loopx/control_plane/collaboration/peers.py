@@ -885,7 +885,7 @@ def return_result(
     row = _entry(root, goal_id, agent_id, request_id, scope=scope)
     if row.get("source_kind") != "peer":
         raise ValueError("peer result requires a peer return route")
-    route = _read_peer_return_route(_root(root) / "roundtrips" / (request_id + ".json"))
+    route = _read_peer_return_route(_root(root) / "roundtrips" / (request_id + ".json"), require_local=True)
     if route.get("kind") != "peer" or any(
         route.get(k) != row.get(k)
         for k in (

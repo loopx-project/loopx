@@ -123,7 +123,7 @@ def _read_file(path: Path) -> dict:
     return value
 
 
-def _read_peer_return_route(path: Path) -> dict:
+def _read_peer_return_route(path: Path, *, require_local: bool = False) -> dict:
     """Resolve the route for a peer action, including older File peers."""
     try:
         prior = _read_file(path)
@@ -132,7 +132,10 @@ def _read_peer_return_route(path: Path) -> dict:
         if stored is None:
             raise
         return stored
-    if prior.get("kind") == "peer" and "recipient" not in prior:
+    local_peer = prior.get("kind") == "peer" and "recipient" not in prior
+    if require_local and (not local_peer or prior.get("channel_id") != "peer"):
+        raise ValueError("peer return route identity conflict")
+    if local_peer:
         stored = peer_mailbox.return_route(path)
         if stored is not None and stored != prior:
             raise ValueError("peer return route identity conflict")
