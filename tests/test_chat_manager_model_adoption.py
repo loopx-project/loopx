@@ -1151,3 +1151,96 @@ def test_antigravity_primary_switch_probes_configured_model_and_clears_stale_arg
     assert fallback_probe is not None
     assert fallback_probe["allocation"]["executor_endpoint"] == "antigravity"
     assert endpoint_calls == [{"model_id": "gemini-4-carbon-high", "reasoning_effort": "high"}]
+
+
+def test_live_carbon_alias_session_reads_configured_effort_quota(conversation, monkeypatch):
+    """A live Carbon-medium session configured as the carbon alias must not be judged on Carbon-high."""
+    import sys
+    from datetime import datetime, timedelta, timezone
+    from types import ModuleType
+    from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
+    from loopx.capabilities.native_chat.antigravity_discovery import (
+        resolve_antigravity_model_placeholder,
+    )
+    from loopx.chat_manager import manager_session_quota_route
+
+    root, store, runtime, session, _starts = conversation
+    configure(
+        root,
+        model="carbon",
+        effort="medium",
+        endpoint="antigravity",
+        policy="flexible",
+        endpoint_models={
+            "antigravity": {"model": "carbon", "reasoning_effort": "medium"},
+            "codex": {"model": "gpt-6.2-sol", "reasoning_effort": "xhigh"},
+        },
+    )
+
+    parent = ModuleType("loopx_codex_provider_routing")
+    module = ModuleType("loopx_codex_provider_routing.native")
+    observed_calls: list[dict[str, object]] = []
+
+    class Accounts:
+        def __init__(self, path):
+            assert path == runtime.coordination_runtime_root
+
+        def model_transport(self, **_parameters):
+            return None
+
+        def steward_route(
+            self, *, codex_home, primary, pool, current, primary_capacity,
+            fallback_capacity=None, blocked_primary=None, model=None,
+        ):
+            observed_calls.append({"primary_capacity": primary_capacity})
+            if primary_capacity is None:
+                return {"endpoint": None, "blocked_primary": blocked_primary}
+            if primary_capacity.get("quota_exhausted"):
+                return {"endpoint": "codex", "blocked_primary": primary_capacity}
+            return {"endpoint": "antigravity", "blocked_primary": None}
+
+    module.NativeAccounts = Accounts
+    monkeypatch.setitem(sys.modules, parent.__name__, parent)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(runtime, "capabilities", lambda: [
+        {"agent_id": "codex", "available": True},
+        {"agent_id": "antigravity", "available": True},
+    ])
+
+    def fake_meta(*, cascade_id, model_id):
+        assert cascade_id == "active-carbon-medium"
+        canonical, _ = resolve_antigravity_model_placeholder(model_id)
+        exhausted = canonical != "gemini-4-carbon-medium"
+        return {
+            "model_id": canonical,
+            "account_ref": "a" * 64,
+            "remaining_fraction": 0.0 if exhausted else 0.81,
+            "reset_time": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+            "observed_at": 1767225500.0,
+            "quota_exhausted": exhausted,
+            "normal_completion": not exhausted,
+        }
+
+    monkeypatch.setattr(AntigravityAdapter, "metadata_review_capacity", staticmethod(fake_meta))
+    monkeypatch.setattr(
+        AntigravityAdapter,
+        "endpoint_model_capacity",
+        staticmethod(lambda **_: pytest.fail("the live cascade quota must decide this route")),
+    )
+
+    live = {
+        **store.load_session(session["session_id"]),
+        "agent_id": "antigravity",
+        "upstream_thread_id": "active-carbon-medium",
+        "agent_model_id": "gemini-4-carbon-medium",
+        "agent_reasoning_effort": "medium",
+        "manager_quota_block": None,
+    }
+    routed = manager_session_quota_route(runtime, live)
+    assert routed is not None
+    assert routed["allocation"]["executor_endpoint"] == "antigravity"
+    assert routed["allocation"]["model"] == "carbon"
+    assert routed["allocation"]["reasoning_effort"] == "medium"
+    assert routed["blocked_primary"] is None
+    assert observed_calls[-1]["primary_capacity"]["model_id"] == "gemini-4-carbon-medium"
+    assert observed_calls[-1]["primary_capacity"]["quota_exhausted"] is False
