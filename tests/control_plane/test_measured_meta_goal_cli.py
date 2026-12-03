@@ -405,6 +405,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     check_latest(guard, read["content"], ("current-retest", 104))
     assert "proxy_order_reversed" not in read["content"] and "next_probe_instruction" not in read
     prior = detail()["latest_verification"]
+    work("after-retest", {"evidence_refs": ["check:current-opening"]})
 
     cli("configure-goal", "--goal-id", g, "--execution-yardstick-enabled", "--execution-replan-after-turns", "6", "--execute")
     failed_build = prior["verification_result"]["candidate_ref"]
@@ -424,6 +425,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     assert cue["comparison_candidate_ref"] == leader and cue["rejected_candidate"] == excluded
     assert cue["next_probe_candidate"] == next_probe and "second-build" in read["next_probe_instruction"]
     check_native_probe(capture, "retain-leader", read["sha256"], read["next_probe_instruction"])
+    work("retain-leader", {"evidence_refs": ["check:eligible-opening"]})
 
     cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "1", "--execute")
     packet, view, _ = review("retained-leader-review")
