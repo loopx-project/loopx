@@ -390,7 +390,7 @@ def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_data
 
     from loopx.capabilities.manager_context.roundtrip import _route, register
     from loopx.control_plane.collaboration.peer_mailbox import DATABASE
-    from loopx.control_plane.collaboration.peers import request
+    from loopx.control_plane.collaboration.peers import read_inbox, request
 
     root, registry, store, create = flow
     config = json.loads(registry.read_text())
@@ -413,6 +413,7 @@ def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_data
     sid = session["session_id"]
     acknowledge(root, "research", "worker", rid, "adopt", "Review the original input", registry=registry)
     report(root, "research", "worker", rid, "conclusion", "Verified the original evidence", registry=registry)
+    unopened_session, unopened_turn, unopened = create()
 
     class InterruptedAfterAppend(BaseException):
         pass
@@ -465,6 +466,22 @@ def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_data
         assert {message["turn_id"] for message in returns} == {turn["turn_id"]}
         assert returns[1]["text"].startswith("Verified a correction after restart")
 
+        unopened_id = unopened["request_id"]
+        if exact:
+            # With a Chat action store, the CLI records the read in a second
+            # runtime call after checking the receiver's linked work.
+            _write(store.root / "actions" / "actions.json", {})
+        [offered] = read_inbox(root, registry, "research", "worker", request_id=unopened_id)["items"]
+        assert offered["request_id"] == unopened_id
+        assert acknowledge(root, "research", "worker", unopened_id, "adopt",
+                           "Assess the newly read evidence", registry=registry)["decision"] == "adopt"
+        report(root, "research", "worker", unopened_id, "conclusion", "Verified a second original request",
+               registry=registry)
+        assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 1
+        [second] = [message for message in reopened.messages(unopened_session["session_id"])
+                    if message.get("origin") == "manager_followup"]
+        assert second["turn_id"] == unopened_turn["turn_id"]
+
     if peer_database == "exclusive_writer":
         with closing(sqlite3.connect(database)) as writer:
             writer.execute("BEGIN EXCLUSIVE")
@@ -477,6 +494,7 @@ def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_data
         database.rename(offline)
         try:
             original_readback()
+            assert not database.exists()
             with pytest.raises(OSError, match="peer mailbox database is missing"):
                 report(root, "research", "reviewer", peer["request_id"], "conclusion", "Peer input verified",
                        registry=registry)
@@ -487,6 +505,9 @@ def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_data
             _write(peer_route, {**json.loads(saved), **{key: original[key]
                    for key in ("request_id", "source_id", "agent_id")}})
             try:
+                with pytest.raises(ValueError, match="context return route identity mismatch"):
+                    acknowledge(root, "research", "reviewer", peer["request_id"], "defer", "Cannot confirm ownership",
+                                registry=registry)
                 with pytest.raises(ValueError, match="peer return route identity conflict"):
                     report(root, "research", "reviewer", peer["request_id"], "conclusion", "Peer input verified",
                            registry=registry)

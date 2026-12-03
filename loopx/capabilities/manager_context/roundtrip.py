@@ -45,6 +45,7 @@ from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtim
 from ...control_plane.collaboration.inbox import (
     _read_file,
     _read_peer_return_route,
+    _registered_chat_route,
     _request_lock,
     iter_result_paths,
     DELIVERY_STATUSES as DELIVERY_STATUSES,
@@ -179,21 +180,6 @@ def _route(root, row, *, scope=None):
     ):
         raise ReturnResolutionBlocked("original_route_unavailable", "context return route identity mismatch")
     return value
-
-
-def _registered_chat_route(root, request_id):
-    if not isinstance(request_id, str) or not BARE_SHA256_PATTERN.fullmatch(request_id):
-        raise ValueError("invalid context request id")
-    try:
-        route = _read_file(_root(root) / "roundtrips" / (request_id + ".json"))
-    except FileNotFoundError:
-        return None
-    if route.get("kind") == "peer" or any(
-        not isinstance(route.get(key), str) or not route[key]
-        for key in ("session_id", "client_turn_id", "channel_id")
-    ):
-        return None
-    return route
 
 
 def report(

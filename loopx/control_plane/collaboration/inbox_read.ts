@@ -33,7 +33,8 @@ const ATTENTION_GUIDANCE = " Reconcile open_request_summaries together with item
   "For an incoming summary, use the unfiltered read command with --request-id for the full current brief before working on or returning it. " +
   "Use the existing scoped request status for sent requests and follow next_cursor to reach their summaries. " +
   "An unavailable_count above zero requires receipt recovery.";
-type InboxSource = Readonly<{root: string; goal: string; agent: string; scope: JsonObject; exact: boolean; recipient?: JsonObject}>;
+type InboxSource = Readonly<{root: string; goal: string; agent: string; scope: JsonObject; exact: boolean;
+  recipient?: JsonObject; originalChatRoute?: JsonObject}>;
 type ReturnDelivery = Readonly<{key: string; request: JsonObject; reply: JsonObject}>;
 type PeerReturnPage = Readonly<{scope: string; afterOperation: string; afterResult: string}>;
 
@@ -61,8 +62,9 @@ function requestId(value: unknown): string {
   return value;
 }
 function readRecord(path: string): JsonObject {
-  const stored = peerMessage(path);
-  if (stored) return stored;
+  return peerMessage(path) ?? readFileRecord(path);
+}
+function readFileRecord(path: string): JsonObject {
   const fd = openSync(toNamespacedPath(path), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
     const stat = fstatSync(fd);
@@ -121,11 +123,33 @@ function sourceRecord(row: JsonObject): JsonObject {
   return row;
 }
 function entry(source: InboxSource, id: string, agent = source.agent): JsonObject {
-  const row = readRecord(entryPath(source, id, agent));
+  const path = entryPath(source, id, agent);
+  if (!source.originalChatRoute) return scopedEntry(source, id, agent, readRecord(path));
+  const row = scopedEntry(source, id, agent, readFileRecord(path));
+  const route = readFileRecord(join(source.root, "roundtrips", id + ".json"));
+  if (!equal(route, source.originalChatRoute) || !matchesOriginalChatRoute(route, row)) {
+    fail("context return route changed during read");
+  }
+  return row;
+}
+function scopedEntry(source: InboxSource, id: string, agent: string, row: JsonObject): JsonObject {
   if (Object.entries({...identity(source, agent), request_id: id}).some(([key, value]) => !equal(row[key], value))) {
     fail("context receipt scope mismatch");
   }
   return sourceRecord(row);
+}
+function matchesOriginalChatRoute(route: JsonObject, row: JsonObject): boolean {
+  return (row.source_kind !== "peer" || Object.hasOwn(row, "recipient")) &&
+    ["request_id", "goal_id", "agent_id", "source_id", "goal_ref"].every(key => equal(row[key], route[key]));
+}
+function findOriginalChatRoute(source: InboxSource, id: string): JsonObject | undefined {
+  try {
+    const route = readFileRecord(join(source.root, "roundtrips", id + ".json"));
+    if (route.kind === "peer" || ![route.session_id, route.client_turn_id, route.channel_id]
+      .every(value => typeof value === "string" && value.length > 0)) return;
+    const row = scopedEntry(source, id, source.agent, readFileRecord(entryPath(source, id)));
+    if (matchesOriginalChatRoute(route, row)) return route;
+  } catch (error) { if (!recordFailure(error)) throw error; }
 }
 function pendingEntry(source: InboxSource, path: string): JsonObject {
   const id = basename(path, ".json"), row = readRecord(path);
@@ -684,10 +708,34 @@ export async function readCollaborationInbox(params: JsonObject): Promise<JsonOb
   const root = toNamespacedPath(join(runtime, ".local", "manager-context"));
   const recordsReads = params.operation === "record_read" || params.operation === "receiver_read"
     || params.operation === "returns" && params.mark_read === true;
+  // Exact File reads may complete during a peer-store outage. A mixed page or
+  // a peer projection still needs the SQLite owner to establish completeness.
+  const exactRead = (params.operation === "pending" || params.operation === "receiver_read") && params.request_id != null;
+  const exactReceipt = params.operation === "record_read" && Array.isArray(params.items) && params.items.length === 1
+    && Array.isArray(params.deliveries) && params.deliveries.length === 0
+    && (params.native_child_result_ids === undefined ||
+      Array.isArray(params.native_child_result_ids) && params.native_child_result_ids.length === 0);
+  if (params.include_context !== true && (exactRead || exactReceipt)) {
+    const source = inboxSource(root, params);
+    if (!source.recipient) {
+      const id = requestId(exactRead ? params.request_id : requireJsonObject((params.items as unknown[])[0], "supplied request").request_id);
+      const originalChatRoute = findOriginalChatRoute(source, id);
+      if (originalChatRoute) return readInbox(runtime, root, params, {...source, originalChatRoute});
+    }
+  }
   return withPeerMailbox(root, recordsReads, () => readInbox(runtime, root, params));
 }
 
-async function readInbox(runtime: string, root: string, params: JsonObject): Promise<JsonObject> {
+function inboxSource(root: string, params: JsonObject): InboxSource {
+  const scope = requireJsonObject(params.scope, "Goal scope");
+  const conversation = scope.profile_id === "original_conversation_v0";
+  if (scope.profile_id !== null && scope.profile_id !== "source_session_v1" && !conversation) fail("unsupported collaboration profile");
+  return {root, goal: conversation ? "" : requireNonEmptyString(params.goal_id, "Goal"),
+    agent: conversation ? "" : requireNonEmptyString(params.agent_id, "Agent"), scope, exact: conversation || scope.profile_id === "source_session_v1",
+    ...(conversation ? {recipient: normalizeOriginalConversationRecipient(scope.recipient)} : {})};
+}
+
+async function readInbox(runtime: string, root: string, params: JsonObject, fileSource?: InboxSource): Promise<JsonObject> {
   const operation = requireStringLiteral(params.operation, ["pending", "turn_context", "turn_start", "receiver_read",
     "record_read", "returns", "receipt_states"], "inbox read operation");
   if (operation === "receipt_states") {
@@ -716,13 +764,9 @@ async function readInbox(runtime: string, root: string, params: JsonObject): Pro
     });
     return {items, agenda_items: agendaItems, return_items: returnItems};
   }
-  const scope = requireJsonObject(params.scope, "Goal scope");
-  const conversation = scope.profile_id === "original_conversation_v0";
-  if (scope.profile_id !== null && scope.profile_id !== "source_session_v1" && !conversation) fail("unsupported collaboration profile");
+  const source = fileSource ?? inboxSource(root, params);
+  const conversation = source.recipient !== undefined;
   if (conversation && (!["pending", "receiver_read", "record_read"].includes(operation) || params.include_context === true)) fail("unsupported original conversation read operation");
-  const source: InboxSource = {root, goal: conversation ? "" : requireNonEmptyString(params.goal_id, "Goal"),
-    agent: conversation ? "" : requireNonEmptyString(params.agent_id, "Agent"), scope, exact: conversation || scope.profile_id === "source_session_v1",
-    ...(conversation ? {recipient: normalizeOriginalConversationRecipient(scope.recipient)} : {})};
   const observedAt = requireNonEmptyString(params.observed_at, "Inbox observation time");
   if ([...observedAt].length > 80) fail("Inbox observation time is too long");
   if (operation === "turn_context" || operation === "turn_start" || operation === "receiver_read" || params.include_context === true) {

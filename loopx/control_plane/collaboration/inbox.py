@@ -123,6 +123,27 @@ def _read_file(path: Path) -> dict:
     return value
 
 
+def _registered_chat_route(root: Path, request_id: str) -> dict | None:
+    if not isinstance(request_id, str) or not BARE_SHA256_PATTERN.fullmatch(request_id):
+        raise ValueError("invalid context request id")
+    try:
+        route = _read_file(_root(root) / "roundtrips" / (request_id + ".json"))
+    except FileNotFoundError:
+        return None
+    if route.get("kind") == "peer" or any(
+        not isinstance(route.get(key), str) or not route[key]
+        for key in ("session_id", "client_turn_id", "channel_id")
+    ):
+        return None
+    return route
+
+
+def _matches_registered_chat_route(route: dict, row: dict) -> bool:
+    return (row.get("source_kind") != "peer" or "recipient" in row) and all(
+        row.get(key) == route.get(key) for key in ("request_id", "goal_id", "agent_id", "source_id", "goal_ref")
+    )
+
+
 def _read_peer_return_route(path: Path, *, require_local: bool = False) -> dict:
     """Resolve the route for a peer action, including older File peers."""
     try:
@@ -389,16 +410,19 @@ def acknowledge(
                 request_revision=request_revision,
                 request_revision_digest=request_revision_digest,
             )
-    if not BARE_SHA256_PATTERN.fullmatch(request_id):
-        raise ValueError("invalid context request id")
     target = _record_identity(goal_id, agent_id, scope)
+    route = _registered_chat_route(runtime_root, request_id)
+    include_peer = route is None
     entry = _entry(
         runtime_root,
         goal_id,
         agent_id,
         request_id,
         scope=scope,
+        include_peer=include_peer,
     )
+    if route is not None and not _matches_registered_chat_route(route, entry):
+        raise ValueError("context return route identity mismatch")
     if (
         decision not in {"adopt", "defer", "reject", "no_change"}
         or not reason.strip()
@@ -416,13 +440,18 @@ def acknowledge(
     value = {"request_id": request_id, **target, "decision": decision, "reason": reason}
     path = _root(runtime_root) / "decisions" / (request_id + ".json")
     with _request_lock(runtime_root, request_id, scope, path.with_suffix(".lock")):
-        current = _entry(runtime_root, goal_id, agent_id, request_id, scope=scope)
+        current = _entry(runtime_root, goal_id, agent_id, request_id, scope=scope, include_peer=include_peer)
+        if route is not None and (
+            route != _registered_chat_route(runtime_root, request_id)
+            or not _matches_registered_chat_route(route, current)
+        ):
+            raise ValueError("context return route changed during assessment")
         if "request_control" in current:
             from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
             from .goal_instance_scope import goal_accepts_collaboration
 
-            prior, prior_error = _receipt(runtime_root, "decisions", current)
-            read, read_error = _receipt(runtime_root, "reads", current)
+            prior, prior_error = _receipt(runtime_root, "decisions", current, include_peer=include_peer)
+            read, read_error = _receipt(runtime_root, "reads", current, include_peer=include_peer)
             try:
                 plan = effect_runtime_result("collaboration.request.assess", {
                     "entry": current, "actor_agent_id": agent_id, "observed_at": _now(),
@@ -434,13 +463,15 @@ def acknowledge(
                 raise ValueError(str(exc)) from exc
             if plan["changed"]:
                 entry_path = _root(runtime_root) / "entries" / _hash(_target(goal_id, agent_id, scope)) / (request_id + ".json")
-                _write(entry_path, plan["entry"])
+                write = _write if include_peer else _write_file
+                write(entry_path, plan["entry"])
             return {"ok": True, **value, "request_revision": plan["result"]["revision"],
                 "current_request_revision": plan["view"]["revision"], "request_control": plan["view"]}
         if request_revision is not None or request_revision_digest is not None:
             raise ValueError("explicit revision assessment requires a controlled request")
         if path.exists():
-            if {k: v for k, v in _read(path).items() if k != "decided_at"} != value:
+            read = _read if include_peer else _read_file
+            if {k: v for k, v in read(path).items() if k != "decided_at"} != value:
                 raise ValueError("context decision already recorded")
         else:
             _write(path, value | {"decided_at": _now()})
@@ -575,9 +606,7 @@ def record_result(
                      scope=scope, recipient=row.get("recipient"), include_peer=include_peer)
         if not include_peer:
             registered = _read_file(_root(root) / "roundtrips" / (request_id + ".json"))
-            if (registered != route or (row.get("source_kind") == "peer" and "recipient" not in row)
-                    or any(row.get(key) != registered.get(key)
-                           for key in ("request_id", "goal_id", "agent_id", "source_id", "goal_ref"))):
+            if registered != route or not _matches_registered_chat_route(registered, row):
                 raise ValueError("context return route changed during publication")
         decision, error = _receipt(root, "decisions", row, include_peer=include_peer)
         if "request_control" not in row and (error or not decision):
