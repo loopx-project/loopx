@@ -21,6 +21,10 @@ from loopx.capabilities.context_strategy.turn_hooks import (
     context_strategy_turn_registration,
     evaluate_and_commit_turn_context_strategy,
 )
+from loopx.control_plane.projects.registry_codec import (
+    SOURCE_SESSION_PROFILE_ID,
+    source_session_registry_transaction,
+)
 from loopx.control_plane.quota.turn_envelope import (
     adjudicate_context_strategy_adoption,
     parse_context_strategy_proposal,
@@ -101,6 +105,20 @@ def test_default_off_and_explicit_off_override_goal_policy(tmp_path: Path) -> No
         "instructions": [],
         "result_fields": {},
     }
+
+
+def test_lifecycle_only_registry_cannot_supply_runtime_context_strategy(tmp_path: Path) -> None:
+    registry = tmp_path / "registry.json"
+    auto = {"mode": "auto"}
+    source = {
+        "profile_id": SOURCE_SESSION_PROFILE_ID,
+        "goals": [{"id": "g1", "policy": {"context_strategy": auto}}],
+    }
+    with source_session_registry_transaction(registry, operation="test", create=lambda: source) as transaction:
+        transaction.commit(source)
+    assert resolve_context_strategy_config(
+        registry_path=registry, goal_id="g1", decision={"context_strategy": auto}
+    ) == {"mode": "off", "enabled": False}
 
 
 def test_parse_proposal_zero_extra_call_variants() -> None:

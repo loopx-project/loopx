@@ -4,6 +4,7 @@ Real File/SQLite authority and a real worker use the existing fixture Host.
 This checks source revocation, not live App or provider qualification.
 """
 
+from collections.abc import Callable
 import json
 from pathlib import Path
 import subprocess
@@ -18,7 +19,7 @@ from loopx.capabilities.manager_context import (
     deliver,
     execution,
 )
-from loopx.control_plane.collaboration import delegation_results, delegation_validation
+from loopx.control_plane.collaboration import delegation_results, delegation_validation, peer_mailbox
 from loopx.control_plane.collaboration.inbox import _read
 from loopx.control_plane.collaboration.source_policy_fence import source_policy_fence
 from loopx.control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
@@ -64,35 +65,72 @@ def run_worker(worker, operation):
     assert completed.returncode == 0, completed.stderr
 
 
-def changed_source_work(worker, binding, operation, source_id, change):
-    """Corrupt only disposable provenance; the real worker must not adopt it."""
-    row = _read(worker.path(operation))
-    if change == "conversation":
-        row["conversation"] = {"session_id": "another-session", "turn_id": "another-turn"}
-        _write(worker.path(operation), row)
-        return
+def _with_changed_brief(record: dict) -> dict:
+    brief = record["brief"]
+    return {
+        **record,
+        "brief": {**brief, "constraints": [*brief["constraints"], "Changed after the original dispatch"]},
+    }
+
+
+def _change_peer_operation(worker, operation: str, *, missing: bool) -> Callable[[], None]:
+    with collaboration_goal_scope(worker.registry, goal_id=worker.goal_id, agents=(),
+            caller_goal_ref=worker._caller_goal_ref()) as scope:
+        _, path = _operation_address(worker.root, scope, worker.agent_id, operation)
+    database = _root(worker.root) / peer_mailbox.DATABASE
+    with peer_mailbox._connection(database, write=True) as db:
+        original = db.execute(
+            "SELECT request_id, body, receiver_override FROM requests WHERE sender_scope=? AND operation=?",
+            (path.parent.name, path.stem),
+        ).fetchone()
+        assert original is not None, "the fixture must publish the original peer operation"
+        request_id, body, receiver_override = original
+        if missing:
+            # Move the sender's lookup key while retaining the recipient entry.
+            missing_key = "0" * 64
+            assert path.stem != missing_key
+            db.execute("UPDATE requests SET operation=? WHERE request_id=?", (missing_key, request_id))
+        else:
+            # The sender and receiver share one row. Preserve the receiver's
+            # view while changing only the original operation's evidence.
+            db.execute(
+                "UPDATE requests SET body=?, receiver_override=COALESCE(receiver_override, body) WHERE request_id=?",
+                (json.dumps(_with_changed_brief(json.loads(body))), request_id),
+            )
+
+    def restore() -> None:
+        with peer_mailbox._connection(database, write=True) as db:
+            db.execute(
+                "UPDATE requests SET operation=?, body=?, receiver_override=? WHERE request_id=?",
+                (path.stem, body, receiver_override, request_id),
+            )
+
+    return restore
+
+
+def changed_source_work(worker, operation, source_id, change) -> Callable[[], None]:
+    """Corrupt disposable provenance through its current storage owner."""
     if change in {"peer_operation", "operation_missing"}:
-        with collaboration_goal_scope(worker.registry, goal_id=worker.goal_id, agents=(),
-                caller_goal_ref=worker._caller_goal_ref()) as scope:
-            _, path = _operation_address(worker.root, scope, worker.agent_id, operation)
-    else:
-        request_id = source_id if change == "source_brief" else row["identity"]["request_id"]
-        path = next((_root(worker.root) / "entries").glob("*/" + request_id + ".json"))
-    original = path.read_bytes()
-    if change == "operation_missing":
-        path.unlink()
-        return path, original
-    entry = _read(path)
-    entry["brief"]["constraints"].append("Changed after the original dispatch")
-    _write(path, entry)
-    return path, original
+        return _change_peer_operation(worker, operation, missing=change == "operation_missing")
+
+    operation_path = worker.path(operation)
+    row = _read(operation_path)
+    if change == "conversation":
+        _write(operation_path, {**row, "conversation": {"session_id": "another-session", "turn_id": "another-turn"}})
+        return lambda: _write(operation_path, row)
+
+    request_id = source_id if change == "source_brief" else row["identity"]["request_id"]
+    path = next((_root(worker.root) / "entries").glob("*/" + request_id + ".json"))
+    original = _read(path)
+    _write(path, _with_changed_brief(original))
+    return lambda: _write(path, original)
 
 
 @pytest.mark.parametrize("change", ["source_brief", "peer_brief", "peer_operation", "operation_missing", "conversation"])
 def test_worker_checks_original_work_without_a_chat_replay(saved_handoff, change):
     root, worker, binding, (_, _, _, _, receipt, _), operation = saved_handoff
     tasks_before = demo.canonical_tasks(root)
-    changed_source_work(worker, binding, operation, receipt["request_id"], change)
+    changed_source_work(worker, operation, receipt["request_id"], change)
     run_worker(worker, operation)
     assert not (Path(binding["workspace"]) / "host-invocations").exists()
     assert not list((worker.root / "goals" / worker.goal_id / "turns").glob("*.json"))
@@ -116,7 +154,7 @@ def test_worker_rechecks_original_work_after_host_before_acceptance(saved_handof
         result = cli(current_binding, *args, **kwargs)
         if not changed and args[:2] == ("turn", "run-once") and "--execute" in args:
             changed = True
-            original_sources.append(changed_source_work(worker, binding, operation, receipt["request_id"], change))
+            original_sources.append(changed_source_work(worker, operation, receipt["request_id"], change))
         return result
 
     monkeypatch.setattr(worker, "_cli", change_after_host)
@@ -132,8 +170,8 @@ def test_worker_rechecks_original_work_after_host_before_acceptance(saved_handof
     assert _read(worker.path(operation))["status"] != "accepted"
     # Restore only the original disposable source. The saved validated Turn,
     # not a second Host, must finish its original completion and settlement.
-    for path, original in original_sources:
-        path.write_bytes(original)
+    for restore in original_sources:
+        restore()
     worker.execute(operation)
     settled = _read(worker.path(operation))
     assert settled["status"] == "accepted", settled

@@ -6,6 +6,7 @@ import base64
 from collections.abc import Mapping
 from copy import deepcopy
 import json
+import math
 from pathlib import Path
 from typing import Any, cast
 import zlib
@@ -89,6 +90,38 @@ def pack_turn_source(
     return None
 
 
+_SEMANTIC_UNIT_DIGEST_OPERATIONS = frozenset({
+    "semantic_unit_fold_plan_projection",
+    "semantic_unit_fold_build_settlement",
+    "semantic_unit_fold_prefix_digest",
+    "semantic_unit_fold_partition_exploratory",
+    "semantic_unit_fold_covered_digests",
+})
+
+
+def _semantic_unit_source_number_tokens(value: object) -> list[list[object]]:
+    """Capture Python JSON number spellings that differ from JS JSON.stringify (1.0, -0.0, 1e-05, >2^53)."""
+    tokens: list[list[object]] = []
+
+    def visit(item: object, path: list[object]) -> None:
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                raise ValueError("Context source numbers must be finite")
+            if item.is_integer() or (0.0 < abs(item) < 1e-4) or abs(item) >= 1e16:
+                tokens.append([path, json.dumps(item, allow_nan=False)])
+        elif type(item) is int and abs(item) > 2**53 - 1:
+            tokens.append([path, json.dumps(item, allow_nan=False)])
+        elif isinstance(item, Mapping):
+            for key, child in item.items():
+                visit(child, [*path, key])
+        elif isinstance(item, (list, tuple)):
+            for index, child in enumerate(item):
+                visit(child, [*path, index])
+
+    visit(value, [])
+    return tokens
+
+
 def _turn_envelope_result(
     operation: str,
     **params: object,
@@ -113,6 +146,10 @@ def _turn_envelope_result(
             request["source_number_tokens"] = tokens
     elif operation in {"context_delivery", "context_recovery", "progressive_context_delivery", "context_read_sections"}:
         tokens = source_number_tokens(params)
+        if tokens:
+            request["source_number_tokens"] = tokens
+    elif operation in _SEMANTIC_UNIT_DIGEST_OPERATIONS:
+        tokens = _semantic_unit_source_number_tokens(params)
         if tokens:
             request["source_number_tokens"] = tokens
     if operation == "attach_complete_turn_context" and isinstance(params.get("context_additions"), Mapping):
@@ -773,6 +810,12 @@ def build_semantic_unit_fold_swap(
     quiescent_boundary: bool = True,
     failure_facts: list[str] | tuple[str, ...] = (),
     open_obligations: list[str] | tuple[str, ...] = (),
+    host_id: str | None = None,
+    supported_capabilities: list[str] | tuple[str, ...] | None = None,
+    iteration_context: str | None = None,
+    session_action: str | None = None,
+    forced_session_mode: str | None = None,
+    surface_op: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate a receipt-gated Todo-unit suffix fold swap or fail closed to KeepRaw via TS."""
     payload: dict[str, Any] = {
@@ -803,7 +846,62 @@ def build_semantic_unit_fold_swap(
         payload["cold_prefill_amortization_tokens"] = cold_prefill_amortization_tokens
     if tokenizer_encoding is not None:
         payload["tokenizer_encoding"] = tokenizer_encoding
+    if host_id is not None:
+        payload["host_id"] = host_id
+    if supported_capabilities is not None:
+        payload["supported_capabilities"] = list(supported_capabilities)
+    if iteration_context is not None:
+        payload["iteration_context"] = iteration_context
+    if session_action is not None:
+        payload["session_action"] = session_action
+    if forced_session_mode is not None:
+        payload["forced_session_mode"] = forced_session_mode
+    if surface_op is not None:
+        payload["surface_op"] = surface_op
     return _turn_envelope_result("semantic_unit_fold_swap", **payload)
+
+
+def decode_semantic_unit_fold_option(options: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Decode canonical top-level opt-in semantic_unit_fold option via TS."""
+    return _turn_envelope_result(
+        "semantic_unit_fold_decode_option",
+        options=dict(options) if isinstance(options, Mapping) else {},
+    )
+
+
+def plan_next_turn_semantic_unit_fold_projection(**kwargs: Any) -> dict[str, Any]:
+    """Compute Turn 2 semantic-unit fold projection or KeepRaw rollback via TS."""
+    return _turn_envelope_result("semantic_unit_fold_plan_projection", **kwargs)
+
+
+def resolve_semantic_unit_turn_scope(**kwargs: Any) -> dict[str, Any]:
+    """Resolve Todo settlement scope, completion record, and replay key via TS."""
+    return _turn_envelope_result("semantic_unit_fold_resolve_scope", **kwargs)
+
+
+def build_settlement_fold_eval_request(**kwargs: Any) -> dict[str, Any]:
+    """Build verified settlement fold request and covered exploratory digests via TS."""
+    return _turn_envelope_result("semantic_unit_fold_build_settlement", **kwargs)
+
+
+def compute_semantic_unit_prefix_digest(**kwargs: Any) -> dict[str, Any]:
+    """Compute deterministic parent prefix digest via TS."""
+    return _turn_envelope_result("semantic_unit_fold_prefix_digest", **kwargs)
+
+
+def partition_semantic_unit_exploratory(**kwargs: Any) -> dict[str, Any]:
+    """Partition exploratory context bound to folded Todo via TS."""
+    return _turn_envelope_result("semantic_unit_fold_partition_exploratory", **kwargs)
+
+
+def strip_semantic_unit_fold_wire(**kwargs: Any) -> dict[str, Any]:
+    """Strip internal semantic_unit_fold telemetry/text fields before wire delivery via TS."""
+    return _turn_envelope_result("semantic_unit_fold_wire_strip", **kwargs)
+
+
+def compute_covered_exploratory_digests(**kwargs: Any) -> dict[str, Any]:
+    """Compute ordered SHA-256 digests for covered exploratory span via TS."""
+    return _turn_envelope_result("semantic_unit_fold_covered_digests", **kwargs)
 
 
 def parse_context_strategy_proposal(

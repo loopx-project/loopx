@@ -504,3 +504,60 @@ def test_turn_recovers_committed_yardstick_after_disable(tmp_path, monkeypatch, 
     test_turn_recovers_requested_delivery_from_original_run(
         tmp_path, monkeypatch, provider, "progress", "turn", with_yardstick=True,
     )
+
+
+def test_explore_result_writeback_chains_share_one_effect_runtime_scope(tmp_path, monkeypatch):
+    from loopx.capabilities.explore import result_writeback
+    from loopx.control_plane import effect_runtime
+    from tests.control_plane.test_explore_result_writeback import ATTACHMENT, payload
+
+    (tmp_path / "finding").mkdir()
+    (tmp_path / "delivery").mkdir()
+    args_a = fixture(tmp_path / "finding")
+    args_b = fixture(tmp_path / "delivery")
+    fingerprints = []
+    rpc_calls = []
+    orig_fp = effect_runtime._runtime_fingerprint
+    orig_rpc = effect_runtime.effect_runtime_result
+
+    def spy_fp():
+        value = orig_fp()
+        fingerprints.append(value)
+        return value
+
+    def spy_rpc(method, *args, **kwargs):
+        rpc_calls.append(method)
+        return orig_rpc(method, *args, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fp)
+    monkeypatch.setattr(result_writeback, "effect_runtime_result", spy_rpc)
+
+    finding = result_writeback.record_work_finding(deepcopy(ATTACHMENT), **args_a)
+    assert finding["ok"] is True
+    assert len(fingerprints) == 1
+    assert len(rpc_calls) >= 2
+
+    before_norm = len(rpc_calls)
+    shorthand = {
+        "schema_version": "explore_result_attachment_v0",
+        "node_id": ATTACHMENT["node_id"],
+        "input_revision": "fixture-v2",
+        "observation": "Follow-up bound observation.",
+        "interpretation": "Still bounded by the recorded scope.",
+        "status": "refuted",
+        "evidence_refs": ["validation:counterexample-2"],
+    }
+    scope_ctx = {
+        **{k: v for k, v in args_a.items() if k != "runtime_root"},
+        "runtime_root_override": str(args_a["runtime_root"]),
+    }
+    normalized = result_writeback.normalize_result_attachment(shorthand, scope_context=scope_ctx)
+    assert normalized["question"] == ATTACHMENT["question"]
+    assert len(fingerprints) == 2
+    assert len(rpc_calls) - before_norm >= 1
+
+    before_delivery = len(rpc_calls)
+    delivered = result_writeback.deliver_result_attachment(payload=payload(), **args_b)
+    assert delivered["ok"] is True
+    assert len(fingerprints) == 3
+    assert len(rpc_calls) - before_delivery >= 2

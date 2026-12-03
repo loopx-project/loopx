@@ -196,6 +196,13 @@ def render_owed_host_command(argv: list[str]) -> str:
     return render_host_cli_command(argv)
 
 
+def _absolute_command_path(path: Path | None) -> Path | None:
+    if path is None:
+        return None
+    expanded = path.expanduser()
+    return expanded if expanded.is_absolute() else expanded.resolve()
+
+
 def attach_settlement_progress(
     payload: dict[str, Any],
     readback: QuotaSettlementReadback,
@@ -213,12 +220,14 @@ def attach_settlement_progress(
     identity = readback.identity.value
     if payload.get("ok") is not True or identity is None:
         return
+    resolved_registry = _absolute_command_path(registry_path)
+    resolved_runtime = _absolute_command_path(runtime_root)
     if progress.get("checkpoint_recovery_required") is True:
         argv = [*loopx_cli_argv()]
-        if registry_path is not None:
-            argv.extend(["--registry", str(registry_path)])
-        if runtime_root is not None:
-            argv.extend(["--runtime-root", str(runtime_root)])
+        if resolved_registry is not None:
+            argv.extend(["--registry", str(resolved_registry)])
+        if resolved_runtime is not None:
+            argv.extend(["--runtime-root", str(resolved_runtime)])
         argv.extend([
             "--format", "json", "checkpoint-context", "--goal-id", identity.goal_id,
             "--agent-id", identity.agent_id, "--turn-instance-id", identity.turn_instance_id,
@@ -232,10 +241,10 @@ def attach_settlement_progress(
         return
     route = loopx_cli_argv()
     prefix = shlex.join(route)
-    if registry_path is not None:
-        prefix += f" --registry {shlex.quote(str(registry_path))}"
-    if runtime_root is not None:
-        prefix += f" --runtime-root {shlex.quote(str(runtime_root))}"
+    if resolved_registry is not None:
+        prefix += f" --registry {shlex.quote(str(resolved_registry))}"
+    if resolved_runtime is not None:
+        prefix += f" --runtime-root {shlex.quote(str(resolved_runtime))}"
     plan = build_turn_scoped_cli_settlement_plan(
         goal_id=identity.goal_id,
         agent_id=identity.agent_id,
@@ -273,6 +282,8 @@ def render_settlement_progress_markdown(payload: dict[str, Any]) -> list[str]:
         identity = recovery["settlement_identity"]
         label = "Pending settlement" if recovery.get("settlement_progress") else "Settlement readback"
         lines = [f"- {label}: `{identity['turn_instance_id']}`", recovery["instruction"]]
+        if workspace := recovery.get("delivery_workspace_path"):
+            lines.append(f"- Run the recovery guard from `{workspace}`.")
         for command in recovery["next_cli_actions"]:
             lines.extend(["", "```sh", command, "```"])
         return lines

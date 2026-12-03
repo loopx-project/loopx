@@ -164,3 +164,60 @@ def test_existing_exception_code_and_payload_keep_precedence():
     )
     assert result["error_code"] == "existing_boundary_code"
     assert result["reason"] == "existing_reason"
+
+
+def test_turn_decision_resolve_and_advisory_primary_share_single_effect_runtime_request_scope(monkeypatch) -> None:
+    import loopx.cli_commands.turn_decision as turn_decision
+    import loopx.control_plane.effect_runtime as effect_runtime
+
+    advisory_scopes = []
+
+    def build_advisory(*, requested_action_todo_id=None):
+        advisory_scopes.append((requested_action_todo_id, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        if requested_action_todo_id is None:
+            return {"selected_todo": {"todo_id": "todo-primary"}}
+        return {"selected_todo": {"todo_id": requested_action_todo_id}}
+
+    monkeypatch.setattr(
+        turn_decision,
+        "turn_controller_advisory_primary",
+        lambda _decision: ("todo-primary", {"candidate_count": 1}),
+    )
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    advisory_result = turn_decision.apply_controller_advisory_primary(build_advisory)
+    assert advisory_result["selected_todo"]["selected_by"] == "turn_controller_advisory_primary"
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert [todo for todo, _ in advisory_scopes] == [None, "todo-primary"]
+    assert all(scope is not None for _, scope in advisory_scopes)
+    assert len({id(scope) for _, scope in advisory_scopes}) == 1
+
+    resolve_scopes = []
+
+    def build_rejected(*, requested_action_todo_id=None):
+        resolve_scopes.append(("build_turn_decision", effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return {"selected_todo": None, "action_selection_qualification": {"requested_todo_id": requested_action_todo_id}}
+
+    def spy_rejection(method, payload):
+        resolve_scopes.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return {
+            "error_code": "turn_todo_selection_deferred",
+            "selection_rejection": {"requested_todo_id": payload["requested_todo_id"], "reason_code": "control_repair"},
+        }
+
+    monkeypatch.setattr(turn_decision, "effect_runtime_result", spy_rejection)
+    owner = FreshTurnDecisionOwner(
+        status_payload={"contract_summary": {"errors": 1}},
+        scheduler_execution_context={},
+        operator_inbox_urgency_projector=lambda **_: {},
+        build_turn_decision=build_rejected,
+        requested_todo_id="todo-missing",
+    )
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    with pytest.raises(TurnTodoSelectionError):
+        owner.resolve()
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert [step for step, _ in resolve_scopes] == ["build_turn_decision", "turn.selection.rejection"]
+    assert all(scope is not None for _, scope in resolve_scopes)
+    assert len({id(scope) for _, scope in resolve_scopes}) == 1

@@ -207,6 +207,26 @@ def render_loopx_turn_plan_markdown(
     )
 
 
+def _codex_role_preview_lines(payload: dict[str, object]) -> list[str]:
+    role_preview = payload.get("codex_role_preview")
+    if not isinstance(role_preview, dict):
+        return []
+    observed = role_preview.get("observed_roles")
+    roles = ", ".join(role for role in observed if role in ("controller", "worker")) if isinstance(observed, list) else ""
+    lines = [f"- native_role_attempt: {role_preview.get('attempt') or 'not started'}",
+             f"- native_roles_observed: {roles or 'none'}"]
+    token_usage = role_preview.get("token_usage")
+    if isinstance(token_usage, dict):
+        for role in ("controller", "worker"):
+            counters = token_usage.get(role)
+            if isinstance(counters, dict):
+                lines.append(f"- {role}_token_usage: {json.dumps(counters, sort_keys=True)}")
+    unobserved = role_preview.get("unobserved_usage_roles")
+    if isinstance(unobserved, list) and unobserved:
+        lines.append(f"- unobserved_usage_roles: {', '.join(role for role in unobserved if role in ('controller', 'worker'))}")
+    return lines
+
+
 def render_loopx_turn_execution_markdown(payload: dict[str, object]) -> str:
     effects = payload.get("effects") if isinstance(payload.get("effects"), dict) else {}
     raw_admission = payload.get("admission")
@@ -256,6 +276,7 @@ def render_loopx_turn_execution_markdown(payload: dict[str, object]) -> str:
         [
             "# LoopX Turn Run Once",
             f"- status: {payload.get('status')}",
+            *_codex_role_preview_lines(payload),
             f"- result_kind: {payload.get('result_kind')}",
             *(
                 [f"- interval_reason: {admission.get('reason')}",
@@ -367,6 +388,7 @@ def render_loopx_turn_journal_inspection_markdown(
     return "\n".join(
         [
             "# LoopX Turn Journal Inspection",
+            *_codex_role_preview_lines(payload),
             f"- recovery_action: {recovery.get('action')}",
             f"- recovery_can_continue: {recovery.get('can_continue')}",
             f"- recovery_from: {recovery.get('resume_from')}",

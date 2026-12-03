@@ -227,7 +227,7 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     call_counter = {"count": 0}
     real_exec = resolve_or_execute_epoch_prefetch
     from loopx.control_plane.turn_driver import epoch_prefetch as ep_mod, host_process_transport
-    from loopx.control_plane.turn_driver.decision_capture import StagedTurnDecisionCapture
+    from loopx.control_plane.turn_driver import executor
 
     real_subproc = ep_mod.run_bounded_prefetch_subprocess
 
@@ -255,10 +255,6 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
 
         return real_transport(*args, launch_guard=change_at_launch, **kwargs)
 
-    def publish_inline_working_set(self, request):
-        plan, bound_request = real_publish(self, request)
-        return plan, {**bound_request, "exploratory_context": raw_history}
-
     monkeypatch.setattr(ep_mod, "run_bounded_prefetch_subprocess", counting_subproc)
     if source_change and source_change.endswith("-before-apply"):
         real_apply = ep_mod.apply_turn_epoch_prefetch_to_request
@@ -267,8 +263,12 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
         real_transport = host_process_transport.run_host_process
         monkeypatch.setattr(host_process_transport, "run_host_process", run_after_source_change)
     if inline:
-        real_publish = StagedTurnDecisionCapture.publish_for_host
-        monkeypatch.setattr(StagedTurnDecisionCapture, "publish_for_host", publish_inline_working_set)
+        build_request = executor._build_staged_dispatch_request
+
+        def request_with_raw_context(plan):
+            return {**build_request(plan), "exploratory_context": raw_history}
+
+        monkeypatch.setattr(executor, "_build_staged_dispatch_request", request_with_raw_context)
 
     epoch_cfg = {
         "enabled": True,
