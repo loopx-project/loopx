@@ -56,3 +56,39 @@ def test_original_1x_team_receipt_survives_canonical_later_writes(tmp_path, monk
             expected_state_fingerprint=history["basis"])
     assert_todo_read_unchanged(list_goal_todos(registry_path=registry, goal_id="goal-a"), before)
     assert state.read_bytes() == display
+
+
+def test_apply_team_plan_shares_single_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.work_items import team_plan_adapter
+
+    history = json.loads((Path(__file__).parent / "fixtures/team_plan_1x.json").read_text())
+    runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
+    state.write_text(history["source"])
+    registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [{
+        "id": "goal-a", "repo": str(tmp_path), "state_file": "state.md",
+        "coordination": {"registered_agents": ["alpha"], "agent_model": "peer_v1"}}]}))
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    orig_effect = team_plan_adapter.effect_runtime_result
+
+    def spy_effect(method: str, params: dict[str, object]) -> dict[str, object]:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_effect(method, params)
+
+    monkeypatch.setattr(team_plan_adapter, "effect_runtime_result", spy_effect)
+    recovered = apply_team_plan(
+        registry_path=registry,
+        goal_id="goal-a",
+        agent_id=None,
+        proposal=history["plan"],
+        expected_state_fingerprint=history["basis"],
+    )
+    assert recovered["action"] == "reused"
+    assert len(revisions) >= 2
+    assert revisions[0] is not None and len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -9,6 +9,7 @@ from ...file_lock import exclusive_file_lock
 from ..effect_runtime import (
     EffectRuntimeConflict,
     EffectRuntimeRejected,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from ..runtime.time import now_local_iso
@@ -159,6 +160,40 @@ def commit_quota_slot_void(
     _expected_index_digest: str | None | object = _USE_CURRENT_INDEX_DIGEST,
 ) -> dict[str, Any]:
     """Execute one TypeScript-owned quota void transaction."""
+    with effect_runtime_request_scope():
+        return _commit_quota_slot_void_in_scope(
+            status_payload,
+            goal_id=goal_id,
+            voided_run_generated_at=voided_run_generated_at,
+            before=before,
+            execute=execute,
+            source=source,
+            reason_summary=reason_summary,
+            effect_id=effect_id,
+            generated_at=generated_at,
+            _operation=_operation,
+            registry_path=registry_path,
+            goal_ref=goal_ref,
+            _expected_index_digest=_expected_index_digest,
+        )
+
+
+def _commit_quota_slot_void_in_scope(
+    status_payload: Mapping[str, Any],
+    *,
+    goal_id: str,
+    voided_run_generated_at: str,
+    before: Mapping[str, Any],
+    execute: bool = False,
+    source: str = DEFAULT_SLOT_SPEND_SOURCE,
+    reason_summary: str | None = None,
+    effect_id: str | None = None,
+    generated_at: str | None = None,
+    _operation: str = "commit",
+    registry_path: Path | None = None,
+    goal_ref: Mapping[str, Any] | None = None,
+    _expected_index_digest: str | None | object = _USE_CURRENT_INDEX_DIGEST,
+) -> dict[str, Any]:
 
     safe_goal_id = normalize_quota_void_goal_id(goal_id)
     normalized_effect_id = _normalized_effect_id(effect_id)

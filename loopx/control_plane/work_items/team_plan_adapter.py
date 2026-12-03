@@ -22,7 +22,7 @@ from ...file_lock import (
 )
 from ...registry import find_registry_goal
 from ...state_refresh import now_local
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..runtime.public_safety import validate_public_safe_value
 from ..coordination.local_authority import (
     CanonicalAuthorityRequired,
@@ -129,6 +129,22 @@ def settle_team_plan(
 
 
 def apply_team_plan(
+    *, registry_path: Path, goal_id: str, agent_id: str | None,
+    proposal: Mapping[str, Any], expected_state_fingerprint: str | None = None,
+    read_fingerprint: Callable[[], str] | None = None,
+) -> dict[str, Any]:
+    with effect_runtime_request_scope():
+        return _apply_team_plan_in_scope(
+            registry_path=registry_path,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            proposal=proposal,
+            expected_state_fingerprint=expected_state_fingerprint,
+            read_fingerprint=read_fingerprint,
+        )
+
+
+def _apply_team_plan_in_scope(
     *, registry_path: Path, goal_id: str, agent_id: str | None,
     proposal: Mapping[str, Any], expected_state_fingerprint: str | None = None,
     read_fingerprint: Callable[[], str] | None = None,

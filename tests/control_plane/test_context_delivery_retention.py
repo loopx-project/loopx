@@ -5,7 +5,9 @@ import argparse
 import ast
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
@@ -34,11 +36,58 @@ from loopx.cli_commands.quota_capture import (
     progressive_context_capture_view,
 )
 from loopx.cli_commands.quota_result_delivery import emit_quota_result
+from loopx.control_plane.effect_runtime import restart_effect_runtime
+from loopx.entrypoint import main as entrypoint_main
 
 if TYPE_CHECKING:
     from loopx.cli_commands.quota_context import QuotaCommandContext
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _run_cli_in_process(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path = ROOT,
+    raw_guard: bool = True,
+) -> tuple[int, dict[str, object]]:
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    argv = [
+        "--registry",
+        str(registry_path),
+        "--runtime-root",
+        str(runtime),
+        "--format",
+        "json",
+        *args,
+    ]
+    out, err = io.StringIO(), io.StringIO()
+    prev_cwd = os.getcwd()
+    try:
+        os.chdir(cwd)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = entrypoint_main(argv)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+    finally:
+        os.chdir(prev_cwd)
+    return rc, cast("dict[str, object]", json.loads(out.getvalue()))
+
+
+@pytest.fixture(autouse=True)
+def _in_process_quota_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tests.control_plane.test_quota_settlement_cli as settlement_cli
+
+    monkeypatch.setattr(settlement_cli, "_run_cli", _run_cli_in_process)
 
 
 def _write_owned_json(

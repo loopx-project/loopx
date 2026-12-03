@@ -58,6 +58,11 @@ def _observe_bound_workspace(path: Path) -> tuple[str, tuple[int, int, Path] | N
 
 @effect_runtime_request_scope()
 def inspect_binding(service, binding_id: str, *, source_request_id: str | None = None) -> dict[str, object]:
+    with effect_runtime_request_scope():
+        return _inspect_binding_in_scope(service, binding_id, source_request_id=source_request_id)
+
+
+def _inspect_binding_in_scope(service, binding_id: str, *, source_request_id: str | None = None) -> dict[str, object]:
     binding = service.binding(binding_id, require_active=True)
     # Host filesystem facts only; the shared TS owner projects readiness.
     # Do not expose a path/error body or probe authority in a missing cwd.
@@ -197,6 +202,11 @@ def inspect_binding(service, binding_id: str, *, source_request_id: str | None =
 
 @effect_runtime_request_scope()
 def capture(service, binding: dict) -> dict:
+    with effect_runtime_request_scope():
+        return _capture_in_scope(service, binding)
+
+
+def _capture_in_scope(service, binding: dict) -> dict:
     basis = inspect_goal_acceptance(
         registry_path=service.registry, runtime_root=str(service.root),
         goal_id=service.goal_id, agent_id=binding["agent_id"], todo_id=binding["todo_id"],
@@ -242,6 +252,11 @@ def capture(service, binding: dict) -> dict:
 
 @effect_runtime_request_scope()
 def validate(service, binding: dict) -> dict:
+    with effect_runtime_request_scope():
+        return _validate_in_scope(service, binding)
+
+
+def _validate_in_scope(service, binding: dict) -> dict:
     before = capture(service, binding)
     if before["plan"]["state"] != "ready" or not before["files_current"]:
         raise ValueError("delegation task acceptance rejected")
@@ -301,6 +316,11 @@ def committed_revalidation_key(service, row, binding):
 
 @effect_runtime_request_scope()
 def record_revalidation_result(service, path, row, binding, result):
+    with effect_runtime_request_scope():
+        return _record_revalidation_result_in_scope(service, path, row, binding, result)
+
+
+def _record_revalidation_result_in_scope(service, path, row, binding, result):
     from ..turn_driver.loop_controller import ValidatedTurnReceipt
     from ..effect_program import SettlementIdentity
     subject = ordinary_request_subject(service, row, binding)
