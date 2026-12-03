@@ -1841,7 +1841,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setReferenceId(id);
   };
   const peekStewardSession = (target: StewardLedgerItem['jumpTarget'], title?: string) => {
-    if (target.kind === 'thread') {
+    if (!target) return;
+    if (target.kind === 'goal') {
+      if (target.threadId) openReference(target.threadId);
+      else openGoal(target.goalId);
+    } else if (target.kind === 'thread') {
       openReference(target.threadId);
     } else {
       setFiles(null); setTraceOpen(false); setGitOpen(false); setAgentsOpen(false); setOverviewDetail(null); setReferenceId(null);
@@ -2957,7 +2961,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // The same body in both shapes: the standing panel beside the conversation, and the popover a
   // narrow window still gets. Only the standing one keeps itself open behind its own rows.
   const overviewBody = (close: () => void, persistent: boolean, detail?: OverviewSection) => onSteward ? (
-    <StewardOverview focusedGoal={goalDetailFocus?.api === api && goalDetailFocus.threadId === null ? goalDetailFocus : undefined} token={token} goals={loopxStatus?.goals ?? []} attention={loopxStatus?.attention ?? []}
+    <StewardOverview focusedGoal={goalDetailFocus?.api === api && goalDetailFocus.threadId === null ? goalDetailFocus : undefined} token={token} api={api.demo ? undefined : api} goals={loopxStatus?.goals ?? []} attention={loopxStatus?.attention ?? []}
       failure={loopxRead.failure} loading={loopxRead.loading} onChanged={goalsChanged} onRetry={() => { loopxRead.reload(); reloadStewardLedger(); }}
       threads={threads} defaultAgent={goalCaps.find(cap => cap.agent === draftAgent && cap.available)?.agent ?? goalCaps.find(cap => cap.available)?.agent ?? ''} pickDirectory={pickGoalDir}
       ledger={stewardLedger}
@@ -3456,6 +3460,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               failure={loopxRead.failure}
               deferSessionOpen={Boolean(goalRequest || goalDetailFocus?.api === api && goalDetailFocus.threadId === null)}
               api={api}
+              ledger={stewardLedger}
               ledgerCapture={stewardLedger ? stewardLedger.ledgerCapture : startupSettings?.ledgerCapture !== false}
               onPeekSession={peekStewardSession}
               waitingGoals={overviewShown ? [] : (loopxStatus?.goals ?? [])

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { request as httpRequest } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -173,8 +173,8 @@ test('concerns close only via explicit concern_report and followups promote & re
       conditionSummary: 'pytest tests/test_export.py green',
     });
     assert.equal(c.status, 'open');
-    assert.equal(h.ledger.inbox.surface().counts.openConcerns, 1);
-    assert.equal(h.ledger.inbox.surface().inlineCards.length, 0);
+    assert.equal((await h.ledger.inbox.surface()).counts.openConcerns, 1);
+    assert.equal((await h.ledger.inbox.surface()).inlineCards.length, 0);
 
     // Report closes concern and surfaces a receipt card until acknowledged.
     const reported = h.ledger.inbox.reportConcern({
@@ -184,17 +184,17 @@ test('concerns close only via explicit concern_report and followups promote & re
     });
     assert.equal(reported.status, 'reported');
     assert.ok(reported.closedAt);
-    assert.equal(h.ledger.inbox.surface().inlineCards.some((x) => x.kind === 'concern_report' && x.concernId === c.id), true);
+    assert.equal((await h.ledger.inbox.surface()).inlineCards.some((x) => x.kind === 'concern_report' && x.concernId === c.id), true);
 
     // Acknowledge removes the receipt card from needsYou.
     h.ledger.inbox.acknowledgeConcern(c.id);
-    assert.equal(h.ledger.inbox.surface().inlineCards.some((x) => x.kind === 'concern_report'), false);
+    assert.equal((await h.ledger.inbox.surface()).inlineCards.some((x) => x.kind === 'concern_report'), false);
 
     // Follow-up: scheduled -> due -> ack (one-shot fires, recurring reschedules).
     const oneShot = h.ledger.inbox.scheduleFollowup({ prompt: 'Check CI build', afterMinutes: 10 });
     assert.equal(oneShot.status, 'scheduled');
     const futureMs = Date.now() + 15 * 60_000;
-    const snapDue = h.ledger.inbox.surface(futureMs);
+    const snapDue = await h.ledger.inbox.surface(futureMs);
     assert.equal(snapDue.counts.dueFollowups, 1);
     assert.equal(snapDue.inlineCards.some((x) => x.kind === 'followup_due' && x.followupId === oneShot.id), true);
     assert.equal(h.ledger.inbox.ackFollowup(oneShot.id, futureMs).status, 'fired');
@@ -423,6 +423,198 @@ test('stale or duplicate follow-up ack rejects with 409 and never resurrects a c
   }
 });
 
+test('surface() aggregates actionable Core TypedActions into needsYou and fails open when Core is unreachable', async () => {
+  const h = await createInboxHarness();
+  const mockCore = createServer((req, res) => {
+    if (req.url?.startsWith('/api/actions')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          schema_version: 'loopx_chat_action_list_v1',
+          proposals: [
+            {
+              proposal_id: 'proposal-merge-1',
+              action_kind: 'pr.merge',
+              summary: 'Merge PR #9401 after CI green',
+              status: 'preview_ready',
+              context: { kind: 'goal', goal_id: 'goal-alpha' },
+              normalized_parameters: {
+                goal_id: 'goal-alpha',
+                pr_number: 9401,
+                api_key: 'sk-should-be-redacted',
+                auth_token: 'secret-token',
+              },
+              permission_classification: 'protected',
+              validation_evidence: ['CI checks passed', 'Branch up to date'],
+              available_transitions: ['apply', 'cancel'],
+              created_at: '2026-12-02T01:00:00Z',
+              updated_at: '2026-12-02T01:01:00Z',
+            },
+            {
+              proposal_id: 'proposal-stale-active',
+              action_kind: 'todo.update',
+              summary: 'Close outdated todo',
+              status: 'stale',
+              stale: { expected_state_fingerprint: 'old', current_state_fingerprint: 'new' },
+              context: { kind: 'goal', goal_id: 'goal-alpha' },
+              normalized_parameters: { goal_id: 'goal-alpha', todo_id: 'todo-9' },
+              permission_classification: 'durable_write',
+              validation_evidence: ['Dry-run checked'],
+              available_transitions: ['apply', 'cancel'],
+            },
+            {
+              proposal_id: 'proposal-stale-superseded',
+              action_kind: 'goal.update',
+              summary: 'Old stale superseded proposal',
+              status: 'stale',
+              context: { kind: 'goal', goal_id: 'goal-alpha' },
+              normalized_parameters: { goal_id: 'goal-alpha' },
+              permission_classification: 'durable_write',
+              validation_evidence: [],
+            },
+            {
+              proposal_id: 'proposal-regen-fresh',
+              action_kind: 'goal.update',
+              summary: 'Fresh regenerated goal update',
+              status: 'preview_ready',
+              regenerated_from: 'proposal-stale-superseded',
+              context: { kind: 'goal', goal_id: 'goal-alpha' },
+              normalized_parameters: { goal_id: 'goal-alpha', title: 'Updated Goal' },
+              permission_classification: 'durable_write',
+              validation_evidence: ['Updated basis verified'],
+            },
+            {
+              proposal_id: 'proposal-failed-superseded',
+              action_kind: 'todo.update',
+              summary: 'Old failed proposal superseded by regeneration',
+              status: 'failed',
+              context: { kind: 'goal', goal_id: 'goal-alpha' },
+              normalized_parameters: { goal_id: 'goal-alpha', todo_id: 'todo-old' },
+              permission_classification: 'durable_write',
+              validation_evidence: [],
+            },
+            {
+              proposal_id: 'proposal-regen-from-failed',
+              action_kind: 'todo.update',
+              summary: 'Fresh preview regenerated from failed proposal',
+              status: 'preview_ready',
+              regenerated_from: 'proposal-failed-superseded',
+              context: { kind: 'goal', goal_id: 'goal-alpha' },
+              normalized_parameters: { goal_id: 'goal-alpha', todo_id: 'todo-old' },
+              permission_classification: 'durable_write',
+              validation_evidence: ['Refreshed state checked'],
+            },
+            {
+              proposal_id: 'proposal-applied-done',
+              action_kind: 'todo.create',
+              summary: 'Already applied',
+              status: 'applied',
+              context: { kind: 'goal', goal_id: 'goal-alpha' },
+              normalized_parameters: {},
+            },
+            {
+              proposal_id: 'proposal-deferred',
+              action_kind: 'team.plan',
+              summary: 'Deferred by user',
+              status: 'deferred',
+              context: { kind: 'manager', goal_id: null },
+              normalized_parameters: {},
+            },
+            {
+              proposal_id: 'proposal-rejected',
+              action_kind: 'goal.lifecycle',
+              summary: 'Rejected by user',
+              status: 'rejected',
+              context: { kind: 'goal', goal_id: 'goal-alpha' },
+              normalized_parameters: {},
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => mockCore.listen(0, '127.0.0.1', r));
+  const corePort = (mockCore.address() as AddressInfo).port;
+  const coreUrl = new URL(`http://127.0.0.1:${corePort}`);
+
+  const httpWithCore = createHttpServer({
+    manager: h.manager,
+    trusted: true,
+    version: '0.1.0',
+    token: 'test-tok',
+    webDir: null,
+    stewardLedger: h.ledger,
+    coreUrl,
+  });
+  await new Promise<void>((r) => httpWithCore.listen(0, '127.0.0.1', r));
+  const httpWithCorePort = (httpWithCore.address() as AddressInfo).port;
+
+  try {
+    // Add one local Workbench plan_approval card so we verify merging across both sources.
+    await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Send release note', objective: 'Post note', cwd: h.workdir, doneWhen: ['sent'], ownerStep: 'outward' }],
+    });
+
+    // 1. Core healthy: merges actionable proposals (excluding applied/rejected/deferred & superseded stale) with local cards.
+    const surf = await fetch(`http://127.0.0.1:${httpWithCorePort}/api/steward/surface`).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    assert.equal(surf.sources.coreActions.status, 'ok');
+    assert.equal(surf.sources.coreActions.itemCount, 4);
+    assert.equal(surf.counts.coreActions, 4);
+    assert.equal(surf.counts.needsYou, 5); // 4 core_action_proposal + 1 plan_approval
+
+    const coreCards = surf.inlineCards.filter((c: { kind: string }) => c.kind === 'core_action_proposal');
+    assert.deepEqual(
+      coreCards.map((c: { proposalId: string }) => c.proposalId).sort(),
+      ['proposal-merge-1', 'proposal-regen-fresh', 'proposal-regen-from-failed', 'proposal-stale-active'],
+    );
+    const mergeCard = coreCards.find((c: { proposalId: string }) => c.proposalId === 'proposal-merge-1');
+    assert.equal(mergeCard.actionKind, 'pr.merge');
+    assert.equal(mergeCard.riskLevel, 'high');
+    assert.equal(mergeCard.goalId, 'goal-alpha');
+    assert.equal(mergeCard.parameters.pr_number, 9401);
+    assert.equal(mergeCard.parameters.api_key, undefined, 'sensitive parameter keys must be stripped');
+    assert.equal(mergeCard.parameters.auth_token, undefined, 'sensitive parameter keys must be stripped');
+    assert.deepEqual(mergeCard.evidence, ['CI checks passed', 'Branch up to date']);
+
+    const staleCard = coreCards.find((c: { proposalId: string }) => c.proposalId === 'proposal-stale-active');
+    assert.equal(staleCard.stale, true);
+
+    // 1b. Owner dismisses a stale Core proposal locally via HTTP route (never hitting Core 409 /cancel) -> hidden from subsequent surface()!
+    const dismissRes = await fetch(
+      `http://127.0.0.1:${httpWithCorePort}/api/steward/core-actions/proposal-stale-active/dismiss`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+    );
+    assert.equal(dismissRes.status, 200);
+    const afterDismiss = await fetch(`http://127.0.0.1:${httpWithCorePort}/api/steward/surface`).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    assert.equal(afterDismiss.counts.coreActions, 3);
+    assert.equal(
+      afterDismiss.inlineCards.some((c: { kind: string; proposalId?: string }) => c.kind === 'core_action_proposal' && c.proposalId === 'proposal-stale-active'),
+      false,
+      'locally dismissed stale proposal must stay hidden from needsYou',
+    );
+
+    // 2. Core unreachable -> strict fail-open: local Workbench cards stay intact and sources.coreActions reports unavailable.
+    await new Promise<void>((r) => mockCore.close(() => r()));
+    const degraded = await h.ledger.inbox.surface({ coreUrl, timeoutMs: 500 });
+    assert.equal(degraded.sources.coreActions.status, 'unavailable');
+    assert.ok(degraded.sources.coreActions.error);
+    assert.equal(degraded.counts.coreActions, 0);
+    assert.equal(degraded.counts.needsYou, 1);
+    assert.equal(degraded.inlineCards.some((c) => c.kind === 'plan_approval'), true);
+  } finally {
+    await new Promise<void>((r) => httpWithCore.close(() => r()));
+    await new Promise<void>((r) => mockCore.close(() => r()));
+    await h.cleanup();
+  }
+});
+
 test('concern ack rejects non-reported records with 409, keeps first report visible on surface, and is idempotent on retry', async () => {
   const h = await createInboxHarness();
   try {
@@ -523,7 +715,7 @@ test('concern ack rejects non-reported records with 409, keeps first report visi
     assert.equal(legacyReported.status, 'reported');
     assert.equal(legacyReported.acknowledgedAt, null);
     assert.equal(
-      h.ledger.inbox.surface().inlineCards.some((c) => c.kind === 'concern_report' && c.concernId === legacy.id),
+      (await h.ledger.inbox.surface()).inlineCards.some((c) => c.kind === 'concern_report' && c.concernId === legacy.id),
       true,
     );
   } finally {

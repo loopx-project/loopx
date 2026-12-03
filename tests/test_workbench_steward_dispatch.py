@@ -24,11 +24,17 @@ from loopx.capabilities.manager_context.inspection import (
     STEWARD_FOLLOWUP_LIST_TOOL_NAME,
     STEWARD_FOLLOWUP_SCHEDULE_TOOL_NAME,
     STEWARD_LEDGER_TOOLS,
+    STEWARD_MEMORY_LIST_TOOL_NAME,
+    STEWARD_MEMORY_RECORD_TOOL_NAME,
     STEWARD_PLAN_APPROVE_TOOL_NAME,
     STEWARD_PLAN_REJECT_TOOL_NAME,
     STEWARD_SESSION_HANDOFF_TOOL_NAME,
+    STEWARD_SUPERVISION_STATUS_TOOL_NAME,
+    STEWARD_SUPERVISION_TICK_TOOL_NAME,
     STEWARD_TASK_LIST_TOOL_NAME,
     STEWARD_TASK_PLAN_TOOL_NAME,
+    STEWARD_TASK_REVIEW_TOOL_NAME,
+    STEWARD_TASK_REVIEWS_LIST_TOOL_NAME,
     STEWARD_WORKBENCH_TOOLS,
 )
 from loopx.capabilities.manager_context.workbench_ledger import (
@@ -125,6 +131,18 @@ def _start_fake_dispatch_socket(sock_dir: Path, expected_token: str):
                 self._send(200, {"ok": True, "result": {"followups": [{"id": "followup_1", "status": "scheduled"}]}})
             elif method == "steward_followup_cancel":
                 self._send(200, {"ok": True, "result": {"id": params["id"], "status": "cancelled"}})
+            elif method == "steward_supervision_status":
+                self._send(200, {"ok": True, "result": {"enabled": True, "activeAlerts": [], "escalatedReviews": []}})
+            elif method == "steward_supervision_tick":
+                self._send(200, {"ok": True, "result": {"checkedAt": "2026-12-01T12:00:00Z", "reviewsRun": 1}})
+            elif method == "steward_task_review":
+                self._send(200, {"ok": True, "result": {"id": "review_1", "taskId": params["task_id"], "verdict": "accepted"}})
+            elif method == "steward_task_reviews_list":
+                self._send(200, {"ok": True, "result": {"reviews": [{"id": "review_1", "verdict": "accepted"}]}})
+            elif method == "steward_memory_record":
+                self._send(200, {"ok": True, "result": {"deduplicated": False, "entry": {"id": "mem_1", "kind": params["kind"]}}})
+            elif method == "steward_memory_list":
+                self._send(200, {"ok": True, "result": {"entries": [{"id": "mem_1", "kind": "pitfall"}]}})
             else:
                 self._send(400, {"ok": False, "error": f"unsupported:{method}"})
 
@@ -229,8 +247,24 @@ def test_private_owner_steward_dispatches_controls_and_surfaces_409_conflict(mon
         f_cancel = inspector.read(STEWARD_FOLLOWUP_CANCEL_TOOL_NAME, {"id": "followup_1"})
         assert f_cancel["ok"] is True and f_cancel["status"] == "cancelled"
 
-        assert len(calls) == 13
-        assert len(records) == 13
+        sup_status = inspector.read(STEWARD_SUPERVISION_STATUS_TOOL_NAME, {})
+        assert sup_status["ok"] is True and sup_status["enabled"] is True
+        sup_tick = inspector.read(STEWARD_SUPERVISION_TICK_TOOL_NAME, {})
+        assert sup_tick["ok"] is True and sup_tick["reviewsRun"] == 1
+        reviewed = inspector.read(STEWARD_TASK_REVIEW_TOOL_NAME, {"task_id": "task_1", "verdict": "accepted"})
+        assert reviewed["ok"] is True and reviewed["verdict"] == "accepted"
+        rev_list = inspector.read(STEWARD_TASK_REVIEWS_LIST_TOOL_NAME, {"task_id": "task_1"})
+        assert rev_list["ok"] is True and len(rev_list["reviews"]) == 1
+        mem_rec = inspector.read(
+            STEWARD_MEMORY_RECORD_TOOL_NAME,
+            {"project_root": "/repo/app", "kind": "pitfall", "summary": "Needs local redis"},
+        )
+        assert mem_rec["ok"] is True and mem_rec["entry"]["kind"] == "pitfall"
+        mem_list = inspector.read(STEWARD_MEMORY_LIST_TOOL_NAME, {"project_root": "/repo/app"})
+        assert mem_list["ok"] is True and len(mem_list["entries"]) == 1
+
+        assert len(calls) == 19
+        assert len(records) == 19
         assert len(STEWARD_WORKBENCH_TOOLS) == len(STEWARD_LEDGER_TOOLS) + len(STEWARD_ACTION_TOOL_NAMES)
     finally:
         server.shutdown()
@@ -258,6 +292,10 @@ def test_steward_action_tools_fail_closed_outside_private_owner_scope(monkeypatc
         (STEWARD_AGENT_INTERRUPT_TOOL_NAME, {"thread_id": "th-1"}),
         (STEWARD_PLAN_APPROVE_TOOL_NAME, {"id": "plan_1"}),
         (STEWARD_PLAN_REJECT_TOOL_NAME, {"id": "plan_1"}),
+        (STEWARD_SUPERVISION_STATUS_TOOL_NAME, {}),
+        (STEWARD_SUPERVISION_TICK_TOOL_NAME, {}),
+        (STEWARD_TASK_REVIEW_TOOL_NAME, {"task_id": "task_1"}),
+        (STEWARD_MEMORY_RECORD_TOOL_NAME, {"project_root": "/repo", "kind": "pitfall", "summary": "x"}),
     ]:
         res = inspector.read(tool_name, args)
         assert res == {"ok": False, "error": "workbench_sessions_require_private_owner_scope"}

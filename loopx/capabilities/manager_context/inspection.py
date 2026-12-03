@@ -185,6 +185,12 @@ STEWARD_CONCERN_LIST_TOOL_NAME = "steward_concern_list"
 STEWARD_FOLLOWUP_SCHEDULE_TOOL_NAME = "steward_followup_schedule"
 STEWARD_FOLLOWUP_LIST_TOOL_NAME = "steward_followup_list"
 STEWARD_FOLLOWUP_CANCEL_TOOL_NAME = "steward_followup_cancel"
+STEWARD_SUPERVISION_STATUS_TOOL_NAME = "steward_supervision_status"
+STEWARD_SUPERVISION_TICK_TOOL_NAME = "steward_supervision_tick"
+STEWARD_TASK_REVIEW_TOOL_NAME = "steward_task_review"
+STEWARD_TASK_REVIEWS_LIST_TOOL_NAME = "steward_task_reviews_list"
+STEWARD_MEMORY_RECORD_TOOL_NAME = "steward_memory_record"
+STEWARD_MEMORY_LIST_TOOL_NAME = "steward_memory_list"
 
 STEWARD_TASK_PLAN_TOOL: dict[str, Any] = {
     "type": "function",
@@ -436,6 +442,108 @@ STEWARD_FOLLOWUP_CANCEL_TOOL: dict[str, Any] = {
     },
 }
 
+STEWARD_SUPERVISION_STATUS_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_SUPERVISION_STATUS_TOOL_NAME,
+    "description": (
+        "Inspect Workbench Steward rule-first supervision state: scheduled 429/transient retries, "
+        "active no_progress/error alerts, verbatim-verified free-text questions, and escalated reviews."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {},
+    },
+}
+
+STEWARD_SUPERVISION_TICK_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_SUPERVISION_TICK_TOOL_NAME,
+    "description": "Trigger an immediate rule-first supervision sweep (transient retries, no_progress loop check, closeout parsing, verbatim questions, and idle review).",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {},
+    },
+}
+
+STEWARD_TASK_REVIEW_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_TASK_REVIEW_TOOL_NAME,
+    "description": (
+        "Run an independent read-only review on a Steward task against its done_when criteria, worker closeout, "
+        "and git evidence. Automatically sends bounded rework (<=2 rounds), escalates after round 2, "
+        "or accepts and records local project memory."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "task_id": {"type": "string", "minLength": 1},
+            "verdict": {"type": "string", "enum": ["accepted", "rework"]},
+            "summary": {"type": "string", "minLength": 1, "maxLength": 500},
+            "findings": {"type": "array", "maxItems": 12},
+            "force_escalate": {"type": "boolean"},
+            "record_memory": {"type": "boolean"},
+        },
+        "required": ["task_id"],
+    },
+}
+
+STEWARD_TASK_REVIEWS_LIST_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_TASK_REVIEWS_LIST_TOOL_NAME,
+    "description": "List recorded independent review rounds for a task or across recent Steward tasks.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "task_id": {"type": "string", "minLength": 1},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+        },
+    },
+}
+
+STEWARD_MEMORY_RECORD_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_MEMORY_RECORD_TOOL_NAME,
+    "description": (
+        "Append a deduplicated outcome, decision, or pitfall to Workbench-local project memory "
+        "(stored under Workbench state dir, never inside business git repositories)."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "project_root": {"type": "string", "minLength": 1},
+            "kind": {"type": "string", "enum": ["outcome", "decision", "pitfall"]},
+            "summary": {"type": "string", "minLength": 1, "maxLength": 300},
+            "detail": {"type": "string", "minLength": 1, "maxLength": 600},
+            "task_id": {"type": "string", "minLength": 1},
+            "thread_id": {"type": "string", "minLength": 1},
+            "turn_id": {"type": "string", "minLength": 1},
+            "artifacts": {"type": "array", "maxItems": 5},
+            "verification": {"type": "string", "enum": ["steward_accepted", "agent_reported"]},
+        },
+        "required": ["project_root", "kind", "summary"],
+    },
+}
+
+STEWARD_MEMORY_LIST_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_MEMORY_LIST_TOOL_NAME,
+    "description": "Read recent outcomes, decisions, and pitfalls from Workbench-local project memory.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "project_root": {"type": "string", "minLength": 1},
+            "kind": {"type": "string", "enum": ["outcome", "decision", "pitfall"]},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        },
+    },
+}
+
 STEWARD_ACTION_TOOLS = [
     STEWARD_TASK_PLAN_TOOL,
     STEWARD_SESSION_HANDOFF_TOOL,
@@ -450,6 +558,12 @@ STEWARD_ACTION_TOOLS = [
     STEWARD_FOLLOWUP_SCHEDULE_TOOL,
     STEWARD_FOLLOWUP_LIST_TOOL,
     STEWARD_FOLLOWUP_CANCEL_TOOL,
+    STEWARD_SUPERVISION_STATUS_TOOL,
+    STEWARD_SUPERVISION_TICK_TOOL,
+    STEWARD_TASK_REVIEW_TOOL,
+    STEWARD_TASK_REVIEWS_LIST_TOOL,
+    STEWARD_MEMORY_RECORD_TOOL,
+    STEWARD_MEMORY_LIST_TOOL,
 ]
 STEWARD_WORKBENCH_TOOLS = [*STEWARD_LEDGER_TOOLS, *STEWARD_ACTION_TOOLS]
 STEWARD_LEDGER_TOOL_BY_NAME = {tool["name"]: tool for tool in STEWARD_WORKBENCH_TOOLS}
@@ -1160,10 +1274,31 @@ class ManagerInspection:
         elif tool == STEWARD_FOLLOWUP_LIST_TOOL_NAME:
             params = dict(arguments)
             view_name = "followup_list"
-        else:
+        elif tool == STEWARD_FOLLOWUP_CANCEL_TOOL_NAME:
             is_action = True
             params = {"id": arguments["id"]}
             view_name = "followup_cancel"
+        elif tool == STEWARD_SUPERVISION_STATUS_TOOL_NAME:
+            params = {}
+            view_name = "supervision_status"
+        elif tool == STEWARD_SUPERVISION_TICK_TOOL_NAME:
+            is_action = True
+            params = {}
+            view_name = "supervision_tick"
+        elif tool == STEWARD_TASK_REVIEW_TOOL_NAME:
+            is_action = True
+            params = dict(arguments)
+            view_name = "task_review"
+        elif tool == STEWARD_TASK_REVIEWS_LIST_TOOL_NAME:
+            params = dict(arguments)
+            view_name = "task_reviews_list"
+        elif tool == STEWARD_MEMORY_RECORD_TOOL_NAME:
+            is_action = True
+            params = dict(arguments)
+            view_name = "memory_record"
+        else:
+            params = dict(arguments)
+            view_name = "memory_list"
 
         result = call_workbench_steward_rpc(
             tool,

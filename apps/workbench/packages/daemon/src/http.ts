@@ -37,6 +37,8 @@ import { teamMessage } from './teams.js';
 
 export interface HttpDeps {
   loopx?: LoopxService;
+  /** Optional explicit LoopX Core URL override (defaults to `loopx.coreEndpoint` when attached). */
+  coreUrl?: URL;
   push?: PushService;
   feishu?: FeishuChat;
   manager: ThreadManager;
@@ -365,7 +367,7 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     // LoopX core (goals, todos, steward, status): forwarded as is, behind this hub's own auth.
     const core = corePath(path);
-    if (core !== null) return proxyToCore(req, res, core, url.search);
+    if (core !== null) return proxyToCore(req, res, core, url.search, deps.coreUrl ?? deps.loopx?.coreEndpoint);
     if (path.startsWith('/api/loopx/') && deps.loopx && await deps.loopx.handle(req, res, path, url)) return;
 
     const parts = path.split('/').filter(Boolean); // ['api', ...]
@@ -381,7 +383,11 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     if (path === '/api/general-settings') {
       if (method === 'GET') return sendJson(res, 200, manager.generalSettings());
-      if (method === 'PUT') return sendJson(res, 200, manager.saveGeneralSettings(await readJson(req)));
+      if (method === 'PUT') {
+        const saved = manager.saveGeneralSettings(await readJson(req));
+        deps.stewardLedger?.supervision.syncTimer();
+        return sendJson(res, 200, saved);
+      }
     }
     if (path === '/api/draft-model-preferences') {
       if (method === 'GET') return sendJson(res, 200, await manager.draftModelPreferences());
@@ -943,10 +949,12 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (method === 'GET' && path === '/api/steward/ledger') {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward ledger unavailable');
       const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
-      return sendJson(res, 200, deps.stewardLedger.ledgerRead({
+      const core = deps.coreUrl ?? deps.loopx?.coreEndpoint;
+      return sendJson(res, 200, await deps.stewardLedger.readLedger({
         cursor: url.searchParams.get('cursor'),
         limit,
         includeDoneSince: url.searchParams.get('includeDoneSince'),
+        ...(core !== undefined ? { coreUrl: core } : {}),
       }));
     }
 
@@ -1058,7 +1066,12 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     if (method === 'GET' && path === '/api/steward/surface') {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward surface unavailable');
-      return sendJson(res, 200, deps.stewardLedger.inbox.surface());
+      const core = deps.coreUrl ?? deps.loopx?.coreEndpoint;
+      return sendJson(
+        res,
+        200,
+        await deps.stewardLedger.inbox.surface(core !== undefined ? { coreUrl: core } : {}),
+      );
     }
 
     if (path === '/api/steward/concerns') {
@@ -1131,6 +1144,191 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, deps.stewardLedger.inbox.ackFollowup(followupId, { expectedDueAt }));
       }
       return sendJson(res, 200, deps.stewardLedger.inbox.cancelFollowup(followupId));
+    }
+
+    if (method === 'GET' && path === '/api/steward/supervision') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      return sendJson(res, 200, deps.stewardLedger.supervision.status());
+    }
+
+    if (method === 'GET' && path === '/api/steward/supervision/grants') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      return sendJson(res, 200, {
+        grants: deps.stewardLedger.supervision.listTaskGrants({
+          activeOnly: url.searchParams.get('activeOnly') === 'true',
+        }),
+      });
+    }
+
+    const stewardSupervisionGrantMatch = /^\/api\/steward\/tasks\/([^/]+)\/supervision\/(grant|revoke)$/.exec(path);
+    if (method === 'POST' && stewardSupervisionGrantMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      const taskId = decodeURIComponent(stewardSupervisionGrantMatch[1]!);
+      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+      if (stewardSupervisionGrantMatch[2] === 'revoke') {
+        return sendJson(
+          res,
+          200,
+          deps.stewardLedger.supervision.revokeTaskSupervision(
+            taskId,
+            typeof body.reason === 'string' ? body.reason : undefined,
+          ),
+        );
+      }
+      return sendJson(
+        res,
+        200,
+        deps.stewardLedger.supervision.grantTaskSupervision(taskId, {
+          actions: Array.isArray(body.actions) ? body.actions : undefined,
+          scopeCwd: typeof body.scopeCwd === 'string' ? body.scopeCwd : undefined,
+        }),
+      );
+    }
+
+    if (method === 'POST' && path === '/api/steward/supervision/tick') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      return sendJson(res, 200, await deps.stewardLedger.supervision.tick());
+    }
+
+    const stewardQuestionMatch = /^\/api\/steward\/supervision\/questions\/([^/]+)\/(answer|dismiss)$/.exec(path);
+    if (method === 'POST' && stewardQuestionMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      const threadId = decodeURIComponent(stewardQuestionMatch[1]!);
+      if (stewardQuestionMatch[2] === 'dismiss') {
+        return sendJson(res, 200, deps.stewardLedger.supervision.dismissFreeTextQuestion(threadId));
+      }
+      const body = await readJson(req);
+      return sendJson(
+        res,
+        200,
+        await deps.stewardLedger.supervision.answerFreeTextQuestion(
+          threadId,
+          typeof body.answer === 'string' ? body.answer : '',
+        ),
+      );
+    }
+
+    const stewardAlertMatch = /^\/api\/steward\/supervision\/alerts\/([^/]+)\/dismiss$/.exec(path);
+    if (method === 'POST' && stewardAlertMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      const threadId = decodeURIComponent(stewardAlertMatch[1]!);
+      return sendJson(res, 200, deps.stewardLedger.supervision.dismissAlert(threadId));
+    }
+
+    const stewardCoreActionDismissMatch = /^\/api\/steward\/core-actions\/([^/]+)\/dismiss$/.exec(path);
+    if (method === 'POST' && stewardCoreActionDismissMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward inbox unavailable');
+      const proposalId = decodeURIComponent(stewardCoreActionDismissMatch[1]!);
+      return sendJson(res, 200, deps.stewardLedger.inbox.dismissCoreAction(proposalId));
+    }
+
+    const stewardTaskPromoteMatch = /^\/api\/steward\/tasks\/([^/]+)\/promote-goal$/.exec(path);
+    if (method === 'POST' && stewardTaskPromoteMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward promote unavailable');
+      const taskId = decodeURIComponent(stewardTaskPromoteMatch[1]!);
+      const body = await readJson(req);
+      const mode = body.mode !== undefined ? body.mode : typeof body.goalId === 'string' && body.goalId.trim() ? 'attach' : 'create';
+      if (
+        body.permission !== undefined &&
+        body.permission !== null &&
+        body.permission !== 'read_only' &&
+        body.permission !== 'workspace_auto'
+      ) {
+        throw new HttpError(400, 'permission must be read_only or workspace_auto');
+      }
+      return sendJson(
+        res,
+        200,
+        await deps.stewardLedger.dispatch.promoteTaskToGoal(taskId, {
+          mode,
+          goalId: typeof body.goalId === 'string' ? body.goalId : undefined,
+          title: typeof body.title === 'string' ? body.title : undefined,
+          objective: typeof body.objective === 'string' ? body.objective : undefined,
+          completion: typeof body.completion === 'string' ? body.completion : undefined,
+          boundary: typeof body.boundary === 'string' ? body.boundary : undefined,
+          permission:
+            body.permission === 'read_only' || body.permission === 'workspace_auto'
+              ? body.permission
+              : undefined,
+          cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
+          agent: typeof body.agent === 'string' ? body.agent : undefined,
+          acceptLanguage: typeof req.headers['accept-language'] === 'string' ? req.headers['accept-language'] : undefined,
+        }),
+      );
+    }
+
+    const stewardTaskReviewMatch = /^\/api\/steward\/tasks\/([^/]+)\/(review|reviews)$/.exec(path);
+    if (stewardTaskReviewMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward review unavailable');
+      const taskId = decodeURIComponent(stewardTaskReviewMatch[1]!);
+      if (method === 'GET' && stewardTaskReviewMatch[2] === 'reviews') {
+        const rawLimit = url.searchParams.get('limit');
+        const limit = rawLimit ? Number(rawLimit) : undefined;
+        return sendJson(res, 200, { reviews: deps.stewardLedger.supervision.listTaskReviews(taskId, limit) });
+      }
+      if (method === 'POST' && stewardTaskReviewMatch[2] === 'review') {
+        const body = await readJson(req);
+        if (body.action === 'accept' || body.action === 'rework') {
+          return sendJson(
+            res,
+            200,
+            await deps.stewardLedger.supervision.resolveEscalatedReview(
+              taskId,
+              body.action,
+              typeof body.feedback === 'string' ? body.feedback : undefined,
+            ),
+          );
+        }
+        return sendJson(
+          res,
+          200,
+          await deps.stewardLedger.supervision.reviewTask(taskId, {
+            verdict: body.verdict === 'accepted' || body.verdict === 'rework' ? body.verdict : undefined,
+            summary: typeof body.summary === 'string' ? body.summary : undefined,
+            findings: Array.isArray(body.findings) ? body.findings : undefined,
+            forceEscalate: body.forceEscalate === true,
+            recordMemory: body.recordMemory !== false,
+          }),
+        );
+      }
+    }
+
+    if (path === '/api/steward/memory') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward memory unavailable');
+      if (method === 'GET') {
+        const projectRoot = url.searchParams.get('projectRoot') ?? url.searchParams.get('cwd');
+        const rawKind = url.searchParams.get('kind');
+        const kind = rawKind === 'outcome' || rawKind === 'decision' || rawKind === 'pitfall' ? rawKind : null;
+        const rawLimit = url.searchParams.get('limit');
+        const limit = rawLimit ? Number(rawLimit) : undefined;
+        return sendJson(res, 200, {
+          entries: deps.stewardLedger.supervision.memory.list({ projectRoot, kind, limit }),
+        });
+      }
+      if (method === 'POST') {
+        const body = await readJson(req);
+        const rawKind = typeof body.kind === 'string' ? body.kind : 'outcome';
+        if (rawKind !== 'outcome' && rawKind !== 'decision' && rawKind !== 'pitfall') {
+          throw new HttpError(400, `invalid_memory_kind:${rawKind}`);
+        }
+        const projectRoot = typeof body.projectRoot === 'string' ? body.projectRoot : typeof body.cwd === 'string' ? body.cwd : '';
+        if (!projectRoot.trim()) throw new HttpError(400, 'memory_project_root_required');
+        return sendJson(
+          res,
+          201,
+          deps.stewardLedger.supervision.memory.record({
+            projectRoot,
+            taskId: typeof body.taskId === 'string' ? body.taskId : null,
+            threadId: typeof body.threadId === 'string' ? body.threadId : null,
+            turnId: typeof body.turnId === 'string' ? body.turnId : null,
+            kind: rawKind,
+            summary: typeof body.summary === 'string' ? body.summary : '',
+            detail: typeof body.detail === 'string' ? body.detail : null,
+            artifacts: Array.isArray(body.artifacts) ? body.artifacts : undefined,
+            verification: body.verification === 'agent_reported' ? 'agent_reported' : 'steward_accepted',
+          }),
+        );
+      }
     }
 
     // GET /api/machine-usage?hours=1|24|168&model=&launcher=: this machine's tokens by minute,

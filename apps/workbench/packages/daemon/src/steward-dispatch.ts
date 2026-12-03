@@ -3,12 +3,19 @@ import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
 import type { AgentAdapter } from './adapters/types.js';
+import type { LoopxPermission } from './adapters/loopx/binding.js';
+import type {
+  LoopxService,
+  PendingGoalCreatePromotion,
+  PendingGoalCreateReconcileResult,
+} from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
 import type { StoredEvent } from './events.js';
 import type { Store } from './store.js';
 import type { ThreadManager, ThreadView } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
 import { findCheckout } from './worktrees.js';
+import { STEWARD_CLOSEOUT_INSTRUCTION } from './steward-supervision.js';
 
 export const STEWARD_OWNER_STEPS = ['money', 'outward', 'irreversible'] as const;
 export type StewardOwnerStep = (typeof STEWARD_OWNER_STEPS)[number];
@@ -69,6 +76,35 @@ export interface StewardTaskRecord {
   updatedAt: string;
   startedAt: string | null;
   settledAt: string | null;
+  promotedGoalId: string | null;
+  promotedAt: string | null;
+  supervisionFenced: boolean;
+  pendingPromotionProposalId?: string | null;
+}
+
+export interface StewardPromoteTaskOptions {
+  mode: 'attach' | 'create';
+  goalId?: string;
+  title?: string;
+  objective?: string;
+  completion?: string;
+  boundary?: string;
+  permission?: LoopxPermission;
+  cwd?: string;
+  agent?: string;
+  acceptLanguage?: string;
+}
+
+export interface StewardPromoteTaskResult {
+  task: StewardTaskRecord;
+  mode: 'attach' | 'create';
+  goalId: string;
+  goalTitle: string;
+  threadId: string | null;
+  proposalId: string | null;
+  alreadyPromoted: boolean;
+  supervisionFenced: true;
+  promotedAt: string;
 }
 
 export interface StewardTaskPlanItemInput {
@@ -83,6 +119,7 @@ export interface StewardTaskPlanItemInput {
   effort?: string | null;
   workspace?: StewardWorkspacePolicy;
   ownerStep?: StewardOwnerStep | null;
+  skipProjectMemory?: boolean;
 }
 
 export interface StewardTaskPlanInput {
@@ -156,6 +193,7 @@ export interface StewardDispatchDeps {
   store: Store;
   manager: ThreadManager;
   adapters?: Map<string, AgentAdapter>;
+  loopx?: LoopxService;
 }
 
 interface StewardTaskRow {
@@ -186,6 +224,10 @@ interface StewardTaskRow {
   updated_at: string;
   started_at: string | null;
   settled_at: string | null;
+  promoted_goal_id: string | null;
+  promoted_at: string | null;
+  supervision_fenced: number;
+  pending_promotion_json?: string | null;
 }
 
 const MAX_PLAN_TASKS = 8;
@@ -239,6 +281,7 @@ function buildWorkerPrompt(task: {
   objective: string;
   doneWhen: string[];
   readonly: boolean;
+  projectMemoryContext?: string | null;
 }): string {
   const lines: string[] = [];
   if (task.readonly) {
@@ -246,6 +289,10 @@ function buildWorkerPrompt(task: {
   }
   lines.push(`Task: ${task.title}`);
   lines.push(task.objective);
+  if (task.projectMemoryContext) {
+    lines.push('');
+    lines.push(task.projectMemoryContext);
+  }
   if (task.doneWhen.length > 0) {
     lines.push('');
     lines.push('Acceptance criteria (done_when) — report verifiable evidence for each item before claiming completion:');
@@ -253,10 +300,48 @@ function buildWorkerPrompt(task: {
       lines.push(`${index + 1}. ${criterion}`);
     });
   }
+  if (!task.readonly) {
+    lines.push('');
+    lines.push(STEWARD_CLOSEOUT_INSTRUCTION);
+  }
   return lines.join('\n');
 }
 
+function parsePendingPromotionJson(raw: string | null | undefined): PendingGoalCreatePromotion | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<PendingGoalCreatePromotion> | null;
+    if (
+      !parsed ||
+      parsed.mode !== 'create' ||
+      typeof parsed.proposalId !== 'string' ||
+      !parsed.proposalId.trim() ||
+      typeof parsed.goalId !== 'string' ||
+      !parsed.goalId.trim()
+    ) {
+      return null;
+    }
+    return {
+      mode: 'create',
+      proposalId: parsed.proposalId.trim(),
+      operationId: typeof parsed.operationId === 'string' ? parsed.operationId : '',
+      goalId: parsed.goalId.trim(),
+      goalTitle: typeof parsed.goalTitle === 'string' ? parsed.goalTitle : parsed.goalId.trim(),
+      goalAgentId: typeof parsed.goalAgentId === 'string' ? parsed.goalAgentId : '',
+      workspace: typeof parsed.workspace === 'string' ? parsed.workspace : '',
+      permission: parsed.permission === 'read_only' ? 'read_only' : 'workspace_auto',
+      startedAt: typeof parsed.startedAt === 'string' ? parsed.startedAt : new Date().toISOString(),
+      ...(typeof parsed.coreOrigin === 'string' && parsed.coreOrigin.trim()
+        ? { coreOrigin: parsed.coreOrigin.trim() }
+        : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function rowToTask(row: StewardTaskRow): StewardTaskRecord {
+  const pendingPromotion = parsePendingPromotionJson(row.pending_promotion_json);
   return {
     id: row.id,
     planId: row.plan_id,
@@ -284,6 +369,10 @@ function rowToTask(row: StewardTaskRow): StewardTaskRecord {
     updatedAt: row.updated_at,
     startedAt: row.started_at,
     settledAt: row.settled_at,
+    promotedGoalId: row.promoted_goal_id ?? null,
+    promotedAt: row.promoted_at ?? null,
+    supervisionFenced: row.supervision_fenced === 1,
+    ...(pendingPromotion ? { pendingPromotionProposalId: pendingPromotion.proposalId } : {}),
   };
 }
 
@@ -297,6 +386,12 @@ export class StewardDispatchService {
   private readonly dirMutexes = new Map<string, Promise<void>>();
   /** Tracks tasks whose interrupt was requested while their Turn is still winding down. */
   private readonly pendingInterrupts = new Map<string, string | null>();
+  /** Tracks in-process promoteTaskToGoal calls to reject true concurrent promotions without blocking crash recovery. */
+  private readonly activePromotions = new Set<string>();
+  /** Tracks in-flight startup/background promotion reconciliations per task. */
+  private readonly promotionReconciliations = new Map<string, Promise<PendingGoalCreateReconcileResult | null>>();
+  private readonly skipMemoryTasks = new Set<string>();
+  private projectMemoryProvider: ((projectRoot: string) => string | null) | null = null;
   private readonly unsubscribe: () => void;
   private disposed = false;
 
@@ -306,6 +401,39 @@ export class StewardDispatchService {
     this.unsubscribe = this.deps.manager.subscribe((ev) => {
       this.onThreadEvent(ev);
     });
+  }
+
+  setProjectMemoryProvider(provider: ((projectRoot: string) => string | null) | null): void {
+    this.projectMemoryProvider = provider;
+  }
+
+  markTaskCompleted(taskId: string): StewardTaskRecord | null {
+    const task = this.getTask(taskId);
+    if (!task) return null;
+    const now = new Date().toISOString();
+    task.status = 'completed';
+    task.settledAt = now;
+    task.updatedAt = now;
+    this.updateTask(task);
+    if (task.lockDir) {
+      const lockDir = task.lockDir;
+      queueMicrotask(() => {
+        void this.drainWorkspaceQueue(lockDir).catch(() => undefined);
+      });
+    }
+    return task;
+  }
+
+  markTaskReworkRunning(taskId: string, turnId: string | null): StewardTaskRecord | null {
+    const task = this.getTask(taskId);
+    if (!task) return null;
+    const now = new Date().toISOString();
+    task.status = 'running';
+    if (turnId) task.lastTurnId = turnId;
+    task.settledAt = null;
+    task.updatedAt = now;
+    this.updateTask(task);
+    return task;
   }
 
   dispose(): void {
@@ -342,12 +470,17 @@ export class StewardDispatchService {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         started_at TEXT,
-        settled_at TEXT
+        settled_at TEXT,
+        promoted_goal_id TEXT,
+        promoted_at TEXT,
+        supervision_fenced INTEGER NOT NULL DEFAULT 0,
+        pending_promotion_json TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_plan ON steward_tasks(plan_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_thread ON steward_tasks(thread_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_lock_status ON steward_tasks(lock_dir, status, queue_seq);
     `);
+    // Idempotent ALTER TABLE migrations for existing SQLite databases created before S2/S4 columns.
     const cols = new Set(
       (this.deps.store.db.prepare(`PRAGMA table_info(steward_tasks)`).all() as Array<{ name: string }>).map(
         (col) => col.name,
@@ -359,6 +492,21 @@ export class StewardDispatchService {
     if (!cols.has('expected_last_turn_id')) {
       this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN expected_last_turn_id TEXT`);
     }
+    if (!cols.has('promoted_goal_id')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN promoted_goal_id TEXT`);
+    }
+    if (!cols.has('promoted_at')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN promoted_at TEXT`);
+    }
+    if (!cols.has('supervision_fenced')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN supervision_fenced INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!cols.has('pending_promotion_json')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN pending_promotion_json TEXT`);
+    }
+    this.deps.store.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_steward_tasks_promoted_goal ON steward_tasks(promoted_goal_id)`,
+    );
   }
 
   private reconcileOnStart(): void {
@@ -379,6 +527,30 @@ export class StewardDispatchService {
     }
     for (const lockDir of lockDirs) {
       void this.drainWorkspaceQueue(lockDir).catch(() => undefined);
+    }
+
+    // Reconcile any S4 Goal promotions interrupted by a daemon crash or lost Core apply reply.
+    const unfinishedPromotions = this.deps.store.db
+      .prepare(
+        `SELECT * FROM steward_tasks
+         WHERE promoted_goal_id IS NULL AND (pending_promotion_json IS NOT NULL OR supervision_fenced = 1)`,
+      )
+      .all() as unknown as StewardTaskRow[];
+    for (const row of unfinishedPromotions) {
+      const existingBinding = row.thread_id ? this.deps.loopx?.binding(row.thread_id) ?? null : null;
+      if (existingBinding?.goalId) {
+        this.completePromotedTask(row.id, existingBinding.goalId);
+        continue;
+      }
+      const pending = parsePendingPromotionJson(row.pending_promotion_json);
+      if (pending) {
+        if (this.deps.loopx) {
+          void this.reconcilePendingPromotion(row.id, { applyIfRetryable: false }).catch(() => undefined);
+        }
+        continue;
+      }
+      // Fenced before any Core proposal was persisted (no Core mutation could have started): safely clear stale fence.
+      this.clearPendingPromotionAndUnfence(row.id);
     }
   }
 
@@ -417,8 +589,9 @@ export class StewardDispatchService {
           workspace_policy, workspace_resolved_json, thread_id, status,
           last_turn_id, has_expected_last_turn_id, expected_last_turn_id,
           return_route_json, queue_seq, error_message,
-          created_at, updated_at, started_at, settled_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          created_at, updated_at, started_at, settled_at,
+          promoted_goal_id, promoted_at, supervision_fenced
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         task.id,
@@ -448,6 +621,9 @@ export class StewardDispatchService {
         task.updatedAt,
         task.startedAt,
         task.settledAt,
+        task.promotedGoalId,
+        task.promotedAt,
+        task.supervisionFenced ? 1 : 0,
       );
   }
 
@@ -466,7 +642,10 @@ export class StewardDispatchService {
           error_message = ?,
           updated_at = ?,
           started_at = ?,
-          settled_at = ?
+          settled_at = ?,
+          promoted_goal_id = ?,
+          promoted_at = ?,
+          supervision_fenced = ?
          WHERE id = ?`,
       )
       .run(
@@ -482,8 +661,412 @@ export class StewardDispatchService {
         task.updatedAt,
         task.startedAt,
         task.settledAt,
+        task.promotedGoalId,
+        task.promotedAt,
+        task.supervisionFenced ? 1 : 0,
         task.id,
       );
+  }
+
+  /** True when any Steward task bound to `threadId` has fenced local supervision for Core Goal handoff. */
+  isThreadFenced(threadId: string): boolean {
+    const row = this.deps.store.db
+      .prepare(
+        `SELECT 1 AS fenced FROM steward_tasks
+         WHERE thread_id = ? AND (supervision_fenced = 1 OR promoted_goal_id IS NOT NULL)
+         LIMIT 1`,
+      )
+      .get(threadId) as { fenced: number } | undefined;
+    return row?.fenced === 1;
+  }
+
+  private getPendingPromotion(taskId: string): PendingGoalCreatePromotion | null {
+    const row = this.deps.store.db
+      .prepare(`SELECT pending_promotion_json FROM steward_tasks WHERE id = ?`)
+      .get(taskId) as { pending_promotion_json?: string | null } | undefined;
+    return parsePendingPromotionJson(row?.pending_promotion_json);
+  }
+
+  private persistPendingPromotion(taskId: string, pending: PendingGoalCreatePromotion): void {
+    const now = new Date().toISOString();
+    this.deps.store.db
+      .prepare(
+        `UPDATE steward_tasks
+         SET pending_promotion_json = ?, supervision_fenced = 1, updated_at = ?
+         WHERE id = ? AND promoted_goal_id IS NULL`,
+      )
+      .run(JSON.stringify(pending), now, taskId);
+  }
+
+  private clearPendingPromotionAndUnfence(taskId: string): void {
+    const now = new Date().toISOString();
+    this.deps.store.db
+      .prepare(
+        `UPDATE steward_tasks
+         SET pending_promotion_json = NULL, supervision_fenced = 0, updated_at = ?
+         WHERE id = ? AND promoted_goal_id IS NULL`,
+      )
+      .run(now, taskId);
+  }
+
+  private completePromotedTask(taskId: string, goalId: string, promotedAt = new Date().toISOString()): string {
+    this.deps.store.db
+      .prepare(
+        `UPDATE steward_tasks
+         SET promoted_goal_id = ?, promoted_at = ?, supervision_fenced = 1, pending_promotion_json = NULL, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(goalId, promotedAt, promotedAt, taskId);
+
+    try {
+      this.deps.store.db
+        .prepare(
+          `UPDATE steward_supervision_grants
+           SET revoked_at = COALESCE(revoked_at, ?),
+               revoked_reason = COALESCE(revoked_reason, 'promoted_to_goal'),
+               updated_at = ?
+           WHERE task_id = ? AND revoked_at IS NULL`,
+        )
+        .run(promotedAt, promotedAt, taskId);
+    } catch {
+      // Supervision grants table may not be initialized in dispatch-only unit harnesses.
+    }
+    return promotedAt;
+  }
+
+  /**
+   * Reconcile a single task's persisted pending Core Goal promotion by querying its original proposal receipt.
+   * Deduplicates concurrent startup/retry reconciliations for the same task and keeps the fence intact
+   * whenever the Core outcome cannot be confirmed.
+   */
+  async reconcilePendingPromotion(
+    taskId: string,
+    opts: { applyIfRetryable?: boolean } = {},
+  ): Promise<PendingGoalCreateReconcileResult | null> {
+    if (this.disposed) return null;
+    const inflight = this.promotionReconciliations.get(taskId);
+    if (inflight) {
+      const prior = await inflight;
+      if (!opts.applyIfRetryable || prior?.outcome !== 'retryable') {
+        return prior;
+      }
+    }
+
+    const run = (async (): Promise<PendingGoalCreateReconcileResult | null> => {
+      if (this.disposed) return null;
+      const task = this.getTask(taskId);
+      if (!task || task.promotedGoalId) return null;
+
+      const existingBinding = task.threadId ? this.deps.loopx?.binding(task.threadId) ?? null : null;
+      if (existingBinding?.goalId) {
+        this.completePromotedTask(task.id, existingBinding.goalId);
+        return {
+          outcome: 'applied',
+          goalId: existingBinding.goalId,
+          goalTitle: existingBinding.goalTitle || existingBinding.goalId,
+          proposalId: existingBinding.proposalId ?? '',
+          workspace: existingBinding.workspace,
+          permission: existingBinding.permission,
+        };
+      }
+
+      const pending = this.getPendingPromotion(task.id);
+      if (!pending) {
+        if (!this.activePromotions.has(task.id) && task.supervisionFenced) {
+          this.clearPendingPromotionAndUnfence(task.id);
+        }
+        return null;
+      }
+
+      const loopx = this.deps.loopx;
+      if (!loopx) {
+        return {
+          outcome: 'uncertain',
+          status: null,
+          error: new HttpError(503, 'loopx_service_unavailable'),
+        };
+      }
+
+      const result = await loopx.reconcilePendingGoalCreate(pending, task.threadId, {
+        applyIfRetryable: opts.applyIfRetryable === true,
+      });
+      if (this.disposed) return result;
+
+      if (result.outcome === 'applied') {
+        this.completePromotedTask(task.id, result.goalId);
+      } else if (result.outcome === 'not_applied') {
+        this.clearPendingPromotionAndUnfence(task.id);
+      }
+      // For `retryable` and `uncertain`, preserve `supervision_fenced = 1` and `pending_promotion_json`.
+      return result;
+    })();
+
+    this.promotionReconciliations.set(taskId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.promotionReconciliations.get(taskId) === run) {
+        this.promotionReconciliations.delete(taskId);
+      }
+    }
+  }
+
+  /** Wait for any in-flight or pending S4 promotion reconciliations to settle. */
+  async reconcilePendingPromotions(): Promise<void> {
+    const rows = this.deps.store.db
+      .prepare(
+        `SELECT id FROM steward_tasks
+         WHERE promoted_goal_id IS NULL AND (pending_promotion_json IS NOT NULL OR supervision_fenced = 1)`,
+      )
+      .all() as Array<{ id: string }>;
+    await Promise.all(rows.map((row) => this.reconcilePendingPromotion(row.id, { applyIfRetryable: false }).catch(() => null)));
+  }
+
+  /**
+   * S4 single-owner explicit promotion / attachment (`steward_task` -> Core Goal, RFC #9329 §5.6):
+   * 1. Atomically persist `supervision_fenced = 1` in SQLite (and clear pending local retries) BEFORE calling Core.
+   * 2. For `mode: 'create'`, persist the task <-> Core proposal correlation BEFORE applying so crashes or lost
+   *    replies can reconcile against the original Core receipt on startup or retry without creating duplicates.
+   * 3. Fail-closed rollback only when Core confirms the Goal was not applied; preserve the fence and persisted
+   *    proposal correlation whenever the outcome is uncertain.
+   * 4. Idempotent on already-promoted tasks (or 409 conflict when attaching to a different Goal).
+   */
+  async promoteTaskToGoal(
+    taskIdRaw: string,
+    options: StewardPromoteTaskOptions,
+  ): Promise<StewardPromoteTaskResult> {
+    const taskId = (taskIdRaw ?? '').trim();
+    if (!taskId) throw new HttpError(400, 'missing_task_id');
+    const mode = options?.mode;
+    if (mode !== 'attach' && mode !== 'create') {
+      throw new HttpError(400, `invalid_promote_mode:${String(mode)}`);
+    }
+    const requestedGoalId = (options.goalId ?? '').trim();
+    if (mode === 'attach' && !requestedGoalId) {
+      throw new HttpError(400, 'goal_id_required');
+    }
+
+    const inflightReconcile = this.promotionReconciliations.get(taskId);
+    if (inflightReconcile) {
+      await inflightReconcile.catch(() => null);
+    }
+
+    const existing = this.getTask(taskId);
+    if (!existing) throw new HttpError(404, 'task_not_found');
+
+    const resolveAlreadyPromoted = (promoted: StewardTaskRecord): StewardPromoteTaskResult => {
+      const currentGoalId = promoted.promotedGoalId!;
+      if (mode === 'attach' && requestedGoalId !== currentGoalId) {
+        throw new HttpError(409, 'task_already_promoted_to_different_goal', {
+          code: 'task_already_promoted',
+          promotedGoalId: currentGoalId,
+        });
+      }
+      const binding = promoted.threadId ? this.deps.loopx?.binding(promoted.threadId) ?? null : null;
+      return {
+        task: promoted,
+        mode,
+        goalId: currentGoalId,
+        goalTitle: binding?.goalTitle ?? currentGoalId,
+        threadId: promoted.threadId,
+        proposalId: binding?.proposalId ?? null,
+        alreadyPromoted: true,
+        supervisionFenced: true,
+        promotedAt: promoted.promotedAt ?? promoted.updatedAt,
+      };
+    };
+
+    if (existing.promotedGoalId) {
+      return resolveAlreadyPromoted(existing);
+    }
+
+    if (existing.status !== 'running' && existing.status !== 'idle') {
+      throw new HttpError(409, `task_not_promotable:${existing.status}`, {
+        code: 'task_not_promotable',
+        status: existing.status,
+      });
+    }
+
+    if (existing.readonly && options.permission === 'workspace_auto') {
+      throw new HttpError(409, 'readonly_task_cannot_escalate_permission', {
+        code: 'permission_mismatch',
+      });
+    }
+
+    const loopx = this.deps.loopx;
+    if (!loopx) {
+      throw new HttpError(503, 'loopx_service_unavailable');
+    }
+
+    if (this.activePromotions.has(existing.id)) {
+      throw new HttpError(409, 'task_promotion_in_progress', { code: 'task_promotion_in_progress' });
+    }
+
+    this.activePromotions.add(existing.id);
+    try {
+      // Recover any persisted pending promotion (e.g. after daemon crash or lost Core reply) before fencing anew.
+      const existingBinding = existing.threadId ? loopx.binding(existing.threadId) : null;
+      if (existingBinding?.goalId) {
+        this.completePromotedTask(existing.id, existingBinding.goalId);
+        return resolveAlreadyPromoted(this.getTask(existing.id)!);
+      }
+
+      const persistedPending = this.getPendingPromotion(existing.id);
+      if (persistedPending) {
+        const reconciled = await this.reconcilePendingPromotion(existing.id, {
+          applyIfRetryable: mode === 'create',
+        });
+        if (reconciled?.outcome === 'applied') {
+          const updated = this.getTask(existing.id)!;
+          if (mode === 'attach' && requestedGoalId !== reconciled.goalId) {
+            throw new HttpError(409, 'task_already_promoted_to_different_goal', {
+              code: 'task_already_promoted',
+              promotedGoalId: reconciled.goalId,
+            });
+          }
+          return {
+            task: updated,
+            mode,
+            goalId: reconciled.goalId,
+            goalTitle: reconciled.goalTitle,
+            threadId: updated.threadId,
+            proposalId: reconciled.proposalId,
+            alreadyPromoted: false,
+            supervisionFenced: true,
+            promotedAt: updated.promotedAt ?? updated.updatedAt,
+          };
+        }
+        if (reconciled?.outcome === 'uncertain') {
+          throw new HttpError(503, 'task_promotion_reconcile_uncertain', {
+            code: 'task_promotion_reconcile_uncertain',
+            proposalId: persistedPending.proposalId,
+            status: reconciled.status,
+          });
+        }
+        if (reconciled?.outcome === 'retryable') {
+          // Only reached when caller switched to `attach` while the earlier `create` preview was confirmed unapplied.
+          this.clearPendingPromotionAndUnfence(existing.id);
+        }
+        // `not_applied` already cleared `pending_promotion_json` and reset `supervision_fenced = 0`; proceed cleanly.
+      }
+
+      // Step 1: Atomic SQLite fence BEFORE touching Core so the 30s supervision loop cannot race.
+      const fenceAt = new Date().toISOString();
+      const fenced = this.deps.store.db
+        .prepare(
+          `UPDATE steward_tasks SET supervision_fenced = 1, updated_at = ?
+           WHERE id = ? AND promoted_goal_id IS NULL AND supervision_fenced = 0 AND status IN ('running', 'idle')`,
+        )
+        .run(fenceAt, existing.id);
+
+      if (Number(fenced.changes ?? 0) === 0) {
+        const latest = this.getTask(existing.id);
+        if (latest?.promotedGoalId) return resolveAlreadyPromoted(latest);
+        if (latest && latest.status !== 'running' && latest.status !== 'idle') {
+          throw new HttpError(409, `task_not_promotable:${latest.status}`, {
+            code: 'task_not_promotable',
+            status: latest.status,
+          });
+        }
+        throw new HttpError(409, 'task_promotion_in_progress', { code: 'task_promotion_in_progress' });
+      }
+
+      if (existing.threadId) {
+        try {
+          this.deps.store.db
+            .prepare(`UPDATE steward_supervision_state SET next_retry_at = NULL, updated_at = ? WHERE thread_id = ?`)
+            .run(fenceAt, existing.threadId);
+        } catch {
+          // Supervision state table may not be initialized in dispatch-only unit harnesses.
+        }
+      }
+
+      // Step 2: Execute Core attach/create + bind thread, rolling back only when Core confirms non-application.
+      try {
+        let goalId: string;
+        let goalTitle: string;
+        let proposalId: string | null = null;
+        const defaultCreatePermission: LoopxPermission = existing.readonly ? 'read_only' : 'workspace_auto';
+        const effectiveCwd = options.cwd ?? existing.workspaceResolved.worktree?.of ?? existing.sourceCwd;
+
+        if (mode === 'attach') {
+          const attached = await loopx.attachExistingThreadToGoal({
+            goalId: requestedGoalId,
+            threadId: existing.threadId,
+            agent: options.agent ?? existing.agent,
+            permission: options.permission ?? (existing.readonly ? 'read_only' : undefined),
+            cwd: effectiveCwd,
+          });
+          goalId = attached.goalId;
+          goalTitle = attached.goalTitle;
+        } else {
+          const created = await loopx.createGoalForExistingThread({
+            threadId: existing.threadId,
+            title: (options.title ?? '').trim() || existing.title,
+            objective: (options.objective ?? '').trim() || existing.objective,
+            completion: (options.completion ?? '').trim() || existing.doneWhen.join('; '),
+            boundary: (options.boundary ?? '').trim(),
+            agent: (options.agent ?? '').trim() || existing.agent,
+            permission: options.permission ?? defaultCreatePermission,
+            cwd: effectiveCwd,
+            acceptLanguage: options.acceptLanguage,
+            onProposalReady: (pending) => {
+              this.persistPendingPromotion(existing.id, pending);
+            },
+          });
+          goalId = created.goalId;
+          goalTitle = created.goalTitle;
+          proposalId = created.proposalId;
+        }
+
+        const promotedAt = this.completePromotedTask(existing.id, goalId);
+        const updated = this.getTask(existing.id)!;
+        return {
+          task: updated,
+          mode,
+          goalId,
+          goalTitle,
+          threadId: updated.threadId,
+          proposalId,
+          alreadyPromoted: false,
+          supervisionFenced: true,
+          promotedAt,
+        };
+      } catch (err) {
+        const pendingAfterErr = this.getPendingPromotion(existing.id);
+        if (!pendingAfterErr) {
+          this.clearPendingPromotionAndUnfence(existing.id);
+          throw err;
+        }
+
+        const verified = await loopx.reconcilePendingGoalCreate(pendingAfterErr, existing.threadId, {
+          applyIfRetryable: false,
+        });
+        if (verified.outcome === 'applied') {
+          const promotedAt = this.completePromotedTask(existing.id, verified.goalId);
+          const updated = this.getTask(existing.id)!;
+          return {
+            task: updated,
+            mode,
+            goalId: verified.goalId,
+            goalTitle: verified.goalTitle,
+            threadId: updated.threadId,
+            proposalId: verified.proposalId,
+            alreadyPromoted: false,
+            supervisionFenced: true,
+            promotedAt,
+          };
+        }
+        if (verified.outcome === 'not_applied' || verified.outcome === 'retryable') {
+          this.clearPendingPromotionAndUnfence(existing.id);
+          throw err;
+        }
+        // Core outcome is uncertain: keep `supervision_fenced = 1` and `pending_promotion_json` for safe recovery.
+        throw err;
+      }
+    } finally {
+      this.activePromotions.delete(existing.id);
+    }
   }
 
   getTask(taskId: string): StewardTaskRecord | null {
@@ -707,6 +1290,10 @@ export class StewardDispatchService {
             effort: task.effort,
           });
 
+      const projectMemoryContext =
+        !targetThreadId && !this.skipMemoryTasks.has(task.id) && this.projectMemoryProvider
+          ? this.projectMemoryProvider(thread.worktree?.of ?? task.sourceCwd)
+          : null;
       const promptText = opts.promptOverride ?? (targetThreadId
         ? task.objective
         : buildWorkerPrompt({
@@ -714,6 +1301,7 @@ export class StewardDispatchService {
             objective: task.objective,
             doneWhen: task.doneWhen,
             readonly: task.readonly,
+            projectMemoryContext,
           }));
 
       task.threadId = thread.id;
@@ -759,6 +1347,13 @@ export class StewardDispatchService {
     task: StewardTaskRecord,
     opts: { existingThreadId?: string | null; promptOverride?: string; queueIfThreadBusy?: boolean } = {},
   ): Promise<{ task: StewardTaskRecord; turnId: string | null; queuedId: string | null }> {
+    if (task.supervisionFenced || task.promotedGoalId !== null) {
+      throw new HttpError(409, 'task_supervision_fenced', {
+        code: 'task_supervision_fenced',
+        taskId: task.id,
+        promotedGoalId: task.promotedGoalId,
+      });
+    }
     const run = async (): Promise<{ task: StewardTaskRecord; turnId: string | null; queuedId: string | null }> => {
       const now = new Date().toISOString();
       let ws: { useWorktree: boolean; lockDir: string | null; effectivePolicy: StewardWorkspacePolicy };
@@ -833,8 +1428,12 @@ export class StewardDispatchService {
       const sourceCwd = this.resolveCwd({ cwd: item.cwd, repo: item.repo });
       const agent = await this.resolveAgent(item.agent);
 
+      const taskId = `task_${randomUUID().slice(0, 12)}`;
+      if (item.skipProjectMemory === true) {
+        this.skipMemoryTasks.add(taskId);
+      }
       prepared.push({
-        id: `task_${randomUUID().slice(0, 12)}`,
+        id: taskId,
         planId,
         title,
         objective,
@@ -865,6 +1464,9 @@ export class StewardDispatchService {
         updatedAt: now,
         startedAt: null,
         settledAt: null,
+        promotedGoalId: null,
+        promotedAt: null,
+        supervisionFenced: false,
       });
     }
 
@@ -908,9 +1510,18 @@ export class StewardDispatchService {
       .all(id, id) as unknown as StewardTaskRow[];
     if (rows.length === 0) throw new HttpError(404, 'pending_plan_not_found');
 
+    const tasks = rows.map(rowToTask);
+    const fencedTask = tasks.find((t) => t.supervisionFenced || t.promotedGoalId !== null);
+    if (fencedTask) {
+      throw new HttpError(409, 'task_supervision_fenced', {
+        code: 'task_supervision_fenced',
+        taskId: fencedTask.id,
+        promotedGoalId: fencedTask.promotedGoalId,
+      });
+    }
+
     const started: StewardTaskRecord[] = [];
-    for (const row of rows) {
-      const task = rowToTask(row);
+    for (const task of tasks) {
       const res = await this.dispatchPersistedTask(task, {
         existingThreadId: task.threadId,
         promptOverride: task.threadId ? task.objective : undefined,
@@ -928,7 +1539,7 @@ export class StewardDispatchService {
     const res = this.deps.store.db
       .prepare(
         `UPDATE steward_tasks SET status = 'cancelled', error_message = ?, settled_at = ?, updated_at = ?
-         WHERE (plan_id = ? OR id = ?) AND status = 'awaiting_approval'`,
+         WHERE (plan_id = ? OR id = ?) AND status = 'awaiting_approval' AND supervision_fenced = 0 AND promoted_goal_id IS NULL`,
       )
       .run(reason?.trim() || 'rejected_by_owner', now, now, id, id);
     const changes = Number(res.changes ?? 0);
@@ -1066,6 +1677,9 @@ export class StewardDispatchService {
       updatedAt: now,
       startedAt: null,
       settledAt: null,
+      promotedGoalId: null,
+      promotedAt: null,
+      supervisionFenced: false,
     };
     this.insertTask(task);
 

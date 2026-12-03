@@ -30,10 +30,18 @@ export function GeneralSettingsDialog({ api, onSave, onClose }: {
     const next = { ...value, ...patch };
     const prevCapture = value.ledgerCapture !== false;
     const nextCapture = next.ledgerCapture !== false;
-    if (next.startupPage === value.startupPage && next.autoArchiveDays === value.autoArchiveDays && next.autoImportLocal === value.autoImportLocal && nextCapture === prevCapture) return;
+    const prevSupervision = value.supervisionEnabled === true;
+    const nextSupervision = next.supervisionEnabled === true;
+    if (
+      next.startupPage === value.startupPage &&
+      next.autoArchiveDays === value.autoArchiveDays &&
+      next.autoImportLocal === value.autoImportLocal &&
+      nextCapture === prevCapture &&
+      nextSupervision === prevSupervision
+    ) return;
     // One write at a time keeps the shown choice aligned with the daemon's saved value.
     setValue(next); setSaving(true); setError('');
-    void api.saveGeneralSettings({ ...next, ledgerCapture: nextCapture }).then(saved => { setValue(saved); onSave(saved); })
+    void api.saveGeneralSettings({ ...next, ledgerCapture: nextCapture, supervisionEnabled: nextSupervision }).then(saved => { setValue(saved); onSave(saved); })
       .catch(error => { setValue(before); setError(String(error)); }).finally(() => setSaving(false));
   };
   const archiveOptions: GeneralSettings['autoArchiveDays'][] = [null, 1, 3, 7, 15, 30];
@@ -93,6 +101,19 @@ export function GeneralSettingsDialog({ api, onSave, onClose }: {
             </Popover>
           </div>
           <p className="panel-hint general-hint">{t('general.ledgerCaptureHint')}</p>
+          <div className="personal-setting-line general-setting-line" data-setting="supervision-enabled">
+            <span>{t('general.supervisionEnabled')}</span>
+            <Popover label={t('general.supervisionEnabled')} triggerLabel={t('general.supervisionEnabled')} placement="below" align="end"
+              triggerClassName="context-btn general-select" panelClassName="general-startup-menu" disabled={saving}
+              trigger={<>{t(value.supervisionEnabled === true ? 'general.supervisionEnabledOn' : 'general.supervisionEnabledOff')}<IconChevron size={12} open /></>}>
+              {close => [true, false].map(supervisionEnabled => <button key={String(supervisionEnabled)} type="button" className="pop-item compact"
+                role="menuitemradio" aria-checked={(value.supervisionEnabled === true) === supervisionEnabled} onClick={() => { close(); save({ supervisionEnabled }); }}>
+                <span className="pop-item-label">{t(supervisionEnabled ? 'general.supervisionEnabledOn' : 'general.supervisionEnabledOff')}</span>
+                <span className="pop-item-check">{(value.supervisionEnabled === true) === supervisionEnabled && <IconCheck size={14} />}</span>
+              </button>)}
+            </Popover>
+          </div>
+          <p className="panel-hint general-hint">{t('general.supervisionEnabledHint')}</p>
           <div className="personal-setting-line general-setting-line">
             <span>{t('quickSwitch.handle')}</span>
             <Popover label={t('quickSwitch.handle')} triggerLabel={t('quickSwitch.handle')} placement="below" align="end"
