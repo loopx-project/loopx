@@ -8,13 +8,24 @@ from importlib import import_module
 from importlib.metadata import version
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from ...control_plane.operator_credential import OPERATOR_ENDPOINT_ENV_VAR
 from ..dsh_capabilities import DSH_HOST_CAPABILITIES
 
 _BUNDLED_DSH_DISTRIBUTIONS = ("deepseek-harness-sdk", "deepseek-harness-runtime-bin")
+
+
+def new_dsh_session_id(lineage_id: str) -> str:
+    return f"{lineage_id}-{uuid4().hex}"
+
+
+def dsh_session_id_matches_lineage(session_id: str, lineage_id: str) -> bool:
+    """Older SDK bindings used the lineage ID without a per-launch suffix."""
+    return re.fullmatch(re.escape(lineage_id) + r"(?:-[0-9a-f]{32})?", session_id) is not None
 
 
 def dsh_session_profile_digest(arguments: Mapping[str, Any]) -> str | None:

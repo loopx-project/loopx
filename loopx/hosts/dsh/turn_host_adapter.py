@@ -231,6 +231,7 @@ def run_dsh_turn(
     request_timeout_seconds: float | None,
     env: Mapping[str, str] | None = None,
     resume_existing: bool = False,
+    confirm_resume: Callable[[], None] | None = None,
     store_created_session: Callable[[], None] | None = None,
     before_prompt: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
@@ -278,6 +279,8 @@ def run_dsh_turn(
                 raise BuiltInHostError(
                     "dsh_session_restore_failed", failure_kind="contract_rejected",
                 ) from exc
+            if confirm_resume is not None:
+                confirm_resume()
             if before_prompt is not None:
                 before_prompt()
             result = session.run(prompt)
@@ -430,7 +433,8 @@ class DshHostConfig:
 
 @dataclass(frozen=True)
 class DshSession:
-    resume_existing: bool = False
+    session_id: str
+    confirm_resume: Callable[[], None] | None = None
     store_created: Callable[[], None] | None = None
 
 
@@ -566,7 +570,9 @@ def _execute_turn_host_request(
                     # A failed prompt may already have created native session history.
                     runner_arguments["session_id"] = None
                 if session is not None:
-                    runner_arguments["resume_existing"] = session.resume_existing
+                    runner_arguments["session_id"] = session.session_id
+                    runner_arguments["resume_existing"] = session.confirm_resume is not None
+                    runner_arguments["confirm_resume"] = session.confirm_resume
                     runner_arguments["store_created_session"] = session.store_created
             if before_prompt is not None:
                 runner_arguments["before_prompt"] = before_prompt

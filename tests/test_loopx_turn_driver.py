@@ -1889,6 +1889,7 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch,
         _store_codex_cli_session,
         load_codex_cli_session,
     )
+    from loopx.control_plane.runtime.document_io import atomic_write_private_json
     from loopx.hosts.dsh import session_profile
 
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
@@ -1929,12 +1930,31 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch,
     }
     created = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
     assert created is not None and created.store_created is not None
+    another = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
+    assert another is not None and another.session_id != created.session_id
     created.store_created()
 
     assert session_action() == "resume"
     request["session"]["action"] = "resume"
     restored = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
-    assert restored is not None and restored.resume_existing
+    assert restored is not None and restored.confirm_resume is not None
+    assert restored.session_id == created.session_id
+    restored.confirm_resume()
+
+    # Historical bindings used the lineage ID itself. A replacement during
+    # restore must invalidate the prior selection even if both are valid.
+    binding_path = _session_path(runtime, lineage, session_file=turn_dsh_host.DSH_SDK_SESSION_FILE)
+    binding = json.loads(binding_path.read_text())
+    atomic_write_private_json(binding_path, {**binding, "session_id": profile["session_id"]})
+    with pytest.raises(turn_dsh_host.BuiltInHostError, match="dsh_session_binding_changed"):
+        restored.confirm_resume()
+    legacy = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
+    assert legacy is not None and legacy.session_id == profile["session_id"]
+    assert legacy.confirm_resume is not None
+    legacy.confirm_resume()
+    atomic_write_private_json(binding_path, {**binding, "session_id": "another-lineage-" + "0" * 32})
+    with pytest.raises(turn_dsh_host.BuiltInHostError, match="dsh_session_binding_changed"):
+        turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
     assert session_action("--iteration-context", "fresh") == "start_new"
     assert operation_path.read_bytes() == original_operation
     assert load_codex_cli_session(runtime, lineage=lineage, host="dsh")["session_id"] == "operation-session"
@@ -3387,7 +3407,8 @@ def run_dsh_turn(**kwargs):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_unbound_builtin_dsh_requests_new_sdk_session_on_each_launch(tmp_path, monkeypatch, capsys, provider):
+@pytest.mark.parametrize("profile", [None, "a" * 64], ids=["unbound", "restorable"])
+def test_builtin_dsh_session_selection_after_failed_start(tmp_path, monkeypatch, capsys, provider, profile):
     from loopx.cli_commands import turn_dsh_host
     from loopx.control_plane.turn_driver import host_binding
     from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
@@ -3396,7 +3417,7 @@ def test_unbound_builtin_dsh_requests_new_sdk_session_on_each_launch(tmp_path, m
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     monkeypatch.chdir(project)
     monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _: True)
-    monkeypatch.setattr(turn_dsh_host, "dsh_session_profile_digest", lambda _: None)
+    monkeypatch.setattr(turn_dsh_host, "dsh_session_profile_digest", lambda _: profile)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-only")
     session_options = []
 
@@ -3404,6 +3425,10 @@ def test_unbound_builtin_dsh_requests_new_sdk_session_on_each_launch(tmp_path, m
         session_options.append((arguments["session_id"], arguments.get("resume_existing", False)))
         if len(session_options) == 1:
             raise BuiltInHostError("fixture_capacity", failure_kind="provider_capacity")
+        if confirm := arguments.get("confirm_resume"):
+            confirm()
+        if store := arguments.get("store_created_session"):
+            store()
         return json.dumps({"result_kind": "iteration_failed", "classification": "fixture_stop",
                            "summary": "Fixture completed its observation.", "next_action": "Await next Turn."})
 
@@ -3424,7 +3449,13 @@ def test_unbound_builtin_dsh_requests_new_sdk_session_on_each_launch(tmp_path, m
         code, result = invoke(*identity)
         assert code == 0 and result["status"] == "stopped", result
         assert not result["effects"]["quota_spent"]
-    assert session_options == [(None, False)] * 3
+    if profile is None:
+        assert session_options == [(None, False)] * 3
+    else:
+        first, retry, successor = session_options
+        assert first[0] and retry[0] and first[0] != retry[0]
+        assert not first[1] and not retry[1]
+        assert successor == (retry[0], True)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native pages use a verified private POSIX capture")
