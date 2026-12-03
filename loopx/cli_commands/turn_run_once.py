@@ -854,6 +854,8 @@ def execute_turn_run_once(
         )
 
         strategy_config = resolve_context_strategy_config(
+            host_id=args.host,
+            host_options=vars(args),
             cli_mode=getattr(args, "context_strategy_mode", None),
             cli_json=getattr(args, "context_strategy_json", None),
             registry_path=registry_path,
@@ -866,9 +868,7 @@ def execute_turn_run_once(
             if isinstance(planned_session_info.get("context_policy"), Mapping)
             else {}
         )
-        planned_binding_scope = str(
-            planned_context_policy.get("binding_scope") or getattr(args, "session_scope", "agent")
-        )
+        planned_binding_scope = str(planned_context_policy.get("binding_scope") or "todo")
         planned_turn_key = str(transaction.get("turn_key") or "") or None
         on_candidate_session_stored: Callable[[dict[str, Any]], None] | None = None
         if args.execute and strategy_config.get("mode") == "auto":
@@ -955,6 +955,7 @@ def execute_turn_run_once(
                 )
 
             else:
+                context_state = payload.get("context_strategy_state")
                 host_runner = getattr(_sys.modules[__name__], "build_dsh_host_runner")(
                     args, workspace=project, environ=operator_environ,
                     runtime_root=runtime_root, goal_admission=goal_admission,
@@ -963,6 +964,7 @@ def execute_turn_run_once(
                         host_dispatch_turn_key=transaction["turn_key"],
                     ) if native_dsh_dispatch else None),
                     on_session_stored=on_candidate_session_stored,
+                    epoch_prior_digest=(context_state.get("prior_binding_sha256") if isinstance(context_state, Mapping) else None),
                 )
             if dsh_operation or (not getattr(args, "dsh_runner", None)
                                  and (payload.get("session") or {}).get("action") == "resume"):
@@ -1115,6 +1117,7 @@ def execute_turn_run_once(
                 session_scope=planned_binding_scope,
                 strategy_config=strategy_config,
                 turn_result=result,
+                todo_id=settlement_identity.todo_id,
                 candidate_turn_key=planned_turn_key,
             )
         if args.execute:

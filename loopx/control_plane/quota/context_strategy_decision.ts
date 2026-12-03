@@ -285,7 +285,7 @@ export function resolveHostContextStrategyExecution(input: JsonObject): JsonObje
   const supportsSpanFold =
     capSet.has("fold_and_prefetch") || capSet.has("in_tree_span_fold");
   const supportsEpochReset =
-    capSet.has("epoch_reset") || hostId === "dsh" || hostId === "generic-cli";
+    capSet.has("epoch_reset") || hostId === "generic-cli";
 
   if (proposed === "KeepRaw") {
     return {

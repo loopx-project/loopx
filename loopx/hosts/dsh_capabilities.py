@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from .capabilities import HostHarnessCapabilities, NativeSessionFile, _register_builtin_host_capabilities
 
 # The SDK shell can clip longer command results. This caps the encoded
@@ -12,9 +14,20 @@ DSH_CONTEXT_READ_OUTPUT_BYTES = 22_000
 # operation tools have a separate legacy record even for the same Todo.
 DSH_SDK_SESSION_FILE = NativeSessionFile(".dsh-sdk.json", profile_host="dsh")
 
+
+def _supports_epoch_reset(options: Mapping[str, object]) -> bool:
+    # A custom runner owns its session independently of the installed SDK.
+    if options.get("dsh_runner") or options.get("dsh_runtime_bin"):
+        return False
+    from .dsh.session_profile import restorable_sdk_versions
+
+    return restorable_sdk_versions() is not None
+
+
 DSH_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabilities(
     HostHarnessCapabilities(
         host_id="dsh",
+        epoch_reset_probe=_supports_epoch_reset,
         ordinary_session_file=DSH_SDK_SESSION_FILE,
         integration_tier="in_tree_codesigned",
         adapter_module="loopx.hosts.dsh",

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import importlib
 import re
@@ -362,6 +362,11 @@ class HostHarnessCapabilities:
     # Local built-in adapter layout. The portable descriptor excludes filesystem details.
     ordinary_session_file: NativeSessionFile = field(
         default=DEFAULT_NATIVE_SESSION_FILE, kw_only=True, repr=False, compare=False,
+    )
+
+    # Local runtime qualification, excluded from the portable descriptor.
+    epoch_reset_probe: Callable[[Mapping[str, object]], bool] | None = field(
+        default=None, kw_only=True, repr=False, compare=False,
     )
 
     def __post_init__(self) -> None:

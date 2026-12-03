@@ -337,12 +337,21 @@ def restore_codex_cli_session_if_current(
     session_scope: str = "todo",
     host: str = "codex-cli",
     session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
-    restored_document: Mapping[str, Any],
-    expected_current_document: Mapping[str, Any],
+    restored_document: Mapping[str, Any] | None,
+    expected_current_document: Mapping[str, Any] | None,
 ) -> bool:
     """Restore ``restored_document`` under the native session lock iff current still equals ``expected_current_document``."""
     _host_session_schema(host)
     checked_lineage = _checked_session_lineage(dict(lineage), session_scope)
+    if restored_document is None:
+        session_file.require_host(host)
+        if _session_document_value(expected_current_document, lineage=checked_lineage,
+                                   session_scope=session_scope, host=host) is None:
+            return False
+        return _discard_codex_cli_session(
+            runtime_root, lineage=checked_lineage, session_scope=session_scope, session_file=session_file,
+            expected_document=expected_current_document,
+        )
     valid_prior = _session_document_value(
         dict(restored_document), lineage=checked_lineage, session_scope=session_scope, host=host,
     )
@@ -351,7 +360,8 @@ def restore_codex_cli_session_if_current(
     try:
         _store_codex_cli_session(
             runtime_root,
-            lineage=checked_lineage,
+            # The scope selects the file; preserve the saved document's Todo attribution.
+            lineage={key: valid_prior[key] for key in ("goal_id", "agent_id", "todo_id") if key in valid_prior},
             session_scope=session_scope,
             host=host,
             session_id=valid_prior["session_id"],
@@ -366,7 +376,8 @@ def restore_codex_cli_session_if_current(
             checkpoint_artifact_root=valid_prior.get("checkpoint_artifact_root"),
             checkpoint_context_refresh=valid_prior.get("checkpoint_context_refresh"),
             checkpoint_model_transition=valid_prior.get("checkpoint_model_transition"),
-            expected_document=dict(expected_current_document),
+            expected_document=expected_current_document,
+            require_absent=expected_current_document is None,
         )
         return True
     except ValueError:
@@ -580,15 +591,19 @@ def _discard_codex_cli_session(
     *,
     lineage: Mapping[str, str],
     session_scope: str = "todo",
+    session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
     expected_document: object = _UNCHECKED_SESSION_DOCUMENT,
-) -> None:
-    path = _session_path(runtime_root, lineage, session_scope)
+) -> bool:
+    path = _session_path(runtime_root, lineage, session_scope, session_file=session_file)
     with exclusive_file_lock(path):
         if expected_document is not _UNCHECKED_SESSION_DOCUMENT:
-            current = _read_codex_cli_session_document(runtime_root, lineage=lineage, session_scope=session_scope)
+            current = _read_codex_cli_session_document(
+                runtime_root, lineage=lineage, session_scope=session_scope, session_file=session_file,
+            )
             if current != expected_document:
-                return
+                return False
         path.unlink(missing_ok=True)
+        return True
 
 
 def select_codex_cli_session(
