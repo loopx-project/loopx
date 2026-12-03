@@ -27,6 +27,8 @@ from .codex import (
     aggregate_control_telemetry,
     LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
     normalize_claim_ttl_seconds,
+    read_wake_receipts,
+    wake_directories,
 )
 from .layout import _ROOT, _SRC, _CONTROL, _CODEX_HOME, _REGISTRY, _LOOPX_RUNTIME
 from .scheduler import phase_work_reserve
@@ -843,39 +845,13 @@ class BenchmarkCodex(CodexOffline):
         return trajectories
 
     def _wake_dirs(self) -> set[Path]:
-        wakes_dir = self.logs_dir / "wakes"
-        if wakes_dir.is_symlink() or not wakes_dir.is_dir():
-            return set()
-        return {
-            path.resolve()
-            for path in wakes_dir.iterdir()
-            if not path.is_symlink() and path.is_dir()
-        }
+        return wake_directories(self.logs_dir / "wakes")
 
     def _read_wake_receipts(
         self, *, exclude: Iterable[Path] = ()
     ) -> tuple[list[dict[str, Any]], int]:
         """Collect current-phase wake receipt dicts alongside missing/corrupt wake count."""
-        seen = set(exclude)
-        receipts: list[dict[str, Any]] = []
-        missing_count = 0
-        for wake_dir in sorted(self._wake_dirs()):
-            if wake_dir in seen:
-                continue
-            path = wake_dir / "receipt.json"
-            if path.is_symlink() or not path.is_file():
-                missing_count += 1
-                continue
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                missing_count += 1
-                continue
-            if not isinstance(payload, dict):
-                missing_count += 1
-                continue
-            receipts.append(payload)
-        return receipts, missing_count
+        return read_wake_receipts(self.logs_dir / "wakes", exclude=exclude)
 
     def _populate_context(
         self, context: AgentContext, before: dict | None = None

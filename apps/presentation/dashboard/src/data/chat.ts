@@ -1823,11 +1823,13 @@ const managedTaskEntrySchema = z.object({ok: z.literal(true), session_id: z.stri
 export type ManagedTaskEntry = z.infer<typeof managedTaskEntrySchema>;
 export type ManagedTaskTurn = z.infer<typeof managedTaskTurnSchema>;
 
-const managedTaskValidationSchema = z.object({
+const managedTaskOutcomeSchema = z.object({
   native_loopx: z.object({
     schema_version: z.literal("loopx_turn_execution_v0"),
     dry_run: z.literal(false),
     validation_stage: z.literal("task_postcondition"),
+    status: z.literal("committed").optional().catch(undefined),
+    quota_slot_spend_count: z.number().int().nonnegative().optional().catch(undefined),
     receipt: z.object({ok: z.literal(true), lineage: z.object({
       goal_id: z.string(), agent_id: z.string(), todo_id: z.string(),
     })}),
@@ -1840,16 +1842,16 @@ const managedTaskValidationSchema = z.object({
   }),
 });
 
-/** Read independent checks from an already verified managed Task turn. */
-export function readManagedTaskValidation(turn: ManagedTaskTurn) {
+/** Read the independent check and settled debit from a verified managed Task Turn. */
+export function readManagedTaskOutcome(turn: ManagedTaskTurn) {
   if (turn.status !== "completed") return undefined;
-  const parsed = managedTaskValidationSchema.safeParse(turn.response);
+  const parsed = managedTaskOutcomeSchema.safeParse(turn.response);
   if (!parsed.success) return undefined;
-  const {receipt: {lineage}, validation} = parsed.data.native_loopx;
+  const {receipt: {lineage}, validation, status, quota_slot_spend_count} = parsed.data.native_loopx;
   const {actor, todo_id: todoId} = turn.loopx_request;
   if (lineage.goal_id !== actor.goal_id || lineage.agent_id !== actor.agent_id || lineage.todo_id !== todoId
     || validation.ok !== (validation.status === "passed")) return undefined;
-  return validation;
+  return {validation, quotaSlotsSpent: status === "committed" && validation.ok ? quota_slot_spend_count : undefined};
 }
 
 function verifyManagedTaskTurn(turn: ManagedTaskTurn, target: ManagedConversationTarget, operationId: string, todoId?: string) {

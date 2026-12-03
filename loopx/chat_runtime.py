@@ -30,6 +30,7 @@ from .capabilities.native_chat.codex_adapter import (
     CodexAppServerAdapter as CodexAppServerAdapter,
     start_attachment_turn,
 )
+from .capabilities.native_chat.session_queue import notify_steward_lane_waiters
 from .capabilities.native_chat.steward_managed_mode import require_managed_agent_session
 from .capabilities.native_chat.turn_release import TurnReleaseWakeup
 from .control_plane.collaboration import conversation_scope
@@ -51,6 +52,10 @@ from .chat.codex_goal import (
 from .chat.dsh import DshChatAdapter as DshChatAdapter
 from .chat.endpoint_catalog import builtin_chat_endpoints
 from .chat.endpoints import AgentEndpointRegistry
+from .chat.ingress_common import (
+    QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+    QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
+)
 from .control_plane.chat_turn_acceptance import managed_turn_recovery_allowed
 from .file_lock import (
     LOCK_HOLDER_DEAD, LOCK_HOLDER_LIVE, LOCK_HOLDER_RELEASED, LockAcquireTimeoutError,
@@ -713,6 +718,21 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 or observed.get("agent_id") != "loopx-chat"
                 or observed.get("operation") != "execute_chat_turn"
                 or observed.get("policy") != "single_flight"):
+            turn = self.store.load_turn(session_id, turn_id)
+            if (
+                turn is not None
+                and turn.get("status") == "failed"
+                and turn.get("error_code") == QUEUED_TURN_ATTACHMENTS_INVALID_CODE
+            ):
+                self.store.complete_recovered_terminalization(
+                    session_id,
+                    turn_id,
+                    session,
+                    turn,
+                    recovery_messages={
+                        QUEUED_TURN_ATTACHMENTS_INVALID_CODE: QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
+                    },
+                )
             return
         # Take the execution fence without consuming its death evidence, so
         # dependency failures remain retryable. Recheck under the fence: a
@@ -1389,6 +1409,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             event_buffer = self.turn_event_buffers.get((session_id, turn_id))
             done_event = self.turn_done_events.get((session_id, turn_id))
             self.cancelled_turns.add((session_id, turn_id))
+        notify_steward_lane_waiters(self)
         try:
             if target_is_active:
                 with self._session_adapter_lock(session_id):
@@ -1406,7 +1427,13 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                             adapter.interrupt_turn(upstream_turn_id)
                     elif adapter is not None:
                         adapter.interrupt_turn(upstream_turn_id or None)
-                    elif upstream_turn_id or queued_interrupt is None and turn.get("status") in {"running", "interrupting"}:
+                    elif upstream_turn_id or (
+                        queued_interrupt is None
+                        and (
+                            turn.get("status") == "running"
+                            or (turn.get("status") == "interrupting" and turn.get("started_at") is not None)
+                        )
+                    ):
                         raise RuntimeError("active Turn transport is unavailable")
             if done_event is not None and not done_event.wait(timeout=5.0):
                 raise TimeoutError("Turn worker has not acknowledged stop")
@@ -1474,6 +1501,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
     def close(self) -> None:
         self.closed.set()
         self.turn_release_wakeup.notify()
+        notify_steward_lane_waiters(self)
         with self.lock:
             adapters = list(self.adapters.values())
             event_buffers = list(self.turn_event_buffers.values())
