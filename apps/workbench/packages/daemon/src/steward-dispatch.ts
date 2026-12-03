@@ -11,6 +11,7 @@ import type {
 } from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
 import type { StoredEvent } from './events.js';
+import { turnAnswer } from './coordination.js';
 import type { Store } from './store.js';
 import type { ThreadManager, ThreadView } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
@@ -47,7 +48,12 @@ export interface StewardReturnRoute {
   channel?: string;
   laneKey?: string;
   originId?: string;
+  goalId?: string;
+  parentThreadId?: string;
 }
+
+export const STEWARD_TASK_PERMISSION_MODES = ['read_only', 'ask', 'auto_edit', 'full_access'] as const;
+export type StewardTaskPermissionMode = (typeof STEWARD_TASK_PERMISSION_MODES)[number];
 
 export interface StewardTaskRecord {
   id: string;
@@ -60,6 +66,7 @@ export interface StewardTaskRecord {
   agent: string;
   model: string | null;
   effort: string | null;
+  permissionMode?: StewardTaskPermissionMode | null;
   sourceCwd: string;
   resolvedCwd: string;
   lockDir: string | null;
@@ -70,6 +77,8 @@ export interface StewardTaskRecord {
   lastTurnId: string | null;
   expectedLastTurnId?: string | null;
   returnRoute: StewardReturnRoute | null;
+  clientRequestId?: string | null;
+  resultSummary?: string | null;
   queueSeq: number | null;
   errorMessage: string | null;
   createdAt: string;
@@ -117,9 +126,11 @@ export interface StewardTaskPlanItemInput {
   agent?: string;
   model?: string | null;
   effort?: string | null;
+  permissionMode?: StewardTaskPermissionMode | null;
   workspace?: StewardWorkspacePolicy;
   ownerStep?: StewardOwnerStep | null;
   skipProjectMemory?: boolean;
+  clientRequestId?: string | null;
 }
 
 export interface StewardTaskPlanInput {
@@ -148,6 +159,7 @@ export interface StewardSessionHandoffInput {
   agent?: string;
   model?: string | null;
   effort?: string | null;
+  permissionMode?: StewardTaskPermissionMode | null;
   workspace?: StewardWorkspacePolicy;
   ownerStep?: StewardOwnerStep | null;
   requireApproval?: boolean;
@@ -156,6 +168,7 @@ export interface StewardSessionHandoffInput {
   expectedLastTurnId?: string | null;
   queue?: boolean;
   returnRoute?: StewardReturnRoute | null;
+  clientRequestId?: string | null;
 }
 
 export interface StewardSessionHandoffResult {
@@ -165,6 +178,7 @@ export interface StewardSessionHandoffResult {
   turnId: string | null;
   queuedId: string | null;
   imported: boolean;
+  reused?: boolean;
 }
 
 export interface StewardAgentSendInput {
@@ -207,6 +221,7 @@ interface StewardTaskRow {
   agent: string;
   model: string | null;
   effort: string | null;
+  permission_mode?: string | null;
   source_cwd: string;
   resolved_cwd: string;
   lock_dir: string | null;
@@ -218,6 +233,10 @@ interface StewardTaskRow {
   has_expected_last_turn_id: number;
   expected_last_turn_id: string | null;
   return_route_json: string | null;
+  parent_goal_id?: string | null;
+  parent_thread_id?: string | null;
+  client_request_id?: string | null;
+  result_summary?: string | null;
   queue_seq: number | null;
   error_message: string | null;
   created_at: string;
@@ -256,6 +275,33 @@ function normalizeWorkspacePolicy(value: unknown, readonly: boolean): StewardWor
     return value;
   }
   throw new HttpError(400, `invalid_workspace_policy:${String(value)}`);
+}
+
+function normalizeTaskPermissionMode(value: unknown, readonly: boolean): StewardTaskPermissionMode | null {
+  if (value === undefined || value === null || value === '') return null;
+  if (value !== 'read_only' && value !== 'ask' && value !== 'auto_edit' && value !== 'full_access') {
+    throw new HttpError(400, `invalid_permission_mode:${String(value)}`);
+  }
+  if (readonly && (value === 'auto_edit' || value === 'full_access')) {
+    throw new HttpError(400, 'readonly_task_cannot_use_writable_permission');
+  }
+  return value;
+}
+
+function normalizeClientRequestId(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw new HttpError(400, 'invalid_client_request_id');
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 128) throw new HttpError(400, 'client_request_id_too_long');
+  return trimmed;
+}
+
+function clipResultSummary(text: string | null | undefined, max = 400): string | null {
+  if (!text) return null;
+  const cleaned = text.trim();
+  if (!cleaned) return null;
+  return cleaned.length > max ? `${cleaned.slice(0, max - 1)}…` : cleaned;
 }
 
 function normalizeDoneWhen(value: unknown, readonly: boolean): string[] {
@@ -342,6 +388,19 @@ function parsePendingPromotionJson(raw: string | null | undefined): PendingGoalC
 
 function rowToTask(row: StewardTaskRow): StewardTaskRecord {
   const pendingPromotion = parsePendingPromotionJson(row.pending_promotion_json);
+  const parsedRoute = row.return_route_json ? (JSON.parse(row.return_route_json) as StewardReturnRoute) : null;
+  const returnRoute: StewardReturnRoute | null = parsedRoute
+    ? {
+        ...parsedRoute,
+        ...(row.parent_goal_id && !parsedRoute.goalId ? { goalId: row.parent_goal_id } : {}),
+        ...(row.parent_thread_id && !parsedRoute.parentThreadId ? { parentThreadId: row.parent_thread_id } : {}),
+      }
+    : row.parent_goal_id || row.parent_thread_id
+      ? {
+          ...(row.parent_goal_id ? { goalId: row.parent_goal_id } : {}),
+          ...(row.parent_thread_id ? { parentThreadId: row.parent_thread_id } : {}),
+        }
+      : null;
   return {
     id: row.id,
     planId: row.plan_id,
@@ -353,6 +412,7 @@ function rowToTask(row: StewardTaskRow): StewardTaskRecord {
     agent: row.agent,
     model: row.model,
     effort: row.effort,
+    ...(row.permission_mode ? { permissionMode: row.permission_mode as StewardTaskPermissionMode } : {}),
     sourceCwd: row.source_cwd,
     resolvedCwd: row.resolved_cwd,
     lockDir: row.lock_dir,
@@ -362,7 +422,9 @@ function rowToTask(row: StewardTaskRow): StewardTaskRecord {
     status: row.status as StewardTaskStatus,
     lastTurnId: row.last_turn_id,
     ...(row.has_expected_last_turn_id === 1 ? { expectedLastTurnId: row.expected_last_turn_id } : {}),
-    returnRoute: row.return_route_json ? (JSON.parse(row.return_route_json) as StewardReturnRoute) : null,
+    returnRoute,
+    ...(row.client_request_id ? { clientRequestId: row.client_request_id } : {}),
+    ...(row.result_summary ? { resultSummary: row.result_summary } : {}),
     queueSeq: row.queue_seq,
     errorMessage: row.error_message,
     createdAt: row.created_at,
@@ -391,6 +453,8 @@ export class StewardDispatchService {
   /** Tracks in-flight startup/background promotion reconciliations per task. */
   private readonly promotionReconciliations = new Map<string, Promise<PendingGoalCreateReconcileResult | null>>();
   private readonly skipMemoryTasks = new Set<string>();
+  /** In-flight idempotent sessionHandoff requests keyed by `<parentThreadId>::<clientRequestId>`. */
+  private readonly inflightClientRequests = new Map<string, { fingerprint: string; promise: Promise<StewardSessionHandoffResult> }>();
   private projectMemoryProvider: ((projectRoot: string) => string | null) | null = null;
   private readonly unsubscribe: () => void;
   private disposed = false;
@@ -454,6 +518,7 @@ export class StewardDispatchService {
         agent TEXT NOT NULL,
         model TEXT,
         effort TEXT,
+        permission_mode TEXT,
         source_cwd TEXT NOT NULL,
         resolved_cwd TEXT NOT NULL,
         lock_dir TEXT,
@@ -465,6 +530,10 @@ export class StewardDispatchService {
         has_expected_last_turn_id INTEGER NOT NULL DEFAULT 0,
         expected_last_turn_id TEXT,
         return_route_json TEXT,
+        parent_goal_id TEXT,
+        parent_thread_id TEXT,
+        client_request_id TEXT,
+        result_summary TEXT,
         queue_seq INTEGER,
         error_message TEXT,
         created_at TEXT NOT NULL,
@@ -504,9 +573,46 @@ export class StewardDispatchService {
     if (!cols.has('pending_promotion_json')) {
       this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN pending_promotion_json TEXT`);
     }
-    this.deps.store.db.exec(
-      `CREATE INDEX IF NOT EXISTS idx_steward_tasks_promoted_goal ON steward_tasks(promoted_goal_id)`,
-    );
+    if (!cols.has('permission_mode')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN permission_mode TEXT`);
+    }
+    if (!cols.has('parent_goal_id')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN parent_goal_id TEXT`);
+    }
+    if (!cols.has('parent_thread_id')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN parent_thread_id TEXT`);
+    }
+    if (!cols.has('client_request_id')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN client_request_id TEXT`);
+    }
+    if (!cols.has('result_summary')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN result_summary TEXT`);
+    }
+    this.deps.store.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_steward_tasks_promoted_goal ON steward_tasks(promoted_goal_id);
+      CREATE INDEX IF NOT EXISTS idx_steward_tasks_parent_goal ON steward_tasks(parent_goal_id);
+      CREATE INDEX IF NOT EXISTS idx_steward_tasks_parent_thread ON steward_tasks(parent_thread_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_steward_tasks_client_req
+        ON steward_tasks(COALESCE(parent_thread_id, ''), client_request_id)
+        WHERE client_request_id IS NOT NULL;
+    `);
+    // Backfill parent Goal / thread ownership columns for tasks persisted before these columns existed.
+    this.deps.store.db.exec(`
+      UPDATE steward_tasks
+      SET
+        parent_goal_id = COALESCE(parent_goal_id, NULLIF(TRIM(json_extract(return_route_json, '$.goalId')), '')),
+        parent_thread_id = COALESCE(
+          parent_thread_id,
+          NULLIF(TRIM(json_extract(return_route_json, '$.parentThreadId')), ''),
+          CASE
+            WHEN json_extract(return_route_json, '$.channel') = 'main_conversation'
+            THEN NULLIF(TRIM(json_extract(return_route_json, '$.originId')), '')
+            ELSE NULL
+          END
+        )
+      WHERE return_route_json IS NOT NULL
+        AND (parent_goal_id IS NULL OR parent_thread_id IS NULL);
+    `);
   }
 
   private reconcileOnStart(): void {
@@ -580,18 +686,93 @@ export class StewardDispatchService {
     return (row?.max_seq ?? 0) + 1;
   }
 
+  private normalizeReturnRoute(raw: StewardReturnRoute | null | undefined): StewardReturnRoute | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const channel = typeof raw.channel === 'string' && raw.channel.trim() ? raw.channel.trim() : undefined;
+    const laneKey = typeof raw.laneKey === 'string' && raw.laneKey.trim() ? raw.laneKey.trim() : undefined;
+    const originId = typeof raw.originId === 'string' && raw.originId.trim() ? raw.originId.trim() : undefined;
+    let goalId = typeof raw.goalId === 'string' && raw.goalId.trim() ? raw.goalId.trim() : undefined;
+    const parentThreadId =
+      typeof raw.parentThreadId === 'string' && raw.parentThreadId.trim()
+        ? raw.parentThreadId.trim()
+        : channel === 'main_conversation'
+          ? originId
+          : undefined;
+    if (channel === 'main_conversation' && !parentThreadId) {
+      throw new HttpError(400, 'parent_thread_required');
+    }
+    if (parentThreadId) {
+      const parentThread = this.deps.store.getThread(parentThreadId);
+      if (!parentThread) throw new HttpError(404, 'parent_thread_not_found');
+      if (this.deps.loopx) {
+        const binding = this.deps.loopx.binding(parentThreadId);
+        if (!binding?.goalId) {
+          if (channel === 'main_conversation' || goalId) {
+            throw new HttpError(409, 'parent_thread_not_bound_to_goal');
+          }
+        } else {
+          if (goalId && goalId !== binding.goalId) {
+            throw new HttpError(409, 'parent_goal_mismatch');
+          }
+          goalId = binding.goalId;
+        }
+      }
+    }
+    if (!channel && !laneKey && !originId && !goalId && !parentThreadId) return null;
+    return {
+      ...(channel ? { channel } : {}),
+      ...(laneKey ? { laneKey } : {}),
+      ...(originId ? { originId } : {}),
+      ...(goalId ? { goalId } : {}),
+      ...(parentThreadId ? { parentThreadId } : {}),
+    };
+  }
+
+  /**
+   * Validate and resolve a Main Conversation query scope (`goalId` and/or `parentThreadId`).
+   * Rejects nonexistent parent threads (404), unbound ordinary threads (409), and mismatched goal/parent pairs (409).
+   */
+  resolveMainScope(scope: { goalId?: string | null; parentThreadId?: string | null }): {
+    goalId: string | null;
+    parentThreadId: string | null;
+    scoped: boolean;
+  } {
+    let goalId = scope.goalId?.trim() || null;
+    const parentThreadId = scope.parentThreadId?.trim() || null;
+    if (parentThreadId) {
+      const parentThread = this.deps.store.getThread(parentThreadId);
+      if (!parentThread) throw new HttpError(404, 'parent_thread_not_found');
+      if (this.deps.loopx) {
+        const binding = this.deps.loopx.binding(parentThreadId);
+        if (!binding?.goalId) {
+          throw new HttpError(409, 'parent_thread_not_bound_to_goal');
+        }
+        if (goalId && goalId !== binding.goalId) {
+          throw new HttpError(409, 'parent_goal_mismatch');
+        }
+        goalId = binding.goalId;
+      }
+    }
+    return { goalId, parentThreadId, scoped: Boolean(goalId || parentThreadId) };
+  }
+
   private insertTask(task: StewardTaskRecord): void {
+    const parentGoalId = task.returnRoute?.goalId?.trim() || null;
+    const parentThreadId =
+      task.returnRoute?.parentThreadId?.trim() ||
+      (task.returnRoute?.channel === 'main_conversation' ? task.returnRoute.originId?.trim() || null : null);
     this.deps.store.db
       .prepare(
         `INSERT INTO steward_tasks (
           id, plan_id, title, objective, done_when_json, readonly, owner_step,
-          agent, model, effort, source_cwd, resolved_cwd, lock_dir,
+          agent, model, effort, permission_mode, source_cwd, resolved_cwd, lock_dir,
           workspace_policy, workspace_resolved_json, thread_id, status,
           last_turn_id, has_expected_last_turn_id, expected_last_turn_id,
-          return_route_json, queue_seq, error_message,
+          return_route_json, parent_goal_id, parent_thread_id, client_request_id, result_summary,
+          queue_seq, error_message,
           created_at, updated_at, started_at, settled_at,
           promoted_goal_id, promoted_at, supervision_fenced
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         task.id,
@@ -604,6 +785,7 @@ export class StewardDispatchService {
         task.agent,
         task.model,
         task.effort,
+        task.permissionMode ?? null,
         task.sourceCwd,
         task.resolvedCwd,
         task.lockDir,
@@ -615,6 +797,10 @@ export class StewardDispatchService {
         task.expectedLastTurnId !== undefined ? 1 : 0,
         task.expectedLastTurnId ?? null,
         task.returnRoute ? JSON.stringify(task.returnRoute) : null,
+        parentGoalId,
+        parentThreadId,
+        task.clientRequestId ?? null,
+        task.resultSummary ?? null,
         task.queueSeq,
         task.errorMessage,
         task.createdAt,
@@ -638,6 +824,8 @@ export class StewardDispatchService {
           thread_id = ?,
           status = ?,
           last_turn_id = ?,
+          client_request_id = ?,
+          result_summary = ?,
           queue_seq = ?,
           error_message = ?,
           updated_at = ?,
@@ -656,6 +844,8 @@ export class StewardDispatchService {
         task.threadId,
         task.status,
         task.lastTurnId,
+        task.clientRequestId ?? null,
+        task.resultSummary ?? null,
         task.queueSeq,
         task.errorMessage,
         task.updatedAt,
@@ -1083,8 +1273,15 @@ export class StewardDispatchService {
     return row ? this.hydrateTask(rowToTask(row)) : null;
   }
 
-  listTasks(opts: { status?: StewardTaskStatus | null; planId?: string | null; limit?: number } = {}): StewardTaskRecord[] {
+  listTasks(opts: {
+    status?: StewardTaskStatus | null;
+    planId?: string | null;
+    goalId?: string | null;
+    parentThreadId?: string | null;
+    limit?: number;
+  } = {}): StewardTaskRecord[] {
     const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
+    const scope = this.resolveMainScope({ goalId: opts.goalId, parentThreadId: opts.parentThreadId });
     const where: string[] = [];
     const args: Array<string | number> = [];
     if (opts.status) {
@@ -1095,11 +1292,104 @@ export class StewardDispatchService {
       where.push('plan_id = ?');
       args.push(opts.planId);
     }
+    if (scope.goalId && scope.parentThreadId) {
+      where.push('(parent_goal_id = ? OR (parent_goal_id IS NULL AND parent_thread_id = ?))');
+      args.push(scope.goalId, scope.parentThreadId);
+    } else if (scope.goalId) {
+      where.push('parent_goal_id = ?');
+      args.push(scope.goalId);
+    } else if (scope.parentThreadId) {
+      where.push('parent_thread_id = ?');
+      args.push(scope.parentThreadId);
+    }
     const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const rows = this.deps.store.db
       .prepare(`SELECT * FROM steward_tasks ${clause} ORDER BY created_at DESC, rowid DESC LIMIT ?`)
       .all(...args, limit) as unknown as StewardTaskRow[];
     return rows.map((row) => this.hydrateTask(rowToTask(row)));
+  }
+
+  /**
+   * Return ALL dispatched child thread IDs owned by the given Goal and/or Main Conversation thread.
+   * Queries SQL without `LIMIT` so ownership filtering never drops older active/waiting child threads.
+   */
+  scopeThreadIds(scopeInput: { goalId?: string | null; parentThreadId?: string | null }): Set<string> {
+    const scope = this.resolveMainScope(scopeInput);
+    const out = new Set<string>();
+    if (!scope.scoped) return out;
+    const where: string[] = ['thread_id IS NOT NULL'];
+    const args: string[] = [];
+    if (scope.goalId && scope.parentThreadId) {
+      where.push('(parent_goal_id = ? OR (parent_goal_id IS NULL AND parent_thread_id = ?))');
+      args.push(scope.goalId, scope.parentThreadId);
+    } else if (scope.goalId) {
+      where.push('parent_goal_id = ?');
+      args.push(scope.goalId);
+    } else if (scope.parentThreadId) {
+      where.push('parent_thread_id = ?');
+      args.push(scope.parentThreadId);
+    }
+    const rows = this.deps.store.db
+      .prepare(`SELECT DISTINCT thread_id FROM steward_tasks WHERE ${where.join(' AND ')}`)
+      .all(...args) as Array<{ thread_id: string }>;
+    for (const row of rows) {
+      if (row.thread_id) out.add(row.thread_id);
+    }
+    return out;
+  }
+
+  /** Return ALL task IDs owned by the given Goal and/or Main Conversation thread (untruncated). */
+  scopeTaskIds(scopeInput: { goalId?: string | null; parentThreadId?: string | null }): Set<string> {
+    const scope = this.resolveMainScope(scopeInput);
+    const out = new Set<string>();
+    if (!scope.scoped) return out;
+    const where: string[] = [];
+    const args: string[] = [];
+    if (scope.goalId && scope.parentThreadId) {
+      where.push('(parent_goal_id = ? OR (parent_goal_id IS NULL AND parent_thread_id = ?))');
+      args.push(scope.goalId, scope.parentThreadId);
+    } else if (scope.goalId) {
+      where.push('parent_goal_id = ?');
+      args.push(scope.goalId);
+    } else if (scope.parentThreadId) {
+      where.push('parent_thread_id = ?');
+      args.push(scope.parentThreadId);
+    }
+    const rows = this.deps.store.db
+      .prepare(`SELECT id FROM steward_tasks WHERE ${where.join(' AND ')}`)
+      .all(...args) as Array<{ id: string }>;
+    for (const row of rows) {
+      if (row.id) out.add(row.id);
+    }
+    return out;
+  }
+
+  /** Return all owning Main Conversation parent thread IDs for a dispatched child thread. */
+  parentThreadsForChild(childThreadId: string): string[] {
+    const rows = this.deps.store.db
+      .prepare(
+        `SELECT DISTINCT parent_thread_id FROM steward_tasks
+         WHERE thread_id = ? AND parent_thread_id IS NOT NULL`,
+      )
+      .all(childThreadId) as Array<{ parent_thread_id: string }>;
+    return rows.map((r) => r.parent_thread_id).filter(Boolean);
+  }
+
+  private findTaskByClientRequest(parentThreadId: string | null, clientRequestId: string): StewardTaskRecord | null {
+    const row = this.deps.store.db
+      .prepare(
+        `SELECT * FROM steward_tasks
+         WHERE COALESCE(parent_thread_id, '') = ? AND client_request_id = ?
+         LIMIT 1`,
+      )
+      .get(parentThreadId ?? '', clientRequestId) as unknown as StewardTaskRow | undefined;
+    return row ? this.hydrateTask(rowToTask(row)) : null;
+  }
+
+  private releaseClientRequestKey(taskId: string): void {
+    this.deps.store.db
+      .prepare(`UPDATE steward_tasks SET client_request_id = NULL WHERE id = ?`)
+      .run(taskId);
   }
 
   private hydrateTask(task: StewardTaskRecord): StewardTaskRecord {
@@ -1223,16 +1513,39 @@ export class StewardDispatchService {
     return { useWorktree: false, lockDir: canonicalPath(sourceCwd), effectivePolicy: policy };
   }
 
-  private permissionModeFor(agentId: string, readonly: boolean): string | undefined {
+  private permissionModeFor(
+    agentId: string,
+    readonly: boolean,
+    requested?: StewardTaskPermissionMode | null,
+  ): string | undefined {
     const adapter = this.deps.adapters?.get(agentId);
-    const modes = (adapter?.capabilities.permissionModes ?? []) as readonly string[];
-    if (readonly) {
+    if (!adapter) {
+      return requested ?? (readonly ? 'read_only' : undefined);
+    }
+    const modes = (adapter.capabilities.permissionModes ?? []) as readonly string[];
+    const wantsReadOnly = requested === 'read_only' || (!requested && readonly);
+    const wantsAsk = requested === 'ask';
+
+    // Fail closed: never downgrade explicit read_only or ask to auto_edit / full_access / undefined.
+    if (wantsReadOnly) {
       if (modes.includes('read_only')) return 'read_only';
       if (modes.includes('ask')) return 'ask';
-      return undefined;
+      throw new HttpError(400, `unsupported_permission_mode:${agentId}:${requested ?? 'read_only'}`);
+    }
+    if (wantsAsk) {
+      if (modes.includes('ask')) return 'ask';
+      throw new HttpError(400, `unsupported_permission_mode:${agentId}:ask`);
+    }
+    if (requested) {
+      if (modes.length > 0) {
+        if (modes.includes(requested)) return requested;
+        throw new HttpError(400, `unsupported_permission_mode:${agentId}:${requested}`);
+      }
+      if (requested === 'auto_edit') return undefined;
+      throw new HttpError(400, `unsupported_permission_mode:${agentId}:${requested}`);
     }
     if (modes.includes('auto_edit')) return 'auto_edit';
-    return adapter?.capabilities.defaultPermissionMode;
+    return adapter.capabilities.defaultPermissionMode;
   }
 
   private workModeFor(agentId: string, readonly: boolean): 'execute' | 'plan' {
@@ -1246,6 +1559,11 @@ export class StewardDispatchService {
     const userIntervened = err instanceof HttpError && err.status === 409 && err.message === 'user_intervened';
     task.status = userIntervened ? 'user_intervened' : 'failed';
     task.errorMessage = userIntervened ? 'user_intervened' : (err instanceof Error ? err.message : String(err));
+    // Release clientRequestId ONLY when initial launch failed before any child thread was ever created (`threadId === null`).
+    // Once a thread exists, failed/cancelled tasks keep their idempotency key so retries reuse the original state without restarting.
+    if (!userIntervened && task.threadId === null && task.clientRequestId) {
+      task.clientRequestId = null;
+    }
     task.settledAt = now;
     task.updatedAt = now;
     task.workspaceResolved = {
@@ -1284,7 +1602,7 @@ export class StewardDispatchService {
             cwd: task.sourceCwd,
             title: task.title,
             worktree: opts.useWorktree,
-            permissionMode: this.permissionModeFor(task.agent, task.readonly),
+            permissionMode: this.permissionModeFor(task.agent, task.readonly, task.permissionMode),
             workMode: this.workModeFor(task.agent, task.readonly),
             model: task.model,
             effort: task.effort,
@@ -1333,9 +1651,20 @@ export class StewardDispatchService {
       this.updateTask(task);
       return { task, turnId, queuedId };
     } catch (err) {
+      const origClientRequestId = task.clientRequestId ?? null;
+      const neverStarted = task.threadId === null;
       task.startedAt = prevStartedAt;
       this.failTaskLaunch(task, err, opts.suppressAutoDrain === true);
-      throw err;
+      if (err instanceof HttpError) {
+        throw err;
+      }
+      throw new HttpError(503, err instanceof Error ? err.message : String(err), {
+        code: 'task_launch_failed',
+        retryable: neverStarted,
+        taskId: task.id,
+        ...(task.threadId ? { threadId: task.threadId } : {}),
+        ...(origClientRequestId ? { clientRequestId: origClientRequestId } : {}),
+      });
     }
   }
 
@@ -1411,6 +1740,7 @@ export class StewardDispatchService {
 
     const planId = `plan_${randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
+    const returnRoute = this.normalizeReturnRoute(input.returnRoute);
 
     // Validate all tasks before mutating anything.
     const prepared: StewardTaskRecord[] = [];
@@ -1420,13 +1750,17 @@ export class StewardDispatchService {
       const objective = (item.objective ?? '').trim();
       if (!title) throw new HttpError(400, 'task_title_required');
       if (!objective) throw new HttpError(400, 'task_objective_required');
-      const readonly = item.readonly === true;
+      const readonly = item.readonly === true || item.permissionMode === 'read_only';
       const doneWhen = normalizeDoneWhen(item.doneWhen, readonly);
       const ownerStep = normalizeOwnerStep(item.ownerStep);
       if (ownerStep) ownerSteps.add(ownerStep);
+      const permissionMode = normalizeTaskPermissionMode(item.permissionMode, readonly);
+      const clientRequestId = normalizeClientRequestId(item.clientRequestId);
       const workspacePolicy = normalizeWorkspacePolicy(item.workspace, readonly);
       const sourceCwd = this.resolveCwd({ cwd: item.cwd, repo: item.repo });
       const agent = await this.resolveAgent(item.agent);
+      // Validate permission compatibility before persisting any task row.
+      this.permissionModeFor(agent, readonly, permissionMode);
 
       const taskId = `task_${randomUUID().slice(0, 12)}`;
       if (item.skipProjectMemory === true) {
@@ -1443,6 +1777,7 @@ export class StewardDispatchService {
         agent,
         model: item.model ?? null,
         effort: item.effort ?? null,
+        ...(permissionMode ? { permissionMode } : {}),
         sourceCwd,
         resolvedCwd: sourceCwd,
         lockDir: null,
@@ -1457,7 +1792,8 @@ export class StewardDispatchService {
         threadId: null,
         status: 'awaiting_approval',
         lastTurnId: null,
-        returnRoute: input.returnRoute ?? null,
+        returnRoute,
+        ...(clientRequestId ? { clientRequestId } : {}),
         queueSeq: null,
         errorMessage: null,
         createdAt: now,
@@ -1554,159 +1890,300 @@ export class StewardDispatchService {
    *   enforces `expectedLastTurnId` optimistic concurrency fence (`409 user_intervened`), and sends message.
    */
   async sessionHandoff(input: StewardSessionHandoffInput): Promise<StewardSessionHandoffResult> {
-    if (input.mode === 'spawn') {
-      const objective = (input.objective ?? input.message ?? '').trim();
-      const title = (input.title ?? objective.split('\n')[0]?.slice(0, 60) ?? '').trim();
-      const plan = await this.taskPlan({
-        tasks: [
-          {
-            title,
-            objective,
-            doneWhen: input.doneWhen,
-            readonly: input.readonly,
-            cwd: input.cwd,
-            repo: input.repo,
-            agent: input.agent,
-            model: input.model,
-            effort: input.effort,
-            workspace: input.workspace,
-            ownerStep: input.ownerStep,
-          },
-        ],
-        requireApproval: input.requireApproval,
-        returnRoute: input.returnRoute,
-      });
-      const task = plan.tasks[0]!;
-      return {
-        mode: 'spawn',
-        task,
-        threadId: task.threadId,
-        turnId: task.lastTurnId,
-        queuedId: null,
-        imported: false,
-      };
-    }
-
-    if (input.mode !== 'continue') {
+    if (input.mode !== 'spawn' && input.mode !== 'continue') {
       throw new HttpError(400, `invalid_handoff_mode:${String(input.mode)}`);
     }
+    const returnRoute = this.normalizeReturnRoute(input.returnRoute);
+    const parentThreadId = returnRoute?.parentThreadId ?? null;
+    const clientRequestId = normalizeClientRequestId(input.clientRequestId);
 
-    const message = (input.message ?? input.objective ?? '').trim();
-    if (!message) throw new HttpError(400, 'handoff_message_required');
-    const targetKind = input.targetKind;
-    const targetId = (input.targetId ?? '').trim();
-    if (targetKind !== 'workbench_thread' && targetKind !== 'local_session') {
-      throw new HttpError(400, 'invalid_target_kind');
-    }
-    if (!targetId) throw new HttpError(400, 'missing_target_id');
+    const run = async (): Promise<StewardSessionHandoffResult> => {
+      if (input.mode === 'spawn') {
+        const objective = (input.objective ?? input.message ?? '').trim();
+        const title = (input.title ?? objective.split('\n')[0]?.slice(0, 60) ?? '').trim();
+        if (!objective) throw new HttpError(400, 'task_objective_required');
+        if (!title) throw new HttpError(400, 'task_title_required');
+        const readonly = input.readonly === true || input.permissionMode === 'read_only';
+        const doneWhen =
+          input.doneWhen !== undefined
+            ? input.doneWhen
+            : !readonly && returnRoute?.channel === 'main_conversation'
+              ? [title]
+              : undefined;
+        const resolvedCwd = this.resolveCwd({ cwd: input.cwd, repo: input.repo });
+        const resolvedAgent = await this.resolveAgent(input.agent);
+        const permissionMode = normalizeTaskPermissionMode(input.permissionMode, readonly);
+        // Validate adapter permission compatibility up front before creating any row or checking retries.
+        this.permissionModeFor(resolvedAgent, readonly, permissionMode);
 
-    const ownerStep = normalizeOwnerStep(input.ownerStep);
-    const readonly = input.readonly === true;
-    const doneWhen = input.doneWhen ? normalizeDoneWhen(input.doneWhen, true) : [];
+        if (clientRequestId) {
+          const existing = this.findTaskByClientRequest(parentThreadId, clientRequestId);
+          if (existing) {
+            if (existing.status === 'failed' && existing.threadId === null) {
+              this.releaseClientRequestKey(existing.id);
+            } else {
+              const existingFp = JSON.stringify({
+                mode: 'spawn',
+                agent: existing.agent,
+                cwd: canonicalPath(existing.sourceCwd),
+                objective: existing.objective,
+                readonly: existing.readonly,
+                permissionMode: existing.permissionMode ?? null,
+              });
+              const currentFp = JSON.stringify({
+                mode: 'spawn',
+                agent: resolvedAgent,
+                cwd: canonicalPath(resolvedCwd),
+                objective,
+                readonly,
+                permissionMode: permissionMode ?? null,
+              });
+              if (existingFp !== currentFp) {
+                throw new HttpError(409, 'client_request_id_conflict', {
+                  code: 'client_request_id_conflict',
+                  existingTaskId: existing.id,
+                });
+              }
+              return {
+                mode: 'spawn',
+                task: existing,
+                threadId: existing.threadId,
+                turnId: existing.lastTurnId,
+                queuedId: null,
+                imported: false,
+                reused: true,
+              };
+            }
+          }
+        }
 
-    let thread: ThreadView;
-    let imported = false;
-    if (targetKind === 'local_session') {
-      const agent = (input.agent ?? '').trim();
-      if (!agent) throw new HttpError(400, 'agent_required_for_local_session');
-      const existing = this.deps.store.findThreadByAgentSession(agent, targetId);
-      if (existing) {
-        thread = this.deps.manager.threadView(existing.id);
-      } else {
-        // Strict: addDirectory is always false so Steward never silently widens workdir allowlist.
-        thread = await this.deps.manager.importSession({ agent, sessionId: targetId, addDirectory: false });
-        imported = true;
+        const plan = await this.taskPlan({
+          tasks: [
+            {
+              title,
+              objective,
+              doneWhen,
+              readonly,
+              cwd: resolvedCwd,
+              agent: resolvedAgent,
+              model: input.model,
+              effort: input.effort,
+              permissionMode,
+              workspace: input.workspace,
+              ownerStep: input.ownerStep,
+              clientRequestId,
+            },
+          ],
+          requireApproval: input.requireApproval,
+          returnRoute,
+        });
+        const task = plan.tasks[0]!;
+        if (parentThreadId && parentThreadId !== task.threadId) {
+          this.deps.manager.notifyCoordination(parentThreadId);
+        }
+        return {
+          mode: 'spawn',
+          task,
+          threadId: task.threadId,
+          turnId: task.lastTurnId,
+          queuedId: null,
+          imported: false,
+        };
       }
-    } else {
-      const record = this.deps.store.getThread(targetId);
-      if (!record) throw new HttpError(404, 'thread_not_found');
-      thread = this.deps.manager.threadView(targetId);
-    }
 
-    if (!isWithinWorkdirs(thread.cwd, this.deps.manager.allowedWorkdirs)) {
-      throw new HttpError(400, `cwd_outside_workdirs:${thread.cwd}`);
-    }
+      const message = (input.message ?? input.objective ?? '').trim();
+      if (!message) throw new HttpError(400, 'handoff_message_required');
+      const targetKind = input.targetKind;
+      const targetId = (input.targetId ?? '').trim();
+      if (targetKind !== 'workbench_thread' && targetKind !== 'local_session') {
+        throw new HttpError(400, 'invalid_target_kind');
+      }
+      if (!targetId) throw new HttpError(400, 'missing_target_id');
 
-    if (
-      input.expectedLastTurnId !== undefined &&
-      input.expectedLastTurnId !== null &&
-      typeof input.expectedLastTurnId !== 'string'
-    ) {
-      throw new HttpError(400, 'invalid_expected_last_turn_id');
-    }
+      const ownerStep = normalizeOwnerStep(input.ownerStep);
+      const readonly = input.readonly === true || input.permissionMode === 'read_only';
+      const permissionMode = normalizeTaskPermissionMode(input.permissionMode, readonly);
+      const doneWhen = input.doneWhen ? normalizeDoneWhen(input.doneWhen, true) : [];
 
-    // Optimistic concurrency fence: fail-closed with 409 user_intervened if newer turn landed.
-    const actualLastTurnId = this.deps.store.listTurns(thread.id).at(-1)?.turnId ?? null;
-    if (input.expectedLastTurnId !== undefined && input.expectedLastTurnId !== actualLastTurnId) {
-      throw new HttpError(409, 'user_intervened');
-    }
+      let thread: ThreadView;
+      let imported = false;
+      if (targetKind === 'local_session') {
+        const agent = (input.agent ?? '').trim();
+        if (!agent) throw new HttpError(400, 'agent_required_for_local_session');
+        const existing = this.deps.store.findThreadByAgentSession(agent, targetId);
+        if (existing) {
+          thread = this.deps.manager.threadView(existing.id);
+        } else {
+          // Strict: addDirectory is always false so Steward never silently widens workdir allowlist.
+          thread = await this.deps.manager.importSession({ agent, sessionId: targetId, addDirectory: false });
+          imported = true;
+        }
+      } else {
+        const record = this.deps.store.getThread(targetId);
+        if (!record) throw new HttpError(404, 'thread_not_found');
+        thread = this.deps.manager.threadView(targetId);
+      }
 
-    const now = new Date().toISOString();
-    const hasWorktree = Boolean(thread.worktree);
-    const workspacePolicy: StewardWorkspacePolicy = readonly ? 'none' : hasWorktree ? 'new' : 'existing_queue';
-    const task: StewardTaskRecord = {
-      id: `task_${randomUUID().slice(0, 12)}`,
-      planId: null,
-      title: (input.title ?? thread.title).trim() || thread.title,
-      objective: message,
-      doneWhen,
-      readonly,
-      ownerStep,
-      agent: thread.agent,
-      model: thread.model,
-      effort: thread.effort,
-      sourceCwd: thread.cwd,
-      resolvedCwd: thread.cwd,
-      lockDir: !readonly && !hasWorktree ? canonicalPath(thread.cwd) : null,
-      workspacePolicy,
-      workspaceResolved: {
-        path: thread.cwd,
-        worktree: thread.worktree ?? null,
-        queued: false,
-        queuedBehindTaskId: null,
-        queuePosition: null,
-      },
-      threadId: thread.id,
-      status: 'awaiting_approval',
-      lastTurnId: actualLastTurnId,
-      ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}),
-      returnRoute: input.returnRoute ?? null,
-      queueSeq: null,
-      errorMessage: null,
-      createdAt: now,
-      updatedAt: now,
-      startedAt: null,
-      settledAt: null,
-      promotedGoalId: null,
-      promotedAt: null,
-      supervisionFenced: false,
-    };
-    this.insertTask(task);
+      if (!isWithinWorkdirs(thread.cwd, this.deps.manager.allowedWorkdirs)) {
+        throw new HttpError(400, `cwd_outside_workdirs:${thread.cwd}`);
+      }
+      if (permissionMode) {
+        this.permissionModeFor(thread.agent, readonly, permissionMode);
+      }
 
-    if (ownerStep || input.requireApproval === true) {
+      if (
+        input.expectedLastTurnId !== undefined &&
+        input.expectedLastTurnId !== null &&
+        typeof input.expectedLastTurnId !== 'string'
+      ) {
+        throw new HttpError(400, 'invalid_expected_last_turn_id');
+      }
+
+      // Check idempotency BEFORE expectedLastTurnId so retries of an already-succeeded/threaded continue
+      // return the same child task without restarting or spuriously failing with 409 user_intervened.
+      if (clientRequestId) {
+        const existing = this.findTaskByClientRequest(parentThreadId, clientRequestId);
+        if (existing) {
+          if (existing.status === 'failed' && existing.threadId === null) {
+            this.releaseClientRequestKey(existing.id);
+          } else {
+            const sameExpected =
+              existing.expectedLastTurnId === undefined
+                ? input.expectedLastTurnId === undefined
+                : existing.expectedLastTurnId === input.expectedLastTurnId;
+            if (existing.threadId !== thread.id || existing.objective !== message || !sameExpected) {
+              throw new HttpError(409, 'client_request_id_conflict', {
+                code: 'client_request_id_conflict',
+                existingTaskId: existing.id,
+              });
+            }
+            return {
+              mode: 'continue',
+              task: existing,
+              threadId: existing.threadId,
+              turnId: existing.lastTurnId,
+              queuedId: null,
+              imported: false,
+              reused: true,
+            };
+          }
+        }
+      }
+
+      // Optimistic concurrency fence: fail-closed with 409 user_intervened if newer turn landed.
+      const actualLastTurnId = this.deps.store.listTurns(thread.id).at(-1)?.turnId ?? null;
+      if (input.expectedLastTurnId !== undefined && input.expectedLastTurnId !== actualLastTurnId) {
+        throw new HttpError(409, 'user_intervened');
+      }
+
+      const now = new Date().toISOString();
+      const hasWorktree = Boolean(thread.worktree);
+      const workspacePolicy: StewardWorkspacePolicy = readonly ? 'none' : hasWorktree ? 'new' : 'existing_queue';
+      const task: StewardTaskRecord = {
+        id: `task_${randomUUID().slice(0, 12)}`,
+        planId: null,
+        title: (input.title ?? thread.title).trim() || thread.title,
+        objective: message,
+        doneWhen,
+        readonly,
+        ownerStep,
+        agent: thread.agent,
+        model: thread.model,
+        effort: thread.effort,
+        ...(permissionMode ? { permissionMode } : {}),
+        sourceCwd: thread.cwd,
+        resolvedCwd: thread.cwd,
+        lockDir: !readonly && !hasWorktree ? canonicalPath(thread.cwd) : null,
+        workspacePolicy,
+        workspaceResolved: {
+          path: thread.cwd,
+          worktree: thread.worktree ?? null,
+          queued: false,
+          queuedBehindTaskId: null,
+          queuePosition: null,
+        },
+        threadId: thread.id,
+        status: 'awaiting_approval',
+        lastTurnId: actualLastTurnId,
+        ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}),
+        returnRoute,
+        ...(clientRequestId ? { clientRequestId } : {}),
+        queueSeq: null,
+        errorMessage: null,
+        createdAt: now,
+        updatedAt: now,
+        startedAt: null,
+        settledAt: null,
+        promotedGoalId: null,
+        promotedAt: null,
+        supervisionFenced: false,
+      };
+      this.insertTask(task);
+
+      if (ownerStep || input.requireApproval === true) {
+        return {
+          mode: 'continue',
+          task,
+          threadId: thread.id,
+          turnId: null,
+          queuedId: null,
+          imported,
+        };
+      }
+
+      const dispatched = await this.dispatchPersistedTask(task, {
+        existingThreadId: thread.id,
+        promptOverride: message,
+        queueIfThreadBusy: input.queue === true,
+      });
+      if (parentThreadId && parentThreadId !== thread.id) {
+        this.deps.manager.notifyCoordination(parentThreadId);
+      }
       return {
         mode: 'continue',
-        task,
+        task: dispatched.task,
         threadId: thread.id,
-        turnId: null,
-        queuedId: null,
+        turnId: dispatched.turnId,
+        queuedId: dispatched.queuedId,
         imported,
       };
+    };
+
+    // Deduplicate concurrent identical clientRequestId calls synchronously BEFORE any await.
+    if (clientRequestId) {
+      const key = `${parentThreadId ?? ''}::${clientRequestId}`;
+      const rawFingerprint = JSON.stringify({
+        mode: input.mode,
+        agent: (input.agent ?? '').trim(),
+        cwd: (input.cwd ?? '').trim(),
+        repo: (input.repo ?? '').trim(),
+        objective: (input.objective ?? input.message ?? '').trim(),
+        readonly: input.readonly === true || input.permissionMode === 'read_only',
+        permissionMode: input.permissionMode ?? null,
+        targetKind: input.targetKind ?? null,
+        targetId: (input.targetId ?? '').trim(),
+        expectedLastTurnId: input.expectedLastTurnId === undefined ? '__omitted__' : input.expectedLastTurnId,
+      });
+      const inflight = this.inflightClientRequests.get(key);
+      if (inflight) {
+        if (inflight.fingerprint !== rawFingerprint) {
+          throw new HttpError(409, 'client_request_id_conflict');
+        }
+        const prior = await inflight.promise;
+        return { ...prior, reused: true };
+      }
+      const promise = run();
+      this.inflightClientRequests.set(key, { fingerprint: rawFingerprint, promise });
+      try {
+        return await promise;
+      } finally {
+        if (this.inflightClientRequests.get(key)?.promise === promise) {
+          this.inflightClientRequests.delete(key);
+        }
+      }
     }
 
-    const dispatched = await this.dispatchPersistedTask(task, {
-      existingThreadId: thread.id,
-      promptOverride: message,
-      queueIfThreadBusy: input.queue === true,
-    });
-    return {
-      mode: 'continue',
-      task: dispatched.task,
-      threadId: thread.id,
-      turnId: dispatched.turnId,
-      queuedId: dispatched.queuedId,
-      imported,
-    };
+    return run();
   }
 
   /** Send a direct follow-up message to an existing Workbench thread with optional concurrency fence. */
@@ -1797,6 +2274,20 @@ export class StewardDispatchService {
 
   private onThreadEvent(ev: StoredEvent): void {
     if (this.disposed) return;
+    if (
+      ev.type === 'approval.request' ||
+      ev.type === 'approval.resolved' ||
+      ev.type === 'input.request' ||
+      ev.type === 'input.resolved' ||
+      ev.type === 'turn.started'
+    ) {
+      for (const parentId of this.parentThreadsForChild(ev.threadId)) {
+        if (parentId !== ev.threadId) {
+          this.deps.manager.notifyCoordination(parentId);
+        }
+      }
+      return;
+    }
     if (ev.type !== 'turn.done' && ev.type !== 'turn.error') return;
     const rows = this.deps.store.db
       .prepare(`SELECT * FROM steward_tasks WHERE thread_id = ? AND status = 'running'`)
@@ -1807,7 +2298,11 @@ export class StewardDispatchService {
     const isError = ev.type === 'turn.error';
     const stopReason = typeof ev.data?.stopReason === 'string' ? ev.data.stopReason : null;
     const errMsg = isError && typeof ev.data?.message === 'string' ? ev.data.message : null;
+    const answerSummary = isError
+      ? clipResultSummary(errMsg)
+      : clipResultSummary(turnAnswer(this.deps.store.listEvents(ev.threadId), ev.turnId, 400));
     const lockDirs = new Set<string>();
+    const notifyParents = new Set<string>();
 
     for (const row of rows) {
       // Only settle and release directory occupancy on the SAME Turn's terminal event.
@@ -1832,10 +2327,26 @@ export class StewardDispatchService {
       this.deps.store.db
         .prepare(
           `UPDATE steward_tasks SET status = ?, last_turn_id = COALESCE(?, last_turn_id),
+           result_summary = COALESCE(?, result_summary),
            error_message = ?, settled_at = ?, updated_at = ? WHERE id = ?`,
         )
-        .run(nextStatus, ev.turnId ?? null, nextStatus === 'cancelled' ? null : errMsg, now, now, row.id);
+        .run(
+          nextStatus,
+          ev.turnId ?? null,
+          nextStatus === 'cancelled' ? null : answerSummary,
+          nextStatus === 'cancelled' ? null : errMsg,
+          now,
+          now,
+          row.id,
+        );
       if (row.lock_dir) lockDirs.add(row.lock_dir);
+      if (row.parent_thread_id && row.parent_thread_id !== ev.threadId) {
+        notifyParents.add(row.parent_thread_id);
+      }
+    }
+
+    for (const parentId of notifyParents) {
+      this.deps.manager.notifyCoordination(parentId);
     }
 
     for (const lockDir of lockDirs) {

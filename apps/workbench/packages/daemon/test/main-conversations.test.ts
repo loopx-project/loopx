@@ -1,0 +1,811 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, request as httpRequest, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { AttachmentStore } from '../src/attachments.js';
+import { goalContextBlock } from '../src/adapters/loopx/context.js';
+import { LoopxService } from '../src/adapters/loopx/service.js';
+import type {
+  AgentAdapter,
+  AgentSession,
+  ModelOption,
+  PermissionMode,
+  StartOptions,
+} from '../src/adapters/types.js';
+import { HttpError } from '../src/errors.js';
+import { createHttpServer, listenPrivate } from '../src/http.js';
+import { LocalSessions } from '../src/local-sessions.js';
+import { StewardLedgerService, stewardServer } from '../src/steward-ledger.js';
+import { Store } from '../src/store.js';
+import { ThreadManager } from '../src/threads.js';
+import { Workdirs } from '../src/workdirs.js';
+
+class MockAdapter implements AgentAdapter {
+  readonly starts: Array<{ cwd: string; permissionMode: string; coordinationEnv?: Record<string, string> }> = [];
+  failNextStarts = 0;
+  delayAvailableMs = 0;
+
+  constructor(
+    readonly id: string,
+    readonly label: string,
+    readonly permissionModes: readonly PermissionMode[],
+    readonly defaultPermissionMode?: PermissionMode,
+    private readonly triggerApprovalOnKeyword = false,
+  ) {}
+
+  get capabilities() {
+    return {
+      resume: true,
+      approvals: this.permissionModes.includes('ask'),
+      permissionModes: this.permissionModes,
+      ...(this.defaultPermissionMode ? { defaultPermissionMode: this.defaultPermissionMode } : {}),
+      effortLevels: [] as const,
+      images: false,
+      deleteSession: false,
+      history: true,
+      quota: false,
+      fork: false,
+      forkAt: false,
+      multiAccount: false,
+      forkInto: false,
+    };
+  }
+
+  async available(): Promise<boolean> {
+    if (this.delayAvailableMs > 0) {
+      await new Promise((r) => setTimeout(r, this.delayAvailableMs));
+    }
+    return true;
+  }
+
+  async models(): Promise<ModelOption[]> {
+    return [];
+  }
+
+  async start(opts: StartOptions): Promise<AgentSession> {
+    if (this.failNextStarts > 0) {
+      this.failNextStarts -= 1;
+      throw new Error('simulated_transient_adapter_start_failure');
+    }
+    this.starts.push({
+      cwd: opts.cwd,
+      permissionMode: opts.permissionMode,
+      coordinationEnv: opts.coordinationEnv,
+    });
+    let mode = opts.permissionMode;
+    let counter = 0;
+    return {
+      id: `${this.id}-sess-${this.starts.length}`,
+      prompt: async (input, callbacks) => {
+        counter += 1;
+        if (this.triggerApprovalOnKeyword && input.text.includes('need-approve') && mode === 'ask') {
+          const decision = await callbacks.requestApproval({
+            title: `Approve ${input.text.slice(0, 40)}`,
+            options: [
+              { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+            ],
+            toolCall: {},
+          });
+          const label = 'cancelled' in decision ? 'cancelled' : decision.optionId;
+          callbacks.emit({ type: 'message.delta', data: { text: `approved:${label}` } });
+          return { stopReason: 'end_turn' };
+        }
+        callbacks.emit({ type: 'message.delta', data: { text: `ok:${this.id}:${counter}:${input.text.slice(0, 50)}` } });
+        return { stopReason: 'end_turn' };
+      },
+      setPermissionMode: async (next) => {
+        mode = next;
+      },
+      cancel: async () => undefined,
+      close: async () => undefined,
+    };
+  }
+}
+
+function callUnixSocket(
+  socketPath: string,
+  body: unknown,
+  token?: string,
+): Promise<{ status: number; json: Record<string, any> }> {
+  const payload = JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        socketPath,
+        path: '/rpc',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(c as Buffer));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          resolve({ status: res.statusCode ?? 0, json: text ? JSON.parse(text) : {} });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error('timed out waiting for condition');
+}
+
+async function createHarness(opts: { coreProposals?: unknown[] } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'main-conv-test-'));
+  const wsA = join(dir, 'project-a');
+  const wsB = join(dir, 'project-b');
+  const subA = join(wsA, 'nested');
+  mkdirSync(subA, { recursive: true });
+  mkdirSync(wsB, { recursive: true });
+  const dataDir = join(dir, 'data');
+
+  let coreServer: Server | null = null;
+  let coreUrl: URL | null = null;
+  if (opts.coreProposals) {
+    coreServer = createServer((req, res) => {
+      if (req.url?.startsWith('/api/actions')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(
+          JSON.stringify({ proposals: opts.coreProposals }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((r) => coreServer!.listen(0, '127.0.0.1', () => r()));
+    const addr = coreServer.address();
+    assert.ok(addr && typeof addr === 'object');
+    coreUrl = new URL(`http://127.0.0.1:${addr.port}`);
+  }
+
+  const claude = new MockAdapter('claude', 'Claude', ['ask', 'auto_edit', 'full_access'], 'auto_edit', true);
+  const codex = new MockAdapter('codex', 'Codex', ['ask', 'auto_edit', 'full_access'], 'auto_edit', true);
+  const writeOnlyAgent = new MockAdapter('traex', 'WriteOnly', ['auto_edit', 'full_access'], 'auto_edit', false);
+  const noModeAgent = new MockAdapter('pi', 'NoMode', [], undefined, false);
+  const adapters = new Map<string, AgentAdapter>([
+    ['claude', claude],
+    ['codex', codex],
+    ['traex', writeOnlyAgent],
+    ['pi', noModeAgent],
+  ]);
+
+  const store = new Store(dataDir);
+  const attachments = new AttachmentStore(dataDir);
+  const dirs = new Workdirs([wsA, wsB]);
+  const manager = new ThreadManager(store, adapters, dirs, attachments);
+  const loopx = new LoopxService({ dataDir, adapters, dirs, ...(coreUrl ? { core: coreUrl } : {}) });
+  loopx.attach(manager);
+  manager.loopx = loopx;
+
+  const localSessions = new LocalSessions(
+    {
+      adapters,
+      workdirs: () => manager.allowedWorkdirs,
+      hidden: () => [],
+      importedSessions: () => store.agentSessionOwners(),
+      instances: () => [],
+      listAll: () => false,
+    },
+    { enabled: false },
+  );
+
+  const ledger = new StewardLedgerService({
+    store,
+    manager,
+    localSessions,
+    adapters,
+    loopx,
+    coreUrl,
+    dataDir,
+  });
+  manager.mainConversationEnv = (tid) => ledger.mainConversationEnvironment(tid);
+  const sockServer = stewardServer(ledger);
+  assert.equal(await listenPrivate(sockServer, ledger.socketPath), true);
+
+  const token = 'test-http-token';
+  const httpServer = createHttpServer({
+    manager,
+    loopx,
+    stewardLedger: ledger,
+    token,
+    webDir: null,
+    version: '0.1.0-test',
+  });
+  await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', () => r()));
+  const httpAddr = httpServer.address();
+  assert.ok(httpAddr && typeof httpAddr === 'object');
+  const httpBase = `http://127.0.0.1:${httpAddr.port}`;
+
+  const bindGoalThread = async (goalId: string, workspace: string, permission: 'read_only' | 'workspace_auto', title: string) => {
+    const th = await manager.createThread({ agent: 'claude', cwd: workspace, title });
+    loopx.bindings.set(th.id, {
+      goalId,
+      goalAgentId: 'claude-code',
+      managedAgentId: null,
+      goalInstanceId: null,
+      workspace,
+      permission,
+      goalTitle: title,
+      basis: 'workbench',
+      source: 'launch',
+    });
+    return th;
+  };
+
+  return {
+    dir,
+    wsA,
+    wsB,
+    subA,
+    claude,
+    codex,
+    writeOnlyAgent,
+    noModeAgent,
+    store,
+    manager,
+    loopx,
+    ledger,
+    httpBase,
+    token,
+    bindGoalThread,
+    close: async () => {
+      await manager.shutdown();
+      await new Promise<void>((r) => httpServer.close(() => r()));
+      await new Promise<void>((r) => sockServer.close(() => r()));
+      if (coreServer) await new Promise<void>((r) => coreServer!.close(() => r()));
+      ledger.dispose();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('Hardening 1: model-side dispatch derives authority from server binding, enforces read_only ceiling, blocks cwd/repo escape, and fails closed on unsupported adapter modes', async () => {
+  const h = await createHarness();
+  try {
+    const roMain = await h.bindGoalThread('goal_ro', h.wsA, 'read_only', 'ReadOnly Matter');
+    const autoMain = await h.bindGoalThread('goal_auto', h.wsA, 'workspace_auto', 'Auto Matter');
+    const otherMain = await h.bindGoalThread('goal_b', h.wsB, 'workspace_auto', 'Other Matter B');
+    const ordinary = await h.manager.createThread({ agent: 'claude', cwd: h.wsA, title: 'Ordinary Chat' });
+
+    // Ordinary threads never receive a Main Conversation socket token.
+    assert.equal(h.ledger.mainConversationEnvironment(ordinary.id), undefined);
+    const roEnv = h.ledger.mainConversationEnvironment(roMain.id);
+    const autoEnv = h.ledger.mainConversationEnvironment(autoMain.id);
+    assert.ok(roEnv?.LOOCHAT_MAIN_TOKEN && roEnv.LOOCHAT_MAIN_SOCKET);
+    assert.ok(autoEnv?.LOOCHAT_MAIN_TOKEN);
+
+    // 1a. Read-only Goal cannot escalate to writable, auto_edit, full_access, or writable workspace.
+    for (const badParams of [
+      { mode: 'spawn', agent: 'codex', title: 'Esc1', objective: 'Edit', readonly: false },
+      { mode: 'spawn', agent: 'codex', title: 'Esc2', objective: 'Edit', permissionMode: 'auto_edit' },
+      { mode: 'spawn', agent: 'codex', title: 'Esc3', objective: 'Edit', permissionMode: 'full_access' },
+      { mode: 'spawn', agent: 'codex', title: 'Esc4', objective: 'Edit', workspace: 'new' },
+    ]) {
+      const res = await callUnixSocket(
+        h.ledger.socketPath,
+        { method: 'steward_session_handoff', params: badParams },
+        roEnv!.LOOCHAT_MAIN_TOKEN,
+      );
+      assert.equal(res.status, 403, `expected 403 for ${JSON.stringify(badParams)}`);
+      assert.equal(res.json.error, 'permission_escalation_denied');
+    }
+
+    // 1b. Read-only Goal omitting readonly/permission still forces readonly=true & workspace='none' & server returnRoute (ignoring spoofed returnRoute!).
+    const roOk = await callUnixSocket(
+      h.ledger.socketPath,
+      {
+        method: 'steward_session_handoff',
+        params: {
+          mode: 'spawn',
+          agent: 'codex',
+          title: 'Inspect subdir',
+          objective: 'Read nested files',
+          cwd: 'nested',
+          returnRoute: { channel: 'main_conversation', goalId: 'goal_b', parentThreadId: otherMain.id },
+        },
+      },
+      roEnv!.LOOCHAT_MAIN_TOKEN,
+    );
+    assert.equal(roOk.status, 200);
+    assert.equal(roOk.json.result.task.readonly, true);
+    assert.equal(roOk.json.result.task.workspacePolicy, 'none');
+    assert.equal(roOk.json.result.task.returnRoute.goalId, 'goal_ro');
+    assert.equal(roOk.json.result.task.returnRoute.parentThreadId, roMain.id);
+    assert.equal(roOk.json.result.task.sourceCwd, h.subA);
+    // Child worker must NOT receive Main Conversation socket credentials.
+    const childStart = h.codex.starts.at(-1)!;
+    assert.equal(childStart.permissionMode, 'ask');
+    assert.equal(childStart.coordinationEnv?.LOOCHAT_MAIN_TOKEN, undefined);
+
+    // 1c. Workspace escape via cwd or repo is rejected with 403.
+    const escapeCwd = await callUnixSocket(
+      h.ledger.socketPath,
+      { method: 'steward_session_handoff', params: { mode: 'spawn', agent: 'codex', title: 'Escape', objective: 'x', cwd: h.wsB } },
+      autoEnv!.LOOCHAT_MAIN_TOKEN,
+    );
+    assert.equal(escapeCwd.status, 403);
+    assert.equal(escapeCwd.json.error, 'cwd_outside_goal_workspace');
+
+    const escapeRepo = await callUnixSocket(
+      h.ledger.socketPath,
+      { method: 'steward_session_handoff', params: { mode: 'spawn', agent: 'codex', title: 'EscapeRepo', objective: 'x', repo: 'project-b' } },
+      autoEnv!.LOOCHAT_MAIN_TOKEN,
+    );
+    assert.equal(escapeRepo.status, 403);
+    assert.equal(escapeRepo.json.error, 'cwd_outside_goal_workspace');
+
+    // 1d. workspace_auto Goal cannot escalate to full_access.
+    const fullEsc = await callUnixSocket(
+      h.ledger.socketPath,
+      { method: 'steward_session_handoff', params: { mode: 'spawn', agent: 'codex', title: 'Full', objective: 'x', permissionMode: 'full_access' } },
+      autoEnv!.LOOCHAT_MAIN_TOKEN,
+    );
+    assert.equal(fullEsc.status, 403);
+    assert.equal(fullEsc.json.error, 'permission_escalation_denied');
+
+    // 1e. Fail-closed permission check in StewardDispatchService: write-only / no-mode adapters MUST NOT silently downgrade read_only or ask to auto_edit.
+    await assert.rejects(
+      () => h.ledger.dispatch.sessionHandoff({
+        mode: 'spawn',
+        agent: 'traex',
+        cwd: h.wsA,
+        title: 'RO on traex',
+        objective: 'Check',
+        readonly: true,
+        returnRoute: { channel: 'main_conversation', goalId: 'goal_auto', parentThreadId: autoMain.id },
+      }),
+      /unsupported_permission_mode:traex:read_only/,
+    );
+    await assert.rejects(
+      () => h.ledger.dispatch.sessionHandoff({
+        mode: 'spawn',
+        agent: 'traex',
+        cwd: h.wsA,
+        title: 'Ask on traex',
+        objective: 'Check',
+        permissionMode: 'ask',
+        returnRoute: { channel: 'main_conversation', goalId: 'goal_auto', parentThreadId: autoMain.id },
+      }),
+      /unsupported_permission_mode:traex:ask/,
+    );
+    await assert.rejects(
+      () => h.ledger.dispatch.sessionHandoff({
+        mode: 'spawn',
+        agent: 'pi',
+        cwd: h.wsA,
+        title: 'Ask on pi',
+        objective: 'Check',
+        permissionMode: 'ask',
+        returnRoute: { channel: 'main_conversation', goalId: 'goal_auto', parentThreadId: autoMain.id },
+      }),
+      /unsupported_permission_mode:pi:ask/,
+    );
+    assert.equal(h.writeOnlyAgent.starts.length, 0);
+    assert.equal(h.noModeAgent.starts.length, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('Hardening 2: concurrent clientRequestId runs once, succeeded continue retry precedes expectedLastTurnId fence, and failed first launch is honestly retryable', async () => {
+  const h = await createHarness();
+  try {
+    const main = await h.bindGoalThread('goal_idemp', h.wsA, 'workspace_auto', 'Idempotency Matter');
+    const route = { channel: 'main_conversation', goalId: 'goal_idemp', parentThreadId: main.id, originId: main.id };
+
+    // 2a. Concurrent spawn calls with the same clientRequestId (even while resolveAgent awaits!) execute strictly ONCE.
+    h.codex.delayAvailableMs = 40;
+    const [r1, r2] = await Promise.all([
+      h.ledger.dispatch.sessionHandoff({
+        mode: 'spawn',
+        agent: 'codex',
+        cwd: h.wsA,
+        title: 'Concurrent Task',
+        objective: 'Run once',
+        clientRequestId: 'req-concurrent-1',
+        returnRoute: route,
+      }),
+      h.ledger.dispatch.sessionHandoff({
+        mode: 'spawn',
+        agent: 'codex',
+        cwd: h.wsA,
+        title: 'Concurrent Task',
+        objective: 'Run once',
+        clientRequestId: 'req-concurrent-1',
+        returnRoute: route,
+      }),
+    ]);
+    h.codex.delayAvailableMs = 0;
+    assert.equal(r1.threadId, r2.threadId);
+    assert.equal(r1.task.id, r2.task.id);
+    assert.equal(r2.reused, true);
+    assert.equal(h.codex.starts.length, 1);
+
+    // Conflicting intent with the same clientRequestId returns 409 client_request_id_conflict.
+    await assert.rejects(
+      () => h.ledger.dispatch.sessionHandoff({
+        mode: 'spawn',
+        agent: 'codex',
+        cwd: h.wsA,
+        title: 'Different Task',
+        objective: 'Different body',
+        clientRequestId: 'req-concurrent-1',
+        returnRoute: route,
+      }),
+      /client_request_id_conflict/,
+    );
+
+    const childThreadId = r1.threadId!;
+    await waitFor(() => h.store.getThread(childThreadId)?.status === 'idle');
+    const turnBeforeContinue = h.store.listTurns(childThreadId).at(-1)!.turnId;
+
+    // 2b. Succeeded `continue` with expectedLastTurnId: retrying the EXACT SAME request returns the same child task (reused: true)
+    // instead of failing with 409 user_intervened even though actualLastTurnId advanced!
+    const cont1 = await h.ledger.dispatch.sessionHandoff({
+      mode: 'continue',
+      targetKind: 'workbench_thread',
+      targetId: childThreadId,
+      message: 'Follow up step',
+      expectedLastTurnId: turnBeforeContinue,
+      clientRequestId: 'req-cont-1',
+      returnRoute: route,
+    });
+    await waitFor(() => h.store.getThread(childThreadId)?.status === 'idle');
+    const turnAfterContinue = h.store.listTurns(childThreadId).at(-1)!.turnId;
+    assert.notEqual(turnAfterContinue, turnBeforeContinue);
+
+    const contRetry = await h.ledger.dispatch.sessionHandoff({
+      mode: 'continue',
+      targetKind: 'workbench_thread',
+      targetId: childThreadId,
+      message: 'Follow up step',
+      expectedLastTurnId: turnBeforeContinue,
+      clientRequestId: 'req-cont-1',
+      returnRoute: route,
+    });
+    assert.equal(contRetry.reused, true);
+    assert.equal(contRetry.task.id, cont1.task.id);
+    assert.equal(contRetry.threadId, childThreadId);
+
+    // 2c-i. Initial launch failure BEFORE any thread is created (`threadId === null`):
+    // returns honest retryable 503 error and releases clientRequestId so retrying with the exact same key succeeds cleanly.
+    const origCreateThread = h.manager.createThread.bind(h.manager);
+    let failCreateOnce = true;
+    h.manager.createThread = (async (...args: Parameters<typeof origCreateThread>) => {
+      if (failCreateOnce) {
+        failCreateOnce = false;
+        throw new Error('simulated_pre_thread_launch_failure');
+      }
+      return origCreateThread(...args);
+    }) as typeof h.manager.createThread;
+
+    let firstErr: unknown = null;
+    try {
+      await h.ledger.dispatch.sessionHandoff({
+        mode: 'spawn',
+        agent: 'codex',
+        cwd: h.wsA,
+        title: 'Flaky Start',
+        objective: 'Will fail before thread creation once then pass',
+        clientRequestId: 'req-retry-launch',
+        returnRoute: route,
+      });
+    } catch (err) {
+      firstErr = err;
+    } finally {
+      h.manager.createThread = origCreateThread;
+    }
+    assert.ok(firstErr instanceof HttpError);
+    assert.equal(firstErr.status, 503);
+    assert.equal((firstErr.details as Record<string, unknown>)?.retryable, true);
+    assert.equal((firstErr.details as Record<string, unknown>)?.clientRequestId, 'req-retry-launch');
+
+    // Retry with the exact same clientRequestId now cleanly succeeds and spawns a live child thread.
+    const retried = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsA,
+      title: 'Flaky Start',
+      objective: 'Will fail before thread creation once then pass',
+      clientRequestId: 'req-retry-launch',
+      returnRoute: route,
+    });
+    assert.equal(retried.reused, undefined);
+    assert.ok(retried.threadId);
+    assert.notEqual(retried.task.status, 'failed');
+
+    // Subsequent retry after success returns the succeeded child (reused: true).
+    const afterSuccess = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsA,
+      title: 'Flaky Start',
+      objective: 'Will fail before thread creation once then pass',
+      clientRequestId: 'req-retry-launch',
+      returnRoute: route,
+    });
+    assert.equal(afterSuccess.reused, true);
+    assert.equal(afterSuccess.threadId, retried.threadId);
+    assert.equal(afterSuccess.task.id, retried.task.id);
+
+    // 2c-ii. Already-threaded `failed` task (`threadId !== null`): retrying with the same clientRequestId
+    // MUST reuse the existing failed state and threadId without restarting or creating a second thread.
+    h.codex.failNextStarts = 1;
+    const startsBeforeFailed = h.codex.starts.length;
+    const asyncFailAttempt = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsA,
+      title: 'Failed After Thread Created',
+      objective: 'Will fail after thread exists',
+      clientRequestId: 'req-failed-with-thread',
+      returnRoute: route,
+    });
+    assert.ok(asyncFailAttempt.threadId, 'child thread was created before turn failed');
+    await waitFor(() => h.ledger.dispatch.getTask(asyncFailAttempt.task.id)?.status === 'failed');
+
+    const failedRetry = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsA,
+      title: 'Failed After Thread Created',
+      objective: 'Will fail after thread exists',
+      clientRequestId: 'req-failed-with-thread',
+      returnRoute: route,
+    });
+    assert.equal(failedRetry.reused, true);
+    assert.equal(failedRetry.task.id, asyncFailAttempt.task.id);
+    assert.equal(failedRetry.threadId, asyncFailAttempt.threadId);
+    assert.equal(failedRetry.task.status, 'failed');
+    assert.equal(h.codex.starts.length, startsBeforeFailed, 'must NOT restart or spawn a second adapter session');
+
+    // 2c-iii. Already-threaded `cancelled` task (`threadId !== null`): retrying with the same clientRequestId
+    // MUST reuse the existing cancelled state without restarting or creating a second thread.
+    const cancelTask = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'claude',
+      cwd: h.wsA,
+      title: 'Cancelled Child Task',
+      objective: 'need-approve wait before cancel',
+      permissionMode: 'ask',
+      clientRequestId: 'req-cancelled-with-thread',
+      returnRoute: route,
+    });
+    assert.ok(cancelTask.threadId);
+    await waitFor(() => h.manager.listPendingApprovals().some((p) => p.threadId === cancelTask.threadId));
+    await h.ledger.dispatch.agentInterrupt(cancelTask.threadId!);
+    await waitFor(() => h.ledger.dispatch.getTask(cancelTask.task.id)?.status === 'cancelled');
+
+    const claudeStartsBeforeCancelRetry = h.claude.starts.length;
+    const cancelRetry = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'claude',
+      cwd: h.wsA,
+      title: 'Cancelled Child Task',
+      objective: 'need-approve wait before cancel',
+      permissionMode: 'ask',
+      clientRequestId: 'req-cancelled-with-thread',
+      returnRoute: route,
+    });
+    assert.equal(cancelRetry.reused, true);
+    assert.equal(cancelRetry.task.id, cancelTask.task.id);
+    assert.equal(cancelRetry.threadId, cancelTask.threadId);
+    assert.equal(cancelRetry.task.status, 'cancelled');
+    assert.equal(h.claude.starts.length, claudeStartsBeforeCancelRetry, 'must NOT restart cancelled task');
+
+    // 2d. goalContextBlock model dispatch guidance includes a stable --request-id example.
+    const ctxBlock = goalContextBlock(h.loopx.binding(main.id)!, null, 'unavailable');
+    assert.ok(ctxBlock.includes('--request-id'), 'goalContextBlock must guide model to pass a stable --request-id');
+  } finally {
+    await h.close();
+  }
+});
+
+test('Hardening 3: scope filters BEFORE SQL truncation, includes bound Goal thread + children, isolates matters, and rejects unbound/mismatched parents', async () => {
+  const h = await createHarness({
+    coreProposals: [
+      {
+        proposal_id: 'prop_a',
+        action_kind: 'todo.create',
+        status: 'preview_ready',
+        summary: 'Add todo in Goal A',
+        context: { goal_id: 'goal_a' },
+      },
+      {
+        proposal_id: 'prop_b',
+        action_kind: 'todo.create',
+        status: 'preview_ready',
+        summary: 'Add todo in Goal B',
+        context: { goal_id: 'goal_b' },
+      },
+    ],
+  });
+  try {
+    const mainA = await h.bindGoalThread('goal_a', h.wsA, 'workspace_auto', 'Matter A');
+    const mainB = await h.bindGoalThread('goal_b', h.wsB, 'workspace_auto', 'Matter B');
+    const ordinary = await h.manager.createThread({ agent: 'claude', cwd: h.wsA, title: 'Legacy Ordinary' });
+
+    // 3a. Reject unbound ordinary parent, nonexistent parent, and mismatched (goalId, parentThreadId).
+    assert.throws(
+      () => h.ledger.dispatch.listTasks({ parentThreadId: ordinary.id }),
+      /parent_thread_not_bound_to_goal/,
+    );
+    assert.throws(
+      () => h.ledger.dispatch.listTasks({ parentThreadId: 'nonexistent-thread' }),
+      /parent_thread_not_found/,
+    );
+    assert.throws(
+      () => h.ledger.dispatch.listTasks({ goalId: 'goal_a', parentThreadId: mainB.id }),
+      /parent_goal_mismatch/,
+    );
+    await assert.rejects(
+      () => h.ledger.inbox.surface({ parentThreadId: ordinary.id }),
+      /parent_thread_not_bound_to_goal/,
+    );
+    await assert.rejects(
+      () => h.ledger.inbox.surface({ goalId: 'goal_a', parentThreadId: mainB.id }),
+      /parent_goal_mismatch/,
+    );
+    await assert.rejects(
+      () => h.ledger.dispatch.sessionHandoff({
+        mode: 'spawn',
+        agent: 'claude',
+        cwd: h.wsA,
+        title: 'Spoofed',
+        objective: 'Should fail',
+        returnRoute: { channel: 'main_conversation', goalId: 'goal_a', parentThreadId: ordinary.id },
+      }),
+      /parent_thread_not_bound_to_goal/,
+    );
+
+    // 3b. Spawn approval-triggering child under Matter A AND ordinary standalone thread approval.
+    const childADisp = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'claude',
+      cwd: h.wsA,
+      title: 'Child A Approval',
+      objective: 'need-approve install A',
+      permissionMode: 'ask',
+      returnRoute: { channel: 'main_conversation', goalId: 'goal_a', parentThreadId: mainA.id, originId: mainA.id },
+    });
+    const childAId = childADisp.threadId!;
+
+    // Trigger approval on an ordinary legacy thread as well.
+    await h.manager.updateThread(ordinary.id, { permissionMode: 'ask' });
+    await h.manager.startTurn(ordinary.id, { text: 'need-approve ordinary legacy' });
+
+    await waitFor(() => h.manager.listPendingApprovals().length >= 2);
+    const pendingA = h.manager.listPendingApprovals().find((p) => p.threadId === childAId)!;
+    assert.ok(pendingA);
+
+    // 3c. Seed 1 concern + 1 due follow-up on Matter A's BOUND Goal thread itself, PLUS 60 reported concerns
+    // and 110 due follow-ups on Matter B (exceeding LIMIT 50 / LIMIT 100!) to prove SQL filters BEFORE truncation.
+    const concernA = h.ledger.inbox.createConcern({ title: 'Goal A own concern', targetThreadId: mainA.id });
+    h.ledger.inbox.reportConcern({ id: concernA.id, summary: 'Ready for review in A' });
+    const followupA = h.ledger.inbox.scheduleFollowup({ prompt: 'Followup on Goal A', afterMinutes: 0, threadId: mainA.id });
+
+    for (let i = 0; i < 60; i++) {
+      const c = h.ledger.inbox.createConcern({ title: `Matter B noise ${i}`, targetThreadId: mainB.id });
+      h.ledger.inbox.reportConcern({ id: c.id, summary: `Noise B ${i}` });
+    }
+    for (let i = 0; i < 110; i++) {
+      h.ledger.inbox.scheduleFollowup({ prompt: `Followup B ${i}`, afterMinutes: 0, threadId: mainB.id });
+    }
+
+    // Query Matter A by goalId ALONE (must include bound Goal thread mainA AND childA, and NOT be crowded out by Matter B!).
+    const surfA = await h.ledger.inbox.surface({ goalId: 'goal_a' });
+    const cardIdsA = surfA.inlineCards.map((c) => c.id);
+    assert.ok(cardIdsA.includes(`approval:${pendingA.approvalId}`), 'Matter A must include child A approval');
+    assert.ok(cardIdsA.includes('core_action:prop_a'), 'Matter A must include Goal A Core action');
+    assert.ok(cardIdsA.includes(`concern:${concernA.id}`), 'Matter A must include bound Goal A own concern despite 60 Matter B concerns');
+    assert.ok(cardIdsA.includes(`followup:${followupA.id}`), 'Matter A must include bound Goal A own due followup despite 110 Matter B followups');
+    assert.ok(!cardIdsA.includes('core_action:prop_b'), 'Goal B Core action must not leak to Matter A');
+    assert.ok(!surfA.inlineCards.some((c) => c.kind === 'thread_approval' && c.threadId === ordinary.id), 'Ordinary approval must not leak to Matter A');
+
+    // Query Matter B -> must NOT see child A approval, Goal A Core action, or ordinary approval.
+    const surfB = await h.ledger.inbox.surface({ goalId: 'goal_b', parentThreadId: mainB.id });
+    assert.ok(surfB.inlineCards.some((c) => c.id === 'core_action:prop_b'));
+    assert.ok(!surfB.inlineCards.some((c) => c.id === 'core_action:prop_a'));
+    assert.ok(!surfB.inlineCards.some((c) => c.kind === 'thread_approval'));
+
+    // 3d. Resolve child A approval via real HTTP POST /api/approvals/:id, then verify duplicate returns 404 and Matter A clears!
+    const approveRes1 = await fetch(`${h.httpBase}/api/approvals/${encodeURIComponent(pendingA.approvalId)}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${h.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ optionId: 'allow' }),
+    });
+    assert.equal(approveRes1.status, 204);
+
+    const approveRes2 = await fetch(`${h.httpBase}/api/approvals/${encodeURIComponent(pendingA.approvalId)}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${h.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ optionId: 'allow' }),
+    });
+    assert.equal(approveRes2.status, 404);
+
+    await waitFor(() => {
+      const task = h.ledger.dispatch.getTask(childADisp.task.id);
+      return task !== null && task.status === 'idle' && Boolean(task.resultSummary?.includes('approved:allow'));
+    });
+
+    const surfAAfter = await h.ledger.inbox.surface({ goalId: 'goal_a', parentThreadId: mainA.id });
+    assert.ok(!surfAAfter.inlineCards.some((c) => c.id === `approval:${pendingA.approvalId}`));
+  } finally {
+    await h.close();
+  }
+});
+
+test('Hardening 4: permissionMode=read_only alone is treated as readonly across taskPlan, spawn, and continue without creating writable worktrees', async () => {
+  const h = await createHarness();
+  try {
+    // Turn wsA into a real git repo so writable policy='new' WOULD create a worktree if readonly were false.
+    writeFileSync(join(h.wsA, 'README.md'), '# git repo\n');
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: h.wsA });
+    execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: h.wsA });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: h.wsA });
+    execFileSync('git', ['add', 'README.md'], { cwd: h.wsA });
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: h.wsA });
+
+    const main = await h.bindGoalThread('goal_ro_implicit', h.wsA, 'workspace_auto', 'Git Matter');
+    const route = { channel: 'main_conversation', goalId: 'goal_ro_implicit', parentThreadId: main.id, originId: main.id };
+
+    // 1. taskPlan with permissionMode='read_only' ONLY (no readonly flag, no doneWhen) -> treated as readonly, no worktree.
+    const planned = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Inspect git via plan', objective: 'Read repo status', cwd: h.wsA, agent: 'codex', permissionMode: 'read_only' }],
+      returnRoute: route,
+    });
+    assert.equal(planned.tasks[0]!.readonly, true);
+    assert.equal(planned.tasks[0]!.workspacePolicy, 'none');
+    assert.equal(planned.tasks[0]!.workspaceResolved.worktree, null);
+    assert.equal(planned.tasks[0]!.lockDir, null);
+
+    // 2. sessionHandoff(spawn) with permissionMode='read_only' ONLY -> treated as readonly, no worktree.
+    const spawned = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      title: 'Inspect git via spawn',
+      objective: 'Check branches',
+      cwd: h.wsA,
+      agent: 'codex',
+      permissionMode: 'read_only',
+      returnRoute: route,
+    });
+    assert.equal(spawned.task.readonly, true);
+    assert.equal(spawned.task.workspacePolicy, 'none');
+    assert.equal(spawned.task.workspaceResolved.worktree, null);
+    assert.equal(spawned.task.lockDir, null);
+    await waitFor(() => h.store.getThread(spawned.threadId!)?.status === 'idle');
+
+    // 3. sessionHandoff(continue) with permissionMode='read_only' ONLY -> treated as readonly, workspacePolicy='none', lockDir=null.
+    const continued = await h.ledger.dispatch.sessionHandoff({
+      mode: 'continue',
+      targetKind: 'workbench_thread',
+      targetId: spawned.threadId!,
+      message: 'Check tags read-only',
+      permissionMode: 'read_only',
+      returnRoute: route,
+    });
+    assert.equal(continued.task.readonly, true);
+    assert.equal(continued.task.workspacePolicy, 'none');
+    assert.equal(continued.task.lockDir, null);
+    await waitFor(() => h.store.getThread(spawned.threadId!)?.status === 'idle');
+  } finally {
+    await h.close();
+  }
+});

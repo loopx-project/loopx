@@ -2,6 +2,7 @@
 import type { Attention } from '@calli/extension-api';
 import type { AgentInfo, ExternalSession, Section, Thread } from './api';
 import { folderName } from './paths';
+import { goalOf } from './loopx/launch';
 import type { AgentMarkInfo } from './thread-cache';
 import { t } from './i18n';
 
@@ -125,8 +126,17 @@ export function withExternalSessions(threads: Thread[], external: ExternalSessio
     .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
 }
 
-/** Whether a row (a thread, or a session not yet a thread) is a LoopX Goal conversation. */
-export const isLoopxRow = (thread: Thread): boolean => Boolean(thread.external ? thread.external.loopx : thread.loopxInfo);
+/** Whether a row (a thread, or a session not yet a thread) is a LoopX Goal conversation (main conversation). */
+export const isLoopxRow = (thread: Thread): boolean =>
+  Boolean(thread.external ? thread.external.loopx : (thread.loopxInfo || goalOf(thread)));
+
+export type SidebarKindFilter = 'all' | 'main' | 'ordinary';
+
+export function filterThreadsByKind(threads: Thread[], filter: SidebarKindFilter): Thread[] {
+  if (filter === 'main') return threads.filter(isLoopxRow);
+  if (filter === 'ordinary') return threads.filter((thread) => !isLoopxRow(thread));
+  return threads;
+}
 
 /** A thread appears exactly once: under "pinned" if pinned, else under its section if it has one,
  * else under its project (working directory). Threads keep the order they arrive in.
@@ -193,6 +203,7 @@ export function locateThreadInSidebar(
   selectedId: string | null,
   members?: Map<string, Thread[]>,
   forks?: Map<string, ForkSubchatItem[]>,
+  dispatched?: Map<string, Thread[]>,
 ): SidebarLocation | null {
   if (!selectedId) return null;
   const matchIn = (list: Thread[]): { parallelParentId: string | null } | null => {
@@ -200,7 +211,8 @@ export function locateThreadInSidebar(
       if (thread.id === selectedId) return { parallelParentId: null };
       const inTeam = members?.get(thread.id)?.some((m) => m.id === selectedId) ?? false;
       const inFork = forks?.get(thread.id)?.some((f) => f.thread.id === selectedId) ?? false;
-      if (inTeam || inFork) return { parallelParentId: thread.id };
+      const inDispatched = dispatched?.get(thread.id)?.some((d) => d.id === selectedId) ?? false;
+      if (inTeam || inFork || inDispatched) return { parallelParentId: thread.id };
     }
     return null;
   };
