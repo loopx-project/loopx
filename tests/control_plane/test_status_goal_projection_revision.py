@@ -42,3 +42,36 @@ def test_registry_revision_ignores_goal_display_churn() -> None:
         {"id": "goal-b", "display_name": "Beta v2", "activation_state": "stopped"},
     ])
     assert registry_activation_revision(base) == registry_activation_revision(renamed)
+
+
+def test_evaluate_delivery_route_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.turn_driver import delivery_continuity
+
+    revisions: list[object] = []
+
+    def _spy(method: str, params: dict, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {
+            "schema_version": delivery_continuity.DELIVERY_ROUTING_RESULT_SCHEMA,
+            "selection": "none",
+            "continuity": None,
+            "boundary": None,
+        }
+
+    monkeypatch.setattr(delivery_continuity, "effect_runtime_result", _spy)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    route = delivery_continuity.evaluate_delivery_route(
+        agent_id="antigravity",
+        previous_todo_id=None,
+        previous_delivery_outcome=None,
+        continuity_todo=None,
+        continuity_actionable=False,
+        continuity_capability_ready=False,
+        fallback_todo=None,
+        fallback_actionable=False,
+        fallback_capability_ready=False,
+    )
+    assert route["selection"] == "none"
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

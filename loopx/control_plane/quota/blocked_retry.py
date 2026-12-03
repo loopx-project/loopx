@@ -11,7 +11,11 @@ from ..todos.resume_condition import (
     evaluate_todo_resume_conditions,
     normalize_supported_todo_resume_when,
 )
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..work_items.autonomous_replan_ack import qualify_settlement_history
 
 
@@ -49,13 +53,14 @@ def require_blocked_retry_wait(
         if isinstance(summary, dict) and isinstance(summary.get("items"), list):
             items.extend(summary["items"])
     try:
-        result = effect_runtime_result("quota.settlement.read", {
-            "schema_version": "loopx_quota_blocked_wait_request_v0",
-            "todos": compact_settlement_wait_todos(items, todo_id=todo_id),
-            "todo_id": todo_id,
-            "observed_at": observed_at,
-            "allow_turn_settlement_retry": allow_turn_settlement_retry,
-        }, large_local_snapshot=True)
+        with effect_runtime_request_scope():
+            result = effect_runtime_result("quota.settlement.read", {
+                "schema_version": "loopx_quota_blocked_wait_request_v0",
+                "todos": compact_settlement_wait_todos(items, todo_id=todo_id),
+                "todo_id": todo_id,
+                "observed_at": observed_at,
+                "allow_turn_settlement_retry": allow_turn_settlement_retry,
+            }, large_local_snapshot=True)
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from exc
     if not isinstance(result, dict):

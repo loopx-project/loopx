@@ -3,7 +3,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..coordination.coordination_state_contract_generated import (
     DELIVERY_BOUNDARY_RESULT_SCHEMA,
     DELIVERY_CONTINUITY_RESULT_SCHEMA,
@@ -169,27 +173,28 @@ def evaluate_delivery_route(
         capability_ready=replan_capability_ready,
     )
     try:
-        result = effect_runtime_result(
-            "turn.delivery_route.evaluate",
-            {
-                "schema_version": DELIVERY_ROUTING_REQUEST_SCHEMA,
-                "agent_id": safe_agent_id,
-                "previous_todo_id": safe_previous_todo_id,
-                "previous_delivery_outcome": (
-                    str(previous_delivery_outcome or "").strip() or None
-                ),
-                **({"previous_delivery_boundary": previous_delivery_boundary}
-                   if previous_delivery_boundary is not None else {}),
-                **({"previous_path_delta": dict(previous_path_delta)}
-                   if previous_path_delta is not None else {}),
-                "continuity_todo": continuity_payload,
-                "fallback_todo": fallback_payload,
-                "preemptions": _normalize_preemptions(preemptions),
-                **({"replan_todo": replan_payload} if replan_payload else {}),
-                **({"latest_replan_ack": dict(latest_replan_ack)}
-                   if latest_replan_ack else {}),
-            },
-        )
+        with effect_runtime_request_scope():
+            result = effect_runtime_result(
+                "turn.delivery_route.evaluate",
+                {
+                    "schema_version": DELIVERY_ROUTING_REQUEST_SCHEMA,
+                    "agent_id": safe_agent_id,
+                    "previous_todo_id": safe_previous_todo_id,
+                    "previous_delivery_outcome": (
+                        str(previous_delivery_outcome or "").strip() or None
+                    ),
+                    **({"previous_delivery_boundary": previous_delivery_boundary}
+                       if previous_delivery_boundary is not None else {}),
+                    **({"previous_path_delta": dict(previous_path_delta)}
+                       if previous_path_delta is not None else {}),
+                    "continuity_todo": continuity_payload,
+                    "fallback_todo": fallback_payload,
+                    "preemptions": _normalize_preemptions(preemptions),
+                    **({"replan_todo": replan_payload} if replan_payload else {}),
+                    **({"latest_replan_ack": dict(latest_replan_ack)}
+                       if latest_replan_ack else {}),
+                },
+            )
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from None
     if not isinstance(result, Mapping):

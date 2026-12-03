@@ -19,6 +19,7 @@ from ..coordination.local_authority import (
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
     EffectRuntimeResponseAmbiguous,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from ..runtime.time import now_local_iso
@@ -104,30 +105,31 @@ def create_canonical_todo_if_promoted(
         prepare_completion_validation_declaration(runtime_root=runtime_root,
             goal_id=goal_id, declaration=validation_declaration)
     try:
-        result = effect_runtime_result(
-            "coordination.local_authority.todo_create",
-            {
-                "schema_version": (
-                    "loopx_local_coordination_todo_create_request_v3" if expected_registry_sha256 is not None
-                    else "loopx_local_coordination_todo_create_request_v2" if expected_provider_revision is not None
-                    else "loopx_local_coordination_todo_create_request_v1"
-                ),
-                **({"expected_provider_revision": expected_provider_revision}
-                    if expected_provider_revision is not None else {}),
-                **({"expected_registry_sha256": expected_registry_sha256}
-                   if expected_registry_sha256 is not None else {}),
-                "runtime_root": str(runtime_root.resolve()),
-                "goal_id": goal_id,
-                "todo": todo,
-                "actor_agent_id": actor_agent_id,
-                "registered_agents": registered,
-                "registry_source": registry_source,
-                "operation_id": operation_id,
-                "dry_run": dry_run,
-                "observed_at": now_local(),
-            },
-            timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
-        )
+        with effect_runtime_request_scope():
+            result = effect_runtime_result(
+                "coordination.local_authority.todo_create",
+                {
+                    "schema_version": (
+                        "loopx_local_coordination_todo_create_request_v3" if expected_registry_sha256 is not None
+                        else "loopx_local_coordination_todo_create_request_v2" if expected_provider_revision is not None
+                        else "loopx_local_coordination_todo_create_request_v1"
+                    ),
+                    **({"expected_provider_revision": expected_provider_revision}
+                        if expected_provider_revision is not None else {}),
+                    **({"expected_registry_sha256": expected_registry_sha256}
+                       if expected_registry_sha256 is not None else {}),
+                    "runtime_root": str(runtime_root.resolve()),
+                    "goal_id": goal_id,
+                    "todo": todo,
+                    "actor_agent_id": actor_agent_id,
+                    "registered_agents": registered,
+                    "registry_source": registry_source,
+                    "operation_id": operation_id,
+                    "dry_run": dry_run,
+                    "observed_at": now_local(),
+                },
+                timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+            )
     except EffectRuntimeResponseAmbiguous as error:
         raise LocalCoordinationAuthorityUnavailable(
             "Todo create may have committed; inspect todo receipt with this operation id, "
