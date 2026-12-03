@@ -139,6 +139,12 @@ class _StubController:
             bindings or _StubBindings(tmp_path / "bindings.json")
         )
 
+    def write_goal_registry(self, goal_id: str) -> None:
+        self.registry_path.write_text(
+            json.dumps({"goals": [{"id": goal_id, "repo": str(self.registry_path.parent)}]}),
+            encoding="utf-8",
+        )
+
 
 def _as_controller(controller: _StubController) -> StewardControllerProtocol:
     return cast(StewardControllerProtocol, controller)
@@ -540,6 +546,7 @@ def test_due_monitor_pump_tries_earliest_utc_deadline_and_preserves_original_tex
         adapter_kind="codex", upstream_thread_id="fixture-thread",
     )
     actor = {"goal_id": "steward-agent-b-order", "agent_id": "steward", "session_id": session["session_id"]}
+    controller.write_goal_registry(str(actor["goal_id"]))
     controller.project_contexts.conversation_bindings.bindings_rows = [{
         "binding_id": "b-order", "enabled": True, "managed_actor": actor,
     }]
@@ -584,6 +591,7 @@ def test_due_monitors_and_pump_single_todo_read_efficiency(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     controller = _StubController(tmp_path)
+    controller.write_goal_registry("steward-agent-b-eff")
     ctrl_proto = _as_controller(controller)
     fg = controller.store.create_session(
         session_id="sess-fg", goal_id="loopx-manager", agent_id="steward",
@@ -857,6 +865,7 @@ def test_steward_monitor_failure_modes_and_negative_paths(
             turn={"session_id": "s1", "turn_id": "t1"}, context={}, todo=None,
         )
 
+    controller.write_goal_registry("g1")
     ambiguous = [{"todo_id": "1", "target_key": TARGET}, {"todo_id": "2", "target_key": TARGET}]
     monkeypatch.setattr(steward_monitor, "list_goal_todos", lambda **_kwargs: {"todos": ambiguous})
     with pytest.raises(ValueError, match="ambiguous"):
@@ -1098,7 +1107,7 @@ def test_steward_pump_failure_backoff_dedup_and_clear(
 
     monkeypatch.setattr(
         steward_monitor_pump,
-        "_report_config_for_goal",
+        "native_goal_periodic_report_config",
         lambda _ctrl, _gid: {"enabled": True, "profile_preset": "portfolio-progress"},
     )
 
@@ -1291,7 +1300,7 @@ def test_steward_pump_monitor_outer_and_managed_session_backoff(
 
     monkeypatch.setattr(
         steward_monitor_pump,
-        "_report_config_for_goal",
+        "native_goal_periodic_report_config",
         lambda _ctrl, gid: (
             {"enabled": True, "profile_preset": "weekly-progress", "route_ref": f"managed-session:{s_managed['session_id']}"}
             if gid == "goal-managed-1" else {}
@@ -1380,7 +1389,7 @@ def test_managed_session_watch_failure_does_not_starve_report_and_witness_recove
 
     monkeypatch.setattr(
         steward_monitor_pump,
-        "_report_config_for_goal",
+        "native_goal_periodic_report_config",
         lambda _ctrl, _gid: {
             "enabled": True,
             "profile_preset": "weekly-progress",
