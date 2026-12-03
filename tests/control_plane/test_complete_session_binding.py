@@ -12,6 +12,34 @@ from tests.control_plane.test_turn_host_decision_capture import (
 )
 
 
+@pytest.mark.parametrize("host", ["dsh", "codex-cli"])
+def test_managed_session_keeps_selected_transport_across_resume_and_restore(tmp_path, host):
+    lineage = {"goal_id": "fixture", "agent_id": "operator", "todo_id": "task"}
+
+    def select(action, transport, *, fresh=False):
+        session = {"action": action}
+        if fresh:
+            session["context_policy"] = {"mode": "fresh"}
+        return codex_sessions.select_managed_operation_session(
+            tmp_path, request={"session": session}, lineage=lineage, host=host,
+            transport=transport, profile_digest="a" * 64, model="model", reasoning_effort="high",
+        )
+
+    select("start_new", "transport-a").store("first")
+    original = select("resume", "transport-a").binding
+    assert original["session_id"] == "first"
+    with pytest.raises(ValueError, match="operation profile changed"):
+        select("resume", "transport-b")
+
+    select("start_new", "transport-b", fresh=True).store("second")
+    replacement = select("resume", "transport-b").binding
+    assert codex_sessions.restore_codex_cli_session_if_current(
+        tmp_path, lineage=lineage, host=host, restored_document=original,
+        expected_current_document=replacement,
+    )
+    assert select("resume", "transport-a").binding == original
+
+
 @pytest.mark.parametrize("host", ["codex-cli", "dsh"])
 @pytest.mark.parametrize("scope", ["todo", "agent"])
 def test_source_only_lookup_reuses_the_original_native_session(
