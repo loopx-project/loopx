@@ -599,6 +599,13 @@ reload that generator on wake. All in-tree generation callers use this route,
 so the old envelope-specific instructions and their prompt budget allowance
 are retired. Previously captured work still uses its recorded recovery reader.
 
+The ordinary quota and Turn producers now call `compose_turn_decision`. The
+[File/SQLite packet-retirement check](../../../../tests/control_plane/test_protocol_packet_retirement_cli.py)
+follows default quota output to its original Complete Turn source and through
+the production Host request and prompt, covering fresh output and replay of
+the original settlement identity. The old envelope still serves recorded
+recovery and the legacy control in the model-behavior corpus.
+
 Before replacing any seam, its implementation PR records source path, field or
 instruction clause, current readers, target owner, representation, recovery and
 retirement condition. Relocation must include reference resolution; an omitted
