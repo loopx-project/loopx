@@ -1,9 +1,33 @@
 from __future__ import annotations
 
+from hashlib import sha256
 import os
 import json
+import shlex
 import sys
 from pathlib import Path
+
+
+def assert_host_capture_reader(detail: dict, original: dict) -> list[str] | None:
+    """Check the model reader against the immutable adapter and journal references."""
+    assert "context_read" not in original
+    assert {key: value for key, value in detail.items() if key != "context_read"} == original
+    if os.name != "posix" or not callable(getattr(os, "getuid", None)):
+        assert "context_read" not in detail
+        return None
+
+    capture = original["captured_decision"]
+    path = Path(capture["path"])
+    digest = sha256(path.read_bytes()).hexdigest()
+    assert capture["sha256"] == digest
+    command = shlex.split(detail["context_read"])
+    reader_args = [
+        "--format", "json", "quota", "context-read", "--capture-file", str(path),
+        "--capture-sha256", digest, "--offset", "0", "--page-bytes", "12000",
+        "--max-page-output-bytes", "12000",
+    ]
+    assert command[-len(reader_args):] == reader_args
+    return command
 
 
 def assert_host_task_context(model_input, source):

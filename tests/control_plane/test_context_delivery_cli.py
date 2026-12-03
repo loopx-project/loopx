@@ -782,16 +782,29 @@ def test_native_projection_never_layers_host_projection(tmp_path, monkeypatch, n
     elif native_failure == "reader_reference":
         monkeypatch.setattr(quota_context_reader, "write_context_read_reference", unavailable_reference)
     printed = []
-    assert quota._emit_quota_result(original, args, context=None, registry_path=tmp_path / "absent.json",
+    projection_failed = native_failure in {"directory", "projection"}
+    exit_code = quota._emit_quota_result(
+        original, args, context=None, registry_path=tmp_path / "absent.json",
         heartbeat_turn_id=None, usage_quota_started=0, capture_directory=tmp_path,
-        detail_sections=frozenset(), print_payload=lambda value, *args: printed.append(value)) == (1 if native_failure else 0)
-    if native_failure:
+        detail_sections=frozenset(), print_payload=lambda value, *args: printed.append(value),
+    )
+    assert exit_code == (1 if projection_failed else 0)
+    if projection_failed:
         assert len(printed) == 1 and printed[0]["ok"] is False
         assert printed[0]["error_code"] == "quota_decision_transport_failed"
         assert printed[0]["heartbeat_receipt"] == original["heartbeat_receipt"]
         saved = tmp_path / "decision.json"
         assert printed[0]["captured_decision"]["path"] == str(saved)
         assert printed[0]["captured_decision"]["sha256"] == sha256(saved.read_bytes()).hexdigest()
+    elif native_failure == "reader_reference":
+        [fallback] = printed
+        assert fallback["ok"] is True and "reference_file" not in fallback
+        assert fallback["sha256"] == sha256(Path(fallback["path"]).read_bytes()).hexdigest()
+        page = json.loads(subprocess.run(
+            shlex.split(fallback["command"]), capture_output=True, check=True, timeout=15,
+        ).stdout)
+        assert page["eof"] and page["sha256"] == fallback["sha256"]
+        assert json.loads(page["content"]) == {"native_projection": original}
     else:
         assert len(printed) == 1 and "content" not in printed[0]
         reference = read_context_read_reference(printed[0]["reference_file"])[1]
