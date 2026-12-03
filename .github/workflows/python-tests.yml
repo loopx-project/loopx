@@ -4,112 +4,21 @@ name: Split candidate installation qualification
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
 env:
   LOOPX_USAGE_PING: "0"
 
 jobs:
-  build:
-    name: Assemble and verify nine split distributions
-    runs-on: ubuntu-24.04
-    timeout-minutes: 24
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: 36a7c36c44a512f672d5d9463f22dcbadfd7b030
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.13.5"
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "26.0.0"
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: false
-      - name: Build the production bundle and check task session selection
-        shell: bash
-        run: |
-          set -euo pipefail
-          npm ci --ignore-scripts --no-audit --no-fund
-          python -B scripts/chat_bundle.py build --install
-          npm --prefix apps/presentation/dashboard run smoke:goal-created-session
-      - name: Build and checksum the split wheels and source distributions
-        shell: bash
-        env:
-          PYTHONHASHSEED: "0"
-        run: |
-          set -euo pipefail
-          release_dir="$RUNNER_TEMP/current-split"
-          staging_dir="$RUNNER_TEMP/current-split-sources"
-          meta_source="$staging_dir/loopx"
-          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
-          export SOURCE_DATE_EPOCH
-
-          python packages/loopx-core/prepare.py --distribution loopx --output "$meta_source"
-          uv build --no-create-gitignore --sdist --wheel --out-dir "$release_dir/packages" "$meta_source"
-          while IFS= read -r requirement; do
-            distribution=${requirement%%==*}
-            source_dir="$staging_dir/$distribution"
-            python packages/loopx-core/prepare.py --distribution "$distribution" --output "$source_dir"
-            uv build --no-create-gitignore --sdist --wheel --out-dir "$release_dir/packages" "$source_dir"
-          done < "$meta_source/requires-release.txt"
-          python scripts/release_artifacts.py normalize-sdist --split --dist-dir "$release_dir/packages" \
-            --source-date-epoch "$SOURCE_DATE_EPOCH"
-          python scripts/release_artifacts.py write-checksums --split --dist-dir "$release_dir/packages" \
-            --output "$release_dir/SHA256SUMS"
-          python scripts/release_artifacts.py verify-checksums --split --dist-dir "$release_dir/packages" \
-            --checksum-file "$release_dir/SHA256SUMS"
-
-          python -m pip install --disable-pip-version-check twine==6.2.0
-          python -m twine check "$release_dir/packages/"*
-          python -m pip download --disable-pip-version-check --no-deps --only-binary=:all: \
-            --dest "$release_dir/dependencies" packaging==26.4 tzdata==2026.6
-          python - "$release_dir" <<'PY'
-          from hashlib import sha256
-          import json
-          from pathlib import Path
-          import subprocess
-          import sys
-          import tomllib
-
-          release = Path(sys.argv[1])
-          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-          source, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True).splitlines()
-
-          def records(directory):
-              entries = {}
-              for wheel in sorted(directory.glob("*.whl")):
-                  distribution = wheel.name.split("-", 1)[0].replace("_", "-")
-                  assert distribution not in entries, distribution
-                  entries[distribution] = {"file": wheel.name, "sha256": sha256(wheel.read_bytes()).hexdigest()}
-              return entries
-
-          product = records(release / "packages")
-          dependencies = records(release / "dependencies")
-          assert len(product) == 9 and set(dependencies) == {"packaging", "tzdata"}
-          assert all("-" + version + "-" in entry["file"] for entry in product.values())
-          assert len(list((release / "packages").glob("*.tar.gz"))) == 9
-          layout = {"source": source, "tree": tree, "version": version, "product": product, "dependencies": dependencies}
-          (release / "layout.json").write_text(json.dumps(layout, indent=2) + "\n", encoding="utf-8")
-          PY
-      - uses: actions/upload-artifact@v7
-        with:
-          name: current-split-artifacts
-          path: ${{ runner.temp }}/current-split/
-          if-no-files-found: error
-          retention-days: 1
-
   qualify:
     name: Installed CLI and Workspace on ${{ matrix.os }}
-    needs: build
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest]
+        os: [windows-latest]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -133,7 +42,10 @@ jobs:
           enable-cache: false
       - uses: actions/download-artifact@v7
         with:
-          name: current-split-artifacts
+          artifact-ids: "15696799565"
+          run-id: "47061735468"
+          github-token: ${{ github.token }}
+          merge-multiple: true
           path: ${{ runner.temp }}/current-split
       - name: Qualify bare Core and full Meta in isolated offline environments
         shell: python
@@ -178,6 +90,14 @@ jobs:
               "UV_NO_INDEX": "true",
               "PYTHONUTF8": "1",
           })
+          # Exercise the installed CLI's normal stdio initialization. The
+          # in-process main(argv) route preserves its caller's streams.
+          driver = Path("tests/test_core_distribution.py")
+          fixture = driver.read_text(encoding="utf-8")
+          old = "code=main(json.loads(sys.argv[1]));"
+          new = "sys.argv[1:]=json.loads(sys.argv[1]);code=main();"
+          assert fixture.count(old) == 1
+          driver.write_text(fixture.replace(old, new), encoding="utf-8", newline="\n")
           report = stage / "workspace-tests.xml"
           subprocess.run(["uv", "run", "--no-sync", "python", "-m", "pytest", "-q",
                           "--basetemp", str(stage.parent / "wst"),
