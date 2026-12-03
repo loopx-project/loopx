@@ -2,10 +2,10 @@
 
 - **RFC status:** Accepted
 - **Supersedes / closes:** none
-- **Delivery maturity:** Proposal (candidate Core peer mailbox implementation is under review in open PR [#9880](https://github.com/loopx-project/loopx/pull/9880) and not yet merged to `main`)
+- **Delivery maturity:** SQLite is the default for new Core peer mail within a runtime ([#9880](https://github.com/loopx-project/loopx/pull/9880)).
 - **Language mirror:** [中文版](sqlite-collaboration-mailbox-v0.zh-CN.md) is the semantic mirror.
 
-The lifecycle header takes effect on merge of this RFC, while implementation maturity is recorded independently. The schema, rollout and performance thresholds below are design choices awaiting agreement.
+The implementation section describes the local default. The rollout stages and performance thresholds below are design proposals.
 
 ## Problem
 
@@ -27,13 +27,13 @@ The existing two-round review uses real CLI subprocesses and local conversation 
 
 A's outbox and B's inbox share one request. B's outbox and A's inbox share one result. The CLI retains request, read, acknowledge, report and acknowledge-return. MCP retains request_peer, read_context, return_result, read_peer_returns and consume_peer_result. B can send subsequent updates with distinct update IDs. A acknowledges each result individually and may defer it to another turn.
 
-The candidate stores SQLite in the local runtime's private peer-mailbox-v1 directory. After validating the frozen return route, one transaction commits the request body, sender, recipient and timestamp. The receiver can read the committed message even if the publisher exits before materializing its file view. Controlled changes update the receiver view of the same row. B's result takes its recipient from the original request. The request ID and result key identify a single result. A terminal acknowledgement and removal from the unconsumed-result index commit together. The delegated executor checks the same result store on reconnect before attempting to publish a conclusion.
+Core stores new peer mail in the local runtime's private peer-mailbox-v1 directory. After validating the frozen return route, one transaction commits the request body, sender, recipient and timestamp. The receiver can read the committed message even if the publisher exits before materializing its file view. Controlled changes update the receiver view of the same row. B's result takes its recipient from the original request. The request ID and result key identify a single result. A terminal acknowledgement and removal from the unconsumed-result index commit together. The delegated executor checks the same result store on reconnect before attempting to publish a conclusion.
 
-The first implementation retains file-backed authorization routes, adoption decisions and turn-bound read receipts, and materializes a receiver entry for compatibility. Existing file operations can replay and finish under their original IDs. Upgrade all CLI, MCP and hosted processes sharing a runtime together. Older binaries require a reverse export to read new traffic. Production-scale historical migration remains unqualified. External-channel delivery and wake retain their existing mechanisms. The candidate uses rollback journaling and FULL synchronization. Enabling WAL requires qualifying the SQLite versions used by every participating process under concurrent recovery.
+The first implementation retains file-backed authorization routes, adoption decisions and turn-bound read receipts, and materializes a receiver entry for compatibility. Existing file operations can replay and finish under their original IDs. Upgrade all CLI, MCP and hosted processes sharing a runtime together. Older binaries require a reverse export to read new traffic. Production-scale historical migration remains unqualified. External-channel delivery and wake retain their existing mechanisms. Core uses rollback journaling and FULL synchronization. Enabling WAL requires qualifying the SQLite versions used by every participating process under concurrent recovery.
 
 ## Proposed transaction boundaries
 
-Keep a dedicated database in each local runtime's private manager-context directory, with foreign keys, WAL, FULL synchronization and the existing directory permissions. Place a storage adapter alongside the TypeScript collaboration owner. Python peers and roundtrip callers use the same transaction entry point. Reuse the identity checks, planners, public states, cursor formats and command contracts. File, SQLite and PostgreSQL Goal backends supply the existing scope and authority. This design covers a single-host runtime.
+Keep a dedicated database in each local runtime's private manager-context directory, with foreign keys, FULL synchronization, rollback journaling and the existing directory permissions. Place a storage adapter alongside the TypeScript collaboration owner. Python peers and roundtrip callers use the same transaction entry point. Reuse the identity checks, planners, public states, cursor formats and command contracts. File, SQLite and PostgreSQL Goal backends supply the existing scope and authority. This transaction layout covers a single-host runtime.
 
 | Durable facts | Keys, indexes and commit points |
 |---|---|
@@ -57,7 +57,22 @@ An adopted request keeps its original receiver and linked Todo after the Todo ch
 | Kill the worker after result commit, or lose local confirmation after the channel accepts | The first obligation remains discoverable. Reconcile the second against its frozen intent. Unknown delivery blocks later updates from overtaking it. |
 | Delay the original provider call until its lease expires and the new claimant's first readback finds nothing, then let the original call succeed | Observe one external send. Reject a late local commit by the old claimant. Keep the original delivery unverified until the new claimant reconciles it, and preserve the order of later obligations. |
 | The provider explicitly rejects the original call before any external write | Permit a new send attempt for the same delivery and original route after rechecking scope and authority. Confirm a single delivered result. |
+| The SQLite database file disappears while its mailbox directory remains | Inbox reports that it cannot open the database and creates no replacement. Restore the database and resume the same request and result identities. |
 | Contend for a write lock, fill the disk, damage a receipt or revoke the original route | Bound the wait or return an explicit failure. No false success, silently empty inbox or retargeting. Use the same key to recover the local transaction or verify an in-flight attempt after storage recovers. |
+
+## Defaults and evolution
+
+Keep mailbox transactions on. Use short transactions for message publication and terminal consumption. Hold Goal and lease fences where a change depends on current authority. Build pages, refresh display views and notify Agents outside write transactions. The ordinary Inbox may refresh after concurrent changes. A wake tells the receiver to check durable work, and neither wake nor a page read records adoption or completion.
+
+Inbox operations open an existing SQLite database even when recording a read receipt. If the mailbox directory exists and its database file is missing, the operation fails and preserves the directory for recovery. Peer publication initializes new mailboxes. Existing File requests can still finish under their original operation IDs.
+
+| Deployment | Next mechanism and acceptance |
+|---|---|
+| More active Agents in one runtime | Use bounded indexed discovery and retry contention outside authority fences. Compare a quiet team's completed exchanges, oldest pending age and p95 latency while a busy team fans out and collects results. One SQLite database has one writer. Consider WAL after attributing misses to read/write interference, qualifying both runtime drivers and exercising checkpoint and restart. [SQLite transactions](https://www.sqlite.org/lang_transaction.html) · [SQLite WAL](https://www.sqlite.org/wal.html) |
+| Independent teams exceed the shared write budget | Prefer a dedicated runtime store per independent workspace when the quiet team misses its completion or backlog budget under sustained load. Keep each request and its return stream under one owner. Test a hot workspace beside a quiet one and separately qualify the busiest single workspace. |
+| Multi-host work and failover | Require a durable authority per mailbox scope with fenced ownership, replay by the original operation key and destination-side deduplication. An isolated sender may queue intent locally. Confirm delivery after the owning authority commits. Exercise partition, stale owner rejection and reconnect before enabling this mode. |
+
+Use the same two-Agent acceptance across stages. A sends, B adopts and verifies required artifacts, B returns via outbox, and A consumes in the requesting Turn. Include reviewer reconnect or lease takeover and verify exactly one accepted result per key. Track completed cycles and manual interventions alongside database latency.
 
 ## Migration and rollback
 

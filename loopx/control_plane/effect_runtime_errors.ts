@@ -54,6 +54,10 @@ export class EffectRuntimeLockTimeoutError extends EffectRuntimeBoundaryError {
   }
 }
 
+export class EffectRuntimePermanentIOError extends EffectRuntimeBoundaryError {
+  readonly kind = "io_permanent" as const;
+}
+
 const TRANSIENT_IO_CODES: Readonly<Record<string, string>> = {
   EAGAIN: "io_temporarily_unavailable",
   EBUSY: "io_busy",

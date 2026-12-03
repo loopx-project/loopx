@@ -4,11 +4,12 @@ import {AsyncLocalStorage} from "node:async_hooks";
 import {statSync} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {DatabaseSync} from "node:sqlite";
-import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {EffectRuntimePermanentIOError, EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
 import type {JsonObject} from "../effect_program.ts";
 
 const readers = new AsyncLocalStorage<DatabaseSync | null>();
+const SQLITE_CANTOPEN = 14;
 
 export async function withPeerMailbox<T>(root: string, writable: boolean, read: () => Promise<T>): Promise<T> {
   const folder = join(root, "peer-mailbox-v1");
@@ -17,7 +18,22 @@ export async function withPeerMailbox<T>(root: string, writable: boolean, read: 
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return readers.run(null, read);
     throw err;
   }
-  const db = new DatabaseSync(join(folder, "messages.sqlite3"), {readOnly: !writable});
+  // Only peer publication initializes the mailbox. Use the native filename in
+  // the URI path to preserve both reserved characters and Windows prefixes.
+  const filename = encodeURIComponent(join(folder, "messages.sqlite3"));
+  let db: DatabaseSync;
+  try {
+    db = new DatabaseSync(`file:${filename}?mode=${writable ? "rw" : "ro"}`, {readOnly: !writable});
+  } catch (error) {
+    const sqlite = error as {code?: string; errcode?: number};
+    if (sqlite?.code === "ERR_SQLITE_ERROR" && ((sqlite.errcode ?? 0) & 0xff) === SQLITE_CANTOPEN) {
+      throw new EffectRuntimePermanentIOError(
+        "Peer mailbox database cannot be opened. Restore the existing database or its access and retry the same operation.",
+        "io_failure",
+      );
+    }
+    throw error;
+  }
   try {
     db.exec("PRAGMA busy_timeout=5000");
     if (writable) db.exec("PRAGMA synchronous=FULL");

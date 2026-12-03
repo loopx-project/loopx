@@ -81,6 +81,18 @@ for (const profile of ["legacy", "exact"] as const) {
   });
 }
 
+test("recording an Inbox read cannot recreate a missing SQLite mailbox", async t => {
+  const f = fixture(t);
+  f.publish(1);
+  const mailbox = join(f.base, "peer-mailbox-v1");
+  mkdirSync(mailbox);
+
+  await assert.rejects(f.call("receiver_read"),
+    {code: "io_failure", kind: "io_permanent", message: /Peer mailbox database cannot be opened/});
+  assert.deepEqual(readdirSync(mailbox), []);
+  assert.deepEqual(readdirSync(f.base).sort(), ["entries", "peer-mailbox-v1"]);
+});
+
 test("a later damaged entry cannot block the complete current page", async t => {
   const f = fixture(t);
   for (let n = 1; n <= 21; n++) f.publish(n);
