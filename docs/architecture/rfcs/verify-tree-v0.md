@@ -8,7 +8,7 @@
 - **Last normative revision:** 2026-12-03
 - **Implementation baseline:** `82edec25e82fbf50781721f9334918117e578a99`
 - **Related contracts:** [Effect Interpreter](agent-loop-effect-interpreter-v0.md), [Verifier Hook](verifier-hook-co-design-v0.md), [History Working Set](history-working-set-context-policy-v0.md), [Mechanism Convergence](mechanism-convergence-and-learning-loop-v0.md), [TS migration](typescript-control-plane-migration-v0.md), [shared authority](shared-goal-authority-state-provider-v0.md), [quality layers](../../development/testing-and-quality.md), [overall roadmap](loopx-overall-roadmap-v0.md)
-- **Language mirror:** [中文版](composable-state-machines-recovery-verification-v0.zh-CN.md)
+- **Language mirror:** [中文版](verify-tree-v0.zh-CN.md)
 
 ## Document map and maintenance contract
 
@@ -16,9 +16,8 @@ Sections 1–10 define the design and acceptance contract; section 11 defines
 delivery and section 12 records open decisions. Acceptance of this design does
 not qualify an implementation, change defaults or authorize promotion. Keep
 both language versions synchronized; the Chinese document is a semantic mirror.
-This RFC retains the `composable-state-machines-recovery-verification-v0` slug
-so existing cross-contract links remain stable while elevating Verify Tree as
-the overarching framework. Add dated evidence to the existing domain RFC ledgers
+The `verify-tree-v0` filename identifies this RFC as the overarching
+verification framework. Add dated evidence to the existing domain RFC ledgers
 when a slice ships; do not create a second task ledger.
 
 ## 1. Decision summary

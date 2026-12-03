@@ -140,8 +140,8 @@ Paired diffs do not certify translation accuracy.
     `execution_authority_granted=false`. M2 capture consistency and M3 controlled
     reactivation remain open; verification grants no activation or live-state mutation.
 
-- [Verify Tree: Layered Verification for Semantic State Machines and System Evolution v0](composable-state-machines-recovery-verification-v0.md)
-  ([中文版](composable-state-machines-recovery-verification-v0.zh-CN.md))
+- [Verify Tree: Layered Verification for Semantic State Machines and System Evolution v0](verify-tree-v0.md)
+  ([中文版](verify-tree-v0.zh-CN.md))
   - **Delivery on `main`:** Bounded Turn/provider/File-journal recovery is
     implemented and exercised through the production Turn entrypoint with a
     synthetic provider ledger; Steward exact-head review Lean proofs (`#9546`)

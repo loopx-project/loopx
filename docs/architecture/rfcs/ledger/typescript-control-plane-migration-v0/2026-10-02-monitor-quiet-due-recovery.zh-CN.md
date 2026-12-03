@@ -2,7 +2,7 @@
 
 [English mirror](2026-10-02-monitor-quiet-due-recovery.md)
 
-本 checkpoint 为 T2 和[恢复验证 RFC](../../composable-state-machines-recovery-verification-v0.zh-CN.md)
+本 checkpoint 为 T2 和[恢复验证 RFC](../../verify-tree-v0.zh-CN.md)
 补充组合证据。
 基线 `e38b057b3` 已包含 [#4335](https://github.com/loopx-project/loopx/pull/4335)
 的 effect identity 修复；较旧的已安装 runtime 仍可能出现该缺陷。

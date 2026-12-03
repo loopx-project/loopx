@@ -258,7 +258,7 @@ performed. See the [capability contract](../../../loopx/capabilities/progress_re
 and [observer guide](../../../packages/loopx-jev/DRIFT_SHADOW.md).
 
 These observations connect to [shared evidence invalidation](shared-goal-alignment-and-governed-amendment-v0.md#38-invalid-evidence-and-affected-consumers)
-and [recovery qualification](composable-state-machines-recovery-verification-v0.md#detection-containment-and-recovery-evidence).
+and [recovery qualification](verify-tree-v0.md#detection-containment-and-recovery-evidence).
 Model reasoning remains subject to the comparisons in section 6 and is not a
 prerequisite for repairing an evidenced deterministic gap.
 

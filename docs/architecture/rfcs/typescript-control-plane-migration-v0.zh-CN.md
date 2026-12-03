@@ -1567,7 +1567,7 @@ mutation 只要不改变可观察输入、不经共享别名泄露即可。Effec
 
 每个选中替换都需证明编译期非法状态拒绝、运行时边界拒绝、支持的 wire 兼容及
 生产 caller 回读。跨域恢复采用
-[组合验证合同](composable-state-machines-recovery-verification-v0.zh-CN.md)。
+[组合验证合同](verify-tree-v0.zh-CN.md)。
 这是后续切片的验收要求，不声称全部既有 TypeScript 领域已满足。
 
 ### 2.8 以修改局部性衡量迁移收益

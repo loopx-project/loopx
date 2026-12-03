@@ -41,19 +41,19 @@ settling a Turn and delivering its result have different commit points. A lost
 response or delayed display must not repeat an already committed effect.
 
 For changes crossing these machines, use the
-[Verify Tree and semantic state verification contract](../../architecture/rfcs/composable-state-machines-recovery-verification-v0.md):
+[Verify Tree and semantic state verification contract](../../architecture/rfcs/verify-tree-v0.md):
 name the user outcome, causal receipts, safety invariants, conditional progress
 assumptions, fault sequences and affected real entrypoints. Preserve independent
 user and agent channels: a scoped user gate can coexist with runnable unrelated
 work.
 
-The [Verify Tree architecture](../../architecture/rfcs/composable-state-machines-recovery-verification-v0.md#verify-tree-for-semantic-transitions)
+The [Verify Tree architecture](../../architecture/rfcs/verify-tree-v0.md#verify-tree-for-semantic-transitions)
 records the user outcome, required behavior, deciding evidence, and replayable
 counterexamples together across task execution, verifier evolution, and
 subtractive refactoring. Use types for legal representations, model checking
 for relevant event orderings, and small proofs for stable pure rules. Affected
 entrypoints qualify the implementation through independent readback. The
-[PR review and context-folding branches](../../architecture/rfcs/composable-state-machines-recovery-verification-v0.md#self-hosting-branches-and-transfer)
+[PR review and context-folding branches](../../architecture/rfcs/verify-tree-v0.md#self-hosting-branches-and-transfer)
 show how usable local evidence can coexist with an unavailable aggregate result.
 
 ### Example: Turn recovery and the next Todo
@@ -66,7 +66,7 @@ evaluates the next Todo from its current owner, dependencies, and gates. A later
 assignment, deferral, or lease change may invalidate earlier readiness evidence.
 Result delivery and receiver adoption have their own evidence.
 
-The [Verify Tree example](../../architecture/rfcs/composable-state-machines-recovery-verification-v0.md#verify-tree-for-semantic-transitions)
+The [Verify Tree example](../../architecture/rfcs/verify-tree-v0.md#verify-tree-for-semantic-transitions)
 connects these transitions to behavior checks, the recovery model, and replay
 evidence. A local performance result belongs alongside the behavior it measures.
 Use production replay to qualify behavior and matched end-to-end measurement

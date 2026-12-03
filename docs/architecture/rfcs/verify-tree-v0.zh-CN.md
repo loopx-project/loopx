@@ -8,11 +8,11 @@
 - **最近规范修订：** 2026-12-03
 - **实现基线：** `82edec25e82fbf50781721f9334918117e578a99`
 - **相关契约：** [Effect Interpreter](agent-loop-effect-interpreter-v0.zh-CN.md)、[Verifier Hook](verifier-hook-co-design-v0.zh-CN.md)、[历史工作集策略](history-working-set-context-policy-v0.zh-CN.md)、[机制收敛与学习闭环](mechanism-convergence-and-learning-loop-v0.zh-CN.md)、[TS 迁移](typescript-control-plane-migration-v0.zh-CN.md)、[共享权威](shared-goal-authority-state-provider-v0.zh-CN.md)、[质量分层](../../development/testing-and-quality.md)、[总路线](loopx-overall-roadmap-v0.zh-CN.md)
-- **语言镜像：** [English](composable-state-machines-recovery-verification-v0.md)
+- **语言镜像：** [English](verify-tree-v0.md)
 
 ## 文档地图与维护契约
 
-第 1–10 节定义设计与验收合同，第 11 节定义交付里程碑，第 12 节记录未决事项。接受设计不等于实现合格、修改默认值或授权晋升。中英文互为语义镜像并同步维护。本文保留 `composable-state-machines-recovery-verification-v0` 文件名以兼容既有跨文档引用，同时将 **Verify Tree（验收树）** 提升为统领语义状态转换、分层形式化验证与三层系统演化闭环的核心契约。切片交付后的日期证据写入现有领域 RFC ledger，不另建任务账本。
+第 1–10 节定义设计与验收合同，第 11 节定义交付里程碑，第 12 节记录未决事项。接受设计不等于实现合格、修改默认值或授权晋升。中英文互为语义镜像并同步维护。本文采用 `verify-tree-v0` 文件名，定义 **Verify Tree（验收树）** 作为语义状态转换、分层形式化验证与三层系统演化闭环的统一框架。切片交付后的日期证据写入现有领域 RFC ledger，不另建任务账本。
 
 ## 1. 决策摘要
 
