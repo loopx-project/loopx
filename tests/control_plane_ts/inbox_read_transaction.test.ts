@@ -7,7 +7,7 @@ import {tmpdir} from "node:os";
 import {DatabaseSync} from "node:sqlite";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {readCollaborationInbox} from "../../loopx/control_plane/collaboration/inbox_read.ts";
-import {updatePeerReceiver, withPeerMailbox} from "../../loopx/control_plane/collaboration/inbox_sqlite_reader.ts";
+import {peerReturnCandidates, updatePeerReceiver, withPeerMailbox} from "../../loopx/control_plane/collaboration/inbox_sqlite_reader.ts";
 
 const ref = {goal_id: "research", goal_instance_id: "ginst_" + "a".repeat(32)};
 // Addresses captured from the shipped Python storage codec, including its spaces.
@@ -540,4 +540,30 @@ test("terminal attention page reports unreadable sent requests even without a co
   assert.equal(attention.next_cursor, null);
   assert.equal(attention.unavailable_count, 1);
   assert.deepEqual(sourceBytes(operations), before);
+});
+
+test("peer result candidates keep the cursor operation and merge later SQLite batches with File addresses", async t => {
+  const f = fixture(t), scope = targets.exact;
+  const dbFolder = join(f.base, "peer-mailbox-v1");
+  mkdirSync(dbFolder);
+  const db = new DatabaseSync(join(dbFolder, "messages.sqlite3"));
+  const address = (n: number) => n.toString(16).padStart(64, "0");
+  try {
+    db.exec(`CREATE TABLE results (recipient_scope TEXT, operation TEXT, consumed TEXT);
+      CREATE INDEX result_inbox ON results(recipient_scope, operation) WHERE consumed IS NULL;`);
+    const put = db.prepare("INSERT INTO results VALUES (?, ?, ?)");
+    for (let n = 1; n <= 265; n++) put.run(scope, address(n * 2), null);
+    put.run(scope, address(20), null);
+    put.run(scope, address(21), "{}");
+    put.run("another-scope", address(25), null);
+  } finally {
+    db.close();
+  }
+
+  const files = [19, 20, 23, 263, 529, 531].filter(n => n >= 20).map(address);
+  const expected = Array.from({length: 256}, (_, index) => (index + 10) * 2)
+    .concat([23, 263, 529, 531]).sort((a, b) => a - b).map(address);
+  const result = await withPeerMailbox(f.base, false, async () =>
+    [...peerReturnCandidates(join(f.base, "peer-operations", scope), address(20), files)]);
+  assert.deepEqual(result, expected);
 });

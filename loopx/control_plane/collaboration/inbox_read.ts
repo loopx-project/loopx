@@ -1,4 +1,4 @@
-import {isPeerMailboxBusy, peerRequestCandidates, peerMessage, peerMessageNames, recordPeerDeliveryPage, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
+import {isPeerMailboxBusy, peerRequestCandidates, peerMessage, peerResultNames, peerReturnCandidates, recordPeerDeliveryPage, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
 import deliveryContract from "./return_delivery_contract.json" with {type: "json"};
 /** Local Inbox read transactions; provider observations remain explicit Host IO. */
 import {createHash, randomBytes} from "node:crypto";
@@ -107,9 +107,6 @@ function fileNames(folder: string): string[] {
   try { return readdirSync(toNamespacedPath(folder)).filter(name => name.endsWith(".json")); }
   catch (error) { if (missing(error)) return []; throw error; }
 }
-function names(folder: string, resultsAfter?: string): string[] {
-  return [...new Set([...fileNames(folder), ...peerMessageNames(folder, resultsAfter)])].sort();
-}
 function target(source: InboxSource, agent = source.agent): JsonObject {
   if (source.recipient) return {recipient: source.recipient};
   return source.exact ? {goal_ref: source.scope.caller_goal_ref, agent_id: agent}
@@ -166,7 +163,8 @@ function observe(path: string): JsonObject {
   }
 }
 function resultKeys(folder: string): string[] {
-  return names(folder).filter(name => name.endsWith(".json") && RESULT_KEY.test(name.slice(0, -5)))
+  return [...new Set([...fileNames(folder), ...peerResultNames(folder)])]
+    .filter(name => RESULT_KEY.test(name.slice(0, -5)))
     .map(name => name.slice(0, -5)).sort((left, right) => {
       const rank = (key: string) => key === "decision" ? 0 : key === "conclusion" ? 1 : 2;
       return rank(left) - rank(right) || (left < right ? -1 : left > right ? 1 : 0);
@@ -378,11 +376,15 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
   if (source.recipient) return {view: {items: [], has_more: false}, deliveries};
   let nextCursor: string | undefined;
   const folder = join(source.root, "peer-operations", digest(target(source)));
-  for (const [index, name] of names(folder, page?.afterOperation ?? "").entries()) {
-    if (index > 0 && index % 128 === 0) await yieldToRuntime();
-    const operationId = name.slice(0, -5);
-    if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(operationId) || operationId < (page?.afterOperation ?? "")) continue;
-    const operation = readRecord(join(folder, name));
+  const after = page?.afterOperation ?? "";
+  const files = fileNames(folder).map(name => name.slice(0, -5))
+    .filter(id => id >= after && BARE_SHA256_PATTERN.test(id)).sort();
+  let scanned = 0;
+  for (const operationId of peerReturnCandidates(folder, after, files)) {
+    if (scanned > 0 && scanned % 128 === 0) await yieldToRuntime();
+    scanned++;
+    if (!BARE_SHA256_PATTERN.test(operationId)) continue;
+    const operation = readRecord(join(folder, operationId + ".json"));
     const conversation = operation.schema_version === CONVERSATION_ENTRY_SCHEMA;
     let row: JsonObject;
     try { row = outgoingEntry(source, operation); }

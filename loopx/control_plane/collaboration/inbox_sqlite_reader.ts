@@ -12,6 +12,7 @@ import type {JsonObject} from "../effect_program.ts";
 type MailboxConnection = {db: DatabaseSync; version: number; writerConfigured: boolean};
 const readers = new AsyncLocalStorage<MailboxConnection | null>();
 const SQLITE_BUSY = 5;
+const CANDIDATE_BATCH_SIZE = 128;
 
 export function isPeerMailboxBusy(error: unknown): boolean {
   if (typeof error !== "object" || error === null) return false;
@@ -42,18 +43,41 @@ export async function withPeerMailbox<T>(root: string, writable: boolean, read: 
   }
 }
 
-export function peerMessageNames(folder: string, resultsAfter?: string): string[] {
+export function peerResultNames(folder: string): string[] {
   const db = readers.getStore()?.db;
-  if (!db) return [];
-  const lane = basename(dirname(folder));
-  if (resultsAfter !== undefined && lane === "peer-operations") {
-    return db.prepare("SELECT DISTINCT operation FROM results WHERE recipient_scope=? AND operation>=? AND consumed IS NULL ORDER BY operation")
-      .all(basename(folder), resultsAfter).map(row => String(row.operation) + ".json");
+  return db?.prepare(queries.resultKeys).all(basename(folder)).map(row => String(row.id) + ".json") ?? [];
+}
+
+function* mergeCandidatePages(fileIds: Iterable<string>, start: string,
+    fetch: (cursor: string, first: boolean) => string[]): Generator<string> {
+  const files = fileIds[Symbol.iterator]();
+  let file = files.next();
+  let cursor = start, first = true;
+  while (true) {
+    const page = fetch(cursor, first);
+    if (!page.length) break;
+    first = false;
+    for (const id of page) {
+      while (!file.done && file.value < id) { yield file.value; file = files.next(); }
+      if (!file.done && file.value === id) file = files.next();
+      yield id;
+      cursor = id;
+    }
   }
-  const sql = lane === "entries" ? "SELECT request_id AS id FROM requests WHERE receiver_scope=?"
-    : lane === "peer-operations" ? "SELECT operation AS id FROM requests WHERE sender_scope=?"
-    : lane === "replies" ? queries.resultKeys : null;
-  return sql ? db.prepare(sql).all(basename(folder)).map(row => String(row.id) + ".json") : [];
+  while (!file.done) { yield file.value; file = files.next(); }
+}
+
+/** Read the cursor's own operation first because it may contain further results. */
+export function* peerReturnCandidates(folder: string, after: string, fileIds: string[]): Generator<string> {
+  const db = readers.getStore()?.db;
+  if (!db) { yield* fileIds; return; }
+  const scope = basename(folder);
+  const query = (bound: ">=" | ">") => db.prepare(`
+    SELECT DISTINCT operation AS id FROM results
+    WHERE recipient_scope=? AND operation ${bound} ? AND consumed IS NULL ORDER BY operation LIMIT ?`);
+  const initial = query(">="), following = query(">");
+  yield* mergeCandidatePages(fileIds, after, (cursor, first) =>
+    (first ? initial : following).all(scope, cursor, CANDIDATE_BATCH_SIZE).map(row => String(row.id)));
 }
 
 /** Merge unverified File addresses with a SQLite keyset scan of the requested view. */
@@ -67,7 +91,6 @@ export function* peerRequestCandidates(folder: string, after: string, fileIds: s
   const address = outgoing ? "sender_scope" : "receiver_scope";
   const settled = view === "agenda" ? (version >= 2 ? "agenda_settled" : null)
     : version >= 1 ? "receiver_settled" : null;
-  const batchSize = 128;
   const pending = db.prepare(`SELECT ${key} AS id FROM requests WHERE ${address}=? AND ${key}>?
     ${settled ? `AND ${settled}=0` : ""} ORDER BY ${key} LIMIT ?`);
   // Probe legacy filenames by their addresses. Repeatedly scanning the whole
@@ -76,28 +99,15 @@ export function* peerRequestCandidates(folder: string, after: string, fileIds: s
     ON ${key}=json_each.value WHERE ${address}=? AND ${settled}=1`) : null;
 
   function* legacy(): Generator<string> {
-    for (let offset = 0; offset < fileIds.length; offset += batchSize) {
-      const batch = fileIds.slice(offset, offset + batchSize);
+    for (let offset = 0; offset < fileIds.length; offset += CANDIDATE_BATCH_SIZE) {
+      const batch = fileIds.slice(offset, offset + CANDIDATE_BATCH_SIZE);
       const archived = new Set(hidden?.all(JSON.stringify(batch), scope).map(row => row.id));
       for (const id of batch) if (!archived.has(id)) yield id;
     }
   }
 
-  const files = legacy();
-  let file = files.next();
-  let cursor = after;
-  while (true) {
-    const batch = pending.all(scope, cursor, batchSize);
-    if (!batch.length) break;
-    for (const row of batch) {
-      const id = String(row.id);
-      while (!file.done && file.value < id) { yield file.value; file = files.next(); }
-      if (!file.done && file.value === id) file = files.next();
-      yield id;
-      cursor = id;
-    }
-  }
-  while (!file.done) { yield file.value; file = files.next(); }
+  yield* mergeCandidatePages(legacy(), after, cursor =>
+    pending.all(scope, cursor, CANDIDATE_BATCH_SIZE).map(row => String(row.id)));
 }
 
 export function peerMessage(path: string): JsonObject | null {
