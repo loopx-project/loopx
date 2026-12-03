@@ -22,6 +22,7 @@ from ..coordination.local_authority import (
     read_canonical_todos_if_promoted,
     local_authority_is_promoted,
 )
+from ..effect_runtime import effect_runtime_request_scope
 from .machine_section_projection import (
     TodoSectionProjectionError,
     render_canonical_todo_sections,
@@ -72,6 +73,7 @@ def _read_text_exact(path: Path) -> str:
         return handle.read()
 
 
+@effect_runtime_request_scope()
 def project_current_canonical_todos(
     *,
     registry_path: Path,
@@ -247,52 +249,53 @@ def settle_canonical_todo_projection(
         return payload
     trigger_revision = payload.get("provider_revision")
     trigger_cursor = payload.get("cursor")
-    try:
-        if only_if_promoted and not local_authority_is_promoted(runtime_root=runtime_root, goal_id=goal_id):
-            return payload
-        if registry_data is not None:
-            delivery = project_current_canonical_todos(
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                goal_id=goal_id,
-                project=project,
-                state_file=state_file,
-                execute=True,
-                registry_data=registry_data,
-                canonical_snapshot=canonical_snapshot,
-            )
-        else:
-            delivery = project_current_canonical_todos(
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                goal_id=goal_id,
-                project=project,
-                state_file=state_file,
-                execute=True,
-                canonical_snapshot=canonical_snapshot,
-            )
-    except Exception as error:  # noqa: BLE001 - canonical commit already landed
-        if isinstance(error, LocalCoordinationAuthorityUnavailable):
-            reason_code = "todo_projection_authority_unavailable"
-        elif isinstance(error, TodoSectionProjectionError):
-            reason_code = "todo_projection_render_rejected"
-        elif isinstance(error, OSError):
-            reason_code = "todo_projection_write_unavailable"
-        else:
-            reason_code = "todo_projection_target_unavailable"
-        delivery = {
-            "schema_version": TODO_PROJECTION_DELIVERY_SCHEMA,
-            "status": "pending",
-            "source": "committed_authority_journal",
-            "reason_code": reason_code,
-            "error_class": error.__class__.__name__,
-            "retryable": True,
-            "recommended_action": (
-                "Repair the display or provider error, read the current provider revision "
-                "with todo list, then retry todo project-markdown for that revision."
-            ),
-            "retry_business_mutation": False,
-        }
+    with effect_runtime_request_scope():
+        try:
+            if only_if_promoted and not local_authority_is_promoted(runtime_root=runtime_root, goal_id=goal_id):
+                return payload
+            if registry_data is not None:
+                delivery = project_current_canonical_todos(
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    goal_id=goal_id,
+                    project=project,
+                    state_file=state_file,
+                    execute=True,
+                    registry_data=registry_data,
+                    canonical_snapshot=canonical_snapshot,
+                )
+            else:
+                delivery = project_current_canonical_todos(
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    goal_id=goal_id,
+                    project=project,
+                    state_file=state_file,
+                    execute=True,
+                    canonical_snapshot=canonical_snapshot,
+                )
+        except Exception as error:  # noqa: BLE001 - canonical commit already landed
+            if isinstance(error, LocalCoordinationAuthorityUnavailable):
+                reason_code = "todo_projection_authority_unavailable"
+            elif isinstance(error, TodoSectionProjectionError):
+                reason_code = "todo_projection_render_rejected"
+            elif isinstance(error, OSError):
+                reason_code = "todo_projection_write_unavailable"
+            else:
+                reason_code = "todo_projection_target_unavailable"
+            delivery = {
+                "schema_version": TODO_PROJECTION_DELIVERY_SCHEMA,
+                "status": "pending",
+                "source": "committed_authority_journal",
+                "reason_code": reason_code,
+                "error_class": error.__class__.__name__,
+                "retryable": True,
+                "recommended_action": (
+                    "Repair the display or provider error, read the current provider revision "
+                    "with todo list, then retry todo project-markdown for that revision."
+                ),
+                "retry_business_mutation": False,
+            }
     if isinstance(trigger_revision, str) and trigger_revision:
         delivery["trigger_provider_revision"] = trigger_revision
     if isinstance(trigger_cursor, str) and trigger_cursor:

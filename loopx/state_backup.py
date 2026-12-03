@@ -24,7 +24,7 @@ from .control_plane.goals.source_session_registry_state import (
     registration_journal_directory,
     turn_settlement_directory,
 )
-from .control_plane.effect_runtime import effect_runtime_result
+from .control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from .control_plane.projects.registry_codec import load_registry
 from .control_plane.runtime.document_io import fsync_state_directory
 from .control_plane.runtime.runtime_projection_route import (
@@ -826,7 +826,9 @@ def execute_state_backup_plan(payload: dict[str, Any]) -> dict[str, Any]:
 
     # A failed SQLite snapshot must not publish a partial archive or replace an
     # earlier successful backup. Keep staging private and outside discovery.
-    with tempfile.TemporaryDirectory(prefix=".loopx-state-backup-", dir=output_dir) as temporary:
+    with effect_runtime_request_scope(), tempfile.TemporaryDirectory(
+        prefix=".loopx-state-backup-", dir=output_dir
+    ) as temporary:
         staging = Path(temporary)
         staged_archive = staging / "archive.tar.gz"
         snapshots: dict[Path, tuple[Path, dict[str, Any]]] = {}

@@ -243,3 +243,25 @@ test("archive retains an applied attempt when its receipt is temporarily invisib
   assert.equal(await readFile(slotPath, "utf8"), retained);
   assert.equal((await ack(request.operation_id)).status, "acknowledged");
 });
+
+test("single-todo archive archives only the requested todo_id and leaves sibling completed todos active", async (t) => {
+  const {store, request, ack} = await fixture(t);
+  const single = await archiveLocalCoordinationTodos({
+    ...request,
+    operation_id: "archive-single-a",
+    todo_id: "done-a",
+  });
+  assert.equal(single.status, "applied", JSON.stringify(single));
+  assert.deepEqual(single.moved_todo_ids, ["done-a"]);
+  assert.equal(single.moved_count, 1);
+  assert.equal(single.todo_id, "done-a");
+  assert.equal((await ack("archive-single-a")).status, "acknowledged");
+
+  const loaded = await store.loadAuthority();
+  assert.equal(loaded.status, "loaded");
+  if (loaded.status !== "loaded") throw new Error("authority missing");
+  const todos = loaded.head.todos as JsonObject[];
+  const byId = new Map(todos.map((item) => [String(item.todo_id), item]));
+  assert.equal(byId.get("done-a")?.archive_state, "archive");
+  assert.equal(byId.get("done-b")?.archive_state, "active");
+});

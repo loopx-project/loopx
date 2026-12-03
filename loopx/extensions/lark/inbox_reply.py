@@ -338,15 +338,35 @@ def _result(
     return packet
 
 
-def _private_root_readback_matches(message: Mapping[str, Any], chat_id: str) -> bool:
-    """A new private result must be visible in its authorized main chat."""
-    thread_id = str(message.get("thread_id") or "").strip()
+def _reply_parents(message: Mapping[str, Any]) -> list[str] | None:
+    """Read the raw parent and its CLI alias with malformed evidence kept unknown."""
+    parents = []
+    for field in ("parent_id", "reply_to"):
+        value = message.get(field)
+        if value in (None, ""):
+            continue
+        if not isinstance(value, str) or not MESSAGE_ID_PATTERN.fullmatch(value):
+            return None
+        parents.append(value)
+    return parents
+
+
+def _private_root_readback_matches(message: Mapping[str, Any], chat_id: str) -> bool | None:
+    """A new result must be visible in its authorized main chat."""
+    if not message.get("chat_id"):
+        return None
+    parents = _reply_parents(message)
+    if message.get("chat_id") != chat_id or parents or message.get("root_id") not in (None, "", message.get("message_id")):
+        return False
+    if parents is None:
+        return None
     raw_pos = message.get("thread_message_position")
     position = "" if raw_pos is None else str(raw_pos).strip()
-    if thread_id and position != "-1":
+    if position == "-1":
+        return True
+    if re.fullmatch(r"[0-9]+", position):
         return False
-    return (message.get("chat_id") == chat_id and not message.get("parent_id")
-        and message.get("root_id") in (None, "", message.get("message_id")))
+    return None if position or message.get("thread_id") not in (None, "") else True
 
 
 def _captured_source_event(config: Mapping[str, Any], source_message_id: str) -> Mapping[str, Any] | None:
@@ -365,93 +385,78 @@ def _captured_source_event(config: Mapping[str, Any], source_message_id: str) ->
     )
 
 
+def _read_placement_message(
+    message: Mapping[str, Any], reply_placement: str | None, runner: CommandRunner, base: Sequence[str],
+) -> Mapping[str, Any] | None:
+    if reply_placement != "source_thread":
+        return message
+    locator = message.get("message_id")
+    if not isinstance(locator, str) or not MESSAGE_ID_PATTERN.fullmatch(locator):
+        return None
+    # For threaded replies the formatted CLI view can omit the direct parent.
+    readback = _call(runner, [*base, "api", "GET", f"/open-apis/im/v1/messages/{locator}", "--as", "bot"])
+    if readback.get("returncode") != 0:
+        return None
+    data = _json_object(readback.get("stdout")).get("data")
+    items = data.get("items") if isinstance(data, Mapping) else None
+    if not isinstance(items, list) or len(items) != 1:
+        return None
+    original = items[0]
+    return original if isinstance(original, Mapping) and original.get("message_id") == locator else None
+
+
 def _source_thread_readback_matches(
     message: Mapping[str, Any],
     *,
     chat_id: str,
     source_message_id: str,
     source_event: Mapping[str, Any] | None,
-    runner: CommandRunner | None = None,
-    base: Sequence[str] | None = None,
 ) -> bool | None:
-    expected_root = str(
-        (source_event or {}).get("root_id")
-        or (source_event or {}).get("parent_id")
-        or source_message_id
-        or ""
-    ).strip()
-    if not expected_root or message.get("chat_id") != chat_id:
+    source = source_event or {}
+    expected_thread = source.get("thread_id")
+    expected_root = source.get("root_id")
+    if not expected_root and not expected_thread and not source.get("parent_id"):
+        # A reply can promote a top-level source into a thread.
+        expected_root = source_message_id
+    if (not source_message_id or message.get("chat_id") != chat_id
+            or message.get("message_id") in (source_message_id, expected_root)
+            or (expected_root and message.get("root_id") not in (None, "", expected_root))):
         return False
-    expected_thread_id = str((source_event or {}).get("thread_id") or "").strip()
-    parent_id = str(message.get("parent_id") or "").strip()
-    root_id = str(message.get("root_id") or "").strip()
-    thread_id = str(message.get("thread_id") or "").strip()
-    if parent_id or root_id:
-        if expected_thread_id and thread_id and thread_id != expected_thread_id:
-            return False
-        return bool(parent_id) and root_id == expected_root
-    # Real `lark-cli im +messages-mget` omits `parent_id` and `root_id`,
-    # returning `thread_id`, `thread_message_position`, and `thread_replies`.
-    if not thread_id:
+    if expected_thread and message.get("thread_id") not in (None, "", expected_thread):
         return False
-    msg_id = str(message.get("message_id") or "").strip()
-    raw_pos = message.get("thread_message_position")
-    position = "" if raw_pos is None else str(raw_pos).strip()
-    if msg_id == expected_root or position == "-1":
+    raw_position = message.get("thread_message_position")
+    position = "" if raw_position is None else str(raw_position).strip()
+    if position == "-1":
         return False
-    if position and re.fullmatch(r"[0-9]{1,12}", position) is None:
+    parents = _reply_parents(message)
+    if parents and any(parent != source_message_id for parent in parents):
         return False
-    if expected_thread_id:
-        return thread_id == expected_thread_id
-    replies = message.get("thread_replies")
-    if isinstance(replies, list) and any(
-        isinstance(item, Mapping)
-        and item.get("chat_id") == chat_id
-        and str(item.get("thread_id") or "").strip() == thread_id
-        and str(item.get("message_id") or "").strip() == expected_root
-        for item in replies
-    ):
-        return True
-    if runner is not None and base:
-        root_readback = _call(
-            runner,
-            [
-                *base,
-                "im",
-                "+messages-mget",
-                "--message-ids",
-                expected_root,
-                "--as",
-                "bot",
-                "--no-reactions",
-                "--format",
-                "json",
-            ],
-        )
-        if root_readback.get("returncode") != 0:
-            return None
-        root_msg = _message(_json_object(root_readback.get("stdout")), expected_root)
-        return bool(
-            root_msg is not None
-            and root_msg.get("chat_id") == chat_id
-            and str(root_msg.get("thread_id") or "").strip() == thread_id
-        )
-    return False
+    if not parents or (position and re.fullmatch(r"[0-9]{1,12}", position) is None):
+        return None
+    if not expected_root and (not expected_thread or message.get("thread_id") != expected_thread):
+        return None
+    return True
 
 
 def _verify_explicit_placement_readback(
-    message: Mapping[str, Any],
+    message: Mapping[str, Any] | None,
     *,
     chat_id: str,
     reply_placement: str | None,
     source_message_id: str,
     source_event: Mapping[str, Any] | None,
-    runner: CommandRunner | None = None,
-    base: Sequence[str] | None = None,
 ) -> bool | None:
     if reply_placement is None:
         return True
+    if message is None or not message.get("chat_id"):
+        return None
     if reply_placement == "chat_root":
+        locator = message.get("message_id")
+        if not isinstance(locator, str) or not MESSAGE_ID_PATTERN.fullmatch(locator):
+            return None
+        source = source_event or {}
+        if locator in (source_message_id, source.get("root_id"), source.get("parent_id")):
+            return False
         return _private_root_readback_matches(message, chat_id)
     if reply_placement == "source_thread":
         return _source_thread_readback_matches(
@@ -459,8 +464,6 @@ def _verify_explicit_placement_readback(
             chat_id=chat_id,
             source_message_id=source_message_id,
             source_event=source_event,
-            runner=runner,
-            base=base,
         )
     return False
 
@@ -926,13 +929,11 @@ def _deliver_lark_inbox_outbound(
     readback_message = _message(readback_payload, reply_message_id)
     placement_ok = (
         _verify_explicit_placement_readback(
-            readback_message,
+            _read_placement_message(readback_message, reply_placement, runner, base),
             chat_id=chat_id,
             reply_placement=reply_placement,
             source_message_id=source_message_id,
             source_event=source_event,
-            runner=runner,
-            base=base,
         )
         if readback.get("returncode") == 0 and readback_message is not None
         else False
@@ -1262,13 +1263,11 @@ def verify_lark_inbox_reply(
     source_message_id = str(message_id or "").strip()
     source_event = _captured_source_event(config, source_message_id) if reply_placement is not None else None
     placement_ok = _verify_explicit_placement_readback(
-        message,
+        _read_placement_message(message, reply_placement, runner, base),
         chat_id=chat_id,
         reply_placement=reply_placement,
         source_message_id=source_message_id,
         source_event=source_event,
-        runner=runner,
-        base=base,
     )
     if placement_ok is None:
         return {
@@ -1384,13 +1383,11 @@ def update_lark_inbox_reply(
     if message.get("chat_id") != chat_id:
         return {"ok": False, "reply_verified": False, "blocker": "provider_delivery_intent_conflict"}
     placement_ok = _verify_explicit_placement_readback(
-        message,
+        _read_placement_message(message, reply_placement, runner, base),
         chat_id=chat_id,
         reply_placement=reply_placement,
         source_message_id=source_message_id,
         source_event=source_event,
-        runner=runner,
-        base=base,
     )
     if placement_ok is None:
         return {"ok": False, "reply_verified": False, "blocker": "provider_verification_unavailable"}

@@ -842,8 +842,16 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         return payload
 
     def messages(self, session_id: str, *, strict: bool = False) -> list[dict[str, Any]]:
-        return _read_jsonl(self._session_dir(session_id) / "messages.jsonl",
-                          raise_on_error=strict, strict=strict)
+        if strict:
+            return self._paged_history_messages(session_id, copy_cached=True)
+        try:
+            return self._paged_history_messages(session_id, copy_cached=True)
+        except (OSError, ValueError):
+            return _read_jsonl(
+                self._session_dir(session_id) / "messages.jsonl",
+                raise_on_error=False,
+                strict=False,
+            )
 
     def _paged_history_messages(
         self, session_id: str, *, copy_cached: bool = True,
@@ -1100,6 +1108,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 path = self._turn_path(session_token, turn_id)
                 _atomic_write_json(path, payload)
                 os.chmod(path, 0o600)
+                self._remember_client_turn_hint(session_token, client_id, path)
             else:
                 if existing is None or plan.turn_id != existing_turn_id:
                     raise ValueError("chat turn acceptance selected an invalid replay")

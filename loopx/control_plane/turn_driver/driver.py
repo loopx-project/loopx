@@ -7,6 +7,7 @@ from enum import StrEnum
 from hashlib import sha256
 from typing import Any
 
+from ...hosts.capabilities import get_builtin_host_capabilities
 from ..agent_context import envelope_agent_context
 from ..effect_program import SettlementIdentity
 from ..effect_runtime import EffectRuntimeRejected
@@ -454,7 +455,10 @@ def resolve_turn_session_scope(
     expected_replan_obligation_id: str | None = None,
 ) -> str:
     """Select conversation session scope shared between planning and launch recheck."""
-    if host in {"codex-cli", "codex-app-server"}:
+    capabilities = get_builtin_host_capabilities(host) if host in SUPPORTED_HOSTS else None
+    if capabilities is None or not capabilities.supports("session_identity_binding"):
+        return SessionBindingScope.TODO.value
+    if capabilities.supports("managed_thread_resume"):
         if delegated_request:
             return SessionBindingScope.AGENT.value
         if not codex_operation_tools:
@@ -465,8 +469,7 @@ def resolve_turn_session_scope(
             )
         return SessionBindingScope.TODO.value
     if (
-        host == "dsh"
-        and not dsh_operation_module
+        not dsh_operation_module
         and not dsh_runner
         and requested_session_scope != SessionBindingScope.TODO.value
         and decision is not None
@@ -480,9 +483,9 @@ def resolve_turn_session_scope(
     return SessionBindingScope.TODO.value
 
 
-def _validate_dsh_agent_session_scope(
+def _validate_agent_session_scope(
     *,
-    host: str,
+    native_thread_resume: bool,
     session_scope: str,
     current: bool,
     projection: Mapping[str, Any],
@@ -492,7 +495,7 @@ def _validate_dsh_agent_session_scope(
     settlement_identity: SettlementIdentity | None,
     envelope: Mapping[str, Any],
 ) -> None:
-    if host != "dsh" or session_scope == "todo":
+    if native_thread_resume or session_scope == "todo":
         return
     raw_route = LoopXTurnRoute(projection["route"]) if contract_error is None else LoopXTurnRoute.CONTRACT_ERROR
     if not (
@@ -539,10 +542,13 @@ def build_loopx_turn_plan(
         raise ValueError(
             "iteration context policy must be fresh or resume"
         )
+    capabilities = get_builtin_host_capabilities(host)
+    flags = capabilities.supported_capabilities if capabilities is not None else ()
+    native_thread_resume = "managed_thread_resume" in flags
     if session_scope is None:
-        session_scope = "agent" if host in {"codex-cli", "codex-app-server"} else "todo"
+        session_scope = "agent" if native_thread_resume else "todo"
     session_identity_fields(session_scope)
-    if session_scope != "todo" and host not in {"codex-cli", "codex-app-server", "dsh"}:
+    if session_scope != "todo" and "session_identity_binding" not in flags:
         raise ValueError("agent session scope requires a Codex conversation host")
 
     execution_context = scheduler_execution_context_for_turn(
@@ -615,8 +621,8 @@ def build_loopx_turn_plan(
                 settlement_identity.request_subject is not None and iteration_context_policy == "fresh"
             )):
                 route = LoopXTurnRoute.BLOCKED
-    _validate_dsh_agent_session_scope(
-        host=host,
+    _validate_agent_session_scope(
+        native_thread_resume=native_thread_resume,
         session_scope=session_scope,
         current=current,
         projection=projection,

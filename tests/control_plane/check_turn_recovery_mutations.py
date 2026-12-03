@@ -111,6 +111,13 @@ def main():
             "if (false) {",
         ),
         (
+            "conflicting_run_binding",
+            "loopx/control_plane/quota/settlement_readback.ts",
+            "tests/control_plane_ts/quota_settlement_readback.test.ts",
+            "if (conflictingRunBinding(snapshot, identity, request.owner, runs))",
+            "if (false)",
+        ),
+        (
             "settlement_dedup",
             "loopx/control_plane/effect_program.ts",
             "tests/control_plane_ts/effect_program.test.ts",

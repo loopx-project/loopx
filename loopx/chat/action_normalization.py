@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from pathlib import Path
 import re
 from typing import Any, Mapping
 
@@ -29,6 +30,95 @@ class ChatActionNormalizationMixin:
     ) -> dict[str, Any]:
         raise NotImplementedError
 
+    def _configured_workspace_roots(self) -> list[Path]:
+        roots: list[Path] = []
+        for root in getattr(self, "workspace_roots", ()):
+            try:
+                resolved = Path(root).expanduser().resolve(strict=True)
+            except OSError:
+                continue
+            if resolved.is_dir():
+                roots.append(resolved)
+        return roots
+
+    @staticmethod
+    def _validate_workspace_subpath(raw_subpath: object) -> str:
+        if (
+            not isinstance(raw_subpath, str)
+            or not raw_subpath.strip()
+            or "\x00" in raw_subpath
+            or "\\" in raw_subpath
+            or len(raw_subpath) > 400
+        ):
+            raise ValueError("workspace_subpath must be a safe relative directory path")
+        cleaned = raw_subpath.strip()
+        if cleaned.startswith("/"):
+            raise ValueError("workspace_subpath must be a relative directory path")
+        parts = cleaned.split("/")
+        if any(part in {"", ".", ".."} for part in parts):
+            raise ValueError("workspace_subpath must not contain traversal or empty segments")
+        return "/".join(parts)
+
+    def _match_configured_workspace_root(self, resolved_path: Path) -> Path | None:
+        matches = [
+            root
+            for root in self._configured_workspace_roots()
+            if resolved_path == root or resolved_path.is_relative_to(root)
+        ]
+        if not matches:
+            return None
+        return max(matches, key=lambda root: len(root.parts))
+
+    def _resolve_configured_workspace_subpath(
+        self, parameters: Mapping[str, object], workspace_ref: str
+    ) -> tuple[Path, dict[str, object]] | None:
+        from ..chat_actions import ProtectedActionGate, goal_workspace_ref
+
+        if parameters.get("open_session") is not False:
+            return None
+        root_ref = parameters.get("workspace_root_ref")
+        raw_subpath = parameters.get("workspace_subpath")
+        if not isinstance(root_ref, str) or not root_ref or raw_subpath is None:
+            return None
+        try:
+            subpath = self._validate_workspace_subpath(raw_subpath)
+        except ValueError:
+            return None
+        allowed_root = next(
+            (root for root in self._configured_workspace_roots() if goal_workspace_ref(root) == root_ref),
+            None,
+        )
+        if allowed_root is None:
+            return None
+        try:
+            resolved = (allowed_root / subpath).resolve(strict=True)
+        except OSError as exc:
+            raise ProtectedActionGate(
+                "goal.create",
+                gate={
+                    "kind": "workspace_unavailable",
+                    "summary": "The selected workspace directory is unavailable.",
+                    "next_action": "Choose an existing workspace directory and regenerate this preview.",
+                },
+            ) from exc
+        if not resolved.is_dir():
+            raise ProtectedActionGate(
+                "goal.create",
+                gate={
+                    "kind": "workspace_unavailable",
+                    "summary": "The selected workspace directory is unavailable.",
+                    "next_action": "Choose an existing workspace directory and regenerate this preview.",
+                },
+            )
+        if not resolved.is_relative_to(allowed_root) or goal_workspace_ref(resolved) != workspace_ref:
+            return None
+        return resolved, {
+            "id": "",
+            "domain": "project-goal-control-plane",
+            "repo": str(resolved),
+            "adapter": {"kind": "generic_project_goal_v0"},
+        }
+
     def _normalize(
         self, action_kind: str, parameters: Mapping[str, Any]
     ) -> dict[str, Any]:
@@ -40,6 +130,7 @@ class ChatActionNormalizationMixin:
             _normalize_cadence,
             _opaque,
             _text,
+            goal_workspace_ref,
         )
         from .todo_source import resolve_chat_todo_source
 
@@ -400,6 +491,7 @@ class ChatActionNormalizationMixin:
                 allowed={
                     "goal_id",
                     "todo_id",
+                    "role",
                     "text",
                     "priority",
                     "clear_priority",
@@ -430,11 +522,17 @@ class ChatActionNormalizationMixin:
                 "defer",
                 "complete",
                 "successor",
+                "archive",
             }:
                 raise ValueError(
-                    "todo.update operation must be edit, reassign, block, defer, complete, or successor"
+                    "todo.update operation must be edit, reassign, block, defer, complete, successor, or archive"
                 )
             result["operation"] = operation
+            if values.get("role") is not None:
+                todo_role = str(values["role"]).strip().lower()
+                if todo_role not in {"agent", "user"}:
+                    raise ValueError("todo.update role must be agent or user")
+                result["role"] = todo_role
             if "review_basis" in values:
                 basis = values["review_basis"]
                 if (operation != "edit" or not values.get("text") or not isinstance(basis, dict)
@@ -546,6 +644,9 @@ class ChatActionNormalizationMixin:
                     "execution_boundary",
                     "agent_id",
                     "workspace_ref",
+                    "workspace_path",
+                    "workspace_root_ref",
+                    "workspace_subpath",
                     "permission",
                     "heartbeat",
                     "stop_condition",
@@ -597,6 +698,71 @@ class ChatActionNormalizationMixin:
             for field in ("agent_id", "workspace_ref"):
                 if values.get(field):
                     result[field] = _opaque(values[field], field=field)
+            if "workspace_path" in values and values["workspace_path"] is not None:
+                if result.get("open_session") is not False:
+                    raise ValueError("workspace_path requires open_session=false")
+                if values.get("workspace_root_ref") is not None or values.get("workspace_subpath") is not None:
+                    raise ValueError("workspace_path cannot be combined with workspace_root_ref or workspace_subpath")
+                raw_workspace_path = values["workspace_path"]
+                if (
+                    not isinstance(raw_workspace_path, str)
+                    or not raw_workspace_path.strip()
+                    or "\x00" in raw_workspace_path
+                ):
+                    raise ValueError("workspace_path must be an existing absolute directory")
+                candidate_path = Path(raw_workspace_path.strip()).expanduser()
+                if not candidate_path.is_absolute():
+                    raise ValueError("workspace_path must be an absolute directory")
+                try:
+                    resolved_path = candidate_path.resolve(strict=True)
+                except OSError as exc:
+                    raise ValueError("workspace_path does not exist") from exc
+                if not resolved_path.is_dir():
+                    raise ValueError("workspace_path must be an existing directory")
+                allowed_root = self._match_configured_workspace_root(resolved_path)
+                if allowed_root is None:
+                    raise ValueError(
+                        "workspace_path must lie within a server-configured workspace root (--scan-path)"
+                    )
+                expected_ref = goal_workspace_ref(resolved_path)
+                if result.get("workspace_ref") and result["workspace_ref"] != expected_ref:
+                    raise ValueError("workspace_ref does not match workspace_path")
+                # Persist only server-root-relative references so raw local paths never
+                # enter the public-safe proposal and resolution survives Core restarts.
+                result["workspace_ref"] = expected_ref
+                if resolved_path != allowed_root:
+                    result["workspace_root_ref"] = goal_workspace_ref(allowed_root)
+                    result["workspace_subpath"] = resolved_path.relative_to(allowed_root).as_posix()
+            elif values.get("workspace_root_ref") is not None or values.get("workspace_subpath") is not None:
+                if result.get("open_session") is not False:
+                    raise ValueError("workspace_subpath requires open_session=false")
+                if values.get("workspace_root_ref") is None or values.get("workspace_subpath") is None:
+                    raise ValueError("workspace_root_ref and workspace_subpath must be provided together")
+                root_ref = _opaque(values["workspace_root_ref"], field="workspace_root_ref")
+                subpath = self._validate_workspace_subpath(values["workspace_subpath"])
+                allowed_root = next(
+                    (root for root in self._configured_workspace_roots() if goal_workspace_ref(root) == root_ref),
+                    None,
+                )
+                if allowed_root is None:
+                    raise ValueError(
+                        "workspace_root_ref must match a server-configured workspace root (--scan-path)"
+                    )
+                try:
+                    resolved_path = (allowed_root / subpath).resolve(strict=True)
+                except OSError as exc:
+                    raise ValueError("workspace_subpath does not exist") from exc
+                if not resolved_path.is_dir():
+                    raise ValueError("workspace_subpath must be an existing directory")
+                if not resolved_path.is_relative_to(allowed_root):
+                    raise ValueError("workspace_subpath must stay within its configured workspace root")
+                expected_ref = goal_workspace_ref(resolved_path)
+                if result.get("workspace_ref") and result["workspace_ref"] != expected_ref:
+                    raise ValueError("workspace_ref does not match workspace_subpath")
+                result["workspace_ref"] = expected_ref
+                if resolved_path != allowed_root:
+                    result["workspace_root_ref"] = root_ref
+                    result["workspace_subpath"] = resolved_path.relative_to(allowed_root).as_posix()
             if result.get("completion_criteria") and not result.get("agent_id"):
                 raise ValueError("completion_criteria require the Goal's selected Agent")
             if result.get("agent_id"):

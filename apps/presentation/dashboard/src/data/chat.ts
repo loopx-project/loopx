@@ -665,6 +665,14 @@ export async function requestJson<T>(url: string, init?: RequestInit): Promise<T
   return parsedPayload as T;
 }
 
+const metaGoalEvidence = z.object({
+  evidence_ref: z.string(), summary: z.string().nullish(),
+  verification_result: z.object({
+    value: z.number().nullable(), planned_method_id: z.string(), executed_method_id: z.string(),
+    change_reason: z.string().optional(), result_ref: z.string(), exit_code: z.number().optional(),
+  }).optional(),
+});
+
 export async function readTodoRequest(goalId: string, todoId: string, signal: AbortSignal, sourceNamespace?: string, readSourceUrl?: string) {
   const query = new URLSearchParams({goal_id: goalId, todo_id: todoId});
   if (sourceNamespace) query.set("source_namespace", sourceNamespace);
@@ -678,10 +686,15 @@ export async function readTodoRequest(goalId: string, todoId: string, signal: Ab
       decision_ref: z.string(), agent_id: z.string(), action: z.string(),
       evidence_unavailable: z.literal(true).optional(),
       meta_goal: z.object({todo_id: z.string(), objective: z.string(), resolution_criterion: z.string(),
+        measurement_basis: z.object({
+          authoritative: z.object({unit: z.string(), higher_is_better: z.boolean()}),
+          verification: z.object({threshold: z.number()}).optional(),
+        }).optional(),
         resolution: z.string().optional(), previous_decision_ref: z.string().optional()}),
       next_probe: z.object({scope: z.string(), prediction: z.string(), adoption_criterion: z.string(),
         cost_bound: z.string(), minimum_evidence: z.string()}),
-      evidence: z.array(z.object({evidence_ref: z.string(), summary: z.string().nullish()})),
+      evidence: z.array(metaGoalEvidence), subsequent_evidence: z.array(metaGoalEvidence).optional(),
+      latest_verification: metaGoalEvidence.optional(),
     })]).optional(),
     review_basis: todoUpdateSourceBasisSchema.optional(),
     source_access: z.object({namespace: z.string()}).optional(),
@@ -1810,11 +1823,13 @@ const managedTaskEntrySchema = z.object({ok: z.literal(true), session_id: z.stri
 export type ManagedTaskEntry = z.infer<typeof managedTaskEntrySchema>;
 export type ManagedTaskTurn = z.infer<typeof managedTaskTurnSchema>;
 
-const managedTaskValidationSchema = z.object({
+const managedTaskOutcomeSchema = z.object({
   native_loopx: z.object({
     schema_version: z.literal("loopx_turn_execution_v0"),
     dry_run: z.literal(false),
     validation_stage: z.literal("task_postcondition"),
+    status: z.literal("committed").optional().catch(undefined),
+    quota_slot_spend_count: z.number().int().nonnegative().optional().catch(undefined),
     receipt: z.object({ok: z.literal(true), lineage: z.object({
       goal_id: z.string(), agent_id: z.string(), todo_id: z.string(),
     })}),
@@ -1827,16 +1842,16 @@ const managedTaskValidationSchema = z.object({
   }),
 });
 
-/** Read independent checks from an already verified managed Task turn. */
-export function readManagedTaskValidation(turn: ManagedTaskTurn) {
+/** Read the independent check and settled debit from a verified managed Task Turn. */
+export function readManagedTaskOutcome(turn: ManagedTaskTurn) {
   if (turn.status !== "completed") return undefined;
-  const parsed = managedTaskValidationSchema.safeParse(turn.response);
+  const parsed = managedTaskOutcomeSchema.safeParse(turn.response);
   if (!parsed.success) return undefined;
-  const {receipt: {lineage}, validation} = parsed.data.native_loopx;
+  const {receipt: {lineage}, validation, status, quota_slot_spend_count} = parsed.data.native_loopx;
   const {actor, todo_id: todoId} = turn.loopx_request;
   if (lineage.goal_id !== actor.goal_id || lineage.agent_id !== actor.agent_id || lineage.todo_id !== todoId
     || validation.ok !== (validation.status === "passed")) return undefined;
-  return validation;
+  return {validation, quotaSlotsSpent: status === "committed" && validation.ok ? quota_slot_spend_count : undefined};
 }
 
 function verifyManagedTaskTurn(turn: ManagedTaskTurn, target: ManagedConversationTarget, operationId: string, todoId?: string) {

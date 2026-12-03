@@ -341,7 +341,8 @@ def read_canonical_todos_if_promoted(
             raise ValueError("compact Todo contract rows require a read-only canonical summary")
         from ..todos.authoring_scope import TODO_CONTRACT_DIAGNOSTIC_FIELDS
 
-        contract_fields = TODO_CONTRACT_DIAGNOSTIC_FIELDS
+        # Status also needs the staged successor identity to decide whether it needs full rows.
+        contract_fields = (*TODO_CONTRACT_DIAGNOSTIC_FIELDS, "resume_when", "replan_obligation_id")
     projected = None
     if include_summary:
         from ..todos.goal_todo_projection import project_todo_read

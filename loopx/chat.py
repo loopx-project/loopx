@@ -1079,6 +1079,8 @@ def _todo_revision(payload: dict[str, Any]) -> str | None:
 def _compact_todo_payload(payload: dict[str, Any], *, applied: bool) -> dict[str, Any]:
     canonical = payload.get("todo")
     record = canonical if isinstance(canonical, dict) else {}
+    role = str(record.get("role") or payload.get("role") or "agent")
+    default_task_class = "user_action" if role == "user" else "advancement_task"
     todo = {
         "goal_id": str(payload.get("goal_id") or ""),
         "todo_id": str(payload.get("todo_id") or ""),
@@ -1087,7 +1089,7 @@ def _compact_todo_payload(payload: dict[str, Any], *, applied: bool) -> dict[str
             record.get("status") if record else payload.get("status") or "open"
         ),
         "task_class": str(
-            record.get("task_class") or payload.get("task_class") or "advancement_task"
+            record.get("task_class") or payload.get("task_class") or default_task_class
         ),
         "action_kind": str(
             record.get("action_kind")
@@ -1095,6 +1097,12 @@ def _compact_todo_payload(payload: dict[str, Any], *, applied: bool) -> dict[str
             or CHAT_TODO_ACTION_KIND
         ),
     }
+    if role != "agent":
+        todo["role"] = role
+    for optional_key in ("priority", "claimed_by", "resume_when", "unblocks_todo_id"):
+        optional_value = record.get(optional_key) if record else payload.get(optional_key)
+        if isinstance(optional_value, str) and optional_value.strip():
+            todo[optional_key] = optional_value.strip()
     return {
         "ok": bool(payload.get("ok")),
         "schema_version": CHAT_TODO_PREVIEW_SCHEMA_VERSION,
@@ -1178,22 +1186,33 @@ def _add_review_todo(
     goal_id: str,
     runtime_root_arg: str | None,
     text: str,
+    role: str = "agent",
     priority: str | None = None,
+    claimed_by: str | None = None,
+    resume_when: str | None = None,
+    unblocks_todo_id: str | None = None,
     dry_run: bool,
     expected_provider_revision: str | None = None,
     operation_id: str | None = None,
     expected_registry_sha256: str | None = None,
     routing_registry_witness: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    normalized_role = role if role in {"agent", "user"} else ""
+    if not normalized_role:
+        raise ValueError("todo role must be one of: user, agent")
     return add_goal_todo(
         registry_path=registry_path,
         goal_id=goal_id,
         runtime_root_arg=runtime_root_arg,
-        role="agent",
+        role=normalized_role,
         text=_normalize_todo_text(text),
         priority=priority,
-        task_class="advancement_task",
-        action_kind=CHAT_TODO_ACTION_KIND,
+        task_class="user_action" if normalized_role == "user" else "advancement_task",
+        action_kind=None if normalized_role == "user" else CHAT_TODO_ACTION_KIND,
+        claimed_by=claimed_by if normalized_role == "agent" else None,
+        goal_bound=normalized_role == "user",
+        resume_when=resume_when,
+        unblocks_todo_id=unblocks_todo_id if normalized_role == "user" else None,
         dry_run=dry_run,
         **({"operation_id": operation_id} if operation_id is not None else {}),
         **(
@@ -1214,7 +1233,11 @@ def _bound_todo_review_preview(
     goal_id: str,
     runtime_root_arg: str | None,
     text: str,
+    role: str = "agent",
     priority: str | None,
+    claimed_by: str | None = None,
+    resume_when: str | None = None,
+    unblocks_todo_id: str | None = None,
     source_identity: str | None,
 ) -> dict[str, Any]:
     payload = _add_review_todo(
@@ -1222,7 +1245,11 @@ def _bound_todo_review_preview(
         goal_id=goal_id,
         runtime_root_arg=runtime_root_arg,
         text=text,
+        role=role,
         priority=priority,
+        claimed_by=claimed_by,
+        resume_when=resume_when,
+        unblocks_todo_id=unblocks_todo_id,
         dry_run=True,
     )
     if payload.get("decision_read_from_provider") is not True:
@@ -1236,7 +1263,11 @@ def _bound_todo_review_preview(
             goal_id=goal_id,
             runtime_root_arg=runtime_root_arg,
             text=text,
+            role=role,
             priority=priority,
+            claimed_by=claimed_by,
+            resume_when=resume_when,
+            unblocks_todo_id=unblocks_todo_id,
             dry_run=True,
             operation_id="chat-todo:" + _todo_preview_fingerprint(payload, source_identity=source_identity),
             expected_provider_revision=_todo_revision(payload),
@@ -1259,7 +1290,11 @@ def build_todo_review_preview(
     registry_path: Path,
     goal_id: str,
     text: str,
+    role: str = "agent",
     priority: str | None = None,
+    claimed_by: str | None = None,
+    resume_when: str | None = None,
+    unblocks_todo_id: str | None = None,
     runtime_root_arg: str | None = None,
     source_identity: str | None = None,
 ) -> dict[str, Any]:
@@ -1268,7 +1303,11 @@ def build_todo_review_preview(
         goal_id=goal_id,
         runtime_root_arg=runtime_root_arg,
         text=text,
+        role=role,
         priority=priority,
+        claimed_by=claimed_by,
+        resume_when=resume_when,
+        unblocks_todo_id=unblocks_todo_id,
         source_identity=source_identity,
     )
     compact = _compact_todo_payload(payload, applied=False)
@@ -1281,7 +1320,11 @@ def apply_todo_review_preview(
     registry_path: Path,
     goal_id: str,
     text: str,
+    role: str = "agent",
     priority: str | None = None,
+    claimed_by: str | None = None,
+    resume_when: str | None = None,
+    unblocks_todo_id: str | None = None,
     preview_id: str,
     runtime_root_arg: str | None = None,
     expected_registry_sha256: str | None = None,
@@ -1294,7 +1337,11 @@ def apply_todo_review_preview(
         goal_id=goal_id,
         runtime_root_arg=runtime_root_arg,
         text=text,
+        role=role,
         priority=priority,
+        claimed_by=claimed_by,
+        resume_when=resume_when,
+        unblocks_todo_id=unblocks_todo_id,
         source_identity=source_identity,
     )
     if not preview_id or preview_id != _todo_preview_fingerprint(current_preview, source_identity=source_identity):
@@ -1312,7 +1359,11 @@ def apply_todo_review_preview(
             goal_id=goal_id,
             runtime_root_arg=runtime_root_arg,
             text=text,
+            role=role,
             priority=priority,
+            claimed_by=claimed_by,
+            resume_when=resume_when,
+            unblocks_todo_id=unblocks_todo_id,
             dry_run=False,
             **({"expected_registry_sha256": expected_registry_sha256}
                if expected_registry_sha256 is not None else {}),

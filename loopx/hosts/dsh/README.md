@@ -178,9 +178,10 @@ its own work. A valid final response with no typed JSON candidate becomes a
 conservative `wait`; an invalid runner/result shape is a typed
 `contract_rejected` host failure. Neither path may spend quota.
 
-The built-in host records and restores a session created with the bundled
-`0.2.2rc2` SDK and runtime through the existing Host Session store. It checks
-the original identity and profile before sending input. The ordinary and
+The built-in host records and restores a session through the existing Host
+Session store when the installed SDK and bundled runtime versions match and
+the SDK exposes session restore. It checks the original identity and profile
+before sending input. The ordinary and
 operation-tool bindings occupy separate records for the same Todo. See the
 [connector guide](../../../docs/integrations/deepseek-harness-connector.md#run-one-governed-turn-in-process---host-dsh)
 for the supported route and failure behavior.

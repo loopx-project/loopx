@@ -13,7 +13,10 @@ import json
 
 from ...agent_registry import require_registered_agent_id
 from ...control_plane.capability_hooks import PostWritebackHookRegistration
-from ...control_plane.effect_runtime import effect_runtime_result
+from ...control_plane.effect_runtime import (
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ...control_plane.coordination.local_authority import (
     read_canonical_todos_if_promoted,
 )
@@ -33,6 +36,7 @@ from .result_log import (
 )
 
 
+@effect_runtime_request_scope()
 def normalize_result_attachment(
     attachment, *, other_attachment=..., vision_packet=None, scope_context=None
 ):
@@ -419,6 +423,7 @@ def _committed_finding_feedback(*, registry_path, runtime_root, goal_id, agent_i
     ))
 
 
+@effect_runtime_request_scope()
 def record_work_finding(attachment, *, registry_path, runtime_root, goal_id, agent_id,
                         todo_id, turn_instance_id):
     """Record a finding on an open owned Todo without committing a Turn."""
@@ -491,6 +496,7 @@ def record_work_finding(attachment, *, registry_path, runtime_root, goal_id, age
     return result
 
 
+@effect_runtime_request_scope()
 def deliver_result_attachment(
     *,
     payload,

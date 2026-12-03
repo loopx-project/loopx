@@ -84,8 +84,33 @@ def _pending_goal_contract(original):
     return contract, build_turn_envelope(contract)
 
 
+def test_staged_turn_capture_binds_exact_bytes_before_publication(complete_host_request, tmp_path):
+    from loopx.control_plane.turn_driver.decision_capture import private_capture_supported
+    from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
+
+    if not private_capture_supported():
+        pytest.skip("private byte-bound readers are unavailable")
+    request, original = complete_host_request
+    plan = build_loopx_turn_plan(request["turn_envelope"], work_contract=original,
+        host="generic-cli", execution_mode="isolated-headless", turn_instance_id="staged-byte-digest")
+    staged = stage_turn_decision_capture(plan, journal_path=tmp_path / "verified.json",
+        decision=original, existing_journal=False)
+    digest = staged.plan["detail_ref"]["captured_decision"]["sha256"]
+    assert not staged.path.exists()
+    assert staged.publish() == staged.plan
+    assert hashlib.sha256(staged.path.read_bytes()).hexdigest() == digest
+
+    changed = stage_turn_decision_capture(plan, journal_path=tmp_path / "changed.json",
+        decision=original, existing_journal=False)
+    changed.observation["goal_id"] = "changed-fixture-goal"
+    with pytest.raises(ValueError, match="capture bytes changed before publication"):
+        changed.publish()
+    assert not changed.path.exists()
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_codex_workspace_write_consumes_original_decision_inline(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("sandbox", ["workspace-write", "danger-full-access"])
+def test_codex_consumes_original_decision_inline(tmp_path, monkeypatch, provider, sandbox):
     from tests.control_plane.host_process_fixture import write_python_host_fixture
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -99,7 +124,7 @@ def test_codex_workspace_write_consumes_original_decision_inline(tmp_path, monke
     executable = fixture._write_fake_codex(tmp_path)
     script = executable.with_suffix(".py") if os.name == "nt" else executable
     source = script.read_text(encoding="utf-8").replace("prompt = sys.stdin.read()", '''prompt = sys.stdin.read()
-assert args[args.index("--sandbox") + 1] == "workspace-write"
+active_sandbox = args[args.index("--sandbox") + 1]
 request = json.loads(prompt.split("Turn request:\\n", 1)[1])
 contract = request["task_context"]
 assert request["schema_version"] == "loopx_turn_model_context_v0"
@@ -126,6 +151,11 @@ else:
     raise AssertionError("capture read unexpectedly allowed")
 assert "Read the supplied task_context before dependent work" in prompt
 assert "not a prerequisite filesystem read" in prompt
+expected_stdio = "context_read" in request["detail_ref"] and active_sandbox == "workspace-write"
+assert ('shell_environment_policy.set.LOOPX_EFFECT_RUNTIME_TRANSPORT="stdio"' in args) == expected_stdio
+if "context_read" in request["detail_ref"]:
+    assert "per known field in the same command" in prompt
+    assert "use recovery_command to locate the field" in prompt
 assert contract["interaction_contract"]["agent_channel"]["work_context"]
 pathlib.Path("received.json").write_text(json.dumps(request), encoding="utf-8")
 ''')
@@ -133,12 +163,23 @@ pathlib.Path("received.json").write_text(json.dumps(request), encoding="utf-8")
     argv = fixture._base_argv(registry=registry, runtime=runtime, workspace=workspace,
         codex_bin=executable, model=None, timeout_seconds=20,
         expected_marker=fixture._marker_value(1), turn_instance_id="inline-original")
+    argv[argv.index("--codex-sandbox") + 1] = sandbox
     code, result = fixture._run_cli([*argv, "--execute"])
     assert code == 0 and result["status"] == "committed", result
     assert result["validation"]["status"] == "passed"
     assert (workspace / fixture.MARKER_NAME).read_text() == fixture._marker_value(1)
     received = json.loads((workspace / "received.json").read_text(encoding="utf-8"))
-    capture = Path(received["detail_ref"]["captured_decision"]["path"])
+    detail = received["detail_ref"]
+    capture_ref = detail["captured_decision"]
+    capture = Path(capture_ref["path"])
+    if os.name == "posix" and hasattr(os, "getuid"):
+        digest = hashlib.sha256(capture.read_bytes()).hexdigest()
+        assert capture_ref["sha256"] == digest
+        reader = shlex.split(detail["context_read"])
+        assert reader[reader.index("--capture-sha256") + 1] == digest
+        assert reader[reader.index("--capture-file") + 1] == str(capture)
+    else:
+        assert "context_read" not in detail and "sha256" not in capture_ref
     assert_host_task_context(received, json.loads(capture.read_text(encoding="utf-8")))
     assert fixture._quota_spend_count(runtime) == 1
 
@@ -594,6 +635,43 @@ def test_typed_result_recovery_does_not_start_a_pending_goal_host(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("second_id", ["session-fixture-0001", "different-native-session"])
+def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, monkeypatch, provider, second_id):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=1)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(), state_path=state, item_limit=None)
+    initialize_canonical_authority(runtime, fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(goal_id=fixture.GOAL_ID, handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"]), state_path=state, provider=provider)
+    executable = fixture._write_fake_codex(tmp_path)
+    result_line = "output_path = pathlib.Path("
+    source = executable.read_text().replace(result_line,
+        f'print(json.dumps({{"type":"thread.started","thread_id":{second_id!r}}}), flush=True)\n' + result_line,
+        1)
+    executable.write_text(source)
+    expected_marker = fixture._marker_value(1)
+    argv = fixture._base_argv(registry=registry, runtime=runtime, workspace=workspace,
+        codex_bin=executable, model=None, timeout_seconds=20,
+        expected_marker=expected_marker, turn_instance_id="native-session-authority")
+    code, result = fixture._run_cli([*argv, "--session-scope", "todo", "--execute"])
+    assert fixture._marker_matches(workspace, expected_marker)
+    bindings = list((runtime / "goals" / fixture.GOAL_ID / "turn-sessions").glob("*.json"))
+    if second_id == "session-fixture-0001":
+        assert code == 0 and result["status"] == "committed", result
+        assert len(bindings) == 1
+        assert json.loads(bindings[0].read_bytes())["session_id"] == second_id
+        assert fixture._quota_spend_count(runtime) == 1
+    else:
+        assert code == 1 and result["status"] == "failed", result
+        assert result["reason"] == "codex_cli_session_identity_unconfirmed"
+        assert not bindings
+        assert result["effects"]["state_written"] is False
+        assert fixture._quota_spend_count(runtime) == 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize(("first_attempt_fails", "restore_live_work"), [
     pytest.param(False, False, id="committed"),
     pytest.param(True, True, id="restore-live-work"),
@@ -668,7 +746,14 @@ def test_real_host_reads_original_capture_after_source_change(
     assert code == 0, preview
     assert not list(runtime.rglob("decisions/*.json"))
     assert not (workspace / "received.txt").exists()
-    code, result = f._run_cli([*base, "--execute"])
+    # Produce a digest-free journal through the previous host capability path
+    # before simulating an older writer's pretty-printed observation.
+    with monkeypatch.context() as capture_profile:
+        if legacy_pretty:
+            from loopx.control_plane.turn_driver import decision_capture
+
+            capture_profile.setattr(decision_capture, "host_supports_capability", lambda *_args: False)
+        code, result = f._run_cli([*base, "--execute"])
     assert len(launch_plans) == 1
     assert launch_plans[0]["transaction"]["settlement_plan"]["identity"]["turn_instance_id"] == "original-observation"
     if first_attempt_fails:
@@ -679,6 +764,7 @@ def test_real_host_reads_original_capture_after_source_change(
     request = json.loads((workspace / "received.txt").read_text().split("Turn request:\n", 1)[1])
     assert "turn_envelope" not in request
     detail = request["detail_ref"]
+    source_detail = {key: value for key, value in detail.items() if key != "context_read"}
     capture = detail["captured_decision"]
     assert capture["turn_instance_id"] == "original-observation"
     assert capture["turn_key"] == request["turn_key"]
@@ -686,6 +772,7 @@ def test_real_host_reads_original_capture_after_source_change(
     original = path.read_bytes()
     assert path.stat().st_mode & 0o077 == 0
     if legacy_pretty:
+        assert "sha256" not in capture and "context_read" not in detail
         # Model an observation produced by the older writer. Recovery must
         # preserve those original bytes rather than rewriting its layout.
         original = (json.dumps(json.loads(original), ensure_ascii=False, indent=2) + "\n").encode()
@@ -744,7 +831,7 @@ def test_real_host_reads_original_capture_after_source_change(
                                           decision=None, existing_journal=True)
     from loopx.control_plane.turn_driver.host_candidate import complete_host_input
     rebound_input = complete_host_input(build_loopx_turn_host_request(rebound))
-    assert rebound_input["detail_ref"] == detail
+    assert rebound_input["detail_ref"] == source_detail
     assert rebound_input["work_contract"] == source_a
     replay = list(base)
     index = replay.index("--turn-instance-id")
@@ -816,7 +903,11 @@ def test_real_host_reads_original_capture_after_source_change(
             staged.publish()
         assert path.read_bytes() == changed
     path.write_text(json.dumps(dict(reversed(source_a.items()))))
-    assert complete_host_input(build_loopx_turn_host_request(staged.publish()))["detail_ref"] == detail
+    if "sha256" in capture:
+        with pytest.raises(ValueError, match="capture bytes changed"):
+            staged.publish()
+    else:
+        assert complete_host_input(build_loopx_turn_host_request(staged.publish()))["detail_ref"] == source_detail
     path.write_bytes(original)
     path.write_text(json.dumps({**source_a, "reason": "changed during admission"}))
     changed = path.read_bytes()
@@ -828,7 +919,7 @@ def test_real_host_reads_original_capture_after_source_change(
         staged.publish()
     assert not path.exists()
     path.write_bytes(original)
-    assert complete_host_input(build_loopx_turn_host_request(staged.publish()))["detail_ref"] == detail
+    assert complete_host_input(build_loopx_turn_host_request(staged.publish()))["detail_ref"] == source_detail
     assert path.read_bytes() == original
     # Corrupt/missing evidence cannot be replaced by the caller's new guard.
     path.write_text(json.dumps({**source_a, "reason": "wrong original"}))
@@ -1073,9 +1164,10 @@ def test_real_traex_cli_checks_the_adapter_before_dispatch_and_replays_once(
 
     traex = tmp_path / "traex-fixture"
     traex_calls = tmp_path / "traex-calls.txt"
+    detail_path = tmp_path / "traex-detail.json"
     traex.write_text(
         f"#!{sys.executable}\n"
-        "import json,sys\nfrom pathlib import Path\nfrom jsonschema import validate\n"
+        "import hashlib,json,shlex,subprocess,sys\nfrom pathlib import Path\nfrom jsonschema import validate\n"
         f"open({str(traex_calls)!r}, 'a').write('invoked\\n')\n"
         "args = sys.argv[1:]\n"
         "assert args[-1] == '-'\n"
@@ -1092,6 +1184,17 @@ def test_real_traex_cli_checks_the_adapter_before_dispatch_and_replays_once(
         "assert ref['source_hash_ref'] == '$.source_decision_hash'\n"
         "assert source['source_decision_hash'] == json.loads(original)['contract_binding']['content_hash']\n"
         "assert json.loads(original)['interaction_contract']['agent_channel'] == contract['interaction_contract']['agent_channel']\n"
+        "assert ref['sha256'] == hashlib.sha256(original).hexdigest()\n"
+        "assert 'run detail_ref.context_read' in prompt\n"
+        "reader = source['detail_ref']['context_read']\n"
+        "page = subprocess.run([*shlex.split(reader), '--select', '/selected_todo/todo_id'], "
+        "check=True, capture_output=True, timeout=10).stdout\n"
+        "assert len(page) <= 12000\n"
+        "selected = json.loads(page)\n"
+        "assert selected['eof'] and selected['sha256'] == ref['sha256']\n"
+        f"assert json.loads(selected['content'])['selections'] == "
+        f"[{{'pointer':'/selected_todo/todo_id','value':{fixture.TODO_ID!r}}}]\n"
+        f"Path({str(detail_path)!r}).write_text(json.dumps(source['detail_ref']))\n"
         f"Path({fixture.MARKER_NAME!r}).write_text({fixture._marker_value(1)!r})\n"
         "candidate = {'result_kind':'validated_progress','classification':'traex_complete_work',\n"
         "    'delivery_batch_scale':'implementation','delivery_outcome':'outcome_progress',\n"
@@ -1150,6 +1253,21 @@ def test_real_traex_cli_checks_the_adapter_before_dispatch_and_replays_once(
     plan = load_loopx_turn_plan_from_journal(runtime, goal_id=fixture.GOAL_ID,
         agent_id=fixture.AGENT_ID, turn_key=first["resume_turn_key"])
     request = build_loopx_turn_host_request(plan)
+    detail = json.loads(detail_path.read_text())
+    capture_path = Path(detail["captured_decision"]["path"])
+    original_capture = capture_path.read_bytes()
+    journal_path = turn_journal_path(runtime, goal_id=fixture.GOAL_ID, turn_key=first["resume_turn_key"])
+    recovered = prepare_turn_decision_capture(plan, journal_path=journal_path, decision=None, existing_journal=True)
+    assert recovered["detail_ref"] == request["detail_ref"]
+    capture_path.write_bytes(original_capture + b" ")
+    try:
+        rejected = subprocess.run(shlex.split(detail["context_read"]), capture_output=True, timeout=15)
+        assert rejected.returncode != 0 and b"capture digest mismatch" in rejected.stdout
+        with pytest.raises(ValueError, match="Original Turn decision capture bytes changed"):
+            stage_turn_decision_capture(plan, journal_path=journal_path, decision=None, existing_journal=True)
+        assert fixture._quota_spend_count(runtime) == 1
+    finally:
+        capture_path.write_bytes(original_capture)
     for invalid in ({**request, "turn_envelope": {}}, {**request, "work_contract": None}):
         result = subprocess.run(
             [sys.executable, str(adapter), "--traex-bin", str(traex), "--workspace", str(workspace)],
