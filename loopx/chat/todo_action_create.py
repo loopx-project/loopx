@@ -12,6 +12,10 @@ from ..control_plane.coordination.local_authority import (
     read_canonical_todos_if_promoted,
 )
 from ..control_plane.todos.mutation_api import update_goal_todo
+from ..control_plane.todos.provider_projection import (
+    projection_delivery_requires_ack,
+    settle_canonical_todo_projection,
+)
 from ..control_plane.collaboration.action_store_common import (
     _canonical_digest,
     _opaque_id,
@@ -146,6 +150,64 @@ def create_confirmation_conflict(
     )
 
 
+def pending_create_projection(
+    store: ActionStoreProtocol,
+    proposal_id: str,
+    *,
+    todo_id: str,
+    operation_id: str,
+) -> dict[str, object]:
+    saved = store.mark_failed(
+        proposal_id,
+        error_code="canonical_create_projection_pending",
+        message="The task was committed. Retry this confirmation to finish updating its display.",
+        details={
+            "canonical_committed": True,
+            "todo_id": todo_id,
+            "operation_id": operation_id,
+            "projection_delivery": "pending",
+        },
+    )
+    return {"proposal": saved, "turn": None}
+
+
+def recover_create_display(
+    source: ChatTodoSource,
+    *,
+    goal_id: str,
+    todo_id: str,
+    operation_id: str,
+    binding: Mapping[str, object],
+    duplicate: bool = False,
+) -> tuple[str, dict[str, object] | None]:
+    # Repair presentation from the confirmed Goal, never from a new create
+    # or assignment. A historical receipt only proves its original effect.
+    snapshot = read_canonical_todos_if_promoted(runtime_root=source.runtime_root, goal_id=goal_id)
+    if not isinstance(snapshot, dict):
+        raise ChatTodoSourceChanged("The created Task's Todo authority is unavailable.")
+    source.require_created_todo(dict(binding), snapshot)
+    operation_receipt: dict[str, object] | None = None
+    if duplicate:
+        # Semantic duplicates are no-ops and do not get a commit receipt.
+        todos = snapshot.get("todos")
+        if not isinstance(todos, list) or not any(
+            isinstance(row, dict) and row.get("todo_id") == todo_id for row in todos
+        ):
+            raise ChatTodoSourceChanged("Restore the original Goal source to recover this Task confirmation.")
+    else:
+        operation_receipt = source.todo_operation_receipt(
+            operation_id, todo_id, str(snapshot["source_authority"]),
+        )
+    settled = settle_canonical_todo_projection(
+        {},
+        registry_path=source.registry_path,
+        runtime_root=source.runtime_root,
+        goal_id=goal_id,
+        expected_store_identity=str(snapshot["store_identity"]),
+    )
+    return str(settled["projection_delivery"]), operation_receipt
+
+
 def _raise_legacy_todo_source_gate(todo_id: str, error: Exception) -> None:
     summary = f"The original confirmation recorded Todo {todo_id}. Its assignment source could not be verified."
     next_action = "Restore the original Goal source and retry, or review the assignment from the existing Todo."
@@ -222,7 +284,9 @@ def _recover_created_todo_step(
     agent_id: object,
     start_execution: bool,
     assignment_completed: bool,
-) -> tuple[str, dict[str, object], dict[str, object], str, bool]:
+    assignment_owns_display: bool,
+) -> tuple[str, dict[str, object], dict[str, object], str, bool, str, object]:
+    goal_id = str(parameters["goal_id"])
     todo_id = _opaque_id(todo_step.get("todo_id"), field="todo_id")
     raw_canonical = todo_step.get("canonical_receipt")
     if not is_str_dict(raw_canonical):
@@ -247,12 +311,33 @@ def _recover_created_todo_step(
                 assignment_completed=assignment_completed,
             )
         except (ChatTodoSourceChanged, LocalCoordinationAuthorityUnavailable) as error:
+            if not agent_id and not start_execution:
+                raise
             _raise_legacy_todo_source_gate(todo_id, error)
         host.store.save_checkpoint(proposal_id, step="todo_created", receipt={**todo_step, "source": binding_obj})
     if not is_str_dict(binding_obj):
         raise ValueError("Todo creation checkpoint source is malformed")
     source.require_review(binding_obj)
-    return todo_id, canonical_receipt, binding_obj, current_fingerprint, assignment_completed
+    create_operation_id = _opaque_id(binding_obj.get("operation_id"), field="operation_id")
+    delivery: object = todo_step.get("projection_delivery")
+    if not assignment_owns_display:
+        delivery, _ = recover_create_display(
+            source,
+            goal_id=goal_id,
+            todo_id=todo_id,
+            operation_id=create_operation_id,
+            binding=binding_obj,
+            duplicate=canonical_receipt.get("already_exists") is True,
+        )
+    return (
+        todo_id,
+        canonical_receipt,
+        binding_obj,
+        current_fingerprint,
+        assignment_completed,
+        create_operation_id,
+        delivery,
+    )
 
 
 def _create_new_todo_step(
@@ -264,7 +349,7 @@ def _create_new_todo_step(
     source: ChatTodoSource,
     steps: Mapping[str, object],
     agent_id: object,
-) -> tuple[str, dict[str, object], dict[str, object], str, dict[str, object]] | dict[str, object]:
+) -> tuple[str, dict[str, object], dict[str, object], str, dict[str, object], str, str] | dict[str, object]:
     goal_id = str(parameters["goal_id"])
     current_fingerprint = str(proposal.get("expected_state_fingerprint") or "")
     if agent_id and agent_id not in registered_agent_ids_for_goal(source.goal):
@@ -309,6 +394,7 @@ def _create_new_todo_step(
         applied.get("authority_write"),
         error="Todo authority write receipt is malformed",
     )
+    delivery = str(applied["projection_delivery"])
     todo_id = _opaque_id(canonical_receipt["todo_id"], field="todo_id")
     binding: dict[str, object] = {
         **authority_write,
@@ -316,13 +402,27 @@ def _create_new_todo_step(
         "store_identity": arguments["expected_store_identity"],
         "registry_sha256": arguments["expected_registry_sha256"],
     }
+    create_operation_id = _opaque_id(binding.get("operation_id"), field="operation_id")
     saved = host.store.save_checkpoint(
         proposal_id,
         step="todo_created",
         once=True,
-        receipt={"todo_id": todo_id, "canonical_receipt": canonical_receipt, "source": binding},
+        receipt={
+            "todo_id": todo_id,
+            "canonical_receipt": canonical_receipt,
+            "source": binding,
+            "projection_delivery": delivery,
+        },
     )
-    return todo_id, canonical_receipt, binding, current_fingerprint, action_checkpoint_steps(saved)
+    return (
+        todo_id,
+        canonical_receipt,
+        binding,
+        current_fingerprint,
+        action_checkpoint_steps(saved),
+        create_operation_id,
+        delivery,
+    )
 
 
 def _assign_created_todo(
@@ -332,9 +432,10 @@ def _assign_created_todo(
     goal_id: str,
     todo_id: str,
     agent_id: str,
+    assignment_operation_id: str,
     binding: Mapping[str, object],
     steps: Mapping[str, object],
-) -> None:
+) -> str:
     def apply_assignment(current_source: ChatTodoSource, revision: str) -> dict[str, object]:
         return update_goal_todo(
             registry_path=current_source.registry_path,
@@ -344,20 +445,77 @@ def _assign_created_todo(
             claimed_by=agent_id,
             agent_id=agent_id,
             authority_reason="owner-confirmed typed Chat action",
-            update_operation_id=f"chat-assign:{proposal_id}",
+            update_operation_id=assignment_operation_id,
             update_expected_provider_revision=revision,
             update_expected_registry_sha256=current_source.registry_sha256,
             routing_registry_witness=current_source.routing_registry_witness,
             dry_run=False,
         )
 
-    apply_created_todo_assignment(
+    assignment = apply_created_todo_assignment(
         host, proposal_id, goal_id=goal_id, todo_id=todo_id,
         binding=binding, steps=steps, apply_mutation=apply_assignment,
     )
+    delivery = str(assignment["projection_delivery"])
     host.store.save_checkpoint(
-        proposal_id, step="todo_assigned", receipt={"todo_id": todo_id, "agent_id": agent_id},
+        proposal_id,
+        step="todo_assigned",
+        once=True,
+        receipt={"todo_id": todo_id, "agent_id": agent_id, "projection_delivery": delivery},
     )
+    return delivery
+
+
+def _settle_created_todo_assignment(
+    host: ChatTodoActionHost,
+    proposal_id: str,
+    *,
+    goal_id: str,
+    todo_id: str,
+    agent_id: str,
+    current_fingerprint: str,
+    create_operation_id: str,
+    binding: Mapping[str, object],
+    steps: Mapping[str, object],
+    assigned: object,
+) -> tuple[object, str]:
+    assignment_operation_id = f"chat-assign:{proposal_id}"
+    source = resolve_chat_todo_source(host, goal_id)
+    source.require_review(dict(binding))
+    display_operation = assignment_operation_id
+    if is_str_dict(assigned):
+        if assigned.get("todo_id") != todo_id or assigned.get("agent_id") != agent_id:
+            raise ChatTodoSourceChanged("The saved assignment does not identify this Task and Agent.")
+        delivery: object = assigned.get("projection_delivery")
+        if delivery is None or not projection_delivery_requires_ack(delivery):
+            # Released checkpoints recorded the assignment after it committed. Their
+            # verified creation binds the display repair to the original provider.
+            if delivery is None and create_operation_id == f"chat-todo:{current_fingerprint}":
+                display_operation = create_operation_id
+            delivery, _ = recover_create_display(
+                source,
+                goal_id=goal_id,
+                todo_id=todo_id,
+                operation_id=display_operation,
+                binding=binding,
+            )
+        else:
+            authority = read_canonical_todos_if_promoted(runtime_root=source.runtime_root, goal_id=goal_id)
+            if not isinstance(authority, dict):
+                raise ChatTodoSourceChanged("The created Task's Todo authority is unavailable.")
+            source.require_created_todo(dict(binding), authority)
+        return delivery, display_operation
+    delivery = _assign_created_todo(
+        host,
+        proposal_id,
+        goal_id=goal_id,
+        todo_id=todo_id,
+        agent_id=agent_id,
+        assignment_operation_id=assignment_operation_id,
+        binding=binding,
+        steps=steps,
+    )
+    return delivery, display_operation
 
 
 def apply_todo_create(
@@ -372,14 +530,16 @@ def apply_todo_create(
     agent_id = parameters.get("agent_id")
     start_execution = parameters.get("start_execution") is True
     steps = todo_checkpoints(proposal)
-    assignment_completed = is_str_dict(steps.get("todo_assigned"))
+    assigned = steps.get("todo_assigned")
+    assignment_completed = is_str_dict(assigned)
+    assignment_owns_display = assignment_completed and bool(agent_id) and not start_execution
     todo_step = steps.get("todo_created")
     if is_str_dict(todo_step) and todo_step.get("todo_id"):
-        todo_id, canonical_receipt, binding, current_fingerprint, assignment_completed = (
+        todo_id, canonical_receipt, binding, current_fingerprint, assignment_completed, create_operation_id, delivery = (
             _recover_created_todo_step(
                 host, proposal_id, proposal, parameters, source=source, todo_step=todo_step,
                 steps=steps, agent_id=agent_id, start_execution=start_execution,
-                assignment_completed=assignment_completed,
+                assignment_completed=assignment_completed, assignment_owns_display=assignment_owns_display,
             )
         )
     else:
@@ -388,14 +548,21 @@ def apply_todo_create(
         )
         if isinstance(created_or_stale, dict):
             return created_or_stale
-        todo_id, canonical_receipt, binding, current_fingerprint, steps = created_or_stale
-        assignment_completed = assignment_completed or is_str_dict(steps.get("todo_assigned"))
+        todo_id, canonical_receipt, binding, current_fingerprint, steps, create_operation_id, delivery = created_or_stale
+        assigned = steps.get("todo_assigned")
+        assignment_completed = assignment_completed or is_str_dict(assigned)
 
-    if agent_id and not start_execution and not assignment_completed:
-        _assign_created_todo(
-            host, proposal_id, goal_id=goal_id, todo_id=todo_id,
-            agent_id=str(agent_id), binding=binding, steps=steps,
+    if not assignment_owns_display and not projection_delivery_requires_ack(delivery):
+        return pending_create_projection(host.store, proposal_id, todo_id=todo_id, operation_id=create_operation_id)
+
+    if agent_id and not start_execution:
+        delivery, display_operation = _settle_created_todo_assignment(
+            host, proposal_id, goal_id=goal_id, todo_id=todo_id, agent_id=str(agent_id),
+            current_fingerprint=current_fingerprint, create_operation_id=create_operation_id,
+            binding=binding, steps=steps, assigned=assigned,
         )
+        if not projection_delivery_requires_ack(delivery):
+            return pending_create_projection(host.store, proposal_id, todo_id=todo_id, operation_id=display_operation)
 
     resource_ids: dict[str, object] = {
         "goal_id": str(canonical_receipt["goal_id"]),
@@ -406,6 +573,7 @@ def apply_todo_create(
         "receipt_id": str(canonical_receipt["receipt_id"]),
         "outcome": str(canonical_receipt["outcome"]),
         "projection_verified": True,
+        "projection_delivery": delivery,
         "resource_ids": resource_ids,
         "canonical_receipt": canonical_receipt,
     }
@@ -427,7 +595,9 @@ __all__ = [
     "apply_todo_create",
     "create_confirmation_conflict",
     "create_no_write",
+    "pending_create_projection",
     "prepared_create_arguments",
     "read_reviewed_create_authority",
+    "recover_create_display",
     "save_create_plan",
 ]

@@ -1,5 +1,7 @@
 """HTTP admission reuses code identity while grants and source reads stay fresh."""
 
+from pathlib import Path
+
 import pytest
 
 from test_chat_ordinary_project import ordinary  # noqa: F401
@@ -63,12 +65,14 @@ def test_http_reuses_code_scan_but_rereads_revoked_grants(ordinary, monkeypatch,
         body = {"context_kind": "project", "project_ref": contexts.available()[0]["project_ref"]}
     # Warm the real source hash before counting filesystem traversals.
     assert request(path, body)[0] in {200, 201}
-    scan_snapshot = effect_runtime._scan_runtime_source_snapshot
+    source_root = Path(effect_runtime.__file__).resolve().parent
+    scan = effect_runtime._scan_runtime_source_snapshot
     scans = []
 
     def counted_scan(root):
-        scans.append(root)
-        return scan_snapshot(root)
+        if root == source_root:
+            scans.append(root)
+        return scan(root)
 
     monkeypatch.setattr(effect_runtime, "_scan_runtime_source_snapshot", counted_scan)
     try:

@@ -97,7 +97,8 @@ def is_todo_create_recovery(proposal: Mapping[str, object]) -> bool:
     return (
         proposal.get("status") == "failed"
         and is_str_dict(failure)
-        and failure.get("error_code") == "canonical_action_failed"
+        and failure.get("error_code")
+        in {"canonical_action_failed", "canonical_create_projection_pending"}
     )
 
 
