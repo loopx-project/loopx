@@ -103,6 +103,7 @@ def build_codex_cli_host_runner(
     current_launch_decision: Callable[[Path], Mapping[str, Any]],
     run_codex_cli_host: Callable[..., dict[str, Any]],
     on_session_stored: Callable[[dict[str, Any]], None] | None = None,
+    on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
     """Bind the existing Codex adapter; resolve options/admission only at launch."""
     operation_tools = getattr(args, "codex_operation_tools", False)
@@ -148,30 +149,23 @@ def build_codex_cli_host_runner(
             )
         if (directory := getattr(args, "codex_write_dir", None)) is not None:
             options["write_directory"] = directory
-        if on_session_stored is not None:
+        callbacks = {
+            "on_session_stored": on_session_stored,
+            "on_usage_observed": on_usage_observed,
+            "finalize_request": finalize_request,
+        }
+        if any(callback is not None for callback in callbacks.values()):
             import inspect
 
             try:
-                params = inspect.signature(run_codex_cli_host).parameters
-                accepts = "on_session_stored" in params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                )
+                parameters = inspect.signature(run_codex_cli_host).parameters
+                accepts_keywords = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
             except (TypeError, ValueError):
-                accepts = False
-            if accepts:
-                options["on_session_stored"] = on_session_stored
-        if finalize_request is not None:
-            import inspect
-
-            try:
-                params = inspect.signature(run_codex_cli_host).parameters
-                accepts_finalize = "finalize_request" in params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                )
-            except (TypeError, ValueError):
-                accepts_finalize = True
-            if accepts_finalize:
-                options["finalize_request"] = finalize_request
+                parameters = {"finalize_request": None}
+                accepts_keywords = False
+            for name, callback in callbacks.items():
+                if callback is not None and (name in parameters or accepts_keywords):
+                    options[name] = callback
         return run_codex_cli_host(request, registry_path=registry_path, **options)
 
     return run_built_in_host if operation_tools else LaunchFinalizingHostRunner(run_built_in_host)

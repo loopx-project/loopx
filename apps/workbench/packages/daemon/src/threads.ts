@@ -2371,13 +2371,6 @@ export class ThreadManager {
     return effort as EffortLevel;
   }
 
-  /** A Goal conversation runs under the Goal's own permission, not one of the three levels; codex enforces it with its sandbox. */
-  private sessionPermission(thread: ThreadRecord, adapter: AgentAdapter): PermissionMode {
-    const goal = this.loopx?.binding(thread.id);
-    if (goal && adapter.id === 'codex') return `loopx_${goal.permission}` as PermissionMode;
-    return thread.permissionMode as PermissionMode;
-  }
-
   /** Checks a permission level against what the thread's agent supports. */
   private validatePermissionMode(agent: string, mode: string): PermissionMode {
     const adapter = this.adapters.get(agent);
@@ -3738,6 +3731,7 @@ export class ThreadManager {
       if (existing.setWorkMode) await existing.setWorkMode(thread.workMode ?? 'execute');
       return existing;
     }
+    const goal = adapter.id === 'codex' ? this.loopx?.binding(thread.id) : undefined;
     const session = await adapter.start({
       borrowedTool: this.borrowing?.toolForThread(thread.id),
       coordinationEnv: this.backgroundThreads.has(thread.id) ? {} : { ...this.coordination?.environment(thread.id), ...this.borrowing?.environment(thread.id), ...this.personal.environment(thread.id) },
@@ -3748,7 +3742,8 @@ export class ThreadManager {
         this.store.updateThread(thread.id, { agentSessionId: id });
         this.emitThreadEvent(thread.id, null, 'thread.updated', {});
       },
-      permissionMode: this.sessionPermission(thread, adapter),
+      permissionMode: (goal ? `loopx_${goal.permission}` : thread.permissionMode) as PermissionMode,
+      ...(goal ? { newSessionTitle: thread.title } : {}),
       speed: thread.speed,
       workMode: thread.workMode ?? 'execute',
       onGoal: (goal) => this.applyGoal(thread.id, goal),
