@@ -634,12 +634,24 @@ def handle_native_context_command(args: argparse.Namespace, *, print_payload: Ca
         print_payload(payload, args.format, lambda value: str(value.get("command", value.get("reason", ""))))
         return 0 if payload["ok"] else 1
     if args.quota_command == "context-read":
+        from ..cli_runtime import report_json_text
         from ..command_invocation import current_loopx_cli_argv
 
         # Presentation recovery reads the original capture, never current Goal
         # state. In particular it must not evaluate a guard or append a receipt.
         payload = quota_capture.read_context_capture(args, reader_argv=current_loopx_cli_argv())
-        print_payload(payload, args.format, lambda value: str(value.get("content", value.get("reason", ""))))
+
+        def markdown(value: dict[str, object]) -> str:
+            if not args.reference_file or not value["ok"]:
+                return str(value.get("content", value.get("reason", "")))
+            page = dict(value)
+            advice = page.pop("next_probe_instruction", None)
+            record = report_json_text(page)
+            # Preserve one complete page record for native consumption. The
+            # separate advice is shorter than its budgeted JSON field.
+            return record + "\n\n" + advice if isinstance(advice, str) else record
+
+        print_payload(payload, args.format, markdown)
         return 0 if payload["ok"] else 1
     if args.quota_command == "replan-view":
         return handle_replan_view(args, print_payload)

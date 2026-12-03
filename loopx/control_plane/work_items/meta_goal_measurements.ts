@@ -73,9 +73,14 @@ export function settledMetaGoalVerification(
   }
 }
 
+export function hasMetaGoalVerificationValue(result: MetaGoalVerification): result is MetaGoalVerification & {value: number} {
+  return result.value !== null && Number.isFinite(result.value)
+    && (!Number.isInteger(result.value) || Number.isSafeInteger(result.value))
+    && (result.exit_code === undefined || result.exit_code === 0);
+}
+
 export function passesMetaGoalVerification(result: MetaGoalVerification, basis: MetaGoalMeasurementBasis): boolean {
-  if (!basis.verification || result.value === null || (result.exit_code !== undefined && result.exit_code !== 0)
-      || Number.isInteger(result.value) && !Number.isSafeInteger(result.value)) return false;
+  if (!basis.verification || !hasMetaGoalVerificationValue(result)) return false;
   return basis.authoritative.higher_is_better
     ? result.value >= basis.verification.threshold : result.value <= basis.verification.threshold;
 }

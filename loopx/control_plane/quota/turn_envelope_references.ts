@@ -13,7 +13,7 @@ import {
   contextSourceIdentity, resolveQuotaSummaryLanes, type ProjectionSourceValues,
 } from "./diagnostic_projection.ts";
 import { EFFECTIVE_ACTIONS, EffectiveAction } from "./effective_action.generated.ts";
-import { scopedReplanMetaGoalMeasurements, scopedReplanYardstickReversal } from "./progressive_context.ts";
+import { scopedReplanMetaGoalMeasurements, scopedReplanYardstickComparison } from "./progressive_context.ts";
 import { resolveSettlementWorkspaceRequirement } from "./settlement_workspace_causality.ts";
 import {
   COMPLETE_TURN_DECISION_VERSION, COMPLETE_TURN_HASH_CODEC, canonicalHash, canonicalValue,
@@ -1005,7 +1005,7 @@ function projectReplanView(
   } else retain(follow, originalFollow, followFields);
   const explore = jsonObject(context.explore_basis) ?? {};
   const yardstickCount = Array.isArray(explore.work_yardsticks) ? explore.work_yardsticks.length : 0;
-  const reversal = reads ? scopedReplanYardstickReversal(payload) : undefined;
+  const comparison = reads ? scopedReplanYardstickComparison(payload) : undefined;
   const todoMetaGoals = reviewTodoMetaGoals(payload, context.todo_meta_goals);
   const decisionValueReview = jsonObject(jsonObject(packet.stride_control)?.decision_value_review);
   const review = retain({...common,
@@ -1025,7 +1025,10 @@ function projectReplanView(
       ...(Array.isArray(explore.measurement_feedback) && explore.measurement_feedback.length
         ? {measurement_count: explore.measurement_feedback.length} : {}),
       ...(yardstickCount ? {yardstick_count: yardstickCount} : {}),
-      ...(reversal ? {work_yardstick_reversal: retain(compactFields(reversal.cue, reversal.fields), reversal.cue)} : {}),
+      ...(comparison ? {
+        [comparison.cue.proxy_order_reversed === true ? "work_yardstick_reversal" : "work_yardstick_next_probe"]:
+          retain(compactFields(comparison.cue, comparison.fields), comparison.cue),
+      } : {}),
       read_action: reads?.explore ?? null,
     }, explore, ["availability", "revision"])}} : {}),
     evidence: (Array.isArray(context.evidence) ? context.evidence : []).map(value => {
@@ -1211,7 +1214,7 @@ export function nativeReplanPresentation(request: JsonObject): JsonObject | unde
   }
   // Preserve a bound reversal in the opening, before candidate choice.
   const question = scopedReplanMetaGoalMeasurements(source);
-  if (scopedReplanYardstickReversal(source) || question?.hasCue || question?.hasResult) return undefined;
+  if (scopedReplanYardstickComparison(source) || question?.hasCue || question?.hasResult) return undefined;
   const packet = object(source.replan_action_packet);
   const review = object(object(source.autonomous_replan_obligation).replan_context);
   // Existing staged files are presentation inputs. Do not derive a new source
