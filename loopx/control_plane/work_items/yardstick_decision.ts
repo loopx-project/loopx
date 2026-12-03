@@ -281,6 +281,7 @@ function measuredSearchComparison(
 ) {
   const pairFor = (profile: WorkYardstickProfile, candidates?: ReadonlySet<string>) => {
     const feedback = projectExploreMeasurementFeedback(scopedFindings, (row, measurement) =>
+      matchesProfile(measurement, profile) &&
       (row.work_yardstick !== undefined || (cited.has(measurement.evidence_ref)
         ? recordedBefore(row, sourceOrder) : row.work_binding !== undefined
           && committedInWorkWindow(row, workObservationStart, decisionTime)))

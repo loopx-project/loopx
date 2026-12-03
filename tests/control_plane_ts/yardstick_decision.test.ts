@@ -184,6 +184,12 @@ test("goal and proxy join the same two candidates regardless of declared order a
   assert.match(result.guidance, /comparison base when available/);
   assert.match(result.guidance, /continuing, a different mechanism or a compatible combination/);
 
+  const auxiliary = {...measured.measurements[0]!, comparison_scope: "validation:diagnostic", value: 99};
+  assert.deepEqual(project({...measured, measurements: [...measured.measurements, auxiliary]}), result);
+  assert.throws(() => projectWorkYardstickCue({...binding, enabled: true,
+    findings: [{...measured, measurements: [...measured.measurements, {...auxiliary, unit: ""}]}]}),
+  /measurement unit requires bounded single-line text/);
+
   const observations = (changeIndex: number, changed: object) => ({...measured,
     measurements: measured.measurements.map((row, index) => index === changeIndex ? {...row, ...changed} : row)});
   assert.equal(project(observations(1, {value: null})), undefined);
