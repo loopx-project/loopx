@@ -706,6 +706,7 @@ def input_readiness(
     )
 
 
+@effect_runtime_request_scope()
 def read_inbox(
     root,
     registry,

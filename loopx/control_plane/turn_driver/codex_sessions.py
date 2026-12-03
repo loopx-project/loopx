@@ -13,7 +13,11 @@ from typing import Any, cast
 
 from ...boundary_authority import normalize_checkpointed_boundary_authority_entries
 from ...file_lock import exclusive_file_lock
-from ...hosts.capabilities import NativeSessionFile
+from ...hosts.capabilities import (
+    DEFAULT_NATIVE_SESSION_FILE,
+    NativeSessionFile,
+    builtin_native_session_file,
+)
 from ..runtime.private_permissions import protect_private_path
 from ...runtime import validate_goal_id_path_segment
 from ..content_digest import BARE_SHA256_PATTERN
@@ -23,6 +27,7 @@ from ..projects.registry_codec import (
 )
 from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from .driver import session_identity_fields, turn_host_lineage
+from .session_recovery import native_session_digest
 
 CODEX_CLI_SESSION_SCHEMA_VERSION = "loopx_codex_cli_session_v1"
 MANAGED_CLI_SESSION_SCHEMA_VERSION = "loopx_managed_cli_session_v1"
@@ -30,9 +35,6 @@ SESSION_ID_MAX_CHARS = 256
 _UNCHECKED_SESSION_DOCUMENT = object()
 _ABSENT_WORK_CONTRACT = object()
 _ABSENT_EXECUTOR_ADAPTER = object()
-
-
-DEFAULT_NATIVE_SESSION_FILE = NativeSessionFile(".json")
 
 
 def _host_session_schema(host: str) -> str:
@@ -188,6 +190,8 @@ def codex_cli_session_binding(
     session_scope: str = "todo",
     host: str = "codex-cli",
     ordinary_dsh: bool = False,
+    session_file: NativeSessionFile | None = None,
+    include_native_session_digest: bool = False,
 ) -> dict[str, str] | None:
     """Read the original native session from one complete source.
 
@@ -208,24 +212,26 @@ def codex_cli_session_binding(
         if work_contract is not _ABSENT_WORK_CONTRACT:
             request["work_contract"] = work_contract
         lineage = _lineage(request, session_scope=session_scope)
-    session_file = DEFAULT_NATIVE_SESSION_FILE
     if ordinary_dsh:
-        from ...hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
-
-        session_file = DSH_SDK_SESSION_FILE
+        # Compatibility for Python callers predating the adapter-selected file.
+        legacy_file = builtin_native_session_file("dsh")
+        if session_file is not None and session_file != legacy_file:
+            raise ValueError("ordinary_dsh conflicts with the selected native session file")
+        session_file = legacy_file
     session = select_codex_cli_session(
         runtime_root,
         lineage=lineage,
         session_scope=session_scope,
         goal_admission=goal_admission,
         host=host,
-        session_file=session_file,
+        session_file=session_file or DEFAULT_NATIVE_SESSION_FILE,
     )
     if session is None:
         return None
     return {
         "schema_version": "loopx_turn_session_binding_v0",
         **lineage,
+        **({"native_session_sha256": native_session_digest(session["session_id"])} if include_native_session_digest else {}),
     }
 
 

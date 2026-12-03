@@ -50,6 +50,7 @@ def test_native_host_usage_preserves_attempt_and_validation_lineage(tmp_path, mo
             "turn", "inspect-journal", *scope, "--turn-key", key, **location,
         )
         assert code == 0 and receipt["journal_consistent"] is True and receipt["effects"] == [], receipt
+        assert "codex_role_preview" not in receipt
         return receipt["host_attempt_usage"]
 
     events(1200)
