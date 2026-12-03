@@ -839,3 +839,170 @@ test('queued continue handoff runs cleanly when expectedLastTurnId still matches
     await h.cleanup();
   }
 });
+
+test('queued thread message via agentSend preserves expectedLastTurnId across user intervention and advances remaining queue', async () => {
+  const h = await createDispatchHarness({ autoFinish: false });
+  try {
+    const targetThread = await h.manager.createThread({
+      agent: 'codex',
+      cwd: h.plainDir,
+      title: 'Thread queue fence target',
+      worktree: false,
+    });
+
+    // Turn A starts and remains running.
+    const turnARes = await fetch(`http://127.0.0.1:${h.port}/api/threads/${encodeURIComponent(targetThread.id)}/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Turn A initial work' }),
+    }).then((r) => r.json() as Promise<Record<string, any>>);
+    const turnAId = String(turnARes.turnId);
+    assert.ok(turnAId);
+    await waitFor(() => h.adapter.pendingCount() === 1);
+
+    // User queues Turn B ahead of the steward follow-up while Turn A is running.
+    const userQueuedRes = await fetch(`http://127.0.0.1:${h.port}/api/threads/${encodeURIComponent(targetThread.id)}/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'User turn B intervention', queue: true }),
+    });
+    assert.equal(userQueuedRes.status, 202);
+
+    // Steward queues a fenced follow-up expecting Turn A to still be the last turn.
+    const fencedQueueRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/agents/${encodeURIComponent(targetThread.id)}/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: 'stale queued steward follow-up',
+        expectedLastTurnId: turnAId,
+        queue: true,
+      }),
+    });
+    assert.equal(fencedQueueRes.status, 200);
+    const fencedQueued = await fencedQueueRes.json() as Record<string, any>;
+    assert.ok(fencedQueued.queuedId);
+
+    // Queue an unfenced follow-up behind the fenced one (omitted expectedLastTurnId must still run).
+    const trailingQueueRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/agents/${encodeURIComponent(targetThread.id)}/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: 'trailing unfenced follow-up',
+        queue: true,
+      }),
+    });
+    assert.equal(trailingQueueRes.status, 200);
+    const trailingQueued = await trailingQueueRes.json() as Record<string, any>;
+    assert.ok(trailingQueued.queuedId);
+
+    // Finish Turn A -> User Turn B starts as the second turn.
+    h.adapter.popTurn()!.finish('Turn A done');
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    const turnB = h.adapter.popTurn()!;
+    assert.match(turnB.prompt, /User turn B intervention/);
+    assert.equal(h.store.listTurns(targetThread.id).length, 2);
+
+    // While Turn B is running, direct sends with stale expectedLastTurnId or explicit null return 409 user_intervened.
+    const staleDirectRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/agents/${encodeURIComponent(targetThread.id)}/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: 'direct stale follow-up',
+        expectedLastTurnId: turnAId,
+        queue: true,
+      }),
+    });
+    assert.equal(staleDirectRes.status, 409);
+    assert.equal(((await staleDirectRes.json()) as Record<string, any>).error, 'user_intervened');
+
+    const nullFenceRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/agents/${encodeURIComponent(targetThread.id)}/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: 'explicit null fence follow-up',
+        expectedLastTurnId: null,
+        queue: true,
+      }),
+    });
+    assert.equal(nullFenceRes.status, 409);
+    assert.equal(((await nullFenceRes.json()) as Record<string, any>).error, 'user_intervened');
+
+    // Finish Turn B -> fenced steward message is rejected on dequeue with error='user_intervened'
+    // and never reaches the adapter, while the trailing unfenced message advances as Turn 3.
+    turnB.finish('Turn B done');
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    const turnC = h.adapter.popTurn()!;
+    assert.match(turnC.prompt, /trailing unfenced follow-up/);
+    assert.equal(
+      h.adapter.prompts.some((p) => p.text.includes('stale queued steward follow-up')),
+      false,
+    );
+    turnC.finish('Turn C done');
+    await waitFor(() => h.store.getThread(targetThread.id)?.status !== 'running');
+
+    // Verify existing queue error readback exposes the rejected queued item via HTTP GET /api/threads/:id.
+    const threadView = await fetch(`http://127.0.0.1:${h.port}/api/threads/${encodeURIComponent(targetThread.id)}`)
+      .then((r) => r.json() as Promise<Record<string, any>>);
+    const rejectedItem = (threadView.queued as Array<Record<string, any>>).find((q) => q.id === fencedQueued.queuedId);
+    assert.ok(rejectedItem, 'rejected queued item should remain visible in thread.queued with error');
+    assert.equal(rejectedItem!.error, 'user_intervened');
+    assert.equal(h.store.listTurns(targetThread.id).length, 3);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('queued thread message via agentSend runs cleanly when expectedLastTurnId still matches and preserves explicit null fence', async () => {
+  const h = await createDispatchHarness({ autoFinish: false });
+  try {
+    const targetThread = await h.manager.createThread({
+      agent: 'codex',
+      cwd: h.plainDir,
+      title: 'Thread queue matching fence target',
+      worktree: false,
+    });
+
+    // On an empty thread, explicit expectedLastTurnId: null succeeds and starts Turn A.
+    const firstRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/agents/${encodeURIComponent(targetThread.id)}/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: 'Turn A on fresh thread',
+        expectedLastTurnId: null,
+      }),
+    });
+    assert.equal(firstRes.status, 200);
+    const firstBody = await firstRes.json() as Record<string, any>;
+    const turnAId = String(firstBody.turnId);
+    assert.ok(turnAId);
+    await waitFor(() => h.adapter.pendingCount() === 1);
+
+    // Without user intervention, a queued follow-up with expectedLastTurnId=turnAId runs as Turn 2.
+    const queuedRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/agents/${encodeURIComponent(targetThread.id)}/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: 'matched queued steward follow-up',
+        expectedLastTurnId: turnAId,
+        queue: true,
+      }),
+    });
+    assert.equal(queuedRes.status, 200);
+    const queuedBody = await queuedRes.json() as Record<string, any>;
+    assert.ok(queuedBody.queuedId);
+
+    h.adapter.popTurn()!.finish('Turn A done');
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    const turn2 = h.adapter.popTurn()!;
+    assert.match(turn2.prompt, /matched queued steward follow-up/);
+    turn2.finish('Turn 2 done');
+    await waitFor(() => h.store.getThread(targetThread.id)?.status !== 'running');
+
+    const threadView = await fetch(`http://127.0.0.1:${h.port}/api/threads/${encodeURIComponent(targetThread.id)}`)
+      .then((r) => r.json() as Promise<Record<string, any>>);
+    assert.equal((threadView.queued as unknown[]).length, 0);
+    assert.equal(h.store.listTurns(targetThread.id).length, 2);
+  } finally {
+    await h.cleanup();
+  }
+});
