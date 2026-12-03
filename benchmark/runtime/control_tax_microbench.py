@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from dataclasses import dataclass
+import errno
 import hashlib
 import inspect
 import json
@@ -136,21 +137,43 @@ def _temp_trial_dir(prefix: str) -> Iterator[str]:
         if (tmp_root.is_dir() and not tmp_root.is_symlink()) or str(tmp_root.resolve()) == "/private/tmp"
         else None
     )
-    created = tempfile.mkdtemp(prefix=prefix, dir=base_dir)
+    td = tempfile.TemporaryDirectory(prefix=prefix, dir=base_dir)
+    created = td.name
+    body_exc: BaseException | None = None
     try:
         yield created
+    except BaseException as exc:
+        body_exc = exc
+        raise
     finally:
+        cleanup_exc: OSError | None = None
         for attempt in range(3):
             try:
-                shutil.rmtree(created)
+                td.cleanup()
+                if Path(created).exists():
+                    raise OSError(
+                        errno.ENOTEMPTY,
+                        "Temporary trial directory still exists after cleanup",
+                        created,
+                    )
+                cleanup_exc = None
                 break
             except FileNotFoundError:
+                cleanup_exc = None
                 break
-            except OSError:
-                if attempt == 2:
-                    shutil.rmtree(created, ignore_errors=True)
-                else:
+            except OSError as exc:
+                cleanup_exc = exc
+                if exc.errno == errno.ENOTEMPTY and attempt < 2:
                     time.sleep(0.02)
+                    continue
+                break
+        if cleanup_exc is not None:
+            if body_exc is not None:
+                body_exc.add_note(
+                    f"Temporary trial directory cleanup failed ({created}): {cleanup_exc}"
+                )
+            else:
+                raise cleanup_exc
 
 
 class _SuiteDeadlineExceeded(Exception):

@@ -1422,3 +1422,76 @@ def test_ark_first_post_suite_timeout_preserves_wake_receipt_vs_zero_post_skip(m
         release_stall.set()
         server.shutdown()
         server.server_close()
+
+
+def test_temp_trial_dir_cleans_readonly_subdirs_retries_transient_enotempty_and_surfaces_persistent_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+    import shutil
+    from typing import Any
+
+    import benchmark.runtime.control_tax_microbench as ctm
+
+    # 1. Read-only 0o500 subdirectory + 0o400 file inside trial workspace cleans up automatically.
+    captured_ro: Path | None = None
+    with ctm._temp_trial_dir("loopx-test-ro-") as raw_dir:
+        captured_ro = Path(raw_dir)
+        ro_sub = captured_ro / "readonly_sub"
+        ro_sub.mkdir(parents=True)
+        ro_file = ro_sub / "artifact.txt"
+        ro_file.write_text("locked", encoding="utf-8")
+        ro_file.chmod(0o400)
+        ro_sub.chmod(0o500)
+    assert captured_ro is not None and not captured_ro.exists()
+
+    # 2. Transient ENOTEMPTY on first cleanup attempt retries boundedly and succeeds cleanly.
+    real_rmtree = shutil.rmtree
+    transient_calls = {"n": 0}
+
+    def flaky_once_rmtree(path: Any, *args: Any, **kwargs: Any) -> Any:
+        transient_calls["n"] += 1
+        if transient_calls["n"] == 1:
+            raise OSError(errno.ENOTEMPTY, "Directory not empty", str(path))
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", flaky_once_rmtree)
+    captured_transient: Path | None = None
+    with ctm._temp_trial_dir("loopx-test-transient-") as raw_dir:
+        captured_transient = Path(raw_dir)
+        (captured_transient / "note.txt").write_text("ok", encoding="utf-8")
+    assert transient_calls["n"] == 2
+    assert captured_transient is not None and not captured_transient.exists()
+
+    # 3. Persistent ENOTEMPTY across all bounded retries raises explicit OSError instead of silent retention.
+    persistent_calls = {"n": 0}
+    leaked_paths: list[Path] = []
+
+    def always_enotempty(path: Any, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        persistent_calls["n"] += 1
+        raise OSError(errno.ENOTEMPTY, "Persistent directory not empty", str(path))
+
+    monkeypatch.setattr(shutil, "rmtree", always_enotempty)
+    try:
+        with pytest.raises(OSError) as cleanup_err_info:
+            with ctm._temp_trial_dir("loopx-test-persist-") as raw_dir:
+                p = Path(raw_dir)
+                leaked_paths.append(p)
+                (p / "busy.wal").write_text("wal", encoding="utf-8")
+        assert cleanup_err_info.value.errno == errno.ENOTEMPTY
+        assert persistent_calls["n"] == 3
+
+        # 4. When trial body already raised an exception, preserve primary exception and attach cleanup note.
+        persistent_calls["n"] = 0
+        with pytest.raises(RuntimeError, match="primary trial failure") as body_err_info:
+            with ctm._temp_trial_dir("loopx-test-body-exc-") as raw_dir:
+                leaked_paths.append(Path(raw_dir))
+                raise RuntimeError("primary trial failure")
+        assert persistent_calls["n"] == 3
+        notes = getattr(body_err_info.value, "__notes__", [])
+        assert any("Temporary trial directory cleanup failed" in n for n in notes)
+    finally:
+        monkeypatch.setattr(shutil, "rmtree", real_rmtree)
+        for p in leaked_paths:
+            real_rmtree(p, ignore_errors=True)
