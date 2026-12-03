@@ -1670,12 +1670,13 @@ def test_task_view_resolves_authoring_and_explore_before_hiding_effects(complete
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native context references require a private capture")
-@pytest.mark.parametrize(("measured", "matched"), [
-    pytest.param(True, False, id="different-question"),
-    pytest.param(True, True, id="matching-question"),
-    pytest.param(False, False, id="textual-question"),
+@pytest.mark.parametrize(("measured", "matched", "passing"), [
+    pytest.param(True, False, False, id="different-question"),
+    pytest.param(True, True, False, id="matching-question"),
+    pytest.param(False, False, False, id="textual-question"),
+    pytest.param(True, True, True, id="same-candidate-already-passed"),
 ])
-def test_host_scopes_yardstick_and_retains_its_original_reader(complete_host_request, tmp_path, measured, matched):
+def test_host_scopes_yardstick_and_retains_its_original_reader(complete_host_request, tmp_path, measured, matched, passing):
     from copy import deepcopy
 
     from loopx.control_plane.quota.turn_envelope import compose_turn_decision
@@ -1698,10 +1699,17 @@ def test_host_scopes_yardstick_and_retains_its_original_reader(complete_host_req
         "meta_goal": meta_goal,
         "latest_verification": {"evidence_ref": "history:original", "verification_result": {"value": 95}},
     }
+    candidate = "sha256:" + "a" * 64
+    if passing:
+        meta_goal["measurement_basis"]["verification"] = {"evaluation_ref": "independent-verifier", "threshold": 100}
+        work["stride_meta_goal"]["current_passing_verification"] = {
+            "evidence_ref": "history:passing", "verification_result": {"candidate_ref": candidate, "value": 95},
+        }
+        work["stride_meta_goal"]["latest_verification"]["verification_result"]["value"] = 114
     cue = {
         "todo_id": todo_id, "acceptance_ref": "question:different" if measured and not matched else "question:current",
         "source_finding_id": "finding:current", "authoritative": profile, "proxy_order_reversed": True,
-        "method_id": "bounded-check", "future_fact": 2**60 + 1,
+        "method_id": "bounded-check", "future_fact": 2**60 + 1, "comparison_candidate_ref": candidate,
     }
     template = {"schema_version": "work_yardstick_decision_v0", "authoritative": profile,
                 "target": {"acceptance_ref": "", "scope": "", "summary": ""}}
@@ -1736,16 +1744,21 @@ def test_host_scopes_yardstick_and_retains_its_original_reader(complete_host_req
     context = model["task_context"]["interaction_contract"]["agent_channel"]["work_context"]
     view = context["sources"][-1]["content"]["graph"]
     assert context["stride_meta_goal"] == work["stride_meta_goal"]
-    assert view["work_yardsticks"] == ([cue] if matched else [])
-    assert view["omitted_work_yardsticks"] == (1 if matched else 2)
+    inline = matched and not passing
+    assert view["work_yardsticks"] == ([cue] if inline else [])
+    assert view["omitted_work_yardsticks"] == (1 if inline else 2)
     projected_capture = view["work_yardstick_capture"]
     assert "template" not in projected_capture and "work_yardstick_command" not in view
     expected = {projected_capture["template_ref"]: template, view["work_yardstick_command_ref"]: query}
-    if matched:
+    if inline:
         assert projected_capture["guidance"] == guide["guidance"] and "guidance_ref" not in projected_capture
     else:
         assert "guidance" not in projected_capture
         expected[projected_capture["guidance_ref"]] = guide["guidance"]
+        if passing:
+            index = len(work["sources"]) - 1
+            prefix = f"/interaction_contract/agent_channel/work_context/sources/{index}/content/graph"
+            expected[f"{prefix}/work_yardsticks/1"] = cue
     command = shlex.split(model["detail_ref"]["context_read"])
     assert command[command.index("--capture-sha256") + 1] == digest
     selectors = [argument for pointer in expected for argument in ("--select", pointer)]

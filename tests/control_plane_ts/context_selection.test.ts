@@ -196,6 +196,30 @@ test("only an admitted same-source Yardstick can precede the complete Goal bound
     acceptance_ref: question.question_ref, authoritative: profile,
   });
   assert.ok(initial(capture).some(row => row.pointer === guidance));
+
+  const candidate = "sha256:" + "a".repeat(64);
+  const cue = work.sources[0]!.content.graph.work_yardsticks[1]!;
+  Object.assign(cue, {comparison_candidate_ref: candidate});
+  Object.assign(question.meta_goal.measurement_basis, {verification: {evaluation_ref: "check:executed", threshold: 80}});
+  const passing = {evidence_ref: "history:verified", verification_result: {candidate_ref: candidate, value: 80}};
+  Object.assign(question, {current_passing_verification: passing});
+  const cuePath = guidance.replace("work_yardstick_capture/guidance", "work_yardsticks/1");
+  const passingRows = initial(capture);
+  assert.ok(passingRows.some(row => row.pointer.endsWith("/stride_meta_goal")));
+  assert.ok(!passingRows.some(row => row.pointer === guidance || row.pointer === cuePath));
+  assert.ok(selectedFacts(capture, select(capture, [cuePath]).selections as {
+    pointer: string; path: (string | number)[];
+  }[]).some(fact => fact.includes("current experiment")));
+  Reflect.deleteProperty(question, "current_passing_verification");
+  Object.assign(question, {latest_verification: passing});
+  assert.ok(!initial(capture).some(row => row.pointer === cuePath));
+  Object.assign(cue, {next_probe_candidate: {candidate_ref: "sha256:" + "b".repeat(64)}});
+  assert.ok(initial(capture).some(row => row.pointer === cuePath));
+  Reflect.deleteProperty(cue, "next_probe_candidate");
+  Object.assign(question, {latest_verification: {...passing, verification_result: {candidate_ref: candidate, value: 79}}});
+  assert.ok(initial(capture).some(row => row.pointer === cuePath));
+  Object.assign(cue, {comparison_candidate_ref: "sha256:" + "b".repeat(64)});
+  assert.ok(initial(capture).some(row => row.pointer === cuePath));
   for (const binding of [{goal_id: "another-goal"}, {agent_id: "another-agent"}, {todo_id: "other"}]) {
     const capture = structuredClone(context);
     Object.assign(capture.interaction_contract.agent_channel.work_context.sources[0].content, binding);

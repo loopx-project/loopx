@@ -6,7 +6,7 @@ import {isDeepStrictEqual} from "node:util";
 import {visionAuthoringContract} from "../goals/vision_checkpoint.ts";
 import {exploreResultWritebackAffordance} from "../capabilities/explore_context_delivery.ts";
 import {completeGoalNarrative} from "../work_items/goal_context_source.ts";
-import {matchesQuestionYardstick} from "../work_items/meta_goal_measurements.ts";
+import {hasPassingVerificationForCandidate, matchesQuestionYardstick} from "../work_items/meta_goal_measurements.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
 import {GOAL_OUTCOMES_SCHEMA, isGoalOutcomeIdentifier, OUTCOME_CONTEXT_NAVIGATION_SCHEMA} from "../goals/outcome_requirements.ts";
@@ -1239,7 +1239,10 @@ export function scopedOrdinaryWorkYardstick(decision: JsonObject) {
       return cue && cue.todo_id === todoId && (!question || question.agent_id === agentId
         && meta?.todo_id === todoId && matchesQuestionYardstick(question, cue));
     }) : -1;
-    return {sourceIndex, measurementIndex, cueIndex, hasQuestion: !!question};
+    const cue = Array.isArray(cues) && cueIndex >= 0 ? jsonObject(cues[cueIndex]) : undefined;
+    const redundantCue = question && !jsonObject(cue?.next_probe_candidate) &&
+      hasPassingVerificationForCandidate(question, cue?.comparison_candidate_ref);
+    return {sourceIndex, measurementIndex, cueIndex: redundantCue ? -1 : cueIndex, hasQuestion: !!question};
   }
 }
 

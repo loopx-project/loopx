@@ -840,6 +840,9 @@ reference survives intermediate reviews. An ordinary Turn on that Todo uses
 the same question and profile when selecting a Yardstick cue for its opening.
 Other cues remain available in Explore. When a question is open, the initial
 read prioritizes general Yardstick guidance only alongside a matching cue.
+When the comparison points to a candidate whose current settled verification
+passes the original threshold, the opening prioritizes the proof. The
+comparison and its general guidance remain available from the original capture.
 A native Host with a digest-bound context reader uses that same selection.
 The original capture supplies deferred guidance, larger optional authoring
 templates and cross-Todo queries via `guidance_ref`, `template_ref` and
@@ -874,6 +877,8 @@ negative conclusion.
 `measurement_basis.acceptance_ref` 时，把排序分歧与问题一并交付。中途复盘沿用首次
 提问的引用。这个 Todo 的普通执行轮也按同一问题和测量条件选取首读的 Yardstick 提示。
 其他提示仍可从 Explore 读取。有未决问题时，首读仅在存在匹配提示时优先交付通用指南。
+当比较指向的候选已有符合原阈值的当前已结算核验时，首读优先交付这份证据。
+候选比较和通用指南可从原捕获按需回读。
 宿主支持按摘要读取原捕获时，内联内容使用同一选取规则。延后的通用指南、较长的可选
 写回模板和跨 Todo 查询可按需回读。看到 `guidance_ref`、`template_ref` 或
 `work_yardstick_command_ref` 时，可把该指针传给
