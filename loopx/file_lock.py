@@ -1201,6 +1201,7 @@ def exclusive_mutation_file_lock(
     policy: LockAcquisitionPolicy | str = LockAcquisitionPolicy.MUTATION,
     timeout_seconds: float | None = None,
     poll_interval_seconds: float | None = None,
+    stale_probe_interval_seconds: float = 0.0,
     agent_id: str | None = None,
     operation: str | None = None,
 ) -> Iterator[Path]:
@@ -1225,6 +1226,7 @@ def exclusive_mutation_file_lock(
     started_at = _utc_now_iso()
     deadline = started + timeout
     retried_reclaimed_lock = False
+    next_stale_probe = started
     while True:
         try:
             descriptor = os.open(
@@ -1233,13 +1235,17 @@ def exclusive_mutation_file_lock(
                 0o600,
             )
         except FileExistsError:
-            reclaimed = _reclaim_stale_effect_mutation_lock(effect_lock_path)
-            # A zero-wait probe gets one immediate acquisition attempt after
-            # proving and removing a dead owner. It never waits for a live one.
-            if reclaimed and not retried_reclaimed_lock:
-                retried_reclaimed_lock = True
-                continue
             now = time.monotonic()
+            # Keep attempting acquisition at the regular cadence. Checking
+            # whether a marker needs recovery can use a slower cadence, with a
+            # final probe at the deadline even for a zero-wait attempt.
+            if now >= min(next_stale_probe, deadline):
+                next_stale_probe = now + stale_probe_interval_seconds
+                reclaimed = _reclaim_stale_effect_mutation_lock(effect_lock_path)
+                if reclaimed and not retried_reclaimed_lock:
+                    retried_reclaimed_lock = True
+                    continue
+                now = time.monotonic()
             if now >= deadline:
                 raise _timeout_error(
                     path,
@@ -1286,13 +1292,15 @@ def exclusive_cross_runtime_file_lock(
     policy: LockAcquisitionPolicy | str = LockAcquisitionPolicy.MUTATION,
     timeout_seconds: float | None = None,
     poll_interval_seconds: float | None = None,
+    stale_probe_interval_seconds: float = 0.0,
     agent_id: str | None = None,
     operation: str | None = None,
 ) -> Iterator[Path]:
     """Source writers retain their existing order: mutation marker, then kernel."""
     with exclusive_mutation_file_lock(
         path, policy=policy, timeout_seconds=timeout_seconds,
-        poll_interval_seconds=poll_interval_seconds, agent_id=agent_id, operation=operation,
+        poll_interval_seconds=poll_interval_seconds, stale_probe_interval_seconds=stale_probe_interval_seconds,
+        agent_id=agent_id, operation=operation,
     ):
         with exclusive_file_lock(
             path, policy=policy, timeout_seconds=timeout_seconds,

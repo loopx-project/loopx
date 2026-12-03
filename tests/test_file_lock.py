@@ -313,6 +313,43 @@ def test_cross_runtime_lock_respects_a_live_typescript_holder(tmp_path: Path) ->
         )
 
 
+def test_cross_runtime_lock_spaces_stale_checks_and_still_probes_at_deadline(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    target = tmp_path / ".goal-lifetime"
+    effect_lock = Path(f"{target}.ts-effect.lock")
+    owner = json.dumps({"pid": os.getpid(), "token": "live-holder"})
+    effect_lock.write_text(owner, encoding="utf-8")
+    now = 0.0
+    checks = []
+    waits = []
+    reclaim = file_lock._reclaim_stale_effect_mutation_lock
+
+    def sleep(seconds):
+        nonlocal now
+        waits.append(seconds)
+        now += seconds
+
+    def observe(path):
+        checks.append(now)
+        return reclaim(path)
+
+    monkeypatch.setattr(file_lock, "time", SimpleNamespace(
+        monotonic=lambda: now, sleep=sleep, time=file_lock.time.time,
+    ))
+    monkeypatch.setattr(file_lock, "_reclaim_stale_effect_mutation_lock", observe)
+    with pytest.raises(LockAcquireTimeoutError) as failure:
+        with exclusive_cross_runtime_file_lock(
+            target, timeout_seconds=0.03, poll_interval_seconds=0.005,
+            stale_probe_interval_seconds=0.05,
+        ):
+            pytest.fail("a live owner must keep the mutation marker")
+    assert waits == pytest.approx([0.005] * 6)
+    assert checks == pytest.approx([0.0, 0.03])
+    assert failure.value.incident["waiter"]["waited_seconds"] == 0.03
+    assert effect_lock.read_text(encoding="utf-8") == owner
+
+
 def test_cross_runtime_windows_pid_probe_is_non_signaling(monkeypatch) -> None:
     calls: list[int] = []
 
@@ -327,7 +364,8 @@ def test_cross_runtime_windows_pid_probe_is_non_signaling(monkeypatch) -> None:
     assert calls == [1234]
 
 
-def test_cross_runtime_lock_reclaims_a_dead_typescript_holder(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stale_probe_interval", [0.0, 0.05])
+def test_cross_runtime_lock_reclaims_a_dead_typescript_holder(tmp_path: Path, stale_probe_interval: float) -> None:
     target = tmp_path / ".task-leases"
     effect_lock = Path(f"{target}.ts-effect.lock")
     effect_lock.write_text(
@@ -338,6 +376,7 @@ def test_cross_runtime_lock_reclaims_a_dead_typescript_holder(tmp_path: Path) ->
     with exclusive_cross_runtime_file_lock(
         target,
         timeout_seconds=0.2,
+        stale_probe_interval_seconds=stale_probe_interval,
         operation="task-lease-transfer",
     ):
         owner = json.loads(effect_lock.read_text(encoding="utf-8"))
