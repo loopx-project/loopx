@@ -28,8 +28,8 @@ from ...control_plane.quota.turn_envelope import (
 from ...control_plane.runtime.document_io import atomic_write_private_json
 from ...paths import validate_goal_id_path_segment
 from ...control_plane.turn_driver.codex_sessions import (
-    _read_codex_cli_session_document,
     _session_path,
+    read_recovery_session_binding,
     restore_codex_cli_session_if_current,
 )
 from ...control_plane.turn_driver.driver import selected_turn_todo
@@ -423,18 +423,18 @@ def verify_staged_handoff_provenance(
         session_scope != "todo" or bool(todo_id)
     ):
         try:
-            current_doc = _read_codex_cli_session_document(
+            current_doc = read_recovery_session_binding(
                 runtime_root,
                 lineage=_session_lineage_for_backup(
                     goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
                 ),
                 session_scope=session_scope,
-                session_file=builtin_native_session_file(host_id),
+                host=host_id,
             )
+        except ValueError:
+            return False, "native_session_malformed"
         except Exception:  # noqa: BLE001
             return False, "native_session_read_failed"
-        if isinstance(current_doc, Mapping) and current_doc.get("malformed"):
-            return False, "native_session_malformed"
         current_session_id = (
             current_doc.get("session_id")
             if isinstance(current_doc, Mapping) and isinstance(current_doc.get("session_id"), str)
@@ -572,13 +572,18 @@ def prepare_planned_iteration_context_for_strategy(
                     runtime_root, lineage, session_scope, session_file=session_file,
                 )
                 with exclusive_file_lock(sess_file):
-                    existing_doc = _read_codex_cli_session_document(
+                    existing_doc = read_recovery_session_binding(
                         runtime_root,
                         lineage=lineage,
                         session_scope=session_scope,
-                        session_file=session_file,
+                        host=host,
                     )
-                if isinstance(existing_doc, dict) and not existing_doc.get("malformed"):
+                provenance = _as_dict(pending.get("staged_provenance"))
+                if "had_native_session" in provenance and (
+                    (existing_doc or {}).get("session_id") != provenance.get("native_session_id")
+                ):
+                    return requested_iteration_context, None
+                if existing_doc is not None:
                     state["prior_session_binding_backup"] = {
                         "session_file_path": str(sess_file),
                         "host": host,
@@ -594,8 +599,8 @@ def prepare_planned_iteration_context_for_strategy(
                 _save_context_strategy_state(
                     runtime_root, goal_id=goal_id, scope_key=scope_key, state=state,
                 )
-            except Exception:  # noqa: BLE001 - non-fatal if no prior session exists
-                pass
+            except Exception:  # noqa: BLE001 - keep the requested session when backup fails
+                return requested_iteration_context, None
 
         return "fresh", pending
 
@@ -886,7 +891,7 @@ def _append_epoch_ledger_and_measure_baseline(
     plan: Mapping[str, Any],
     result: Mapping[str, Any],
     strategy_config: Mapping[str, Any],
-    active_session_id: str | None,
+    codex_session_id: str | None,
     token_counter: Callable[[str], int] | None = None,
 ) -> tuple[dict[str, str], int | None, int, dict[str, Any]]:
     """Persist settled Turn record to the active epoch ledger and measure baseline history tokens."""
@@ -923,7 +928,7 @@ def _append_epoch_ledger_and_measure_baseline(
     )
     ledger_tokens = counted_ledger[0] if counted_ledger is not None else None
 
-    rollout_meta = _find_codex_rollout_metrics(active_session_id)
+    rollout_meta = _find_codex_rollout_metrics(codex_session_id)
     baseline_tokens = ledger_tokens
     if rollout_meta is not None and isinstance(rollout_meta.get("rollout_tokens"), int):
         # Prefer the larger verified native rollout token count when Codex CLI rollout is present.
@@ -1050,11 +1055,11 @@ def evaluate_and_commit_turn_context_strategy(
         todo_id = str(selected_todo.get("todo_id") or "")
         if builtin_native_session_schema(host_id) is not None:
             try:
-                doc = _read_codex_cli_session_document(
+                doc = read_recovery_session_binding(
                     runtime_root,
                     lineage=_session_lineage_for_backup(goal_id=goal_id, agent_id=agent_id, todo_id=todo_id),
                     session_scope=session_scope,
-                    session_file=builtin_native_session_file(host_id),
+                    host=host_id,
                 )
                 if isinstance(doc, Mapping) and isinstance(doc.get("session_id"), str):
                     active_session_id = doc["session_id"]
@@ -1068,7 +1073,7 @@ def evaluate_and_commit_turn_context_strategy(
             plan=plan,
             result=result,
             strategy_config=strategy_config,
-            active_session_id=active_session_id,
+            codex_session_id=active_session_id if host_id == "codex-cli" else None,
             token_counter=token_counter,
         )
 

@@ -608,6 +608,19 @@ def select_codex_cli_session(
     return binding
 
 
+def read_recovery_session_binding(
+    runtime_root: Path, *, lineage: Mapping[str, str], session_scope: str, host: str,
+) -> dict[str, Any] | None:
+    """Read the ordinary binding, distinguishing a missing file from an unusable record."""
+    document, binding = _select_codex_cli_session_snapshot(
+        runtime_root, lineage=lineage, session_scope=session_scope, host=host,
+        session_file=builtin_native_session_file(host),
+    )
+    if document is not None and binding is None:
+        raise ValueError("invalid native session binding")
+    return binding
+
+
 def _select_codex_cli_session_snapshot(
     runtime_root: Path,
     *,
