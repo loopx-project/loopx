@@ -41,16 +41,34 @@ from loopx.chat_store import ChatSessionStore
 @pytest.mark.parametrize("raw_path", [
     r"\\?\D:\Peer inbox #1%\messages.sqlite3",
     r"\\?\UNC\server\share\Peer inbox #1%\messages.sqlite3",
+    r"\\server\share\Peer inbox #1%\messages.sqlite3",
 ])
-def test_peer_mailbox_uri_preserves_windows_verbatim_paths(raw_path):
+def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch):
+    import sqlite3
     from pathlib import PureWindowsPath
-    from urllib.parse import unquote, urlsplit
-    from loopx.control_plane.runtime.file_paths import sqlite_file_uri
+    from types import SimpleNamespace
+    from urllib.parse import unquote_to_bytes, urlsplit
+
+    from loopx.control_plane.collaboration import peer_mailbox
 
     path = PureWindowsPath(raw_path)
-    uri = urlsplit(sqlite_file_uri(path) + "?mode=rw")
+    native_database = SimpleNamespace(absolute=lambda: path)
+    connect = sqlite3.connect
+    addresses = []
+
+    def open_local(address, *, uri):
+        assert uri
+        addresses.append(address)
+        return connect(":memory:")
+
+    monkeypatch.setattr(peer_mailbox.sqlite3, "connect", open_local)
+    with peer_mailbox._connection(native_database, write=True):
+        pass
+
+    address, = addresses
+    uri = urlsplit(address)
     assert (uri.scheme, uri.netloc, uri.query) == ("file", "", "mode=rw")
-    assert unquote(uri.path) == str(path)
+    assert unquote_to_bytes(uri.path) == os.fsencode(path)
 
 
 def test_peer_mailbox_reopen_preserves_mode_and_address(tmp_path):
