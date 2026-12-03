@@ -158,10 +158,24 @@ The installed Core composition ran eight independent Goals, each with two active
 
 Rates and percentiles are medians of the three trial summaries. Retry and failure counts cover all timed exchanges. Each layout completed 768 exchanges, with one result and terminal consumption per request. Every database passed integrity and foreign-key checks. The bound result read includes writing its receipt. The Python transaction timing covers publish, result write and consumption. The largest gains are in the Inbox and result-read tails, while the measured Python transaction tails are similar. These short trials establish the effect of runtime placement for this load. They leave single-Goal capacity, large-history contention and live Host capacity open.
 
+### Several peer pairs in one Goal
+
+A second placement comparison kept one SQLite database in each trial, with the same rollback journal, FULL synchronization, installed Core and local SSD. Eight pairs of Agents ran 24 timed bound MCP exchanges each after one warm exchange per pair. The same registry contained both layouts. The callers worked either within one Goal or across eight independent Goals. Each layout completed 576 timed exchanges in three interleaved trials, with one terminal consumption per request and clean integrity and foreign-key checks.
+
+| Measurement | One Goal | Eight Goals |
+|---|---:|---:|
+| Completed exchanges per second | 9.32 | 26.91 |
+| End-to-end p95 / p99 | 1,517 / 1,957 ms | 577 / 727 ms |
+| Transient SQLite busy responses / terminal failures | 0 / 0 | 9 / 0 |
+
+Rates and percentiles are medians of the three trial summaries. The nine busy responses occurred during bound result reads and were recovered by retrying the same operation. In a separate instrumented pair of trials, Goal fence entry p95 was 367 ms inside one Goal and 11 ms across eight Goals. Time inside the fence was 18 and 55 ms. Python SQLite write transaction p95 was 1.9 and 26.3 ms. For the hot Goal, the measurements identify time waiting for its lifetime fence as a priority for optimization. The timed Python writes cover publish, result write and consumption. The bound result read uses a separate receipt path.
+
+A separate caller-side experiment admitted at most four of the eight pairs at once within a single Goal. Each run completed 128 exchanges. At eight active pairs, throughput was 7.59 and 8.12 exchanges per second. With the four-pair limit it was 6.53 and 7.33. End-to-end p99 including caller queue time moved from 1.95 to 2.92 seconds in the first comparison and from 2.39 to 1.60 seconds in reverse order. Every run verified one terminal consumption per original request. Keep the current default concurrency until an admission policy shows a repeatable benefit with queue time and total completion rate included.
+
 ### Growth beyond a single runtime
 
 Start with one SQLite mailbox per local runtime. Keep the short atomic commits for publication, result and terminal consumption, and keep the Goal lifetime fence around admission that can race with a stop or rebind. Bound work per pass with indexed pages and keep a transiently busy operation retryable by its original identity. Locate active pressure using arrival and terminal completion rates, oldest pending age, and time spent in Inbox and result reads, SQLite transactions and Goal fence entry.
 
 When independent Goals repeatedly interfere on one runtime, place them in separate runtime stores and measure the same workload before and after. Keep each request, result and receipt on the same owning runtime throughout its lifetime. Several runtime stores on one machine isolate a database lock and the effect of an unreadable database. They share the host and disk failure domain. Recovery starts from a consistent offline backup and verifies request identities, pending results and receipts before resuming.
 
-For a single hot Goal, first measure whether read work, write contention or authority checks limit the completion rate. Cross-runtime or cross-host delivery needs a durable handoff to preserve the original destination and acknowledgement through retries and ambiguous delivery. Qualify it with independent failure domains and replay under a network partition before using it to scale out.
+For a single hot Goal, measure Goal fence wait, time inside the fence and write transactions before changing synchronization. Keep authority checks and the commits they protect together. Move work that can be repeated safely out of the fence when the same workload shows a gain. For cross-runtime or cross-host delivery, persist the handoff under its original operation identity, fence the current owner and deduplicate at the destination. A sender separated from the owning store can save its intent locally. Confirm delivery after the owning store commits. Exercise independent failure domains, stale-owner rejection and replay after a network partition before enabling this path.
