@@ -1,4 +1,4 @@
-name: Split wheel launcher recovery qualification
+name: Split wheel Windows install and cleanup
 
 "on":
   workflow_dispatch:
@@ -11,51 +11,10 @@ env:
   LOOPX_USAGE_PING: "0"
 
 jobs:
-  build:
-    name: Rebuild only the archived Core with the launcher fix
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 3
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.13.5"
-      - uses: astral-sh/setup-uv@v7
-      - uses: actions/download-artifact@v7
-        with:
-          artifact-ids: "15685014946"
-          run-id: "47037404632"
-          github-token: ${{ github.token }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/windows-doctor/wheels
-      - name: Verify the archived inputs and build the isolated Core replacement
-        shell: bash
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/windows-doctor"
-          cp .github/qualification/qualify_split_archive.py "$work/qualify.py"
-          cmp .github/qualification/windows-split-layout.json "$work/wheels/layout.json"
-          git switch --detach HEAD^
-          python "$work/qualify.py" rebuild-core "$work/wheels/layout.json" "$PWD" "$work/wheels"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: launcher-recovery-wheels
-          path: ${{ runner.temp }}/windows-doctor/wheels/
-          if-no-files-found: error
-          retention-days: 1
-
   qualify:
-    name: Qualify the launcher recovery on ${{ matrix.os }}
-    needs: build
-    runs-on: ${{ matrix.os }}
+    name: Qualify the archived Windows installation and cleanup
+    runs-on: windows-latest
     timeout-minutes: 12
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-24.04]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -68,11 +27,15 @@ jobs:
           node-version: "22.22.3"
       - uses: actions/download-artifact@v7
         with:
-          name: launcher-recovery-wheels
+          artifact-ids: "15687143951"
+          run-id: "47040238635"
+          github-token: ${{ github.token }}
+          merge-multiple: true
           path: ${{ runner.temp }}/windows-doctor/wheels
-      - name: Test installation, launcher ownership and missing-companion recovery
+      - name: Test both installs and retire their isolated runtimes
         shell: python
         run: |
+          import json
           import os
           from pathlib import Path
           import subprocess
@@ -80,12 +43,16 @@ jobs:
 
           temp = Path(os.environ["RUNNER_TEMP"]) / "windows-doctor"
           wheelhouse = temp / "wheels"
+          layout = wheelhouse / "layout.json"
+          candidate = json.loads(layout.read_bytes())
+          assert candidate["source"] == "3fa8c026a8204f6dfb56a57c0055e38fc1f3b745"
+          assert candidate["product"]["loopx-core"]["sha256"] == "0283f3512d497002e06ceacd045d8e4d6422164a8cc2bcf86fabd96166a7fa3c"
           subprocess.run([sys.executable, ".github/qualification/qualify_split_archive.py",
-                          "qualify", str(wheelhouse / "layout.json"), str(wheelhouse),
+                          "qualify", str(layout), str(wheelhouse),
                           str(temp / "receipt.json")], check=True, timeout=480)
       - uses: actions/upload-artifact@v7
         with:
-          name: launcher-recovery-receipt-${{ matrix.os }}
+          name: launcher-recovery-receipt-windows-cleanup
           path: ${{ runner.temp }}/windows-doctor/receipt.json
           if-no-files-found: error
           retention-days: 1

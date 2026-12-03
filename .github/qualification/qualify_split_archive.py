@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -11,8 +12,52 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 import zlib
+
+
+RETIRE_RUNTIMES = """
+import json
+from pathlib import Path
+import sys
+from loopx.control_plane.effect_runtime import _read_info, _runtime_dir, _stop_effect_runtime
+
+namespace = _runtime_dir().resolve()
+fixture_temp = Path(sys.argv[1]).resolve()
+assert namespace.parent == fixture_temp, 'refusing to retire a runtime outside this fixture'
+statuses = []
+for locator in sorted(namespace.glob('runtime-*.json')):
+    if locator.is_symlink():
+        raise RuntimeError('unexpected runtime locator symlink')
+    info = _read_info(locator, fingerprint=None)
+    if info is None:
+        continue
+    assert locator.name == f"runtime-{info['fingerprint'][:16]}.json"
+    result = _stop_effect_runtime(locator, info, timeout=20, wait_for_process_exit=True)
+    status = {'fingerprint': info['fingerprint'][:16], 'status': result['status']}
+    statuses.append(status)
+    if result['status'] != 'stopped':
+        raise RuntimeError(f'Fixture runtime retirement incomplete: {status}')
+print(json.dumps(statuses))
+"""
+
+
+@contextmanager
+def disposable_fixture(parent: Path):
+    root = Path(tempfile.mkdtemp(prefix="lx-peer-wheel-", dir=parent)).resolve()
+    try:
+        yield root
+    finally:
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                shutil.rmtree(root)
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in {5, 32} or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.25)
 
 
 def digest(payload: bytes) -> str:
@@ -146,9 +191,9 @@ def qualify(layout: dict, wheelhouse: Path, receipt: Path) -> None:
     companions = set(layout["product"]) - {"loopx", "loopx-core"}
     research = layout["product"]["loopx-capability-research"]["file"]
     results = {}
+    retired = {}
 
-    with tempfile.TemporaryDirectory(prefix="lx-peer-wheel-") as temp_path:
-        root = Path(temp_path)
+    with disposable_fixture(receipt.parent) as root:
         for name in ("bare", "complete"):
             case = root / name
             case.mkdir()
@@ -252,14 +297,14 @@ def qualify(layout: dict, wheelhouse: Path, receipt: Path) -> None:
                 results[name]["registry_unchanged"] = True
                 emit({"stage": "installed", "name": name, "results": results[name]})
             finally:
-                invoke([python, "-I", "-c",
-                        "from loopx.control_plane.effect_runtime import restart_effect_runtime; "
-                        "restart_effect_runtime(wait_for_exit=True)"])
+                retired[name] = json.loads(invoke([python, "-I", "-c", RETIRE_RUNTIMES, str(temp)]).stdout)
+                emit({"stage": "runtime_shutdown", "name": name, "retired": retired[name]})
 
     payload = {"ok": True, "source": layout["source"], "tree": layout["tree"], "windows_admin_context": "not_qualified",
                "platform": platform.platform(), "system": sys.platform, "machine": platform.machine(),
                "python": platform.python_version(), "node": subprocess.check_output(["node", "--version"], text=True).strip(),
-               "wheel_sha256": hashes, "results": results, "replacement": layout.get("replacement")}
+               "wheel_sha256": hashes, "results": results, "replacement": layout.get("replacement"),
+               "isolated_fixture_cleanup": {"removed": not root.exists(), "retired": retired}}
     receipt.parent.mkdir(parents=True, exist_ok=True)
     receipt.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
