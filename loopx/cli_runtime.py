@@ -103,12 +103,41 @@ _CORE_UPDATE_COMMANDS = frozenset({"update", "upgrade"})
 _CORE_BACKUP_COMMANDS = frozenset({"backup-state", "configuration-backup"})
 
 
+# Above this many choices an invalid-choice error names the closest match
+# instead of repeating every choice; the full set stays in --help.
+_INLINE_CHOICE_LIMIT = 12
+# A usage line longer than this (24 of 470 parsers; `todo` and `quota` exceed
+# 4 KB) is replaced in error output by a pointer to the command's --help.
+_ERROR_USAGE_LIMIT = 1000
+
+
 class LoopXArgumentParser(argparse.ArgumentParser):
 	"""Require complete option names across the automation-facing CLI."""
 
 	def __init__(self, *args, **kwargs) -> None:
 		kwargs.setdefault("allow_abbrev", False)
 		super().__init__(*args, **kwargs)
+
+	def error(self, message: str) -> None:
+		usage = self.format_usage()
+		if len(usage) > _ERROR_USAGE_LIMIT:
+			usage = f"usage: {self.prog} [options]  (see '{self.prog} --help')\n"
+		self.exit(2, f"{usage}{self.prog}: error: {message}\n")
+
+	def _check_value(self, action: argparse.Action, value: Any) -> None:
+		choices = action.choices
+		if choices is None or value in choices:
+			return
+		import difflib
+
+		names = [str(choice) for choice in choices]
+		close = difflib.get_close_matches(str(value), names, n=3)
+		if len(names) > _INLINE_CHOICE_LIMIT:
+			detail = f"{len(names)} choices; see '{self.prog} --help'"
+		else:
+			detail = f"choose from {', '.join(map(repr, names))}"
+		suggestion = f"; did you mean {' or '.join(map(repr, close))}?" if close else ""
+		raise argparse.ArgumentError(action, f"invalid choice: {value!r} ({detail}){suggestion}")
 
 
 class _SelectedParseRejected(Exception):
@@ -199,7 +228,9 @@ def build_cli_parser(
 		"--cli-bin", dest="control_cli_bin", type=validate_cli_bin,
 		help="Preserve this executable name/path in generated control commands; does not execute it or change permissions.",
 	)
-	return parser, parser.add_subparsers(dest="command", required=True)
+	# The command list belongs to `loopx --help`; spelling every command into
+	# each usage line made one mistyped word print several kilobytes.
+	return parser, parser.add_subparsers(dest="command", required=True, metavar="<command>")
 
 
 def user_supplied_registry(argv: list[str] | None) -> bool:

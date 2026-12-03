@@ -171,6 +171,31 @@ updated_at: 2026-08-28T00:00:00+00:00
     return registry, runtime_root
 
 
+@pytest.mark.parametrize("module", ["loopx.entrypoint", "loopx.cli"])
+@pytest.mark.parametrize(
+    ("argv", "suggestion"),
+    [
+        (["stauts"], "did you mean 'status'?"),
+        (["todo", "lst", "--goal-id", "example-goal"], "did you mean 'list'?"),
+        (["quota", "--goal-id", "example-goal", "--include-detail", "vison"], "did you mean 'vision'?"),
+    ],
+)
+def test_mistyped_choice_names_the_closest_match_without_listing_every_command(
+    tmp_path: Path, module: str, argv: list[str], suggestion: str,
+) -> None:
+    registry, runtime = write_command_fixture(tmp_path)
+    result = run_cli_main(module, [
+        "--registry", str(registry), "--runtime-root", str(runtime), *argv,
+    ], environment={"LOOPX_USAGE_PING": "0"})
+    assert result.returncode == 2, result.stderr
+    assert not result.stdout
+    assert "invalid choice" in result.stderr and suggestion in result.stderr
+    # Neither the top-level command list nor a multi-kilobyte option list
+    # is repeated for one mistyped word.
+    assert "bootstrap-command-pack" not in result.stderr
+    assert len(result.stderr) < 1000, result.stderr
+
+
 # ---------------------------------------------------------------------------
 # Packaging, broken-shim fallback & native scheduler entrypoint guards
 # ---------------------------------------------------------------------------
