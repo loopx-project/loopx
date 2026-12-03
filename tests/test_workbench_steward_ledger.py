@@ -288,7 +288,7 @@ def test_steward_local_session_tools_and_instructions_follow_core_session_scope(
     adapter objective, and dynamic tool registration identically, while the
     read-side ManagerInspection boundary still enforces independent denial.
     """
-    from loopx.capabilities.manager_context.inspection import CONTEXT_TOOL_NAME
+    from loopx.capabilities.manager_context.inspection import CONTEXT_TOOL_NAME, STEWARD_WORKBENCH_TOOLS
     from loopx.capabilities.native_chat.codex_adapter import (
         CodexAppServerAdapter,
         native_runtime_context,
@@ -363,7 +363,7 @@ def test_steward_local_session_tools_and_instructions_follow_core_session_scope(
         assert is_private_global_manager_scope(private_scope) is True
         private_start = starts[-1]
         private_tool_names = [t["name"] for t in (private_start["dynamic_tools"] or [])]
-        assert private_tool_names == [TOOL_NAME, *local_tool_names]
+        assert private_tool_names == [TOOL_NAME, *[t["name"] for t in STEWARD_WORKBENCH_TOOLS]]
         private_agents_md = (Path(private_start["work_dir"]) / "AGENTS.md").read_text(
             encoding="utf-8"
         )

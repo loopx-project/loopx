@@ -2917,9 +2917,17 @@ export class ThreadManager {
     return next;
   }
 
+  private assertExpectedLastTurn(threadId: string, expectedLastTurnId: string | null | undefined): void {
+    if (expectedLastTurnId === undefined) return;
+    const actualLastTurnId = this.store.listTurns(threadId).at(-1)?.turnId ?? null;
+    if (actualLastTurnId !== expectedLastTurnId) {
+      throw new HttpError(409, 'user_intervened');
+    }
+  }
+
   private async startTurnReady(
     threadId: string,
-    input: { [routerSignalKeys]?: string[]; voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean },
+    input: { [routerSignalKeys]?: string[]; voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; expectedLastTurnId?: string | null },
     delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void },
     fromQueue = false,
     reservedTurnId?: string,
@@ -2943,6 +2951,7 @@ export class ThreadManager {
     if (storedVideos.length && /^\/\S+/.test(rawText)) throw new HttpError(400, '视频和文件请随普通消息发送，不能附在斜杠命令后');
     if (!rawText && !reference.references.length && rawImages.length === 0 && !storedVideos.length) throw new HttpError(400, 'text is empty');
     personalControl?.authorize?.();
+    this.assertExpectedLastTurn(threadId, input.expectedLastTurnId);
     if (thread.archivedAt && !this.backgroundThreads.has(threadId)) throw new HttpError(409, 'this thread is archived; restore it first');
     if (this.running.has(threadId) || this.autoHandover.held(threadId) && !input.handover && !input.autoContinuation || !fromQueue && this.queues.get(threadId)?.some(q => !q.error)) {
       const goalAction = originalText === '/goal' ? 'show' : originalText === '/goal pause' ? 'pause' : originalText === '/goal clear' ? 'clear' : null;
@@ -3073,6 +3082,7 @@ export class ThreadManager {
         delivery?.claim();
         this.references.grant(threadId, reference.references);
         personalControl?.authorize?.();
+        this.assertExpectedLastTurn(threadId, input.expectedLastTurnId);
         beforeStart?.(turnId);
         context?.commit();
         // New work reopens a thread the person had marked done.

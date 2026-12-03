@@ -299,6 +299,7 @@ STEWARD_TASK_LIST_TOOL: dict[str, Any] = {
                     "completed",
                     "failed",
                     "cancelled",
+                    "user_intervened",
                 ],
             },
             "plan_id": {"type": "string", "minLength": 1},
