@@ -145,7 +145,7 @@ CASES.extend([
          remove_native_update_maintenance),),
          "tests/control_plane/test_shadow_native_todo_update_e2e.py::test_native_update_holds_before_primary_for_management[native-bootstrapping-cli]"),
     Case("archive_oldest_selection", ((COORDINATION + "todo_archive_selection.ts", replacement(
-        "movable.slice(0, moveCount)", "movable.slice(-moveCount)")),),
+        "movable.slice(0,", "movable.toReversed().slice(0,")),),
          "tests/control_plane_ts/todo_archive_selection.test.ts",
          "archive selection preserves imported order"),
     Case("remove_refresh_source_recheck", (("loopx/state_refresh.py", replacement(
