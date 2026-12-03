@@ -13,6 +13,7 @@ DSH_RUNTIME_UNAVAILABLE = "dsh_runtime_unavailable"
 REMEDY_CONFIGURE_DSH_RUNTIME = "configure_dsh_runtime"
 DSH_OUTPUT_TOKEN_BUDGET_SCHEMA_VERSION = "dsh_output_token_budget_v0"
 DEFAULT_DSH_OUTPUT_TOKEN_LIMIT = 16_384
+MAX_DSH_OPERATION_OUTPUT_TOKENS = 32_768
 OUTPUT_TOKEN_LIMIT_SCOPE = "per_model_request"
 INVALID_OUTPUT_TOKEN_LIMIT = "invalid_output_token_limit"
 
@@ -30,10 +31,17 @@ def dsh_runtime_importable(
         return False
 
 
-def dsh_output_token_budget(max_tokens: int | None = None) -> dict[str, Any]:
+def valid_dsh_operation_token_limit(limit: int) -> bool:
+    return type(limit) is int and 1 <= limit <= MAX_DSH_OPERATION_OUTPUT_TOKENS
+
+
+def dsh_output_token_budget(max_tokens: int | None = None, *, operation: bool = False) -> dict[str, Any]:
     """Resolve the per-request limit shared by execution and its readback."""
     limit = DEFAULT_DSH_OUTPUT_TOKEN_LIMIT if max_tokens is None else max_tokens
-    valid = isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+    if operation:
+        valid = valid_dsh_operation_token_limit(limit)
+    else:
+        valid = isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
     return {
         "schema_version": DSH_OUTPUT_TOKEN_BUDGET_SCHEMA_VERSION,
         "scope": OUTPUT_TOKEN_LIMIT_SCOPE,

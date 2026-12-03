@@ -116,6 +116,23 @@ def test_trusted_dsh_binding_refuses_an_explicit_invalid_token_limit(token_args)
     assert binding["output_token_budget"]["source"] == "explicit_argument"
 
 
+@pytest.mark.parametrize(("limit", "ordinary", "operation"), [
+    (0, False, False), (1, True, True), (32768, True, True), (32769, True, False),
+])
+def test_delegated_token_limit_matches_selected_transport(limit, ordinary, operation):
+    argv = ["--host=dsh", "--dsh-model=test-model", "--dsh-reasoning-effort=high",
+            f"--dsh-max-tokens={limit}"]
+    options = {"environ": {"DEEPSEEK_API_KEY": "fixture-key"}, "module_probe": _RUNTIME}
+    plain = managed_executor_binding_from_host_args(argv, **options)
+    native = managed_executor_binding_from_host_args(
+        [*argv, "--dsh-operation-module=/fixture/native.js"], **options,
+    )
+    assert plain["available"] is ordinary
+    assert native["available"] is operation
+    if not operation:
+        assert native["unavailable_reason"] == "invalid_output_token_limit"
+
+
 def test_trusted_codex_binding_projects_its_independent_agent_profile():
     binding = managed_executor_binding_from_host_args(
         [

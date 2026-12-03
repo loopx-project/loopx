@@ -234,7 +234,9 @@ def managed_executor_binding(
             reasoning_effort=reasoning_effort,
         )
         profile_reason = managed_profile_unavailable_reason(profile)
-        output_token_budget = dsh_output_token_budget(max_tokens)
+        output_token_budget = dsh_output_token_budget(
+            max_tokens, operation=bool(dsh_operation_module_configured or dsh_operation_module_path),
+        )
         if not runtime_available:
             unavailable_reason: str | None = DSH_RUNTIME_UNAVAILABLE
         elif not operator_credential_bound:
