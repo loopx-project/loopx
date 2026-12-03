@@ -18,8 +18,9 @@ from loopx.todos import add_goal_todo
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("write_after_read", [False, True], ids=["read-only", "write"])
 def test_migrated_native_goal_can_read_and_advance_without_losing_rollback_safety(
-    tmp_path: Path, monkeypatch, provider: str,
+    tmp_path: Path, monkeypatch, provider: str, write_after_read: bool,
 ) -> None:
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     original, source, _state = promoted_create_fixture(tmp_path, provider=provider)
@@ -61,11 +62,34 @@ def test_migrated_native_goal_can_read_and_advance_without_losing_rollback_safet
         assert [row["todo_id"] for row in after["todos"]] == [row["todo_id"] for row in before["todos"]]
         receipt_path = Path(receipt["backup_dir"]) / RECEIPT_NAME
         assert rollback_local_state_migration(receipt_path)["status"] == "rollback_ready"
-        assert add("after-migration")["ok"] is True
-        current = read(target)
-        assert len(current["todos"]) == 2
-        with pytest.raises(ValueError, match="migrated state changed"):
-            rollback_local_state_migration(receipt_path)
-        assert read(target)["provider_revision"] == current["provider_revision"]
+        if write_after_read:
+            assert add("after-migration")["ok"] is True
+            current = read(target)
+            assert len(current["todos"]) == 2
+            assert restart_effect_runtime()["status"] == "stopped"
+            receipt_bytes = receipt_path.read_bytes()
+            with pytest.raises(ValueError, match="migrated state changed"):
+                rollback_local_state_migration(receipt_path, execute=True)
+            assert receipt_path.read_bytes() == receipt_bytes
+            assert not source.exists() and target.is_dir()
+            assert read(target)["provider_revision"] == current["provider_revision"]
+        else:
+            assert restart_effect_runtime()["status"] == "stopped"
+            if provider == "sqlite":
+                database, = (target / "authority" / "sqlite-v0").glob("authority-*.sqlite")
+                wal_index = database.with_name(database.name + "-shm")
+                wal_index.unlink(missing_ok=True)
+                if sys.platform != "win32":
+                    wal_index.symlink_to(registry)
+                    with pytest.raises(ValueError, match="WAL index must be a regular file"):
+                        rollback_local_state_migration(receipt_path, execute=True)
+                    assert not source.exists() and target.is_dir()
+                    wal_index.unlink()
+            assert rollback_local_state_migration(receipt_path, execute=True)["status"] == "rolled_back"
+            assert source.is_dir() and not target.exists()
+            restored = read(source)
+            assert restored["provider_revision"] == before["provider_revision"]
+            assert [row["todo_id"] for row in restored["todos"]] == [row["todo_id"] for row in before["todos"]]
+            assert rollback_local_state_migration(receipt_path)["status"] == "rolled_back"
     finally:
         restart_effect_runtime()

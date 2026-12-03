@@ -18,6 +18,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from ..content_digest import BARE_SHA256_PATTERN
 from ..projects.registry_codec import load_registry, project_registry_transaction
 from ...paths import (
     DEFAULT_PROJECT_GOALS,
@@ -125,7 +126,7 @@ def _write_project_registry(path: Path, payload: dict[str, Any]) -> None:
         transaction.commit(payload)
 
 
-def _digest(path: Path) -> str:
+def _digest(path: Path, *, wal_indexes: tuple[Path, dict[str, Path | None]] | None = None) -> str:
     """Hash source bytes without traversing redirected files or directories."""
 
     address = windows_extended_path(path)
@@ -139,12 +140,51 @@ def _digest(path: Path) -> str:
                 digest.update(chunk)
     elif address.is_dir():
         digest.update(b"dir\0")
-        for child in sorted(address.iterdir(), key=lambda item: item.name):
-            digest.update(child.name.encode("utf-8") + b"\0")
-            digest.update(_digest(path / child.name).encode("ascii"))
+        children = {child.name: path / child.name for child in address.iterdir()}
+        if wal_indexes is not None and path == wal_indexes[0]:
+            for name, saved in wal_indexes[1].items():
+                current = children.pop(name, None)
+                if current is not None:
+                    current_address = windows_extended_path(current)
+                    if (_is_redirected_path(current) or _is_redirected_path(current_address)
+                            or not current_address.is_file()):
+                        raise ValueError(f"SQLite WAL index must be a regular file: {current}")
+                if saved is not None:
+                    children[name] = saved
+        for name, child in sorted(children.items()):
+            digest.update(name.encode("utf-8") + b"\0")
+            digest.update(_digest(child, wal_indexes=wal_indexes).encode("ascii"))
     else:
         raise FileNotFoundError(path)
     return digest.hexdigest()
+
+
+def _sqlite_wal_index_snapshot(snapshot: Path, active: Path) -> tuple[Path, dict[str, Path | None]] | None:
+    """Represent each verified authority database's transient index as it was in the backup."""
+    relative = Path("authority") / "sqlite-v0"
+    directory = snapshot / relative
+    address = windows_extended_path(directory)
+    if not address.is_dir():
+        return None
+    _require_unlinked_directory_chain(directory, label="SQLite backup")
+    indexes: dict[str, Path | None] = {}
+    for database in address.glob("authority-*.sqlite"):
+        if not BARE_SHA256_PATTERN.fullmatch(database.stem.removeprefix("authority-")):
+            continue
+        if _is_redirected_path(database) or not database.is_file():
+            continue
+        with database.open("rb") as stream:
+            if stream.read(16) != b"SQLite format 3\0":
+                continue
+        name = database.name + "-shm"
+        index = directory / name
+        index_address = windows_extended_path(index)
+        if _is_redirected_path(index) or _is_redirected_path(index_address):
+            raise ValueError(f"SQLite backup WAL index is redirected: {index}")
+        if index_address.exists() and not index_address.is_file():
+            continue
+        indexes[name] = index if index_address.is_file() else None
+    return (active / relative, indexes) if indexes else None
 
 
 def _declared_state_file(project: Path, goal: dict[str, Any]) -> Path:
@@ -586,14 +626,16 @@ def _read_recovery_receipt(receipt_path: Path) -> dict[str, Any]:
     return receipt
 
 
-def _require_unchanged_runtime(receipt: dict[str, Any], active: Path) -> None:
+def _require_unchanged_runtime(
+    receipt: dict[str, Any], active: Path, wal_indexes: tuple[Path, dict[str, Path | None]] | None,
+) -> None:
     before = Path(receipt["backup_dir"]) / "snapshot" / "0"
     if {child.name for child in windows_extended_path(before).iterdir()} != {child.name for child in active.iterdir()}:
         raise ValueError(f"migrated state changed; automatic rollback is unsafe: {active}")
     for child in windows_extended_path(before).iterdir():
         current = active / child.name
         if child.name != GLOBAL_REGISTRY_FILENAME:
-            if _digest(current) != _digest(child):
+            if _digest(current, wal_indexes=wal_indexes) != _digest(child):
                 raise ValueError(f"migrated state changed; automatic rollback is unsafe: {current}")
             continue
         updated = _rewrite_registry(
@@ -623,6 +665,7 @@ def _recovery_entry_route(receipt: dict[str, Any], index: int) -> Path:
     snapshot = Path(receipt["backup_dir"]) / "snapshot" / str(index)
     if _digest(snapshot) != entry["digest"]:
         raise ValueError(f"migration backup changed: {snapshot}")
+    wal_indexes = None
     if entry["kind"] == "registry":
         _require_project_registry_path(old)
         current_digest = _digest(old)
@@ -636,15 +679,19 @@ def _recovery_entry_route(receipt: dict[str, Any], index: int) -> Path:
             raise FileExistsError(f"legacy path has reappeared: {old}")
         active = old if old.exists() else new
         if entry["kind"] == "runtime":
-            _require_unchanged_runtime(receipt, active)
+            # A read can change the WAL index. Substitute the verified backup's
+            # index bytes in the comparison so the original receipt still binds
+            # the database, WAL, and every other file.
+            wal_indexes = _sqlite_wal_index_snapshot(snapshot, active)
+            _require_unchanged_runtime(receipt, active, wal_indexes)
         elif entry["kind"] == "goal":
             if _digest(active) != entry["digest"]:
                 raise ValueError(f"migrated state changed; automatic rollback is unsafe: {active}")
         else:
             raise ValueError("migration receipt contains an unsupported entry kind")
-    if receipt["status"] == "migrated" and _digest(active) != entry["after_digest"]:
+    if receipt["status"] == "migrated" and _digest(active, wal_indexes=wal_indexes) != entry["after_digest"]:
         raise ValueError(f"migrated state changed; automatic rollback is unsafe: {active}")
-    if receipt["status"] == "rolled_back" and (active != old or _digest(old) != entry["digest"]):
+    if receipt["status"] == "rolled_back" and (active != old or _digest(old, wal_indexes=wal_indexes) != entry["digest"]):
         raise ValueError(f"restored state changed; automatic rollback is unsafe: {old}")
     return active
 

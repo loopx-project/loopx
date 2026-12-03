@@ -211,6 +211,7 @@ CONSUMER_MODULES = (
     "loopx.control_plane.goals.goal_amendment_proposal",
     "loopx.control_plane.projects.registry_codec",
     "loopx.control_plane.scheduler.monitor_batch_receipts",
+    "loopx.control_plane.runtime.local_state_migration",
     "loopx.control_plane.status.goal_source",
     "loopx.control_plane.testing.cli_output_semantics",
     "loopx.control_plane.testing.release_commit_qualification",
