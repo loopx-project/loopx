@@ -66,6 +66,8 @@ The Goal lifetime fence covers authorization and receipt commit. The SQLite page
 
 For a request with multiple result updates, reuse the observed history within one result page. Check each update against the same identity, revision and predecessor rules before delivering it. Read the history again on a later page or retry, including previously consumed predecessors when validating a pending update. A pending update with a damaged chain requires recovery before the page can be delivered.
 
+If recovery leaves a later File consumption receipt next to an older SQLite copy of the same result, replay can restore the terminal receipt. Require the original result, Turn, read token and disposition through the ordinary acknowledgement operation. Commit the verified receipt and clear the pending index in SQLite before returning replay success.
+
 ### Order of multi-Agent work
 
 First qualify the complete local handoff with two Agents and an installed Host. The product cycle is dependency check, adoption or explicit refusal, lease-backed work, return to the original requester and independent acceptance. Recover from a lost response, worker restart and a superseded lease without resending the request, executing work twice or binding the result to a sibling Turn. Once the transport is recoverable, qualify automatic wake and readback on the existing conversation surfaces.

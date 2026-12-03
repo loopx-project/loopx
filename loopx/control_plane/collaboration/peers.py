@@ -437,7 +437,8 @@ def _record_return_disposition_locked(
 ) -> bool:
     """Record the disposition under the caller's request lock and report replay."""
     consumed_path = folder / (result_key + ".consumed.json")
-    consumed = peer_mailbox.consumption(consumed_path)
+    indexed_consumption = peer_mailbox.consumption(consumed_path)
+    consumed = indexed_consumption
     if consumed_path.exists():
         projected = _read(consumed_path)
         if consumed is not None and projected != consumed:
@@ -446,7 +447,13 @@ def _record_return_disposition_locked(
     if consumed is not None:
         if any(consumed.get(key) != value for key, value in acknowledgement.items()):
             raise ValueError("peer consumption receipt scope mismatch")
-        if not consumed_path.exists():
+        if indexed_consumption is None and peer_mailbox.result(folder / (result_key + ".json")) is not None:
+            # A restored database can be older than the retained File receipt.
+            consumed_at = consumed.get("consumed_at")
+            if consumed["disposition"] == "deferred" or not isinstance(consumed_at, str) or not consumed_at:
+                raise ValueError("invalid retained terminal peer consumption receipt")
+            peer_mailbox.consume(consumed_path, consumed, observed_delivery=delivery)
+        elif not consumed_path.exists():
             _write(consumed_path, consumed)
         return True
 

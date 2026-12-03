@@ -507,6 +507,26 @@ def test_bound_peer_return_pages_keep_deferred_results_for_the_next_turn(tmp_pat
             accepted = await session.call_tool("consume_peer_result", {**disposition, "read_token": read_token})
             assert not accepted.isError and json.loads(accepted.content[0].text)["status"] == "consumed"
 
+            # Keep the terminal File view while restoring SQLite to the prior read receipt.
+            consumed_path = delivery.with_name(later_key + ".consumed.json")
+            consumed_bytes = consumed_path.read_bytes()
+            select = "SELECT consumed FROM results WHERE request_id=? AND result_key=?"
+            with closing(sqlite3.connect(database)) as db, db:
+                original_receipt, = db.execute(select, (later_id, later_key)).fetchone()
+                assert json.loads(original_receipt) == json.loads(consumed_bytes)
+                db.execute("UPDATE results SET consumed=NULL WHERE request_id=? AND result_key=?",
+                           (later_id, later_key))
+            conflict = await session.call_tool("consume_peer_result", {**disposition, "disposition": "rejected",
+                                                                      "read_token": read_token})
+            assert conflict.isError
+            with closing(sqlite3.connect(database)) as db:
+                assert db.execute(select, (later_id, later_key)).fetchone() == (None,)
+            replay = await session.call_tool("consume_peer_result", {**disposition, "read_token": read_token})
+            assert not replay.isError and json.loads(replay.content[0].text)["replay"] is True
+            with closing(sqlite3.connect(database)) as db:
+                assert db.execute(select, (later_id, later_key)).fetchone() == (original_receipt,)
+            assert consumed_path.read_bytes() == consumed_bytes
+
         async with stdio_client(launch(first_turn)) as (read, write), ClientSession(read, write) as session:
             await session.initialize()
             assert await page(session) == first
