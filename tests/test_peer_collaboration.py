@@ -1345,8 +1345,40 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     assert (owner / DATABASE).is_file()
     assert [item["text"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == ["Updated result"]
     route = legacy / "roundtrips" / (rid + ".json")
+    copied = owner.with_name("sqlite-copy")
+    assert convert(owner, copied, "sqlite") == (0, 0)
+    assert (copied / DATABASE).read_bytes() == (owner / DATABASE).read_bytes()
+    assert (copied / route.relative_to(legacy)).read_bytes() == route.read_bytes()
     route.write_text("{}")
     blocked = owner.with_name("blocked")
     with pytest.raises(ValueError, match="return route"):
         convert(legacy, blocked, "sqlite")
     assert not blocked.exists() and route.read_text() == "{}"
+
+
+def test_cold_sqlite_import_rejects_stranded_peer_return_route(scenario):
+    from loopx.control_plane.collaboration.inbox import acknowledge
+    from loopx.control_plane.collaboration.peers import return_result
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "keep-result", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Verify the original artifact")
+    return_result(root, "delivery", "reviewer", rid, "Preserve this finding", registry=registry)
+    request(root, registry, "delivery", "builder", "reviewer", "independent-request", brief)
+
+    source, output = root / "cold-file", root / "converted"
+    assert convert(_root(root), source, "file") == (2, 1)
+    route = source / "roundtrips" / (rid + ".json")
+    source_id = json.loads(route.read_text())["source_id"]
+    next((source / "peer-operations").glob(f"*/{source_id.removeprefix('peer:')}.json")).unlink()
+    next((source / "entries").glob(f"*/{rid}.json")).unlink()
+    reply = source / "replies" / rid / "conclusion.json"
+    before = {path: path.read_bytes() for path in source.rglob("*.json")}
+
+    with pytest.raises(ValueError, match="peer return route has no matching sender operation"):
+        convert(source, output, "sqlite")
+
+    assert not output.exists()
+    assert {path: path.read_bytes() for path in source.rglob("*.json")} == before
+    assert route in before and reply in before

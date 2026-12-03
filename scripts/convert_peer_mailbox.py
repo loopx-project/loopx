@@ -54,6 +54,7 @@ def _import(owner: Path) -> tuple[int, int]:
     from loopx.control_plane.collaboration.inbox import result_identity_matches, result_paths
 
     count = results = 0
+    verified_routes: set[str] = set()
     for path in sorted((owner / "peer-operations").glob("*/*.json")):
         if not BARE_SHA256_PATTERN.fullmatch(path.stem):
             raise ValueError("invalid peer operation filename")
@@ -102,9 +103,20 @@ def _import(owner: Path) -> tuple[int, int]:
             result_path.unlink()
         if peer_mailbox.operation(path) != row or peer_mailbox.receiver_entry(entry_path) != entry:
             raise ValueError("peer request import readback failed")
+        verified_routes.add(route_path.name)
         path.unlink()
         count += 1
         results += len(publications)
+    for route_path in (owner / "roundtrips").glob("*.json"):
+        if route_path.name in verified_routes:
+            continue
+        try:
+            route = _record(route_path)
+        except ValueError:
+            # Records with no identifiable local peer kind stay with their existing owners.
+            continue
+        if route.get("kind") == "peer" and peer_mailbox.return_route(route_path) != route:
+            raise ValueError("peer return route has no matching sender operation")
     for entry_path in (owner / "entries").glob("*/*.json"):
         entry = _record(entry_path)
         if entry.get("source_kind") == "peer" and "recipient" not in entry and peer_mailbox.receiver_entry(entry_path) is None:
