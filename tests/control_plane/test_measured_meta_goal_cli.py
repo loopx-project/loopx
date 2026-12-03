@@ -184,6 +184,10 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     cue = view["capabilities"]["explore"]["work_yardstick_reversal"]
     assert entry["question_ref"] == question != entry["decision_ref"]
     assert cue["acceptance_ref"] == question and cue["method_id"] == "method:replay"
+
+    original = packet["autonomous_replan_obligation"]["replan_context"]["explore_basis"]["work_yardsticks"]
+    [source] = [row for row in original if row["source_finding_id"] == previous]
+    assert cue["node_id"] == source["node_id"] and cue["node_id"] in page
     assert criterion in page and "proxy_order_reversed" in page
     save("confirm", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
     verified("second-over-budget", question, [102, 125, 104], expected_reversal=True, previous_result=("over-budget", 114))

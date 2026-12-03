@@ -225,3 +225,41 @@ def test_explicit_null_text_override_preserves_raw_text_even_with_strip_requeste
     assert compact_todo_summary_items([row], texts=[None], strip_text=True)[0]["text"] == "  Work  "
     with pytest.raises(ValueError, match="cardinality"):
         compact_todo_summary_items([row], texts=[])
+
+
+def test_project_handoff_context_reuses_request_runtime_revision_across_batches(monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.todos.handoff_note import project_handoff_context, todo_read_source
+
+    fingerprint_calls = 0
+    rpc_methods: list[str] = []
+    real_fingerprint = effect_runtime._runtime_fingerprint
+    real_request = effect_runtime.effect_runtime_request
+
+    def spy_fingerprint():
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return real_fingerprint()
+
+    def spy_request(method, params, **kwargs):
+        rpc_methods.append(method)
+        return real_request(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "MAX_REQUEST_BYTES", 4300)
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+
+    sources = [
+        todo_read_source({"todo_id": f"todo_batch_{index}", "text": "Work " + ("x" * 120), "status": "open"})
+        for index in range(2)
+    ]
+
+    first = project_handoff_context(sources)
+    assert len(first) == 2
+    assert rpc_methods == ["todo.context.page", "todo.context.page"]
+    assert fingerprint_calls == 1
+
+    second = project_handoff_context(sources)
+    assert len(second) == 2
+    assert rpc_methods == ["todo.context.page"] * 4
+    assert fingerprint_calls == 2

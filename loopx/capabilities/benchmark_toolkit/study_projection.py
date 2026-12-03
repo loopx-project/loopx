@@ -35,12 +35,13 @@ from .runtime_observation import (
     BENCHMARK_RUNTIME_OBSERVATION_SCHEMA_VERSION,
     build_benchmark_runtime_observation,
 )
+from .study_effort import aggregate_selected_effort as _effort_aggregate
+from .study_effort import aggregate_terminal_effort
 from .study_upload_validation import (
     validate_case_insight_attachment,
     validate_study_arm_role,
     validate_upload_attachments,
 )
-from .token_capacity import aggregate_context_policy_effort
 
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
@@ -958,30 +959,6 @@ def _metric_aggregate(
     return result
 
 
-def _effort_aggregate(rows: Sequence[PayloadView]) -> Payload:
-    output: Payload = {}
-    for field in (
-        "duration_ms",
-        "agent_steps",
-        "goal_turns",
-        "token_count",
-        "estimated_cost_usd",
-    ):
-        values = [
-            float(val)
-            for row in rows
-            if isinstance(val := _as_map(row.get("effort")).get(field), (int, float))
-            and not isinstance(val, bool)
-        ]
-        output[field] = {
-            "denominator": len(values),
-            "mean": statistics.fmean(values) if values else None,
-            "median": statistics.median(values) if values else None,
-        }
-    output.update(aggregate_context_policy_effort(rows))
-    return output
-
-
 def build_benchmark_study_dashboard(
     manifest: PayloadView,
     records: Iterable[PayloadView],
@@ -1121,6 +1098,9 @@ def build_benchmark_study_dashboard(
             if candidate_arm == arm_id
         ]
         all_arm_rows = [row for row in board_run_rows if row["arm_id"] == arm_id]
+        terminal_rows = [
+            row for row in all_arm_rows if benchmark_run_status_is_terminal(row["status"])
+        ]
         binary: Payload = {}
         for metric_name, metric in metric_by_name.items():
             if not metric["binary"]:
@@ -1156,10 +1136,7 @@ def build_benchmark_study_dashboard(
                 ),
                 "intended_case_count": len(declared_cases),
                 "run_count": len(all_arm_rows),
-                "terminal_run_count": sum(
-                    row["status"] in {"completed", "runner_invalid", "cancelled"}
-                    for row in all_arm_rows
-                ),
+                "terminal_run_count": len(terminal_rows),
                 "selected_score_countable_case_count": len(arm_rows),
                 "coverage_rate": len(arm_rows) / len(declared_cases),
                 "metrics": {
@@ -1168,6 +1145,7 @@ def build_benchmark_study_dashboard(
                 },
                 "binary_outcomes": binary,
                 "effort": _effort_aggregate(arm_rows),
+                "terminal_effort": aggregate_terminal_effort(terminal_rows),
                 "failure_class_counts": _sorted_value_counts(
                     str(fc)
                     for row in arm_rows
