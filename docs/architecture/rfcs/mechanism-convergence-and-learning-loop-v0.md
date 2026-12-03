@@ -879,7 +879,9 @@ keeps the original unknown attempt in both restart directions, holds on a missin
 or changed source, and honors Core Stop. The
 [original-receipt check](../../../tests/control_plane/test_external_worker_replan_cli.py)
 admits successor work only after verifying the exact original settlement and its
-single debit.
+single debit. For a settled Turn, the worker reads its exact identity and verified
+settlement result. The settlement reader supplies original records while recovery
+is pending.
 
 The prepared C1 capture also survives a quiescent File/SQLite provider cutover
 in either direction. On the isolated soft-claim Goal, the linked C4 worker and
