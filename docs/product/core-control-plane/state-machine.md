@@ -41,17 +41,19 @@ settling a Turn and delivering its result have different commit points. A lost
 response or delayed display must not repeat an already committed effect.
 
 For changes crossing these machines, use the
-[composition verification contract](../../architecture/rfcs/composable-state-machines-recovery-verification-v0.md):
-name the causal receipts, safety invariants, conditional progress assumptions,
-fault sequences and affected real entrypoints. Preserve independent user and
-agent channels: a scoped user gate can coexist with runnable unrelated work.
+[Verify Tree and semantic state verification contract](../../architecture/rfcs/composable-state-machines-recovery-verification-v0.md):
+name the user outcome, causal receipts, safety invariants, conditional progress
+assumptions, fault sequences and affected real entrypoints. Preserve independent
+user and agent channels: a scoped user gate can coexist with runnable unrelated
+work.
 
-The proposed [Verify Tree](../../architecture/rfcs/composable-state-machines-recovery-verification-v0.md#verify-tree-for-semantic-transitions)
+The [Verify Tree architecture](../../architecture/rfcs/composable-state-machines-recovery-verification-v0.md#verify-tree-for-semantic-transitions)
 records the user outcome, required behavior, deciding evidence, and replayable
-counterexamples together. Use types for legal representations, model checking
+counterexamples together across task execution, verifier evolution, and
+subtractive refactoring. Use types for legal representations, model checking
 for relevant event orderings, and small proofs for stable pure rules. Affected
 entrypoints qualify the implementation through independent readback. The
-[PR review and context-folding examples](../../architecture/rfcs/composable-state-machines-recovery-verification-v0.md#self-hosting-branches-and-transfer)
+[PR review and context-folding branches](../../architecture/rfcs/composable-state-machines-recovery-verification-v0.md#self-hosting-branches-and-transfer)
 show how usable local evidence can coexist with an unavailable aggregate result.
 
 ### Example: Turn recovery and the next Todo
