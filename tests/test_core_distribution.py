@@ -69,8 +69,15 @@ def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
         f"loopx-capability-issue-fix=={__version__}",
         f"loopx-capability-pull-request-review=={__version__}",
         f"loopx-capability-research=={__version__}",
+        f"loopx-cli-compat=={__version__}",
     ]
     assert not (staged / "loopx").exists()
+
+    compat = _prepare_module().prepare_cli_compat_source(tmp_path / "compat-source")
+    assert (compat / "requires-release.txt").read_text(encoding="utf-8").splitlines() == dependencies[:-1]
+    assert {p.name for p in (compat / "loopx").iterdir()} == {"cli.py", "canary"}
+    for name in ("loopx/cli.py", "loopx/canary/planner.py"):
+        assert (compat / name).read_bytes() == (REPOSITORY / name).read_bytes()
 
 
 def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
