@@ -17,6 +17,20 @@ def _mapping(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
+def project_codex_role_observation(journal: Mapping[str, Any], plan: Mapping[str, Any]) -> dict[str, Any]:
+    if not _mapping(plan.get("host")).get("codex_role_preview"):
+        return {}
+    observation = _mapping(journal.get("codex_role_observation"))
+    roles = list(_mapping(observation.get("sessions")))
+    tokens = observation.get("token_usage")
+    return {"codex_role_preview": {
+        "attempt": observation.get("attempt"),
+        "observed_roles": roles,
+        **({"token_usage": tokens, "unobserved_usage_roles": [role for role in roles if role not in tokens]}
+           if isinstance(tokens, Mapping) else {}),
+    }}
+
+
 def deferred_progress_payload(
     plan: Mapping[str, Any],
     journal: Mapping[str, Any],
@@ -81,6 +95,7 @@ def execution_payload(
         "execution_mode": planned_host.get("execution_mode"),
         "host": journal.get("host"),
         **managed_executor_payload_entry(plan),
+        **project_codex_role_observation(journal, plan),
         # Preview admission is an observation; execution receipts stay unchanged.
         **({"route": {
             "kind": plan["route"]["kind"],

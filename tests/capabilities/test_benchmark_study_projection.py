@@ -843,6 +843,87 @@ def test_dashboard_exposes_denominators_native_metrics_and_existing_comparisons(
     assert dashboard["authority"]["manifest_changes_scores"] is False
 
 
+@pytest.mark.parametrize("unrepresentable_sum", [False, True], ids=["finite", "overflow"])
+def test_dashboard_sums_reported_effort_across_closed_attempts(
+    tmp_path: Path, unrepresentable_sum: bool
+) -> None:
+    manifest_path = tmp_path / "study.json"
+    manifest_path.write_text(json.dumps(_manifest()), encoding="utf-8")
+    store = tmp_path / "uploads.jsonl"
+    baseline = _row(arm_id="goal_plain", arm_role="baseline", feature=9, reward=1)
+    baseline["effort"] = {
+        "duration_ms": 60000, "token_count": 100, "estimated_cost_usd": 0.004,
+    }
+    retry = _treatment_row(
+        arm_id="loopx_plain", feature=9, reward=1, anchor=baseline["run_id"]
+    )
+    retry["attempt"] = 2
+    retry["effort"] = {"duration_ms": 60000, "token_count": 60, "estimated_cost_usd": 0.002}
+
+    failed = {
+        **retry,
+        "run_id": "failed-first-attempt",
+        "attempt": 1,
+        "status": "runner_invalid",
+        "metrics": {},
+        "countability": {
+            "integrity_qualified": False,
+            "official_result_present": False,
+            "score_countable": False,
+        },
+        "effort": {"duration_ms": 30000, "token_count": 90, "estimated_cost_usd": 0.003},
+    }
+    cancelled = {
+        **failed,
+        "case_id": "case-2",
+        "run_id": "cancelled-attempt",
+        "status": "cancelled",
+        "effort": {"duration_ms": 0, "estimated_cost_usd": 0},
+    }
+    running = {
+        **cancelled,
+        "run_id": "in-flight-attempt",
+        "attempt": 2,
+        "status": "running",
+        "effort": {"token_count": 999},
+    }
+    if unrepresentable_sum:
+        # Each attempt fits in a browser Number, while the two amounts do not sum to one.
+        for row in (failed, cancelled):
+            row["effort"].update(token_count=10**308, estimated_cost_usd=1e308)
+    for row in (baseline, failed, retry, cancelled, running):
+        simulate_benchmark_upload(
+            store,
+            _envelope(row, record_kind="experiment_board_row", key=row["run_id"]),
+            execute=True,
+        )
+
+    dashboard = _read_study_dashboard(manifest_path, store)
+    assert dashboard["campaign"]["matched_pair_countable_count"] == 1
+    baseline_arm, treatment_arm = dashboard["arms"]
+    for arm in (baseline_arm, treatment_arm):
+        assert arm["binary_outcomes"]["reward"] == {
+            "success_count": 1, "case_denominator": 1, "success_rate": 1,
+        }
+    assert baseline_arm["effort"]["token_count"]["median"] == 100
+    assert treatment_arm["effort"]["token_count"]["median"] == 60
+    assert baseline_arm["terminal_effort"]["token_count"] == {
+        "measured_run_count": 1, "observed_sum": 100,
+    }
+    assert (treatment_arm["terminal_run_count"], treatment_arm["run_count"]) == (3, 4)
+    assert treatment_arm["terminal_effort"] == {
+        "duration_ms": {"measured_run_count": 3, "observed_sum": 90000},
+        "token_count": {
+            "measured_run_count": 3 if unrepresentable_sum else 2,
+            "observed_sum": None if unrepresentable_sum else 150,
+        },
+        "estimated_cost_usd": {
+            "measured_run_count": 3,
+            "observed_sum": None if unrepresentable_sum else 0.005,
+        },
+    }
+
+
 def test_dashboard_rejects_a_store_manifest_from_another_design() -> None:
     records = [_envelope(_manifest(), record_kind="study_manifest", key="manifest-v1")]
     changed = _manifest()

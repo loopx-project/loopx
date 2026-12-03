@@ -81,6 +81,15 @@ reduces repeated authoring; it does not initialize an empty graph or automatical
 capture an ordinary path delta. The turn-context and settlement hooks project
 `linked_question_attachment_template` alongside the first-capture template.
 
+For a bound measured Todo question, a Yardstick reversal carries the original
+Explore `node_id` when available. Use that ID to record the chosen
+confirmation against the existing question. The original Todo link, test
+scope and independently verified result still govern writeback and acceptance.
+
+已绑定的量化 Todo 问题在显示 Yardstick 排序分歧时，一并交付可用的原 Explore
+`node_id`。用它把实际核验写回原研究节点。写回与验收仍沿用原 Todo 的节点关联、
+测试范围和独立核验证据。
+
 `input_revision` identifies the tested input, rather than a guessed source
 revision. Evidence identifiers stay opaque; keep raw logs local. Neither capture
 nor a successful transport proves model adoption, task completion or causal
