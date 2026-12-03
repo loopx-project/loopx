@@ -556,6 +556,26 @@ function workspaceBindingText(binding: NonNullable<TypedActionProposal["workspac
   return binding.selection === "default" ? t("proposal.workspace.default", { workspace: named }) : named;
 }
 
+function formatMonitorSignalScope(scope: Record<string, unknown>, t: WorkspaceTranslate): string {
+  const parts: string[] = [];
+  if (typeof scope.include_inbox === "boolean") {
+    parts.push(t(scope.include_inbox ? "proposal.signalScope.inboxOn" : "proposal.signalScope.inboxOff"));
+  }
+  if (typeof scope.include_portfolio === "boolean") {
+    parts.push(t(scope.include_portfolio ? "proposal.signalScope.portfolioOn" : "proposal.signalScope.portfolioOff"));
+  }
+  for (const [key, value] of Object.entries(scope)) {
+    if (key === "schema_version" || key === "include_inbox" || key === "include_portfolio" || value === undefined || value === null) continue;
+    const formatted = Array.isArray(value)
+      ? value.join(", ")
+      : typeof value === "object"
+        ? JSON.stringify(value)
+        : String(value);
+    parts.push(`${key}: ${formatted}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : JSON.stringify(scope);
+}
+
 function proposalFields(parameters: Record<string, unknown>, t: WorkspaceTranslate,
   workspaceBinding?: TypedActionProposal["workspace_binding"]) {
   const fieldLabels: Record<string, string> = {
@@ -570,6 +590,7 @@ function proposalFields(parameters: Record<string, unknown>, t: WorkspaceTransla
     operation: t("proposal.field.operation"),
     permission: t("proposal.field.permission"),
     reason: t("proposal.field.reason"),
+    signal_scope: t("proposal.field.signalScope"),
     stop_condition: t("proposal.field.stopCondition"),
     target: t("proposal.field.target"),
     timezone: t("proposal.field.timezone"),
@@ -593,6 +614,8 @@ function proposalFields(parameters: Record<string, unknown>, t: WorkspaceTransla
       : value === "current"
         ? t("proposal.workspace.current")
         : t("proposal.workspace.named", { workspace: String(value ?? "current") })
+      : key === "signal_scope" && typeof value === "object" && value !== null && !Array.isArray(value)
+      ? formatMonitorSignalScope(value as Record<string, unknown>, t)
       : Array.isArray(value) ? value.join(" · ") : typeof value === "object" && value !== null
       ? JSON.stringify(value)
       : String(value ?? "—"),
@@ -688,6 +711,9 @@ function workspaceProposal(proposal: TypedActionProposal, t: WorkspaceTranslate)
     : "";
   const operationFrame = reviewPlan.operationFrame;
   const decision = reviewPlan.decisionFrame?.decision;
+  const retryGate = reviewPlan.retryOriginal && proposal.gate?.kind === "canonical_authority_required"
+    ? [proposal.gate.summary, proposal.gate.next_action].filter(value => typeof value === "string").join(" ")
+    : "";
   const operationTitle = operationFrame?.content.title ?? proposal.summary;
   const localizedSummary = proposal.action_kind === "operation.execute"
     ? operationTitle
@@ -723,13 +749,29 @@ function workspaceProposal(proposal: TypedActionProposal, t: WorkspaceTranslate)
       : proposal.action_kind === "team.plan"
       ? teamPlanFields(proposal.normalized_parameters, t)
       : decision ? []
-      : proposalFields(proposal.normalized_parameters, t, proposal.workspace_binding)
-        .filter(field => !(reviewPlan.creationExecution && ["permission", "title", "heartbeat", "stop_condition", "initial_todos", "goal_id"].includes(field.key)))
-        .filter(field => !reviewPlan.creationProgress?.goalId
-        || proposal.status === "applied"
-        || ["objective", "completion_criteria", "execution_boundary", "permission", "workspace_ref"].includes(field.key)),
+      : [
+        ...proposalFields(proposal.normalized_parameters, t, proposal.workspace_binding)
+          .filter(field => !(reviewPlan.creationExecution && ["permission", "title", "heartbeat", "stop_condition", "initial_todos", "goal_id"].includes(field.key)))
+          .filter(field => !reviewPlan.creationProgress?.goalId
+          || proposal.status === "applied"
+          || ["objective", "completion_criteria", "execution_boundary", "permission", "workspace_ref"].includes(field.key)),
+        ...(reviewPlan.monitorSignalScope ? [
+          {
+            key: "signal_scope_status",
+            label: t("proposal.field.signalScopeDisposition"),
+            value: t(`proposal.signalScopeStatus.${reviewPlan.monitorSignalScope.status}`),
+          },
+          ...(reviewPlan.monitorSignalScope.currentScope ? [{
+            key: "current_signal_scope",
+            label: t("proposal.field.currentSignalScope"),
+            value: formatMonitorSignalScope(reviewPlan.monitorSignalScope.currentScope, t),
+          }] : []),
+        ] : []),
+      ],
     goalId: typeof proposal.normalized_parameters.goal_id === "string" ? proposal.normalized_parameters.goal_id : undefined,
-    impact: reviewPlan.retryOriginal ? t(`actionReview.${reviewPlan.reason}`) : proposal.action_kind === "operation.execute"
+    impact: reviewPlan.retryOriginal ? retryGate || t(`actionReview.${reviewPlan.reason}`)
+      : reviewPlan.reason === "monitor_signal_scope_preserved" ? t("actionReview.monitor_signal_scope_preserved")
+      : proposal.action_kind === "operation.execute"
       ? operationFrame?.kind === "inactive" ? t(`actionReview.${operationFrame.reason}`)
         : operationFrame?.kind === "pending" && operationFrame.executionState
         ? t(operationFrame.executionState === "consumed_outcome_pending"
@@ -774,7 +816,9 @@ function workspaceProposal(proposal: TypedActionProposal, t: WorkspaceTranslate)
       summary: proposal.summary,
     } : undefined,
     workspaceCandidates,
-    primaryLabel: reviewPlan.retryOriginal ? t("drawer.retryOriginal") : proposal.action_kind === "operation.execute"
+    primaryLabel: reviewPlan.retryOriginal ? t("drawer.retryOriginal")
+      : reviewPlan.reason === "monitor_signal_scope_preserved" ? t("proposal.signalScopeStatus.preserved_current")
+      : proposal.action_kind === "operation.execute"
       ? operationFrame?.kind === "inactive" ? t(`actionReview.${operationFrame.reason}`)
         : operationFrame?.kind === "pending" && operationFrame.executionState
         ? t(`proposal.operationState.${operationFrame.executionState}`)
@@ -1829,6 +1873,9 @@ export function PersonalWorkspacePage({
         || compileActionReviewPlan(proposal).retryOriginal === true
         || (proposal.action_kind === "team.plan" && proposal.status === "applied")
         || (proposal.action_kind === "todo.create" && proposal.status === "applied")
+        || ((proposal.action_kind === "monitor.create" || proposal.action_kind === "monitor.update")
+          && proposal.status === "applied"
+          && compileActionReviewPlan(proposal).monitorSignalScope?.status === "preserved_current")
         || goalCreatedManagedSession(proposal) !== undefined
         // Terminal operations replace cached gated cards, including in an
         // already-open drawer. They never authorize local execution.
@@ -2139,6 +2186,7 @@ export function PersonalWorkspacePage({
     if (proposal.reviewPlan && !proposal.reviewPlan.canApply) return proposal;
     if (proposal.actionKind === "team.plan" && proposal.status === "error"
       && !proposal.reviewPlan?.retryOriginal) return proposal;
+    const isTodoCreation = proposal.actionKind === "todo.create" || proposal.actionKind === "monitor.create";
     const matchesTodoTarget = (observed: TypedActionProposal) => proposal.actionKind !== "todo.update" || (
       observed.normalized_parameters.goal_id === proposal.goalId
       && (!proposal.sourceRequest || observed.normalized_parameters.todo_id === proposal.sourceRequest.normalizedParameters.todo_id)
@@ -2196,6 +2244,7 @@ export function PersonalWorkspacePage({
       if (result.proposal.proposal_id !== proposal.previewId
         || result.proposal.action_kind !== proposal.actionKind
         || !matchesTodoTarget(result.proposal)
+        || (isTodoCreation && result.proposal.normalized_parameters.goal_id !== proposal.goalId)
         || (proposal.actionKind === "goal.lifecycle" && (
           result.proposal.normalized_parameters.goal_id !== proposal.goalId
           || lifecycleOperationFor(result.proposal) !== proposal.lifecycleOperation
@@ -2223,7 +2272,7 @@ export function PersonalWorkspacePage({
       setActionFeedback(completedActionFeedback(applied, t));
       // Keep the success receipt visible for reviewed actions. Direct actions
       // surface the same result through the persistent feedback receipt.
-      if (applied.actionKind === "todo.create" || applied.actionKind === "goal.create" || applied.actionKind === "team.plan") {
+      if (isTodoCreation || applied.actionKind === "goal.create" || applied.actionKind === "team.plan") {
         await callbacks.onRefresh?.();
       }
       if (applied.actionKind === "goal.lifecycle" && (applied.lifecycleOperation === "delete" || (applied.lifecycleOperation === "stop" && !options.keepGoalSelected))) {
@@ -2247,17 +2296,23 @@ export function PersonalWorkspacePage({
         const observed = returned.success && returned.data.proposal_id === proposal.previewId
           && returned.data.action_kind === proposal.actionKind && returned.data.normalized_parameters.goal_id === proposal.goalId
           ? workspaceProposal(returned.data, t) : proposal;
+        const retryOriginal = returned.success && returned.data.status === "gated"
+          && observed !== proposal && observed.reviewPlan?.retryOriginal === true
+          && observed.reviewPlan.sourceFingerprint === proposal.reviewPlan?.sourceFingerprint;
+        if (retryOriginal) await actionReadback.acceptProposal(returned.data);
         const gated = {
           ...observed,
-          reviewPlan: proposal.reviewPlan ? { ...proposal.reviewPlan, retryOriginal: undefined, interaction: "gated" as const, reason: "authority_gate" as const, canApply: false as const } : undefined,
-          impact: proposal.reviewPlan?.retryOriginal ? "" : proposal.impact,
-          primaryLabel: proposal.reviewPlan?.retryOriginal ? undefined : proposal.primaryLabel,
+          ...(retryOriginal ? {} : {
+            reviewPlan: proposal.reviewPlan ? { ...proposal.reviewPlan, retryOriginal: undefined, interaction: "gated" as const, reason: "authority_gate" as const, canApply: false as const } : undefined,
+            impact: proposal.reviewPlan?.retryOriginal ? "" : proposal.impact,
+            primaryLabel: proposal.reviewPlan?.retryOriginal ? undefined : proposal.primaryLabel,
+            status: "gated" as const,
+          }),
           gate: {
             kind: String(gate.kind ?? "protected_action"),
             nextAction: typeof gate.next_action === "string" ? gate.next_action : undefined,
             summary: String(gate.summary ?? error.message),
           },
-          status: "gated" as const,
         };
         setProposals((current) => ({ ...current, [proposal.previewId]: gated }));
         // A newly discovered authority gate always deserves review. Preserve
@@ -2277,7 +2332,7 @@ export function PersonalWorkspacePage({
       const returned = error instanceof ChatApiError
         ? typedActionProposalSchema.safeParse(error.payload.proposal) : null;
       let stored = returned?.success ? returned.data : undefined;
-      const scopedReadback = ["team.plan", "goal.create", "todo.update", "todo.create"].includes(proposal.actionKind);
+      const scopedReadback = isTodoCreation || ["team.plan", "goal.create", "todo.update"].includes(proposal.actionKind);
       if (!stored && scopedReadback && !readbackMismatch) {
         const readback = await actionReadback.refetch();
         // Query errors retain cached data; it cannot certify this attempt.
@@ -2295,12 +2350,14 @@ export function PersonalWorkspacePage({
         if (observed.reviewPlan?.creationProgress?.goalId) void callbacks.onRefresh?.();
         setActionFeedback(stored.status === "stale" ? t("feedback.stale")
           : observed.reviewPlan?.interaction === "completed" ? completedActionFeedback(observed, t)
+          : observed.reviewPlan?.retryOriginal ? t(`actionReview.${observed.reviewPlan.reason}`)
+          : isTodoCreation ? t("actionReview.readback_unverified")
           : t("feedback.executionFailed", { error: error instanceof Error ? error.message : String(error) }));
         return reconciled;
       }
       const failed = {
         ...proposal,
-        reviewPlan: proposal.reviewPlan ? { ...proposal.reviewPlan, retryOriginal: undefined, interaction: stale ? "refresh" as const : "repair" as const, reason: readbackMismatch ? "readback_unverified" as const : stale ? "stale_proposal" as const : "apply_failed" as const, canApply: false as const } : undefined,
+        reviewPlan: proposal.reviewPlan ? { ...proposal.reviewPlan, retryOriginal: undefined, interaction: stale ? "refresh" as const : "repair" as const, reason: readbackMismatch || (isTodoCreation && !stale) ? "readback_unverified" as const : stale ? "stale_proposal" as const : "apply_failed" as const, canApply: false as const } : undefined,
         impact: proposal.reviewPlan?.retryOriginal ? "" : proposal.impact,
         primaryLabel: proposal.reviewPlan?.retryOriginal ? undefined : proposal.primaryLabel,
         errorMessage: error instanceof Error ? error.message : String(error),
@@ -2308,7 +2365,7 @@ export function PersonalWorkspacePage({
       };
       setProposals((current) => ({ ...current, [proposal.previewId]: failed }));
       if (options.presentation !== "inline") selectReceipt(failed);
-      setActionFeedback(t("feedback.executionFailed", { error: failed.errorMessage }));
+      setActionFeedback(isTodoCreation && !stale ? t("actionReview.readback_unverified") : t("feedback.executionFailed", { error: failed.errorMessage }));
       return failed;
     }
   }
