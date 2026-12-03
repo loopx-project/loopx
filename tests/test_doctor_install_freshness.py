@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -508,6 +509,23 @@ def test_current_python_console_script_is_recognized(
     monkeypatch.setattr("loopx.doctor.sys.argv", [str(console_script), "doctor"])
 
     assert current_script_invocation_path() == console_script.resolve()
+
+
+@pytest.mark.parametrize("matching_path", [True, False])
+def test_windows_console_script_uses_the_original_executable_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, matching_path: bool,
+) -> None:
+    console_script = tmp_path / "loopx.exe"
+    console_script.touch()
+    other_script = tmp_path / "other" / console_script.name
+    other_script.parent.mkdir()
+    other_script.touch()
+    original = console_script if matching_path else other_script
+    monkeypatch.setattr("loopx.doctor.os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr("loopx.doctor.sys.argv", [str(console_script.with_suffix("")), "doctor"])
+    monkeypatch.setattr("loopx.doctor.sys.orig_argv", ["python.exe", str(original), "doctor"])
+
+    assert current_script_invocation_path() == (console_script.resolve() if matching_path else None)
 
 
 def test_python_distribution_missing_skills_recommends_repair(tmp_path: Path) -> None:
