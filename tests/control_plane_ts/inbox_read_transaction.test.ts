@@ -4,8 +4,10 @@ import test from "node:test";
 import {mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
+import {DatabaseSync} from "node:sqlite";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {readCollaborationInbox} from "../../loopx/control_plane/collaboration/inbox_read.ts";
+import {updatePeerReceiver, withPeerMailbox} from "../../loopx/control_plane/collaboration/inbox_sqlite_reader.ts";
 
 const ref = {goal_id: "research", goal_instance_id: "ginst_" + "a".repeat(32)};
 // Addresses captured from the shipped Python storage codec, including its spaces.
@@ -91,6 +93,37 @@ test("recording an Inbox read cannot recreate a missing SQLite mailbox", async t
     {code: "io_failure", kind: "io_permanent", message: /Peer mailbox database cannot be opened/});
   assert.deepEqual(readdirSync(mailbox), []);
   assert.deepEqual(readdirSync(f.base).sort(), ["entries", "peer-mailbox-v1"]);
+});
+
+test("an inaccessible SQLite journal reports storage recovery for the existing mailbox", async t => {
+  const f = fixture(t), original = f.publish(1);
+  const mailbox = join(f.base, "peer-mailbox-v1");
+  mkdirSync(mailbox);
+  const filename = join(mailbox, "messages.sqlite3");
+  const seed = new DatabaseSync(filename);
+  try {
+    seed.exec("CREATE TABLE requests (request_id TEXT, receiver_scope TEXT, receiver_override TEXT)");
+    seed.prepare("INSERT INTO requests VALUES (?, ?, NULL)").run(original.request_id, targets.exact);
+  } finally { seed.close(); }
+
+  const journal = filename + "-journal";
+  mkdirSync(journal);
+  const entry = join(f.folder, original.request_id + ".json");
+  const updated = {...original, message: "Inspect the revised artifact."};
+  const record = () => withPeerMailbox(f.base, true, async () => updatePeerReceiver(entry, updated));
+  await assert.rejects(record(), {
+    code: "io_failure", kind: "io_permanent", message: /Check disk space and storage access/,
+  });
+  rmSync(journal, {recursive: true});
+
+  const readback = new DatabaseSync(filename, {readOnly: true});
+  try {
+    const stored = () => readback.prepare("SELECT receiver_override FROM requests WHERE request_id=?")
+      .get(original.request_id)?.receiver_override;
+    assert.equal(stored(), null);
+    await record();
+    assert.equal(stored(), JSON.stringify(updated));
+  } finally { readback.close(); }
 });
 
 test("a later damaged entry cannot block the complete current page", async t => {

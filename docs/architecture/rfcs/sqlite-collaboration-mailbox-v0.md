@@ -62,6 +62,8 @@ An adopted request keeps its original receiver and linked Todo after the Todo ch
 
 Inbox opens the existing SQLite database even when recording a read receipt. Peer publication initializes a new mailbox. Restore the original database before retrying an unreadable mailbox.
 
+When the database opens and SQLite fails during Inbox storage operations, the error directs the caller to check space and storage access. An installed Core rehearsal filled a disposable local volume containing only the mailbox database. Publication, result submission, recording two result-read receipts and terminal acknowledgement all failed without changing their durable rows. Freeing space let the same bound MCP session record both receipts. Replaying the original acknowledgement preserved its read token and produced one terminal receipt. Integrity and foreign-key checks passed.
+
 ## Migration and rollback
 
 Replay identical inputs in isolated File and SQLite runtimes. Compare what both agents observe per request, including full text, order, page boundaries, decisions, results and delivery state. Inventory every direct reader and writer, including App, CLI, MCP, pumps and older processes. Quiesce admissions and pumps, drain in-flight calls and install a version fence covering every writer. Defer cutover where an old writer cannot be excluded. Keep a cold backup, import all historical identities and receipts into a staging database, then verify counts, canonical digests, references and continuation from old cursors. Unexplained partial records or conflicts block cutover and retain their originals. Atomically publish the backend selector before reopening admissions. Enable one writer backend at a time.

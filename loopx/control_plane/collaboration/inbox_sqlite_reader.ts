@@ -9,7 +9,15 @@ import {requireJsonObject} from "../runtime_decode.ts";
 import type {JsonObject} from "../effect_program.ts";
 
 const readers = new AsyncLocalStorage<DatabaseSync | null>();
+const SQLITE_IOERR = 10;
+const SQLITE_FULL = 13;
 const SQLITE_CANTOPEN = 14;
+
+function sqliteErrorCode(error: unknown): number | null {
+  if (typeof error !== "object" || error === null) return null;
+  const {code, errcode} = error as {code?: unknown; errcode?: unknown};
+  return code === "ERR_SQLITE_ERROR" && typeof errcode === "number" ? errcode & 0xff : null;
+}
 
 export async function withPeerMailbox<T>(root: string, writable: boolean, read: () => Promise<T>): Promise<T> {
   const folder = join(root, "peer-mailbox-v1");
@@ -25,8 +33,7 @@ export async function withPeerMailbox<T>(root: string, writable: boolean, read: 
   try {
     db = new DatabaseSync(`file:${filename}?mode=${writable ? "rw" : "ro"}`, {readOnly: !writable});
   } catch (error) {
-    const sqlite = error as {code?: string; errcode?: number};
-    if (sqlite?.code === "ERR_SQLITE_ERROR" && ((sqlite.errcode ?? 0) & 0xff) === SQLITE_CANTOPEN) {
+    if (sqliteErrorCode(error) === SQLITE_CANTOPEN) {
       throw new EffectRuntimePermanentIOError(
         "Peer mailbox database cannot be opened. Restore the existing database or its access and retry the same operation.",
         "io_failure",
@@ -38,8 +45,22 @@ export async function withPeerMailbox<T>(root: string, writable: boolean, read: 
     db.exec("PRAGMA busy_timeout=5000");
     if (writable) db.exec("PRAGMA synchronous=FULL");
     return await readers.run(db, read);
-  }
-  finally { db.close(); }
+  } catch (error) {
+    const code = sqliteErrorCode(error);
+    if (code === SQLITE_FULL) {
+      throw new EffectRuntimePermanentIOError(
+        "Peer mailbox storage is full. Free disk space and retry the same Inbox operation.",
+        "io_space_exhausted",
+      );
+    }
+    if (code === SQLITE_CANTOPEN || code === SQLITE_IOERR) {
+      throw new EffectRuntimePermanentIOError(
+        "Peer mailbox storage could not complete this Inbox operation. Check disk space and storage access, then retry.",
+        "io_failure",
+      );
+    }
+    throw error;
+  } finally { db.close(); }
 }
 
 export function peerMessageNames(folder: string, resultsAfter?: string): string[] {
