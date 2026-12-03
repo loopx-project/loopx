@@ -1260,6 +1260,7 @@ def run_codex_cli_host(
                     observed_session.append(candidate)
                 item = event.get("item")
                 if (child_observer is not None and observed_session
+                        and (session_id is None or observed_session == [session_id])
                         and event.get("type") == "item.completed" and isinstance(item, Mapping)):
                     def record_child() -> None:
                         child_observer.observe(item, session_id=observed_session[0], invocation_id=invocation_id)
@@ -1280,7 +1281,9 @@ def run_codex_cli_host(
             assert admission is not None
             admission.require_running(operation="codex_cli_host_continue")
 
-        with capture_codex_input_source(project, lambda: prepared_input, lineage["goal_id"], observed_session):
+        with capture_codex_input_source(
+            project, lambda: prepared_input, lineage["goal_id"], observed_session, resume_session_id=session_id,
+        ):
             observed = _run_codex_exec(
                 command, project=project, input_text=input_text, timeout_seconds=timeout_seconds,
                 on_stdout=events.feed, on_stderr=diagnostics.feed,
