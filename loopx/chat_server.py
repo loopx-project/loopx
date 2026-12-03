@@ -49,9 +49,11 @@ from .chat_runtime import (
     ChatSessionConfigurationRejectedError,
 )
 from .chat_manager import (
-    MANAGER_AGENT_GOAL_ID, MANAGER_AGENT_OBJECTIVE, is_manager_channel,
+    MANAGER_AGENT_GOAL_ID, is_manager_channel,
+    is_private_global_manager_scope, manager_agent_objective,
     manager_capabilities_projection, manager_workspace,
 )
+from .control_plane.collaboration import conversation_scope
 from .chat.session_open import open_chat_session
 from .chat.ssh_source_api import SshSourceRequestMixin
 from .chat_store import TERMINAL_EVENT_BY_TURN_STATE, TERMINAL_EVENT_KINDS, ChatSessionStore
@@ -430,8 +432,20 @@ class ChatRequestHandler(
         if session.get("project_context") is not None:
             return self.server.runtime_controller.project_contexts.session_context(session)
         if is_manager_channel(session.get("channel_id")):
-            return {"project": manager_workspace(self.server.chat_store.root, str(session["channel_id"])),
-                    "objective": MANAGER_AGENT_OBJECTIVE, "title": "LoopX global manager"}
+            channel_id = str(session["channel_id"])
+            raw_steward_ctx = session.get("steward_context")
+            steward_ctx = raw_steward_ctx if isinstance(raw_steward_ctx, dict) else None
+            private_global = is_private_global_manager_scope(conversation_scope(session))
+            return {
+                "project": manager_workspace(
+                    self.server.chat_store.root,
+                    channel_id,
+                    steward_context=steward_ctx,
+                    private_global_scope=private_global,
+                ),
+                "objective": manager_agent_objective(private_global_scope=private_global),
+                "title": "LoopX global manager",
+            }
         registry, goal = self._registry_and_goal(str(session["goal_id"]))
         return _goal_public_context(registry, goal)
 

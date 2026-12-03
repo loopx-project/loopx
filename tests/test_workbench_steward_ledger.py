@@ -264,3 +264,304 @@ def test_invalid_steward_ledger_arguments_return_mechanical_repair_hints(tmp_pat
     assert "query:required" in bad["rejected_arguments"]
     assert "limit:must_be_an_integer_between_1_and_50" in bad["rejected_arguments"]
     assert not records
+
+
+class _FakeCodexAdapter:
+    def __init__(self, thread_id: str) -> None:
+        self.upstream_thread_id = thread_id
+        self.current_model_id = "gpt-6.1-sol"
+        self.session = type("_Session", (), {"_managed_goal_read_default": False})()
+
+    def healthcheck(self) -> bool:
+        return True
+
+    def close_session(self) -> None:
+        return None
+
+
+def test_steward_local_session_tools_and_instructions_follow_core_session_scope(
+    monkeypatch, tmp_path
+):
+    """Paired check across private global, external manager, and single-Goal scopes.
+
+    The Core conversation_scope projection must govern workspace AGENTS.md,
+    adapter objective, and dynamic tool registration identically, while the
+    read-side ManagerInspection boundary still enforces independent denial.
+    """
+    from loopx.capabilities.manager_context.inspection import CONTEXT_TOOL_NAME
+    from loopx.capabilities.native_chat.codex_adapter import (
+        CodexAppServerAdapter,
+        native_runtime_context,
+        start_runtime_adapter,
+    )
+    from loopx.capabilities.native_chat.model_settings import native_adapter_configuration
+    from loopx.chat_manager import (
+        MANAGER_AGENT_GOAL_ID,
+        MANAGER_CHANNEL_ID,
+        is_private_global_manager_scope,
+        manager_channel,
+        manager_conversation_scope,
+        manager_workspace,
+    )
+    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat_store import ChatSessionStore
+    from loopx.control_plane.collaboration import conversation_scope
+
+    runtime_root = tmp_path / "runtime"
+    store = ChatSessionStore(runtime_root)
+    runtime = ChatRuntimeController(store=store, codex_bin="codex")
+    monkeypatch.setattr(
+        runtime,
+        "capabilities",
+        lambda: [
+            {
+                "agent_id": "codex",
+                "available": True,
+                "adapter_kind": "codex_app_server",
+            }
+        ],
+    )
+    starts: list[dict[str, Any]] = []
+
+    def _capture_start(**kwargs: Any) -> _FakeCodexAdapter:
+        starts.append(kwargs)
+        return _FakeCodexAdapter(f"thr-{len(starts)}")
+
+    monkeypatch.setattr(CodexAppServerAdapter, "start", _capture_start)
+
+    local_tool_names = [
+        STEWARD_LEDGER_READ_TOOL_NAME,
+        STEWARD_SESSIONS_FIND_TOOL_NAME,
+        STEWARD_SESSION_READ_TOOL_NAME,
+    ]
+
+    sock_dir = Path("/tmp") / f"wb-steward-scope-{os.getpid()}"
+    sock_dir.mkdir(parents=True, exist_ok=True)
+    fixture_cred = f"wb-scope-fixture-{os.getpid()}"
+    server, socket_path, calls = _start_fake_workbench_socket(sock_dir, fixture_cred)
+    cred_path = tmp_path / "scope-credential.json"
+    cred_path.write_text(
+        json.dumps({"socketPath": str(socket_path), "token": fixture_cred}),
+        encoding="utf-8",
+    )
+    os.chmod(cred_path, 0o600)
+    monkeypatch.setenv(WORKBENCH_STEWARD_CREDENTIAL_ENV, str(cred_path))
+
+    try:
+        # 1. Private global manager channel -> receives all 3 local-session tools,
+        # instructions in both objective and workspace AGENTS.md, and can read the
+        # local session transcript through ManagerInspection.
+        private_session, _ = runtime.open_session(
+            goal_id=MANAGER_AGENT_GOAL_ID,
+            agent_id="codex",
+            work_dir=tmp_path,
+            objective="manager",
+            mode="new",
+            channel_id=MANAGER_CHANNEL_ID,
+        )
+        private_scope = conversation_scope(private_session)
+        assert is_private_global_manager_scope(private_scope) is True
+        private_start = starts[-1]
+        private_tool_names = [t["name"] for t in (private_start["dynamic_tools"] or [])]
+        assert private_tool_names == [TOOL_NAME, *local_tool_names]
+        private_agents_md = (Path(private_start["work_dir"]) / "AGENTS.md").read_text(
+            encoding="utf-8"
+        )
+        for name in local_tool_names:
+            assert name in private_start["objective"]
+            assert name in private_agents_md
+
+        private_inspector, private_records = _make_inspector(
+            tmp_path, owner_scope=True, scope="owner_global"
+        )
+        transcript = private_inspector.read(
+            STEWARD_SESSION_READ_TOOL_NAME,
+            {"kind": "local_session", "id": "ext-cat", "agent": "codex", "mode": "recent_turns"},
+        )
+        assert transcript["ok"] is True
+        assert transcript["imported"] is False
+        assert transcript["chunks"][0]["text"] == "帮我查黑猫 OOM"
+        assert len(calls) == 1
+        assert len(private_records) == 1
+
+        # 2. Normal external manager channel -> only loopx_manager_read, zero
+        # local-session tools or instructions, and read-side denial still holds.
+        external_channel = manager_channel(provider="lark", audience="external-room-1")
+        external_session, _ = runtime.open_session(
+            goal_id=MANAGER_AGENT_GOAL_ID,
+            agent_id="codex",
+            work_dir=tmp_path,
+            objective="manager",
+            mode="new",
+            channel_id=external_channel,
+        )
+        external_scope = conversation_scope(external_session)
+        assert external_scope["kind"] == "external_audience"
+        assert is_private_global_manager_scope(external_scope) is False
+        external_start = starts[-1]
+        external_tool_names = [t["name"] for t in (external_start["dynamic_tools"] or [])]
+        assert external_tool_names == [TOOL_NAME]
+        external_agents_md = (Path(external_start["work_dir"]) / "AGENTS.md").read_text(
+            encoding="utf-8"
+        )
+        for name in local_tool_names:
+            assert name not in external_start["objective"]
+            assert name not in external_agents_md
+
+        # Even a bound-steward external profile running with trusted_owner host
+        # tools stays external_audience and must not receive local-session tools.
+        bound_external_profile = {
+            **runtime.manager_runtime_profile(MANAGER_CHANNEL_ID),
+            "runtime_profile": "trusted_owner",
+            "conversation_scope": {
+                "kind": "external_audience",
+                "goal_ids": [],
+                "private_conversation": False,
+                "bound_steward": True,
+            },
+        }
+        cfg_profile, cfg_obj, cfg_model = native_adapter_configuration(
+            runtime,
+            agent_id="codex",
+            goal_id=MANAGER_AGENT_GOAL_ID,
+            objective="manager",
+            manager_runtime=bound_external_profile,
+            executor_model=None,
+            agent_config=None,
+            execution_mode=False,
+        )
+        start_runtime_adapter(
+            runtime,
+            work_dir=tmp_path,
+            goal_id=MANAGER_AGENT_GOAL_ID,
+            native_context=native_runtime_context(
+                runtime,
+                goal_id=MANAGER_AGENT_GOAL_ID,
+                objective=cfg_obj,
+                manager_profile=cfg_profile,
+                project_coordination=False,
+                execution_mode=False,
+            ),
+            manager_profile=cfg_profile,
+            model_config=cfg_model,
+            history=None,
+            resume_thread_id=None,
+            execution_mode=False,
+            project_context=None,
+            project_coordination=False,
+            loopx_tools=False,
+            codex_home_override=None,
+            read_only_review=False,
+            metadata_review_context=None,
+            answer_review_context=None,
+        )
+        bound_start = starts[-1]
+        assert [t["name"] for t in (bound_start["dynamic_tools"] or [])] == [TOOL_NAME]
+        for name in local_tool_names:
+            assert name not in bound_start["objective"]
+
+        external_inspector, external_records = _make_inspector(
+            tmp_path, owner_scope=False, scope="external_goal_scope"
+        )
+        for tool_name, args in [
+            (STEWARD_LEDGER_READ_TOOL_NAME, {}),
+            (STEWARD_SESSIONS_FIND_TOOL_NAME, {"query": "猫"}),
+            (STEWARD_SESSION_READ_TOOL_NAME, {"kind": "local_session", "id": "ext-cat"}),
+        ]:
+            assert external_inspector.read(tool_name, args) == {
+                "ok": False,
+                "error": "workbench_sessions_require_private_owner_scope",
+            }
+        assert not external_records
+        assert len(calls) == 1
+
+        # 3. Single-Goal scope -> only loopx_context_read, zero local-session
+        # tools or instructions, even if passed directly to adapter/workspace helpers.
+        goal_session, _ = runtime.open_session(
+            goal_id="alpha",
+            agent_id="codex",
+            work_dir=tmp_path,
+            objective="Focus only on goal alpha.",
+            mode="new",
+            channel_id="goal.alpha",
+        )
+        goal_scope = conversation_scope(goal_session)
+        assert goal_scope["kind"] == "owner_goal"
+        assert is_private_global_manager_scope(goal_scope) is False
+        goal_start = starts[-1]
+        assert [t["name"] for t in (goal_start["dynamic_tools"] or [])] == [CONTEXT_TOOL_NAME]
+        for name in local_tool_names:
+            assert name not in goal_start["objective"]
+
+        goal_ws = manager_workspace(store.root, "goal.alpha", runtime_profile="trusted_owner")
+        goal_agents_md = (goal_ws / "AGENTS.md").read_text(encoding="utf-8")
+        for name in local_tool_names:
+            assert name not in goal_agents_md
+
+        goal_profile = {
+            **runtime.manager_runtime_profile(MANAGER_CHANNEL_ID),
+            "conversation_scope": manager_conversation_scope(
+                channel_id="goal.alpha", goal_id="alpha"
+            ),
+        }
+        g_profile, g_obj, g_model = native_adapter_configuration(
+            runtime,
+            agent_id="codex",
+            goal_id=MANAGER_AGENT_GOAL_ID,
+            objective="manager",
+            manager_runtime=goal_profile,
+            executor_model=None,
+            agent_config=None,
+            execution_mode=False,
+        )
+        start_runtime_adapter(
+            runtime,
+            work_dir=tmp_path,
+            goal_id=MANAGER_AGENT_GOAL_ID,
+            native_context=native_runtime_context(
+                runtime,
+                goal_id=MANAGER_AGENT_GOAL_ID,
+                objective=g_obj,
+                manager_profile=g_profile,
+                project_coordination=False,
+                execution_mode=False,
+            ),
+            manager_profile=g_profile,
+            model_config=g_model,
+            history=None,
+            resume_thread_id=None,
+            execution_mode=False,
+            project_context=None,
+            project_coordination=False,
+            loopx_tools=False,
+            codex_home_override=None,
+            read_only_review=False,
+            metadata_review_context=None,
+            answer_review_context=None,
+        )
+        goal_mgr_start = starts[-1]
+        assert [t["name"] for t in (goal_mgr_start["dynamic_tools"] or [])] == [TOOL_NAME]
+        for name in local_tool_names:
+            assert name not in goal_mgr_start["objective"]
+
+        goal_inspector, goal_records = _make_inspector(
+            tmp_path, owner_scope=True, scope="owner_goal"
+        )
+        for tool_name, args in [
+            (STEWARD_LEDGER_READ_TOOL_NAME, {}),
+            (STEWARD_SESSIONS_FIND_TOOL_NAME, {"query": "猫"}),
+            (STEWARD_SESSION_READ_TOOL_NAME, {"kind": "local_session", "id": "ext-cat"}),
+        ]:
+            assert goal_inspector.read(tool_name, args) == {
+                "ok": False,
+                "error": "workbench_sessions_require_private_owner_scope",
+            }
+        assert not goal_records
+        assert len(calls) == 1
+    finally:
+        runtime.close()
+        server.shutdown()
+        server.server_close()
+        if socket_path.exists():
+            socket_path.unlink()
+        sock_dir.rmdir()

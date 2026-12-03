@@ -20,11 +20,22 @@ def native_adapter_configuration(controller: ChatRuntimeController, *, agent_id:
         executor_model: Mapping[str, Any] | None, agent_config: Mapping[str, str] | None,
         execution_mode: bool) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
     """Share native-provider selection; the existing manager owner decides policy."""
-    from ...chat_manager import MANAGER_AGENT_GOAL_ID, manager_agent_objective, manager_model_config
+    from ...chat_manager import (
+        MANAGER_AGENT_GOAL_ID,
+        is_private_global_manager_scope,
+        manager_agent_objective,
+        manager_model_config,
+    )
     profile = (dict(manager_runtime or controller.manager_runtime_profile())
                if goal_id == MANAGER_AGENT_GOAL_ID else None)
     if profile is not None:
-        objective = manager_agent_objective(str(profile["runtime_profile"]))
+        raw_scope = profile.get("conversation_scope")
+        objective = manager_agent_objective(
+            str(profile["runtime_profile"]),
+            private_global_scope=is_private_global_manager_scope(
+                raw_scope if isinstance(raw_scope, Mapping) else None
+            ),
+        )
     model = (executor_model or manager_model_config(
         endpoint=agent_id, machine_defaults=controller.steward_executor_defaults())
         if goal_id == MANAGER_AGENT_GOAL_ID and not execution_mode else executor_model or {})

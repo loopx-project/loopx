@@ -768,7 +768,7 @@ class ManagerInspection:
             }
         if not self.scope_valid():
             return {"ok": False, "error": "authorization_changed"}
-        if not self.owner_scope or self.context.get("scope") == "owner_goal":
+        if not self.owner_scope or self.context.get("scope") not in {"owner_global", "owner_portfolio"}:
             return {"ok": False, "error": "workbench_sessions_require_private_owner_scope"}
         from .workbench_ledger import call_workbench_steward_rpc
 

@@ -395,6 +395,7 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
                     runtime_profile=str(
                         manager_runtime["runtime_profile"]
                     ),
+                    steward_context=session.get("steward_context"),
                 ),
                 goal_id=MANAGER_AGENT_GOAL_ID,
                 objective=MANAGER_AGENT_OBJECTIVE,
