@@ -975,3 +975,76 @@ def test_steward_topic_lanes_dynamic_limit_increase_wakes_waiters_without_overad
     finally:
         release_all.set()
         runtime.close()
+
+
+def test_reopened_runtime_settles_persisted_pre_dispatch_interrupting_turn_and_runs_successor_once(
+    steward,  # noqa: F811
+):
+    from loopx.chat_runtime import ChatRuntimeController
+
+    store, runtime, _provider, _transport, _binding, capture, workspace = steward
+    runtime.close()
+    runtime.registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "0.1",
+                "runtime_root": str(store.root.parent),
+                "goals": [
+                    {
+                        "goal_id": "public-research",
+                        "title": "Public Research",
+                        "objective": "Verify restart recovery",
+                        "workspace_path": str(workspace),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    session = store.create_session(
+        goal_id="public-research",
+        agent_id="codex",
+        channel_id="goal.public-research",
+        executor_endpoint_id="codex",
+        adapter_kind="codex_app_server",
+        upstream_thread_id="public-thread",
+        upstream_mode="chat",
+    )
+    sid = str(session["session_id"])
+
+    def _count_turn_starts() -> int:
+        if not capture.exists():
+            return 0
+        return sum(
+            1
+            for line in capture.read_text(encoding="utf-8").splitlines()
+            if line.strip() and json.loads(line).get("method") == "turn/start"
+        )
+
+    baseline_starts = _count_turn_starts()
+    first = store.accept_managed_turn(sid, client_turn_id="pre-stop-1", message="First request").turn
+    second, _ = store.create_queued_turn(sid, client_turn_id="successor-2", message="Successor request", origin="web")
+    assert store.begin_turn_interrupt(sid, first["turn_id"], expected_statuses={"queued"}) is not None
+    persisted_first = store.load_turn(sid, first["turn_id"])
+    assert persisted_first is not None
+    assert persisted_first["status"] == "interrupting"
+    assert persisted_first.get("started_at") is None
+    assert persisted_first.get("upstream_turn_id") is None
+
+    reopened = ChatRuntimeController(
+        store=store,
+        codex_bin=runtime.codex_bin,
+        registry_path=runtime.registry_path,
+    )
+    try:
+        reopened.resume_session_queue(session_id=sid, work_dir=workspace, objective="Test")
+        settled_second = reopened.wait_for_turn(session_id=sid, turn_id=second["turn_id"], timeout_sec=8.0)
+        assert settled_second["status"] == "completed"
+
+        settled_first = store.load_turn(sid, first["turn_id"])
+        assert settled_first is not None
+        assert settled_first["status"] == "failed"
+        assert settled_first.get("error_code") == "server_restarted"
+        assert _count_turn_starts() - baseline_starts == 1
+    finally:
+        reopened.close()

@@ -229,6 +229,7 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                         and active.get("status") == "interrupting"
                         and active.get("started_at") is None
                         and active.get("upstream_turn_id") is None
+                        and _turn_cancelled(controller, session_id, active_turn_id)
                     ):
                         controller.closed.wait(0.02)
                         continue
