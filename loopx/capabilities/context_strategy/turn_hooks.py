@@ -556,6 +556,7 @@ def prepare_planned_iteration_context_for_strategy(
             host_id=host,
         )
         if not valid:
+            state.pop("rolled_back_session_binding", None)
             state["last_invalidated_epoch_reset"] = {
                 **pending,
                 "status": "discarded_stale_source",
@@ -589,6 +590,7 @@ def prepare_planned_iteration_context_for_strategy(
                         session_file=session_file,
                     )
                     prior_absent = existing_doc is None and not sess_file.is_symlink()
+                state.pop("rolled_back_session_binding", None)
                 if (isinstance(existing_doc, dict) and not existing_doc.get("malformed")) or (
                     prior_absent and candidate_turn_key
                     and _as_dict(pending.get("staged_provenance")).get("had_native_session") is False
@@ -692,15 +694,27 @@ def restore_session_binding_on_unsettled_epoch_reset(
         lineage = _as_dict(backup.get("lineage")) or {
             key: str(original.get(key) or "") for key in ("goal_id", "agent_id", "todo_id")
         }
+        session_file = builtin_native_session_file(host)
+        reentry = None
+        if candidate_turn_key and backup.get("candidate_turn_key") == candidate_turn_key:
+            reentry = {"turn_key": candidate_turn_key, "host": host, "prior": doc,
+                       "candidate": dict(expected_candidate)}
+        rollback_started = reentry is not None and state.get("rolled_back_session_binding") == reentry
+        if reentry is not None and not rollback_started:
+            # The binding and strategy state have distinct durable owners. Record how to
+            # reattach the journal result before rolling back its native binding.
+            state["rolled_back_session_binding"] = reentry
+            _save_context_strategy_state(runtime_root, goal_id=goal_id, scope_key=scope_key, state=state)
         restored_ok = restore_codex_cli_session_if_current(
-            runtime_root,
-            lineage=lineage,
-            session_scope=b_scope,
-            host=host,
-            session_file=builtin_native_session_file(host),
-            restored_document=doc,
-            expected_current_document=expected_candidate,
+            runtime_root, lineage=lineage, session_scope=b_scope, host=host, session_file=session_file,
+            restored_document=doc, expected_current_document=expected_candidate,
         )
+        if not restored_ok and rollback_started:
+            path = _session_path(runtime_root, lineage, b_scope, session_file=session_file)
+            with exclusive_file_lock(path):
+                restored_ok = not path.is_symlink() and _read_codex_cli_session_document(
+                    runtime_root, lineage=lineage, session_scope=b_scope, session_file=session_file,
+                ) == doc
         if restored_ok:
             state.pop("prior_session_binding_backup", None)
             _save_context_strategy_state(
@@ -708,6 +722,7 @@ def restore_session_binding_on_unsettled_epoch_reset(
             )
             return True
 
+        state.pop("rolled_back_session_binding", None)
         # A newer valid binding superseded `expected_candidate` under the native session lock;
         # preserve the newer binding and retire the stale backup + pending handoff.
         state.pop("prior_session_binding_backup", None)
@@ -723,6 +738,29 @@ def restore_session_binding_on_unsettled_epoch_reset(
             runtime_root, goal_id=goal_id, scope_key=scope_key, state=state,
         )
         return False
+
+
+def _restore_revalidated_candidate(
+    runtime_root: Path, rolled_back: Mapping[str, Any], *, turn_key: str, host: str,
+    session_scope: str, lineage: dict[str, str],
+) -> bool:
+    """Reattach a journal's accepted candidate only while the rollback still owns the binding."""
+    candidate = rolled_back.get("candidate")
+    prior = rolled_back.get("prior")
+    if (not turn_key or rolled_back.get("turn_key") != turn_key or rolled_back.get("host") != host
+            or not isinstance(candidate, Mapping) or "prior" not in rolled_back
+            or (prior is not None and not isinstance(prior, Mapping))):
+        return False
+    session_file = builtin_native_session_file(host)
+    if restore_codex_cli_session_if_current(
+        runtime_root, lineage=lineage, session_scope=session_scope, host=host, session_file=session_file,
+        restored_document=candidate, expected_current_document=prior,
+    ):
+        return True
+    # A previous settlement attempt may have installed the candidate before its receipt was saved.
+    return _read_codex_cli_session_document(
+        runtime_root, lineage=lineage, session_scope=session_scope, session_file=session_file,
+    ) == candidate
 
 
 def _public_safe_handoff_view(handoff: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -1049,6 +1087,15 @@ def evaluate_and_commit_turn_context_strategy(
             else:
                 handoff_delivered_ok = planned_mode == "fresh" or planned_mode is None
 
+            rolled_back = _as_dict(state.pop("rolled_back_session_binding", None))
+            if handoff_delivered_ok and rolled_back:
+                handoff_delivered_ok = (
+                    task_val.get("ok") is True and writeback.get("ok") is True
+                    and _restore_revalidated_candidate(
+                        runtime_root, rolled_back, turn_key=turn_key, host=host_id, session_scope=session_scope,
+                        lineage=_session_lineage_for_backup(goal_id=goal_id, agent_id=agent_id, todo_id=todo_id),
+                    )
+                )
             if handoff_delivered_ok:
                 state["last_settled_epoch_reset"] = {
                     **pending_prior,

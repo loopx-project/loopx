@@ -338,7 +338,7 @@ def restore_codex_cli_session_if_current(
     host: str = "codex-cli",
     session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
     restored_document: Mapping[str, Any] | None,
-    expected_current_document: Mapping[str, Any],
+    expected_current_document: Mapping[str, Any] | None,
 ) -> bool:
     """Restore ``restored_document`` under the native session lock iff current still equals ``expected_current_document``."""
     _host_session_schema(host)
@@ -360,7 +360,8 @@ def restore_codex_cli_session_if_current(
     try:
         _store_codex_cli_session(
             runtime_root,
-            lineage=checked_lineage,
+            # The scope selects the file; preserve the saved document's Todo attribution.
+            lineage={key: valid_prior[key] for key in ("goal_id", "agent_id", "todo_id") if key in valid_prior},
             session_scope=session_scope,
             host=host,
             session_id=valid_prior["session_id"],
@@ -375,7 +376,8 @@ def restore_codex_cli_session_if_current(
             checkpoint_artifact_root=valid_prior.get("checkpoint_artifact_root"),
             checkpoint_context_refresh=valid_prior.get("checkpoint_context_refresh"),
             checkpoint_model_transition=valid_prior.get("checkpoint_model_transition"),
-            expected_document=dict(expected_current_document),
+            expected_document=expected_current_document,
+            require_absent=expected_current_document is None,
         )
         return True
     except ValueError:

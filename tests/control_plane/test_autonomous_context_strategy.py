@@ -286,9 +286,10 @@ def test_keep_raw_counterexamples_active_dependency_and_shallow_span(tmp_path: P
     assert str(unsafe_cmd["core_adoption"]["fallback_reason"]).startswith("prefetch_command_disallowed:")
 
 
+@pytest.mark.parametrize("newer_writer", [False, True])
 @pytest.mark.parametrize("has_prior", [True, False])
 def test_end_to_end_settlement_stages_fresh_turn_and_rollback_restores_original_binding(
-    tmp_path: Path, has_prior: bool,
+    tmp_path: Path, has_prior: bool, newer_writer: bool,
 ) -> None:
     runtime_root = tmp_path / "runtime"
     workspace = tmp_path / "repo"
@@ -457,9 +458,15 @@ def test_end_to_end_settlement_stages_fresh_turn_and_rollback_restores_original_
     )
     if has_prior:
         assert doc_after_rollback is not None
-        assert doc_after_rollback["session_id"] == "sess-turn-1-original"
+        assert doc_after_rollback == original
     else:
         assert doc_after_rollback is None
+
+    if newer_writer:
+        _store_codex_cli_session(
+            runtime_root, lineage=lineage, session_scope="agent", session_id="concurrent-session",
+            session_profile_digest="prof-1", goal_ref={"goal_id": goal_id},
+        )
 
     # When Turn 2 subsequently succeeds with implicit KeepRaw, settlement finalizes
     # the EpochReset adoption and clears pending_handoff.
@@ -492,7 +499,13 @@ def test_end_to_end_settlement_stages_fresh_turn_and_rollback_restores_original_
         runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope="agent",
     )
     assert final_state["pending_handoff"] is None
-    assert final_state["last_settled_epoch_reset"]["status"] == "adopted_and_settled"
+    current = _read_codex_cli_session_document(runtime_root, lineage=lineage, session_scope="agent")
+    assert current["session_id"] == ("concurrent-session" if newer_writer else candidate_doc["session_id"])
+    assert "rolled_back_session_binding" not in final_state
+    if newer_writer:
+        assert final_state["last_invalidated_epoch_reset"]["status"] == "discarded_stale_source"
+    else:
+        assert final_state["last_settled_epoch_reset"]["status"] == "adopted_and_settled"
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

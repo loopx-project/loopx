@@ -1423,7 +1423,9 @@ session/rollout provenance—retaining `resume` and omitting the rejected handof
 if the source moved—and failed-candidate rollback restores the backed-up
 binding under the native session lock only if the persisted binding is still
 that candidate. If the original Turn recorded an absent binding, rollback removes only
-its own matching candidate binding.
+its own matching candidate binding. When the original journal later validates and settles
+the saved result without another host call, the next process resumes that candidate if the
+binding still matches the rollback. A newer binding keeps ownership.
 
 中文：显式启用 `--context-strategy-mode auto`（默认 `off`，且 CLI 或 benchmark worker
 显式传入的 `off` 优先于 Goal 级配置）时，接续／结算回合会在既有宿主返回结构上顺带承载可选的
@@ -1435,7 +1437,8 @@ LoopX 分别记录 Agent 提议、宿主 `HostCapabilities` 物理执行方式�
 原始反例依赖、未结算或待修复结果、原生续跑仍保留旧历史、预取探测不安全／失败，或扣减冷前缀摊销后的净
 token 节省不足时，一律回退 `KeepRaw`。在投递已暂存 `EpochReset` 前，规划与 `run-once` 共用来源
 核验（校验当前作用域、来源摘要及原生会话／rollout 一致性），来源失效时续用原会话并省去已拒交接；新会话
-候选若校验失败，仅在原生会话锁下确认当前绑定仍为本次候选时才恢复备份，保留并发提交的较新绑定。若原 Turn 记录该作用域此前没有绑定，回滚只移除仍与本次候选一致的绑定。
+候选若校验失败，仅在原生会话锁下确认当前绑定仍为本次候选时才恢复备份，保留并发提交的较新绑定。若原 Turn 记录该作用域此前没有绑定，回滚只移除仍与本次候选一致的绑定。原 Turn 重验通过并结算时会复用已保存的结果；
+若会话绑定仍与回滚后的状态一致，下一进程接回该候选。并发写入的新绑定继续保留。
 
 Context strategy reads the native session scope and the selected Todo from the
 admitted Turn plan. Under Todo scope, pending handoffs and rollback backups follow that
