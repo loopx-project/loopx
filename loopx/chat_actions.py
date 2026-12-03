@@ -13,6 +13,7 @@ from .agent_registry import (
     agent_profile_for_goal,
     registered_agent_ids_for_goal,
 )
+from .capabilities.native_chat.project_context import goal_workspace_labels, resolve_workspace_roots
 from .control_plane.effect_runtime import effect_runtime_request_scope
 from .control_plane.projects.identity import GoalCreationConflictError
 from .control_plane.coordination.new_goal_storage_transport import initialize_goal_storage_target
@@ -152,9 +153,6 @@ def _digest(payload: object) -> str:
 
 def _receipt_id(payload: object) -> str:
     return _digest(payload)[:32]
-
-
-from .capabilities.native_chat.project_context import goal_workspace_labels, resolve_workspace_roots
 
 
 def goal_workspace_ref(root: Path) -> str:

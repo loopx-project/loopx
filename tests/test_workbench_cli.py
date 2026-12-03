@@ -66,7 +66,8 @@ def test_missing_install_does_not_create_state(tmp_path):
     assert not state.exists()
 
 
-def test_legacy_listener_is_never_replaced_or_stopped(tmp_path):
+def test_legacy_listener_is_never_replaced_or_stopped(workbench_tmp_path):
+    tmp_path = workbench_tmp_path
     sock = socket.socket(socket.AF_UNIX)
     sock.bind(str(tmp_path / "daemon.sock"))
     sock.listen(8)
