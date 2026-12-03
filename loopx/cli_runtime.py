@@ -1129,6 +1129,13 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
 			registry_was_supplied=user_supplied_registry(raw_argv),
 			output_format=output_format, print_payload=print_payload,
 		)
+	elif args.command == "machine-config":
+		from .capabilities.machine_configuration.cli import handle_machine_configuration_command
+
+		result = handle_machine_configuration_command(
+			args, runtime_root_arg=args.runtime_root, registry_path=registry_path,
+			output_format=output_format, print_payload=print_payload,
+		)
 	elif args.command == "history":
 		from .cli_commands.history import handle_history_command
 
@@ -1216,7 +1223,7 @@ def _available_selected_commands() -> frozenset[str]:
 	from .capabilities.issue_fix.catalog_entry import issue_fix_workflow_installed
 	from .capabilities.pr_review_queue.catalog_entry import pull_request_review_installed
 
-	commands = set(_SELECTED_COMMANDS | _CORE_UPDATE_COMMANDS)
+	commands = set(_SELECTED_COMMANDS | _CORE_UPDATE_COMMANDS | {"machine-config"})
 	if benchmark_toolkit_installed(builtin_cli_present=False):
 		commands.add("benchmark")
 	if agent_turn_recall_installed(builtin_cli_present=False):
@@ -1352,6 +1359,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run_command(command: str | None, raw_argv: list[str]) -> int:
+	if command == "machine-config" and _standalone_core():
+		from .capabilities.machine_configuration.cli import register_machine_configuration_commands
+
+		parser, subparsers = build_cli_parser()
+		register_machine_configuration_commands(subparsers, add_subcommand_format)
+		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 	if command == "benchmark" and _standalone_core():
 		from .capabilities.benchmark_toolkit.catalog_entry import (
 			BENCHMARK_TOOLKIT_INSTALL_HINT, benchmark_toolkit_installed,
