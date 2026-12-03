@@ -1011,6 +1011,22 @@ full encoding and its delta encoding separately so transport reuse cannot hide
 a semantic regression. Controller/executor separation is a later independent
 comparison and cannot explain away a C1 regression.
 
+The [shared mechanism RFC checkpoint](mechanism-convergence-and-learning-loop-v0.md#9-composition-validation-and-acceptance)
+records the installed File and SQLite checks for saved and new Turn readback
+across removal and reinstallation of the matching Research wheel.
+
+Local File and SQLite checks cover Worker adoption, independent validation and
+return to the original conversation after settlement recovery. The candidate
+resumes the original validated Turn once its Todo completion is durable, with
+one Host invocation. Exact-source checks can prepare and replay the original
+request under `source_session_v1`. Native launch is refused on that profile.
+Router qualification still requires first-party Host activation and proof that
+direct and relayed delivery adopt the same revision once during active work,
+with return to the original audience after restart.
+[Worker recovery](https://github.com/loopx-project/loopx/pull/9970) ·
+[Exact-source check](../../../tests/control_plane/test_delegation_request_subject.py#L107) ·
+[Host activation](https://github.com/loopx-project/loopx/issues/5206)
+
 ### Default adoption and retirement qualification
 
 The [context-delivery guide](../../guides/context-delivery.md#qualify-default-adoption-and-retirement)

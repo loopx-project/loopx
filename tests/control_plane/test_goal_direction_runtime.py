@@ -465,3 +465,88 @@ console.log(JSON.stringify(rows[0]));
     assert code == 1 and "capacity" in refused["reason"], refused
     assert call(f, tmp_path, capsys, "inspect", actor="agent-b")[1]["projection"]["direction_state"] == "blocked"
     assert call(f, tmp_path, capsys, "inspect", actor="agent-a")[1]["receipt_count"] == 4096
+
+
+def test_execute_goal_direction_shares_effect_runtime_request_scope_and_unwind(
+    source_goal, tmp_path, capsys, monkeypatch,
+):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.goals import direction_runtime
+
+    f, _, _, request = setup(source_goal, tmp_path, capsys)
+    document = f["registry"].parent.parent / "direction.md"
+
+    fingerprint_calls = 0
+    original_fp = effect_runtime._runtime_fingerprint
+
+    def counting_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return original_fp()
+
+    rpc_calls = 0
+    original_rpc = direction_runtime.effect_runtime_result
+
+    def counting_rpc(method: str, params: dict, **kwargs):
+        nonlocal rpc_calls
+        rpc_calls += 1
+        return original_rpc(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counting_fingerprint)
+    monkeypatch.setattr(direction_runtime, "effect_runtime_result", counting_rpc)
+
+    read_res = direction_runtime.execute_goal_direction(
+        registry_path=f["registry"],
+        goal_id=f["ref"]["goal_id"],
+        goal_instance_id=f["ref"]["goal_instance_id"],
+        operation="read",
+        agent_id="agent-a",
+        parameters=request,
+        execute=True,
+    )
+    assert read_res["ok"] is True
+    assert rpc_calls == 2
+    assert fingerprint_calls == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    view = call(f, tmp_path, capsys, "inspect", actor="agent-a")[1]
+    document.write_text("# Contract revised\nPreserve all original obligations.\n")
+    fingerprint_calls = 0
+    rpc_calls = 0
+    cfg_res = direction_runtime.execute_goal_direction(
+        registry_path=f["registry"],
+        goal_id=f["ref"]["goal_id"],
+        goal_instance_id=f["ref"]["goal_instance_id"],
+        operation="configure",
+        parameters={
+            "materials": [{
+                "material_id": "contract",
+                "source_path": "direction.md",
+                "purpose": "Preserve the contract",
+                "topics": ["architecture"],
+                "required": True,
+                "boundary": "local_private",
+            }],
+            "expected_provider_revision": view["provider_revision"],
+            "operation_id": "direction-scoped-update",
+        },
+        execute=True,
+    )
+    assert cfg_res["ok"] is True
+    assert rpc_calls == 3
+    assert fingerprint_calls == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def failing_rpc(*_args, **_kwargs):
+        raise RuntimeError("synthetic direction failure")
+
+    monkeypatch.setattr(direction_runtime, "effect_runtime_result", failing_rpc)
+    with pytest.raises(RuntimeError, match="synthetic direction failure"):
+        direction_runtime.execute_goal_direction(
+            registry_path=f["registry"],
+            goal_id=f["ref"]["goal_id"],
+            goal_instance_id=f["ref"]["goal_instance_id"],
+            operation="inspect",
+            agent_id="agent-a",
+        )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

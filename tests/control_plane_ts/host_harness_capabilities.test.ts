@@ -252,6 +252,10 @@ test("runtime aliases keep file-based and hook-based continuity independent", ()
   assert.equal(getHostCapabilities("trae_app")?.host_id, "trae-app");
   assert.equal(getHostCapabilities("claude-code")?.host_id, "claude");
   assert.equal(getHostCapabilities("codex_cli")?.host_id, "codex-cli");
+  assert.equal(hostSupportsCapability("antigravity_app", "local_file_pointer_read"), true);
+  assert.equal(hostSupportsCapability("antigravity_app", "delta_captured_file"), true);
+  assert.equal(hostSupportsCapability("antigravity_app", "delta_lifecycle_hook"), false);
+  assert.equal(hostSupportsCapability("agy", "delta_captured_file"), false);
   assert.equal(hostSupportsCapability("codex_app", "delta_captured_file"), true);
   assert.equal(hostSupportsCapability("codex_app", "delta_lifecycle_hook"), false);
   assert.equal(hostSupportsCapability("codex-cli-hooks", "delta_lifecycle_hook"), true);

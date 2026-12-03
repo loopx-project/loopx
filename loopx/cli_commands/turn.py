@@ -12,6 +12,7 @@ from ..control_plane.goals.first_party_host_admission import (
     capture_first_party_host_goal_ref,
 )
 from ..control_plane.operator_provider import operator_provider_environ
+from ..hosts.capabilities import builtin_native_session_file
 from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.turn_envelope import compose_turn_decision
 from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
@@ -23,6 +24,7 @@ from ..control_plane.turn_driver import (
     load_loopx_turn_plan_from_journal,
     resolve_turn_session_scope,
 )
+from .turn_dsh_options import validate_dsh_turn_options
 from .turn_inspection import handle_turn_journal_inspection
 from .turn_registration import register_turn_commands as register_turn_commands
 from .turn_registration import turn_cli_execution_mode
@@ -247,18 +249,7 @@ def _handle_turn_command_scoped(
         strict_goal_admission = goal_admission if goal_admission.enabled else None
         if getattr(args, "codex_operation_tools", False) and args.host != "codex-cli":
             raise ValueError("--codex-operation-tools requires the codex-cli host")
-        dsh_operation_module = getattr(args, "dsh_operation_module", None)
-        builtin_dsh_session = (
-            args.host == "dsh" and not dsh_operation_module and not getattr(args, "dsh_runner", None)
-        )
-        if getattr(args, "dsh_context_pages", False) and not builtin_dsh_session:
-            raise ValueError("--dsh-context-pages requires the ordinary DSH SDK host")
-        if dsh_operation_module and (
-            args.host != "dsh" or getattr(args, "dsh_runner", None)
-        ):
-            raise ValueError("--dsh-operation-module requires the dsh SDK host without --dsh-runner")
-        if dsh_operation_module and not Path(dsh_operation_module).is_absolute():
-            raise ValueError("--dsh-operation-module must be an absolute compiled module path")
+        dsh_operation_module, builtin_dsh_session = validate_dsh_turn_options(args)
         operation_tools = bool(getattr(args, "codex_operation_tools", False) or dsh_operation_module)
         request_file = getattr(args, "operation_request_file", None)
         request_sha256 = getattr(args, "operation_request_sha256", None)
@@ -375,7 +366,7 @@ def _handle_turn_command_scoped(
                 goal_id=args.goal_id,
                 agent_id=args.agent_id,
             )
-            if delegated_context is not None:
+            if delegated_context:
                 # Invocation material shares normal capture/delivery. It is not a
                 # capability observation, another decision or a new read command.
                 for key in ("required_reads", "contexts"):
@@ -500,7 +491,9 @@ def _handle_turn_command_scoped(
                         runtime_root, work_contract=decision,
                         goal_admission=strict_goal_admission,
                         session_scope=session_scope, host=args.host,
-                        ordinary_dsh=builtin_dsh_session,
+                        session_file=builtin_native_session_file(
+                            args.host, managed_operation=bool(dsh_operation_module),
+                        ),
                     )
                 return build_loopx_turn_plan(
                     decision,
@@ -528,7 +521,9 @@ def _handle_turn_command_scoped(
             operator_environ = operator_provider_environ(bound_runtime_root=runtime_root)
 
             def _bind_plan_runtime_metadata(target_payload: dict[str, Any]) -> None:
-                if delegated_context and delegated_context.get("request_subject") is not None:
+                if delegated_context is not None and (
+                    getattr(args, "execute", False) or delegated_context.get("request_subject") is not None
+                ):
                     import json
                     # Private operation metadata stays outside model input. A resumed
                     # Turn keeps this locator and its original captured request.
