@@ -43,6 +43,7 @@ deepseek-harness = [
 test-core = [
   "distlib>=0.3.9,<1; sys_platform == 'win32'",
   "jsonschema>=4.23,<5",
+  "packaging>=25",
   "pyyaml>=6,<7",
   "pytest>=9.0.3,<10",
 ]
@@ -56,6 +57,7 @@ test = [
   "pillow>=11,<14",
   "jsonschema>=4.23,<5",
   "mcp==1.30.0",
+  "packaging>=25",
   "pyyaml>=6,<7",
   "types-jsonschema>=4.23,<5",
   "pytest>=9.0.3,<10",
