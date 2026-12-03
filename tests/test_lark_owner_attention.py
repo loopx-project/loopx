@@ -603,3 +603,37 @@ def test_terminal_scope_replacement_changes_generation_without_changing_latest_o
     assert changed["outbox"][0]["digest"] != changed["outbox"][1]["digest"]
     assert changed["outbox"][0]["body"] == changed["outbox"][1]["body"]
     assert o.attention._plan(changed, o.attention._snapshot(o.binding)) == changed
+
+
+def test_owner_attention_reconcile_shares_request_scope(owner, monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.extensions.lark import owner_attention as module
+
+    revisions: list[str | None] = []
+    orig = module.effect_runtime_result
+
+    def spy_effect(method, payload):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig(method, payload)
+
+    monkeypatch.setattr(module, "effect_runtime_result", spy_effect)
+    o = owner
+    o.configure()
+    o.tasks([{
+        "id": "todo_failed",
+        "text": "Build preview",
+        "role": "agent",
+        "status": "blocked",
+        "reason": "Declined",
+        "decision_scope_outcomes": [{
+            "outcome": "reject",
+            "decision_scope": {"schema_version": "decision_scope_v0", "kind": "direction", "granularity": "action", "scope_key": "preview"},
+            "source_todo_id": "todo_review",
+        }],
+    }])
+    revisions.clear()
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert o.attention.reconcile() == 1
+    assert len(revisions) >= 3 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
