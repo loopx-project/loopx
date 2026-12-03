@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 from pathlib import Path
-import shlex
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,8 +14,7 @@ from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decisi
 from loopx.control_plane.turn_driver.host_candidate import (
     complete_host_input, extract_turn_authority, extract_turn_work_identity,
 )
-from loopx.control_plane.turn_driver.native_context_profile import private_capture_supported
-from tests.control_plane.host_process_fixture import assert_host_task_context
+from tests.control_plane.host_process_fixture import assert_host_capture_readback, assert_host_task_context
 from tests.control_plane.test_turn_host_decision_capture import (
     complete_host_request as complete_host_request,
 )
@@ -28,20 +27,6 @@ def _captured_request(original, tmp_path):
     plan = prepare_turn_decision_capture(plan, journal_path=tmp_path / "wire" / "journal.json",
         decision=source, existing_journal=False)
     return build_loopx_turn_host_request(plan)
-
-
-def _assert_bound_readers(model_input, wire):
-    rendered = dict(model_input["detail_ref"])
-    command = rendered.pop("context_read", None)
-    assert rendered == wire["detail_ref"]
-    capture = wire["detail_ref"]["captured_decision"]
-    if private_capture_supported():
-        assert isinstance(command, str)
-        argv = shlex.split(command)
-        assert argv[argv.index("--capture-file") + 1] == capture["path"]
-        assert argv[argv.index("--capture-sha256") + 1] == capture["sha256"]
-    else:
-        assert command is None
 
 
 def test_complete_wire_roundtrip_has_one_source_and_original_readers(complete_host_request, tmp_path):
@@ -62,9 +47,29 @@ def test_complete_wire_roundtrip_has_one_source_and_original_readers(complete_ho
     assert extract_turn_authority(wire)["primary_action"] == extract_turn_authority(legacy)["primary_action"]
     rendered = json.loads(_prompt(wire).split("Turn request:\n", 1)[1])
     assert_host_task_context(rendered, wire["work_contract"])
-    _assert_bound_readers(rendered, wire)
+    assert_host_capture_readback(rendered["detail_ref"], wire["detail_ref"])
     assert rendered["turn_key"] == wire["turn_key"]
     assert internal == before
+
+
+def test_powershell_model_reads_the_literal_original_capture(complete_host_request, tmp_path, monkeypatch):
+    from loopx.control_plane.quota import turn_envelope
+    from loopx.control_plane.turn_driver.codex_cli import _prompt
+
+    request = _captured_request(complete_host_request, tmp_path / "原任务 [1] O'Brien")
+    wire = complete_host_input(request)
+    before = deepcopy(wire)
+    capture = wire["detail_ref"]["captured_decision"]
+    path = Path(capture["path"])
+    literal = "'" + str(path).replace("'", "''") + "'"
+    expected = f"Get-Content -LiteralPath {literal} -Raw -Encoding utf8 -ErrorAction Stop"
+
+    monkeypatch.setattr(turn_envelope, "os", SimpleNamespace(name="nt"), raising=False)
+    model = json.loads(_prompt(wire).split("Turn request:\n", 1)[1])
+
+    assert model["detail_ref"] == {**wire["detail_ref"], "full_decision": expected}
+    assert model["source_decision_hash"] == wire["source_decision_hash"]
+    assert wire == before
 
 
 @pytest.mark.parametrize("host", ["codex", "structured"])
@@ -116,7 +121,7 @@ def test_open_goal_acceptance_judgment_keeps_its_read_audit(
     assert "owns those effects" in instructions
     model_input = json.JSONDecoder().raw_decode(encoded)[0]
     assert_host_task_context(model_input, wire["work_contract"])
-    _assert_bound_readers(model_input, wire)
+    assert_host_capture_readback(model_input["detail_ref"], wire["detail_ref"])
     assert request == before
 
 
@@ -141,7 +146,7 @@ def test_complete_host_keeps_notification_and_execution_boundaries(
     assert "owns those effects" in instructions
     model_input = json.JSONDecoder().raw_decode(encoded)[0]
     assert_host_task_context(model_input, wire["work_contract"])
-    _assert_bound_readers(model_input, wire)
+    assert_host_capture_readback(model_input["detail_ref"], wire["detail_ref"])
 
 
 def test_private_plan_lineage_is_not_a_host_wire(complete_host_request):
