@@ -80,6 +80,25 @@ The replacement inventory was verified against [`6b12a4906eccdc9151de117e13abff6
 | [Turn #8484, closed](https://github.com/loopx-project/loopx/pull/8484#issuecomment-7077914928) · `b7e4e01cc423` | [Batch planning](https://github.com/loopx-project/loopx/pull/9090) and [managed Codex Worker writeback isolation](https://github.com/loopx-project/loopx/pull/9129) support the single-Worker path. | Qualify the opt-in Controller/Worker session lifecycle through its actual callers and compare same-budget outcomes before promotion. |
 | [Method operators #8516, closed](https://github.com/loopx-project/loopx/pull/8516#issuecomment-7077915849) · `92c3d38d7adc` | [Todo meta-goal specification](https://github.com/loopx-project/loopx/pull/9209) and [persistence](https://github.com/loopx-project/loopx/pull/9214), the [verifier hook contract](https://github.com/loopx-project/loopx/pull/9262) and [opt-in staged prefetch](https://github.com/loopx-project/loopx/pull/9213) landed under their respective owners. | Qualify adoption and outcomes through each real caller. The Turn lifecycle keeps execution authority. |
 
+The [opt-in Codex CLI preview](https://github.com/loopx-project/loopx/pull/9941)
+uses two native sessions inside one C1 Turn. After Core exits before recording
+the result, the preview can recover a matching native Controller completion and
+continue independent validation and settlement on the same attempt. An open or
+ambiguous native attempt stays unresolved. Cross-Turn role continuity and
+same-budget product qualification remain open.
+
+The [existing benchmark worker](../../../benchmark/README.md#c1-controllerworker-conformance)
+can select the same C1 preview and carry its original Turn identity through
+recovery. A local Codex run with fixed model responses on File and SQLite
+verified independent rejection, one debit on success, and receipt replay
+without new model requests. On SQLite, after Core exited before recording the
+result, the worker found the original Turn by its instance ID and resumed at
+validation without a new model request. This qualifies the shared entrypoint.
+The same Turn retains each role's reported cumulative tokens as a stable
+measurement. Success, independent rejection, and recovery preserve the
+attribution. Incomplete reports stay unobserved.
+Matched accepted outcomes and complete costs remain to be measured.
+
 ### 4.4 Composition this design adds
 
 Execution convergence belongs to C1/C4/C9. Stride already has `next_probe` predictions/adoption conditions and `previous_review`; local choices, execution observations and followthrough also exist. The gap cannot simply be described as having no loop. Inspect real callers to establish whether prior expectations inform work, feedback tests them, the next decision consumes the result, and multiple modules still interpret the same rule.
@@ -257,6 +276,24 @@ Qualify real cross-owner behavior while retaining individual specifications. Fir
 | Research wheel removal during C1 work | In the [shared installed regression](../../../tests/test_core_research_distribution.py), record evidence on an enabled Goal with matching Core and Research wheels. After removal, execute both the saved Turn’s original read command and the newly emitted command against the same Goal. Check scoped evidence, revision paging, read-only behavior and rejection of companion-only commands. Reinstall the matching wheel and verify the original read and normal Research workflow. This evidence applies to C1 context continuity and small-kernel installation and rollback. |
 | Off, failure, older Hosts and recovery | Preserve lawful work and obligations without new mandatory fields/evaluation calls. Replay neither rewrites old forecasts nor double-writes/spends; old context-applied retains unknown method adoption. |
 | Utility and procedural publication | Report forecast calibration, experience adoption and matched-budget policy benefit separately. Success is not automatically helpful; Skill qualification/publication/installation/activation each has readback. |
+
+The installed Core and Research 2.4.1 composition passed the shared regression
+on File and SQLite. After removal, the saved Turn command and a newly captured
+command paged the same Goal's confirmed and refuted evidence. A stale cursor
+required a restart at the first page, and a companion-only write was refused.
+Matching reinstallation restored the summary and recording commands. The
+original capture, registry and result log remained byte-identical, with zero
+quota debit. This qualifies the local installation and readback boundary.
+[Installed regression](../../../tests/test_core_research_distribution.py#L628)
+
+A local C1 composition also ran the native Codex CLI with fixed loopback
+responses on File and SQLite. The first Turn settled with both wheels
+installed. After Research removal, a newly admitted Turn reused the same
+Controller and Worker sessions and settled independently. Both saved execution
+captures paged the same four findings, and the old cursor refused the new
+revision. Matching reinstallation restored the summary and recording template.
+Readback and reinstallation added zero model requests or debits and preserved
+both captures, the Goal registry and the Explore result log byte for byte.
 
 For an original managed App Session opened through a local global registry, the
 native command transport resolves the registered Goal to its source registry and
@@ -734,6 +771,14 @@ qualifies cross-version CLI readback and local activation on File and SQLite.
 | Matched outcomes and forecast calibration | Original research experiments first compare complete-budget outcomes under the existing pilot; qualifying prior forecasts separately test duration/results and other subpredictions. | Frozen conditions, missingness handling and holdout boundaries. Without benefit evidence, improve the design rather than labeling more accurate forecasts better allocation. |
 | Evidence-supported cross-task improvement | Reward Memory carries conditional experience; the original policy owner decides whether to use calibrated/learned values; Skills qualify separately. | Real choices, execution and outcomes in new tasks, including mismatch/counterexamples/revocation and complete cost. Extend application only for callers missing the needed relation. |
 | Execution convergence | Continue C1/C4/C9 caller migration from the shipped [C1 work contract](https://github.com/loopx-project/loopx/pull/8956), [Complete Turn default](https://github.com/loopx-project/loopx/pull/9176) and [original-Turn execution-loss closeout](https://github.com/loopx-project/loopx/pull/9246). | Preserve single-session semantics, outcomes, costs and recovery. Retire duplicate normal paths and qualify dual roles separately. |
+
+The opt-in [native role preview](../../reference/protocols/loopx-turn-v0.md#repeatable-codex-cli-qualification)
+now uses the built-in C1 Codex entry. It binds both roles to the original
+attempt in the existing Turn journal and exposes scoped inspection. Independent
+validation and replay use the original result and debit. A failed or unknown
+Host attempt retains its source observations for reconciliation. Automatic
+reconnection of a lost attempt, continuity across new governed Turns, packaged
+Workbench adoption, and complete-cost qualification remain open.
 
 **Source checkpoint: ordinary execution linkage (2026-11-15).** The existing
 [`work Yardstick reader`](../../../loopx/control_plane/work_items/yardstick_decision.ts)

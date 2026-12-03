@@ -2,6 +2,7 @@
 
 - **RFC status:** Accepted
 - **Supersedes / closes:** none
+- **Verify Tree extension:** Proposed, see [validation and acceptance](#verify-tree-for-semantic-transitions)
 - **Delivery maturity:** Partial implementation; bounded Turn recovery coverage, full M2 remains open
 - **Authors / owners:** Control-plane domain maintainers and testing maintainers
 - **Created:** 2026-10-01
@@ -28,6 +29,8 @@ is test-only and never becomes a second production scheduler or state writer.
 
 Start with one work item's ownership, execution, writeback and settlement.
 Expand to successor scheduling and result delivery only with their real callers.
+The proposed Verify Tree extension describes how to retain and evolve the
+rules and evidence across this work and other domains.
 Reuse existing conformance fixtures, quality catalog and PR evidence. This RFC
 adds no product capability, provider, wire schema, runtime switch or approval flow.
 
@@ -251,6 +254,197 @@ failure/skipped counts and a minimal counterexample in existing PR evidence.
 Shrink failures without dropping the causal prerequisite that made them fail.
 Persist only counterexamples protecting durable behavior. Avoid keeping a
 one-off base/head comparison framework after its compatibility purpose expires.
+
+### Verify Tree for semantic transitions
+
+A Verify Tree records why a user outcome is acceptable, which behaviors protect
+it, and what evidence can establish each behavior. It gives maintainers a durable
+place to retain goals, constraints, design insights, and counterexamples while
+the implementation changes. The tree is a view over the owning contracts,
+tests, proofs, and measurements. Shared rules can be referenced from several
+branches at the same revision. Each branch names its owner and its deciding
+evidence.
+
+- **Outcome:** State the user result and the tradeoff the project is protecting.
+- **Constraint:** Name its owner, scope, triggering event, and expected state
+  or effect. Mark required checks, conditional applicability, and performance
+  budgets. Explain the rule in terms a maintainer can review.
+- **Insight and counterexample:** Keep the observation, its conditions and
+  counterevidence, and a small replayable case. Turn an insight into a required
+  rule through the owning contract's review. Keep positive controls as well.
+- **Evidence:** Link to the source and pin the relevant criterion, code or
+  artifact, verifier, scope, and run conditions. Version a changed rule and
+  keep prior results readable as history. Re-evaluate the consumers affected
+  by a change in basis.
+
+An aggregate passes when each applicable required child has admissible
+evidence for the shared current candidate or source generation and the
+acceptance basis, with its own declared verifier and scope. Alternative checks
+discharge a requirement only where its owner declares them equivalent.
+A verified child may remain
+usable within its scope when another child fails or is unavailable. Claims of
+uniqueness, absence, or complete coverage need positive evidence of
+completeness. Record failure, unavailable evidence, and an explicitly
+inapplicable requirement distinctly. Optional diagnostics or good performance
+cannot satisfy a required behavior.
+
+### Where formalization fits
+
+Formalization makes a selected rule precise enough to check by machine. Start
+with the user result and reviewable examples. Formalize a high-impact rule
+when event ordering, identity, time, or combinations of states make examples
+alone too weak. Keep qualitative judgment with its deciding reviewer and
+declared inputs. Express a formal rule using the smallest model that can
+represent its counterexample: name the state, permitted events, guards,
+effects, and assumptions. Read a model result together with the coverage of
+its implementation mapping.
+
+| Question | Method and evidence boundary |
+| --- | --- |
+| Can values represent an invalid state? | Types and decoder tests reject malformed states and incompatible wire representations. Current authority is rechecked at the effect boundary. |
+| Can valid events combine into a bad state, or leave work waiting forever? | Use bounded enumeration or TLA+/TLC for the orderings that matter. Check safety against each explored prefix. For progress, name availability, scheduling fairness, and other enabling conditions. A bounded run qualifies the selected model and assumptions. |
+| Does a stable pure rule hold across its entire input domain? | Use a small Lean proof when the predicate and inputs are clear, for example the lease deadline arithmetic. The proof establishes the modeled property. The adapter that supplies times, identities, and other facts still needs implementation evidence. |
+| Does the candidate implement the rule? | Map model events and observations to the real command and durable state owner. Use stateful generation, deterministic replay, and fault injection with an independent expectation. Read back effects and preserved state in each claimed backend or host. |
+| Is an open-ended result acceptable or an optimization worthwhile? | Use the domain's independent verifier or a declared human decision for acceptance. Use matched measurements for cost and effectiveness within their observed scope. |
+
+Keep irreversible commit, observed receipt, and downstream publication as
+separate transitions wherever they can interleave. An atomic model may be useful
+for the rule itself. A crash or concurrency claim needs a model that exposes
+the relevant gap, and replay that places the fault at the corresponding
+implementation boundary. Preserve the smallest failing sequence and the normal
+control. A targeted mutation can check whether a regression actually detects
+the missing safeguard. The [Resonate specification](https://github.com/resonatehq/resonate-specification/blob/6b120adc47a45f5b2e796fede1ae6b245e1a6d66/README.md#layout)
+illustrates the roles of an abstract model, a model that exposes interleavings,
+and a checker for implementation traces.
+
+For example, a formal invariant for a tree-backed fold is that every applied
+fold has a passing receipt for each applicable required leaf at the same
+current basis. Model a change in one receipt's candidate or acceptance basis
+with all other leaves held fixed. The reference should retain raw context.
+A real-host replay then checks the actual swap decision, retained bytes and
+readback. Record the model, mapping, and runtime evidence as separate sources.
+
+Run cheap checks on affected changes. Scope deeper exploration and real-host
+replay to consequential transitions and declared fault boundaries. Reuse the
+existing test runners and document tool versions, model-to-code mapping, and
+coverage limits. Consider acquisition, review, maintenance, and repeated
+execution cost before promoting a new verifier. This is a development and
+acceptance design. Runtime calls need their existing capability and acceptance
+authority.
+
+### Self-hosting branches and transfer
+
+**Trustworthy PR review evidence.** The user should be able to decide what to do
+on the current PR revision. In [the merged exact-head review change](https://github.com/loopx-project/loopx/pull/9546),
+the [ordering proof](https://github.com/loopx-project/loopx/blob/efe95e61d70a2f8e5cc6cb60d5eca409eee49013/regression/StewardExactHeadReviewOrder.lean#L39)
+checks record preservation, UTC ordering and ties, and fallback when an
+actionable time is unreadable. The [link proof](https://github.com/loopx-project/loopx/blob/efe95e61d70a2f8e5cc6cb60d5eca409eee49013/regression/StewardReviewLinkCorrelation.lean#L35)
+distinguishes a unique direct match by node ID from a fallback that requires
+read completeness and uniqueness. The [pagination proof](https://github.com/loopx-project/loopx/blob/efe95e61d70a2f8e5cc6cb60d5eca409eee49013/regression/StewardReviewLinkPagination.lean#L50)
+and [implementation tests](https://github.com/loopx-project/loopx/blob/efe95e61d70a2f8e5cc6cb60d5eca409eee49013/tests/test_steward_pr_merge_and_review_signal.py#L470)
+supply separate evidence for the bounded read and its mapping to review records.
+An exact match can remain usable when the full collection is unavailable.
+
+The [pagination candidate](https://github.com/loopx-project/loopx/pull/9548)
+adds an important [counterexample](https://github.com/loopx-project/loopx/blob/973f8178c2a3309071880d7c8c9f16ae8c8973ee/regression/StewardPrSignalPagination.lean#L1496):
+pages can report the same count and contain distinct IDs, yet mix two
+generations. Retain the last confirmed observation when the reads cannot
+establish agreement. A confirmed complete empty list is a distinct result.
+Treat this as candidate evidence until qualified by the owner. GitHub
+pagination and review semantics belong to the Steward branch.
+
+**Safe context folding.** Transfer the composition rule, then provide evidence
+for this domain. Give the consumer every required passing receipt, with one
+receipt bound to a previous candidate or acceptance revision. Under
+[VerifiedClose](verifier-hook-co-design-v0.md#3-verifiedclose) the current
+candidate, acceptance basis, verifier version, Goal/Todo, parent epoch, and
+child scope must match as applicable. Partial, stale, failed, or unreadable
+evidence yields `KeepRaw` and a scoped reason or readable counterexample.
+An ordinary completion receipt does not establish independent acceptance.
+A current pass still needs the existing no-open-obligation and low-overlap
+conditions. [Stage-then-Swap](history-working-set-context-policy-v0.md#atomic-fold-and-prefetch-stage-then-swap-next_command-hydration)
+separately checks bounded prefetch and safe, beneficial replacement. Observe
+acceptance, fold eligibility, and the actual host swap independently. Include
+a current positive control, a byte-identical parent prefix, and the private
+evidence boundary in host replay. A model can propose a context strategy.
+The host and owning contracts admit and carry it out.
+
+**Turn recovery and successor admission.** Preserve the original operation and
+lease generation, durable commit, receipt observation, successor publication
+and admission, and result delivery. These evidence boundaries support the
+following checks.
+
+| Check | Sequence and expected observation |
+| --- | --- |
+| Original effect recovery | The provider commits, its response is lost, and the process restarts. Read back the same operation. A committed result returns the original receipt without another debit. A known absent effect may retry with the same identity and current authority. An unknown effect remains pending reconciliation. |
+| Stale lease generation | A new lease generation becomes current before the old executor's first writeback arrives. Reject new protected effects from the old generation. Historical readback still follows its own authorization. |
+| Stale successor evidence | A successor is recorded and then reassigned or deferred before a late acknowledgement is used. In a replan that relies on successor evidence to close the original Turn, reject that evidence as current, retain the original recovery identity, and require independent admission for the successor. |
+| Conditional progress | With durable state readable, the applicable gate clear, current authority and budget available, and a fair opportunity to schedule, check that recovery makes the eligible successor runnable. Record the assumptions and actual result. |
+
+The [bounded Turn model](../../../tests/models/turn_recovery/README.md)
+abstracts settlement as one step. The
+[stateful recovery tests](../../../tests/control_plane/test_turn_recovery_state_machine.py)
+exercise generated sequences and durable readback. The
+[lease deadline model](../../../tests/models/host_lease/README.md) proves
+selected pure rules. These are starting points for the composition check.
+Replay the shared counterexamples through the affected production entrypoints
+and backends before qualifying their combined behavior.
+For the related quiet-turn and replan boundary, reuse the shared work
+contract. Compare unchanged-and-allowed-to-wait, unchanged-but-must-replan,
+and writeback-already-durable cases at both the managed Turn and native quota
+entrypoints. Keep host starts, original Turn binding, and debit count visible
+in the comparison.
+
+### Efficiency evidence follows the behavior claim
+
+Use the existing [behavior-and-efficiency microbenchmark candidate](https://github.com/loopx-project/loopx/blob/5b72966c4d42631a605a9bfd95f144df22aff977/benchmark/microbench/README.md)
+as an example of three bounded subclaims: recover decision-critical context,
+retain failure facts and open obligations when changing the working set, and
+preserve execution authority and replay-safe settlement. Its deterministic
+checks and model-consumption probes support different claims. Qualify the
+composed real-host journey separately. If either arm fails a required behavior,
+retain the metrics for diagnosis and withhold the efficiency conclusion.
+
+For a context-capacity objective, report peak occupancy and minimum headroom
+where the effective window is known. Label a per-request input proxy and keep
+unobserved denominators or incomplete whole-run telemetry unknown. Report
+cumulative input, cached and uncached input, output, wall time, tool and model
+round trips, and recovery or verification cost separately. A smaller first
+packet can incur more reads. A smaller peak can coexist with higher latency.
+Compare the same accepted work at matched start state, host, model, and budget.
+Use same-version A/B for a setting, fixed-setting base/head for a code change,
+and repeated A/A for noise. Keep earlier measurements and failures tied to
+their original conditions.
+
+### Evolution across three loops
+
+1. **Improve work within the task.** Keep the tree and deciding verifier fixed
+   during an acceptance comparison. Use cheap checks and counterexamples to
+   select the next useful repair. Run the stronger check when its evidence can
+   change admission, acceptance, or continuation.
+2. **Improve the tree.** Promote a recurring edge case or insight with a
+   reproducible old failure, expected decision, and a held-out control. Replay
+   old and new rules on matched traces, record missed failures, false rejections,
+   and added cost, and have the owning reviewer assess the change. A domain
+   without an adequate verifier can develop a diagnostic or cheap proxy, then
+   calibrate it on held-out cases against an independent stronger check.
+   Keep that check and its evidence outside the solver's write scope. Weakened
+   correspondence limits the proxy to advisory use until revalidated.
+3. **Rewrite against the tree.** Freeze the tree, cases, and measurement
+   treatment. Compare a reversible replacement with the original through real
+   entrypoints. Require the mandatory behavior and recovery checks first.
+   Judge usefulness by independently accepted outcomes and full cost. When
+   testing control-plane or verifier improvements, use a strong Stop-Hook
+   control with the same available independent check, and disclose any
+   differences in verifier capability. Track verifier-development effort
+   separately from recurring execution cost.
+
+LoopX is the first domain. A new domain can reuse the claim, version,
+composition, and evidence rules. Its owner supplies the domain-specific state,
+verifier and authorized fixtures. Retain only permitted receipts and references
+across domains. For the first pilot, attach the two review-evidence examples
+and replay one stale receipt against a real context-folding entrypoint. Extend
+to wider host and task coverage when those mappings yield reviewable evidence.
 
 ## 10. Operational contract
 

@@ -1463,3 +1463,685 @@ def test_run_loopx_turn_once_constrains_fold_to_covered_turn1_records_across_pro
     assert sub_seen2[0]["semantic_unit_fold"]["operator"] == "KeepRaw"
     assert sub_seen2[0]["semantic_unit_fold"]["fallback_reason"] == "source_digest_mismatch"
     assert sub_seen2[0]["exploratory_context"] == [late_a_item, {"todo_id": sub_todo2, "output": "B_KEEP"}, unbound_item]
+
+
+def test_canonical_option_decoder_ignores_legacy_nested_paths_and_enforces_host_erasure_safety(
+    tmp_path: Path,
+) -> None:
+    """Verify legacy 6-path fallbacks are ignored and native Codex resume fails closed without claiming savings."""
+    from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
+    from loopx.control_plane.turn_driver.todo_unit_settlement import extract_semantic_unit_fold_option
+
+    assert extract_semantic_unit_fold_option({
+        "epoch_prefetch": {"semantic_unit_fold": {"enabled": True}},
+        "decision_capture_payload": {
+            "semantic_unit_fold": {"enabled": True},
+            "epoch_prefetch": {"semantic_unit_fold": {"enabled": True}},
+        },
+    }) is None
+    assert extract_semantic_unit_fold_option({"semantic_unit_fold": {"enabled": True, "min_net_savings_tokens": 96}}) == {
+        "enabled": True,
+        "min_net_savings_tokens": 96,
+        "quiescent_boundary": True,
+        "replace_exploratory_context": True,
+        "tokenizer_encoding": "o200k_base",
+    }
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider="sqlite")
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    plan_resume = _plan_turn(route, "turn-native-resume-1")
+    plan_resume["session"] = {
+        **dict(plan_resume.get("session") or {}),
+        "action": "resume",
+        "context_policy": {
+            **dict((plan_resume.get("session") or {}).get("context_policy") or {}),
+            "mode": "resume",
+        },
+    }
+    seen_resume: list[dict] = []
+    cb_resume = _completion_callbacks("todo_fixture0001", seen_resume, result_kind="validated_completion")
+    bloat = "verbose exploratory native resume payload " * 220
+    res = run_loopx_turn_once(
+        plan_resume,
+        project=project,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        semantic_unit_fold={
+            "enabled": True,
+            "todo_id": "todo_fixture0001",
+            "context_epoch": "epoch-native-resume-1",
+            "parent_prefix": {"goal_policy": "preserve"},
+            "exploratory_context": [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat}],
+            "baseline_text": bloat,
+            "forced_session_mode": "resume_locked",
+        },
+        **cb_resume,
+    )
+    assert res["ok"] is True
+    fold_out = res.get("semantic_unit_fold") or {}
+    assert fold_out.get("operator") == "KeepRaw"
+    assert fold_out.get("fallback_reason") == "native_resume_retains_history"
+    assert fold_out.get("net_savings_tokens") is None
+    assert fold_out.get("amortized_net_savings_tokens") is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("float_location", ["prefix", "covered_exploratory"])
+def test_legacy_python_float_receipt_digest_parity_across_file_and_sqlite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, float_location: str,
+) -> None:
+    """Legacy receipts written with Python float JSON (1.0 / 1e-05) fold cleanly on upgrade while tamper still fails."""
+    import hashlib
+
+    from loopx.control_plane.turn_driver.todo_unit_settlement import (
+        SEMANTIC_UNIT_STORE_SCHEMA,
+        _save_store_state,
+        _store_paths,
+    )
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    goal_id = "loopx-turn-fixture"
+    agent_id = "codex-fixture"
+    context_epoch = f"epoch-legacy-float-{float_location}"
+
+    bloat_suffix = "legacy python float exploratory trace output for todo_fixture0001 " * 240
+    if float_location == "prefix":
+        parent_prefix: dict[str, object] = {
+            "goal_policy": "preserve legacy float Q verbatim",
+            "weight": 1.0,
+            "eps": 1e-5,
+        }
+        covered_a1: dict[str, object] = {
+            "todo_id": "todo_fixture0001",
+            "step": 1,
+            "output": bloat_suffix,
+        }
+    else:
+        parent_prefix = {"goal_policy": "ordinary parent prefix", "repo": "loopx"}
+        covered_a1 = {
+            "todo_id": "todo_fixture0001",
+            "step": 1.0,
+            "score": 1.0,
+            "output": bloat_suffix,
+        }
+
+    def legacy_stable_json(value: object) -> str:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    def legacy_sha256(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    legacy_prefix_digest = legacy_sha256(
+        legacy_stable_json(
+            {
+                "goal_id": goal_id,
+                "agent_id": agent_id,
+                "context_epoch": context_epoch,
+                "parent_prefix": parent_prefix,
+                "retained_items": [],
+            }
+        )
+    )
+    legacy_covered_digests = [legacy_sha256(legacy_stable_json(covered_a1))]
+    source_ref = _write_source_file(tmp_path / f"legacy-src-{float_location}.json", '{"ok":true}\n')
+    legacy_receipt = {
+        "schema_version": "loopx_semantic_unit_fold_swap_v0",
+        "enabled": True,
+        "operator": "FoldToReceipt",
+        "status": "committed",
+        "fallback_reason": None,
+        "trust_level": "tool",
+        "preserves_raw_state": False,
+        "preserves_prefix_kv": True,
+        "todo_id": "todo_fixture0001",
+        "turn_instance_id": "turn-legacy-1",
+        "context_epoch": context_epoch,
+        "prefix_digest": legacy_prefix_digest,
+        "reclaim_range": [1, 2],
+        "receipt_mu": {
+            "trust_level": "tool",
+            "todo_id": "todo_fixture0001",
+            "completion_receipt_id": "ev-legacy-1",
+            "sha256": "c" * 64,
+            "turn_instance_id": "turn-legacy-1",
+            "context_epoch": context_epoch,
+            "prefix_digest": legacy_prefix_digest,
+            "reclaim_range": [1, 2],
+            "exit_code": 0,
+            "failure_facts": ["legacy failure fact"],
+            "open_obligations": ["legacy obligation"],
+            "source_ref": source_ref,
+        },
+        "obs_next_cmd": None,
+        "replacement_text": (
+            "[Semantic-Unit Fold Receipt mu | trust=tool]\n"
+            f"todo_id: todo_fixture0001\ncontext_epoch: {context_epoch}\n"
+            f"prefix_digest: {legacy_prefix_digest}"
+        ),
+        "preserved_failure_facts": ["legacy failure fact"],
+        "preserved_open_obligations": ["legacy obligation"],
+        "receipt_sha256": "d" * 64,
+        "min_net_savings_tokens": 64,
+        "covered_exploratory_digests": legacy_covered_digests,
+    }
+
+    # Persist the legacy-encoded committed fold directly into File & SQLite stores.
+    scope_key = f"turn_driver:{goal_id}:{agent_id}:{context_epoch}"
+    goal_state_root = runtime / "goals" / goal_id
+    file_path, sqlite_path = _store_paths(goal_state_root, scope_key)
+    _save_store_state(
+        file_path,
+        sqlite_path,
+        scope_key,
+        {
+            "schema_version": SEMANTIC_UNIT_STORE_SCHEMA,
+            "scope_key": scope_key,
+            "anchors": {},
+            "folds": {f"todo_fixture0001:turn-legacy-1:ev-legacy-1:{context_epoch}": legacy_receipt},
+            "latest_committed_fold": legacy_receipt,
+        },
+    )
+
+    added = add_goal_todo(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id=goal_id,
+        role="agent",
+        text="Verify Turn 2 folds legacy float receipt cleanly.",
+        priority="P1",
+    )
+    todo2_id = str(added["todo"]["todo_id"])
+    complete_goal_todo(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id=goal_id,
+        todo_id="todo_fixture0001",
+        agent_id=agent_id,
+        evidence="Legacy Turn 1 completed.",
+    )
+
+    todo2_item = {"todo_id": todo2_id, "step": 0, "ratio": 1.0, "output": "keep todo2 float"}
+    seen_ok: list[dict] = []
+    res_ok = run_loopx_turn_once(
+        _plan_turn(route, "turn-legacy-upgrade-ok"),
+        project=project,
+        runtime_root=runtime,
+        goal_id=goal_id,
+        timeout_seconds=10.0,
+        execute=True,
+        semantic_unit_fold={
+            "enabled": True,
+            "todo_id": todo2_id,
+            "context_epoch": context_epoch,
+            "parent_prefix": parent_prefix,
+            "exploratory_context": [covered_a1, todo2_item],
+            "min_net_savings_tokens": 64,
+        },
+        **_completion_callbacks(todo2_id, seen_ok, result_kind="validated_progress"),
+    )
+    assert res_ok["ok"] is True
+    assert len(seen_ok) == 1
+    delivered_ok = seen_ok[0]
+    assert delivered_ok["semantic_unit_fold"]["operator"] == "FoldToReceipt"
+    assert delivered_ok["semantic_unit_fold"]["prefix_digest"] == legacy_prefix_digest
+    delivered_exp = delivered_ok["exploratory_context"]
+    assert all(not (isinstance(row, Mapping) and row.get("output") == bloat_suffix) for row in delivered_exp)
+    retained_todo2 = [row for row in delivered_exp if isinstance(row, Mapping) and row.get("todo_id") == todo2_id]
+    assert len(retained_todo2) == 1
+    assert type(retained_todo2[0]["ratio"]) is float
+
+    # Genuine tamper (changing float 1.0 -> 2.0 OR int 1) MUST still fail closed!
+    for tampered_val in (2.0, 1):
+        tampered_prefix = (
+            {**parent_prefix, "weight": tampered_val} if float_location == "prefix" else parent_prefix
+        )
+        tampered_a1 = (
+            {**covered_a1, "score": tampered_val}
+            if float_location == "covered_exploratory"
+            else covered_a1
+        )
+        seen_tamper: list[dict] = []
+        res_tamper = run_loopx_turn_once(
+            _plan_turn(route, f"turn-legacy-tamper-{type(tampered_val).__name__}-{tampered_val}"),
+            project=project,
+            runtime_root=runtime,
+            goal_id=goal_id,
+            timeout_seconds=10.0,
+            execute=True,
+            semantic_unit_fold={
+                "enabled": True,
+                "todo_id": todo2_id,
+                "context_epoch": context_epoch,
+                "parent_prefix": tampered_prefix,
+                "exploratory_context": [tampered_a1, todo2_item],
+                "min_net_savings_tokens": 64,
+            },
+            **_completion_callbacks(todo2_id, seen_tamper, result_kind="validated_progress"),
+        )
+        assert res_tamper["ok"] is True
+        fold_tamper = seen_tamper[0]["semantic_unit_fold"]
+        assert fold_tamper["operator"] == "KeepRaw"
+        expected_reason = (
+            "prefix_digest_mismatch" if float_location == "prefix" else "source_digest_mismatch"
+        )
+        assert fold_tamper["fallback_reason"] == expected_reason
+        assert seen_tamper[0]["exploratory_context"] == [tampered_a1, todo2_item]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_bound_codex_cli_resume_cannot_spoof_surface_replace_or_phantom_savings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Bound codex-cli resume dispatch must stay KeepRaw with 0 savings even if surface_op=replace is configured."""
+    from loopx.control_plane.turn_driver.codex_cli import _codex_command
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    goal_id = "loopx-turn-fixture"
+    bloat = "verbose exploratory native resume payload " * 260
+    turn1_exp = [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat}]
+
+    # 1. Settlement probe under bound codex-cli resume with surface_op=replace (and spoofed config overrides):
+    #    MUST remain KeepRaw with zero phantom savings and NEVER emit in_session_surface_replace.
+    plan_resume_1 = _plan_turn(route, "turn-bound-resume-settle")
+    plan_resume_1["session"] = {
+        **dict(plan_resume_1.get("session") or {}),
+        "action": "resume",
+        "binding_status": "compatible",
+        "context_policy": {
+            **dict((plan_resume_1.get("session") or {}).get("context_policy") or {}),
+            "mode": "resume",
+        },
+    }
+    seen_resume_1: list[dict] = []
+    res_resume_1 = run_loopx_turn_once(
+        plan_resume_1,
+        project=project,
+        runtime_root=runtime,
+        goal_id=goal_id,
+        timeout_seconds=10.0,
+        execute=True,
+        semantic_unit_fold={
+            "enabled": True,
+            "todo_id": "todo_fixture0001",
+            "context_epoch": "epoch-bound-resume-1",
+            "parent_prefix": {"goal_policy": "preserve"},
+            "exploratory_context": turn1_exp,
+            "baseline_text": bloat,
+            "surface_op": "replace",
+            "iteration_context": "fresh",
+            "host_id": "dsh",
+            "supported_capabilities": ["in_tree_span_fold"],
+        },
+        **_completion_callbacks("todo_fixture0001", seen_resume_1, result_kind="validated_completion"),
+    )
+    assert res_resume_1["ok"] is True
+    fold_resume_1 = res_resume_1["semantic_unit_fold"]
+    assert fold_resume_1["operator"] == "KeepRaw"
+    assert fold_resume_1["fallback_reason"] == "native_resume_retains_history"
+    assert fold_resume_1["history_erasure_mode"] == "retain_native_keep_raw"
+    assert fold_resume_1["net_savings_tokens"] is None
+    assert fold_resume_1["amortized_net_savings_tokens"] is None
+    assert fold_resume_1["bytes_saved"] == 0
+
+    # 2. Fresh start_new session on codex-cli commits FoldToReceipt as fresh_session_boundary
+    #    (never claiming in_session_surface_replace even if surface_op=replace is configured).
+    plan_fresh_1 = _plan_turn(route, "turn-fresh-commit-1")
+    assert plan_fresh_1["session"]["action"] == "start_new"
+    seen_fresh_1: list[dict] = []
+    res_fresh_1 = run_loopx_turn_once(
+        plan_fresh_1,
+        project=project,
+        runtime_root=runtime,
+        goal_id=goal_id,
+        timeout_seconds=10.0,
+        execute=True,
+        semantic_unit_fold={
+            "enabled": True,
+            "todo_id": "todo_fixture0001",
+            "context_epoch": "epoch-bound-resume-2",
+            "parent_prefix": {"goal_policy": "preserve"},
+            "exploratory_context": turn1_exp,
+            "baseline_text": bloat,
+            "surface_op": "replace",
+            "min_net_savings_tokens": 64,
+        },
+        **_completion_callbacks("todo_fixture0001", seen_fresh_1, result_kind="validated_completion"),
+    )
+    assert res_fresh_1["ok"] is True
+    fold_fresh_1 = res_fresh_1["semantic_unit_fold"]
+    assert fold_fresh_1["operator"] == "FoldToReceipt"
+    assert fold_fresh_1["history_erasure_mode"] == "fresh_session_boundary"
+
+    added = add_goal_todo(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id=goal_id,
+        role="agent",
+        text="Verify Turn 2 bound resume rejects surface_op=replace.",
+        priority="P1",
+    )
+    todo2_id = str(added["todo"]["todo_id"])
+    complete_goal_todo(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id=goal_id,
+        todo_id="todo_fixture0001",
+        agent_id="codex-fixture",
+        evidence="Todo 1 committed via fresh session boundary.",
+    )
+
+    # 3. Turn 2 with a bound codex-cli resume plan + surface_op=replace separates:
+    #    - external-observation-only (no inline covered copy): stays KeepRaw (native_resume_retains_history, 0 savings)
+    #    - digest-verified inline covered copy: enters render-cost gate, folds inline copy on positive net savings,
+    #      and stays honest (`history_erasure_mode == "retain_native_keep_raw"`, never `in_session_surface_replace`).
+    codex_argv = _codex_command(
+        codex_bin="codex",
+        project=project,
+        schema_path=None,
+        output_path=None,
+        sandbox="read-only",
+        model=None,
+        reasoning_effort=None,
+        session_id="sess-bound-resume-1",
+        mcp_server=None,
+        mcp_turn_environment={},
+    )
+    assert "resume" in codex_argv and "sess-bound-resume-1" in codex_argv
+
+    def _run_bound_resume_turn2(
+        label: str,
+        exp_payload: list[dict[str, object]] | None,
+        *,
+        min_net_savings_tokens: int = 64,
+    ) -> dict[str, object]:
+        plan_resume_2 = _plan_turn(route, f"turn-bound-resume-2-{label}")
+        plan_resume_2["session"] = {
+            **dict(plan_resume_2.get("session") or {}),
+            "action": "resume",
+            "binding_status": "compatible",
+            "context_policy": {
+                **dict((plan_resume_2.get("session") or {}).get("context_policy") or {}),
+                "mode": "resume",
+            },
+        }
+        seen_resume_2: list[dict] = []
+        fold_opt_2: dict[str, object] = {
+            "enabled": True,
+            "todo_id": todo2_id,
+            "context_epoch": "epoch-bound-resume-2",
+            "parent_prefix": {"goal_policy": "preserve"},
+            "surface_op": "replace",
+            "iteration_context": "fresh",
+            "host_id": "dsh",
+            "min_net_savings_tokens": min_net_savings_tokens,
+        }
+        if exp_payload is not None:
+            fold_opt_2["exploratory_context"] = exp_payload
+        res_resume_2 = run_loopx_turn_once(
+            plan_resume_2,
+            project=project,
+            runtime_root=runtime,
+            goal_id=goal_id,
+            timeout_seconds=10.0,
+            execute=True,
+            semantic_unit_fold=fold_opt_2,
+            **_completion_callbacks(todo2_id, seen_resume_2, result_kind="validated_progress"),
+        )
+        assert res_resume_2["ok"] is True
+        return seen_resume_2[0]
+
+    # 3a. External-observation-only (no inline covered copy) MUST stay KeepRaw with 0 savings.
+    delivered_ext = _run_bound_resume_turn2("no-inline", None)
+    fold_ext = delivered_ext["semantic_unit_fold"]
+    assert fold_ext["operator"] == "KeepRaw"
+    assert fold_ext["fallback_reason"] == "native_resume_retains_history"
+    assert fold_ext["history_erasure_mode"] == "retain_native_keep_raw"
+    assert fold_ext["bytes_saved"] == 0
+    assert fold_ext["net_savings_tokens"] is None
+
+    # 3b. Verified inline covered exploration enters the render-cost gate and folds cleanly on positive net savings.
+    inline_exp = [*turn1_exp, {"todo_id": todo2_id, "step": 0, "output": "todo2 note"}]
+    delivered_inline = _run_bound_resume_turn2("with-inline", inline_exp)
+    fold_inline = delivered_inline["semantic_unit_fold"]
+    assert isinstance(fold_inline, Mapping)
+    assert fold_inline["operator"] == "FoldToReceipt"
+    assert fold_inline["history_erasure_mode"] == "retain_native_keep_raw"
+    assert int(fold_inline["rendered_prompt_delivered_bytes"]) < int(fold_inline["rendered_prompt_baseline_bytes"])
+    assert int(fold_inline["rendered_prompt_delta_bytes"]) < 0
+    assert int(fold_inline["net_savings_tokens"]) > 0
+    delivered_inline_exp = delivered_inline["exploratory_context"]
+    assert isinstance(delivered_inline_exp, list)
+    assert all(not (isinstance(row, Mapping) and row.get("output") == bloat) for row in delivered_inline_exp)
+    assert any(isinstance(row, Mapping) and row.get("todo_id") == todo2_id for row in delivered_inline_exp)
+    assert any(
+        isinstance(row, Mapping) and row.get("replaced_by_semantic_unit_fold") is True
+        for row in delivered_inline_exp
+    )
+
+    # 3c. Verified inline copy that fails the render-cost gate still rolls back atomically to KeepRaw.
+    delivered_inline_gate_reject = _run_bound_resume_turn2(
+        "with-inline-gate-reject",
+        inline_exp,
+        min_net_savings_tokens=10_000,
+    )
+    fold_inline_reject = delivered_inline_gate_reject["semantic_unit_fold"]
+    assert isinstance(fold_inline_reject, Mapping)
+    assert fold_inline_reject["operator"] == "KeepRaw"
+    assert fold_inline_reject["fallback_reason"] == "negative_net_savings"
+    assert fold_inline_reject["bytes_saved"] == 0
+    assert delivered_inline_gate_reject["exploratory_context"] == inline_exp
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_codex_cli_turn_run_once_same_session_resume_inline_vs_external(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """End-to-end `turn run-once` on File & SQLite capturing real codex-cli subprocess argv & stdin."""
+    import sys
+
+    from tests.control_plane.host_process_fixture import write_python_host_fixture
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    goal_id = "loopx-turn-fixture"
+    agent_id = "codex-fixture"
+
+    # Add Todo 2 up front so after Turn 1 completes Todo 1, Turn 2 cleanly selects Todo 2.
+    added = add_goal_todo(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id=goal_id,
+        role="agent",
+        text="Verify same-session resume inline fold vs external KeepRaw.",
+        priority="P1",
+    )
+    todo2_id = str(added["todo"]["todo_id"])
+
+    capture_path = tmp_path / f"codex-capture-{provider}.jsonl"
+    fake_codex = write_python_host_fixture(
+        tmp_path / f"fake-codex-{provider}",
+        f'''#!{sys.executable}
+import json, os, pathlib, re, sys
+
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+match = re.search(r'"turn_key":"([^"]+)"', prompt)
+assert match is not None
+turn_key = match.group(1)
+capture = pathlib.Path({str(capture_path)!r})
+with capture.open("a", encoding="utf-8") as handle:
+    handle.write(json.dumps({{
+        "turn_key": turn_key,
+        "argv": args,
+        "stdin_bytes": len(prompt.encode("utf-8")),
+        "stdin": prompt,
+    }}) + "\\n")
+print(json.dumps({{"type": "thread.started", "thread_id": "session-inline-fold-0001"}}), flush=True)
+output_path = pathlib.Path(args[args.index("--output-last-message") + 1])
+result_kind = os.environ.get("FAKE_CODEX_RESULT_KIND", "validated_progress")
+is_complete = result_kind == "validated_completion"
+output_path.write_text(json.dumps({{
+    "schema_version": "loopx_turn_result_v0",
+    "turn_key": turn_key,
+    "result_kind": result_kind,
+    "completed_phases": ["host_execute", "typed_result"],
+    "classification": "todo_fold_e2e",
+    "recommended_action": "continue next todo" if is_complete else "keep working",
+    "next_action": "continue next todo" if is_complete else "keep working",
+    "delivery_batch_scale": "implementation",
+    "delivery_outcome": "primary_goal_outcome" if is_complete else "outcome_progress",
+    "vision_unchanged_reason": "Goal acceptance remains unchanged.",
+    "summary": f"Codex fixture finished with {{result_kind}}.",
+    "work_evidence": ["artifact:codex-inline-fold"],
+    "validation_evidence": ["check:codex-inline-fold"],
+}}), encoding="utf-8")
+''',
+    )
+
+    shared_parent_prefix = {"goal_policy": "preserve parent KV prefix Q verbatim", "repo": "loopx"}
+    bloat_suffix = "verbose exploratory grep output for todo_fixture0001 " * 260
+    turn1_exp = [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat_suffix}]
+    next_obs = tmp_path / f"next-obs-{provider}.txt"
+    next_obs.write_text("NEXT_OBS_E2E_OK=true\n", encoding="utf-8")
+
+    def _run_cli_turn(turn_instance_id: str, fold_cfg: dict[str, object], *, result_kind: str) -> dict:
+        monkeypatch.setenv("FAKE_CODEX_RESULT_KIND", result_kind)
+        code, payload = _invoke_cli_json(
+            route,
+            [
+                "turn",
+                "run-once",
+                "--goal-id",
+                goal_id,
+                "--agent-id",
+                agent_id,
+                "--host",
+                "codex-cli",
+                "--project",
+                str(project),
+                "--codex-bin",
+                str(fake_codex),
+                "--codex-sandbox",
+                "read-only",
+                "--no-global-sync",
+                "--iteration-context",
+                "resume",
+                "--turn-instance-id",
+                turn_instance_id,
+                "--validation-command-json",
+                json.dumps([sys.executable, "-c", "pass"]),
+                "--semantic-unit-fold-json",
+                json.dumps(fold_cfg),
+                "--execute",
+            ],
+        )
+        assert code == 0, payload
+        assert payload["ok"] is True, payload
+        return payload
+
+    # Turn 1: fresh session starts & binds `session-inline-fold-0001`, settles Todo 1, commits FoldToReceipt.
+    res1 = _run_cli_turn(
+        "turn-e2e-inline-1",
+        {
+            "enabled": True,
+            "todo_id": "todo_fixture0001",
+            "context_epoch": "epoch-e2e-inline-1",
+            "parent_prefix": shared_parent_prefix,
+            "exploratory_context": turn1_exp,
+            "baseline_text": bloat_suffix,
+            "obs_next_cmd": {"command": ["cat", str(next_obs)], "max_output_bytes": 4096},
+            "min_net_savings_tokens": 64,
+        },
+        result_kind="validated_completion",
+    )
+    assert res1["semantic_unit_fold"]["operator"] == "FoldToReceipt"
+    assert res1["semantic_unit_fold"]["history_erasure_mode"] == "fresh_session_boundary"
+
+    # Turn 2A: SAME Codex session (`exec resume session-inline-fold-0001`) WITH Todo 1's verified covered records
+    # explicitly passed inline -> folds via render-cost gate and strictly shrinks subprocess stdin bytes.
+    inline_turn2_exp = [*turn1_exp, {"todo_id": todo2_id, "step": 0, "output": "fresh todo2 kickoff note"}]
+    res2_inline = _run_cli_turn(
+        "turn-e2e-inline-2a",
+        {
+            "enabled": True,
+            "todo_id": todo2_id,
+            "context_epoch": "epoch-e2e-inline-1",
+            "parent_prefix": shared_parent_prefix,
+            "exploratory_context": inline_turn2_exp,
+            "min_net_savings_tokens": 64,
+        },
+        result_kind="validated_progress",
+    )
+    assert res2_inline["ok"] is True
+
+    # Turn 2B: SAME Codex session (`exec resume session-inline-fold-0001`) WITHOUT inline covered copy
+    # (external-observation-only) even with `surface_op="replace"` -> stays KeepRaw with 0 phantom savings.
+    res2_external = _run_cli_turn(
+        "turn-e2e-inline-2b",
+        {
+            "enabled": True,
+            "todo_id": todo2_id,
+            "context_epoch": "epoch-e2e-inline-1",
+            "parent_prefix": shared_parent_prefix,
+            "surface_op": "replace",
+            "min_net_savings_tokens": 64,
+        },
+        result_kind="validated_progress",
+    )
+    assert res2_external["ok"] is True
+
+    captures = [json.loads(line) for line in capture_path.read_text(encoding="utf-8").splitlines()]
+    assert len(captures) == 3
+    cap_t1, cap_t2_inline, cap_t2_external = captures
+
+    # Turn 1 started fresh; Turn 2A and Turn 2B both resumed the EXACT same Codex session.
+    assert "resume" not in cap_t1["argv"]
+    assert "exec" in cap_t2_inline["argv"] and "resume" in cap_t2_inline["argv"]
+    assert "session-inline-fold-0001" in cap_t2_inline["argv"]
+    assert "exec" in cap_t2_external["argv"] and "resume" in cap_t2_external["argv"]
+    assert "session-inline-fold-0001" in cap_t2_external["argv"]
+
+    # Turn 2A folded the verified inline copy cleanly, strictly reducing stdin bytes vs Turn 2A's unfolded baseline!
+    assert "verbose exploratory grep output for todo_fixture0001" in cap_t1["stdin"]
+    assert "verbose exploratory grep output for todo_fixture0001" not in cap_t2_inline["stdin"]
+    assert "[Semantic-Unit Fold Receipt mu | trust=tool]" in cap_t2_inline["stdin"]
+    assert "NEXT_OBS_E2E_OK=true" in cap_t2_inline["stdin"]
+    assert "fresh todo2 kickoff note" in cap_t2_inline["stdin"]
+    assert cap_t2_inline["stdin_bytes"] < cap_t1["stdin_bytes"]
+
+    # Inspect exact durable Turn 2A and Turn 2B journal records for prompt-gate & KeepRaw audit parity.
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+
+    journal_t2_inline = json.loads(
+        turn_journal_path(runtime, goal_id=goal_id, turn_key=str(cap_t2_inline["turn_key"])).read_text(encoding="utf-8")
+    )
+    inline_audit = journal_t2_inline["semantic_unit_fold"]
+    assert inline_audit["operator"] == "FoldToReceipt"
+    assert inline_audit["history_erasure_mode"] == "retain_native_keep_raw"
+    assert inline_audit["rendered_prompt_delivered_bytes"] == cap_t2_inline["stdin_bytes"]
+    assert inline_audit["rendered_prompt_delivered_bytes"] < inline_audit["rendered_prompt_baseline_bytes"] - 10_000
+    assert inline_audit["rendered_prompt_delta_bytes"] < -10_000
+    assert inline_audit["net_savings_tokens"] > 0
+
+    # Turn 2B (external-only on same-session resume with surface_op=replace) stayed KeepRaw with 0 phantom savings.
+    assert "KeepRaw: reason=native_resume_retains_history" in cap_t2_external["stdin"]
+    assert "[Semantic-Unit Fold Receipt mu | trust=tool]" not in cap_t2_external["stdin"]
+    journal_t2_external = json.loads(
+        turn_journal_path(runtime, goal_id=goal_id, turn_key=str(cap_t2_external["turn_key"])).read_text(encoding="utf-8")
+    )
+    external_audit = journal_t2_external["semantic_unit_fold"]
+    assert external_audit["operator"] == "KeepRaw"
+    assert external_audit["fallback_reason"] == "native_resume_retains_history"
+    assert external_audit["bytes_saved"] == 0
+    assert external_audit["net_savings_tokens"] is None
+    assert external_audit["history_erasure_mode"] == "retain_native_keep_raw"

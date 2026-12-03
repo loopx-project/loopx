@@ -1,6 +1,8 @@
 """The combined CLI retains exact-Turn authority, recovery and task freedom."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import copy
 import os
@@ -13,10 +15,64 @@ import sys
 import pytest
 
 from canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 from test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, REPO_ROOT, TODO_ID, TURN_ID, _heartbeat_receipt_count, _initialize_fixture_authority,
-    _run_cli, _run_generated_cli, _spend_run_count, _write_fixture,
+    _run_cli as _run_cli_subprocess, _run_generated_cli as _run_generated_cli_subprocess,
+    _spend_run_count, _write_fixture,
 )
+
+
+def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path) -> tuple[int, str]:
+    from loopx.entrypoint import main as loopx_entrypoint_main
+
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    previous = Path.cwd()
+    os.chdir(cwd)
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                rc = loopx_entrypoint_main(argv)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    finally:
+        os.chdir(previous)
+    return rc, stdout.getvalue()
+
+
+def _run_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path = REPO_ROOT,
+    raw_guard: bool = True,
+    via_subprocess: bool = False,
+) -> tuple[int, dict]:
+    if via_subprocess:
+        return _run_cli_subprocess(registry_path, runtime, *args, cwd=cwd, raw_guard=raw_guard)
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    argv = ["--registry", str(registry_path), "--runtime-root", str(runtime), "--format", "json", *args]
+    rc, stdout = _invoke_loopx_entrypoint(argv, cwd=cwd)
+    return rc, json.loads(stdout)
+
+
+def _run_generated_cli(
+    command: str,
+    *,
+    registry_path: Path,
+    cwd: Path = REPO_ROOT,
+    via_subprocess: bool = False,
+) -> tuple[int, dict]:
+    if via_subprocess:
+        return _run_generated_cli_subprocess(command, registry_path=registry_path, cwd=cwd)
+    argv = shlex.split(command)
+    assert argv[0] in {"loopx", str(Path(sys.executable).parent / "loopx")}
+    if "--registry" not in argv:
+        argv[1:1] = ["--registry", str(registry_path)]
+    rc, stdout = _invoke_loopx_entrypoint(argv[1:], cwd=cwd)
+    return rc, read_cli_policy_payload(stdout, returncode=rc)
 
 
 def _ready_settlement_guard(tmp_path, monkeypatch, project, runtime, registry, progressive, *, claim_after_guard,
@@ -146,7 +202,12 @@ def test_ready_native_guard_publishes_a_runnable_settlement_plan(tmp_path, monke
         assert owed["effect_id"] == identity["effect_id"] and owed["kind"] == "quota_spend"
         rc, result = _run_generated_cli(owed["command"], registry_path=registry, cwd=project)
     else:
-        rc, result = _run_generated_cli(command, registry_path=registry, cwd=project)
+        rc, result = _run_generated_cli(
+            command,
+            registry_path=registry,
+            cwd=project,
+            via_subprocess=(case == "combined" and not complete),
+        )
     assert rc == 0 and result["ok"] and result["settlement_identity"] == identity, result
     assert result["settlement_progress"]["state"] == "settled"
     assert result["settlement_identity"] == identity
@@ -663,7 +724,7 @@ def test_combined_settlement_uses_producing_worktree_and_originating_cli(
     project, runtime, registry, _delivery = _repository_delivery(tmp_path, provider)
     binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
                "--todo-id", TODO_ID, "--turn-instance-id", TURN_ID]
-    rc, guard = _run_cli(registry, runtime, "quota", "should-run", "--codex-app", *binding, cwd=project)
+    rc, guard = _run_cli(registry, runtime, "quota", "should-run", "--codex-app", *binding, cwd=project, via_subprocess=True)
     assert rc == 0, guard
     identity = guard["interaction_contract"]["cli_channel"]["settlement_plan"]["identity"]
     refresh = ["refresh-state", *binding, "--classification", "verified_worktree",
@@ -671,13 +732,275 @@ def test_combined_settlement_uses_producing_worktree_and_originating_cli(
                "--delivery-boundary", "in_flight_continuation", "--no-global-sync", "--suppress-external-sinks",
                "--delivery-workspace-path", "../producing workspace", "--settle-turn"]
     for replay in (False, True):
-        rc, result = _run_cli(registry, runtime, *refresh, cwd=project)
+        rc, result = _run_cli(registry, runtime, *refresh, cwd=project, via_subprocess=True)
         assert rc == 0, result
         assert result["settlement_progress"]["state"] == "settled"
         assert result["settlement_identity"] == identity
         assert result["delivery_workspace"]["workspace_kind"] == "independent_git_worktree"
         assert _spend_run_count(runtime) == 1
         assert result.get("idempotent_replay", False) is replay
+
+
+def _foreign_git_repository(root: Path) -> tuple[Path, Path]:
+    repo = root / "foreign repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                    "https://github.com/example/other.git"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=Fixture", "-c",
+                    "user.email=fixture@example.test", "commit", "--allow-empty", "-qm", "foreign"], check=True)
+    worktree = root / "foreign worktree"
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", str(worktree)],
+                   check=True, capture_output=True)
+    return repo, worktree
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("registry_mode", ["default", "relative", "absolute"])
+def test_rejected_writeback_preserves_the_explicit_workspace_for_reentry(
+    tmp_path, monkeypatch, provider, registry_mode,
+):
+    from contextlib import chdir, redirect_stdout
+    from io import StringIO
+    from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+    from loopx.cli_commands import project_lifecycle_refresh_state as refresh_command
+    from loopx.entrypoint import main
+    from loopx.file_lock import LockAcquireTimeoutError
+    from loopx.state_refresh import render_state_refresh_markdown
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    project, runtime, registry, delivery = _repository_delivery(tmp_path, provider)
+    config = json.loads(registry.read_text())
+    config["goals"][0]["coordination"]["registered_agents"].append("fixture-peer")
+    config["goals"][0]["workspace_guard_policy"] = {"peer_independent_worktree_required": True}
+    registry.write_text(json.dumps(config))
+    scope = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID]
+    turn = ["--turn-instance-id", TURN_ID]
+
+    def invoke(cwd, arguments):
+        stdout = StringIO()
+        with chdir(cwd), redirect_stdout(stdout):
+            code = main(arguments)
+        return code, read_cli_policy_payload(stdout.getvalue(), returncode=code)
+
+    admit_route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    if registry_mode == "default":
+        refresh_route = ["--runtime-root", str(runtime), "--format", "json"]
+    elif registry_mode == "relative":
+        refresh_route = ["--registry", "./.loopx/registry.json", "--runtime-root", str(runtime), "--format", "json"]
+    else:
+        refresh_route = admit_route
+
+    code, admitted = invoke(delivery, [*admit_route, "quota", "should-run", "--codex-app",
+                                       "--context-delivery", "off", *scope, *turn])
+    assert code == 0 and admitted["normal_delivery_allowed"], admitted
+    identity = admitted["heartbeat_receipt"]["settlement_identity"]
+    refresh = ["refresh-state", *scope, "--classification", "verified_worktree",
+               "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
+               "--delivery-boundary", "in_flight_continuation", "--no-global-sync", "--suppress-external-sinks",
+               "--delivery-workspace-path", "../producing workspace", "--settle-turn"]
+
+    def unavailable_lock(**_):
+        raise LockAcquireTimeoutError(
+            incident={"operator_action": "retry the original writeback"},
+            incident_recorded=False, incident_channel="fixture",
+        )
+
+    with monkeypatch.context() as fault:
+        fault.setattr(refresh_command, "refresh_state_run", unavailable_lock)
+        code, refused = invoke(project, [*refresh_route, *refresh, *turn])
+        missing_workspace = refresh.copy()
+        missing_workspace[missing_workspace.index("--delivery-workspace-path") + 1] = "unavailable"
+        missing_code, missing = invoke(project, [*refresh_route, *missing_workspace, *turn])
+    assert code == 1 and refused["appended"] is False, refused
+    assert refused["error_code"] == "lock_acquire_timeout", refused
+    recovery = refused["settlement_recovery"]
+    assert missing_code == 1 and missing["appended"] is False, missing
+    assert "delivery_workspace_path" not in missing["settlement_recovery"]
+    assert missing["settlement_recovery"]["next_cli_actions"] == recovery["next_cli_actions"]
+    assert recovery["settlement_identity"] == identity
+    command = shlex.split(recovery["next_cli_actions"][0])
+    emitted_registry = Path(command[command.index("--registry") + 1])
+    assert emitted_registry.is_absolute() and emitted_registry.samefile(registry), command
+    code, wrong_workspace = invoke(project, command[1:])
+    assert code == 0 and wrong_workspace["effective_action"] == "agent_workspace_repair", wrong_workspace
+    assert _spend_run_count(runtime) == 0
+
+    working_directory = Path(recovery["delivery_workspace_path"])
+    assert working_directory.is_absolute() and working_directory.samefile(delivery)
+    assert str(working_directory) in render_state_refresh_markdown(refused)
+    code, reentered = invoke(working_directory, command[1:])
+    assert code == 0 and reentered["normal_delivery_allowed"], reentered
+    assert reentered["heartbeat_receipt"]["settlement_identity"] == identity
+    assert _spend_run_count(runtime) == 0
+    for replay in (False, True):
+        code, settled = invoke(project, [*refresh_route, *refresh, *turn])
+        assert code == 0 and settled["settlement_progress"]["state"] == "settled", settled
+        assert settled["settlement_identity"] == identity
+        assert _spend_run_count(runtime) == 1
+        assert settled.get("idempotent_replay", False) is replay
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("multi_agent", [True, False])
+def test_rejected_writeback_omits_ineligible_delivery_workspaces(
+    tmp_path, monkeypatch, provider, multi_agent,
+):
+    from contextlib import chdir, redirect_stdout
+    from io import StringIO
+    from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+    from loopx.cli_commands import project_lifecycle_refresh_state as refresh_command
+    from loopx.entrypoint import main
+    from loopx.file_lock import LockAcquireTimeoutError
+    from loopx.state_refresh import render_state_refresh_markdown
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry, delivery = _repository_delivery(tmp_path, provider)
+    if multi_agent:
+        config = json.loads(registry.read_text())
+        config["goals"][0]["coordination"]["registered_agents"].append("fixture-peer")
+        config["goals"][0]["workspace_guard_policy"] = {"peer_independent_worktree_required": True}
+        registry.write_text(json.dumps(config))
+    non_git = tmp_path / "plain workspace"
+    non_git.mkdir()
+    foreign_repo, foreign_worktree = _foreign_git_repository(tmp_path)
+    regular_file = tmp_path / "not-a-directory.txt"
+    regular_file.write_text("fixture\n", encoding="utf-8")
+
+    scope = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID]
+    turn = ["--turn-instance-id", TURN_ID]
+    route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+
+    def invoke(cwd, arguments):
+        stdout = StringIO()
+        with chdir(cwd), redirect_stdout(stdout):
+            code = main(arguments)
+        return code, read_cli_policy_payload(stdout.getvalue(), returncode=code)
+
+    code, admitted = invoke(delivery, [*route, "quota", "should-run", "--codex-app",
+                                       "--context-delivery", "off", *scope, *turn])
+    assert code == 0 and admitted["normal_delivery_allowed"], admitted
+    identity = admitted["heartbeat_receipt"]["settlement_identity"]
+
+    def refresh_for(workspace_arg: str) -> list[str]:
+        return [
+            "refresh-state", *scope, "--classification", "verified_worktree",
+            "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
+            "--delivery-boundary", "in_flight_continuation", "--no-global-sync", "--suppress-external-sinks",
+            "--delivery-workspace-path", workspace_arg, "--settle-turn", *turn,
+        ]
+
+    illegal_directories = [str(non_git), str(foreign_repo), str(foreign_worktree)]
+    if multi_agent:
+        illegal_directories.insert(0, str(project))
+
+    # Real writeback validation rejections must never echo an illegal directory.
+    for illegal in illegal_directories:
+        code, rejected = invoke(project, [*route, *refresh_for(illegal)])
+        assert code == 1 and rejected["appended"] is False, (illegal, rejected)
+        recovery = rejected["settlement_recovery"]
+        assert recovery["settlement_identity"] == identity
+        assert "delivery_workspace_path" not in recovery, (illegal, recovery)
+        assert "Run the recovery guard from" not in render_state_refresh_markdown(rejected)
+        assert _spend_run_count(runtime) == 0
+
+    def unavailable_lock(**_):
+        raise LockAcquireTimeoutError(
+            incident={"operator_action": "retry the original writeback"},
+            incident_recorded=False, incident_channel="fixture",
+        )
+
+    # Even when writeback fails before workspace validation (e.g. lock timeout),
+    # illegal directories, files, and missing paths are omitted while the valid worktree is kept.
+    with monkeypatch.context() as fault:
+        fault.setattr(refresh_command, "refresh_state_run", unavailable_lock)
+        code, valid = invoke(project, [*route, *refresh_for("../producing workspace")])
+        assert code == 1 and valid["appended"] is False, valid
+        valid_workspace = Path(valid["settlement_recovery"]["delivery_workspace_path"])
+        assert valid_workspace.is_absolute() and valid_workspace.samefile(delivery)
+        for bad_target in [*illegal_directories, str(regular_file), "unavailable"]:
+            code, refused = invoke(project, [*route, *refresh_for(bad_target)])
+            assert code == 1 and refused["appended"] is False, (bad_target, refused)
+            recovery = refused["settlement_recovery"]
+            assert recovery["settlement_identity"] == identity
+            assert "delivery_workspace_path" not in recovery, (bad_target, recovery)
+            assert recovery["next_cli_actions"] == valid["settlement_recovery"]["next_cli_actions"]
+            assert "Run the recovery guard from" not in render_state_refresh_markdown(refused)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_rejected_writeback_rejects_foreign_repo_without_declared_task_repository(
+    tmp_path, monkeypatch, provider,
+):
+    from contextlib import chdir, redirect_stdout
+    from io import StringIO
+    from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+    from loopx.cli_commands import project_lifecycle_refresh_state as refresh_command
+    from loopx.entrypoint import main
+    from loopx.file_lock import LockAcquireTimeoutError
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_fixture(tmp_path)
+    state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
+    state.write_text(state.read_text().replace(
+        "action_kind=validate", "action_kind=implement required_write_scopes=loopx/"))
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    subprocess.run(["git", "-C", str(project), "remote", "add", "origin",
+                    "https://github.com/example/delivery.git"], check=True)
+    subprocess.run(["git", "-C", str(project), "-c", "user.name=Fixture", "-c",
+                    "user.email=fixture@example.test", "commit", "--allow-empty", "-qm", "fixture"], check=True)
+    delivery = tmp_path / "producing workspace"
+    subprocess.run(["git", "-C", str(project), "worktree", "add", "--detach", str(delivery)],
+                   check=True, capture_output=True)
+    _initialize_fixture_authority(project, runtime, provider=provider)
+    config = json.loads(registry.read_text())
+    config["goals"][0]["coordination"]["registered_agents"].append("fixture-peer")
+    config["goals"][0]["coordination"]["write_scope"] = ["loopx/"]
+    config["goals"][0]["workspace_guard_policy"] = {"peer_independent_worktree_required": True}
+    registry.write_text(json.dumps(config))
+    non_git = tmp_path / "plain workspace"
+    non_git.mkdir()
+    foreign_repo, foreign_worktree = _foreign_git_repository(tmp_path)
+
+    scope = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID]
+    turn = ["--turn-instance-id", TURN_ID]
+    route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+
+    def invoke(cwd, arguments):
+        stdout = StringIO()
+        with chdir(cwd), redirect_stdout(stdout):
+            code = main(arguments)
+        return code, read_cli_policy_payload(stdout.getvalue(), returncode=code)
+
+    code, admitted = invoke(delivery, [*route, "quota", "should-run", "--codex-app",
+                                       "--context-delivery", "off", *scope, *turn])
+    assert code == 0 and admitted["normal_delivery_allowed"], admitted
+
+    def unavailable_lock(**_):
+        raise LockAcquireTimeoutError(
+            incident={"operator_action": "retry the original writeback"},
+            incident_recorded=False, incident_channel="fixture",
+        )
+
+    def refresh_for(workspace_arg: str) -> list[str]:
+        return [
+            "refresh-state", *scope, "--classification", "verified_worktree",
+            "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
+            "--delivery-boundary", "in_flight_continuation", "--no-global-sync", "--suppress-external-sinks",
+            "--delivery-workspace-path", workspace_arg, "--settle-turn", *turn,
+        ]
+
+    with monkeypatch.context() as fault:
+        fault.setattr(refresh_command, "refresh_state_run", unavailable_lock)
+        code, valid = invoke(project, [*route, *refresh_for("../producing workspace")])
+        assert code == 1 and Path(valid["settlement_recovery"]["delivery_workspace_path"]).samefile(delivery)
+        for illegal in (str(project), str(non_git), str(foreign_repo), str(foreign_worktree)):
+            code, refused = invoke(project, [*route, *refresh_for(illegal)])
+            assert code == 1 and refused["appended"] is False, (illegal, refused)
+            assert "delivery_workspace_path" not in refused["settlement_recovery"], (illegal, refused)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
