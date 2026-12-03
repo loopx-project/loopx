@@ -52,6 +52,7 @@ from ...entrypoint import pin_utf8_stdio
 from ..capabilities import HostHarnessCapabilities, _register_builtin_host_capabilities
 from ..oar_client import OarHostError, OarSessionClient, default_oar_client
 from .host_failure_map import classify_dsh_failure, classify_dsh_terminal_reason
+from .turn_session import DshSession as DshSession, DshSessionPreparer
 
 DSH_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabilities(
     HostHarnessCapabilities(
@@ -230,7 +231,7 @@ def _oar_prompt_result_to_outcome(
 def run_dsh_turn(
     *,
     prompt: str,
-    session_id: str,
+    session_id: str | None,
     workspace: Path,
     session_root: Path,
     provider: str,
@@ -242,7 +243,8 @@ def run_dsh_turn(
     request_timeout_seconds: float | None,
     env: Mapping[str, str] | None = None,
     resume_existing: bool = False,
-    store_created_session: Callable[[], None] | None = None,
+    confirm_resume: Callable[[], None] | None = None,
+    store_created_session: Callable[[str], None] | None = None,
     before_prompt: Callable[[], None] | None = None,
     oar_client: OarSessionClient | None = None,
 ) -> dict[str, Any]:
@@ -252,6 +254,8 @@ def run_dsh_turn(
         if reasoning_effort is not None
         else None
     )
+    if resume_existing and not session_id:
+        raise BuiltInHostError("dsh_session_binding_missing", failure_kind="contract_rejected")
     open_params = build_oar_dsh_session_params(
         provider=provider,
         model=model,
@@ -276,10 +280,16 @@ def run_dsh_turn(
             ) from exc
         raise
     session_key = str(opened["session_key"])
-    native_session_id = str(opened.get("native_session_id") or session_id)
+    native_session_id = opened.get("native_session_id")
     try:
+        if not isinstance(native_session_id, str) or not native_session_id.strip():
+            if resume_existing or store_created_session is not None or not session_id:
+                raise BuiltInHostError("dsh_session_identity_missing", failure_kind="contract_rejected")
+            native_session_id = session_id
         if resume_existing and native_session_id != session_id:
             raise BuiltInHostError("dsh_session_restore_failed", failure_kind="contract_rejected")
+        if confirm_resume is not None:
+            confirm_resume()
         if before_prompt is not None:
             before_prompt()
         prompt_payload: dict[str, object] = {"sessionKey": session_key, "input": prompt}
@@ -298,7 +308,7 @@ def run_dsh_turn(
         _oar_prompt_result_to_outcome(prompt_result, session_id=native_session_id)
     )
     if store_created_session is not None and terminal_error_reason(outcome) is None:
-        store_created_session()
+        store_created_session(native_session_id)
     return outcome
 
 
@@ -369,17 +379,6 @@ class DshHostConfig:
         return managed_execution_profile(
             provider=self.provider, model=self.model, reasoning_effort=self.reasoning_effort,
         )
-
-
-@dataclass(frozen=True)
-class DshSession:
-    resume_existing: bool = False
-    store_created: Callable[[], None] | None = None
-
-
-DshSessionPreparer = Callable[
-    [Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]], DshSession | None,
-]
 
 
 def _work_identity(
@@ -464,8 +463,7 @@ def _execute_turn_host_request(
             if prepare_session is not None:
                 session = prepare_session(request, work_identity, runner_arguments)
                 if session is not None:
-                    runner_arguments["resume_existing"] = session.resume_existing
-                    runner_arguments["store_created_session"] = session.store_created
+                    runner_arguments.update(session.runner_options())
             if before_prompt is not None:
                 runner_arguments["before_prompt"] = before_prompt
         dsh_home.mkdir(parents=True, exist_ok=True)
