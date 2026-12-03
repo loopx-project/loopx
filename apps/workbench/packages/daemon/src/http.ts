@@ -37,6 +37,8 @@ import { teamMessage } from './teams.js';
 
 export interface HttpDeps {
   loopx?: LoopxService;
+  /** Optional explicit LoopX Core URL override (defaults to `loopx.coreEndpoint` when attached). */
+  coreUrl?: URL;
   push?: PushService;
   feishu?: FeishuChat;
   manager: ThreadManager;
@@ -365,7 +367,7 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     // LoopX core (goals, todos, steward, status): forwarded as is, behind this hub's own auth.
     const core = corePath(path);
-    if (core !== null) return proxyToCore(req, res, core, url.search);
+    if (core !== null) return proxyToCore(req, res, core, url.search, deps.coreUrl ?? deps.loopx?.coreEndpoint);
     if (path.startsWith('/api/loopx/') && deps.loopx && await deps.loopx.handle(req, res, path, url)) return;
 
     const parts = path.split('/').filter(Boolean); // ['api', ...]
@@ -947,10 +949,12 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (method === 'GET' && path === '/api/steward/ledger') {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward ledger unavailable');
       const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
-      return sendJson(res, 200, deps.stewardLedger.ledgerRead({
+      const core = deps.coreUrl ?? deps.loopx?.coreEndpoint;
+      return sendJson(res, 200, await deps.stewardLedger.readLedger({
         cursor: url.searchParams.get('cursor'),
         limit,
         includeDoneSince: url.searchParams.get('includeDoneSince'),
+        ...(core !== undefined ? { coreUrl: core } : {}),
       }));
     }
 
@@ -1062,7 +1066,12 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     if (method === 'GET' && path === '/api/steward/surface') {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward surface unavailable');
-      return sendJson(res, 200, deps.stewardLedger.inbox.surface());
+      const core = deps.coreUrl ?? deps.loopx?.coreEndpoint;
+      return sendJson(
+        res,
+        200,
+        await deps.stewardLedger.inbox.surface(core !== undefined ? { coreUrl: core } : {}),
+      );
     }
 
     if (path === '/api/steward/concerns') {
@@ -1204,6 +1213,48 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
       const threadId = decodeURIComponent(stewardAlertMatch[1]!);
       return sendJson(res, 200, deps.stewardLedger.supervision.dismissAlert(threadId));
+    }
+
+    const stewardCoreActionDismissMatch = /^\/api\/steward\/core-actions\/([^/]+)\/dismiss$/.exec(path);
+    if (method === 'POST' && stewardCoreActionDismissMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward inbox unavailable');
+      const proposalId = decodeURIComponent(stewardCoreActionDismissMatch[1]!);
+      return sendJson(res, 200, deps.stewardLedger.inbox.dismissCoreAction(proposalId));
+    }
+
+    const stewardTaskPromoteMatch = /^\/api\/steward\/tasks\/([^/]+)\/promote-goal$/.exec(path);
+    if (method === 'POST' && stewardTaskPromoteMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward promote unavailable');
+      const taskId = decodeURIComponent(stewardTaskPromoteMatch[1]!);
+      const body = await readJson(req);
+      const mode = body.mode !== undefined ? body.mode : typeof body.goalId === 'string' && body.goalId.trim() ? 'attach' : 'create';
+      if (
+        body.permission !== undefined &&
+        body.permission !== null &&
+        body.permission !== 'read_only' &&
+        body.permission !== 'workspace_auto'
+      ) {
+        throw new HttpError(400, 'permission must be read_only or workspace_auto');
+      }
+      return sendJson(
+        res,
+        200,
+        await deps.stewardLedger.dispatch.promoteTaskToGoal(taskId, {
+          mode,
+          goalId: typeof body.goalId === 'string' ? body.goalId : undefined,
+          title: typeof body.title === 'string' ? body.title : undefined,
+          objective: typeof body.objective === 'string' ? body.objective : undefined,
+          completion: typeof body.completion === 'string' ? body.completion : undefined,
+          boundary: typeof body.boundary === 'string' ? body.boundary : undefined,
+          permission:
+            body.permission === 'read_only' || body.permission === 'workspace_auto'
+              ? body.permission
+              : undefined,
+          cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
+          agent: typeof body.agent === 'string' ? body.agent : undefined,
+          acceptLanguage: typeof req.headers['accept-language'] === 'string' ? req.headers['accept-language'] : undefined,
+        }),
+      );
     }
 
     const stewardTaskReviewMatch = /^\/api\/steward\/tasks\/([^/]+)\/(review|reviews)$/.exec(path);

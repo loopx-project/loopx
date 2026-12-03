@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { request as httpRequest } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -11,6 +11,7 @@ import { ThreadManager } from '../src/threads.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { Workdirs } from '../src/workdirs.js';
 import { LocalSessions } from '../src/local-sessions.js';
+import { LoopxService } from '../src/adapters/loopx/service.js';
 import { StewardLedgerService, stewardServer } from '../src/steward-ledger.js';
 import { createHttpServer, listenPrivate } from '../src/http.js';
 import { GramExclusionIndex } from '../src/gram-exclusion-index.js';
@@ -630,5 +631,251 @@ test('sessions/find applies repo and agent scope before external history I/O and
     assert.ok(maxInFlight <= 4, `expected bounded concurrency <= 4, got ${maxInFlight}`);
   } finally {
     await h.close();
+  }
+});
+
+test('readLedger() synthesizes Core Goals + supervised tasks + local sessions, deduplicates ONLY explicit bindings (never by cwd/title), and fails open', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'steward-ledger-3src-'));
+  const repoDir = join(dir, 'shared-repo');
+  mkdirSync(repoDir, { recursive: true });
+  const nowIso = new Date().toISOString();
+
+  const externalSessions: AgentSessionSummary[] = [
+    {
+      id: 'ext-same-title',
+      cwd: repoDir,
+      title: '支付对账专项', // EXACT SAME title and cwd as Core Goal `goal-unlinked`, NO explicit binding!
+      updatedAt: nowIso,
+    },
+  ];
+  const adapter = new FakeCliAdapter(externalSessions, {});
+  const adapters = new Map<string, AgentAdapter>([['codex', adapter]]);
+  const store = new Store(dir);
+  const dirs = new Workdirs([repoDir], join(dir, 'dirs.json'), join(dir, 'scratch'));
+  const manager = new ThreadManager(store, adapters, dirs, new AttachmentStore(dir));
+  const localSessions = new LocalSessions(
+    {
+      adapters,
+      workdirs: () => [repoDir],
+      hidden: () => [],
+      importedSessions: () => store.agentSessionOwners(),
+      instances: () => [{ id: 'codex', hidden: false, store: 'codex:' }],
+    },
+    { enabled: true },
+  );
+  await localSessions.scan();
+
+  const mockCore = createServer((req, res) => {
+    if (req.url === '/status.json') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          served_at: nowIso,
+          run_history: {
+            goals: [
+              {
+                id: 'goal-bound',
+                display_name: '订单链路性能优化',
+                status: 'active',
+                activation_state: 'active',
+                updated_at: nowIso,
+              },
+              {
+                id: 'goal-unlinked',
+                display_name: '支付对账专项',
+                status: 'active',
+                activation_state: 'active',
+                updated_at: nowIso,
+              },
+            ],
+          },
+          attention_queue: {
+            items: [
+              {
+                goal_id: 'goal-bound',
+                waiting_on: 'user',
+                recommended_action: '确认压测阈值',
+                user_todos: { open_count: 1, done_count: 0, total_count: 1, first_open_items: [{ text: '确认压测阈值' }] },
+                agent_todos: { open_count: 2, done_count: 1, total_count: 3 },
+              },
+              {
+                goal_id: 'goal-unlinked',
+                waiting_on: 'agent',
+                active_state_next_action: '继续跑对账脚本',
+                user_todos: { open_count: 0, done_count: 0, total_count: 0 },
+                agent_todos: { open_count: 1, done_count: 0, total_count: 1, first_open_items: [{ text: '核对昨日账单' }] },
+              },
+            ],
+          },
+        }),
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => mockCore.listen(0, '127.0.0.1', r));
+  const coreUrl = new URL(`http://127.0.0.1:${(mockCore.address() as AddressInfo).port}`);
+  const loopx = new LoopxService({ dataDir: dir, adapters, dirs, core: coreUrl });
+  loopx.attach(manager);
+  manager.loopx = loopx;
+
+  const ledger = new StewardLedgerService({
+    store,
+    manager,
+    localSessions,
+    adapters,
+    loopx,
+    coreUrl,
+    dataDir: dir,
+  });
+
+  try {
+    // 1. Explicitly bound Workbench thread -> MUST deduplicate into `goal:goal-bound` via LoopxBinding!
+    const boundThread = await manager.createThread({ agent: 'codex', cwd: repoDir, title: '订单链路性能优化' });
+    loopx.bindings.set(boundThread.id, {
+      goalId: 'goal-bound',
+      goalAgentId: 'codex',
+      managedAgentId: null,
+      goalInstanceId: null,
+      workspace: repoDir,
+      permission: 'workspace_auto',
+      goalTitle: '订单链路性能优化',
+      basis: 'workbench',
+      source: 'launch',
+    });
+
+    // 2. Unbound Workbench supervised task with the EXACT SAME title & cwd as `goal-unlinked` -> MUST NOT merge!
+    const sameTitleThread = await manager.createThread({ agent: 'codex', cwd: repoDir, title: '支付对账专项' });
+    store.db
+      .prepare(
+        `INSERT INTO steward_tasks (
+          id, plan_id, title, objective, done_when_json, readonly, owner_step,
+          agent, model, effort, source_cwd, resolved_cwd, lock_dir,
+          workspace_policy, workspace_resolved_json, thread_id, status,
+          last_turn_id, return_route_json, queue_seq, error_message,
+          created_at, updated_at, started_at, settled_at,
+          promoted_goal_id, promoted_at, supervision_fenced
+        ) VALUES (?, NULL, ?, ?, '["tests pass"]', 0, NULL, 'codex', NULL, NULL, ?, ?, NULL, 'new', ?, ?, 'idle', NULL, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, 0)`,
+      )
+      .run(
+        'task-same-title',
+        '支付对账专项',
+        '排查差异原因',
+        repoDir,
+        repoDir,
+        JSON.stringify({ path: repoDir, worktree: null, queued: false, queuedBehindTaskId: null, queuePosition: null }),
+        sameTitleThread.id,
+        nowIso,
+        nowIso,
+        nowIso,
+      );
+
+    // 3. Another Workbench thread with explicit `promoted_goal_id` on its task (even without LoopxBinding) -> MUST deduplicate into `goal-bound`!
+    const promotedThread = await manager.createThread({ agent: 'codex', cwd: repoDir, title: '由任务升级来的线程' });
+    store.db
+      .prepare(
+        `INSERT INTO steward_tasks (
+          id, plan_id, title, objective, done_when_json, readonly, owner_step,
+          agent, model, effort, source_cwd, resolved_cwd, lock_dir,
+          workspace_policy, workspace_resolved_json, thread_id, status,
+          last_turn_id, return_route_json, queue_seq, error_message,
+          created_at, updated_at, started_at, settled_at,
+          promoted_goal_id, promoted_at, supervision_fenced
+        ) VALUES (?, NULL, ?, ?, '["done"]', 0, NULL, 'codex', NULL, NULL, ?, ?, NULL, 'new', ?, ?, 'idle', NULL, NULL, NULL, NULL, ?, ?, ?, NULL, 'goal-bound', ?, 1)`,
+      )
+      .run(
+        'task-promoted-bound',
+        '由任务升级来的线程',
+        '已升级给 goal-bound',
+        repoDir,
+        repoDir,
+        JSON.stringify({ path: repoDir, worktree: null, queued: false, queuedBehindTaskId: null, queuePosition: null }),
+        promotedThread.id,
+        nowIso,
+        nowIso,
+        nowIso,
+        nowIso,
+      );
+
+    // 4. Standalone awaiting_approval task with NO threadId and NO promotedGoalId MUST emit jumpTarget: null (never a fake Goal jumpTarget).
+    store.db
+      .prepare(
+        `INSERT INTO steward_tasks (
+          id, plan_id, title, objective, done_when_json, readonly, owner_step,
+          agent, model, effort, source_cwd, resolved_cwd, lock_dir,
+          workspace_policy, workspace_resolved_json, thread_id, status,
+          last_turn_id, return_route_json, queue_seq, error_message,
+          created_at, updated_at, started_at, settled_at,
+          promoted_goal_id, promoted_at, supervision_fenced
+        ) VALUES (?, 'plan-standalone', ?, ?, '["approved"]', 0, 'outward', 'codex', NULL, NULL, ?, ?, NULL, 'new', ?, NULL, 'awaiting_approval', NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, NULL, NULL, 0)`,
+      )
+      .run(
+        'task-no-thread',
+        '待审批独立任务',
+        '等待老板确认后再开线程',
+        repoDir,
+        repoDir,
+        JSON.stringify({ path: repoDir, worktree: null, queued: false, queuedBehindTaskId: null, queuePosition: null }),
+        nowIso,
+        nowIso,
+      );
+
+    const snap = await ledger.readLedger({});
+    const standaloneTaskItem = snap.items.find((i) => i.id === 'task:task-no-thread');
+    assert.ok(standaloneTaskItem);
+    assert.equal(standaloneTaskItem.governanceTier, 'supervised');
+    assert.equal(standaloneTaskItem.jumpTarget, null, 'unpromoted task without threadId must not fabricate a non-existent Goal jumpTarget');
+    assert.equal(snap.sources.coreGoals.status, 'ok');
+    assert.equal(snap.sources.coreGoals.itemCount, 2);
+    assert.equal(snap.coverage.coreGoals, 'complete');
+
+    // `boundThread` and `promotedThread` are deduplicated into `goal:goal-bound`, never duplicated as standalone threads.
+    assert.equal(snap.items.some((i) => i.id === `thread:${boundThread.id}`), false);
+    assert.equal(snap.items.some((i) => i.id === `thread:${promotedThread.id}`), false);
+    const goalBound = snap.items.find((i) => i.id === 'goal:goal-bound');
+    assert.ok(goalBound);
+    assert.equal(goalBound.kind, 'core_goal');
+    assert.equal(goalBound.governanceTier, 'goal');
+    assert.equal(goalBound.phase, 'needs_user');
+    assert.equal(goalBound.supervisionFenced, true);
+    assert.equal(goalBound.promotedGoalId, 'goal-bound');
+    assert.ok(goalBound.coreGoal?.linkedThreadIds.includes(boundThread.id));
+    assert.ok(goalBound.coreGoal?.linkedThreadIds.includes(promotedThread.id));
+    assert.ok(goalBound.coreGoal?.linkedTaskIds.includes('task-promoted-bound'));
+
+    // `goal-unlinked`, `sameTitleThread` (supervised), and `ext-same-title` (observed) share the EXACT SAME cwd & title,
+    // yet MUST stay 3 distinct items (NO cwd/title guesswork merging!).
+    const goalUnlinked = snap.items.find((i) => i.id === 'goal:goal-unlinked');
+    const supervisedSameTitle = snap.items.find((i) => i.id === `thread:${sameTitleThread.id}`);
+    const localSameTitle = snap.items.find((i) => i.id === 'local:codex:ext-same-title');
+    assert.ok(goalUnlinked && goalUnlinked.governanceTier === 'goal');
+    assert.equal(goalUnlinked.coreGoal?.linkedThreadIds.length, 0);
+    assert.ok(supervisedSameTitle && supervisedSameTitle.governanceTier === 'supervised');
+    assert.equal(supervisedSameTitle.taskId, 'task-same-title');
+    assert.equal(supervisedSameTitle.taskStatus, 'idle');
+    assert.equal(supervisedSameTitle.promotedGoalId, null);
+    assert.equal(supervisedSameTitle.supervisionFenced, false);
+    assert.equal(supervisedSameTitle.linkedGoalId, null);
+    assert.ok(localSameTitle && localSameTitle.governanceTier === 'observed');
+
+    assert.equal(snap.tierCounts.goal, 2);
+    assert.equal(snap.tierCounts.supervised, 2);
+    assert.equal(snap.tierCounts.observed, 1);
+
+    // Core unreachable -> strict fail-open: marks sources.coreGoals unavailable, keeps ALL local items intact.
+    await new Promise<void>((r) => mockCore.close(() => r()));
+    const offline = await ledger.readLedger({ timeoutMs: 500 });
+    assert.equal(offline.sources.coreGoals.status, 'unavailable');
+    assert.ok(offline.sources.coreGoals.error);
+    assert.equal(offline.coverage.coreGoals, 'unavailable');
+    assert.equal(offline.items.some((i) => i.id === `thread:${sameTitleThread.id}` && i.governanceTier === 'supervised'), true);
+    assert.equal(offline.items.some((i) => i.id === 'local:codex:ext-same-title' && i.governanceTier === 'observed'), true);
+    assert.equal(offline.items.some((i) => i.id === `thread:${boundThread.id}` && i.governanceTier === 'goal'), true);
+  } finally {
+    await new Promise<void>((r) => mockCore.close(() => r()));
+    await manager.shutdown();
+    ledger.dispose();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

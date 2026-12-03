@@ -1,5 +1,5 @@
 import { StewardConversation, type StewardWaitingItem } from './StewardConversation';
-import type { Api, StewardLedgerItem } from '../api';
+import type { Api, StewardLedgerItem, StewardLedgerSnapshot } from '../api';
 import type { LoopxStatusFailure } from '../loopx/status';
 
 /** The steward stays chat-first; the app owns its shared top-right on-demand overview and side peek. */
@@ -8,6 +8,7 @@ export function StewardPage({
   failure,
   deferSessionOpen = false,
   api,
+  ledger,
   ledgerCapture = true,
   onPeekSession,
   waitingGoals,
@@ -19,6 +20,7 @@ export function StewardPage({
   failure: LoopxStatusFailure | null;
   deferSessionOpen?: boolean;
   api?: Api;
+  ledger?: StewardLedgerSnapshot | null;
   ledgerCapture?: boolean;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   waitingGoals?: StewardWaitingItem[];
@@ -32,6 +34,7 @@ export function StewardPage({
       failure={failure}
       deferSessionOpen={deferSessionOpen}
       api={api}
+      ledger={ledger}
       ledgerCapture={ledgerCapture}
       onPeekSession={onPeekSession}
       waitingGoals={waitingGoals}
