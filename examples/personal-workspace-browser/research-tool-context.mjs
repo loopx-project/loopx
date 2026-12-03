@@ -54,7 +54,8 @@ Path(sys.argv[1]).write_text(json.dumps(dict(goal_id=goal,display_name='Syntheti
       page = await browser.newPage({viewport: {width: 1440, height: 900}});
       const errors = [];
       page.on("pageerror", error => errors.push(error.message));
-      await page.goto(`${owner.base}/chat/?goalId=synthetic-context-reading&view=research&research_goal=synthetic-context-reading&statusUrl=%2Fstatus.json`, {waitUntil: "networkidle"});
+      await page.goto(`${owner.base}/chat/?goalId=synthetic-context-reading&view=research&research_goal=synthetic-context-reading&statusUrl=%2Fstatus.json`, {waitUntil: "domcontentloaded"});
+      // The Research controls below wait for their data while background requests continue.
       const progress = page.locator('.research-progress');
       const selector = progress.locator(':scope > header select');
       await selector.selectOption({label: 'Without tool inventory'});
@@ -80,7 +81,7 @@ Path(sys.argv[1]).write_text(json.dumps(dict(goal_id=goal,display_name='Syntheti
         await page.screenshot({path: resolve(outputDir, `research-tool-context-${width}.png`), animations: 'disabled'});
       }
       await page.evaluate(() => localStorage.setItem('loopx-pw-locale', 'en'));
-      await page.reload({waitUntil: 'networkidle'});
+      await page.reload({waitUntil: 'domcontentloaded'});
       const english = progress.getByRole('region', {name: 'LoopX tool context', exact: true});
       await share.waitFor({state: 'attached'});
       if (!await progress.locator('.research-progress-basis').evaluate(node => node.open)) {
