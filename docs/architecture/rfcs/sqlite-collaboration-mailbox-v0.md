@@ -61,6 +61,12 @@ The default local team uses SQLite for new Core peer mail. A peer exchange start
 
 The ordinary Core CLI and MCP use the existing adoption and consumption rules when paging. An ordinary read in a bound Turn records the receipt for `consume_peer_result`. If the focused result reader has already issued a read token for that result and Turn, an ordinary read returns the same token. Automatic work acceptance, broader backlog queries, host wake and fleet capacity have separate acceptance criteria. Packaged App and Lark journeys need their own readback and recovery evidence before promotion. [Core roadmap and milestones](loopx-overall-roadmap-v0.md#r7-hundred-agent-qualification)
 
+A receiver resuming a known request uses `read_context(request_id=<id>)` or
+the CLI's `manager-inbox read --request-id <id>`. Both select the same addressed
+entry and receipts after rechecking the current Goal and Agent. Use cursors to
+discover pending work. A known request can be read after an MCP restart even
+when it falls beyond the first page.
+
 ### Requester Inbox at 100,000 results
 
 A local rehearsal used the same 100,000 results and 99,900 terminal consumption receipts across File and SQLite. The 100 pending results followed the history in operation order. Both layouts retained the original routing and compatibility records. The ordinary requester Inbox on File reached its response deadline on three independent CLI reads. No File latency percentile was available. On SQLite, six warm CLI reads completed at 1.72/3.25 s p50/p95. Five pages returned all 100 expected result identities in order.

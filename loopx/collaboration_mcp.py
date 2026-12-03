@@ -216,9 +216,11 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
         _goal(registry, goal_id, agent_id)
 
     @server.tool()
-    def read_context(cursor: str | None = None) -> dict:
+    def read_context(cursor: str | None = None, *, request_id: str | None = None) -> dict:
         """Read pending requests, material version checks and unconsumed peer results.
 
+        With a known request_id, read that addressed request and its current receipts in one call.
+        Choose either request_id or cursor.
         Follow next_cursor for requests, peer_returns.next_cursor for peer results, or native_child_results.next_cursor for host results.
         Omit cursor to start a fresh scan.
         Pages are live; reading all pages does not complete outstanding work.
@@ -228,7 +230,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
         try:
             result = read_inbox(
                 root, registry, goal_id, agent_id, workspace=workspace, cursor=cursor,
-                turn_instance_id=turn_instance_id, caller_goal_ref=caller_goal_ref,
+                request_id=request_id, turn_instance_id=turn_instance_id, caller_goal_ref=caller_goal_ref,
             )
         except InboxReadResponseAmbiguous as exc:
             from mcp.server.fastmcp.exceptions import ToolError

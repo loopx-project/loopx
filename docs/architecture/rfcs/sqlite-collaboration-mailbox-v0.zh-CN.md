@@ -61,6 +61,11 @@ A 的 outbox 与 B 的 inbox 共享一条请求，B 的 outbox 与 A 的 inbox �
 
 Core 的普通 CLI 和 MCP 续页沿用现有采纳与消费规则。绑定轮次中的普通读取会记录 `consume_peer_result` 所需的回执。专用回传读取已为该结果和轮次签发 token 时，普通读取返回同一 token。自动验收、更大积压的查询、Host 唤醒和团队规模容量各有验收项。App 与 Lark 的已打包流程在推广前各自需要读回与恢复证据。[Core 路线图及验收](loopx-overall-roadmap-v0.zh-CN.md)
 
+接收方已知原请求 ID 时，可以用 `read_context(request_id=<id>)` 或
+CLI 的 `manager-inbox read --request-id <id>` 继续工作。两条入口复核当前
+Goal 和 Agent 后，选中同一条已寻址请求及其回执。使用游标发现待办。
+即使请求排在首页之后，MCP 重启后仍可按原 ID 回读。
+
 ### 十万条结果下的请求方 Inbox
 
 本地演练的 File 和 SQLite 使用相同的 100,000 条结果和 99,900 条终态消费回执。100 条待消费结果按操作顺序排在历史之后。两种布局均保留原路由和兼容记录。请求方通过普通 CLI 独立读取 File 三次，均触发响应预算，因此没有可报告的 File 延迟分位数。SQLite 六次 CLI 热读的 p50/p95 为 1.72/3.25 秒，五页按序读全了预期的 100 个结果 ID。

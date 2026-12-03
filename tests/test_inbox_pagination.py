@@ -237,7 +237,6 @@ def test_mcp_continuation_survives_restart_and_rechecks_registration(inbox):
             await session.initialize()
             tools = await session.list_tools()
             read_tool = next(tool for tool in tools.tools if tool.name == "read_context")
-            assert set(read_tool.inputSchema["properties"]) == {"cursor"}
             result = await session.call_tool("read_context", {})
             assert not result.isError
             first = json.loads(result.content[0].text)
@@ -245,12 +244,25 @@ def test_mcp_continuation_survives_restart_and_rechecks_registration(inbox):
             assert read_ids(root) == set(expected[:20])
         async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
             await session.initialize()
+            resumed_id = expected[-1]
+            result = await session.call_tool("read_context", {"request_id": resumed_id})
+            assert not result.isError
+            resumed = json.loads(result.content[0].text)
+            assert ids(resumed) == [resumed_id]
+            assert resumed["items"][0]["brief"] == brief and resumed["next_cursor"] is None
+            assert read_ids(root) == set(expected[:20]) | {resumed_id}
+            assert set(read_tool.inputSchema["properties"]) == {"cursor", "request_id"}
+            ambiguous = await session.call_tool("read_context", {
+                "request_id": expected[25], "cursor": first["next_cursor"],
+            })
+            assert ambiguous.isError and "cursor" in ambiguous.content[0].text
+            assert read_ids(root) == set(expected[:20]) | {resumed_id}
             result = await session.call_tool("read_context", {"cursor": first["next_cursor"]})
             assert not result.isError
             second = json.loads(result.content[0].text)
             assert ids(second) == expected[20:40]
             assert second["items"][0]["brief"] == brief
-            assert read_ids(root) == set(expected[:40])
+            assert read_ids(root) == set(expected[:40]) | {resumed_id}
             result = await session.call_tool("read_context", {"cursor": "../invalid"})
             assert result.isError
             # Revocation affects the same running server and an otherwise valid cursor.
@@ -259,7 +271,9 @@ def test_mcp_continuation_survives_restart_and_rechecks_registration(inbox):
             registry.write_text(json.dumps(config))
             result = await session.call_tool("read_context", {"cursor": second["next_cursor"]})
             assert result.isError
-            assert read_ids(root) == set(expected[:40])
+            result = await session.call_tool("read_context", {"request_id": expected[40]})
+            assert result.isError
+            assert read_ids(root) == set(expected[:40]) | {resumed_id}
             config["goals"][0]["coordination"]["registered_agents"].append("receiver")
             config["goals"][0]["activation"] = build_goal_activation(
                 state=GoalActivationState.STOPPED,

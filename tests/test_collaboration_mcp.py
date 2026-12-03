@@ -248,7 +248,7 @@ def test_scoped_stdio_tools_do_not_offer_shell_or_sender_override(tmp_path):
             }
             read_tool = next(tool for tool in tools.tools if tool.name == "read_context")
             consume_tool = next(tool for tool in tools.tools if tool.name == "consume_peer_result")
-            assert set(read_tool.inputSchema["properties"]) == {"cursor"}
+            assert set(read_tool.inputSchema["properties"]) == {"cursor", "request_id"}
             assert set(consume_tool.inputSchema["properties"]) == {"request_id", "disposition", "result_key", "read_token"}
             assert set(consume_tool.inputSchema["required"]) == {"request_id", "disposition"}
             for tool in tools.tools:
@@ -372,6 +372,16 @@ def test_bound_peer_read_preserves_result_without_resupplying_inbox(tmp_path, mo
             args = {"request_id": rid, "disposition": "accepted"}
             unproved = await session.call_tool("consume_peer_result", args)
             assert unproved.isError and "in this work Turn" in unproved.content[0].text
+
+            selected_id = min(incoming)
+            selected = await session.call_tool("read_context", {"request_id": selected_id})
+            assert not selected.isError
+            selected_view = json.loads(selected.content[0].text)
+            assert [row["request_id"] for row in selected_view["items"]] == [selected_id]
+            assert not selected_view.get("peer_returns", {}).get("items")
+            assert "model_turn" not in json.loads(delivery.read_text())
+            foreign = await session.call_tool("read_context", {"request_id": rid})
+            assert foreign.isError
 
             result = await session.call_tool("read_peer_returns", {})
             assert not result.isError
