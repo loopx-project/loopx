@@ -1199,6 +1199,131 @@ def test_monitor_display_recovery_preserves_later_confirmed_signal_scope_edit(
     assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health") == expected_scope
 
 
+def test_real_chat_http_monitor_display_recovery_interleaving_preserves_later_edit(
+    confirmation, monkeypatch
+):
+    from loopx.control_plane.todos import provider_projection
+
+    service, registry, runtime, provider = confirmation
+    record = json.loads(registry.read_text())["goals"][0]
+    display = registry.parent / "project" / record["state_file"]
+    with _chat_http_server(service) as port:
+        status, preview = _http_post_json(
+            port,
+            "/api/actions/preview",
+            _scoped_monitor_create_payload(f"http-display-interleave-create-{provider}"),
+        )
+        assert status == 201, preview
+        create_id = preview["proposal"]["proposal_id"]
+
+        with monkeypatch.context() as faults:
+            def fail_display(*_args, **_kwargs):
+                raise PermissionError("synthetic display failure")
+
+            def fail_initial_scope_write(*_args, **_kwargs):
+                raise OSError("interrupted before initial monitor scope write")
+
+            faults.setattr(provider_projection, "atomic_write_state_text", fail_display)
+            faults.setattr(steward_monitor_scope, "_write_steward_monitor_scope_file", fail_initial_scope_write)
+            fail_status, failed = _http_post_json(port, f"/api/actions/{create_id}/apply")
+            assert fail_status == 424, failed
+
+        after_create = _snapshot(runtime)
+        assert len(after_create["todos"]) == 1
+        todo_id = after_create["todos"][0]["todo_id"]
+        commit_revision = after_create["provider_revision"]
+        assert todo_id not in display.read_text()
+        assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health") is None
+        saved = service.store.load(create_id)
+        assert saved is not None
+        assert saved["checkpoint"]["steps"]["todo_created"]["projection_delivery"] == "pending"
+        assert "monitor_scope_written" not in saved["checkpoint"]["steps"]
+
+        edit_status, edit_preview = _http_post_json(
+            port,
+            "/api/actions/preview",
+            _scoped_monitor_edit_payload(
+                todo_id,
+                f"http-display-interleave-edit-{provider}",
+                cadence="3h",
+                include_inbox=False,
+            ),
+        )
+        assert edit_status == 201, edit_preview
+        edit_id = edit_preview["proposal"]["proposal_id"]
+
+        create_paused, edit_done = Event(), Event()
+        observed_pre_lock: dict[str, object] = {}
+        display_recovery_deliveries: list[str] = []
+        original_recover_display = todo_creation.recover_create_display
+        original_write_if = steward_monitor.write_steward_monitor_scope_if
+
+        def unexpected_create(**_kwargs):
+            pytest.fail("Monitor display recovery re-entered add_goal_todo")
+
+        def tracked_recover_display(*args, **kwargs):
+            delivery, op_result = original_recover_display(*args, **kwargs)
+            display_recovery_deliveries.append(delivery)
+            return delivery, op_result
+
+        def pause_before_backfill_lock(*args, **kwargs):
+            if kwargs.get("operation") == "monitor_create_backfill_scope":
+                observed_pre_lock["scope"] = steward_monitor.read_steward_monitor_scope(
+                    runtime, "goal-a", "service-health"
+                )
+                observed_pre_lock["revision"] = _snapshot(runtime)["provider_revision"]
+                observed_pre_lock["display_contains_todo"] = todo_id in display.read_text()
+                create_paused.set()
+                assert edit_done.wait(15), "concurrent monitor edit did not finish"
+            return original_write_if(*args, **kwargs)
+
+        monkeypatch.setattr(todo_creation, "add_goal_todo", unexpected_create)
+        monkeypatch.setattr(todo_creation, "recover_create_display", tracked_recover_display)
+        monkeypatch.setattr(steward_monitor, "write_steward_monitor_scope_if", pause_before_backfill_lock)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending_replay = pool.submit(_http_post_json, port, f"/api/actions/{create_id}/apply")
+            try:
+                assert create_paused.wait(15), "display recovery replay did not reach backfill pause point"
+                assert len(display_recovery_deliveries) == 1
+                assert display_recovery_deliveries[0] in {"current", "delivered"}
+                assert observed_pre_lock == {
+                    "scope": None,
+                    "revision": commit_revision,
+                    "display_contains_todo": True,
+                }
+                apply_edit_status, edited = _http_post_json(port, f"/api/actions/{edit_id}/apply")
+                assert apply_edit_status == 200, edited
+                assert edited["proposal"]["status"] == "applied"
+                after_edit = _snapshot(runtime)
+                assert len(after_edit["todos"]) == 1
+                assert after_edit["todos"][0]["todo_id"] == todo_id
+                assert after_edit["todos"][0]["cadence"] == "3h"
+                expected_scope = steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")
+                assert expected_scope is not None and expected_scope["include_inbox"] is False
+            finally:
+                edit_done.set()
+            replay_status, replayed = pending_replay.result(timeout=30)
+
+        assert replay_status == 200, replayed
+        proposal = replayed["proposal"]
+        assert proposal["status"] == "applied"
+        assert proposal["receipt"]["outcome"] == "monitor_created"
+        assert proposal["receipt"]["resource_ids"]["todo_id"] == todo_id
+        assert proposal["receipt"]["projection_verified"] is True
+        assert proposal["receipt"]["projection_delivery"] in {"current", "delivered"}
+        assert proposal["receipt"]["signal_scope_status"] == "preserved_current"
+        assert proposal["receipt"]["current_signal_scope"] == expected_scope
+        assert proposal["receipt"]["current_signal_scope"]["include_inbox"] is False
+        assert todo_id in display.read_text()
+        assert _snapshot(runtime) == after_edit
+        assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health") == expected_scope
+
+        second_status, second_replay = _http_post_json(port, f"/api/actions/{create_id}/apply")
+        assert second_status == 200, second_replay
+        assert second_replay["proposal"]["receipt"] == proposal["receipt"]
+
+
 def test_pending_monitor_confirmation_preserves_the_registered_source_fence(confirmation, monkeypatch, tmp_path):
     from loopx import paths
 
