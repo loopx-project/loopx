@@ -29,8 +29,10 @@ def machine(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", tmp_path / "absent-legacy-runtime")
     for name in ("DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "LOOPX_TURN_HOST"):
         monkeypatch.delenv(name, raising=False)
-    # SDK availability is independent of credential ownership; no model is called.
-    monkeypatch.setattr(host_binding.importlib.util, "find_spec", lambda _: True)
+    def unexpected_sdk_probe(_probe=None):
+        pytest.fail("Ordinary OAR execution probed the Python SDK")
+
+    monkeypatch.setattr(host_binding, "dsh_runtime_importable", unexpected_sdk_probe)
     provider.write_operator_provider(runtime_root=root, api_key=KEY)
     return root
 
@@ -71,7 +73,8 @@ def test_two_goal_runtimes_use_machine_credential_for_plan_and_dispatch(tmp_path
         code, plan = turn(project, runtime, registry)
         assert code == 0
         assert plan["managed_executor"]["executor"] == "dsh"
-        assert plan["managed_executor"]["available"] is True
+        assert plan["managed_executor"]["operator_credential_bound"] is True
+        assert plan["managed_executor"]["available"] is None
         code, result = turn(project, runtime, registry, "--project", str(project),
                             "--turn-instance-id", name, "--no-global-sync", "--execute",
                             action="run-once")
@@ -123,7 +126,8 @@ def test_explicit_machine_binding_disambiguates_dual_default_roots(
     ):
         code, plan = turn(project, runtime, registry, *host_options)
         assert code == 0, plan.get("error")
-        assert plan["managed_executor"]["available"] is True, plan["managed_executor"]
+        assert plan["managed_executor"]["operator_credential_bound"] is True
+        assert plan["managed_executor"]["available"] is None, plan["managed_executor"]
         credential_environ = provider.operator_provider_environ(
             bound_runtime_root=configured_root, environ={},
         )
@@ -178,7 +182,7 @@ def test_delegation_uses_machine_readiness_without_expanding_requesters(tmp_path
         assert packet["authorized_count"] == count
         if count:
             route = packet["routes"][0]
-            assert route["runtime_readiness"] == "ready"
+            assert route["runtime_readiness"] == "unknown"
             assert route["readiness"] == "unknown"
             assert packet["preflight"] == "required"
         assert KEY not in json.dumps(packet)

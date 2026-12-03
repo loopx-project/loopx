@@ -31,7 +31,7 @@ from ...control_plane.goals.first_party_host_admission import FirstPartyHostGoal
 from ...control_plane.turn_driver import managed_operation_host as operations
 from ...control_plane.turn_driver.operation_requests import operation_request_source, request_reference_instruction
 from ...control_plane.turn_driver.codex_sessions import _lineage, select_managed_operation_session
-from ...control_plane.turn_driver.host_binding import dsh_output_token_budget
+from ..dsh_executor import valid_dsh_operation_token_limit
 from .operation_connection import DshOperationConnection
 from ...control_plane.turn_driver.host_candidate import assert_turn_host_request_version
 from ...control_plane.turn_driver.host_failure import BuiltInHostError
@@ -215,8 +215,7 @@ def _run_dsh_operation_host(
     ):
         raise ValueError("an explicit DSH operation profile is required")
     if (
-        type(max_tokens) is not int
-        or not dsh_output_token_budget(max_tokens, operation=True)["valid"]
+        not valid_dsh_operation_token_limit(max_tokens)
         or not 0 < timeout_seconds <= 600
     ):
         raise ValueError("DSH operation run requires bounded token and time budgets")
