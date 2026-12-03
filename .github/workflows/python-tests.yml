@@ -28,6 +28,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             apps/presentation/dashboard
+            examples
             loopx
             packages/loopx-core
             packages/loopx-workspace
