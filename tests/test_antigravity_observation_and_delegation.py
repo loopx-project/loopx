@@ -118,6 +118,103 @@ def test_watchdog_finds_pending_request_behind_an_adopted_inbox_page(
     assert probe().status == "unavailable"
 
 
+def test_watchdog_and_bound_inbox_progress_alongside_an_unreadable_sqlite_return(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.capabilities.manager_context.roundtrip import report
+    from loopx.control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
+    from loopx.control_plane.collaboration.inbox import _root, acknowledge, read_inbox_transaction
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import consume_return, read_inbox, read_turn_peer_returns, request
+    from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
+
+    _isolate_env(tmp_path, monkeypatch)
+    runtime, registry = tmp_path / "runtime", tmp_path / "registry.json"
+    goal, agent, peer = "review", "requester", "reviewer"
+    conversation = "conv-peer-review"
+    with source_session_registry_transaction(registry, operation="setup_watchdog_returns", create=lambda: {
+        "profile_id": "source_session_v1",
+        "goals": [{"id": goal, "repo": str(tmp_path), "status": "active",
+                   "goal_instance_id": "ginst_" + "a" * 32,
+                   "coordination": {"registered_agents": [agent, peer], "thread_agent_bindings": [
+                       {"host_surface": "agy", "thread_id": conversation, "agent_id": agent},
+                   ]}}],
+        "session_bindings": [], "session_receipts": [], "lifetime_receipts": [],
+    }) as transaction:
+        transaction.commit(transaction.payload_copy())
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Review an independent artifact",
+             "context": "Verify the supplied facts", "constraints": [], "inputs": [],
+             "acceptance": ["Check the artifact"], "return_requirement": "Report the finding"}
+
+    def returned(operation):
+        rid = request(runtime, registry, goal, agent, peer, operation, brief)["request_id"]
+        acknowledge(runtime, goal, peer, rid, "adopt", "Adopt the request", registry=registry)
+        report(runtime, goal, peer, rid, "conclusion", "Verified finding.", registry=registry)
+        return rid
+
+    damaged = returned("damaged")
+    database = _root(runtime) / DATABASE
+    with closing(sqlite3.connect(database)) as db, db:
+        original, = db.execute("SELECT body FROM results WHERE request_id=?", (damaged,)).fetchone()
+        assert db.execute("UPDATE results SET body=? WHERE request_id=?", ("{damaged", damaged)).rowcount == 1
+    requests = {"goal_id": goal, "agent_id": agent}
+
+    def probe():
+        return probe_pending_inbox_attention(runtime_root=runtime, registry_path=registry, **requests)
+
+    assert probe().status == "unavailable"
+    healthy = returned("healthy")
+    incoming = request(runtime, registry, goal, peer, agent, "incoming", brief)["request_id"]
+    with collaboration_goal_scope(registry, goal_id=goal, agents=(agent,)) as scope:
+        with pytest.raises(ValueError, match="invalid peer message body"):
+            read_inbox_transaction(runtime, {"operation": "returns", **requests}, scope=scope)
+        view = read_inbox_transaction(runtime, {
+            "operation": "turn_start", "attention_only": True,
+            "read_command": "loopx manager-inbox read --attention-only", **requests,
+        }, scope=scope)["result"]
+    assert [item["request_id"] for item in view["items"]] == [incoming]
+    assert [item["request_id"] for item in view["peer_returns"]["items"]] == [healthy]
+    assert view["peer_returns"]["unavailable_count"] == 1
+
+    clock = [time.time()]
+    last_turn = clock[0] - 120
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(host_runtime, "_discover_endpoint", lambda: ("http://127.0.0.1:4100", "synthetic", 9001))
+    monkeypatch.setattr(host_runtime, "_process_start_epoch", lambda _pid: last_turn - 600)
+    monkeypatch.setattr(host_runtime, "_probe_cascade_summary", lambda *_: ("CASCADE_RUN_STATUS_IDLE", last_turn))
+    monkeypatch.setattr(host_runtime, "_admitted", lambda _args: True)
+    wakes: list[str] = []
+    monkeypatch.setattr(host_runtime, "_send_wake_message", lambda _u, _t, cid, _prompt: wakes.append(cid))
+    args = Namespace(cli_bin="loopx", registry=str(registry), runtime_root=str(runtime),
+                     goal_id=goal, agent_id=agent, conversation_id=conversation, state_dir=str(tmp_path / "state"))
+    assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
+    clock[0] += host_runtime.MIN_INBOX_WAKE_COOLDOWN_SECONDS + 1
+    assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+    assert wakes == [conversation]
+
+    turn = "turn-unreadable-return"
+    inbox = read_inbox(runtime, registry, goal, agent, turn_instance_id=turn)
+    assert [item["request_id"] for item in inbox["items"]] == [incoming]
+    assert inbox["peer_returns"]["unavailable_count"] == 1
+    returns = read_turn_peer_returns(runtime, registry, goal, agent,
+                                     turn_instance_id=turn, caller_goal_ref=None, cursor=None)
+    [result] = returns["items"]
+    assert result["request_id"] == healthy
+    assert returns["unavailable_count"] == 1
+    consume_return(runtime, goal, agent, healthy, registry=registry, turn_instance_id=turn,
+                   disposition="accepted", read_token=result["read_token"])
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("UPDATE results SET body=? WHERE request_id=?", (original, damaged))
+    assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
+    assert wakes == [conversation, conversation]
+    recovered = read_turn_peer_returns(runtime, registry, goal, agent,
+                                       turn_instance_id=turn, caller_goal_ref=None, cursor=None)
+    assert [item["request_id"] for item in recovered["items"]] == [damaged]
+
+
 def test_watchdog_preserves_wake_when_native_child_result_content_is_unreadable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

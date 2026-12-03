@@ -1223,7 +1223,8 @@ def probe_pending_inbox_attention(
                 digest = row.get("request_digest") or ""
                 signals.append(f"in:{row['request_id']}:{rev}:{digest}")
 
-    for ret in inbox.get("peer_returns", {}).get("items", []):
+    peer_returns = inbox.get("peer_returns", {})
+    for ret in peer_returns.get("items", []):
         if isinstance(ret, dict) and isinstance(ret.get("request_id"), str):
             signals.append(
                 f"ret:{ret['request_id']}:{ret.get('result_key', 'conclusion')}:{ret.get('request_revision', 1)}"
@@ -1243,6 +1244,7 @@ def probe_pending_inbox_attention(
             isinstance(agenda, dict)
             and agenda.get("scan_complete") is True
             and not inbox.get("unavailable_count")
+            and not peer_returns.get("unavailable_count")
             and native_results.get("scan_complete") is not False
             and not native_results.get("unavailable_count")
         )

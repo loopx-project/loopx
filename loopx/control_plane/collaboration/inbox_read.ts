@@ -356,49 +356,59 @@ function peerReturnPage(source: InboxSource, params: JsonObject): PeerReturnPage
   return {scope, afterOperation, afterResult};
 }
 
-async function collectReturns(source: InboxSource, page: PeerReturnPage | null = null):
+async function collectReturns(source: InboxSource, page: PeerReturnPage | null = null, allowPartial = false):
     Promise<{view: JsonObject; deliveries: ReturnDelivery[]}> {
   const items: JsonObject[] = [], deliveries: ReturnDelivery[] = [];
   if (source.recipient) return {view: {items: [], has_more: false}, deliveries};
   let nextCursor: string | undefined;
+  let unavailable = 0;
   const folder = join(source.root, "peer-operations", digest(target(source)));
   for (const [index, name] of names(folder, page?.afterOperation ?? "").entries()) {
     if (index > 0 && index % 128 === 0) await yieldToRuntime();
     const operationId = name.slice(0, -5);
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(operationId) || operationId < (page?.afterOperation ?? "")) continue;
-    const operation = readRecord(join(folder, name));
-    const conversation = operation.schema_version === CONVERSATION_ENTRY_SCHEMA;
-    let row: JsonObject;
-    try { row = outgoingEntry(source, operation); }
-    catch (error) { if (missing(error)) continue; throw error; }
-    const replies = join(source.root, "replies", String(row.request_id));
-    for (const [resultIndex, key] of resultKeys(replies).entries()) {
-      if (resultIndex > 0 && resultIndex % 128 === 0) await yieldToRuntime();
-      if (key === "decision" || (page?.afterOperation === operationId && key <= page.afterResult)) continue;
-      const reply = readRecord(join(replies, key + ".json")), inspected = inspectResult(source.root, row, key, reply);
-      if (["request_id", "goal_id", "agent_id", "source_id", "goal_ref", "recipient", "requester"].some(field => Object.hasOwn(row, field) && !equal(reply[field], row[field]))
-          || reply.phase !== "conclusion" || !inspected) fail("peer reply identity conflict");
-      const route = readRecord(join(source.root, "roundtrips", String(row.request_id) + ".json"));
-      if (conversation) verifyOriginalConversationReturnRoute({entry: row, route});
-      if (!(conversation || lifecycle(source, "peer_return_observe", row, route))
-          || returnConsumed(source.root, key, row, reply, source.agent)) continue;
-      items.push({request_id: row.request_id, ...(key !== "conclusion" ? {result_key: key} : {}),
-        ...(conversation ? {recipient: row.recipient} : {agent_id: row.agent_id}), parent_request_id: row.parent_request_id ?? null,
-        brief: inspected.request_brief ?? row.brief,
-        ...(Object.hasOwn(inspected, "request_revision") ? {request_revision: inspected.request_revision,
-          current_request_revision: inspected.current_request_revision} : {}),
-        text: reply.text, ...(reply.remaining_work ? {remaining_work: reply.remaining_work} : {}),
-        decision: reply.decision, created_at: reply.created_at});
-      if (items.length > 20) break;
-      if (page) nextCursor = `1:${page.scope}:${operationId}:${key}`;
-      deliveries.push({key, request: Object.fromEntries(["request_id", "goal_id", "agent_id", "goal_ref", "recipient", "requester"]
-        .filter(field => Object.hasOwn(row, field)).map(field => [field, row[field]])),
-      reply: Object.hasOwn(reply, "result_key") ? {result_key: reply.result_key} : {}});
+    try {
+      const operation = readRecord(join(folder, name));
+      const conversation = operation.schema_version === CONVERSATION_ENTRY_SCHEMA;
+      let row: JsonObject;
+      try { row = outgoingEntry(source, operation); }
+      catch (error) { if (missing(error) && !allowPartial) continue; throw error; }
+      const replies = join(source.root, "replies", String(row.request_id));
+      for (const [resultIndex, key] of resultKeys(replies).entries()) {
+        if (resultIndex > 0 && resultIndex % 128 === 0) await yieldToRuntime();
+        if (key === "decision" || (page?.afterOperation === operationId && key <= page.afterResult)) continue;
+        const reply = readRecord(join(replies, key + ".json")), inspected = inspectResult(source.root, row, key, reply);
+        if (["request_id", "goal_id", "agent_id", "source_id", "goal_ref", "recipient", "requester"].some(field => Object.hasOwn(row, field) && !equal(reply[field], row[field]))
+            || reply.phase !== "conclusion" || !inspected) fail("peer reply identity conflict");
+        const route = readRecord(join(source.root, "roundtrips", String(row.request_id) + ".json"));
+        if (conversation) verifyOriginalConversationReturnRoute({entry: row, route});
+        if (!(conversation || lifecycle(source, "peer_return_observe", row, route))
+            || returnConsumed(source.root, key, row, reply, source.agent)) continue;
+        items.push({request_id: row.request_id, ...(key !== "conclusion" ? {result_key: key} : {}),
+          ...(conversation ? {recipient: row.recipient} : {agent_id: row.agent_id}), parent_request_id: row.parent_request_id ?? null,
+          brief: inspected.request_brief ?? row.brief,
+          ...(Object.hasOwn(inspected, "request_revision") ? {request_revision: inspected.request_revision,
+            current_request_revision: inspected.current_request_revision} : {}),
+          text: reply.text, ...(reply.remaining_work ? {remaining_work: reply.remaining_work} : {}),
+          decision: reply.decision, created_at: reply.created_at});
+        if (items.length > 20) break;
+        if (page) nextCursor = `1:${page.scope}:${operationId}:${key}`;
+        deliveries.push({key, request: Object.fromEntries(["request_id", "goal_id", "agent_id", "goal_ref", "recipient", "requester"]
+          .filter(field => Object.hasOwn(row, field)).map(field => [field, row[field]])),
+        reply: Object.hasOwn(reply, "result_key") ? {result_key: reply.result_key} : {}});
+      }
+    } catch (error) {
+      // Database-level errors belong to the mailbox connection's retry path.
+      if (!allowPartial || !recordFailure(error)
+          || (error as NodeJS.ErrnoException)?.code === "ERR_SQLITE_ERROR") throw error;
+      unavailable++;
     }
     if (items.length > 20) break;
   }
   const hasMore = items.length > 20;
   return {view: {items: items.slice(0, 20), has_more: hasMore,
+    ...(unavailable ? {unavailable_count: unavailable,
+      instruction: "Recover the unavailable peer result histories from their original receipts. Reopen the result list without a cursor after recovery."} : {}),
     ...(hasMore && nextCursor ? {next_cursor: nextCursor} : {})}, deliveries};
 }
 function peerDeliveryScope(row: JsonObject): JsonObject {
@@ -731,7 +741,7 @@ async function readInbox(runtime: string, root: string, params: JsonObject): Pro
   }
   if (operation === "record_read") return recordReads(source, params);
   if (operation === "returns") {
-    const offered = await collectReturns(source, peerReturnPage(source, params));
+    const offered = await collectReturns(source, peerReturnPage(source, params), params.mark_read === true);
     if (params.mark_read === true) {
       const recorded = await recordReads(source, {...params, items: [], deliveries: offered.deliveries});
       const tokens = jsonObject(recorded.peer_read_tokens);
@@ -756,8 +766,11 @@ async function readInbox(runtime: string, root: string, params: JsonObject): Pro
     return {result: page, cursor_scope: cursorScope, ...(operation === "receiver_read"
       ? {completed: true, read_receipts: [], followthrough: [], outgoing_continuation: true} : {})};
   }
-  const returns = params.request_id == null && !nativeCursor ? await collectReturns(source) : {view: {items: []}, deliveries: []};
-  if ((returns.view.items as unknown[]).length) page.peer_returns = returns.view;
+  const allowPartialReturns = !conversation && (operation === "receiver_read"
+    || operation === "turn_start" && params.attention_only === true);
+  const returns = params.request_id == null && !nativeCursor
+    ? await collectReturns(source, null, allowPartialReturns) : {view: {items: []}, deliveries: []};
+  if ((returns.view.items as unknown[]).length || returns.view.unavailable_count) page.peer_returns = returns.view;
   const nativeResults = params.request_id == null && !conversation
     ? await nativeChildResultInbox({operation: "list", runtime_root: runtime,
       goal_id: source.goal, agent_id: source.agent,

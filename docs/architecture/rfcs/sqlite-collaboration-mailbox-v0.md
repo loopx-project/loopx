@@ -21,6 +21,8 @@ Use a two-agent exchange as the unit of acceptance. A requests an independent re
 
 An enabled local Host watchdog checks for work requiring assessment and unconsumed results before waking the bound Agent conversation. Within the bounded agenda scan, requests awaiting assessment stay discoverable behind already adopted work. When no wake signal is observed and coverage is incomplete, the watchdog preserves the previous wake receipt and checks again on a later tick. This covers a scan that reaches the end while a committed native child result has unreadable content. Restoring the content preserves the existing wake identity. The watchdog clears the receipt only after a complete, readable scan finds no wake signal.
 
+The watchdog, Goal Inbox and Turn-bound return list isolate a malformed outgoing peer request or result history from other requests. They report affected histories as unavailable and keep verified incoming requests and results on independent requests actionable. Only verified results receive a Turn-bound read token. After repairing a history, start a fresh result scan. Exact disposition checks still validate the original result and its receipt.
+
 The existing two-round review uses real CLI subprocesses and local conversation storage with scripted review responses. It qualifies transport semantics. Agent decision quality, automatic wake after absence and end-to-end latency require separate measurements. [Two-round review scenario](../../../tests/test_peer_collaboration.py)
 
 ## First Core implementation
