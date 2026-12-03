@@ -151,6 +151,8 @@ print(json.dumps({
     "raw_trajectory": "must-not-persist",
     "private_material": "must-not-persist"
 }), flush=True)
+for event in json.loads(os.environ.get("FAKE_CODEX_TURN_EVENTS", "[]")):
+    print(json.dumps(event), flush=True)
 if os.environ.get("FAKE_CODEX_FAIL") == "1":
     failure_event = os.environ.get("FAKE_CODEX_FAILURE_EVENT")
     failure_stderr = os.environ.get("FAKE_CODEX_FAILURE_STDERR")
