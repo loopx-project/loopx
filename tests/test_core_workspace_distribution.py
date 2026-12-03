@@ -57,6 +57,9 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
                    for name, digest in manifest["files"].items())
         assert "loopx/chat_server.py" in workspace_zip.namelist()
         assert "loopx/chat/manager_context.py" in workspace_zip.namelist()
+        assert "loopx/chat/loopx_mode.py" in workspace_zip.namelist()
+        assert "loopx/chat_loopx_mode.py" not in workspace_zip.namelist()
+        assert "loopx/chat_loopx_mode.py" not in core_zip.namelist()
         assert "loopx/chat_manager_context.py" not in workspace_zip.namelist()
         assert "loopx/chat_manager_context.py" not in core_zip.namelist()
         assert "loopx/chat_store.py" not in core_zip.namelist()
@@ -291,6 +294,7 @@ analysis = "loopx/capabilities/benchmark_toolkit/trajectory_assessment_store.py"
 print(json.dumps({
     "module": str(Path(owner.locate_file("loopx/dashboard_launcher.py"))),
     "chat_store": str(Path(owner.locate_file("loopx/chat_store.py"))),
+    "loopx_mode": str(Path(owner.locate_file("loopx/chat/loopx_mode.py"))),
     "bundle_manifest": str(Path(owner.locate_file("loopx/web/chat/bundle-manifest.json"))),
     "has_analysis": any(p.as_posix() == analysis for p in core.files),
 }))
@@ -302,7 +306,11 @@ print(json.dumps({
     endpoint_help = _run(core_python, ["chat-endpoint", "--help"], workspace).stdout
     assert "chat-endpoint" in endpoint_help
 
-    for label, suffix in (("chat_store", ".py.missing"), ("bundle_manifest", ".json.missing")):
+    for label, suffix in (
+        ("chat_store", ".py.missing"),
+        ("loopx_mode", ".py.missing"),
+        ("bundle_manifest", ".json.missing"),
+    ):
         target = Path(installed[label])
         backup = target.with_name(target.name + suffix)
         target.rename(backup)

@@ -16,18 +16,18 @@ import threading
 import time
 from typing import Any, Callable
 
-from .agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
-from .chat.codex_goal import CodexGoalDriver, validate_goal_chat
-from .control_plane.collaboration.goal_instance_scope import (
+from ..agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
+from .codex_goal import CodexGoalDriver, validate_goal_chat
+from ..control_plane.collaboration.goal_instance_scope import (
     goal_accepts_collaboration,
 )
-from .control_plane.effect_runtime import (
+from ..control_plane.effect_runtime import (
     effect_runtime_request_scope,
     effect_runtime_result,
 )
-from .control_plane.collaboration.inbox import _read, _root
-from .file_lock import exclusive_file_lock, LockAcquisitionPolicy, LockAcquireTimeoutError
-from .orchestration import (
+from ..control_plane.collaboration.inbox import _read, _root
+from ..file_lock import exclusive_file_lock, LockAcquisitionPolicy, LockAcquireTimeoutError
+from ..orchestration import (
     compact_orchestration_policy,
     normalize_subagent_execution_config,
 )
@@ -172,7 +172,7 @@ class ChatLoopXMode:
         }
 
     def _execution(self, session, settings):
-        from .collaboration_mcp import Delegations
+        from ..collaboration_mcp import Delegations
 
         goal = self._goal(session)
         workspace = Path(goal["repo"]).resolve()
@@ -329,7 +329,7 @@ class ChatLoopXMode:
             raise ValueError("configure a coordinator identity before team readback")
         service, _, _, _ = self._execution(session, settings)
         if operation == "read":
-            from .control_plane.collaboration.peers import require_operation_id
+            from ..control_plane.collaboration.peers import require_operation_id
 
             result = service.read(require_operation_id(body.get("operation_id")))
         elif operation == "inspect":
@@ -347,7 +347,7 @@ class ChatLoopXMode:
         if not settings.get("agent_id"):
             raise ValueError("configure a coordinator identity before revalidation")
         service, _, _, _ = self._execution(session, settings)
-        from .control_plane.collaboration.peers import require_operation_id
+        from ..control_plane.collaboration.peers import require_operation_id
         return {"ok": True, **service.revalidate(require_operation_id(body["operation_id"]))}
 
     def apply(self, session_id, body, *, work_dir, objective):
@@ -368,7 +368,7 @@ class ChatLoopXMode:
         if body.get("operation") == "adopt":
             if set(body) != {"operation", "operation_id", "consumer_operation_id"}:
                 raise ValueError("adopt requires source and consumer operation ids only")
-            from .control_plane.collaboration.peers import require_operation_id
+            from ..control_plane.collaboration.peers import require_operation_id
 
             operation_id = require_operation_id(body["operation_id"])
             consumer_id = require_operation_id(body["consumer_operation_id"])
@@ -403,7 +403,7 @@ class ChatLoopXMode:
             mode = session.get("loopx_mode") or {}
             operation_id = str(body.get("operation_id") or "")
             if operation in {"start", "resume"}:
-                from .control_plane.collaboration.peers import require_operation_id
+                from ..control_plane.collaboration.peers import require_operation_id
 
                 require_operation_id(operation_id)
                 existing = self.store.turn_for_client(session_id, operation_id)
@@ -544,7 +544,7 @@ class ChatLoopXMode:
         race.  The receipt written beside the result is a fact distinct from
         the result itself.
         """
-        from .collaboration_mcp import record_wake
+        from ..collaboration_mcp import record_wake
 
         with effect_runtime_request_scope(), self._lock(session_id):
             return record_wake(
@@ -555,7 +555,7 @@ class ChatLoopXMode:
             )
 
     def _wake_decision(self, session_id, intent, *, goal_context):
-        from .collaboration_mcp import wake_receipt
+        from ..collaboration_mcp import wake_receipt
 
         intent_id = intent.get("intent_id")
         if not isinstance(intent_id, str) or len(intent_id) < 32:
@@ -676,7 +676,7 @@ class ChatLoopXMode:
 
     @staticmethod
     def _woken(intent, session_id, turn_id, *, created, now):
-        from .collaboration_mcp import wake_receipt
+        from ..collaboration_mcp import wake_receipt
 
         return wake_receipt(
             intent, "woken", session_id=session_id, turn_id=turn_id,
@@ -916,7 +916,7 @@ class ChatLoopXMode:
                 raise ValueError("consumer_operation_id is only valid for adopt")
             operation_id = arguments.get("operation_id", "")
             if action == "start" and not service.path(operation_id).exists():
-                from .control_plane.goals.acceptance import inspect_goal_acceptance
+                from ..control_plane.goals.acceptance import inspect_goal_acceptance
                 objective_basis = inspect_goal_acceptance(registry_path=self.controller.registry_path,
                     runtime_root=str(self.store.root.parent), goal_id=current["goal_id"], agent_id=settings["agent_id"])
                 guard = objective_basis.get("goal_objective_guard")
@@ -924,8 +924,8 @@ class ChatLoopXMode:
                     return {"ok": False, "error": "goal_objective_review_required", **guard,
                         "next_action": "Use action=outcomes; reconcile your work and action=adopt_goal_objective before this execution."}
             if action in {"prepare_goal_objective", "adopt_goal_objective"}:
-                from .control_plane.goals.acceptance import public_goal_acceptance, update_goal_objective
-                from .control_plane.goals.goal_objective_actions import prepare_objective_revision
+                from ..control_plane.goals.acceptance import public_goal_acceptance, update_goal_objective
+                from ..control_plane.goals.goal_objective_actions import prepare_objective_revision
                 fields = {"action", "operation_id", "document"} | ({"expected_provider_revision"} if action == "adopt_goal_objective" else set())
                 if set(arguments) != fields or not isinstance(arguments["document"], dict) or not isinstance(operation_id, str) or not operation_id.strip():
                     raise ValueError("objective action needs its exact document, operation and adoption revision")
@@ -944,7 +944,7 @@ class ChatLoopXMode:
                     result = prepare_objective_revision(**route, document={**document, "source_ref": envelope["source_ref"]},
                         operation_id=operation_id, execute=True)
             elif action in {"outcomes", "refine_outcome"}:
-                from .control_plane.goals.acceptance import inspect_goal_acceptance, public_goal_acceptance, refine_goal_outcome
+                from ..control_plane.goals.acceptance import inspect_goal_acceptance, public_goal_acceptance, refine_goal_outcome
                 route = {"registry_path": self.controller.registry_path, "runtime_root": str(self.store.root.parent),
                     "goal_id": current["goal_id"], "agent_id": settings["agent_id"]}
                 if action == "outcomes":
@@ -983,8 +983,8 @@ class ChatLoopXMode:
                         or not isinstance(operation_id, str) or not operation_id.strip()
                         or not isinstance(arguments["document"], dict)):
                     raise ValueError("prepare_check requires only a stable operation_id and document")
-                from .control_plane.goals.acceptance_actions import prepare_acceptance_check
-                from .chat_action_store import ActionConflictError
+                from ..control_plane.goals.acceptance_actions import prepare_acceptance_check
+                from ..chat_action_store import ActionConflictError
 
                 try:
                     result = prepare_acceptance_check(
@@ -1084,7 +1084,7 @@ class ChatLoopXMode:
                 emit("collaboration.execution", summary)
             return {"ok": True, **result}
 
-        from .control_plane.goals.acceptance import GoalAcceptanceRejected
+        from ..control_plane.goals.acceptance import GoalAcceptanceRejected
 
         def tool(name, arguments):
             try:
@@ -1186,9 +1186,9 @@ def pump_delegation_wakes(
     """One restart-safe tick; returns the receipts it changed."""
     # Imported here: chat_runtime imports this module, and collaboration_mcp
     # is already a lazy dependency of LoopXMode.
-    from .chat_runtime import ChatTurnAcceptanceUnavailableError
-    from .collaboration_mcp import execution_row_path, record_wake, wake_receipt
-    from .control_plane.chat_turn_acceptance import ManagedTurnReplayConflictError
+    from ..chat_runtime import ChatTurnAcceptanceUnavailableError
+    from ..collaboration_mcp import execution_row_path, record_wake, wake_receipt
+    from ..control_plane.chat_turn_acceptance import ManagedTurnReplayConflictError
 
     store = controller.store
     root = store.root.parent
@@ -1275,7 +1275,7 @@ class DelegationWakeService:
             except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                 _LOG.warning("Delegation wake receipts unavailable; retrying")
             try:
-                from .capabilities.native_chat.steward_monitor import pump_steward_monitors
+                from ..capabilities.native_chat.steward_monitor import pump_steward_monitors
                 pump_steward_monitors(self.controller, cancelled=self.stop.is_set)
             except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                 _LOG.warning("Native steward monitor unavailable; original work retained")

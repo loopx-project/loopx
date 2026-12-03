@@ -48,7 +48,7 @@ PROJECT_CONTEXT_VERSION = 2
 
 def check_preparation_tool() -> dict[str, Any]:
     """Project the existing proposal action for a newly bound managed thread."""
-    from ..chat_loopx_mode import TOOL
+    from .loopx_mode import TOOL
     tool: dict[str, Any] = deepcopy(TOOL)
     tool["description"] = (
         "Prepare a reviewable delivery check for this original registered Goal and Agent. "
@@ -238,7 +238,7 @@ class _GoalSessionCheckPreparation:
         return document
 
     def __call__(self, tool: str, arguments: Any) -> dict[str, Any]:
-        from ..chat_loopx_mode import TOOL
+        from .loopx_mode import TOOL
         if tool != TOOL["name"]:
             return self.read(tool, arguments)
         from ..chat_action_store import ActionConflictError
