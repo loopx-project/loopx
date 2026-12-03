@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 from pathlib import Path
+import shlex
 
 import pytest
 
@@ -13,6 +14,7 @@ from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decisi
 from loopx.control_plane.turn_driver.host_candidate import (
     complete_host_input, extract_turn_authority, extract_turn_work_identity,
 )
+from loopx.control_plane.turn_driver.native_context_profile import private_capture_supported
 from tests.control_plane.host_process_fixture import assert_host_task_context
 from tests.control_plane.test_turn_host_decision_capture import (
     complete_host_request as complete_host_request,
@@ -20,12 +22,26 @@ from tests.control_plane.test_turn_host_decision_capture import (
 
 
 def _captured_request(original, tmp_path):
-    request, source = original
-    plan = build_loopx_turn_plan(request["turn_envelope"], work_contract=source,
+    _legacy, source = original
+    plan = build_loopx_turn_plan(source,
         host="generic-cli", execution_mode="isolated-headless", turn_instance_id="complete-wire")
     plan = prepare_turn_decision_capture(plan, journal_path=tmp_path / "wire" / "journal.json",
         decision=source, existing_journal=False)
     return build_loopx_turn_host_request(plan)
+
+
+def _assert_bound_readers(model_input, wire):
+    rendered = dict(model_input["detail_ref"])
+    command = rendered.pop("context_read", None)
+    assert rendered == wire["detail_ref"]
+    capture = wire["detail_ref"]["captured_decision"]
+    if private_capture_supported():
+        assert isinstance(command, str)
+        argv = shlex.split(command)
+        assert argv[argv.index("--capture-file") + 1] == capture["path"]
+        assert argv[argv.index("--capture-sha256") + 1] == capture["sha256"]
+    else:
+        assert command is None
 
 
 def test_complete_wire_roundtrip_has_one_source_and_original_readers(complete_host_request, tmp_path):
@@ -46,7 +62,7 @@ def test_complete_wire_roundtrip_has_one_source_and_original_readers(complete_ho
     assert extract_turn_authority(wire)["primary_action"] == extract_turn_authority(legacy)["primary_action"]
     rendered = json.loads(_prompt(wire).split("Turn request:\n", 1)[1])
     assert_host_task_context(rendered, wire["work_contract"])
-    assert rendered["detail_ref"] == wire["detail_ref"]
+    _assert_bound_readers(rendered, wire)
     assert rendered["turn_key"] == wire["turn_key"]
     assert internal == before
 
@@ -100,7 +116,7 @@ def test_open_goal_acceptance_judgment_keeps_its_read_audit(
     assert "owns those effects" in instructions
     model_input = json.JSONDecoder().raw_decode(encoded)[0]
     assert_host_task_context(model_input, wire["work_contract"])
-    assert model_input["detail_ref"] == wire["detail_ref"]
+    _assert_bound_readers(model_input, wire)
     assert request == before
 
 
@@ -125,12 +141,12 @@ def test_complete_host_keeps_notification_and_execution_boundaries(
     assert "owns those effects" in instructions
     model_input = json.JSONDecoder().raw_decode(encoded)[0]
     assert_host_task_context(model_input, wire["work_contract"])
-    assert model_input["detail_ref"] == wire["detail_ref"]
+    _assert_bound_readers(model_input, wire)
 
 
 def test_private_plan_lineage_is_not_a_host_wire(complete_host_request):
     request, source = complete_host_request
-    plan = build_loopx_turn_plan(request["turn_envelope"], work_contract=source,
+    plan = build_loopx_turn_plan(source,
         host="generic-cli", execution_mode="isolated-headless", turn_instance_id="private-plan")
     assert turn_host_lineage(plan) == turn_host_lineage(request)
     with pytest.raises(ValueError, match="host request schema"):
