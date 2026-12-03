@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ...chat_agent import CodexChatAgentError, CodexChatAgentSession
+from ...chat_agent import CodexChatAgentError, CodexChatAgentSession, materialize_codex_thread
 from ...extensions.codex_native_child import native_child_observer
 from ...hosts.codex_capabilities import (
     CODEX_APP_SERVER_HOST_CAPABILITIES as CODEX_APP_SERVER_HOST_CAPABILITIES,
@@ -147,6 +147,7 @@ def run_codex_operation_host(
         else None
     )
     session = None
+    binding_committed = False
     native_turn_id = ""
     try:
         session = CodexChatAgentSession.start(
@@ -169,7 +170,13 @@ def run_codex_operation_host(
             idle_timeout_sec=180 if timeout_seconds is None else min(timeout_seconds, 180),
         )
 
+        if binding is None:
+            materialize_codex_thread(
+                session, name="LoopX Turn",
+                write_guard=lambda: admission.launch_lifetime(operation="codex_operation_thread_materialize"),
+            )
         selection.store(session.thread_id)
+        binding_committed = True
         session.bound_tool_handler = operations.operation_tool_handler(
             runtime_root=runtime_root,
             registry_path=registry_path,
@@ -277,7 +284,7 @@ def run_codex_operation_host(
             failure_kind="executor_timeout"
             if "timeout" in exc.error_code
             else "unknown",
-            recovery_kind="resume_session" if session else None,
+            recovery_kind="resume_session" if binding_committed else None,
         ) from exc
     finally:
         if session is not None:
