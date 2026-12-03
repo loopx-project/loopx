@@ -947,14 +947,10 @@ GitHub may retain or reassociate an approval after an update-from-base commit;
 the gate still requires the public review body to name the observed exact head.
 For check-runs with a reliable workflow/job identity and start time, it evaluates
 only the latest attempt and reports raw and superseded counts; ambiguous rows are
-retained so the gate fails closed. An unexpanded, cancelled GitHub Actions
-numeric matrix placeholder is superseded when one newer run of the same
-repository and workflow reports exactly one successful job for each shard
-index with the same case-sensitive job label. Additional placeholders and
-duplicate indexes stay visible and cannot qualify the rerun.
-The GitHub adapter resolves run IDs to stable workflow IDs using the Actions
-API and checks the repository and head SHA. Missing or ambiguous run metadata
-keeps the matrix checks visible, including the cancelled placeholder.
+retained so the gate fails closed. The GitHub rollup does not identify the
+declared job behind a matrix label. Both unexpanded numeric matrix placeholders
+and numbered shards stay visible, including when a later run uses the same
+workflow and job label.
 It also rejects missing, pending, failed, or
 unknown effective checks and incomplete or unresolved review threads. A branch
 update is not required merely because GitHub reports `BEHIND`: the gate also

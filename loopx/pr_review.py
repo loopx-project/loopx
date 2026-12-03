@@ -676,7 +676,7 @@ def _checks(pr: dict[str, Any]) -> dict[str, Any]:
         for item in _as_list(pr.get("statusCheckRollup"))
         if isinstance(item, dict)
     ]
-    items, superseded = latest_check_attempts(raw_items, _as_dict(pr.get("actions_workflow_ids")))
+    items, superseded = latest_check_attempts(raw_items)
     counts: dict[str, int] = {}
     failures: list[str] = []
     pending: list[str] = []

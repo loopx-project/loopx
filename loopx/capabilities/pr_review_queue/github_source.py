@@ -13,7 +13,6 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .check_attempts import actions_matrix_run
 from .selection_execution import normalize_fresh_audit_exact_heads
 
 GitHubJsonRunner = Callable[..., Any]
@@ -65,56 +64,6 @@ def run_gh_json(args: list[str], *, cwd: Path | None = None) -> Any:
         stderr=subprocess.PIPE,
     )
     return json.loads(proc.stdout or "null")
-
-
-def attach_actions_workflow_ids(
-    snapshot: dict[str, Any], *, repository: str, cwd: Path | None,
-    run_gh_json: GitHubJsonRunner,
-) -> None:
-    """Resolve candidate matrix run identities using the Actions run API."""
-    head = snapshot.get("headRefOid")
-    checks = snapshot.get("statusCheckRollup")
-    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head) or not isinstance(checks, list):
-        return
-    repo = repository.casefold()
-    run_ids = {
-        run[1] for check in checks if isinstance(check, dict)
-        and (run := actions_matrix_run(check)) is not None and run[0] == repo
-    }
-    if len(run_ids) < 2:
-        return
-    try:
-        payload = run_gh_json(
-            ["api", "--hostname", "github.com", "--method", "GET", f"repos/{repo}/actions/runs",
-             "-f", f"head_sha={head}", "-F", "per_page=100"], cwd=cwd,
-        )
-    except (OSError, subprocess.SubprocessError, ValueError):
-        # A missing or denied read leaves the checks in the readiness gate.
-        return
-    rows = payload.get("workflow_runs") if isinstance(payload, dict) else None
-    if not isinstance(rows, list):
-        return
-    workflow_ids: dict[str, int] = {}
-    seen: set[str] = set()
-    for row in rows:
-        if not isinstance(row, dict) or type(row.get("id")) is not int:
-            continue
-        run_id = str(row["id"])
-        if run_id not in run_ids:
-            continue
-        key = f"{repo}/{run_id}"
-        owner = row.get("repository")
-        workflow_id = row.get("workflow_id")
-        if (
-            run_id in seen or row.get("head_sha") != head
-            or not isinstance(owner, dict) or str(owner.get("full_name", "")).casefold() != repo
-            or type(workflow_id) is not int or workflow_id <= 0
-        ):
-            workflow_ids.pop(key, None)
-        else:
-            workflow_ids[key] = workflow_id
-        seen.add(run_id)
-    snapshot["actions_workflow_ids"] = workflow_ids
 
 
 def _read_git(args: list[str], *, cwd: Path) -> bytes:
@@ -572,8 +521,6 @@ def attach_pr_review_details(
         return False
     for key in detail_fields:
         row[key] = details[key]
-    if wait_for_ci:
-        attach_actions_workflow_ids(row, repository=repository, cwd=cwd, run_gh_json=run_gh_json)
     return True
 
 

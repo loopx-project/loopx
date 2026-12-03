@@ -1307,129 +1307,37 @@ def test_merge_readiness_keeps_latest_pending_and_ambiguous_attempts() -> None:
 
 
 @pytest.mark.parametrize(
-    ("last_shard", "ready"),
+    ("old_label", "old_conclusion", "new_label"),
     [
-        pytest.param({}, True, id="complete-rerun"),
-        pytest.param(None, False, id="missing-shard"),
-        pytest.param({"status": "IN_PROGRESS", "conclusion": ""}, False, id="pending-shard"),
-        pytest.param({"conclusion": "FAILURE"}, False, id="failed-shard"),
-        pytest.param({"name": "typescript-core (2/3)"}, False, id="duplicate-shard"),
-        pytest.param({"workflowName": "Other Workflow", "detailsUrl":
-                     "https://github.com/owner/repo/actions/runs/103/job/1003"}, False, id="different-workflow"),
-        pytest.param({"detailsUrl": "https://github.com/owner/repo/actions/runs/103/job/1003"},
-                     False, id="different-run"),
-        pytest.param({"detailsUrl": "https://github.com/other/repo/actions/runs/102/job/1003"},
-                     False, id="different-repo"),
-        pytest.param({"startedAt": "2026-09-09T10:59:00Z"}, False, id="older-shard"),
-        pytest.param({"detailsUrl": ""}, False, id="missing-run-identity"),
+        pytest.param("checks (${{ matrix.shard }}/1)", "CANCELLED", "checks (1/1)", id="cancelled-placeholder"),
+        pytest.param("checks (1/1)", "FAILURE", "checks (1/1)", id="same-label-different-job"),
+        pytest.param("checks (1/1)", "FAILURE", "Checks (1/1)", id="different-label-case"),
+        pytest.param(None, None, "checks (1/1)", id="all-checks-successful"),
     ],
 )
-@pytest.mark.parametrize("extra_shard_status", [None, "FAILURE", "IN_PROGRESS", "SUCCESS"])
-def test_merge_readiness_retires_cancelled_unexpanded_matrix_after_complete_rerun(
-    last_shard: dict[str, str] | None, ready: bool, extra_shard_status: str | None,
+def test_merge_readiness_cli_retains_matrix_checks_without_job_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, old_label: str | None,
+    old_conclusion: str | None, new_label: str,
 ) -> None:
     pr = _merge_ready_pr()
-    cancelled = {
-        "__typename": "CheckRun",
-        "workflowName": "Python Tests",
-        "name": "typescript-core (${{ matrix.shard }}/3)",
-        "status": "COMPLETED",
-        "conclusion": "CANCELLED",
-        "startedAt": "2026-09-09T11:00:00Z",
-        "detailsUrl": "https://github.com/owner/repo/actions/runs/101/job/1000",
-    }
-    shards = [
-        dict(cancelled, name=f"typescript-core ({shard}/3)", conclusion="SUCCESS",
-             startedAt=f"2026-09-09T11:0{shard}:00Z",
-             detailsUrl=f"https://github.com/owner/repo/actions/runs/102/job/100{shard}")
-        for shard in range(1, 4)
-    ]
-    pr["statusCheckRollup"] = [cancelled, *shards[:2]]
-    pr["actions_workflow_ids"] = {"owner/repo/101": 201, "owner/repo/102": 201, "owner/repo/103": 202}
-    if last_shard is not None:
-        pr["statusCheckRollup"].append({**shards[2], **last_shard})
-    if extra_shard_status is not None:
-        pr["statusCheckRollup"].insert(1, dict(
-            shards[1], startedAt="2026-09-09T11:01:15Z",
-            detailsUrl="https://github.com/owner/repo/actions/runs/102/job/1004",
-            status="IN_PROGRESS" if extra_shard_status == "IN_PROGRESS" else "COMPLETED",
-            conclusion="" if extra_shard_status == "IN_PROGRESS" else extra_shard_status,
-        ))
-        ready = False
-
-    packet = merge_readiness_module.build_pr_merge_readiness_packet(
-        pull_request=pr,
-        repository="owner/repo",
-        expected_exact_head=f"4110@{HEAD_1}",
-        reviewer_login="maintainer",
-        review_threads=_complete_review_threads(),
-        source="fixture",
-    )
-
-    assert packet["ready"] is ready, packet
-    if ready:
-        assert packet["checks"]["counts"] == {"success": 3}
-        assert packet["checks"]["superseded"] == 1
-    else:
-        assert cancelled["name"] in packet["checks"]["failures"]
-
-
-@pytest.mark.parametrize(
-    "proof", [
-        "same", "different-workflow", "case-distinct-job", "duplicate-old-placeholder", "new-placeholder",
-        "wrong-head", "wrong-repo", "duplicate", "missing", "denied",
-    ],
-)
-def test_github_matrix_supersession_uses_verified_workflow_identity(monkeypatch, tmp_path, proof):
-    import subprocess
-
-    pr = _merge_ready_pr()
-    failed = {
+    newer = {
         "__typename": "CheckRun", "workflowName": "CI",
-        "name": "checks (${{ matrix.shard }}/1)", "status": "COMPLETED", "conclusion": "CANCELLED",
-        "startedAt": "2026-09-09T11:00:00Z",
-        "detailsUrl": "https://github.com/owner/repo/actions/runs/101/job/1001",
-    }
-    pr["statusCheckRollup"] = [failed, {
-        **failed, "name": "checks (1/1)", "conclusion": "SUCCESS", "startedAt": "2026-09-09T11:05:00Z",
+        "name": new_label, "status": "COMPLETED", "conclusion": "SUCCESS",
+        "startedAt": "2026-09-09T11:05:00Z",
         "detailsUrl": "https://github.com/owner/repo/actions/runs/102/job/1002",
-    }]
-    runs = [
-        {"id": 101, "head_sha": HEAD_1, "repository": {"full_name": "Owner/Repo"}, "workflow_id": 201},
-        {"id": 102, "head_sha": HEAD_1, "repository": {"full_name": "Owner/Repo"}, "workflow_id": 201},
-    ]
-    if proof == "case-distinct-job":
-        pr["statusCheckRollup"][1]["name"] = "Checks (1/1)"
-    elif proof == "duplicate-old-placeholder":
-        pr["statusCheckRollup"].append({
-            **failed, "detailsUrl": "https://github.com/owner/repo/actions/runs/101/job/1003",
-        })
-    elif proof == "new-placeholder":
-        pr["statusCheckRollup"].append({
-            **failed, "detailsUrl": "https://github.com/owner/repo/actions/runs/102/job/1003",
-        })
-    elif proof == "different-workflow":
-        runs[1]["workflow_id"] = 202
-    elif proof == "wrong-head":
-        runs[1]["head_sha"] = "f" * 40
-    elif proof == "wrong-repo":
-        runs[1]["repository"] = {"full_name": "unrelated/repo"}
-    elif proof == "duplicate":
-        runs.append({**runs[1], "workflow_id": 202})
-    elif proof == "missing":
-        runs.pop()
-
-    reads = []
+    }
+    checks = [newer]
+    if old_label is not None:
+        checks.insert(0, dict(
+            newer, name=old_label, conclusion=old_conclusion, startedAt="2026-09-09T11:00:00Z",
+            detailsUrl="https://github.com/owner/repo/actions/runs/101/job/1001",
+        ))
+    pr["statusCheckRollup"] = checks
+    pr["actions_workflow_ids"] = {"owner/repo/101": 201, "owner/repo/102": 201}
 
     def github(args, *, cwd=None):
-        if args[0] == "pr":
-            return dict(pr)
-        assert args == ["api", "--hostname", "github.com", "--method", "GET", "repos/owner/repo/actions/runs",
-                        "-f", f"head_sha={HEAD_1}", "-F", "per_page=100"]
-        reads.append(args)
-        if proof == "denied":
-            raise subprocess.CalledProcessError(1, args)
-        return {"workflow_runs": runs}
+        assert args[0] == "pr", args
+        return dict(pr)
 
     monkeypatch.setattr(merge_readiness_module, "_run_gh_json", github)
     monkeypatch.setattr(pr_review_cli_module, "resolve_current_github_login", lambda: "maintainer")
@@ -1445,13 +1353,11 @@ def test_github_matrix_supersession_uses_verified_workflow_identity(monkeypatch,
         print_payload=_capture_payload(out),
     )
 
-    assert len(reads) == 1
-    ready = proof == "same"
+    ready = old_label is None
     assert result == (0 if ready else 1)
-    assert out[0]["ready"] is ready, out[0]
-    assert out[0]["checks"]["superseded"] == int(ready)
-    if not ready:
-        assert failed["name"] in out[0]["checks"]["failures"]
+    assert out[0]["ready"] is ready
+    assert out[0]["checks"]["superseded"] == 0
+    assert out[0]["checks"]["failures"] == ([] if ready else [old_label])
 
 
 def test_merge_readiness_accepts_titled_author_owned_approval_only_with_bypass() -> (
