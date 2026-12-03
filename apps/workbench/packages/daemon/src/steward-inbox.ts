@@ -498,7 +498,37 @@ export class StewardInboxService {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_steward_followups_status_due ON steward_followups(status, due_at);
+
+      CREATE TABLE IF NOT EXISTS steward_dismissed_core_actions (
+        proposal_id TEXT PRIMARY KEY,
+        dismissed_at TEXT NOT NULL
+      );
     `);
+  }
+
+  /**
+   * Persist local inbox dismissal for a stale Core TypedAction proposal that the owner does not
+   * want to regenerate (real Core forbids cancelling `stale` proposals with HTTP 409).
+   */
+  dismissCoreAction(proposalIdRaw: string): { proposalId: string; dismissed: true; dismissedAt: string } {
+    const proposalId = (proposalIdRaw ?? '').trim();
+    if (!proposalId) throw new HttpError(400, 'proposal_id_required');
+    const dismissedAt = new Date().toISOString();
+    this.deps.store.db
+      .prepare(
+        `INSERT INTO steward_dismissed_core_actions (proposal_id, dismissed_at)
+         VALUES (?, ?)
+         ON CONFLICT(proposal_id) DO UPDATE SET dismissed_at = excluded.dismissed_at`,
+      )
+      .run(proposalId, dismissedAt);
+    return { proposalId, dismissed: true, dismissedAt };
+  }
+
+  private listDismissedCoreActionIds(): Set<string> {
+    const rows = this.deps.store.db
+      .prepare(`SELECT proposal_id FROM steward_dismissed_core_actions`)
+      .all() as Array<{ proposal_id: string }>;
+    return new Set(rows.map((r) => r.proposal_id));
   }
 
   /** Promote any scheduled follow-ups whose `due_at <= now` into `due`. */
@@ -795,12 +825,15 @@ export class StewardInboxService {
           if (typeof from === 'string' && from.trim()) supersededIds.add(from.trim());
         }
       }
+      const dismissedIds = this.listDismissedCoreActionIds();
       const cards: Array<Extract<StewardInlineCard, { kind: 'core_action_proposal' }>> = [];
       for (const item of rawList) {
         const card = parseCoreActionCard(item);
         if (!card) continue;
-        // Skip stale proposals already superseded by a regenerated proposal.
-        if (card.stale && supersededIds.has(card.proposalId)) continue;
+        // Skip proposals (stale/failed/gated) already superseded by a regenerated proposal.
+        if (supersededIds.has(card.proposalId)) continue;
+        // Skip stale proposals explicitly dismissed from the local Steward inbox.
+        if (card.stale && dismissedIds.has(card.proposalId)) continue;
         cards.push(card);
       }
       return {
@@ -844,7 +877,7 @@ export class StewardInboxService {
       if (task.threadId && !taskByThread.has(task.threadId)) {
         taskByThread.set(task.threadId, task);
       }
-      if (task.status === 'awaiting_approval') {
+      if (task.status === 'awaiting_approval' && !task.supervisionFenced && task.promotedGoalId === null) {
         const key = task.planId ?? task.id;
         const list = pendingPlans.get(key) ?? [];
         list.push(task);
@@ -1001,6 +1034,10 @@ export class StewardInboxService {
     const seenThreads = new Set<string>();
 
     for (const task of allTasks) {
+      if (task.supervisionFenced || task.promotedGoalId !== null) {
+        if (task.threadId) seenThreads.add(task.threadId);
+        continue;
+      }
       if (task.status === 'running' || task.status === 'queued_workspace') {
         if (task.threadId) seenThreads.add(task.threadId);
         inProgress.push({
@@ -1058,6 +1095,13 @@ export class StewardInboxService {
       if (seenThreads.has(thread.id)) continue;
       if (thread.waiting || supervisionThreadsInNeedsYou.has(thread.id)) continue; // Already surfaced in inlineCards
       const linked = taskByThread.get(thread.id) ?? null;
+      if (
+        this.deps.dispatch.isThreadFenced(thread.id) ||
+        linked?.supervisionFenced ||
+        (linked !== null && linked.promotedGoalId !== null)
+      ) {
+        continue;
+      }
       const pendingRetry = scheduledRetryByThread.get(thread.id);
       if (thread.status === 'running' || pendingRetry) {
         inProgress.push({

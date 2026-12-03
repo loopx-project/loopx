@@ -372,6 +372,60 @@ export class LoopxService implements LoopxHooks {
   }
 
   /**
+   * Shared join/attach invariant enforcement:
+   * - Permission ceiling comes from an earlier conversation of this Goal (`read_only` by default);
+   *   callers may never escalate above the ceiling or silently fall back from `read_only` to `workspace_auto`.
+   * - Adapter capability is checked fail-closed via `this.pick()`.
+   */
+  private resolveGoalPermission(goalId: string, agent: unknown, requestedPermission: unknown) {
+    const earlier = this.bindings.threadsOf(goalId).map((id) => this.bindings.get(id)!).at(-1);
+    const ceiling: LoopxPermission = earlier?.permission ?? 'read_only';
+    const asked = requestedPermission === undefined ? ceiling : requestedPermission;
+    if (asked === 'workspace_auto' && ceiling !== 'workspace_auto') {
+      throw new HttpError(409, '这个 Goal 不是以工作区写入权限创建的，只能只读加入', { code: 'permission_mismatch' });
+    }
+    const picked = this.pick(agent, asked);
+    return { ...picked, earlier, ceiling };
+  }
+
+  /**
+   * Shared Goal workspace boundary verification:
+   * - Any caller- or thread-supplied `cwd` must exist and lie inside `allowedWorkdirs` (`allowedDir`).
+   * - The Goal's registered project root must be readable from the configured registry, exist, and lie
+   *   inside `allowedWorkdirs` (`isWithinWorkdirs`), and every supplied `cwd` must match that exact root.
+   */
+  private async resolveGoalWorkspace(goalId: string, candidateCwds: unknown[] = []): Promise<string> {
+    const checkedCwds: string[] = [];
+    for (const cwd of candidateCwds) {
+      if (cwd !== undefined && cwd !== null && cwd !== '') {
+        checkedCwds.push(this.allowedDir(cwd));
+      }
+    }
+    if (!this.cli.registry) {
+      throw new HttpError(503, '没有配置 LoopX registry，读不到这个 Goal 的工作目录', { code: 'goal_root_unknown' });
+    }
+    const root = await registeredGoalRoot(goalId, this.cli).catch(() => null);
+    if (!root) {
+      throw new HttpError(409, 'registry 里读不到这个 Goal 的工作目录', { code: 'goal_root_unknown' });
+    }
+    let workspace: string;
+    try {
+      workspace = realpathSync(root);
+    } catch {
+      throw new HttpError(409, `这个 Goal 的工作目录不存在：${root}`, { code: 'goal_root_unknown' });
+    }
+    if (!isWithinWorkdirs(workspace, this.deps.dirs.all())) {
+      throw new HttpError(400, 'Goal 的工作目录不在允许的目录内', { code: 'workspace_not_allowed' });
+    }
+    for (const dir of checkedCwds) {
+      if (dir !== workspace) {
+        throw new HttpError(409, '只能在 Goal 登记的工作目录里加入', { code: 'workspace_mismatch', workspace });
+      }
+    }
+    return workspace;
+  }
+
+  /**
    * A new conversation on a Goal that already exists. The core must know the Goal and have it active. The
    * conversation works in the root the Goal is registered under, read back from the registry; a `cwd` the
    * caller names must be that root. The permission is the one an earlier conversation of this Goal was
@@ -381,23 +435,12 @@ export class LoopxService implements LoopxHooks {
     const manager = this.manager;
     if (!manager) throw new HttpError(503, 'loopx adapter is not attached');
     const goalId = asText(input.goalId, 'goalId', 200);
-    const earlier = this.bindings.threadsOf(goalId).map((id) => this.bindings.get(id)!).at(-1);
-    const ceiling: LoopxPermission = earlier?.permission ?? 'read_only';
-    const joining = this.deps.adapters.get(input.agent);
-    const asked = input.permission ?? (ceiling === 'workspace_auto' || (joining && !permissionAvailable(joining, 'read_only').ok) ? 'workspace_auto' : 'read_only');
-    if (asked === 'workspace_auto' && ceiling !== 'workspace_auto') throw new HttpError(409, '这个 Goal 不是以工作区写入权限创建的，只能只读加入', { code: 'permission_mismatch' });
-    const { adapter, goalAgentId, permission } = this.pick(input.agent, asked);
+    const { adapter, goalAgentId, permission, earlier } = this.resolveGoalPermission(goalId, input.agent, input.permission);
     let state: GoalState;
     try { state = await this.states.get(goalId, true); }
     catch (err) { throw new HttpError(404, err instanceof Error && err.message === 'goal_not_found' ? 'LoopX 核心里没有这个 Goal' : `读不到这个 Goal：${err instanceof Error ? err.message : err}`, { code: 'goal_not_found' }); }
     if (state.activation && state.activation !== 'active') throw new HttpError(409, `这个 Goal 当前不是活跃状态（${state.activation}）`, { code: 'goal_not_active' });
-    if (!this.cli.registry) throw new HttpError(503, '没有配置 LoopX registry，读不到这个 Goal 的工作目录', { code: 'goal_root_unknown' });
-    const root = await registeredGoalRoot(goalId, this.cli).catch(() => null);
-    if (!root) throw new HttpError(409, 'registry 里读不到这个 Goal 的工作目录', { code: 'goal_root_unknown' });
-    let workspace: string;
-    try { workspace = realpathSync(root); } catch { throw new HttpError(409, `这个 Goal 的工作目录不存在：${root}`, { code: 'goal_root_unknown' }); }
-    if (!isWithinWorkdirs(workspace, this.deps.dirs.all())) throw new HttpError(400, 'Goal 的工作目录不在允许的目录内', { code: 'workspace_not_allowed' });
-    if (input.cwd !== undefined && input.cwd !== null && input.cwd !== '' && this.allowedDir(input.cwd) !== workspace) throw new HttpError(409, '只能在 Goal 登记的工作目录里加入', { code: 'workspace_mismatch', workspace });
+    const workspace = await this.resolveGoalWorkspace(goalId, [input.cwd]);
     try {
       const thread = await manager.createThread({
         agent: input.agent, cwd: workspace, title: state.title !== goalId ? state.title : goalId, ...threadMode(adapter, permission),
@@ -415,7 +458,9 @@ export class LoopxService implements LoopxHooks {
 
   /**
    * S4 single-owner handoff: attach an existing Workbench thread (preserving its ID, transcript,
-   * and worktree) to an existing Core Goal after verifying that Goal exists in Core.
+   * and worktree) to an existing active Core Goal while enforcing the full `join()` boundary invariants:
+   * active Goal state, allowedDir/isWithinWorkdirs + registeredGoalRoot match, permission ceiling,
+   * and fail-closed adapter capability verification via `this.pick()`.
    */
   async attachExistingThreadToGoal(input: {
     goalId: string;
@@ -425,6 +470,16 @@ export class LoopxService implements LoopxHooks {
     cwd?: string;
   }): Promise<{ goalId: string; goalTitle: string; workspace: string; permission: LoopxPermission }> {
     const goalId = asText(input.goalId, 'goalId', 200);
+    let thread: ReturnType<ThreadManager['threadView']> | null = null;
+    if (input.threadId) {
+      const manager = this.manager;
+      if (!manager) throw new HttpError(503, 'loopx adapter is not attached');
+      thread = manager.threadView(input.threadId);
+    }
+
+    const agentId = input.agent ?? thread?.agent;
+    const { goalAgentId, permission, earlier } = this.resolveGoalPermission(goalId, agentId, input.permission);
+
     let statusPayload: { run_history?: { goals?: Array<Record<string, unknown>> } };
     try {
       statusPayload = await coreJson<{ run_history?: { goals?: Array<Record<string, unknown>> } }>(
@@ -440,27 +495,17 @@ export class LoopxService implements LoopxHooks {
     if (!found) {
       throw new HttpError(404, 'LoopX 核心里没有这个 Goal', { code: 'goal_not_found' });
     }
-    const activation = typeof found.activation_state === 'string' ? found.activation_state : '';
-    if (activation === 'deleted') {
-      throw new HttpError(409, '这个 Goal 已被删除，无法挂接', { code: 'goal_not_active' });
+    const activation = typeof found.activation_state === 'string' ? found.activation_state.trim().toLowerCase() : '';
+    const goalStatus = typeof found.status === 'string' ? found.status.trim().toLowerCase() : '';
+    if ((activation && activation !== 'active') || goalStatus === 'stopped' || goalStatus === 'deleted') {
+      throw new HttpError(409, `这个 Goal 当前不是活跃状态（${activation || goalStatus}）`, { code: 'goal_not_active' });
     }
     const goalTitle = String(found.display_name ?? found.title ?? goalId).trim() || goalId;
-    const desiredPermission: LoopxPermission = input.permission ?? 'workspace_auto';
 
-    if (input.threadId) {
-      const manager = this.manager;
-      if (!manager) throw new HttpError(503, 'loopx adapter is not attached');
-      const thread = manager.threadView(input.threadId);
-      const agentId = input.agent ?? thread.agent;
-      const adapter = this.deps.adapters.get(agentId);
-      const goalAgentId = adapter ? goalAgentFor(adapter.id) : goalAgentFor(agentId);
-      if (!goalAgentId) {
-        throw new HttpError(400, '该 agent 还不能承载 LoopX Goal', { code: 'unsupported_goal_agent' });
-      }
-      const permission: LoopxPermission =
-        adapter && !permissionAvailable(adapter, desiredPermission).ok ? 'workspace_auto' : desiredPermission;
-      const workspace = input.cwd || thread.worktree?.of || thread.cwd;
-      const earlier = this.bindings.threadsOf(goalId).map((id) => this.bindings.get(id)!).at(-1);
+    const threadBaseCwd = thread ? (thread.worktree?.of || thread.cwd) : undefined;
+    const workspace = await this.resolveGoalWorkspace(goalId, [input.cwd, threadBaseCwd]);
+
+    if (thread && this.manager) {
       this.bindings.set(thread.id, {
         goalId,
         goalAgentId,
@@ -472,12 +517,11 @@ export class LoopxService implements LoopxHooks {
         basis: 'workbench',
         source: 'promote_attach',
       });
-      manager.announceLoopx(thread.id);
-      manager.autoHandover.setOverride(thread.id, false);
-      return { goalId, goalTitle, workspace, permission };
+      this.manager.announceLoopx(thread.id);
+      this.manager.autoHandover.setOverride(thread.id, false);
     }
 
-    return { goalId, goalTitle, workspace: input.cwd ?? '', permission: desiredPermission };
+    return { goalId, goalTitle, workspace, permission };
   }
 
   /**
@@ -495,12 +539,20 @@ export class LoopxService implements LoopxHooks {
     cwd: string;
     acceptLanguage?: unknown;
   }): Promise<{ goalId: string; goalTitle: string; proposalId: string; workspace: string; permission: LoopxPermission }> {
-    const adapter = this.deps.adapters.get(input.agent);
     const requestedPermission: LoopxPermission = input.permission ?? 'workspace_auto';
-    const effectivePermission: LoopxPermission =
-      adapter && !permissionAvailable(adapter, requestedPermission).ok ? 'workspace_auto' : requestedPermission;
-    const { goalAgentId, permission } = this.pick(input.agent, effectivePermission);
+    const { goalAgentId, permission } = this.pick(input.agent, requestedPermission);
     const ws = await this.workspace(input.cwd);
+    if (input.threadId) {
+      if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
+      const thread = this.manager.threadView(input.threadId);
+      const threadBaseCwd = thread.worktree?.of || thread.cwd;
+      if (this.allowedDir(threadBaseCwd) !== ws.path) {
+        throw new HttpError(409, '只能在与线程相同的工作目录里创建并绑定 Goal', {
+          code: 'workspace_mismatch',
+          workspace: ws.path,
+        });
+      }
+    }
     const objective = asText(input.objective, 'objective');
     const title = (input.title ?? '').trim() || Array.from(objective).slice(0, 80).join('');
     const completion = (input.completion ?? '').trim();

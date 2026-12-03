@@ -485,6 +485,27 @@ test('surface() aggregates actionable Core TypedActions into needsYou and fails 
               validation_evidence: ['Updated basis verified'],
             },
             {
+              proposal_id: 'proposal-failed-superseded',
+              action_kind: 'todo.update',
+              summary: 'Old failed proposal superseded by regeneration',
+              status: 'failed',
+              context: { kind: 'goal', goal_id: 'goal-alpha' },
+              normalized_parameters: { goal_id: 'goal-alpha', todo_id: 'todo-old' },
+              permission_classification: 'durable_write',
+              validation_evidence: [],
+            },
+            {
+              proposal_id: 'proposal-regen-from-failed',
+              action_kind: 'todo.update',
+              summary: 'Fresh preview regenerated from failed proposal',
+              status: 'preview_ready',
+              regenerated_from: 'proposal-failed-superseded',
+              context: { kind: 'goal', goal_id: 'goal-alpha' },
+              normalized_parameters: { goal_id: 'goal-alpha', todo_id: 'todo-old' },
+              permission_classification: 'durable_write',
+              validation_evidence: ['Refreshed state checked'],
+            },
+            {
               proposal_id: 'proposal-applied-done',
               action_kind: 'todo.create',
               summary: 'Already applied',
@@ -542,14 +563,14 @@ test('surface() aggregates actionable Core TypedActions into needsYou and fails 
       (r) => r.json() as Promise<Record<string, any>>,
     );
     assert.equal(surf.sources.coreActions.status, 'ok');
-    assert.equal(surf.sources.coreActions.itemCount, 3);
-    assert.equal(surf.counts.coreActions, 3);
-    assert.equal(surf.counts.needsYou, 4); // 3 core_action_proposal + 1 plan_approval
+    assert.equal(surf.sources.coreActions.itemCount, 4);
+    assert.equal(surf.counts.coreActions, 4);
+    assert.equal(surf.counts.needsYou, 5); // 4 core_action_proposal + 1 plan_approval
 
     const coreCards = surf.inlineCards.filter((c: { kind: string }) => c.kind === 'core_action_proposal');
     assert.deepEqual(
       coreCards.map((c: { proposalId: string }) => c.proposalId).sort(),
-      ['proposal-merge-1', 'proposal-regen-fresh', 'proposal-stale-active'],
+      ['proposal-merge-1', 'proposal-regen-fresh', 'proposal-regen-from-failed', 'proposal-stale-active'],
     );
     const mergeCard = coreCards.find((c: { proposalId: string }) => c.proposalId === 'proposal-merge-1');
     assert.equal(mergeCard.actionKind, 'pr.merge');
@@ -562,6 +583,22 @@ test('surface() aggregates actionable Core TypedActions into needsYou and fails 
 
     const staleCard = coreCards.find((c: { proposalId: string }) => c.proposalId === 'proposal-stale-active');
     assert.equal(staleCard.stale, true);
+
+    // 1b. Owner dismisses a stale Core proposal locally via HTTP route (never hitting Core 409 /cancel) -> hidden from subsequent surface()!
+    const dismissRes = await fetch(
+      `http://127.0.0.1:${httpWithCorePort}/api/steward/core-actions/proposal-stale-active/dismiss`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+    );
+    assert.equal(dismissRes.status, 200);
+    const afterDismiss = await fetch(`http://127.0.0.1:${httpWithCorePort}/api/steward/surface`).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    assert.equal(afterDismiss.counts.coreActions, 3);
+    assert.equal(
+      afterDismiss.inlineCards.some((c: { kind: string; proposalId?: string }) => c.kind === 'core_action_proposal' && c.proposalId === 'proposal-stale-active'),
+      false,
+      'locally dismissed stale proposal must stay hidden from needsYou',
+    );
 
     // 2. Core unreachable -> strict fail-open: local Workbench cards stay intact and sources.coreActions reports unavailable.
     await new Promise<void>((r) => mockCore.close(() => r()));

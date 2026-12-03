@@ -797,7 +797,34 @@ test('readLedger() synthesizes Core Goals + supervised tasks + local sessions, d
         nowIso,
       );
 
+    // 4. Standalone awaiting_approval task with NO threadId and NO promotedGoalId MUST emit jumpTarget: null (never a fake Goal jumpTarget).
+    store.db
+      .prepare(
+        `INSERT INTO steward_tasks (
+          id, plan_id, title, objective, done_when_json, readonly, owner_step,
+          agent, model, effort, source_cwd, resolved_cwd, lock_dir,
+          workspace_policy, workspace_resolved_json, thread_id, status,
+          last_turn_id, return_route_json, queue_seq, error_message,
+          created_at, updated_at, started_at, settled_at,
+          promoted_goal_id, promoted_at, supervision_fenced
+        ) VALUES (?, 'plan-standalone', ?, ?, '["approved"]', 0, 'outward', 'codex', NULL, NULL, ?, ?, NULL, 'new', ?, NULL, 'awaiting_approval', NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, NULL, NULL, 0)`,
+      )
+      .run(
+        'task-no-thread',
+        '待审批独立任务',
+        '等待老板确认后再开线程',
+        repoDir,
+        repoDir,
+        JSON.stringify({ path: repoDir, worktree: null, queued: false, queuedBehindTaskId: null, queuePosition: null }),
+        nowIso,
+        nowIso,
+      );
+
     const snap = await ledger.readLedger({});
+    const standaloneTaskItem = snap.items.find((i) => i.id === 'task:task-no-thread');
+    assert.ok(standaloneTaskItem);
+    assert.equal(standaloneTaskItem.governanceTier, 'supervised');
+    assert.equal(standaloneTaskItem.jumpTarget, null, 'unpromoted task without threadId must not fabricate a non-existent Goal jumpTarget');
     assert.equal(snap.sources.coreGoals.status, 'ok');
     assert.equal(snap.sources.coreGoals.itemCount, 2);
     assert.equal(snap.coverage.coreGoals, 'complete');
@@ -832,7 +859,7 @@ test('readLedger() synthesizes Core Goals + supervised tasks + local sessions, d
     assert.ok(localSameTitle && localSameTitle.governanceTier === 'observed');
 
     assert.equal(snap.tierCounts.goal, 2);
-    assert.equal(snap.tierCounts.supervised, 1);
+    assert.equal(snap.tierCounts.supervised, 2);
     assert.equal(snap.tierCounts.observed, 1);
 
     // Core unreachable -> strict fail-open: marks sources.coreGoals unavailable, keeps ALL local items intact.

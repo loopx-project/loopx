@@ -1177,12 +1177,27 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, deps.stewardLedger.supervision.dismissAlert(threadId));
     }
 
+    const stewardCoreActionDismissMatch = /^\/api\/steward\/core-actions\/([^/]+)\/dismiss$/.exec(path);
+    if (method === 'POST' && stewardCoreActionDismissMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward inbox unavailable');
+      const proposalId = decodeURIComponent(stewardCoreActionDismissMatch[1]!);
+      return sendJson(res, 200, deps.stewardLedger.inbox.dismissCoreAction(proposalId));
+    }
+
     const stewardTaskPromoteMatch = /^\/api\/steward\/tasks\/([^/]+)\/promote-goal$/.exec(path);
     if (method === 'POST' && stewardTaskPromoteMatch) {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward promote unavailable');
       const taskId = decodeURIComponent(stewardTaskPromoteMatch[1]!);
       const body = await readJson(req);
       const mode = body.mode !== undefined ? body.mode : typeof body.goalId === 'string' && body.goalId.trim() ? 'attach' : 'create';
+      if (
+        body.permission !== undefined &&
+        body.permission !== null &&
+        body.permission !== 'read_only' &&
+        body.permission !== 'workspace_auto'
+      ) {
+        throw new HttpError(400, 'permission must be read_only or workspace_auto');
+      }
       return sendJson(
         res,
         200,

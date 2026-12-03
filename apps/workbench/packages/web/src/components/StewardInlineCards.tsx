@@ -14,9 +14,11 @@ import {
   applyCoreAction,
   cancelCoreAction,
   deferCoreAction,
+  deriveCoreActionActions,
   regenerateCoreAction,
   rejectCoreAction,
   sanitizeProposalParameters,
+  type CoreActionCardAction,
   type CoreActionKind,
   type CoreActionProposal,
 } from '../loopx/actions';
@@ -175,11 +177,30 @@ export interface CoreActionProposalCardProps {
   onChanged: () => void;
   onOpenGoal?: (goalId: string) => void;
   onProposalUpdated?: (next: CoreActionProposal) => void;
+  onDismiss?: (proposalId: string) => Promise<unknown> | void;
+}
+
+function coreActionLabel(action: CoreActionCardAction): string {
+  switch (action) {
+    case 'apply':
+      return t('loopx.coreAction.apply');
+    case 'reject':
+      return t('loopx.coreAction.reject');
+    case 'defer':
+      return t('loopx.coreAction.defer');
+    case 'cancel':
+      return t('loopx.coreAction.cancel');
+    case 'regenerate':
+      return t('loopx.coreAction.regenerate');
+    case 'dismiss':
+      return t('loopx.coreAction.dismiss');
+  }
 }
 
 /**
  * Reusable approval card for all 15 Core TypedActions (`StewardInlineCards` + `GoalDetails`).
- * Handles Apply, Reject, Defer, Cancel, and one-click Regenerate when stale or on HTTP 409 stale.
+ * Drives visible actions strictly from Core's real state machine & `availableTransitions`,
+ * handling HTTP 409 stale (regenerate / local dismiss) and HTTP 409 protected_action (gate refresh).
  */
 export function CoreActionProposalCard({
   proposal,
@@ -187,24 +208,51 @@ export function CoreActionProposalCard({
   onChanged,
   onOpenGoal,
   onProposalUpdated,
+  onDismiss,
 }: CoreActionProposalCardProps) {
   const [current, setCurrent] = useState<CoreActionProposal>(proposal);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(proposal.error);
+  const [dismissed, setDismissed] = useState(false);
 
   useEffect(() => {
     setCurrent(proposal);
     setError(proposal.error);
-  }, [proposal.proposalId, proposal.status, proposal.stale, proposal.updatedAt, proposal.error]);
+    setDismissed(false);
+  }, [
+    proposal.proposalId,
+    proposal.status,
+    proposal.stale,
+    proposal.updatedAt,
+    proposal.error,
+    proposal.gate?.kind,
+    proposal.gate?.summary,
+    proposal.gate?.nextAction,
+    proposal.availableTransitions.join(','),
+  ]);
+
+  if (dismissed) return null;
 
   const isStale = current.stale || current.status === 'stale';
+  const isGated = !isStale && (current.status === 'gated' || current.gate !== null);
+  const isProtectedNoApply =
+    !isStale &&
+    (current.actionKind === 'operation.execute' ||
+      (current.availableTransitions.length > 0 && !current.availableTransitions.includes('apply')));
+  const allowedActions = deriveCoreActionActions(current);
   const tone = coreActionBadgeTone(current.actionKind);
   const paramEntries = summarizeProposalParams(current.parameters);
 
-  const run = async (action: 'apply' | 'reject' | 'defer' | 'cancel' | 'regenerate') => {
+  const run = async (action: CoreActionCardAction) => {
     setBusy(action);
     setError(null);
     try {
+      if (action === 'dismiss') {
+        await onDismiss?.(current.proposalId);
+        setDismissed(true);
+        onChanged();
+        return;
+      }
       let next: CoreActionProposal;
       if (action === 'apply') {
         next = await applyCoreAction(token, current.proposalId);
@@ -230,6 +278,18 @@ export function CoreActionProposalCard({
         setCurrent(staleProposal);
         onProposalUpdated?.(staleProposal);
         setError(t('loopx.coreAction.staleNotice'));
+      } else if (err instanceof ActionError && err.isGated) {
+        const mergedGate = err.gate ?? err.proposal?.gate ?? current.gate;
+        const gatedProposal: CoreActionProposal = err.proposal
+          ? { ...err.proposal, gate: mergedGate }
+          : {
+              ...current,
+              status: 'gated',
+              gate: mergedGate,
+            };
+        setCurrent(gatedProposal);
+        onProposalUpdated?.(gatedProposal);
+        setError(mergedGate ? null : err.message);
       } else {
         setError(err instanceof Error ? err.message : String(err));
       }
@@ -240,11 +300,13 @@ export function CoreActionProposalCard({
 
   return (
     <section
-      className={`steward-card is-core-action${isStale ? ' is-stale' : ''}`}
+      className={`steward-card is-core-action${isStale ? ' is-stale' : ''}${isGated ? ' is-gated' : ''}`}
       data-card-kind="core_action_proposal"
       data-action-kind={current.actionKind}
       data-proposal-id={current.proposalId}
+      data-status={current.status}
       data-stale={isStale ? 'true' : 'false'}
+      data-gated={isGated ? 'true' : 'false'}
     >
       <div className="steward-card-head">
         <span className={`steward-card-badge is-${tone}`}>{coreActionKindLabel(current.actionKind)}</span>
@@ -287,12 +349,20 @@ export function CoreActionProposalCard({
         </ul>
       )}
 
-      {current.gate && (
-        <p className="steward-card-meta">
+      {current.gate ? (
+        <p className="steward-card-gate-notice" role="status" data-gate-kind={current.gate.kind}>
           {current.gate.summary}
           {current.gate.nextAction ? ` · ${current.gate.nextAction}` : ''}
         </p>
-      )}
+      ) : isProtectedNoApply ? (
+        <p className="steward-card-gate-notice" role="status" data-gate-kind="protected_operation">
+          {t('loopx.coreAction.protectedOperationHint')}
+        </p>
+      ) : isGated ? (
+        <p className="steward-card-gate-notice" role="status" data-gate-kind="protected_action">
+          {t('loopx.coreAction.gatedNotice')}
+        </p>
+      ) : null}
 
       {isStale && (
         <p className="steward-card-stale-notice" role="status">
@@ -307,67 +377,18 @@ export function CoreActionProposalCard({
       )}
 
       <div className="steward-card-actions">
-        {isStale ? (
-          <>
-            <button
-              type="button"
-              className="steward-card-btn is-primary"
-              data-action="regenerate"
-              disabled={busy !== null}
-              onClick={() => void run('regenerate')}
-            >
-              {t('loopx.coreAction.regenerate')}
-            </button>
-            <button
-              type="button"
-              className="steward-card-btn"
-              data-action="cancel"
-              disabled={busy !== null}
-              onClick={() => void run('cancel')}
-            >
-              {t('loopx.coreAction.cancel')}
-            </button>
-          </>
-        ) : (
-          <>
-            <button
-              type="button"
-              className="steward-card-btn is-primary"
-              data-action="apply"
-              disabled={busy !== null}
-              onClick={() => void run('apply')}
-            >
-              {t('loopx.coreAction.apply')}
-            </button>
-            <button
-              type="button"
-              className="steward-card-btn"
-              data-action="reject"
-              disabled={busy !== null}
-              onClick={() => void run('reject')}
-            >
-              {t('loopx.coreAction.reject')}
-            </button>
-            <button
-              type="button"
-              className="steward-card-btn"
-              data-action="defer"
-              disabled={busy !== null}
-              onClick={() => void run('defer')}
-            >
-              {t('loopx.coreAction.defer')}
-            </button>
-            <button
-              type="button"
-              className="steward-card-btn"
-              data-action="cancel"
-              disabled={busy !== null}
-              onClick={() => void run('cancel')}
-            >
-              {t('loopx.coreAction.cancel')}
-            </button>
-          </>
-        )}
+        {allowedActions.map((action) => (
+          <button
+            key={action}
+            type="button"
+            className={`steward-card-btn${action === 'apply' || action === 'regenerate' ? ' is-primary' : ''}`}
+            data-action={action}
+            disabled={busy !== null}
+            onClick={() => void run(action)}
+          >
+            {coreActionLabel(action)}
+          </button>
+        ))}
         {current.goalId && onOpenGoal && (
           <button type="button" className="steward-card-link" onClick={() => onOpenGoal(current.goalId!)}>
             {t('loopx.coreAction.openGoal')}
@@ -499,6 +520,7 @@ export function StewardInlineCards({
               token={token}
               onChanged={onChanged}
               onOpenGoal={onOpenGoal}
+              onDismiss={api?.stewardDismissCoreAction ? (pid) => api.stewardDismissCoreAction!(pid) : undefined}
             />
           );
         }
@@ -1091,31 +1113,44 @@ export function StewardStatusDock({
           <ul className="steward-tray-list">
             {filteredLedgerItems.slice(0, 8).map((item) => {
               const tier = ledgerItemTier(item);
+              const target = item.jumpTarget;
               return (
                 <li key={item.id} className="steward-tray-item">
-                  <button
-                    type="button"
-                    className="steward-tray-row"
-                    onClick={() => {
-                      setOpenTab(null);
-                      if (item.jumpTarget.kind === 'goal') {
-                        if (item.jumpTarget.threadId && onOpenThread) onOpenThread(item.jumpTarget.threadId);
-                        else onOpenGoal?.(item.jumpTarget.goalId);
-                      } else if (onPeekSession) {
-                        onPeekSession(item.jumpTarget, item.title);
-                      } else if (item.jumpTarget.kind === 'thread') {
-                        onOpenThread?.(item.jumpTarget.threadId);
-                      }
-                    }}
-                  >
-                    <span className="steward-tray-title">
-                      {item.title}
-                    </span>
-                    <span className="steward-tray-sub">
-                      {tierBadgeLabel(tier)}
-                      {item.summary ? ` · ${item.summary}` : ''}
-                    </span>
-                  </button>
+                  {target ? (
+                    <button
+                      type="button"
+                      className="steward-tray-row"
+                      onClick={() => {
+                        setOpenTab(null);
+                        if (target.kind === 'goal') {
+                          if (target.threadId && onOpenThread) onOpenThread(target.threadId);
+                          else onOpenGoal?.(target.goalId);
+                        } else if (onPeekSession) {
+                          onPeekSession(target, item.title);
+                        } else if (target.kind === 'thread') {
+                          onOpenThread?.(target.threadId);
+                        }
+                      }}
+                    >
+                      <span className="steward-tray-title">
+                        {item.title}
+                      </span>
+                      <span className="steward-tray-sub">
+                        {tierBadgeLabel(tier)}
+                        {item.summary ? ` · ${item.summary}` : ''}
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="steward-tray-row is-static" data-jump-target="none">
+                      <span className="steward-tray-title">
+                        {item.title}
+                      </span>
+                      <span className="steward-tray-sub">
+                        {tierBadgeLabel(tier)}
+                        {item.summary ? ` · ${item.summary}` : ''}
+                      </span>
+                    </div>
+                  )}
                 </li>
               );
             })}

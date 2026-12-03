@@ -478,8 +478,20 @@
 }
 
 /* Foundation V1 P0-3 & P0-4: 15-kind CoreActionProposalCard, unified ledger filters & S4 Goal promotion */
-.steward-card.is-stale {
+.steward-card.is-stale,
+.steward-card.is-gated {
   border-color: color-mix(in srgb, var(--warn, #b76e18) 45%, var(--border));
+}
+.steward-card-gate-notice {
+  margin: 2px 0;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warn, #d97706) 10%, transparent);
+  color: var(--text);
+  font-size: 12px;
+}
+.steward-local-row.is-static {
+  cursor: default;
 }
 .steward-card-badge.is-accent {
   background: var(--loopx-blue-soft);

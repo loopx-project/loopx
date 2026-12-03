@@ -1841,6 +1841,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setReferenceId(id);
   };
   const peekStewardSession = (target: StewardLedgerItem['jumpTarget'], title?: string) => {
+    if (!target) return;
     if (target.kind === 'goal') {
       if (target.threadId) openReference(target.threadId);
       else openGoal(target.goalId);

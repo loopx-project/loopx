@@ -2,9 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 import { AttachmentStore } from '../src/attachments.js';
@@ -186,6 +187,17 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
   mkdirSync(workdir, { recursive: true });
   const realWorkdir = realpathSync(workdir);
   const wsRef = workspaceRef(realWorkdir);
+  const registryPath = join(dir, 'registry.json');
+  writeFileSync(
+    registryPath,
+    JSON.stringify({
+      goals: [
+        { id: 'goal-existing-1', repo: realWorkdir },
+        { id: 'goal-existing-2', repo: realWorkdir },
+      ],
+    }),
+  );
+  const fakeLoopx = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
 
   let nowMs = Date.parse('2026-12-02T06:00:00Z');
   let coreStatusBehavior: 'ok' | 'fail_500' | 'missing_goal' = 'ok';
@@ -230,6 +242,13 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
                 status: 'active',
                 activation_state: 'active',
                 updated_at: '2026-12-02T05:50:00Z',
+              },
+              {
+                id: 'goal-existing-2',
+                display_name: '核心长期目标二',
+                status: 'active',
+                activation_state: 'active',
+                updated_at: '2026-12-02T05:51:00Z',
               },
             ];
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -302,7 +321,13 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
   const store = new Store(join(dir, 'data'));
   const workdirs = new Workdirs([workdir]);
   const manager = new ThreadManager(store, adapters, workdirs, new AttachmentStore(join(dir, 'data')));
-  const loopx = new LoopxService({ dataDir: join(dir, 'data'), adapters, dirs: workdirs, core: coreUrl });
+  const loopx = new LoopxService({
+    dataDir: join(dir, 'data'),
+    adapters,
+    dirs: workdirs,
+    core: coreUrl,
+    cli: { command: [process.execPath, fakeLoopx], registry: registryPath },
+  });
   loopx.attach(manager);
   manager.loopx = loopx;
 
@@ -334,20 +359,20 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
   const cred = JSON.parse(readFileSync(ledger.credentialPath, 'utf8')) as { token: string; socketPath: string };
 
   try {
-    // Prepare Task 1: hits a 429 transient error so supervision schedules an automatic retry!
-    adapter.enqueue(async () => {
-      throw new Error('HTTP 429 Too Many Requests: rate_limit_exceeded');
-    });
+    // Prepare Task 1: active idle task with a pending retry row in steward_supervision_state + autoReviewOnIdle eligible.
     const plan1 = await ledger.dispatch.taskPlan({
       tasks: [{ title: '迁移导出模块', objective: '迁移到流式导出', cwd: workdir, doneWhen: ['单测通过'] }],
     });
     const task1 = plan1.tasks[0]!;
     assert.ok(task1.threadId);
-    await waitFor(() => store.getThread(task1.threadId!)?.status === 'error');
-
-    // Run supervision tick #1: schedules transient retry for task1.
-    const tSched = await ledger.supervision.tick(nowMs);
-    assert.equal(tSched.retriesScheduled, 1);
+    await waitFor(() => ledger.dispatch.getTask(task1.id)?.status === 'idle');
+    store.db
+      .prepare(
+        `INSERT INTO steward_supervision_state (thread_id, retry_count, next_retry_at, updated_at)
+         VALUES (?, 1, ?, ?)
+         ON CONFLICT(thread_id) DO UPDATE SET next_retry_at = excluded.next_retry_at`,
+      )
+      .run(task1.threadId, new Date(nowMs + 30_000).toISOString(), new Date(nowMs).toISOString());
     assert.equal(ledger.supervision.status().scheduledRetries.length, 1);
 
     // 1. Core failure during attach -> MUST fence before Core call AND roll back `supervision_fenced = 0` on error!
@@ -393,9 +418,12 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
     assert.equal(persisted.promotedGoalId, 'goal-existing-1');
     assert.ok(persisted.promotedAt);
     assert.equal(persisted.supervisionFenced, true);
+    // Goal had no earlier writable binding, so attach defaults safely to read_only (never silently escalates).
     assert.equal(loopx.binding(task1.threadId!)?.goalId, 'goal-existing-1');
+    assert.equal(loopx.binding(task1.threadId!)?.permission, 'read_only');
+    assert.equal(loopx.binding(task1.threadId!)?.workspace, realWorkdir);
 
-    // 3. Advance clock past due retry and run 30s supervision tick -> MUST skip fenced task completely (0 retries, 0 prompts)!
+    // 3. Advance clock past due retry and run 30s supervision tick -> MUST skip fenced task completely (0 retries, 0 reviews)!
     const promptsBeforeTick = adapter.prompts.length;
     nowMs += 120_000;
     const tAfterFence = await ledger.supervision.tick(nowMs);
@@ -417,7 +445,7 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
       (err: unknown) => err instanceof Error && /task_already_promoted/.test(err.message),
     );
 
-    // 5. Mode 'create' via Supervisor Unix Socket RPC + Bearer ACL check + rollback on apply failure!
+    // 5. Unix Socket RPC ACL: unauthorized -> 403; mode 'create' -> 403 (must go through human preview/confirm); mode 'attach' -> 200!
     const plan2 = await ledger.dispatch.taskPlan({
       tasks: [{ title: '重构计费汇总', objective: '升级为多日 Goal 持续验证', cwd: workdir, doneWhen: ['回归全绿'] }],
     });
@@ -427,46 +455,555 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
     // Unauthorized caller on Supervisor Unix Socket MUST receive 403 unauthorized_caller_role.
     const denied = await callUnixSocket(
       cred.socketPath,
-      { method: 'steward_task_promote_goal', params: { taskId: task2.id, mode: 'create' } },
+      { method: 'steward_task_promote_goal', params: { taskId: task2.id, mode: 'attach', goalId: 'goal-existing-2' } },
       'worker-forged-token',
     );
     assert.equal(denied.status, 403);
     assert.equal(denied.json.error, 'unauthorized_caller_role');
     assert.equal(ledger.dispatch.getTask(task2.id)?.supervisionFenced, false);
 
-    // Core apply failure during 'create' MUST roll back supervision_fenced = 0!
-    activeInspectTaskId = task2.id;
-    observedDuringCoreCall = null;
-    coreCreateApplyFail = true;
-    const failedCreate = await callUnixSocket(
+    // Unix Socket RPC MUST reject mode='create' so agents cannot bypass human preview confirmation.
+    const socketCreateBlocked = await callUnixSocket(
       cred.socketPath,
       { method: 'steward_task_promote_goal', params: { taskId: task2.id, mode: 'create' } },
       cred.token,
     );
-    assert.notEqual(failedCreate.status, 200);
+    assert.equal(socketCreateBlocked.status, 403);
+    assert.match(String(socketCreateBlocked.json.error), /unix_socket_promote_attach_only/);
+    assert.equal(ledger.dispatch.getTask(task2.id)?.supervisionFenced, false);
+    assert.equal(ledger.dispatch.getTask(task2.id)?.promotedGoalId, null);
+
+    // Unix Socket RPC with authorized token & mode='attach' succeeds cleanly.
+    const planSockAttach = await ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Socket 挂接任务', objective: '经受控 RPC 挂接已有 Goal', cwd: workdir, doneWhen: ['已挂接'] }],
+    });
+    const taskSock = planSockAttach.tasks[0]!;
+    await waitFor(() => ledger.dispatch.getTask(taskSock.id)?.status === 'idle');
+    const okSockAttach = await callUnixSocket(
+      cred.socketPath,
+      { method: 'steward_task_promote_goal', params: { taskId: taskSock.id, mode: 'attach', goalId: 'goal-existing-2' } },
+      cred.token,
+    );
+    assert.equal(okSockAttach.status, 200);
+    assert.equal(okSockAttach.json.ok, true);
+    assert.equal(okSockAttach.json.result.goalId, 'goal-existing-2');
+    assert.equal(loopx.binding(taskSock.threadId!)?.goalId, 'goal-existing-2');
+
+    // 6. Mode 'create' via Workbench HTTP endpoint (human confirmation path): invalid permission -> 400; Core apply fail -> rollback; success -> bound!
+    const badPermRes = await fetch(`http://127.0.0.1:${httpPort}/api/steward/tasks/${encodeURIComponent(task2.id)}/promote-goal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'create', permission: 'full_access' }),
+    });
+    assert.equal(badPermRes.status, 400);
+
+    activeInspectTaskId = task2.id;
+    observedDuringCoreCall = null;
+    coreCreateApplyFail = true;
+    const failedCreateRes = await fetch(`http://127.0.0.1:${httpPort}/api/steward/tasks/${encodeURIComponent(task2.id)}/promote-goal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'create' }),
+    });
+    assert.notEqual(failedCreateRes.status, 200);
     assert.equal(observedDuringCoreCall?.supervisionFenced, true);
     assert.equal(ledger.dispatch.getTask(task2.id)?.supervisionFenced, false, 'create failure must roll back fence');
     assert.equal(ledger.dispatch.getTask(task2.id)?.promotedGoalId, null);
 
-    // Successful 'create' via Supervisor Unix Socket RPC!
     coreCreateApplyFail = false;
-    const okCreate = await callUnixSocket(
-      cred.socketPath,
-      { method: 'steward_task_promote_goal', params: { taskId: task2.id, mode: 'create' } },
-      cred.token,
-    );
-    assert.equal(okCreate.status, 200);
-    assert.equal(okCreate.json.ok, true);
-    assert.equal(okCreate.json.result.mode, 'create');
-    assert.equal(okCreate.json.result.supervisionFenced, true);
-    assert.ok(String(okCreate.json.result.goalId).startsWith('goal-created-'));
-    assert.ok(okCreate.json.result.proposalId);
-    assert.equal(ledger.dispatch.getTask(task2.id)?.promotedGoalId, okCreate.json.result.goalId);
-    assert.equal(loopx.binding(task2.threadId!)?.goalId, okCreate.json.result.goalId);
+    const okCreateRes = await fetch(`http://127.0.0.1:${httpPort}/api/steward/tasks/${encodeURIComponent(task2.id)}/promote-goal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'create', permission: 'workspace_auto' }),
+    });
+    assert.equal(okCreateRes.status, 200);
+    const okCreate = (await okCreateRes.json()) as Record<string, any>;
+    assert.equal(okCreate.mode, 'create');
+    assert.equal(okCreate.supervisionFenced, true);
+    assert.ok(String(okCreate.goalId).startsWith('goal-created-'));
+    assert.ok(okCreate.proposalId);
+    assert.equal(ledger.dispatch.getTask(task2.id)?.promotedGoalId, okCreate.goalId);
+    assert.equal(loopx.binding(task2.threadId!)?.goalId, okCreate.goalId);
+    assert.equal(loopx.binding(task2.threadId!)?.permission, 'workspace_auto');
   } finally {
     await manager.shutdown();
     await new Promise<void>((r) => sockServer.close(() => r()));
     await new Promise<void>((r) => httpServer.close(() => r()));
+    await new Promise<void>((r) => mockCore.close(() => r()));
+    ledger.dispose();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('S4 attach/create fail-closed security probes (PROBE_A & PROBE_B): rejects outside cwd, cross-repo Goal, stopped/deleted Goal, permission ceiling bypass, and read_only->workspace_auto escalation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'steward-promote-sec-'));
+  const allowedRoot = join(dir, 'allowed');
+  const repoA = join(allowedRoot, 'repo-a');
+  const repoB = join(allowedRoot, 'repo-b');
+  const outsideDir = join(dir, 'outside-secret');
+  mkdirSync(repoA, { recursive: true });
+  mkdirSync(repoB, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  const realRepoA = realpathSync(repoA);
+  const realRepoB = realpathSync(repoB);
+  const realOutside = realpathSync(outsideDir);
+  const wsRefA = workspaceRef(realRepoA);
+
+  const registryPath = join(dir, 'registry.json');
+  writeFileSync(
+    registryPath,
+    JSON.stringify({
+      goals: [
+        { id: 'goal-readonly', repo: realRepoA },
+        { id: 'goal-writable', repo: realRepoA },
+        { id: 'goal-stopped', repo: realRepoA },
+        { id: 'goal-deleted', repo: realRepoA },
+        { id: 'goal-repo-b', repo: realRepoB },
+      ],
+    }),
+  );
+  const fakeLoopx = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
+
+  let corePreviewCalls = 0;
+  const mockCore = createServer((req, res) => {
+    if (req.url === '/status.json') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          run_history: {
+            goals: [
+              { id: 'goal-readonly', display_name: 'Read-only Goal', status: 'active', activation_state: 'active' },
+              { id: 'goal-writable', display_name: 'Writable Goal', status: 'active', activation_state: 'active' },
+              { id: 'goal-stopped', display_name: 'Stopped Goal', status: 'active', activation_state: 'stopped' },
+              { id: 'goal-deleted', display_name: 'Deleted Goal', status: 'deleted', activation_state: 'deleted' },
+              { id: 'goal-repo-b', display_name: 'Repo B Goal', status: 'active', activation_state: 'active' },
+            ],
+          },
+          attention_queue: { items: [] },
+        }),
+      );
+      return;
+    }
+    if (req.url === '/api/chat/projects') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ projects: [{ title: 'repo-a', goal_workspace_ref: wsRefA }] }));
+      return;
+    }
+    if (req.url === '/api/actions/preview') {
+      corePreviewCalls += 1;
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'should not be called for rejected create' }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => mockCore.listen(0, '127.0.0.1', r));
+  const coreUrl = new URL(`http://127.0.0.1:${(mockCore.address() as AddressInfo).port}`);
+
+  // `claude` adapter WITHOUT `'ask'` mode cannot enforce read_only!
+  class NoReadOnlyClaudeAdapter extends ScriptedPromoteAdapter {
+    override readonly id = 'claude';
+    override readonly label = 'Claude (no ask)';
+    override readonly capabilities = {
+      resume: true,
+      approvals: true,
+      permissionModes: ['auto_edit', 'full_access'] as const,
+      effortLevels: [] as const,
+      images: false,
+      deleteSession: false,
+      history: false,
+      quota: false,
+      fork: false,
+      forkAt: false,
+      multiAccount: false,
+      forkInto: false,
+    };
+  }
+
+  const codex = new ScriptedPromoteAdapter();
+  const claudeNoAsk = new NoReadOnlyClaudeAdapter();
+  const adapters = new Map<string, AgentAdapter>([
+    ['codex', codex],
+    ['claude', claudeNoAsk],
+  ]);
+  const store = new Store(join(dir, 'data'));
+  const workdirs = new Workdirs([allowedRoot]);
+  const manager = new ThreadManager(store, adapters, workdirs, new AttachmentStore(join(dir, 'data')));
+  const loopx = new LoopxService({
+    dataDir: join(dir, 'data'),
+    adapters,
+    dirs: workdirs,
+    core: coreUrl,
+    cli: { command: [process.execPath, fakeLoopx], registry: registryPath },
+  });
+  loopx.attach(manager);
+  manager.loopx = loopx;
+
+  // Seed an existing read_only binding on `goal-readonly` and a workspace_auto binding on `goal-writable`.
+  const seedRoThread = await manager.createThread({ agent: 'codex', cwd: realRepoA, title: 'seed-ro' });
+  loopx.bindings.set(seedRoThread.id, {
+    goalId: 'goal-readonly',
+    goalAgentId: 'codex',
+    managedAgentId: null,
+    goalInstanceId: null,
+    workspace: realRepoA,
+    permission: 'read_only',
+    goalTitle: 'Read-only Goal',
+    basis: 'workbench',
+    source: 'launch',
+  });
+  const seedRwThread = await manager.createThread({ agent: 'codex', cwd: realRepoA, title: 'seed-rw' });
+  loopx.bindings.set(seedRwThread.id, {
+    goalId: 'goal-writable',
+    goalAgentId: 'codex',
+    managedAgentId: null,
+    goalInstanceId: null,
+    workspace: realRepoA,
+    permission: 'workspace_auto',
+    goalTitle: 'Writable Goal',
+    basis: 'workbench',
+    source: 'launch',
+  });
+
+  const targetCodexThread = await manager.createThread({ agent: 'codex', cwd: realRepoA, title: 'codex-in-a' });
+  const targetClaudeThread = await manager.createThread({ agent: 'claude', cwd: realRepoA, title: 'claude-in-a' });
+  const targetRepoBThread = await manager.createThread({ agent: 'codex', cwd: realRepoB, title: 'codex-in-b' });
+
+  try {
+    // PROBE_A: Outside-workdir cwd + read_only request on an adapter that cannot support read_only MUST fail closed!
+    await assert.rejects(
+      () =>
+        loopx.attachExistingThreadToGoal({
+          goalId: 'goal-readonly',
+          threadId: targetClaudeThread.id,
+          agent: 'claude',
+          permission: 'read_only',
+          cwd: realOutside,
+        }),
+      (err: any) => err.status === 400,
+    );
+    assert.equal(loopx.binding(targetClaudeThread.id), null, 'must never persist outside cwd or escalated permission');
+
+    // Outside-workdir cwd on a valid read_only-capable adapter MUST also fail closed with 400!
+    await assert.rejects(
+      () =>
+        loopx.attachExistingThreadToGoal({
+          goalId: 'goal-readonly',
+          threadId: targetCodexThread.id,
+          agent: 'codex',
+          permission: 'read_only',
+          cwd: realOutside,
+        }),
+      (err: any) => err.status === 400 && /allowed workdirs/i.test(err.message),
+    );
+    assert.equal(loopx.binding(targetCodexThread.id), null);
+
+    // Cross-repo Goal attach (cwd in repoB vs Goal registered in repoA, or thread in repoB vs Goal in repoA) -> 409 workspace_mismatch!
+    await assert.rejects(
+      () =>
+        loopx.attachExistingThreadToGoal({
+          goalId: 'goal-readonly',
+          threadId: targetCodexThread.id,
+          agent: 'codex',
+          permission: 'read_only',
+          cwd: realRepoB,
+        }),
+      (err: any) => err.status === 409 && err.details?.code === 'workspace_mismatch',
+    );
+    await assert.rejects(
+      () =>
+        loopx.attachExistingThreadToGoal({
+          goalId: 'goal-readonly',
+          threadId: targetRepoBThread.id,
+          agent: 'codex',
+          permission: 'read_only',
+          cwd: realRepoA,
+        }),
+      (err: any) => err.status === 409 && err.details?.code === 'workspace_mismatch',
+    );
+    assert.equal(loopx.binding(targetRepoBThread.id), null);
+
+    // PROBE_B: Stopped and deleted Goals MUST be rejected with 409 goal_not_active!
+    await assert.rejects(
+      () =>
+        loopx.attachExistingThreadToGoal({
+          goalId: 'goal-stopped',
+          threadId: targetCodexThread.id,
+          agent: 'codex',
+          permission: 'read_only',
+          cwd: realRepoA,
+        }),
+      (err: any) => err.status === 409 && err.details?.code === 'goal_not_active',
+    );
+    await assert.rejects(
+      () =>
+        loopx.attachExistingThreadToGoal({
+          goalId: 'goal-deleted',
+          threadId: targetCodexThread.id,
+          agent: 'codex',
+          permission: 'read_only',
+          cwd: realRepoA,
+        }),
+      (err: any) => err.status === 409 && err.details?.code === 'goal_not_active',
+    );
+
+    // Permission ceiling enforcement: requesting workspace_auto on read_only Goal -> 409 permission_mismatch!
+    await assert.rejects(
+      () =>
+        loopx.attachExistingThreadToGoal({
+          goalId: 'goal-readonly',
+          threadId: targetCodexThread.id,
+          agent: 'codex',
+          permission: 'workspace_auto',
+          cwd: realRepoA,
+        }),
+      (err: any) => err.status === 409 && err.details?.code === 'permission_mismatch',
+    );
+
+    // No silent read_only -> workspace_auto escalation on attach OR create for an adapter lacking read_only!
+    await assert.rejects(
+      () =>
+        loopx.attachExistingThreadToGoal({
+          goalId: 'goal-writable',
+          threadId: targetClaudeThread.id,
+          agent: 'claude',
+          permission: 'read_only',
+          cwd: realRepoA,
+        }),
+      (err: any) => err.status === 400,
+    );
+    await assert.rejects(
+      () =>
+        loopx.createGoalForExistingThread({
+          threadId: targetClaudeThread.id,
+          title: 'Read-only create probe',
+          objective: 'Must never escalate read_only to workspace_auto',
+          agent: 'claude',
+          permission: 'read_only',
+          cwd: realRepoA,
+        }),
+      (err: any) => err.status === 400,
+    );
+    assert.equal(corePreviewCalls, 0, 'failed permission pick must never call Core preview');
+    assert.equal(loopx.binding(targetClaudeThread.id), null);
+
+    // Legitimate attach to active goal-readonly with matching cwd and read_only-capable adapter succeeds!
+    const ok = await loopx.attachExistingThreadToGoal({
+      goalId: 'goal-readonly',
+      threadId: targetCodexThread.id,
+      agent: 'codex',
+      permission: 'read_only',
+      cwd: realRepoA,
+    });
+    assert.equal(ok.workspace, realRepoA);
+    assert.equal(ok.permission, 'read_only');
+    assert.equal(loopx.binding(targetCodexThread.id)?.permission, 'read_only');
+  } finally {
+    await manager.shutdown();
+    await new Promise<void>((r) => mockCore.close(() => r()));
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('S4 single-owner fence probe (PROBE_C): rejects non-promotable task states and hides/blocks fenced tasks across surface(), approvePlan(), alerts, and free-text questions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'steward-promote-fence-'));
+  const workdir = join(dir, 'repo-fence');
+  mkdirSync(workdir, { recursive: true });
+  const realWorkdir = realpathSync(workdir);
+  const registryPath = join(dir, 'registry.json');
+  writeFileSync(registryPath, JSON.stringify({ goals: [{ id: 'goal-fence-1', repo: realWorkdir }] }));
+  const fakeLoopx = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
+
+  const mockCore = createServer((req, res) => {
+    if (req.url === '/status.json') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          run_history: {
+            goals: [{ id: 'goal-fence-1', display_name: 'Fence Target Goal', status: 'active', activation_state: 'active' }],
+          },
+          attention_queue: { items: [] },
+        }),
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => mockCore.listen(0, '127.0.0.1', r));
+  const coreUrl = new URL(`http://127.0.0.1:${(mockCore.address() as AddressInfo).port}`);
+
+  const adapter = new ScriptedPromoteAdapter();
+  const adapters = new Map<string, AgentAdapter>([['codex', adapter]]);
+  const store = new Store(join(dir, 'data'));
+  const workdirs = new Workdirs([workdir]);
+  const manager = new ThreadManager(store, adapters, workdirs, new AttachmentStore(join(dir, 'data')));
+  const loopx = new LoopxService({
+    dataDir: join(dir, 'data'),
+    adapters,
+    dirs: workdirs,
+    core: coreUrl,
+    cli: { command: [process.execPath, fakeLoopx], registry: registryPath },
+  });
+  loopx.attach(manager);
+  manager.loopx = loopx;
+
+  const ledger = new StewardLedgerService({
+    store,
+    manager,
+    adapters,
+    loopx,
+    coreUrl,
+    dataDir: join(dir, 'data'),
+    supervision: { enabled: false },
+  });
+
+  try {
+    // 1. PROBE_C: awaiting_approval task MUST be rejected by promoteTaskToGoal (409 task_not_promotable).
+    const awaitingPlan = await ledger.dispatch.taskPlan({
+      tasks: [{ title: '待审批外发任务', objective: '发公告', cwd: workdir, doneWhen: ['已发'], ownerStep: 'outward' }],
+    });
+    const awaitingTask = awaitingPlan.tasks[0]!;
+    assert.equal(awaitingTask.status, 'awaiting_approval');
+    await assert.rejects(
+      () => ledger.dispatch.promoteTaskToGoal(awaitingTask.id, { mode: 'attach', goalId: 'goal-fence-1' }),
+      (err: any) => err.status === 409 && err.details?.code === 'task_not_promotable',
+    );
+    assert.equal(ledger.dispatch.getTask(awaitingTask.id)?.supervisionFenced, false);
+
+    // Reject all other non-promotable states: queued_workspace, completed, cancelled, failed.
+    const nowIso = new Date().toISOString();
+    for (const badStatus of ['queued_workspace', 'completed', 'cancelled', 'failed'] as const) {
+      const badId = `task-bad-${badStatus}`;
+      store.db
+        .prepare(
+          `INSERT INTO steward_tasks (
+            id, plan_id, title, objective, done_when_json, readonly, owner_step,
+            agent, model, effort, source_cwd, resolved_cwd, lock_dir,
+            workspace_policy, workspace_resolved_json, thread_id, status,
+            last_turn_id, return_route_json, queue_seq, error_message,
+            created_at, updated_at, started_at, settled_at,
+            promoted_goal_id, promoted_at, supervision_fenced
+          ) VALUES (?, NULL, ?, 'obj', '["done"]', 0, NULL, 'codex', NULL, NULL, ?, ?, NULL, 'new', ?, NULL, ?, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, NULL, NULL, 0)`,
+        )
+        .run(
+          badId,
+          `Task ${badStatus}`,
+          realWorkdir,
+          realWorkdir,
+          JSON.stringify({ path: realWorkdir, worktree: null, queued: badStatus === 'queued_workspace', queuedBehindTaskId: null, queuePosition: null }),
+          badStatus,
+          nowIso,
+          nowIso,
+        );
+      await assert.rejects(
+        () => ledger.dispatch.promoteTaskToGoal(badId, { mode: 'attach', goalId: 'goal-fence-1' }),
+        (err: any) => err.status === 409 && err.details?.code === 'task_not_promotable',
+      );
+      assert.equal(ledger.dispatch.getTask(badId)?.supervisionFenced, false);
+    }
+
+    // 2. Even if an awaiting_approval row is already fenced in DB (e.g. legacy/forced fence),
+    //    surface() MUST hide its plan_approval card and approvePlan() MUST refuse with 409 without dispatching a thread!
+    store.db
+      .prepare(`UPDATE steward_tasks SET supervision_fenced = 1, promoted_goal_id = 'goal-fence-1' WHERE id = ?`)
+      .run(awaitingTask.id);
+    const surfaceWithFencedPlan = await ledger.inbox.surface({ coreUrl: null });
+    assert.equal(
+      surfaceWithFencedPlan.inlineCards.some((c) => c.kind === 'plan_approval' && c.planId === awaitingPlan.planId),
+      false,
+      'fenced awaiting_approval task must never appear in surface() pendingPlans',
+    );
+    const threadCountBeforeApprove = manager.listThreads().length;
+    await assert.rejects(
+      () => ledger.dispatch.approvePlan(awaitingPlan.planId),
+      (err: any) => err.status === 409 && err.details?.code === 'task_supervision_fenced',
+    );
+    assert.equal(manager.listThreads().length, threadCountBeforeApprove, 'approvePlan must not dispatch a new thread');
+
+    // 3. Running/idle tasks with active supervision alert & pending free-text question:
+    //    once promoted/fenced, they MUST vanish from surface().inProgress, getActiveAlerts(), and getPendingFreeTextQuestions()!
+    // Create the idle task first (so it settles to `idle` and releases the non-git dir write lock before starting `runTask`).
+    const alertPlan = await ledger.dispatch.taskPlan({
+      tasks: [{ title: '带告警与追问的任务', objective: '分析异常', cwd: workdir, doneWhen: ['结论'] }],
+    });
+    const alertTask = alertPlan.tasks[0]!;
+    assert.ok(alertTask.threadId);
+    await waitFor(() => ledger.dispatch.getTask(alertTask.id)?.status === 'idle');
+    const latestTurnId = store.listTurns(alertTask.threadId).at(-1)?.turnId ?? 'turn-1';
+    store.db
+      .prepare(
+        `INSERT INTO steward_supervision_state (
+           thread_id, alert_kind, alert_turn_id, alert_summary, alert_detail,
+           question_turn_id, question_text, question_options_json, updated_at
+         ) VALUES (?, 'no_progress', ?, '工具连续重复 5 次', 'repeat=5', ?, '要继续尝试吗？', '["继续","停止"]', ?)
+         ON CONFLICT(thread_id) DO UPDATE SET
+           alert_kind = excluded.alert_kind,
+           alert_turn_id = excluded.alert_turn_id,
+           alert_summary = excluded.alert_summary,
+           question_turn_id = excluded.question_turn_id,
+           question_text = excluded.question_text,
+           question_options_json = excluded.question_options_json`,
+      )
+      .run(alertTask.threadId, latestTurnId, latestTurnId, nowIso);
+
+    let releaseRunningTurn!: () => void;
+    const runningGate = new Promise<void>((r) => { releaseRunningTurn = r; });
+    adapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: 'working...' } });
+      await runningGate;
+      return { stopReason: 'end_turn' };
+    });
+    const runPlan = await ledger.dispatch.taskPlan({
+      tasks: [{ title: '持续运行中的任务', objective: '推进长期任务', cwd: workdir, doneWhen: ['完成'] }],
+    });
+    const runTask = runPlan.tasks[0]!;
+    assert.ok(runTask.threadId);
+    await waitFor(() => ledger.dispatch.getTask(runTask.id)?.status === 'running');
+
+    // Before promotion: running task is in surface().inProgress, alertTask shows up in alerts & free-text questions!
+    const beforeSurface = await ledger.inbox.surface({ coreUrl: null });
+    assert.equal(beforeSurface.inProgress.some((i) => i.taskId === runTask.id || i.threadId === runTask.threadId), true);
+    assert.equal(ledger.supervision.getActiveAlerts().some((a) => a.threadId === alertTask.threadId), true);
+    assert.equal(ledger.supervision.getPendingFreeTextQuestions().some((q) => q.threadId === alertTask.threadId), true);
+
+    // Promote both tasks to goal-fence-1!
+    await ledger.dispatch.promoteTaskToGoal(runTask.id, { mode: 'attach', goalId: 'goal-fence-1' });
+    await ledger.dispatch.promoteTaskToGoal(alertTask.id, { mode: 'attach', goalId: 'goal-fence-1' });
+
+    // After promotion: fenced tasks/threads vanish from surface().inProgress, alerts, free-text questions, and inlineCards!
+    const afterSurface = await ledger.inbox.surface({ coreUrl: null });
+    assert.equal(
+      afterSurface.inProgress.some((i) => i.taskId === runTask.id || i.threadId === runTask.threadId),
+      false,
+      'fenced running task and thread must not appear in surface().inProgress',
+    );
+    assert.equal(
+      ledger.supervision.getActiveAlerts().some((a) => a.threadId === alertTask.threadId),
+      false,
+      'fenced thread must be excluded from getActiveAlerts()',
+    );
+    assert.equal(
+      ledger.supervision.getPendingFreeTextQuestions().some((q) => q.threadId === alertTask.threadId),
+      false,
+      'fenced thread must be excluded from getPendingFreeTextQuestions()',
+    );
+    assert.equal(
+      afterSurface.inlineCards.some(
+        (c) => (c.kind === 'supervision_alert' || c.kind === 'free_text_question') && c.threadId === alertTask.threadId,
+      ),
+      false,
+      'fenced thread alerts/questions must not appear in surface().inlineCards',
+    );
+    await assert.rejects(
+      () => ledger.supervision.resolveEscalatedReview(alertTask.id, 'accept'),
+      (err: any) => err.status === 409 && err.details?.code === 'task_supervision_fenced',
+    );
+
+    releaseRunningTurn();
+  } finally {
+    await manager.shutdown();
     await new Promise<void>((r) => mockCore.close(() => r()));
     ledger.dispose();
     store.close();

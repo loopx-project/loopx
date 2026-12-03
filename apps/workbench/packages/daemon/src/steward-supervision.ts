@@ -1777,6 +1777,13 @@ export class StewardSupervisionService {
     const taskId = (taskIdRaw ?? '').trim();
     const task = this.opts.dispatch.getTask(taskId);
     if (!task) throw new HttpError(404, 'task_not_found');
+    if (task.supervisionFenced || task.promotedGoalId !== null) {
+      throw new HttpError(409, 'task_supervision_fenced', {
+        code: 'task_supervision_fenced',
+        taskId: task.id,
+        promotedGoalId: task.promotedGoalId,
+      });
+    }
 
     if (action === 'accept') {
       return this.reviewTask(taskId, {
@@ -1839,6 +1846,7 @@ export class StewardSupervisionService {
       .all() as unknown as SupervisionStateRow[];
     const out: StewardSupervisionAlert[] = [];
     for (const row of rows) {
+      if (this.opts.dispatch.isThreadFenced(row.thread_id)) continue;
       const thread = this.opts.store.getThread(row.thread_id);
       if (!thread || thread.doneAt || thread.archivedAt) continue;
       out.push({
@@ -1862,6 +1870,7 @@ export class StewardSupervisionService {
       .all() as unknown as SupervisionStateRow[];
     const out: StewardFreeTextQuestionCard[] = [];
     for (const row of rows) {
+      if (this.opts.dispatch.isThreadFenced(row.thread_id)) continue;
       const thread = this.opts.store.getThread(row.thread_id);
       if (!thread || thread.doneAt || thread.archivedAt || thread.status === 'running') continue;
       if (this.hasNativePendingInteraction(row.thread_id)) continue;
@@ -1931,14 +1940,16 @@ export class StewardSupervisionService {
       activeAlerts: this.getActiveAlerts(),
       pendingQuestions: this.getPendingFreeTextQuestions(),
       escalatedReviews: this.getEscalatedReviews(),
-      scheduledRetries: retryRows.map((r) => ({
-        threadId: r.thread_id,
-        threadTitle: this.opts.store.getThread(r.thread_id)?.title ?? r.thread_id,
-        turnId: r.last_turn_id,
-        retryCount: r.retry_count,
-        nextRetryAt: r.next_retry_at!,
-        lastError: r.last_error,
-      })),
+      scheduledRetries: retryRows
+        .filter((r) => !this.opts.dispatch.isThreadFenced(r.thread_id))
+        .map((r) => ({
+          threadId: r.thread_id,
+          threadTitle: this.opts.store.getThread(r.thread_id)?.title ?? r.thread_id,
+          turnId: r.last_turn_id,
+          retryCount: r.retry_count,
+          nextRetryAt: r.next_retry_at!,
+          lastError: r.last_error,
+        })),
       recentEvents: eventRows.map((e) => ({
         id: e.id,
         kind: e.kind,

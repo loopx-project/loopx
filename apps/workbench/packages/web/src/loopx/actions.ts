@@ -121,6 +121,78 @@ const ACTIONABLE_STATUSES = new Set<string>([
 const SENSITIVE_KEY_RE =
   /(?:^|_)(?:token|secret|password|passwd|api_?key|authorization|auth|credential|credentials|private_?key|cookie)(?:$|_)/i;
 
+export type CoreActionCardAction = 'apply' | 'reject' | 'defer' | 'cancel' | 'regenerate' | 'dismiss';
+
+const PREVIEW_READY_STATUSES = new Set<string>([
+  'preview_ready',
+  'previewed',
+  'pending',
+  'awaiting_confirmation',
+]);
+
+/**
+ * Derive the exact set of UI actions permitted by the real Core `ChatHTTPServer` state machine
+ * (`chat_actions.py` / `chat_action_store.py` / `action_store_common.py`) and `availableTransitions`.
+ *
+ * Guarantees zero guaranteed-409 buttons:
+ * - `stale`: never exposes `cancel`/`apply`/`reject`/`defer` (Core returns 409 on stale cancel);
+ *   offers `regenerate` (for non-`operation.execute`) plus local inbox `dismiss`.
+ * - `failed`: never exposes `reject` (Core returns 409 `failed -> rejected`) or direct `apply`;
+ *   offers `regenerate` plus allowed `defer` / `cancel`.
+ * - `gated`: never exposes `apply`; displays Core `gate` guidance and offers `regenerate` (for
+ *   non-`operation.execute` with `apply` transition), `reject`, `defer`, `cancel` as allowed.
+ * - `operation.execute` or proposals whose `availableTransitions` excludes `apply`: never exposes
+ *   `apply` / `reject` / `defer` / `regenerate`; only exposes `cancel` if permitted by `availableTransitions`.
+ */
+export function deriveCoreActionActions(
+  proposal: Pick<CoreActionProposal, 'actionKind' | 'status' | 'stale' | 'availableTransitions'>,
+): CoreActionCardAction[] {
+  const status = proposal.status;
+  const isStale = proposal.stale || status === 'stale';
+  const isOperation = proposal.actionKind === 'operation.execute';
+  const transitions = new Set(proposal.availableTransitions);
+  const hasExplicitTransitions = proposal.availableTransitions.length > 0;
+  const allowsApply = !isOperation && (!hasExplicitTransitions || transitions.has('apply'));
+  const allowsCancel = !hasExplicitTransitions || transitions.has('cancel');
+
+  if (isStale) {
+    const actions: CoreActionCardAction[] = [];
+    if (!isOperation && allowsApply) actions.push('regenerate');
+    actions.push('dismiss');
+    return actions;
+  }
+
+  if (status === 'failed') {
+    const actions: CoreActionCardAction[] = [];
+    if (!isOperation && allowsApply) {
+      actions.push('regenerate', 'defer');
+    }
+    if (allowsCancel) actions.push('cancel');
+    return actions;
+  }
+
+  if (status === 'gated') {
+    const actions: CoreActionCardAction[] = [];
+    if (!isOperation && allowsApply) {
+      actions.push('regenerate', 'reject', 'defer');
+    }
+    if (allowsCancel) actions.push('cancel');
+    return actions;
+  }
+
+  if (PREVIEW_READY_STATUSES.has(status)) {
+    const actions: CoreActionCardAction[] = [];
+    if (allowsApply) {
+      actions.push('apply', 'reject', 'defer');
+    }
+    if (allowsCancel) actions.push('cancel');
+    return actions;
+  }
+
+  // Terminal or in-flight states (`applied`, `rejected`, `deferred`, `cancelled`, `applying`): no actions.
+  return [];
+}
+
 export function isCoreActionKind(value: unknown): value is CoreActionKind {
   return typeof value === 'string' && CORE_ACTION_KIND_SET.has(value);
 }
@@ -183,7 +255,11 @@ export class ActionError extends Error {
           this.proposal?.status === 'stale'));
     this.isGated =
       opts.isGated ??
-      (status === 409 && (code === 'protected_action' || code === 'action_preview_gate'));
+      (status === 409 &&
+        (code === 'protected_action' ||
+          code === 'action_preview_gate' ||
+          this.proposal?.status === 'gated' ||
+          this.gate !== null));
   }
 }
 
@@ -390,8 +466,16 @@ async function call<T>(token: string | undefined, path: string, init: RequestIni
         code === 'stale' ||
         parsedProposal?.stale === true ||
         parsedProposal?.status === 'stale');
+    const isGated =
+      res.status === 409 &&
+      !isStale &&
+      (code === 'protected_action' ||
+        code === 'action_preview_gate' ||
+        parsedProposal?.status === 'gated' ||
+        gate !== null);
     throw new ActionError(res.status, code, detail, {
       isStale,
+      isGated,
       proposal: parsedProposal,
       gate,
     });

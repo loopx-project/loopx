@@ -121,7 +121,24 @@ export function StewardOverview({
     (coreSourceHealth && coreSourceHealth.status === 'unavailable' && coreSourceHealth.reason !== 'core_not_configured'),
   );
 
-  const goalCount = goals.length + ledgerCoreGoals.length + promotedLocalTasks.length;
+  const knownGoalIds = new Set<string>([
+    ...goals.map((g) => g.goalId),
+    ...ledgerCoreGoals.map((i) => i.goalId).filter((id): id is string => Boolean(id)),
+  ]);
+  const unmergedPromotedGoalIds = new Set<string>();
+  let unmergedPromotedNoIdCount = 0;
+  for (const item of promotedLocalTasks) {
+    const taskId = item.taskId ?? item.task?.taskId ?? null;
+    const targetGoalId =
+      (taskId && promotedMap[taskId]?.goalId) || item.promotedGoalId || item.linkedGoalId || null;
+    if (targetGoalId) {
+      if (!knownGoalIds.has(targetGoalId)) unmergedPromotedGoalIds.add(targetGoalId);
+    } else {
+      unmergedPromotedNoIdCount += 1;
+    }
+  }
+
+  const goalCount = goals.length + ledgerCoreGoals.length + unmergedPromotedGoalIds.size + unmergedPromotedNoIdCount;
   const supervisedCount = unpromotedSupervised.length;
   const observedCount = observedItems.length;
   const totalCount = goalCount + supervisedCount + observedCount;
@@ -132,7 +149,7 @@ export function StewardOverview({
 
   const cannotJoin = !defaultAgent && [...needs, ...active].some(goal => !goalConversation(goal.goalId, threads));
   const canOpenBoard = !failure && hasGoalConversations(goals, threads);
-  const attachableGoals = goals.filter(g => g.activationState !== 'deleted');
+  const attachableGoals = goals.filter(g => !g.activationState || g.activationState === 'active');
 
   const row = (goal: LoopxGoal, waiting = false) => <GoalRow key={goal.goalId} token={token} goal={goal} waiting={waiting}
     attention={attention.find(item => item.goalId === goal.goalId)} onChanged={onChanged} threads={threads}
@@ -223,6 +240,7 @@ export function StewardOverview({
                   className="steward-local-row"
                   data-governance-tier="goal"
                   onClick={() => {
+                    if (!item.jumpTarget) return;
                     if (onPeekSession) onPeekSession(item.jumpTarget, item.title);
                     else if (item.jumpTarget.kind === 'goal' && item.jumpTarget.threadId) onOpenThread(item.jumpTarget.threadId);
                   }}
@@ -239,7 +257,7 @@ export function StewardOverview({
               ))}
             </GoalGroup>
           )}
-          {tierFilter === 'goal' && promotedLocalTasks.length > 0 && (
+          {promotedLocalTasks.length > 0 && (
             <GoalGroup label={t('loopx.promote.handoverBadge')} count={promotedLocalTasks.length} icon={<IconPlay size={14} />}>
               {promotedLocalTasks.map(renderSupervisedRow)}
             </GoalGroup>
@@ -248,14 +266,14 @@ export function StewardOverview({
         </>
       ))}
 
-      {showSupervised && (tierFilter === 'supervised' ? unpromotedSupervised : supervisedItems).length > 0 && (
+      {showSupervised && unpromotedSupervised.length > 0 && (
         <GoalGroup
           label={t('loopx.ledger.supervisedGroup')}
-          count={(tierFilter === 'supervised' ? unpromotedSupervised : supervisedItems).length}
+          count={unpromotedSupervised.length}
           icon={<IconPlay size={14} />}
-          waiting={(tierFilter === 'supervised' ? unpromotedSupervised : supervisedItems).some(item => item.phase === 'needs_user')}
+          waiting={unpromotedSupervised.some(item => item.phase === 'needs_user')}
         >
-          {(tierFilter === 'supervised' ? unpromotedSupervised : supervisedItems).map(renderSupervisedRow)}
+          {unpromotedSupervised.map(renderSupervisedRow)}
         </GoalGroup>
       )}
 
@@ -273,6 +291,7 @@ export function StewardOverview({
               className="steward-local-row"
               data-governance-tier="observed"
               onClick={() => {
+                if (!item.jumpTarget) return;
                 if (onPeekSession) onPeekSession(item.jumpTarget, item.title);
                 else if (item.jumpTarget.kind === 'thread') onOpenThread(item.jumpTarget.threadId);
               }}
@@ -346,7 +365,9 @@ function SupervisedTaskRow({
     }
   }, [goals, selectedGoalId]);
 
-  const canPromote = Boolean(taskId && !promoted && !fenced && api?.stewardPromoteTask);
+  const taskStatus = item.taskStatus ?? item.task?.status ?? null;
+  const promotableStatus = taskStatus === null || taskStatus === 'running' || taskStatus === 'idle';
+  const canPromote = Boolean(taskId && !promoted && !fenced && promotableStatus && api?.stewardPromoteTask);
 
   const submitPromote = async () => {
     if (!taskId || !api?.stewardPromoteTask) return;
@@ -380,31 +401,53 @@ function SupervisedTaskRow({
       data-promoted-goal={promoted?.goalId ?? undefined}
       data-supervision-fenced={fenced ? 'true' : 'false'}
     >
-      <button
-        type="button"
-        className="steward-local-row"
-        onClick={() => {
-          if (onPeekSession) onPeekSession(item.jumpTarget, item.title);
-          else if (item.jumpTarget.kind === 'thread') onOpenThread(item.jumpTarget.threadId);
-        }}
-      >
-        <span className="steward-local-head">
-          <span className="steward-local-title" title={item.title}>{item.title}</span>
-          <span className={`steward-tier-badge ${promoted ? 'is-goal' : 'is-supervised'}`}>
-            {tierBadgeText(promoted ? 'goal' : 'supervised')}
-          </span>
-          {item.phase !== 'idle_open' && (
-            <span className={`steward-phase-tag is-${item.phase}`}>
-              {t(`loopx.stewardMentionPhase.${item.phase}` as const)}
+      {item.jumpTarget ? (
+        <button
+          type="button"
+          className="steward-local-row"
+          onClick={() => {
+            if (!item.jumpTarget) return;
+            if (onPeekSession) onPeekSession(item.jumpTarget, item.title);
+            else if (item.jumpTarget.kind === 'thread') onOpenThread(item.jumpTarget.threadId);
+          }}
+        >
+          <span className="steward-local-head">
+            <span className="steward-local-title" title={item.title}>{item.title}</span>
+            <span className={`steward-tier-badge ${promoted ? 'is-goal' : 'is-supervised'}`}>
+              {tierBadgeText(promoted ? 'goal' : 'supervised')}
             </span>
-          )}
-        </span>
-        <span className="steward-local-sub">
-          {item.agent}
-          {item.cwd ? ` · ${localFolderLabel(item.cwd)}` : ''}
-          {item.summary ? ` · ${item.summary}` : ''}
-        </span>
-      </button>
+            {item.phase !== 'idle_open' && (
+              <span className={`steward-phase-tag is-${item.phase}`}>
+                {t(`loopx.stewardMentionPhase.${item.phase}` as const)}
+              </span>
+            )}
+          </span>
+          <span className="steward-local-sub">
+            {item.agent}
+            {item.cwd ? ` · ${localFolderLabel(item.cwd)}` : ''}
+            {item.summary ? ` · ${item.summary}` : ''}
+          </span>
+        </button>
+      ) : (
+        <div className="steward-local-row is-static" data-jump-target="none">
+          <span className="steward-local-head">
+            <span className="steward-local-title" title={item.title}>{item.title}</span>
+            <span className={`steward-tier-badge ${promoted ? 'is-goal' : 'is-supervised'}`}>
+              {tierBadgeText(promoted ? 'goal' : 'supervised')}
+            </span>
+            {item.phase !== 'idle_open' && (
+              <span className={`steward-phase-tag is-${item.phase}`}>
+                {t(`loopx.stewardMentionPhase.${item.phase}` as const)}
+              </span>
+            )}
+          </span>
+          <span className="steward-local-sub">
+            {item.agent}
+            {item.cwd ? ` · ${localFolderLabel(item.cwd)}` : ''}
+            {item.summary ? ` · ${item.summary}` : ''}
+          </span>
+        </div>
+      )}
 
       <div className="steward-supervised-meta">
         {promoted && (

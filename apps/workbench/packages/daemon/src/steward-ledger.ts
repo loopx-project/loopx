@@ -112,7 +112,8 @@ export interface StewardLedgerItem {
   jumpTarget:
     | { kind: 'goal'; goalId: string; threadId?: string | null }
     | { kind: 'thread'; threadId: string }
-    | { kind: 'local_session'; agent: string; sessionId: string; cwd: string };
+    | { kind: 'local_session'; agent: string; sessionId: string; cwd: string }
+    | null;
 }
 
 export interface StewardLedgerSnapshot {
@@ -874,7 +875,9 @@ export class StewardLedgerService {
           },
           jumpTarget: task.threadId
             ? { kind: 'thread', threadId: task.threadId }
-            : { kind: 'goal', goalId: task.promotedGoalId ?? task.id, threadId: null },
+            : task.promotedGoalId
+              ? { kind: 'goal', goalId: task.promotedGoalId, threadId: null }
+              : null,
         });
       }
 
@@ -1743,18 +1746,28 @@ export function stewardServer(service: StewardLedgerService): Server {
       } else if (method === 'steward_surface') {
         result = await service.inbox.surface();
       } else if (method === 'steward_task_promote_goal') {
-        const rawMode = params.mode;
+        const rawMode = params.mode ?? 'attach';
+        if (rawMode !== 'attach') {
+          throw new HttpError(
+            403,
+            'unix_socket_promote_attach_only: creating a new Goal requires human preview confirmation via Workbench HTTP/Core actions',
+          );
+        }
         const rawGoalId = params.goalId ?? params.goal_id;
         const rawPermission = params.permission;
+        if (
+          rawPermission !== undefined &&
+          rawPermission !== null &&
+          rawPermission !== 'read_only' &&
+          rawPermission !== 'workspace_auto'
+        ) {
+          throw new HttpError(400, 'permission must be read_only or workspace_auto');
+        }
         result = await service.dispatch.promoteTaskToGoal(
           String(params.taskId ?? params.task_id ?? params.id ?? ''),
           {
-            mode: rawMode as 'attach' | 'create',
+            mode: 'attach',
             goalId: typeof rawGoalId === 'string' ? rawGoalId : undefined,
-            title: typeof params.title === 'string' ? params.title : undefined,
-            objective: typeof params.objective === 'string' ? params.objective : undefined,
-            completion: typeof params.completion === 'string' ? params.completion : undefined,
-            boundary: typeof params.boundary === 'string' ? params.boundary : undefined,
             permission:
               rawPermission === 'read_only' || rawPermission === 'workspace_auto'
                 ? (rawPermission as LoopxPermission)

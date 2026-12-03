@@ -555,7 +555,8 @@ test('StewardOverview provides unified 4-way tier filters, Core source health no
     assert.deepEqual(promoteCalls, [{ taskId: 'task-sup-1', body: { mode: 'attach', goalId: 'goal-existing' } }]);
     assert.equal(changedCount, 1);
 
-    // Switch back to "all" and verify promoted badge + handover badge appear immediately!
+    // Switch back to "all" and verify promoted badge + handover badge appear immediately,
+    // without double-counting `goal-existing` in goalCount or rendering a mismatched Supervised group!
     await act(async () => {
       renderer!.root.findByProps({ 'data-tier-filter': 'all' }).props.onClick();
       await tick();
@@ -563,6 +564,106 @@ test('StewardOverview provides unified 4-way tier filters, Core source health no
     assert.equal(renderer!.root.findAllByProps({ 'data-promoted-badge': 'goal-existing' }).length, 1);
     assert.equal(renderer!.root.findAllByProps({ 'data-fenced-badge': 'true' }).length, 1);
     assert.equal(renderer!.root.findAllByProps({ 'data-action': 'open-promote' }).length, 0);
+
+    const filterCount = (tier: string) => {
+      const btn = renderer!.root.findByProps({ 'data-tier-filter': tier });
+      const badge = btn.findAllByProps({ className: 'steward-tier-filter-count' })[0];
+      return badge ? Number(badge.children.join('')) : 0;
+    };
+    assert.equal(filterCount('goal'), 1, 'attaching to existing Goal must not double-count goalCount');
+    assert.equal(filterCount('supervised'), 0, 'promoted task must leave supervisedCount at 0');
+    assert.equal(filterCount('observed'), 1);
+    assert.equal(filterCount('all'), 2, 'totalCount must equal goalCount + supervisedCount + observedCount');
+    assert.equal(
+      renderer!.root.findAllByProps({ 'aria-label': '受督办任务' }).length,
+      0,
+      'Supervised group must not render promoted tasks in "all" view when supervisedCount is 0',
+    );
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('StewardOverview renders standalone unpromoted tasks with jumpTarget=null as static non-clickable rows without promote trigger', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let peekCalls = 0;
+
+  const ledger: StewardLedgerSnapshot = {
+    revision: 'rev-null-jump',
+    generatedAt: '2026-12-02T06:00:00Z',
+    ledgerCapture: true,
+    sourceHealth: {
+      coreGoals: { status: 'ok', itemCount: 0 },
+      workbenchThreads: { status: 'ok', itemCount: 1 },
+      localSessions: { status: 'ok', itemCount: 0 },
+    },
+    coverage: { coreGoals: 'complete', workbenchThreads: 'complete', localSessions: 'complete' },
+    counts: { running: 0, needs_user: 1, blocked: 0, idle_open: 0, done_recent: 0 },
+    tierCounts: { goal: 0, supervised: 1, observed: 0 },
+    items: [
+      {
+        id: 'task:task-awaiting-1',
+        kind: 'workbench_thread',
+        governanceTier: 'supervised',
+        phase: 'needs_user',
+        title: '等待审批的独立任务',
+        agent: 'codex',
+        cwd: '/workspace/demo',
+        updatedAt: '2026-12-02T06:00:00Z',
+        goalId: null,
+        goalTitle: null,
+        linkedGoalId: null,
+        taskId: 'task-awaiting-1',
+        taskStatus: 'awaiting_approval',
+        promotedGoalId: null,
+        supervisionFenced: false,
+        summary: '待确认外发',
+        chainIds: [],
+        task: {
+          taskId: 'task-awaiting-1',
+          planId: 'plan-1',
+          status: 'awaiting_approval',
+          doneWhen: ['sent'],
+          ownerStep: 'outward',
+          workspacePolicy: 'new',
+          queuedBehindTaskId: null,
+          promotedGoalId: null,
+          promotedAt: null,
+          supervisionFenced: false,
+        },
+        jumpTarget: null,
+      },
+    ],
+    nextCursor: null,
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(
+        createElement(StewardOverview, {
+          token: 'tok',
+          api: { stewardPromoteTask: async () => { throw new Error('must not promote awaiting_approval'); } } as unknown as Api,
+          goals: [],
+          attention: [],
+          failure: null,
+          loading: false,
+          onChanged() {},
+          onRetry() {},
+          threads: [],
+          onOpenThread() {},
+          defaultAgent: 'codex',
+          ledger,
+          onPeekSession: () => { peekCalls += 1; },
+        }),
+      );
+      await tick();
+    });
+
+    const staticRow = renderer!.root.findByProps({ 'data-jump-target': 'none' });
+    assert.equal(staticRow.type, 'div');
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'open-promote' }).length, 0, 'awaiting_approval task must not show promote button');
+    assert.equal(peekCalls, 0);
   } finally {
     await act(async () => renderer?.unmount());
   }

@@ -644,6 +644,19 @@ export class StewardDispatchService {
       return resolveAlreadyPromoted(existing);
     }
 
+    if (existing.status !== 'running' && existing.status !== 'idle') {
+      throw new HttpError(409, `task_not_promotable:${existing.status}`, {
+        code: 'task_not_promotable',
+        status: existing.status,
+      });
+    }
+
+    if (existing.readonly && options.permission === 'workspace_auto') {
+      throw new HttpError(409, 'readonly_task_cannot_escalate_permission', {
+        code: 'permission_mismatch',
+      });
+    }
+
     const loopx = this.deps.loopx;
     if (!loopx) {
       throw new HttpError(503, 'loopx_service_unavailable');
@@ -654,13 +667,19 @@ export class StewardDispatchService {
     const fenced = this.deps.store.db
       .prepare(
         `UPDATE steward_tasks SET supervision_fenced = 1, updated_at = ?
-         WHERE id = ? AND promoted_goal_id IS NULL AND supervision_fenced = 0`,
+         WHERE id = ? AND promoted_goal_id IS NULL AND supervision_fenced = 0 AND status IN ('running', 'idle')`,
       )
       .run(fenceAt, existing.id);
 
     if (Number(fenced.changes ?? 0) === 0) {
       const latest = this.getTask(existing.id);
       if (latest?.promotedGoalId) return resolveAlreadyPromoted(latest);
+      if (latest && latest.status !== 'running' && latest.status !== 'idle') {
+        throw new HttpError(409, `task_not_promotable:${latest.status}`, {
+          code: 'task_not_promotable',
+          status: latest.status,
+        });
+      }
       throw new HttpError(409, 'task_promotion_in_progress', { code: 'task_promotion_in_progress' });
     }
 
@@ -679,7 +698,7 @@ export class StewardDispatchService {
       let goalId: string;
       let goalTitle: string;
       let proposalId: string | null = null;
-      const defaultPermission: LoopxPermission = existing.readonly ? 'read_only' : 'workspace_auto';
+      const defaultCreatePermission: LoopxPermission = existing.readonly ? 'read_only' : 'workspace_auto';
       const effectiveCwd = options.cwd ?? existing.workspaceResolved.worktree?.of ?? existing.sourceCwd;
 
       if (mode === 'attach') {
@@ -687,7 +706,7 @@ export class StewardDispatchService {
           goalId: requestedGoalId,
           threadId: existing.threadId,
           agent: options.agent ?? existing.agent,
-          permission: options.permission ?? defaultPermission,
+          permission: options.permission ?? (existing.readonly ? 'read_only' : undefined),
           cwd: effectiveCwd,
         });
         goalId = attached.goalId;
@@ -700,7 +719,7 @@ export class StewardDispatchService {
           completion: (options.completion ?? '').trim() || existing.doneWhen.join('; '),
           boundary: (options.boundary ?? '').trim(),
           agent: (options.agent ?? '').trim() || existing.agent,
-          permission: options.permission ?? defaultPermission,
+          permission: options.permission ?? defaultCreatePermission,
           cwd: effectiveCwd,
           acceptLanguage: options.acceptLanguage,
         });
@@ -1016,6 +1035,13 @@ export class StewardDispatchService {
     task: StewardTaskRecord,
     opts: { existingThreadId?: string | null; promptOverride?: string; queueIfThreadBusy?: boolean } = {},
   ): Promise<{ task: StewardTaskRecord; turnId: string | null; queuedId: string | null }> {
+    if (task.supervisionFenced || task.promotedGoalId !== null) {
+      throw new HttpError(409, 'task_supervision_fenced', {
+        code: 'task_supervision_fenced',
+        taskId: task.id,
+        promotedGoalId: task.promotedGoalId,
+      });
+    }
     const run = async (): Promise<{ task: StewardTaskRecord; turnId: string | null; queuedId: string | null }> => {
       const now = new Date().toISOString();
       let ws: { useWorktree: boolean; lockDir: string | null; effectivePolicy: StewardWorkspacePolicy };
@@ -1172,9 +1198,18 @@ export class StewardDispatchService {
       .all(id, id) as unknown as StewardTaskRow[];
     if (rows.length === 0) throw new HttpError(404, 'pending_plan_not_found');
 
+    const tasks = rows.map(rowToTask);
+    const fencedTask = tasks.find((t) => t.supervisionFenced || t.promotedGoalId !== null);
+    if (fencedTask) {
+      throw new HttpError(409, 'task_supervision_fenced', {
+        code: 'task_supervision_fenced',
+        taskId: fencedTask.id,
+        promotedGoalId: fencedTask.promotedGoalId,
+      });
+    }
+
     const started: StewardTaskRecord[] = [];
-    for (const row of rows) {
-      const task = rowToTask(row);
+    for (const task of tasks) {
       const res = await this.dispatchPersistedTask(task, {
         existingThreadId: task.threadId,
         promptOverride: task.threadId ? task.objective : undefined,
@@ -1192,7 +1227,7 @@ export class StewardDispatchService {
     const res = this.deps.store.db
       .prepare(
         `UPDATE steward_tasks SET status = 'cancelled', error_message = ?, settled_at = ?, updated_at = ?
-         WHERE (plan_id = ? OR id = ?) AND status = 'awaiting_approval'`,
+         WHERE (plan_id = ? OR id = ?) AND status = 'awaiting_approval' AND supervision_fenced = 0 AND promoted_goal_id IS NULL`,
       )
       .run(reason?.trim() || 'rejected_by_owner', now, now, id, id);
     const changes = Number(res.changes ?? 0);

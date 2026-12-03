@@ -76,7 +76,8 @@ export interface StewardLedgerItem {
   jumpTarget:
     | { kind: 'goal'; goalId: string; threadId?: string | null }
     | { kind: 'thread'; threadId: string }
-    | { kind: 'local_session'; agent: string; sessionId: string; cwd: string };
+    | { kind: 'local_session'; agent: string; sessionId: string; cwd: string }
+    | null;
 }
 
 export interface StewardLedgerSnapshot {
@@ -1730,6 +1731,9 @@ export class Api {
   }
   stewardDismissAlert(threadId: string): Promise<{ threadId: string; dismissed: boolean }> {
     return this.request('POST', `/api/steward/supervision/alerts/${encodeURIComponent(threadId)}/dismiss`, {});
+  }
+  stewardDismissCoreAction(proposalId: string): Promise<{ proposalId: string; dismissed: boolean; dismissedAt: string }> {
+    return this.request('POST', `/api/steward/core-actions/${encodeURIComponent(proposalId)}/dismiss`, {});
   }
   stewardReviewTask(
     taskId: string,

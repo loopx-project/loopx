@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { registerHooks } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import * as React from 'react';
 import { createElement } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
@@ -20,6 +25,7 @@ const {
   applyLifecycle,
   cancelCoreAction,
   deferCoreAction,
+  deriveCoreActionActions,
   getCoreAction,
   listCoreActions,
   parseCoreActionProposal,
@@ -251,7 +257,7 @@ test('CoreActionProposalCard handles 409 stale -> one-click regenerate refresh a
     assert.equal(renderer!.root.findAllByProps({ 'data-action': 'defer' }).length, 1);
     assert.equal(renderer!.root.findAllByProps({ 'data-action': 'cancel' }).length, 1);
 
-    // Click Apply -> Core returns 409 stale -> card switches to stale notice & one-click Regenerate button!
+    // Click Apply -> Core returns 409 stale -> card switches to stale notice, shows Regenerate + local Dismiss, and NEVER renders 409 Cancel!
     await act(async () => {
       renderer!.root.findByProps({ 'data-action': 'apply' }).props.onClick();
       await tick();
@@ -259,6 +265,11 @@ test('CoreActionProposalCard handles 409 stale -> one-click regenerate refresh a
     });
     assert.equal(renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' }).props['data-stale'], 'true');
     assert.equal(renderer!.root.findAllByProps({ 'data-action': 'regenerate' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'dismiss' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'cancel' }).length, 0, 'stale proposals must never expose cancel (Core 409)');
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'apply' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'reject' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'defer' }).length, 0);
 
     // Click Regenerate -> generates new proposal and refreshes card in-place!
     await act(async () => {
@@ -287,5 +298,505 @@ test('CoreActionProposalCard handles 409 stale -> one-click regenerate refresh a
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = savedFetch;
+  }
+});
+
+test('CoreActionProposalCard aligns with real Core state machine for failed, gated (409 protected_action), stale dismiss, and operation.execute', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  // Pure contract matrix assertions on deriveCoreActionActions()
+  assert.deepEqual(
+    deriveCoreActionActions(parseCoreActionProposal(rawProposal('todo.update', { status: 'preview_ready', available_transitions: ['apply', 'cancel'] }))),
+    ['apply', 'reject', 'defer', 'cancel'],
+  );
+  assert.deepEqual(
+    deriveCoreActionActions(parseCoreActionProposal(rawProposal('todo.update', { status: 'stale', stale: { detected_at: '2026-12-02T03:00:00Z' } }))),
+    ['regenerate', 'dismiss'],
+  );
+  assert.deepEqual(
+    deriveCoreActionActions(parseCoreActionProposal(rawProposal('todo.update', { status: 'failed', failure: { message: 'upstream failed' } }))),
+    ['regenerate', 'defer', 'cancel'],
+  );
+  assert.deepEqual(
+    deriveCoreActionActions(parseCoreActionProposal(rawProposal('goal.update', { status: 'gated', gate: { kind: 'canonical_authority_required', summary: 'Use Goal config', next_action: 'Edit Goal config' } }))),
+    ['regenerate', 'reject', 'defer', 'cancel'],
+  );
+  assert.deepEqual(
+    deriveCoreActionActions(parseCoreActionProposal(rawProposal('operation.execute', { status: 'preview_ready', available_transitions: ['cancel'] }))),
+    ['cancel'],
+  );
+  assert.deepEqual(
+    deriveCoreActionActions(parseCoreActionProposal(rawProposal('operation.execute', { status: 'gated', available_transitions: ['cancel'] }))),
+    ['cancel'],
+  );
+  assert.deepEqual(
+    deriveCoreActionActions(parseCoreActionProposal(rawProposal('goal.lifecycle', { status: 'applied' }))),
+    [],
+  );
+
+  const savedFetch = globalThis.fetch;
+  const endpoints: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    endpoints.push(`${init?.method ?? 'GET'} ${url}`);
+    if (url.endsWith('/proposal-gate-target/apply')) {
+      return Response.json(
+        {
+          ok: false,
+          schema_version: 'loopx_chat_action_gate_v1',
+          error: 'This action requires a protected canonical LoopX transition.',
+          error_code: 'protected_action',
+          gate: {
+            kind: 'canonical_authority_required',
+            summary: 'goal.update requires a narrower canonical authority contract.',
+            next_action: 'Keep this preview and resolve through the Goal configuration surface.',
+          },
+          proposal: rawProposal('goal.update', {
+            proposal_id: 'proposal-gate-target',
+            status: 'gated',
+            gate: {
+              kind: 'canonical_authority_required',
+              summary: 'goal.update requires a narrower canonical authority contract.',
+              next_action: 'Keep this preview and resolve through the Goal configuration surface.',
+            },
+          }),
+          write_attempted: false,
+        },
+        { status: 409 },
+      );
+    }
+    if (url.endsWith('/proposal-failed-1/regenerate')) {
+      return Response.json(
+        {
+          ok: true,
+          proposal: rawProposal('todo.update', {
+            proposal_id: 'proposal-failed-fresh',
+            status: 'preview_ready',
+            regenerated_from: 'proposal-failed-1',
+          }),
+        },
+        { status: 201 },
+      );
+    }
+    if (url.endsWith('/proposal-op-1/cancel')) {
+      return Response.json({
+        ok: true,
+        proposal: rawProposal('operation.execute', {
+          proposal_id: 'proposal-op-1',
+          status: 'cancelled',
+        }),
+      });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    // 1. 409 protected_action on apply -> transitions card to gated, displays Core gate guidance, hides apply, exposes regenerate/reject/defer/cancel!
+    const gateTarget = parseCoreActionProposal(rawProposal('goal.update', { proposal_id: 'proposal-gate-target' }));
+    await act(async () => {
+      renderer = create(
+        createElement(CoreActionProposalCard, {
+          proposal: gateTarget,
+          token: 'tok',
+          onChanged() {},
+        }),
+      );
+      await tick();
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'apply' }).props.onClick();
+      await tick();
+      await tick();
+    });
+    const gatedCard = renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' });
+    assert.equal(gatedCard.props['data-gated'], 'true');
+    assert.equal(gatedCard.props['data-status'], 'gated');
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'apply' }).length, 0, 'gated card must not re-offer apply');
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'regenerate' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'reject' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'defer' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'cancel' }).length, 1);
+    assert.match(JSON.stringify(renderer!.toJSON()), /narrower canonical authority contract/);
+    assert.match(JSON.stringify(renderer!.toJSON()), /Goal configuration surface/);
+    await act(async () => renderer!.unmount());
+
+    // 2. Failed proposal -> NEVER exposes Reject (Core 409) or Apply; exposes Regenerate + Defer + Cancel!
+    const failedProp = parseCoreActionProposal(
+      rawProposal('todo.update', {
+        proposal_id: 'proposal-failed-1',
+        status: 'failed',
+        failure: { message: 'Canonical dry-run failed' },
+      }),
+    );
+    await act(async () => {
+      renderer = create(
+        createElement(CoreActionProposalCard, {
+          proposal: failedProp,
+          token: 'tok',
+          onChanged() {},
+        }),
+      );
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'reject' }).length, 0, 'failed proposal must never render Reject');
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'apply' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'regenerate' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'defer' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'cancel' }).length, 1);
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'regenerate' }).props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' }).props['data-proposal-id'], 'proposal-failed-fresh');
+    await act(async () => renderer!.unmount());
+
+    // 3. operation.execute -> ONLY exposes Cancel and renders protected operation gate guidance!
+    const opProp = parseCoreActionProposal(
+      rawProposal('operation.execute', {
+        proposal_id: 'proposal-op-1',
+        status: 'preview_ready',
+        available_transitions: ['cancel'],
+      }),
+    );
+    await act(async () => {
+      renderer = create(
+        createElement(CoreActionProposalCard, {
+          proposal: opProp,
+          token: 'tok',
+          onChanged() {},
+        }),
+      );
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'apply' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'reject' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'defer' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'regenerate' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'cancel' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-gate-kind': 'protected_operation' }).length, 1);
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'cancel' }).props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'cancel' }).length, 0, 'cancelled proposal hides actions');
+    await act(async () => renderer!.unmount());
+
+    // 4. Stale proposal local dismiss: hides card and invokes onDismiss WITHOUT calling Core /cancel!
+    const dismissedIds: string[] = [];
+    const staleProp = parseCoreActionProposal(
+      rawProposal('todo.update', {
+        proposal_id: 'proposal-stale-dismiss',
+        status: 'stale',
+        stale: { detected_at: '2026-12-02T03:00:00Z' },
+      }),
+    );
+    await act(async () => {
+      renderer = create(
+        createElement(CoreActionProposalCard, {
+          proposal: staleProp,
+          token: 'tok',
+          onChanged() {},
+          onDismiss: (pid) => { dismissedIds.push(pid); },
+        }),
+      );
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'cancel' }).length, 0);
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'dismiss' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(dismissedIds, ['proposal-stale-dismiss']);
+    assert.equal(renderer!.toJSON(), null, 'dismissed stale card unmounts cleanly without Core 409');
+    assert.deepEqual(endpoints, [
+      'POST /api/loopx/api/actions/proposal-gate-target/apply',
+      'POST /api/loopx/api/actions/proposal-failed-1/regenerate',
+      'POST /api/loopx/api/actions/proposal-op-1/cancel',
+    ]);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test('real Python ChatHTTPServer contract matrix: every button rendered by CoreActionProposalCard succeeds (0 HTTP 409) across preview_ready, stale, failed, gated, and operation.execute', async (t) => {
+  const testDir = dirname(fileURLToPath(import.meta.url));
+  const repoRoot = resolve(testDir, '../../../../..');
+  if (!existsSync(resolve(repoRoot, 'loopx', 'chat_server.py'))) {
+    t.skip('loopx Python package not adjacent to workbench');
+    return;
+  }
+  const pythonCandidates = [
+    process.env.LOOPX_PYTHON,
+    resolve(repoRoot, '.venv', 'bin', 'python'),
+    resolve(repoRoot, '..', '..', '.venv', 'bin', 'python'),
+    'python3',
+  ].filter((p): p is string => Boolean(p));
+  const pythonBin = pythonCandidates.find((p) => p === 'python3' || existsSync(p)) ?? 'python3';
+
+  const pyScript = `
+import json, sys, tempfile, threading
+from pathlib import Path
+from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from examples.operation_action_fixtures import service as make_service, request as make_op_request
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    svc, store = make_service(root)
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.verbose = False
+    server.registry_path = svc.registry_path
+    server.runtime_root = root / "runtime"
+    server.action_store = store
+    server.action_service = svc
+
+    def make_lifecycle(key):
+        return svc.preview({
+            "action_kind": "goal.lifecycle",
+            "summary": f"Stop goal ({key})",
+            "context": {"kind": "goal", "goal_id": "goal-operation-fixture"},
+            "normalized_parameters": {"goal_id": "goal-operation-fixture", "operation": "stop"},
+            "idempotency_key": key,
+        })
+
+    def make_gated(key):
+        p = svc.preview({
+            "action_kind": "goal.update",
+            "summary": f"Update goal ({key})",
+            "context": {"kind": "goal", "goal_id": "goal-operation-fixture"},
+            "normalized_parameters": {"goal_id": "goal-operation-fixture", "title": f"Title {key}"},
+            "idempotency_key": key,
+        })
+        return p
+
+    # Prepare proposals covering every state in the matrix.
+    p_preview_reject = make_lifecycle("wb-pr-reject")
+    p_preview_defer = make_lifecycle("wb-pr-defer")
+    p_preview_cancel = make_lifecycle("wb-pr-cancel")
+    p_preview_apply = make_lifecycle("wb-pr-apply")
+
+    p_failed_regen = make_lifecycle("wb-fail-regen")
+    store.mark_failed(p_failed_regen["proposal_id"], error_code="canonical_failed", message="simulated failure")
+    p_failed_defer = make_lifecycle("wb-fail-defer")
+    store.mark_failed(p_failed_defer["proposal_id"], error_code="canonical_failed", message="simulated failure")
+    p_failed_cancel = make_lifecycle("wb-fail-cancel")
+    store.mark_failed(p_failed_cancel["proposal_id"], error_code="canonical_failed", message="simulated failure")
+
+    p_gate_live = make_gated("wb-gate-live")
+    p_gate_regen = make_gated("wb-gate-regen")
+    store.mark_gated(p_gate_regen["proposal_id"], gate={"kind": "canonical_authority_required", "summary": "Use Goal config", "next_action": "Edit Goal config"})
+    p_gate_reject = make_gated("wb-gate-reject")
+    store.mark_gated(p_gate_reject["proposal_id"], gate={"kind": "canonical_authority_required", "summary": "Use Goal config", "next_action": "Edit Goal config"})
+    p_gate_defer = make_gated("wb-gate-defer")
+    store.mark_gated(p_gate_defer["proposal_id"], gate={"kind": "canonical_authority_required", "summary": "Use Goal config", "next_action": "Edit Goal config"})
+    p_gate_cancel = make_gated("wb-gate-cancel")
+    store.mark_gated(p_gate_cancel["proposal_id"], gate={"kind": "canonical_authority_required", "summary": "Use Goal config", "next_action": "Edit Goal config"})
+
+    p_stale_live = make_lifecycle("wb-stale-live")
+    store.apply(p_stale_live["proposal_id"], current_state_fingerprint="drifted-fp", receipt={"receipt_id": "rcpt-1", "outcome": "stopped", "projection_verified": True})
+
+    op_req = make_op_request()
+    op_req["idempotency_key"] = "wb-op-exec-1"
+    p_op_exec = svc.preview(op_req)
+
+    # Also prepare a preview_ready proposal that will become stale ON apply because we mutate the registry now!
+    p_will_stale = make_lifecycle("wb-will-stale")
+    reg_data = json.loads(svc.registry_path.read_text(encoding="utf-8"))
+    reg_data["goals"][0]["title"] = "Mutated After Preview"
+    svc.registry_path.write_text(json.dumps(reg_data), encoding="utf-8")
+
+    # Recreate p_preview_apply AFTER mutation so its fingerprint is fresh!
+    p_preview_apply_fresh = make_lifecycle("wb-pr-apply-fresh")
+
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    print(json.dumps({
+        "port": server.server_port,
+        "ids": {
+            "preview_reject": p_preview_reject["proposal_id"],
+            "preview_defer": p_preview_defer["proposal_id"],
+            "preview_cancel": p_preview_cancel["proposal_id"],
+            "preview_apply": p_preview_apply_fresh["proposal_id"],
+            "failed_regen": p_failed_regen["proposal_id"],
+            "failed_defer": p_failed_defer["proposal_id"],
+            "failed_cancel": p_failed_cancel["proposal_id"],
+            "gate_live": p_gate_live["proposal_id"],
+            "gate_regen": p_gate_regen["proposal_id"],
+            "gate_reject": p_gate_reject["proposal_id"],
+            "gate_defer": p_gate_defer["proposal_id"],
+            "gate_cancel": p_gate_cancel["proposal_id"],
+            "stale_live": p_stale_live["proposal_id"],
+            "will_stale": p_will_stale["proposal_id"],
+            "op_exec": p_op_exec["proposal_id"],
+        },
+    }), flush=True)
+    sys.stdin.readline()
+    server.shutdown()
+`;
+
+  const isolatedHome = mkdtempSync(join(tmpdir(), 'loopx-core-contract-home-'));
+  const child = spawn(pythonBin, ['-c', pyScript], {
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      HOME: isolatedHome,
+      USERPROFILE: isolatedHome,
+      XDG_CONFIG_HOME: join(isolatedHome, '.config'),
+      XDG_DATA_HOME: join(isolatedHome, '.local', 'share'),
+      LOOPX_RUNTIME_ROOT: join(isolatedHome, '.loopx'),
+      PYTHONPATH: repoRoot,
+      LOOPX_USAGE_PING: '0',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  let stderrBuf = '';
+  child.stderr.on('data', (chunk) => { stderrBuf += String(chunk); });
+
+  const ready = await new Promise<{ port: number; ids: Record<string, string> }>((resolveReady, rejectReady) => {
+    let stdoutBuf = '';
+    const onData = (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8');
+      const nl = stdoutBuf.indexOf('\n');
+      if (nl >= 0) {
+        child.stdout.off('data', onData);
+        try {
+          resolveReady(JSON.parse(stdoutBuf.slice(0, nl)));
+        } catch (err) {
+          rejectReady(err);
+        }
+      }
+    };
+    child.stdout.on('data', onData);
+    child.once('exit', (code) => {
+      rejectReady(new Error(`ChatHTTPServer helper exited (${code}): ${stderrBuf}`));
+    });
+  });
+
+  const coreBase = `http://127.0.0.1:${ready.port}`;
+  const origFetch = globalThis.fetch;
+  // Route `/api/loopx/*` directly to the real Python ChatHTTPServer with Origin header.
+  globalThis.fetch = async (input, init) => {
+    const rawUrl = String(input);
+    const rewritten = rawUrl.startsWith('/api/loopx/') ? `${coreBase}${rawUrl.slice('/api/loopx'.length)}` : rawUrl;
+    const headers = new Headers(init?.headers ?? {});
+    headers.set('Origin', coreBase);
+    return origFetch(rewritten, { ...init, headers });
+  };
+
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+
+  const rawPost = async (path: string) => {
+    const res = await origFetch(`${coreBase}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: coreBase },
+      body: '{}',
+    });
+    return { status: res.status, body: (await res.json()) as Record<string, any> };
+  };
+
+  try {
+    // 1. Verify forbidden transitions genuinely return HTTP 409 on real ChatHTTPServer!
+    assert.equal((await rawPost(`/api/actions/${ready.ids.stale_live}/cancel`)).status, 409, 'real Core rejects stale/cancel with 409');
+    assert.equal((await rawPost(`/api/actions/${ready.ids.failed_regen}/reject`)).status, 409, 'real Core rejects failed/reject with 409');
+    assert.equal((await rawPost(`/api/actions/${ready.ids.op_exec}/apply`)).status, 409, 'real Core rejects operation.execute/apply with 409');
+    assert.equal((await rawPost(`/api/actions/${ready.ids.op_exec}/reject`)).status, 409, 'real Core rejects operation.execute/reject with 409');
+    assert.equal((await rawPost(`/api/actions/${ready.ids.op_exec}/defer`)).status, 409, 'real Core rejects operation.execute/defer with 409');
+    assert.equal((await rawPost(`/api/actions/${ready.ids.op_exec}/regenerate`)).status, 409, 'real Core rejects operation.execute/regenerate with 409');
+
+    // 2. Verify every state's UI-rendered actions execute with 0 HTTP 409 against real ChatHTTPServer!
+    const runViaClient = async (proposalId: string, action: 'apply' | 'reject' | 'defer' | 'cancel' | 'regenerate') => {
+      if (action === 'apply') return applyCoreAction('tok', proposalId);
+      if (action === 'reject') return rejectCoreAction('tok', proposalId);
+      if (action === 'defer') return deferCoreAction('tok', proposalId);
+      if (action === 'cancel') return cancelCoreAction('tok', proposalId);
+      return regenerateCoreAction('tok', proposalId);
+    };
+
+    // 2a. preview_ready: deriveCoreActionActions -> ['apply', 'reject', 'defer', 'cancel']
+    const prSample = await getCoreAction('tok', ready.ids.preview_reject!);
+    assert.deepEqual(deriveCoreActionActions(prSample), ['apply', 'reject', 'defer', 'cancel']);
+    assert.equal((await runViaClient(ready.ids.preview_reject!, 'reject')).status, 'rejected');
+    assert.equal((await runViaClient(ready.ids.preview_defer!, 'defer')).status, 'deferred');
+    assert.equal((await runViaClient(ready.ids.preview_cancel!, 'cancel')).status, 'cancelled');
+
+    // 2b. stale: deriveCoreActionActions -> ['regenerate', 'dismiss'] (NO cancel!)
+    const staleProp = await getCoreAction('tok', ready.ids.stale_live!);
+    assert.deepEqual(deriveCoreActionActions(staleProp), ['regenerate', 'dismiss']);
+    const regenFromStale = await runViaClient(ready.ids.stale_live!, 'regenerate');
+    assert.equal(regenFromStale.status, 'preview_ready');
+    assert.equal(regenFromStale.regeneratedFrom, ready.ids.stale_live);
+
+    // 2c. Live 409 stale transition via CoreActionProposalCard -> switches to stale without Cancel, then Regenerate succeeds!
+    const willStale = await getCoreAction('tok', ready.ids.will_stale!);
+    await act(async () => {
+      renderer = create(createElement(CoreActionProposalCard, { proposal: willStale, token: 'tok', onChanged() {} }));
+      await tick();
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'apply' }).props.onClick();
+      await tick();
+      await tick();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.equal(renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' }).props['data-stale'], 'true');
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'cancel' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'regenerate' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'dismiss' }).length, 1);
+    await act(async () => renderer!.unmount());
+
+    // 2d. failed: deriveCoreActionActions -> ['regenerate', 'defer', 'cancel'] (NO reject!)
+    const failedProp = await getCoreAction('tok', ready.ids.failed_regen!);
+    assert.deepEqual(deriveCoreActionActions(failedProp), ['regenerate', 'defer', 'cancel']);
+    assert.equal((await runViaClient(ready.ids.failed_regen!, 'regenerate')).status, 'preview_ready');
+    assert.equal((await runViaClient(ready.ids.failed_defer!, 'defer')).status, 'deferred');
+    assert.equal((await runViaClient(ready.ids.failed_cancel!, 'cancel')).status, 'cancelled');
+
+    // 2e. Live 409 protected_action -> CoreActionProposalCard refreshes to gated + displays Core gate guidance + offers valid actions!
+    const gateLive = await getCoreAction('tok', ready.ids.gate_live!);
+    await act(async () => {
+      renderer = create(createElement(CoreActionProposalCard, { proposal: gateLive, token: 'tok', onChanged() {} }));
+      await tick();
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'apply' }).props.onClick();
+      await tick();
+      await tick();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    const gatedCard = renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' });
+    assert.equal(gatedCard.props['data-gated'], 'true');
+    assert.equal(gatedCard.props['data-status'], 'gated');
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'apply' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'regenerate' }).length, 1);
+    assert.match(JSON.stringify(renderer!.toJSON()), /narrower canonical authority contract/);
+    await act(async () => renderer!.unmount());
+
+    // Verify all 4 actions rendered on gated non-operation proposals succeed (2xx) on real ChatHTTPServer!
+    const gatedProp = await getCoreAction('tok', ready.ids.gate_regen!);
+    assert.deepEqual(deriveCoreActionActions(gatedProp), ['regenerate', 'reject', 'defer', 'cancel']);
+    assert.equal((await runViaClient(ready.ids.gate_regen!, 'regenerate')).status, 'preview_ready');
+    assert.equal((await runViaClient(ready.ids.gate_reject!, 'reject')).status, 'rejected');
+    assert.equal((await runViaClient(ready.ids.gate_defer!, 'defer')).status, 'deferred');
+    assert.equal((await runViaClient(ready.ids.gate_cancel!, 'cancel')).status, 'cancelled');
+
+    // 2f. operation.execute: deriveCoreActionActions -> ['cancel'] ONLY; clicking Cancel succeeds (200)!
+    const opProp = await getCoreAction('tok', ready.ids.op_exec!);
+    assert.deepEqual(deriveCoreActionActions(opProp), ['cancel']);
+    assert.equal((await runViaClient(ready.ids.op_exec!, 'cancel')).status, 'cancelled');
+
+    // 2g. Finally apply the fresh goal.lifecycle stop preview (last so it doesn't alter earlier lifecycle previews)!
+    assert.equal((await runViaClient(ready.ids.preview_apply!, 'apply')).status, 'applied');
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = origFetch;
+    try { child.stdin.write('\n'); } catch { /* already closed */ }
+    child.kill('SIGTERM');
+    await new Promise<void>((r) => child.once('exit', () => r()));
+    rmSync(isolatedHome, { recursive: true, force: true });
   }
 });
