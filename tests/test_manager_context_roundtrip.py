@@ -431,7 +431,7 @@ def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_data
         return message
 
     initial_clock = datetime.now(timezone.utc)
-    recovery_clock = initial_clock + timedelta(minutes=2)
+    recovery_clock = initial_clock + timedelta(seconds=3)
     with monkeypatch.context() as interrupted:
         interrupted.setattr(store, "append_message", interrupt_after_append)
         with pytest.raises(InterruptedAfterAppend):
@@ -445,7 +445,22 @@ def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_data
         assert route["client_turn_id"] == turn["client_turn_id"]
         assert path.read_bytes() == saved
         reopened = ChatSessionStore(root)
-        assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 1
+        with monkeypatch.context() as recovery:
+            if exact:
+                state = _root(root) / "replies" / rid / "conclusion.delivery.json"
+                admitted = state.read_bytes()
+                assert json.loads(admitted)["status"] == "admitted"
+                with monkeypatch.context() as invalid_readback:
+                    invalid_readback.setattr(reopened, "read_history_message",
+                        lambda *_: {**committed, "turn_id": "different-turn"})
+                    assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 0
+                assert state.read_bytes() == admitted
+
+                def unexpected_append(*args, **kwargs):
+                    pytest.fail("Recovering an existing private result must not append another message")
+
+                recovery.setattr(reopened, "append_message", unexpected_append)
+            assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 1
         assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 0
         messages = project_chat_return_deliveries(root, sid, reopened.messages(sid), source_store=reopened, registry=registry)
         [returned] = [message for message in messages if message.get("origin") == "manager_followup"]
