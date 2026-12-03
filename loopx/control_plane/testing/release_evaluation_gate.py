@@ -819,6 +819,102 @@ def _load_validated_ledger_rubrics(
     )
 
 
+def _validate_archived_assessments(
+    evaluation: Mapping[str, object],
+    *,
+    archived_specs: Mapping[str, _RubricSpec],
+    disk_archived_specs: Mapping[str, _RubricSpec] | None,
+    issues: list[str],
+) -> None:
+    raw_archived = evaluation.get("archived_assessments")
+    if raw_archived is None:
+        return
+    archived_map = _as_mapping(raw_archived, field="evaluation.archived_assessments")
+    for raw_key, raw_entry in archived_map.items():
+        rubric_id = _as_str(raw_key, field="evaluation.archived_assessments.key")
+        arch_spec = archived_specs.get(rubric_id)
+        if arch_spec is None:
+            issues.append(f"unknown_archived_assessment_rubric:{rubric_id}")
+            continue
+        entry = _as_mapping(
+            raw_entry, field=f"evaluation.archived_assessments.{rubric_id}"
+        )
+        specs_to_check = [arch_spec]
+        if disk_archived_specs is not None and rubric_id in disk_archived_specs:
+            disk_spec = disk_archived_specs[rubric_id]
+            if disk_spec != arch_spec:
+                specs_to_check.append(disk_spec)
+
+        arch_a = _as_mapping(
+            entry.get("a_scale"),
+            field=f"archived_assessments.{rubric_id}.a_scale",
+        )
+        arch_a_reported = _as_float(
+            arch_a.get("score"),
+            field=f"archived_assessments.{rubric_id}.a_scale.score",
+        )
+        raw_lines = entry.get("battlelines")
+        has_battlelines = (
+            raw_lines is not None
+            and len(
+                _as_sequence(
+                    raw_lines,
+                    field=f"archived_assessments.{rubric_id}.battlelines",
+                )
+            )
+            > 0
+        )
+        for spec in specs_to_check:
+            sub_issues: list[str] = []
+            arch_a_domains = _validate_domain_map(
+                arch_a.get("domain_scores"),
+                weights=spec.weights,
+                reported_total=arch_a_reported,
+                label="a_scale",
+                issues=sub_issues,
+            )
+            if has_battlelines:
+                arch_b = _as_mapping(
+                    entry.get("b_scale"),
+                    field=f"archived_assessments.{rubric_id}.b_scale",
+                )
+                arch_major = _as_int(
+                    arch_b.get("generation_major"),
+                    field=f"archived_assessments.{rubric_id}.b_scale.generation_major",
+                )
+                synthetic_eval: dict[str, object] = {
+                    "qualification_evidence": evaluation.get("qualification_evidence"),
+                    "a_scale": arch_a,
+                    "b_scale": arch_b,
+                    "battlelines": raw_lines,
+                }
+                _validate_battlelines(
+                    synthetic_eval,
+                    spec=spec,
+                    a_domains=arch_a_domains,
+                    candidate_major=arch_major,
+                    issues=sub_issues,
+                )
+            elif entry.get("b_scale") is not None:
+                arch_b = _as_mapping(
+                    entry.get("b_scale"),
+                    field=f"archived_assessments.{rubric_id}.b_scale",
+                )
+                arch_b_score = _as_optional_float(
+                    arch_b.get("score"),
+                    field=f"archived_assessments.{rubric_id}.b_scale.score",
+                )
+                if arch_b_score is not None:
+                    _validate_domain_map(
+                        arch_b.get("domain_scores"),
+                        weights=spec.weights,
+                        reported_total=arch_b_score,
+                        label="b_scale",
+                        issues=sub_issues,
+                    )
+            issues.extend(f"archived_{rubric_id}:{item}" for item in sub_issues)
+
+
 def _validate_evaluation_against_specs(
     evaluation: Mapping[str, object],
     *,
@@ -913,6 +1009,13 @@ def _validate_evaluation_against_specs(
                 candidate_major=candidate_major,
                 issues=issues,
             )
+
+    _validate_archived_assessments(
+        evaluation,
+        archived_specs=archived_specs,
+        disk_archived_specs=disk_archived_specs,
+        issues=issues,
+    )
 
     if prior_major_for_gate is not None:
         candidate_major = parse_semver_tuple(expected_version)[0]

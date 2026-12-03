@@ -189,15 +189,19 @@ def test_repository_evaluation_ledger_closes_with_verified_git_tags() -> None:
     )
     assert gate["ready"] is True
     assert gate["transition_kind"] == "minor"
-    assert gate["a_scale_score"] == 54.6
-    assert gate["b_scale_score"] == 63.8
+    assert gate["a_scale_score"] == 52.3
+    assert gate["b_scale_score"] == 60.1
+    assert v240["archived_assessments"]["rubric_v0"]["a_scale"]["score"] == 54.6
+    assert v240["archived_assessments"]["rubric_v0"]["b_scale"]["score"] == 63.8
 
     horizon = _load_json(EVAL_DIR / "horizon.json")
     assert horizon["rubric_version"] == "rubric_v1"
-    assert horizon["effective_from_series"] == "2.5.0"
+    assert horizon["effective_from_series"] == "0.1.3"
     v013 = _load_json(EVAL_DIR / "history" / "v0.1.3.json")
+    assert v013["rubric_version"] == "rubric_v1"
     assert v013["evaluation_mode"] == "retrospective_git_audit"
     assert v013["generation_status"] == "eol"
+    assert v013["archived_assessments"]["rubric_v0"]["a_scale"]["score"] == 8.4
     assert (
         validate_evaluation_document(
             v013,
@@ -237,7 +241,8 @@ def test_patch_transition_inherits_parent_evaluation_without_rescoring(tmp_path:
     assert patch_gate["ready"] is True
     assert patch_gate["transition_kind"] == "patch"
     assert patch_gate["inherited_from"] == "v2.4.0"
-    assert patch_gate["a_scale_score"] == 54.6
+    assert patch_gate["a_scale_score"] == 52.3
+    assert patch_gate["b_scale_score"] == 60.1
 
     legacy_patch = validate_release_evaluation_gate(
         evaluations_dir=dest,
@@ -454,8 +459,17 @@ def test_rubric_v1_enforces_stale_rubric_dual_stack_ci_and_kv_regression_caps(
         "version_tag": "v2.5.0",
     }
 
-    # 1. Reusing rubric_v0 on v2.5.0+ is rejected as stale_rubric_version
+    # 1. Reusing rubric_v0 on historical v2.4.0 or candidate v2.5.0+ is rejected as stale_rubric_version
+    stale_v240 = copy.deepcopy(v240)
+    stale_v240["rubric_version"] = "rubric_v0"
+    assert "stale_rubric_version:rubric_v0:expected_rubric_v1" in validate_evaluation_document(
+        stale_v240,
+        horizon=horizon,
+        expected_version="2.4.0",
+    )
+
     stale_v250 = copy.deepcopy(v240)
+    stale_v250["rubric_version"] = "rubric_v0"
     stale_v250["generation_status"] = "candidate"
     stale_v250["semver"] = {"major": 2, "minor": 5, "patch": 0}
     stale_v250["source"] = dict(candidate_source)
@@ -472,6 +486,9 @@ def test_rubric_v1_enforces_stale_rubric_dual_stack_ci_and_kv_regression_caps(
     # 2. Missing rubric_v1 flags on battlelines fail closed
     missing_flags_v250 = copy.deepcopy(stale_v250)
     missing_flags_v250["rubric_version"] = "rubric_v1"
+    for row in missing_flags_v250["battlelines"]:
+        row.pop("dual_stack_or_ci_over_budget", None)
+        row.pop("kv_cache_or_control_tax_regression", None)
     _recompute_scales(missing_flags_v250, horizon, candidate_major=2)
     missing_flags_v250["a_scale"]["delta_from_prior"] = round(
         float(missing_flags_v250["a_scale"]["score"]) - float(v240["a_scale"]["score"]),
@@ -488,14 +505,16 @@ def test_rubric_v1_enforces_stale_rubric_dual_stack_ci_and_kv_regression_caps(
     assert "missing_kv_cache_or_control_tax_regression_flag:1.1" in flag_issues
 
     # 3. B <= 16 cap enforced when dual_stack_or_ci_over_budget == True (e.g. 8.2 at B=23)
-    #    and C <= 12 cap enforced when kv_cache_or_control_tax_regression == True (e.g. 2.1 at C=16)
+    #    and C <= 12 cap enforced when kv_cache_or_control_tax_regression == True (e.g. 2.1 at C=15)
     unclamped_v250 = copy.deepcopy(stale_v250)
     _upgrade_battlelines_to_rubric_v1(unclamped_v250)
     for row in unclamped_v250["battlelines"]:
         if row["id"] == "8.2":
-            row["dual_stack_or_ci_over_budget"] = True  # B is 23 > 16
+            row["dual_stack_or_ci_over_budget"] = True
+            row["dimensions"]["B"] = 23  # > 16
         if row["id"] == "2.1":
-            row["kv_cache_or_control_tax_regression"] = True  # C is 16 > 12
+            row["kv_cache_or_control_tax_regression"] = True
+            row["dimensions"]["C"] = 15  # > 12
     _recompute_scales(unclamped_v250, horizon, candidate_major=2)
     unclamped_v250["a_scale"]["delta_from_prior"] = round(
         float(unclamped_v250["a_scale"]["score"]) - float(v240["a_scale"]["score"]),
@@ -714,7 +733,7 @@ def test_release_commit_qualification_and_cli_integration_with_evaluations_dir(
     cli_payload = build_canary_release_qualification_payload(args)
     assert cli_payload["ok"] is True
     assert cli_payload["ready_for_release"] is True
-    assert cli_payload["evaluation_gate"]["a_scale_score"] == 54.6
+    assert cli_payload["evaluation_gate"]["a_scale_score"] == 52.3
 
     # Failing evaluation gate blocks release readiness (both missing archive file + missing parent)
     broken_dest = tmp_path / "broken-eval"
@@ -912,26 +931,23 @@ def test_release_qualification_cli_rejects_archived_rubric_parity_drift(
         payload_drift["evaluation_gate"]["issues"]
     )
 
-    # 3. Restore disk archive, make v2.4.0 parent over-cap (C=20 without paired evidence),
+    # 3. Restore disk archive, make v2.4.0's archived_assessments.rubric_v0 over-cap (C=20 without paired evidence),
     #    and relax horizon.json's archived rubric_v0 C-cap to 25.0: both parity mismatch
-    #    AND disk-enforced C-cap violation must block release qualification!
+    #    AND disk-enforced archived_rubric_v0 C-cap violation must block release qualification!
     archive_v0_path.write_text(clean_archive_text, encoding="utf-8")
     horizon_path = dest / "horizon.json"
     horizon = _load_json(horizon_path)
-    v230 = _load_json(dest / "history" / "v2.3.0.json")
     v240_path = dest / "history" / "v2.4.0.json"
     overcap_v240 = _load_json(v240_path)
-    for row in overcap_v240["battlelines"]:
+    arch_v0_entry = overcap_v240["archived_assessments"]["rubric_v0"]
+    for row in arch_v0_entry["battlelines"]:
         if row["id"] == "1.4":  # paired_public_evidence is False
             row["dimensions"]["C"] = 20
     _recompute_scales_from_archived_rubric(
-        overcap_v240,
+        arch_v0_entry,
         horizon,
         horizon["archived_rubrics"]["rubric_v0"],
         candidate_major=2,
-    )
-    overcap_v240["a_scale"]["delta_from_prior"] = round(
-        float(overcap_v240["a_scale"]["score"]) - float(v230["a_scale"]["score"]), 1
     )
     v240_path.write_text(json.dumps(overcap_v240, indent=2), encoding="utf-8")
 
@@ -951,27 +967,69 @@ def test_release_qualification_cli_rejects_archived_rubric_parity_drift(
     assert payload_relaxed["decision"] == "hold_evaluation_gate_failed"
     gate_issues = payload_relaxed["evaluation_gate"]["issues"]
     assert "archived_rubric_parity_mismatch:rubric_v0" in gate_issues
-    assert "c_cap_exceeded_without_paired_evidence:1.4" in gate_issues
+    assert "archived_rubric_v0:c_cap_exceeded_without_paired_evidence:1.4" in gate_issues
+
+    # 4. Unknown rubric key or corrupted archived_assessments score on domain_aggregate also fails closed
+    v013 = _load_json(EVAL_DIR / "history" / "v0.1.3.json")
+    bad_arch = copy.deepcopy(v013)
+    bad_arch["archived_assessments"]["rubric_v99"] = {"a_scale": v013["a_scale"]}
+    bad_arch["archived_assessments"]["rubric_v0"]["a_scale"]["score"] = 99.9
+    arch_issues = validate_evaluation_document(
+        bad_arch,
+        horizon=_load_json(EVAL_DIR / "horizon.json"),
+        expected_version="0.1.3",
+        enforce_clean_gate=False,
+    )
+    assert "unknown_archived_assessment_rubric:rubric_v99" in arch_issues
+    assert any(
+        item.startswith("archived_rubric_v0:a_scale_weighted_total_mismatch:")
+        for item in arch_issues
+    )
 
 
-def test_pre_2_5_series_rejects_premature_rubric_v1_adoption(tmp_path: Path) -> None:
+def test_series_rejects_premature_future_rubric_adoption(tmp_path: Path) -> None:
     dest = _copy_ledger_subset(tmp_path)
-    horizon = _load_json(dest / "horizon.json")
+    horizon_path = dest / "horizon.json"
+    horizon = _load_json(horizon_path)
     v230 = _load_json(dest / "history" / "v2.3.0.json")
     v240_path = dest / "history" / "v2.4.0.json"
-    premature_v240 = _load_json(v240_path)
-    _upgrade_battlelines_to_rubric_v1(premature_v240)
-    _recompute_scales(premature_v240, horizon, candidate_major=2)
-    premature_v240["a_scale"]["delta_from_prior"] = round(
-        float(premature_v240["a_scale"]["score"]) - float(v230["a_scale"]["score"]), 1
+
+    # Stage an upcoming rubric_v2 effective from 2.6.0 while archiving rubric_v1 for 0.1.3..2.5.x
+    rubric_v1_snapshot = {
+        "schema_version": "loopx_commander_rubric_snapshot_v0",
+        "rubric_version": "rubric_v1",
+        "effective_from_series": "0.1.3",
+        "frozen_note": "Archived rubric_v1 snapshot for 0.1.3..2.5.x.",
+        "domain_weights": {d["id"]: d["weight"] for d in horizon["domains"]},
+        "anti_bloat_caps": copy.deepcopy(horizon["anti_bloat_caps"]),
+        "battleline_ids": [
+            b["id"] for d in horizon["domains"] for b in d["battlelines"]
+        ],
+        "superseded_by": "rubric_v2",
+        "superseded_from_series": "2.6.0",
+        "battleline_target_generation_major": {
+            b["id"]: b["target_generation_major"]
+            for d in horizon["domains"]
+            for b in d["battlelines"]
+        },
+    }
+    horizon["rubric_version"] = "rubric_v2"
+    horizon["effective_from_series"] = "2.6.0"
+    horizon["archived_rubrics"]["rubric_v1"] = rubric_v1_snapshot
+    horizon_path.write_text(json.dumps(horizon, indent=2), encoding="utf-8")
+    (dest / "archive" / "rubrics" / "rubric_v1.json").write_text(
+        json.dumps(rubric_v1_snapshot, indent=2), encoding="utf-8"
     )
+
+    premature_v240 = _load_json(v240_path)
+    premature_v240["rubric_version"] = "rubric_v2"
     v240_path.write_text(json.dumps(premature_v240, indent=2), encoding="utf-8")
 
     expected_issue = (
-        "premature_rubric_version:rubric_v1:effective_from_2.5.0:expected_rubric_v0"
+        "premature_rubric_version:rubric_v2:effective_from_2.6.0:expected_rubric_v1"
     )
 
-    # 1. Direct v2.4.0 evaluation document & minor release gate reject rubric_v1
+    # 1. Direct v2.4.0 evaluation document & minor release gate reject premature rubric_v2
     doc_issues = validate_evaluation_document(
         premature_v240,
         horizon=horizon,
@@ -989,7 +1047,7 @@ def test_pre_2_5_series_rejects_premature_rubric_v1_adoption(tmp_path: Path) -> 
     assert minor_gate["ready"] is False
     assert expected_issue in minor_gate["issues"]
 
-    # 2. Inherited v2.4.1 patch qualification CLI rejects premature rubric_v1 parent
+    # 2. Inherited v2.4.1 patch qualification CLI rejects premature rubric_v2 parent
     repo = tmp_path / "patch-241-premature"
     source = _init_candidate_repo(repo, "2.4.1")
     manifest = _valid_manifest_for_source(source)

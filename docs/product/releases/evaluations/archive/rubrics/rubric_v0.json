@@ -1,8 +1,8 @@
 {
   "schema_version": "loopx_commander_rubric_snapshot_v0",
   "rubric_version": "rubric_v0",
-  "effective_from_series": "2.3.0",
-  "frozen_note": "Initial Global Commander 4x25 / 8-domain / 41-battleline rubric frozen alongside release_evaluation_gate.py.",
+  "effective_from_series": "0.1.3",
+  "frozen_note": "Initial Global Commander 4x25 / 8-domain / 41-battleline rubric frozen alongside release_evaluation_gate.py; superseded across v0.1.3+ after full-ledger rubric_v1 recalibration and retained for provenance and archived_assessments.rubric_v0 parity checks.",
   "domain_weights": {
     "D1": 0.16,
     "D2": 0.16,
@@ -62,7 +62,7 @@
     "8.4"
   ],
   "superseded_by": "rubric_v1",
-  "superseded_from_series": "2.5.0",
+  "superseded_from_series": "0.1.3",
   "battleline_target_generation_major": {
     "1.1": 2,
     "1.2": 2,
