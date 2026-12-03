@@ -1,8 +1,6 @@
 """Unified OAR-backed managed-operation Turn host for DSH and Codex.
 
-Replaces the legacy ``deepseek-harness-sdk`` 0.1.5rc1/0.2.1a3 AF_UNIX
-``DshOperationConnection`` + JS overlay injection with OAR's authenticated
-in-process ``serveMcpTools`` HTTP MCP bridge backed by a per-turn loopback
+Provides built-in operation tools over OAR's authenticated in-process ``serveMcpTools`` HTTP MCP bridge backed by a per-turn loopback
 callback wired directly to ``managed_operation_host.operation_tool_handler``.
 """
 from __future__ import annotations

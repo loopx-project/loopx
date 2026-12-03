@@ -59,12 +59,13 @@ def test_trusted_host_args_project_the_same_last_explicit_profile_without_raw_ar
             "--dsh-reasoning-effort=max",
         ],
         environ={"DEEPSEEK_API_KEY": "fixture-operator-token"},
-        module_probe=_RUNTIME,
+        module_probe=lambda _: pytest.fail("ordinary OAR Turn probed the Python SDK"),
     )
 
     assert binding["executor"] == "dsh"
     assert binding["execution_profile"] == "fixture-provider/fixture-model@max"
-    assert binding["available"] is True
+    assert binding["available"] is None
+    assert binding["runtime_probe"] is None
     assert "host_args" not in binding
     assert "fixture-operator-token" not in json.dumps(binding)
     assert (
@@ -190,7 +191,7 @@ def test_explicit_dsh_oar_transport_skips_the_sdk_probe_and_defers_runtime_quali
     )
     ordinary = managed_executor_binding("dsh", **kwargs)
     kwargs["module_probe"] = lambda module: pytest.fail(f"OAR preflight probed {module}")
-    observed = managed_executor_binding("dsh", dsh_operation_module_configured=True, **kwargs)
+    observed = managed_executor_binding("dsh", dsh_operation_module="oar", **kwargs)
     assert "operation_transport" not in ordinary
     assert observed["available"] is False
     assert observed["unavailable_reason"] == "oar_dsh_output_token_limit_unsupported"
@@ -216,7 +217,7 @@ def test_explicit_dsh_oar_transport_skips_the_sdk_probe_and_defers_runtime_quali
 def test_oar_preflight_preserves_configuration_refusals(overrides, reason):
     options = {"environ": {"DEEPSEEK_API_KEY": "fixture-token"}, **overrides}
     binding = managed_executor_binding(
-        "dsh", dsh_operation_module_configured=True, module_probe=_NO_RUNTIME, **options,
+        "dsh", dsh_operation_module="oar", module_probe=_NO_RUNTIME, **options,
     )
     assert binding["available"] is False
     assert binding["unavailable_reason"] == reason
@@ -233,7 +234,7 @@ def test_oar_preflight_preserves_configuration_refusals(overrides, reason):
 ])
 def test_planned_oar_args_use_the_operation_budget(options, limit):
     binding = managed_executor_binding_from_host_args(
-        ["--host=dsh", "--dsh-operation-module=/fixture.js", *options],
+        ["--host=dsh", "--dsh-operation-module=", "--dsh-operation-module=oar", *options],
         environ={"DEEPSEEK_API_KEY": "fixture-token"},
     )
     assert binding["output_token_budget"]["max_tokens"] == limit
@@ -241,10 +242,64 @@ def test_planned_oar_args_use_the_operation_budget(options, limit):
     assert binding["unavailable_reason"] == (INVALID_OUTPUT_TOKEN_LIMIT if limit is None else "oar_dsh_output_token_limit_unsupported")
 
 
+@pytest.mark.parametrize(("module", "patch", "kind", "reason"), [
+    ("/plugins/oar", "patched.yml", "owned_native_sdk", DSH_RUNTIME_UNAVAILABLE),
+    ("oar", "patched.yml", "owned_oar_mcp", "operation_transport_cordis_unsupported"),
+    ("oar ", None, "owned_native_sdk", "operation_transport_module_path_relative"),
+    ("./oar", None, "owned_native_sdk", "operation_transport_module_path_relative"),
+])
+def test_explicit_dsh_transport_and_config_match_the_execution_path(module, patch, kind, reason):
+    argv = ["--host=dsh", "--dsh-operation-module", module]
+    if patch:
+        argv.extend(["--dsh-cordis", patch])
+    observed = managed_executor_binding_from_host_args(
+        argv, environ={"DEEPSEEK_API_KEY": "fixture-token"}, module_probe=_NO_RUNTIME,
+    )
+    assert observed["operation_transport"]["kind"] == kind
+    assert observed["unavailable_reason"] == reason
+    assert observed["available"] is False
+
+
+@pytest.mark.parametrize("selector", ["oar", "/fixture/operation.js"])
+def test_runner_conflict_does_not_supply_credentials_or_runtime_readiness(selector):
+    options = {"environ": {}, "module_probe": _NO_RUNTIME}
+    args = ["--host=dsh", "--dsh-runner", "runner.py", "--dsh-operation-module", selector]
+    conflicting = managed_executor_binding_from_host_args(args, **options)
+    assert conflicting["unavailable_reason"] == "operation_transport_runner_conflict"
+    assert conflicting["operator_credential_bound"] is False
+    assert conflicting["runtime_probe"] is None or conflicting["runtime_probe"]["available"] is False
+    # Removing either option restores the remaining transport's own checks.
+    assert managed_executor_binding_from_host_args(args[:-2], **options) == managed_executor_binding(
+        "dsh", dsh_runner_configured=True, **options,
+    )
+    selected = managed_executor_binding_from_host_args([*args, "--dsh-runner="], **options)
+    assert selected == managed_executor_binding("dsh", dsh_operation_module=selector, **options)
+
+
 def test_ordinary_dsh_keeps_its_existing_token_budget():
     binding = managed_executor_binding("dsh", dsh_runner_configured=True, max_tokens=32_769)
     assert binding["available"] is True
     assert binding["output_token_budget"]["max_tokens"] == 32_769
+
+
+def test_ordinary_dsh_host_args_project_explicit_and_invalid_token_budgets():
+    valid = managed_executor_binding_from_host_args(
+        ["--host", "dsh", "--dsh-max-tokens", "1024"],
+        environ={"DEEPSEEK_API_KEY": "fixture-token"},
+        module_probe=lambda _: pytest.fail("ordinary OAR Turn probed the Python SDK"),
+    )
+    assert valid["available"] is None
+    assert valid["output_token_budget"]["max_tokens"] == 1024
+    assert valid["output_token_budget"]["source"] == "explicit_argument"
+
+    invalid = managed_executor_binding_from_host_args(
+        ["--host", "dsh", "--dsh-max-tokens", "0"],
+        environ={"DEEPSEEK_API_KEY": "fixture-token"},
+        module_probe=lambda _: pytest.fail("ordinary OAR Turn probed the Python SDK"),
+    )
+    assert invalid["available"] is False
+    assert invalid["unavailable_reason"] == INVALID_OUTPUT_TOKEN_LIMIT
+    assert invalid["output_token_budget"]["valid"] is False
 
 
 def test_managed_executor_reports_the_operator_credential_and_endpoint():

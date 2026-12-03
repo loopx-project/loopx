@@ -119,7 +119,7 @@ def test_dsh_operation_budget_matches_cli_inspection(service, monkeypatch, limit
 
     root, runner = service
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-token")
-    argv = ["--host=dsh", "--dsh-operation-module", str(root / "operation.js"),
+    argv = ["--host=dsh", "--dsh-operation-module", "oar",
             "--dsh-max-tokens", str(limit)]
     config = json.loads(runner.config.read_text())
     config["bindings"][0]["host_args"] = argv
@@ -130,4 +130,38 @@ def test_dsh_operation_budget_matches_cli_inspection(service, monkeypatch, limit
     assert status == 0, inspected
     assert inspected["executor"]["reason"] == planned["unavailable_reason"] == reason
     assert inspected["executor"]["available"] is planned["available"]
+    assert not (root / "host-started").exists()
+
+
+@pytest.mark.parametrize("selector", ["oar", "/fixture/operation.js"])
+def test_operation_runner_conflict_reaches_delegation_planning_and_cli(service, monkeypatch, selector):
+    from loopx.control_plane.agent_context import project_goal_agent_context
+    from loopx.control_plane.turn_driver.host_binding import managed_executor_binding_from_host_args
+
+    root, runner = service
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-token")
+    config = json.loads(runner.config.read_text())
+    argv = ["--host=dsh", "--dsh-operation-module", selector, "--dsh-runner=fixture-runner.py"]
+    config["bindings"][0]["host_args"] = argv
+    config_ref = ".loopx/config/delegations.json"
+    runner.config = root / config_ref
+    runner.config.parent.mkdir(parents=True, exist_ok=True)
+    runner.config.write_text(json.dumps(config))
+    policy = {"mode": "multi_subagent", "allowed": True, "max_children": 2,
+              "execution_config": config_ref}
+    packet = project_goal_agent_context(
+        phase="before_delegate",
+        scope={"goal_id": runner.goal_id, "agent_id": runner.agent_id, "todo_id": None},
+        goal={"id": runner.goal_id, "repo": str(root), "spawn_policy": policy},
+        registry_path=runner.registry, runtime_root=runner.root,
+    )
+    route, = packet["contributions"][0]["facts"]["delegation_context"]["routes"]
+    binding = managed_executor_binding_from_host_args(argv)
+    assert binding["operation_transport"]["configuration_valid"] is False
+    assert binding["available"] is False
+    assert route["runtime_readiness"] == route["readiness"] == "blocked"
+    assert route["reason_code"] == binding["unavailable_reason"] == "operation_transport_runner_conflict"
+    assert binding["unavailable_remediation"] == ["remove_dsh_runner"]
+    status, inspected = cli(runner, "inspect", "--binding-id", "analysis")
+    assert status == 1 and "without --dsh-runner" in inspected["error"]
     assert not (root / "host-started").exists()

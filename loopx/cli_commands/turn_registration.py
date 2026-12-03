@@ -336,7 +336,7 @@ def register_turn_commands(
     )
     run_once.add_argument(
         "--dsh-operation-module",
-        help="Opt in to the owned DSH operation transport with this absolute compiled native-operation module. Requires the real SDK, not --dsh-runner; installation grants no execution permission.",
+        help="Select an absolute compiled native-operation module for the DSH SDK, or 'oar' for built-in OAR tools. Custom --dsh-cordis patches require a native module.",
     )
     run_once.add_argument(
         "--dsh-runner",

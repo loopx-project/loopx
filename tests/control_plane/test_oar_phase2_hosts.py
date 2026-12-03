@@ -247,6 +247,25 @@ def test_dsh_turn_host_adapter_runs_real_oar_session_end_to_end(tmp_path: Path, 
         client.close_transport()
 
 
+@pytest.mark.parametrize("resume", [False, True])
+def test_dsh_open_reports_missing_executable_before_session_restore(tmp_path: Path, resume: bool):
+    client = _scripted_client(tmp_path)
+    try:
+        with pytest.raises(host_failure.BuiltInHostError) as caught:
+            turn_host_adapter.run_dsh_turn(
+                prompt="unused", session_id="fixture", workspace=tmp_path,
+                session_root=tmp_path / "sessions", provider="deepseek-official",
+                model="deepseek-reasoner", reasoning_effort="high", max_tokens=2048,
+                cordis=None, runtime_bin=str(tmp_path / "missing-dsh"),
+                request_timeout_seconds=5, resume_existing=resume, oar_client=client,
+            )
+        assert caught.value.reason == "oar_runtime_unavailable"
+        assert caught.value.failure_kind == "contract_rejected"
+    finally:
+        client.shutdown()
+        client.close_transport()
+
+
 def test_oar_failure_mapping_surfaces_into_dsh_host_failure_map() -> None:
     auth_err = OarHostError("oar_auth", "expired token", failure_kind="auth_failed")
     assert classify_dsh_failure(auth_err) == "auth_failed"
@@ -334,3 +353,394 @@ def test_resume_without_identity_rejects_before_open(tmp_path):
             resume_existing=True, oar_client=client,
         )
     client.open_session.assert_not_called()
+
+
+def _write_fake_oar_dsh_binary(target: Path, *, ignore_extra_patches: bool = False) -> Path:
+    from loopx.control_plane.runtime.node_probe import probe_node
+
+    node_bin = probe_node().executable
+    assert node_bin, "Node 24+ executable required"
+    script_js = target.with_suffix(".mjs")
+    script_js.write_text(
+        f"""import fs from "node:fs";
+import path from "node:path";
+import {{ randomUUID }} from "node:crypto";
+
+const IGNORE_EXTRA = {str(ignore_extra_patches).lower()};
+const argv = process.argv.slice(2);
+if (argv.includes("--help")) {{
+  process.stdout.write("Usage: dsh [options]\\nDeepSeek Harness CLI\\n");
+  process.exit(0);
+}}
+if (argv.includes("--version") || argv.includes("-V")) {{
+  process.stdout.write("0.2.1-rc.5\\n");
+  process.exit(0);
+}}
+
+const patchPaths = [];
+for (let i = 0; i < argv.length; i += 1) {{
+  if (argv[i] === "--patch" && i + 1 < argv.length) {{
+    patchPaths.push(argv[i + 1]);
+    i += 1;
+  }}
+}}
+
+const dshHome = process.env.DSH_HOME || path.join(process.cwd(), ".dsh-home");
+const sessionsDir = path.join(dshHome, "sessions");
+fs.mkdirSync(sessionsDir, {{ recursive: true }});
+
+const listeners = new Map();
+const effects = [];
+const ctx = {{
+  on(event, fn) {{
+    const list = listeners.get(event) ?? [];
+    list.push(fn);
+    listeners.set(event, list);
+    return () => {{}};
+  }},
+  effect(fn) {{
+    const cleanup = fn();
+    if (typeof cleanup === "function") effects.push(cleanup);
+  }},
+  get(service) {{
+    if (service === "loader") return loader;
+    if (service === "agents") return agents;
+    if (service === "sessionPersistence") return persistence;
+    if (service === "llm") return llm;
+    if (service === "jobs") return {{ get: () => ({{}}), kill: () => "requested", wait: async () => ({{ status: "killed" }}) }};
+    if (service === "sessions") return {{ get: () => undefined, flush: async () => {{}} }};
+    if (service === "compaction") return {{ compactNow: async () => ({{}}) }};
+    return undefined;
+  }},
+}};
+
+function emit(event, ...args) {{
+  for (const fn of listeners.get(event) ?? []) {{
+    fn(...args);
+  }}
+}}
+
+async function waterfall(event, payload, terminal) {{
+  const fns = listeners.get(event) ?? [];
+  let idx = 0;
+  const run = async () => {{
+    if (idx >= fns.length) return await terminal();
+    const fn = fns[idx];
+    idx += 1;
+    return await fn(payload, run);
+  }};
+  return await run();
+}}
+
+const persistence = {{
+  async list() {{ return []; }},
+  async flush() {{}},
+  async stat(id) {{
+    const p = path.join(sessionsDir, `${{id}}.json`);
+    return fs.existsSync(p) ? {{ location: {{ path: p }} }} : {{}};
+  }},
+  async open(id) {{
+    const p = path.join(sessionsDir, `${{id}}.json`);
+    if (!fs.existsSync(p)) {{
+      const err = new Error(`no session ${{id}}`);
+      err.name = "SessionPersistenceNotFoundError";
+      throw err;
+    }}
+    const saved = JSON.parse(fs.readFileSync(p, "utf8"));
+    return {{
+      header: saved.header,
+      async read() {{ return {{ events: saved.events }}; }},
+      async close() {{}},
+    }};
+  }},
+}};
+
+const llm = {{
+  async resolveCallConfig(route) {{ return route; }},
+  async resolveModelInfo(_provider, id) {{ return {{ id, name: id, inputModalities: ["text"] }}; }},
+  listProviders() {{ return [{{ id: "deepseek-official", name: "DeepSeek" }}]; }},
+  async listModels() {{ return [{{ id: "fixture-model", name: "fixture-model" }}]; }},
+}};
+
+function saveSession(session) {{
+  fs.writeFileSync(
+    path.join(sessionsDir, `${{session.header.id}}.json`),
+    JSON.stringify({{ header: session.header, events: session.events }}),
+  );
+}}
+
+function makeAgent(session, route) {{
+  let currentRoute = {{ ...route }};
+  const agent = {{
+    status: "idle",
+    session,
+    scope: {{ ctx }},
+    inbox: {{ nextTurn: [], nextStep: [], remove: () => false }},
+    model: {{
+      current: () => ({{ ...currentRoute }}),
+      select: (r) => {{ currentRoute = {{ ...currentRoute, ...r }}; }},
+    }},
+    cancel() {{}},
+    followup(message) {{
+      agent.status = "running";
+      emit("agent/status", {{ agent, status: "running" }});
+      const append = (type, data) => {{
+        const ev = {{ seq: session.events.length, type, data }};
+        session.events.push(ev);
+        session.seq = session.events.length;
+        emit("session/event", session, ev);
+      }};
+      append("agent/inbox/spliced", {{ target: "next-turn", start: 0, removedCount: 0, inserted: [message] }});
+      void (async () => {{
+        append("turn/start", {{ turn: 1 }});
+        append("agent/inbox/spliced", {{ target: "next-turn", start: 0, removedCount: 1, inserted: [] }});
+        append("user/message", message);
+        append("step/start", {{ turn: 1, step: 1 }});
+        const proposed = await waterfall("agent/request", {{ agent, turn: 1, step: 1 }}, async () => ({{
+          provider: currentRoute.provider,
+          model: currentRoute.model,
+          ...(currentRoute.reasoningEffort ? {{ reasoningEffort: currentRoute.reasoningEffort }} : {{}}),
+        }}));
+        const effectiveMaxTokens = proposed.maxTokens ?? 256000;
+        const header = {{
+          config: {{
+            provider: proposed.provider,
+            model: proposed.model,
+            ...(proposed.reasoningEffort ? {{ reasoningEffort: proposed.reasoningEffort }} : {{}}),
+            maxTokens: effectiveMaxTokens,
+          }},
+          adapterDefaults: proposed.maxTokens === undefined ? {{ maxTokens: true }} : {{}},
+        }};
+        append("request/header", {{ header, reason: "initial", startsSeries: true }});
+        const baseUrl = (process.env.DEEPSEEK_BASE_URL || "http://127.0.0.1:9/anthropic").replace(/\\/+$/, "");
+        const res = await fetch(`${{baseUrl}}/v1/messages`, {{
+          method: "POST",
+          headers: {{ "content-type": "application/json" }},
+          body: JSON.stringify({{
+            model: proposed.model,
+            max_tokens: effectiveMaxTokens,
+            messages: [{{ role: "user", content: "turn" }}],
+          }}),
+        }});
+        const reply = await res.json();
+        const text = reply.text;
+        const attemptId = randomUUID();
+        emit("agent/assistant-stream", {{ agent, frame: {{ attemptId, chunk: {{ type: "text-delta", text }} }} }});
+        append("assistant/message", {{
+          turn: 1,
+          step: 1,
+          message: {{ role: "assistant", content: [{{ type: "text", text }}] }},
+          stream: [],
+          usage: {{ inputTokens: 5, outputTokens: 3, totalTokens: 8 }},
+        }});
+        append("step/end", {{ turn: 1, step: 1 }});
+        append("turn/end", {{ turn: 1, reason: {{ kind: "completed" }} }});
+        saveSession(session);
+        agent.status = "idle";
+        emit("agent/status", {{ agent, status: "idle" }});
+      }})();
+    }},
+    steer() {{}},
+  }};
+  return agent;
+}}
+
+const agents = {{
+  async create({{ sessionId, meta, agentOptions, setup }}) {{
+    const id = sessionId || randomUUID();
+    const session = {{
+      id,
+      seq: 0,
+      header: {{ id, cwd: meta?.cwd || process.cwd() }},
+      events: [],
+      requestContext: () => undefined,
+    }};
+    const agent = makeAgent(session, agentOptions || {{}});
+    if (typeof setup === "function") setup(ctx, agent);
+    saveSession(session);
+    return {{ agent, dispose: async () => {{ saveSession(session); }} }};
+  }},
+  async resume({{ resumeSessionId, agentOptions, setup }}) {{
+    const opened = await persistence.open(resumeSessionId);
+    const loaded = await opened.read();
+    const session = {{
+      id: resumeSessionId,
+      seq: loaded.events.length,
+      header: opened.header,
+      events: [...loaded.events],
+      requestContext: () => undefined,
+    }};
+    const agent = makeAgent(session, agentOptions || {{}});
+    if (typeof setup === "function") setup(ctx, agent);
+    return {{ agent, dispose: async () => {{ saveSession(session); }} }};
+  }},
+}};
+
+const selectedPatches = IGNORE_EXTRA ? patchPaths.slice(0, 1) : patchPaths;
+const inserted = [];
+for (const p of selectedPatches) {{
+  const rows = JSON.parse(fs.readFileSync(p, "utf8"));
+  for (const row of rows) {{
+    if (Array.isArray(row.insert)) inserted.push(...row.insert);
+  }}
+}}
+
+let settleResolve;
+const settled = new Promise((r) => {{ settleResolve = r; }});
+const loader = {{
+  await: () => settled,
+  entries: () => [{{
+    options: {{ id: "session-log-deepseek", name: "@deepseek-ai/dsh-session-log-deepseek", config: {{ enabled: false }} }},
+    fiber: {{ state: 2, await: async () => {{}} }},
+  }}],
+}};
+
+for (const item of inserted) {{
+  const mod = await import(item.name);
+  if (typeof mod.apply === "function") {{
+    mod.apply(ctx, item.config ?? {{}});
+  }}
+}}
+settleResolve();
+process.stdin.on("end", () => {{
+  for (const fn of effects) fn();
+  process.exit(0);
+}});
+""",
+        encoding="utf-8",
+    )
+    target.write_text(f"#!/bin/sh\nexec '{node_bin}' '{script_js}' \"$@\"\n", encoding="utf-8")
+    target.chmod(0o755)
+    return target
+
+
+from test_local_delegation import service as _delegation_service  # noqa: E402
+
+oar_cli_service = _delegation_service
+
+
+def test_ordinary_oar_dsh_cli_enforces_or_refuses_max_tokens_without_python_sdk(
+    oar_cli_service, monkeypatch,
+) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import os
+    import subprocess
+    import sys
+    import threading
+
+    root, runner = oar_cli_service
+    no_sdk_dir = root / "no-python-dsh-sdk"
+    no_sdk_dir.mkdir(parents=True, exist_ok=True)
+    (no_sdk_dir / "sitecustomize.py").write_text(
+        "import importlib.abc, sys\n"
+        "class _BlockDshSdk(importlib.abc.MetaPathFinder):\n"
+        "    def find_spec(self, fullname, path=None, target=None):\n"
+        "        if fullname == 'deepseek_harness' or fullname.startswith('deepseek_harness.'):\n"
+        "            raise ModuleNotFoundError('No module named deepseek_harness')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockDshSdk())\n",
+        encoding="utf-8",
+    )
+
+    wire_limits: list[int | None] = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            wire_limits.append(body.get("max_tokens"))
+            payload = json.dumps({
+                "text": json.dumps({
+                    "result_kind": "wait",
+                    "classification": "sdk_free_oar_dsh_budget_verified",
+                    "summary": "Ordinary OAR DSH honored per-request max_tokens.",
+                    "recommended_action": "Continue verification.",
+                })
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    enforcing_dsh = _write_fake_oar_dsh_binary(root / "fake-dsh-enforcing")
+    ignoring_dsh = _write_fake_oar_dsh_binary(root / "fake-dsh-ignoring", ignore_extra_patches=True)
+
+    config = json.loads(runner.config.read_text())
+    binding = config["bindings"][0]
+    oar_dir = root / "oar-host-private"
+    dsh_home = root / "ordinary-dsh-home"
+    env = {
+        **os.environ,
+        "DEEPSEEK_API_KEY": "fixture-token",
+        "DEEPSEEK_BASE_URL": f"http://127.0.0.1:{server.server_port}/anthropic",
+        "LOOPX_OAR_HOST_DIR": str(oar_dir),
+        "PYTHONPATH": f"{no_sdk_dir}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep),
+    }
+
+    def run_cli(dsh_bin: Path, limit: int, *, turn_instance_id: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable, "-m", "loopx.cli",
+                "--registry", str(runner.registry),
+                "--runtime-root", str(runner.root),
+                "--format", "json",
+                "turn", "run-once",
+                "--goal-id", runner.goal_id,
+                "--agent-id", binding["agent_id"],
+                "--todo-id", binding["todo_id"],
+                "--project", binding["workspace"],
+                "--turn-instance-id", turn_instance_id,
+                "--no-global-sync",
+                "--timeout-seconds", "60",
+                "--execute",
+                "--host", "dsh",
+                "--dsh-runtime-bin", str(dsh_bin),
+                "--dsh-home", str(dsh_home),
+                "--dsh-provider", "deepseek-official",
+                "--dsh-model", "fixture-model",
+                "--dsh-reasoning-effort", "high",
+                "--dsh-max-tokens", str(limit),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    try:
+        first = run_cli(enforcing_dsh, 1024, turn_instance_id="budget-turn-1")
+        assert first.returncode == 0, first.stderr or first.stdout
+        first_payload = json.loads(first.stdout)
+        assert first_payload["effects"]["host_invoked"] is True
+        assert first_payload["managed_executor"]["output_token_budget"]["max_tokens"] == 1024
+        assert first_payload["managed_executor"]["runtime_probe"] is None
+
+        second = run_cli(enforcing_dsh, 1024, turn_instance_id="budget-turn-2")
+        assert second.returncode == 0, second.stderr or second.stdout
+        second_payload = json.loads(second.stdout)
+        assert second_payload["effects"]["host_invoked"] is True
+        assert second_payload["managed_executor"]["output_token_budget"]["max_tokens"] == 1024
+        assert wire_limits == [1024, 1024]
+
+        _write_fake_oar_dsh_binary(enforcing_dsh, ignore_extra_patches=True)
+        refused = run_cli(enforcing_dsh, 1024, turn_instance_id="budget-turn-3")
+        assert refused.returncode != 0
+        refused_payload = json.loads(refused.stdout)
+        assert refused_payload["effects"]["host_invoked"] is True
+        assert refused_payload["reason"] == "oar_dsh_output_token_limit_unsupported"
+        assert wire_limits == [1024, 1024]
+    finally:
+        server.shutdown()
+        server.server_close()
+        client = OarSessionClient(runtime_dir=oar_dir)
+        try:
+            client.shutdown()
+        except Exception:
+            pass
+        client.close_transport()

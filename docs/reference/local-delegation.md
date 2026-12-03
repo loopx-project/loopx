@@ -1191,6 +1191,18 @@ paths, credential/endpoint configuration, or provider payloads.
 或原 runner 配置，再重新核验。模块可用不证明凭据、profile、任务验收或远端容量；
 此检查不暴露解释器路径、凭据/endpoint 配置或 provider 原始数据。
 
+Ordinary DSH Turns use OAR. Their preview leaves runtime availability unverified until
+OAR opens the session with the selected executable, applies and verifies the configured
+per-request output token limit across every Messages request, and fails closed with
+`oar_dsh_output_token_limit_unsupported` before model input if the runtime does not apply
+that limit. If the runtime is unavailable, restore it or correct the executable path
+before starting a fresh Turn.
+
+普通 DSH Turn 通过 OAR 运行。预览时运行时可用性为未知，打开会话时由 OAR 核对所选的可执行文件，
+在实际启动时注入并核对每次 Messages 请求的输出上限，若运行时未生效则在发送模型请求前以
+`oar_dsh_output_token_limit_unsupported` 拒绝。如果运行时不可用，请恢复运行时或修正路径，
+然后发起新的 Turn。
+
 For DSH operations using OAR, inspection reports `owned_oar_mcp` and a null
 runtime probe. Output limits outside 1–32,768 tokens fail with
 `invalid_output_token_limit`. A valid limit still requires a transport that
@@ -1566,6 +1578,13 @@ official source `2fbf4359` plus explicit npm runtime
 `@deepseek-ai/dsh@0.2.1-alpha.3`; it is not a published Python runtime release.
 SDK/bundled runtime `0.1.5rc1` cannot resume across processes. Do not substitute
 `--dsh-runner`, a replacement home/session, or a changed provider endpoint.
+An absolute module path selects the native SDK for a new bounded operation.
+The `oar` selector identifies the original OAR transport. Existing OAR bindings
+retain their identity while bounded execution is unavailable.
+
+中文：新建受限操作时，使用绝对模块路径选择原生 SDK。已有 OAR 操作保留其会话和传输绑定，
+当前版本无法在该传输上恢复受限执行。
+
 The native module, SDK/runtime closure, effective profile, patch and endpoint
 hash are compared again before model input. Missing/corrupt history refuses.
 
