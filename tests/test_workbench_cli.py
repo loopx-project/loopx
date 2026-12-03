@@ -273,11 +273,78 @@ def test_workbench_with_core_manages_owned_core_and_preserves_external_core(work
         code, st = cli(state, "status", env=env)
         assert code == 0 and st["core"] == {"url": f"http://127.0.0.1:{managed_core_port}", "reachable": True, "managed": True}
 
-        # 2. stop gracefully stops both Workbench and the managed Core.
+        # 2. stop gracefully stops both Workbench and the managed Core, reporting the original target Core URL
+        #    (never falling back to default 8767 if another listener happens to exist).
         code, stopped = cli(state, "stop", env=env)
         assert code == 0, stopped
         assert not (state / "core.json").exists()
+        assert stopped["core"]["url"] == f"http://127.0.0.1:{managed_core_port}"
         assert stopped["core"]["reachable"] is False and stopped["core"]["managed"] is False
+
+        # 2b. Crash recovery + dynamic workdir sync:
+        #     - Adding a compliant directory via POST /api/workdirs makes it immediately visible to managed Core
+        #       for Goal creation without restarting Core, and DELETE /api/workdirs revokes it immediately.
+        #     - If Workbench crashes while its managed Core stays healthy, restarting with a different --core-port
+        #       refuses to spawn a second Core and preserves core.json ownership; omitting --core-port reuses it,
+        #       and stop cleanly shuts down the original Core.
+        import signal
+        managed_core_port2 = free_port()
+        other_core_port = free_port()
+        extra_project = tmp_path / "second-project"
+        extra_project.mkdir()
+        code, live2 = cli(state, "start", "--port", str(wb_port), "--with-core", "--core-port", str(managed_core_port2), env=env)
+        assert code == 0, live2
+        assert live2["core"] == {"url": f"http://127.0.0.1:{managed_core_port2}", "reachable": True, "managed": True}
+        extra_ref = goal_workspace_ref(extra_project.resolve())
+        before_proj = json.loads(api(live2["url"], "/api/loopx/api/chat/projects", token)[1].decode("utf-8"))
+        assert not any(p.get("goal_workspace_ref") == extra_ref for p in before_proj.get("projects", []))
+
+        add_status, _ = api(live2["url"], "/api/workdirs", token, {"path": str(extra_project)})
+        assert add_status == 200
+        after_add = json.loads(api(live2["url"], "/api/loopx/api/chat/projects", token)[1].decode("utf-8"))
+        assert any(p.get("goal_workspace_ref") == extra_ref for p in after_add.get("projects", []))
+
+        # Revoking the added workdir removes it from managed Core immediately (default-deny preserved).
+        del_req = Request(
+            live2["url"] + f"/api/workdirs?path={str(extra_project)}",
+            headers={"Authorization": f"Bearer {token}"},
+            method="DELETE",
+        )
+        with urlopen(del_req, timeout=10) as del_resp:
+            assert del_resp.status == 200
+        after_del = json.loads(api(live2["url"], "/api/loopx/api/chat/projects", token)[1].decode("utf-8"))
+        assert not any(p.get("goal_workspace_ref") == extra_ref for p in after_del.get("projects", []))
+
+        # Simulate Workbench daemon crash while leaving its managed Core healthy.
+        os.kill(live2["pid"], signal.SIGKILL)
+        for _ in range(30):
+            try:
+                os.kill(live2["pid"], 0)
+            except OSError:
+                break
+            time.sleep(0.1)
+        assert api(f"http://127.0.0.1:{managed_core_port2}", "/healthz")[0] == 200
+        original_core_record = json.loads((state / "core.json").read_text(encoding="utf-8"))
+
+        # Restarting with a different --core-port must refuse without spawning a second Core or overwriting core.json.
+        code, conflict_port = cli(state, "start", "--port", str(wb_port), "--with-core", "--core-port", str(other_core_port), env=env)
+        assert code == 1
+        assert "already running" in conflict_port.get("error", "")
+        assert json.loads((state / "core.json").read_text(encoding="utf-8")) == original_core_record
+        with pytest.raises(Exception):
+            api(f"http://127.0.0.1:{other_core_port}", "/healthz")
+
+        # Restarting without changing --core-port reuses the healthy managed Core, and stop terminates it cleanly.
+        code, recovered2 = cli(state, "start", "--port", str(wb_port), "--with-core", env=env)
+        assert code == 0, recovered2
+        assert recovered2["core"] == {"url": f"http://127.0.0.1:{managed_core_port2}", "reachable": True, "managed": True}
+        code, stopped2 = cli(state, "stop", env=env)
+        assert code == 0, stopped2
+        assert not (state / "core.json").exists()
+        assert stopped2["core"]["url"] == f"http://127.0.0.1:{managed_core_port2}"
+        assert stopped2["core"]["reachable"] is False and stopped2["core"]["managed"] is False
+        with pytest.raises(Exception):
+            api(f"http://127.0.0.1:{managed_core_port2}", "/healthz")
 
         # 3. When an external Core is already running, --with-core reuses it without taking ownership,
         #    and stop never kills it.

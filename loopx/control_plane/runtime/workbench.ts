@@ -162,17 +162,40 @@ function collectScanRoots(workdirs: string, dataDir: string | undefined, fallbac
 async function ensureManagedCore(
   state: string, app: string, workdirs: string, options: Options, dataDir?: string,
 ): Promise<{ url: string; spawned?: ReturnType<typeof spawn>; createdRecord: boolean }> {
-  const corePort = options.corePort ?? DEFAULT_CORE_PORT;
-  if (!Number.isInteger(corePort) || corePort < 1 || corePort > 65535) {
+  if (options.corePort != null && (!Number.isInteger(options.corePort) || options.corePort < 1 || options.corePort > 65535)) {
     throw new Error('Core port must be between 1 and 65535.');
   }
+  const existing = readCoreRecord(state);
+  const existingOwned = Boolean(existing && isOwnedCoreProcess(existing));
+  if (existing && !existingOwned) {
+    rmSync(join(state, 'core.json'), { force: true });
+  }
+  if (existing && existingOwned) {
+    if (options.corePort != null && options.corePort !== existing.port) {
+      throw new Error(
+        `Managed LoopX Core is already running on ${existing.url} (pid ${existing.pid}). ` +
+        `Run \`loopx workbench stop --state-dir ${state}\` before switching --core-port, or omit --core-port to reuse it.`,
+      );
+    }
+    if (await probeCoreHealth(existing.url)) {
+      return { url: existing.url, createdRecord: false };
+    }
+    throw new Error(
+      `Managed LoopX Core (pid ${existing.pid}) is still running on ${existing.url} but not healthy; ` +
+      `inspect ${existing.log} or run \`loopx workbench stop --force --state-dir ${state}\`.`,
+    );
+  }
+  const corePort = options.corePort ?? DEFAULT_CORE_PORT;
   const url = `http://127.0.0.1:${corePort}`;
   if (await probeCoreHealth(url)) return { url, createdRecord: false };
-  const existing = readCoreRecord(state);
-  if (existing && !isOwnedCoreProcess(existing)) rmSync(join(state, 'core.json'), { force: true });
-  const scanRoots = collectScanRoots(workdirs, dataDir, options.sourceRoot);
+  // Keep --scan-path strictly to static LOOCHAT_WORKDIRS and let --scan-roots-file track dynamic
+  // Workbench workdirs.json additions and revocations without requiring a Core restart.
+  const scanRoots = collectScanRoots(workdirs, undefined, options.sourceRoot);
   const args = ['-m', 'loopx.cli', 'chat', '--global-registry', '--host', '127.0.0.1', '--port', String(corePort), '--no-open'];
   for (const dir of scanRoots) args.push('--scan-path', dir);
+  if (dataDir) {
+    args.push('--scan-roots-file', join(dataDir, 'workdirs.json'));
+  }
   const explicitAssets = process.env.LOOPX_CHAT_ASSETS;
   if (explicitAssets) {
     args.push('--assets-dir', explicitAssets);
@@ -213,20 +236,29 @@ async function ensureManagedCore(
   throw new Error(`LoopX Core did not become ready on ${url}; inspect ${coreLog}.`);
 }
 
-async function stopManagedCore(state: string, force: boolean): Promise<void> {
+async function stopManagedCore(
+  state: string, force: boolean,
+): Promise<{ targetUrl: string | null; stillRunning: boolean }> {
   const file = join(state, 'core.json');
   const record = readCoreRecord(state);
-  if (!record) return;
+  if (!record) return { targetUrl: null, stillRunning: false };
+  const targetUrl = new URL(record.url).origin;
   if (!isOwnedCoreProcess(record)) {
     rmSync(file, { force: true });
-    return;
+    return { targetUrl, stillRunning: false };
   }
-  try { process.kill(record.pid, 'SIGTERM'); } catch { rmSync(file, { force: true }); return; }
+  try { process.kill(record.pid, 'SIGTERM'); } catch {
+    if (!isOwnedCoreProcess(record)) {
+      rmSync(file, { force: true });
+      return { targetUrl, stillRunning: false };
+    }
+    return { targetUrl, stillRunning: true };
+  }
   for (let i = 0; i < 50; i++) {
     await delay(100);
     if (!isOwnedCoreProcess(record)) {
       rmSync(file, { force: true });
-      return;
+      return { targetUrl, stillRunning: false };
     }
   }
   if (force) {
@@ -236,7 +268,11 @@ async function stopManagedCore(state: string, force: boolean): Promise<void> {
       if (!isOwnedCoreProcess(record)) break;
     }
   }
-  if (!isOwnedCoreProcess(record)) rmSync(file, { force: true });
+  if (!isOwnedCoreProcess(record)) {
+    rmSync(file, { force: true });
+    return { targetUrl, stillRunning: false };
+  }
+  return { targetUrl, stillRunning: true };
 }
 
 export function localRequest(socketPath: string, path: string, method = 'GET', instance?: string): Promise<Report | null> {
@@ -398,11 +434,27 @@ export async function workbench(options: Options): Promise<Report> {
     if (auto.error) return { ok: false, error: auto.error, autostart: auto };
     if (current && auto.configured && (!auto.running || auto.pid !== current.parent_pid))
       return { ok: false, error: 'The registered native service does not own the running daemon; no process stopped.' };
+    const preStopCoreUrl =
+      (typeof (current?.core as { url?: unknown } | undefined)?.url === 'string'
+        ? new URL((current!.core as { url: string }).url).origin
+        : null) ??
+      (readCoreRecord(state) ? new URL(readCoreRecord(state)!.url).origin : null);
     const result = await stopCurrent(current);
     if (!result.ok) return withAutostart(result);
     if (native.registered()) await native.stop(Boolean(options.disableAutostart));
-    await stopManagedCore(state, Boolean(options.force));
-    const core = await coreSummary(state, options);
+    const coreStop = await stopManagedCore(state, Boolean(options.force));
+    const targetCoreUrl = coreStop.targetUrl ?? preStopCoreUrl;
+    const core = await coreSummary(state, options, targetCoreUrl ? { url: targetCoreUrl } : undefined);
+    if (coreStop.stillRunning) {
+      return withAutostart({
+        ok: false,
+        state: 'stopping',
+        state_dir: state,
+        log,
+        core,
+        error: 'Managed LoopX Core has not stopped yet; ownership record retained. Retry stop or pass --force.',
+      });
+    }
     return withAutostart({ ...stopped, core });
   }
   if (options.action !== 'start') throw new Error('Unknown workbench action.');

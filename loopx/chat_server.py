@@ -1656,6 +1656,7 @@ def serve_chat(
     registry_path: Path | None = None,
     runtime_root_override: str | Path | None = None,
     scan_roots: list[Path] | None = None,
+    scan_roots_file: Path | None = None,
     limit: int = 20,
     host: str = DEFAULT_CHAT_HOST,
     port: int = DEFAULT_CHAT_PORT,
@@ -1749,7 +1750,8 @@ def serve_chat(
         store=server.chat_store,
         registry_path=resolved_registry_path,
         project_contexts=ChatProjectContexts(resolved_scan_roots, workspace_grant=project_workspace_grant,
-                                            filesystem_scope=project_filesystem_scope),
+                                            filesystem_scope=project_filesystem_scope,
+                                            scan_roots_file=scan_roots_file),
         manager_scope_resolver=manager_scope,
         codex_bin=codex_bin,
         claude_bin=claude_bin,
@@ -1783,6 +1785,7 @@ def serve_chat(
         chat_store=server.chat_store,
         runtime_controller=server.runtime_controller,
         workspace_roots=resolved_scan_roots,
+        workspace_roots_file=scan_roots_file,
         runtime_root_override=server.runtime_root_override,
     )
     private_transport.core.actions = server.action_service

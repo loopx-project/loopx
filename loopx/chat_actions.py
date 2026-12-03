@@ -267,6 +267,7 @@ class ChatActionService(
         chat_store: ChatSessionStore | None = None,
         runtime_controller: _RuntimeController | None = None,
         workspace_roots: Sequence[Path] = (),
+        workspace_roots_file: Path | None = None,
         runtime_root_override: str | Path | None = None,
     ) -> None:
         self.store = store
@@ -282,8 +283,35 @@ class ChatActionService(
         self.runtime_root_override = (
             str(runtime_root_override) if runtime_root_override else None
         )
-        self.workspace_roots = tuple(
+        self._base_workspace_roots = tuple(
             Path(root).expanduser().resolve() for root in workspace_roots
+        )
+        self._workspace_roots_file = (
+            Path(workspace_roots_file).expanduser().resolve()
+            if workspace_roots_file is not None else None
+        )
+
+    @property
+    def workspace_roots(self) -> tuple[Path, ...]:
+        if self._workspace_roots_file is None:
+            return self._base_workspace_roots
+        from .capabilities.native_chat.project_context import load_dynamic_scan_roots
+        seen: set[Path] = set()
+        merged: list[Path] = []
+        for root in self._base_workspace_roots:
+            if root not in seen:
+                seen.add(root)
+                merged.append(root)
+        for _declared, canonical in load_dynamic_scan_roots(self._workspace_roots_file):
+            if canonical not in seen:
+                seen.add(canonical)
+                merged.append(canonical)
+        return tuple(merged)
+
+    @workspace_roots.setter
+    def workspace_roots(self, value: Sequence[Path]) -> None:
+        self._base_workspace_roots = tuple(
+            Path(root).expanduser().resolve() for root in value
         )
 
     def _turn_store(self) -> ChatSessionStore | None:
