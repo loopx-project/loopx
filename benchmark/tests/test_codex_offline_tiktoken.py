@@ -1025,7 +1025,6 @@ epoch_prefetch._resolve_bundled_tiktoken_cache_dir = _synced_resolve
 results = {{}}
 def run_o200k():
     tiktoken.registry.ENCODINGS.pop("o200k_base", None)
-    epoch_prefetch._BUNDLED_ENCODING_CACHE.clear()
     results["o200k"] = epoch_prefetch.count_verifiable_tokens("hello offline fold world", encoding_name="o200k_base")
 
 def run_cl100k():
