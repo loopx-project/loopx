@@ -77,6 +77,27 @@ test("held linked work calls for a scoped review without reopening the Todo", ()
   assert.ok(gaps("done", "blocked").length);
 });
 
+test("a linked Todo reclassified as a monitor keeps its identity without covering an unmet outcome", () => {
+  const first = {todo_id: "todo_tour", role: "agent", task_class: "advancement_task", status: "open", done: false,
+    archive_state: "active", text: "Prepare the tour"};
+  const second = {...first, todo_id: "todo_recovery"};
+  const base = authorityProjectionFixture(goal, [first, second]);
+  const declaration = refineGoalOutcome(base, goal, null, "author", patch({todo_ids: [first.todo_id, second.todo_id]}));
+  const project = (firstClass: string, secondStatus: string) => projectGoalOutcomes(
+    authorityProjectionFixture(goal, [{...first, task_class: firstClass}, {...second, status: secondStatus, done: secondStatus !== "open"}],
+      [], "native", {goal_outcomes: declaration}), goal, {})!;
+  assert.deepEqual(project("advancement_task", "done").acceptance_gaps, []);
+  assert.deepEqual(project("continuous_monitor", "open").acceptance_gaps, []);
+  const reclassified = project("continuous_monitor", "done");
+  const [gap] = reclassified.acceptance_gaps as JsonObject[];
+  assert.equal(gap?.kind, "goal_outcome_uncovered");
+  assert.deepEqual(gap.requirement_ids, ["opening"]);
+  const [outcome] = reclassified.outcomes as JsonObject[];
+  assert.deepEqual((outcome.work as JsonObject[]).find(row => row.todo_id === first.todo_id),
+    {todo_id: first.todo_id, status: "open", task_class: "continuous_monitor"});
+  assert.equal((project("continuous_monitor", "deferred").acceptance_gaps as JsonObject[]).length, 1);
+});
+
 test("refinement retains original intent, accumulates requirements and cannot invent success", () => {
   const original = fixture();
   assert.deepEqual(projectGoalAcceptance(original, goal), {});

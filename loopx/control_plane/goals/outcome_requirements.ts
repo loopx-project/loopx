@@ -120,6 +120,9 @@ function reviewItems(value: unknown, max = 32, storage?: "legacy" | "records"): 
   });
   unique(items.map(row => row.id), "review items"); return items;
 }
+function isAdvancementClass(taskClass: unknown): boolean {
+  return taskClass == null || taskClass === "advancement_task";
+}
 function reviewBasis(outcome: Outcome, work: ReadonlyMap<string, JsonObject>): string {
   return canonicalAuthoritySha256({objective: outcome.objective, requirements: outcome.requirements,
     work: outcome.todo_ids.map(key => ({todo_id: key, digest: work.has(key) ? goalAcceptanceTodoDigest(work.get(key)!) : null}))});
@@ -215,7 +218,7 @@ export function refineGoalOutcome(head: JsonObject, goalId: string, goalRef: Wir
   const links = list(patch.todo_ids === undefined ? [] : patch.todo_ids, "outcome work", 64).map(v => id(v, "Todo id")); unique(links, "outcome work");
   for (const key of links) {
     const todo = todos.get(key);
-    requireValue(todo && todo.role === "agent" && (todo.task_class == null || todo.task_class === "advancement_task"), "outcomes link existing Agent advancement Todos only");
+    requireValue(todo && todo.role === "agent" && isAdvancementClass(todo.task_class), "outcomes link existing Agent advancement Todos only");
     requireValue(actor === null || !todo.claimed_by || todo.claimed_by === actor, "an Agent cannot attach another Agent's claimed work");
   }
   const reqs = new Map((old?.requirements ?? []).map(row => [row.id, row]));
@@ -378,7 +381,12 @@ export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance
         completions: o.todo_ids.map(key => ({todo_id: key, ...Object.fromEntries(
           ["completion_turn_key", "completion_receipt_id", "completion_validation_sha256", "completion_result"]
             .filter(field => work.get(key)?.[field] !== undefined).map(field => [field, work.get(key)![field]]))}))}),
-      work: o.todo_ids.map(key => ({todo_id: key, status: work.get(key)?.status ?? "missing"}))}; }),
+      work: o.todo_ids.map(key => {
+        const todo = work.get(key);
+        // Keep the ordinary work shape and its revision-bound acknowledgement stable.
+        return {todo_id: key, status: todo?.status ?? "missing",
+          ...(todo && !isAdvancementClass(todo.task_class) ? {task_class: todo.task_class} : {})};
+      })}; }),
     execution_authority_granted: false, goal_completion_assessed: false}, acceptance);
 }
 
@@ -511,7 +519,7 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
   const criteriaForOutcome = (outcomeId: string): JsonObject[] =>
     acceptance.outcome_id === outcomeId || (acceptance.outcome_id === undefined && !goalScope)
       ? allCriteria : [];
-  const outcomes = (declaration.outcomes as (Outcome & {basis_digest?: string; review_basis_current: boolean; work: {todo_id: string; status: string}[]})[]).map(o => ({...o,
+  const outcomes = (declaration.outcomes as (Outcome & {basis_digest?: string; review_basis_current: boolean; work: {todo_id: string; status: string; task_class?: string}[]})[]).map(o => ({...o,
     requirements: o.requirements.map(r => {
       const criteria = criteriaForOutcome(o.id);
       const criterion = criteria.find(c => c.id === r.id && c.description === r.description);
@@ -532,7 +540,7 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
   }));
   const uncovered = current ? outcomes.flatMap(outcome => {
     const unmet = outcome.requirements.filter(r => !r.planning_satisfied).map(r => r.id);
-    const remaining = outcome.work.filter(w => w.status !== "done" && w.status !== "missing");
+    const remaining = outcome.work.filter(w => isAdvancementClass(w.task_class) && w.status !== "done" && w.status !== "missing");
     if (!unmet.length || remaining.some(w => w.status !== "blocked" && w.status !== "deferred")) return [];
     // A whole-outcome link does not establish that every unmet requirement
     // shares a Todo's wait. The existing revision-bound ACK records that review.
@@ -562,7 +570,7 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
   const gaps = uncovered.map(({outcome, unmet, waitingOnLinkedWork}) => ({kind: "goal_outcome_uncovered", source: "goal_acceptance_contract", agent_id: outcome.owner_agent_id,
       outcome_id: outcome.id, requirement_ids: unmet, frontier_revision: revisions.get(outcome.owner_agent_id)!,
       replan_trigger_summary: waitingOnLinkedWork
-        ? `All remaining work linked to outcome ${outcome.id} is blocked or deferred. Check which unmet requirements can proceed independently and record the scope of any necessary wait.`
+        ? `All remaining advancement work linked to outcome ${outcome.id} is blocked or deferred. Check which unmet requirements can proceed independently and record the scope of any necessary wait.`
         : `Outcome ${outcome.id} still has unmet requirements without active linked work.`,
       acceptance_summary: outcome.objective, vision_todo_ids: [],
       resolution_hint: "Read goal-acceptance inspect; preserve its original objective and cumulative requirements. " +
