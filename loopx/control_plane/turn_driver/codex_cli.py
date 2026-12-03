@@ -911,7 +911,7 @@ def _codex_command(
     project: Path,
     schema_path: Path | None,
     output_path: Path | None,
-    sandbox: str,
+    sandbox: str | None,
     model: str | None,
     reasoning_effort: str | None,
     session_id: str | None,
@@ -919,8 +919,13 @@ def _codex_command(
     mcp_turn_environment: Mapping[str, str],
     write_directory: Path | None = None,
     captured_decision: Mapping[str, Any] | None = None,
+    config_arguments: list[str] | None = None,
 ) -> list[str]:
-    if write_directory is not None:
+    if sandbox is None:
+        if not config_arguments or write_directory is not None or mcp_server is not None:
+            raise ValueError("Codex CLI requires an isolated native permissions profile")
+        sandbox_arguments = config_arguments
+    elif write_directory is not None:
         # Entry names can merge with ambient config. Use this invocation's own
         # profile and bind sessions to the stable directory separately.
         profile = f"loopx_{os.urandom(16).hex()}"
