@@ -163,6 +163,22 @@ class IngressStoreHostProtocol(Protocol):
     @property
     def _terminal_turn_discovery(self) -> FileChatDiscovery: ...
 
+    @property
+    def _strict_terminal_turn_discovery(self) -> FileChatDiscovery: ...
+
+    def _read_verified_client_hint(
+        self,
+        session_id: str,
+        client_turn_id: str,
+    ) -> dict[str, object] | None: ...
+
+    def _remember_client_turn_hint(
+        self,
+        session_id: str,
+        client_turn_id: str,
+        path: Path,
+    ) -> None: ...
+
     def _session_dir(self, session_id: str) -> Path: ...
 
     def _session_path(self, session_id: str) -> Path: ...

@@ -236,9 +236,12 @@ def test_cli_host_collects_native_items_before_returning_parent_result(tmp_path:
     assert activity["operations"][0]["result"] == "completed"
 
 
-def _real_cli_calls(tmp_path, monkeypatch, batches, *, host_attempts=None):
+def _real_cli_calls(
+    tmp_path, monkeypatch, batches, *, host_attempts=None, reported_resume_thread_id="parent-1",
+):
     import sys
     from loopx.control_plane.turn_driver import codex_cli
+    from loopx.control_plane.turn_driver.executor import BuiltInHostError
     from tests.test_loopx_turn_codex_cli import _request
 
     script = tmp_path / "host.py"
@@ -246,7 +249,7 @@ def _real_cli_calls(tmp_path, monkeypatch, batches, *, host_attempts=None):
 import json, sys
 from pathlib import Path
 sys.stdin.read()
-print(json.dumps({"type": "thread.started", "thread_id": "parent-1"}), flush=True)
+print(json.dumps({"type": "thread.started", "thread_id": sys.argv[3]}), flush=True)
 for item in json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")):
     print(json.dumps({"type": "item.completed", "item": item}), flush=True)
 Path(sys.argv[2]).write_text(json.dumps({"parent_work": "preserved"}), encoding="utf-8")
@@ -256,7 +259,8 @@ Path(sys.argv[2]).write_text(json.dumps({"parent_work": "preserved"}), encoding=
 
     def command(**kwargs):
         sessions.append(kwargs["session_id"])
-        return [sys.executable, str(script), str(event_file), str(kwargs["output_path"])]
+        thread_id = reported_resume_thread_id if kwargs["session_id"] else "parent-1"
+        return [sys.executable, str(script), str(event_file), str(kwargs["output_path"]), thread_id]
 
     # Replace only executable selection; run the real process, stream parser,
     # session store, receipt admission and durable readback.
@@ -269,11 +273,36 @@ Path(sys.argv[2]).write_text(json.dumps({"parent_work": "preserved"}), encoding=
             "contributions": [{"capability_id": "multi_subagent", "facts": {"max_children": 3}}]})
         request["turn_envelope"]["action"]["selected_todo"]["todo_id"] = "todo_native_1"
         event_file.write_text(json.dumps(items), encoding="utf-8")
-        assert codex_cli.run_codex_cli_host(request, runtime_root=tmp_path, project=tmp_path,
-            codex_bin=sys.executable) == {"parent_work": "preserved"}
+        if attempt > 1 and reported_resume_thread_id != "parent-1":
+            with pytest.raises(BuiltInHostError, match="codex_cli_resume_session_identity_changed"):
+                codex_cli.run_codex_cli_host(request, runtime_root=tmp_path, project=tmp_path,
+                    codex_bin=sys.executable)
+        else:
+            assert codex_cli.run_codex_cli_host(request, runtime_root=tmp_path, project=tmp_path,
+                codex_bin=sys.executable) == {"parent_work": "preserved"}
     assert sessions == [None] + ["parent-1"] * (len(batches) - 1)
     return load_native_child_activity(tmp_path, goal_id=GOAL, agent_id=AGENT,
         turn_instance_id=TURN, configured_limit=3)
+
+
+def test_real_cli_rejected_resume_thread_cannot_publish_children(tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver import codex_input_trace
+
+    _admit(tmp_path)
+    trace_sessions = []
+    monkeypatch.setenv("CODEX_ROLLOUT_TRACE_ROOT", str(tmp_path / "traces"))
+    monkeypatch.setattr(codex_input_trace, "record_codex_input_source",
+                        lambda _root, **fields: trace_sessions.append(fields["session_id"]))
+    spawn, _ = _turn()["items"]
+    activity = _real_cli_calls(
+        tmp_path, monkeypatch, [[], [{**spawn, "senderThreadId": "other-parent"}]],
+        reported_resume_thread_id="other-parent",
+    )
+
+    assert activity["launched_count"] == 0
+    assert not any(event["event_kind"] == "native_child_decision"
+                   for event in load_rollout_events(rollout_event_log_path(tmp_path, GOAL)))
+    assert trace_sessions == ["parent-1"]
 
 
 def test_real_cli_resume_wait_only_completes_original_spawn(tmp_path, monkeypatch):

@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 from ...chat_agent import (
     CodexChatAgentError, CodexChatAgentSession, CodexChatTimeoutError,
     _event_thread_id, _event_turn_id, _retry_error_details, _routing_discovery_timeout, _terminal_turn_error,
+    materialize_codex_thread,
 )
 from ...chat.codex_goal import CodexGoalDriver
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
@@ -481,8 +482,7 @@ def _history_batches(items: list[JsonDict]) -> list[list[JsonDict]]:
 def _restore_native_history(session: CodexChatAgentSession, history_items: list[JsonDict], *,
                             hard_timeout_sec: float | None, history_check: Callable[[], None] | None,
                             always_check_history: bool) -> None:
-    # Naming materializes the empty native thread before Core stores its binding.
-    session._request("thread/name/set", {"threadId": session.thread_id, "name": "LoopX Chat"})
+    materialize_codex_thread(session, name="LoopX Chat")
     batches = _history_batches(history_items)
     restore_deadline = time.monotonic() + hard_timeout_sec if hard_timeout_sec is not None else None
 

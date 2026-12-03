@@ -54,7 +54,10 @@ const foldInputs = {
   ...scope, enabled: true, anchor, now_step_index: 8, now_surface_seq: 8,
   baseline_tokens: 1024, replacement_tokens: 100, tokenizer: {name: "tiktoken", encoding: "o200k_base"},
 };
-const withoutCompletion = buildSemanticUnitFoldSwap({...foldInputs, completion_receipt: null});
+const counterexample = close.action === "KeepRaw" ? close.counterexample_ref : undefined;
+const withoutCompletion = buildSemanticUnitFoldSwap({
+  ...foldInputs, completion_receipt: null, failure_facts: counterexample ? [counterexample] : [],
+});
 assert.equal(withoutCompletion.operator, "KeepRaw");
 const completion = {
   todo_id: identity.todo_id, completion_receipt_id: "fixture-completion", exit_code: 0, sha256: verdictDigest,
@@ -64,5 +67,5 @@ const fold = close.action === "FoldToReceipt"
   ? buildSemanticUnitFoldSwap({...foldInputs, completion_receipt: completion})
   : withoutCompletion;
 console.log(JSON.stringify({
-  fold, counterexample: close.action === "KeepRaw" ? close.counterexample_ref : null,
+  fold, counterexample: counterexample ?? null,
 }));

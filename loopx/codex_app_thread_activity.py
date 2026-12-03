@@ -98,8 +98,8 @@ def _state_db(home: Path) -> Path | None:
     return max(versions)[1] if versions else None
 
 
-def _query_threads(uri: str, thread_ids: list[str]) -> dict[str, tuple[Any, Any]]:
-    connection = sqlite3.connect(uri, uri=True)
+def _query_threads(uri: str, thread_ids: list[str], *, timeout: float = 5.0) -> dict[str, tuple[Any, Any]]:
+    connection = sqlite3.connect(uri, uri=True, timeout=timeout)
     try:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(threads)")}
         if not _REQUIRED_THREAD_COLUMNS <= columns:
@@ -114,17 +114,17 @@ def _query_threads(uri: str, thread_ids: list[str]) -> dict[str, tuple[Any, Any]
     return {str(row[0]): (row[1], row[2]) for row in rows}
 
 
-def _thread_rows(db: Path, thread_ids: list[str]) -> dict[str, tuple[Any, Any]]:
+def _thread_rows(db: Path, thread_ids: list[str], *, timeout: float = 5.0) -> dict[str, tuple[Any, Any]]:
     # Configured homes may be relative; SQLite file URIs require an absolute path.
     uri = db.absolute().as_uri()
     try:
-        return _query_threads(f"{uri}?mode=ro", thread_ids)
+        return _query_threads(f"{uri}?mode=ro", thread_ids, timeout=timeout)
     except sqlite3.OperationalError:
         # A WAL store whose -shm is absent cannot be read with mode=ro.
         # Without a -wal file the main file is the whole store.
         if Path(f"{db}-wal").exists():
             raise
-        return _query_threads(f"{uri}?immutable=1", thread_ids)
+        return _query_threads(f"{uri}?immutable=1", thread_ids, timeout=timeout)
 
 
 def current_codex_execution_identity(
@@ -707,7 +707,7 @@ def _prompt_digest_of(text: str) -> str:
 
 
 def _thread_rollouts(
-    thread_ids: Iterable[str], homes: list[Path] | None
+    thread_ids: Iterable[str], homes: list[Path] | None, *, timeout: float = 5.0,
 ) -> dict[str, Path]:
     """Map each thread this local store records to its rollout file."""
 
@@ -720,7 +720,7 @@ def _thread_rollouts(
             db = _state_db(home)
             if db is None:
                 continue
-            rows = _thread_rows(db, remaining)
+            rows = _thread_rows(db, remaining, timeout=timeout)
         except _UnrecognizedStore:
             continue
         except (OSError, sqlite3.Error):
@@ -739,6 +739,12 @@ def _thread_rollouts(
             paths[thread_id] = path
             remaining = [item for item in remaining if item != thread_id]
     return paths
+
+
+def indexed_active_codex_rollout(home: Path, thread_id: str) -> Path | None:
+    """Read one active native thread's rollout in the selected host store."""
+    path = _thread_rollouts([thread_id], [home], timeout=0.1).get(thread_id)
+    return path if path is not None and path.is_relative_to(home / "sessions") else None
 
 
 def codex_delivery_evidence(

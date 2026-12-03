@@ -48,6 +48,7 @@ _REGISTRY_OPTIONAL_COMMANDS = frozenset(
 		"sync-global",
 		"uninstall-project",
 		"version",
+		"lark-bridge",
 		"workbench",
 		"host-mode-plan",
 		"migrate-local-state",
@@ -1060,7 +1061,7 @@ def dispatch_common_command(
 
 
 def _dispatch_selected(args: argparse.Namespace, raw_argv: list[str]) -> int:
-	if args.command not in _WORKSPACE_COMMANDS and args.command != "workbench":
+	if args.command not in _WORKSPACE_COMMANDS and args.command not in {"version", "workbench"}:
 		from .control_plane.effect_runtime import effect_runtime_request_scope
 
 		with effect_runtime_request_scope():

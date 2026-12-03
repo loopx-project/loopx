@@ -1,7 +1,7 @@
 """Queued Chat turn discovery, admission, mutation, steering, and recovery helpers."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from datetime import datetime, timedelta, timezone
 import json
@@ -24,105 +24,6 @@ from .ingress_common import (
     read_chat_json,
     validate_recoverable_attachments,
 )
-
-
-def turn_discovery_rows(
-    host: IngressStoreHostProtocol,
-    session_id: str,
-    turns_dir: Path,
-    read: Callable[[Path], dict[str, object]],
-) -> Iterator[tuple[Path, dict[str, object], dict[str, object] | None]]:
-    """Iterate cached terminal observations or freshly parsed Chat Turn rows."""
-    from ..chat_store import TERMINAL_TURN_STATES
-    from ..control_plane.collaboration.source_chat_observation import CHAT_TURN_SCHEMA_VERSION
-
-    def terminal(path: Path, payload: Mapping[str, object]) -> dict[str, object] | None:
-        status = payload.get("status")
-        client_id = payload.get("client_turn_id")
-        if (
-            payload.get("schema_version") == CHAT_TURN_SCHEMA_VERSION
-            and payload.get("session_id") == session_id
-            and payload.get("turn_id") == path.stem
-            and isinstance(status, str)
-            and status in TERMINAL_TURN_STATES
-            and (client_id is None or isinstance(client_id, str))
-        ):
-            return {
-                "schema_version": CHAT_TURN_SCHEMA_VERSION,
-                "session_id": session_id,
-                "turn_id": path.stem,
-                "status": status,
-                "client_turn_id": client_id,
-            }
-        return None
-
-    failed = getattr(host, "_last_read_error_paths", None)
-    if isinstance(failed, dict):
-        failed.pop(session_id, None)
-    paths = (path for path in turns_dir.glob("*.json") if not path.name.endswith(".events.json"))
-    fresh: dict[Path, dict[str, object]] = {}
-
-    def read_current(path: Path) -> dict[str, object]:
-        try:
-            payload = read(path)
-        except Exception:
-            failed_map = getattr(host, "_last_read_error_paths", None)
-            if not isinstance(failed_map, dict):
-                failed_map = {}
-                setattr(host, "_last_read_error_paths", failed_map)
-            failed_map[session_id] = path
-            raise
-        fresh[path] = payload
-        return payload
-
-    for path, observation in host._terminal_turn_discovery.rows(
-        turns_dir,
-        paths,
-        read=read_current,
-        project=terminal,
-    ):
-        # Retain only the current iteration's complete read, never a body
-        # in the discovery cache or a second read on the cold path.
-        yield path, observation, fresh.pop(path, None)
-
-
-def matched_discovered_turn(
-    session_id: str,
-    client_id: str,
-    path: Path,
-    fresh: dict[str, object] | None,
-) -> dict[str, object]:
-    """Validate and return the complete Turn record matched during discovery."""
-    from ..control_plane.collaboration.source_chat_observation import CHAT_TURN_SCHEMA_VERSION
-
-    payload = fresh if fresh is not None else read_chat_json(path)
-    if (
-        payload.get("schema_version") != CHAT_TURN_SCHEMA_VERSION
-        or payload.get("session_id") != session_id
-        or payload.get("turn_id") != path.stem
-        or payload.get("client_turn_id") != client_id
-    ):
-        raise ValueError("Matched Chat Turn is unavailable; retry the same client_turn_id.")
-    return payload
-
-
-def turn_for_client(
-    host: IngressStoreHostProtocol,
-    session_id: str,
-    client_turn_id: str,
-) -> dict[str, object] | None:
-    """Return the persisted Turn owned by ``client_turn_id`` in ``session_id`` if any."""
-    turns_dir = host._session_dir(session_id) / "turns"
-    if not turns_dir.is_dir():
-        return None
-    for path, observation, fresh in host._turn_discovery_rows(session_id, turns_dir, read_chat_json):
-        if observation.get("client_turn_id") != client_turn_id:
-            continue
-        # Replay validation needs the complete current record, including
-        # the original request body and the latest persisted result.
-        return host._matched_discovered_turn(session_id, client_turn_id, path, fresh)
-    return None
-
 
 def queued_turns(
     host: IngressStoreHostProtocol,
@@ -545,9 +446,9 @@ def create_queued_turn(
     source revalidation and Stop remain independent bounds.
     """
     from ..chat import require_matching_replay
-    from ..chat_store import _atomic_write_json, utc_now
+    from ..chat_store import CHAT_TURN_SCHEMA_VERSION, _atomic_write_json, _read_json, utc_now
+    from ..control_plane.chat_turn_acceptance import queued_chat_turn_ids
     from ..control_plane.collaboration.source_chat_observation import (
-        CHAT_TURN_SCHEMA_VERSION,
         _opaque_id,
     )
 
@@ -563,7 +464,35 @@ def create_queued_turn(
             agent_id="loopx-chat",
             operation="create_chat_queued_turn",
         ):
-            existing = host.turn_for_client(session_id, client_id)
+            existing = host._read_verified_client_hint(session_id, client_id)
+            queued_candidates: list[dict[str, object]] = []
+            if existing is None:
+                turns_dir = host._session_dir(session_id) / "turns"
+                if turns_dir.is_dir():
+                    for path, observation, fresh_row in host._turn_discovery_rows(
+                        session_id,
+                        turns_dir,
+                        _read_json,
+                    ):
+                        if observation.get("client_turn_id") == client_id:
+                            existing = host._matched_discovered_turn(
+                                session_id,
+                                client_id,
+                                path,
+                                fresh_row,
+                            )
+                            host._remember_client_turn_hint(session_id, client_id, path)
+                            break
+                        if (
+                            observation.get("schema_version") == CHAT_TURN_SCHEMA_VERSION
+                            and observation.get("status") == "queued"
+                        ):
+                            body = fresh_row if fresh_row is not None else _read_json(path)
+                            if (
+                                body.get("schema_version") == CHAT_TURN_SCHEMA_VERSION
+                                and body.get("status") == "queued"
+                            ):
+                                queued_candidates.append(body)
             if existing is not None:
                 require_matching_replay(
                     {**existing, "message": existing.get("_queue_original_message", existing.get("message"))},
@@ -590,8 +519,27 @@ def create_queued_turn(
             if session is None or session.get("status") == "closed":
                 raise KeyError("chat session was not found")
             now = datetime.now(timezone.utc)
-            queued = host.queued_turns(session_id, include_reserved=True, capacity_at=now.isoformat())
-            if len(queued) >= max_pending:
+            active_turn_id = str(session.get("active_turn_id") or "")
+            filtered_candidates = [
+                row
+                for row in queued_candidates
+                if str(row.get("turn_id") or "") != active_turn_id
+            ]
+            if filtered_candidates:
+                selected = set(
+                    queued_chat_turn_ids(
+                        filtered_candidates,
+                        active_turn_id,
+                        include_reserved=True,
+                        capacity_at=now.isoformat(),
+                    )
+                )
+                queued_count = sum(
+                    1 for row in filtered_candidates if row["turn_id"] in selected
+                )
+            else:
+                queued_count = 0
+            if queued_count >= max_pending:
                 raise RuntimeError("session_queue_full")
             turn_id = uuid.uuid4().hex
             now_text = now.isoformat().replace("+00:00", "Z")
@@ -619,6 +567,7 @@ def create_queued_turn(
             path = host._turn_path(session_id, turn_id)
             _atomic_write_json(path, payload)
             os.chmod(path, 0o600)
+            host._remember_client_turn_hint(session_id, client_id, path)
             session.update(
                 {
                     "last_activity_at": now_text,

@@ -3,12 +3,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
-from functools import cached_property
 import json as json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..capabilities.native_chat.file_discovery import FileChatDiscovery
 from ..file_lock import exclusive_file_lock
 from .ingress_admission import (
     chat_runtime_activation_state as _chat_runtime_activation_state,
@@ -16,17 +14,20 @@ from .ingress_admission import (
     resolve_external_admission_source as _resolve_external_admission_source,
 )
 from .ingress_common import ConversationBindingsProtocol, as_int
+from .ingress_discovery import (
+    TurnDiscoveryCacheMixin,
+    matched_discovered_turn as _matched_discovered_turn,
+    turn_discovery_rows as _turn_discovery_rows,
+    turn_for_client as _turn_for_client,
+)
 from .ingress_queue import (
     complete_recovered_terminalization as _complete_recovered_terminalization,
     create_queued_turn as _create_queued_turn,
     fail_unrecoverable_queued_turn as _fail_unrecoverable_queued_turn,
-    matched_discovered_turn as _matched_discovered_turn,
     mutate_queued_input as _mutate_queued_input,
     queue_steering_lock as _queue_steering_lock,
     queued_turns as _queued_turns,
     recover_queued_turn_input as _recover_queued_turn_input,
-    turn_discovery_rows as _turn_discovery_rows,
-    turn_for_client as _turn_for_client,
     write_queue_steering as _write_queue_steering,
 )
 from .ingress_receipts import (
@@ -106,7 +107,7 @@ def chat_runtime_activation_state(
     )
 
 
-class ChatIngressStore:
+class ChatIngressStore(TurnDiscoveryCacheMixin):
     """Mixin owning durable queued inputs and idempotent ingress receipts on ``ChatSessionStore``."""
 
     if TYPE_CHECKING:
@@ -165,12 +166,6 @@ class ChatIngressStore:
         ) -> bool: ...
 
         def flush_events(self, session_id: str, turn_id: str) -> int: ...
-
-    @cached_property
-    def _terminal_turn_discovery(self) -> FileChatDiscovery:
-        # Queue discovery and client lookup share this hint. Concurrent first use
-        # may build two empty observers.
-        return FileChatDiscovery()
 
     def _turn_discovery_rows(
         self,

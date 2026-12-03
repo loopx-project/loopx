@@ -294,6 +294,8 @@ export interface StartOptions {
   cwd: string;
   /** Agent-side session id to resume, if the thread already has one. */
   resumeId?: string;
+  /** Title to persist with a new native Goal conversation before publishing its id. */
+  newSessionTitle?: string;
   /** A lazily created native conversation announced its id during a real prompt. */
   onSessionId?: (id: string) => void;
   /** Permission level for this session. Adapters without permission modes ignore it. */

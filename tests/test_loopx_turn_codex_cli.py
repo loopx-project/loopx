@@ -151,6 +151,8 @@ print(json.dumps({
     "raw_trajectory": "must-not-persist",
     "private_material": "must-not-persist"
 }), flush=True)
+for event in json.loads(os.environ.get("FAKE_CODEX_TURN_EVENTS", "[]")):
+    print(json.dumps(event), flush=True)
 if os.environ.get("FAKE_CODEX_FAIL") == "1":
     failure_event = os.environ.get("FAKE_CODEX_FAILURE_EVENT")
     failure_stderr = os.environ.get("FAKE_CODEX_FAILURE_STDERR")
@@ -1757,10 +1759,8 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
     from contextlib import contextmanager
 
     from loopx.cli import main as cli_main
-    from loopx.control_plane.turn_driver import codex_cli, codex_input_trace
-    from loopx.control_plane.turn_driver.decision_capture import (
-        StagedTurnDecisionCapture, write_decision_capture,
-    )
+    from loopx.control_plane.turn_driver import codex_cli, codex_input_trace, executor
+    from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
     from loopx.control_plane.turn_driver.journal_store import turn_journal_path
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_driver import _write_live_fixture
@@ -1781,11 +1781,10 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
     staged_marker = "staged content from the removed capture"
     capture = tmp_path / "prefetch-source.json"
     digest = write_decision_capture(capture, {"summary": staged_marker, "history": raw_history})
-    original_publish = StagedTurnDecisionCapture.publish_for_host
+    build_request = executor._build_staged_dispatch_request
 
-    def publish(self, request):
-        plan, bound = original_publish(self, request)
-        return plan, {**bound, "exploratory_context": raw_history}
+    def request_with_raw_context(plan):
+        return {**build_request(plan), "exploratory_context": raw_history}
 
     original_transport = codex_cli.run_host_process
 
@@ -1798,7 +1797,7 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
 
         return original_transport(*args, launch_guard=remove_before_delivery, **kwargs)
 
-    monkeypatch.setattr(StagedTurnDecisionCapture, "publish_for_host", publish)
+    monkeypatch.setattr(executor, "_build_staged_dispatch_request", request_with_raw_context)
     monkeypatch.setattr(codex_cli, "run_host_process", remove_source_at_launch)
     prefetch = {
         "enabled": True, "initiator": "turn_driver", "context_epoch": "fixture-native-launch",

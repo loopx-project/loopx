@@ -45,6 +45,7 @@ _INGRESS_MODULES = (
     "loopx/chat/ingress.py",
     "loopx/chat/ingress_common.py",
     "loopx/chat/ingress_admission.py",
+    "loopx/chat/ingress_discovery.py",
     "loopx/chat/ingress_queue.py",
     "loopx/chat/ingress_receipts.py",
 )
