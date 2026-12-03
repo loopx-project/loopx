@@ -85,6 +85,83 @@ class ImpactTests(unittest.TestCase):
         self.assertEqual(candidate([Change("M", "docs/a.md")], pull_request=False)[0], "full")
         self.assertEqual(candidate([Change("M", "loopx/cli.py")], pull_request=False)[0], "full")
 
+    def test_classify_actual_pr_merge_with_a_stale_event_base(self):
+        script = str(Path(__file__).with_name("review_gate.py"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=root, check=True,
+                                      capture_output=True, text=True).stdout.strip()
+
+            def commit_file(path, content):
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+                git("add", path)
+                git("commit", "-qm", path)
+
+            def classify(base, head, *extra):
+                return subprocess.run(
+                    [sys.executable, script, "classify", "--base", base, "--head", head,
+                     "--plan", str(root / "plan.json"), *extra],
+                    cwd=root, capture_output=True, text=True,
+                )
+
+            git("init", "-qb", "target")
+            git("config", "user.name", "CI Fixture")
+            git("config", "user.email", "ci@example.invalid")
+            git("config", "core.hooksPath", str(root / "no-hooks"))
+            for path in POLICY_PATHS:
+                commit_file(path, "jobs:\n  test-shard:\n    strategy:\n      matrix:\n        shard: [1, 2]\n"
+                            if path.endswith(".yml") else "published policy")
+            event_base = git("rev-parse", "HEAD")
+            commit_file(POLICY_PATHS[0], "newly published policy")
+            tested_base = git("rev-parse", "HEAD")
+            git("switch", "-qc", "topic")
+            commit_file("loopx/cli.py", "# backend change")
+            commit_file("apps/presentation/dashboard/src/App.tsx", "// client change")
+            source = git("rev-parse", "HEAD")
+            git("switch", "-q", "target")
+            git("merge", "--no-ff", "--no-edit", source)
+            tested = git("rev-parse", "HEAD")
+
+            old_scope = classify(event_base, source)
+            self.assertEqual(old_scope.returncode, 0, old_scope.stderr)
+            self.assertIn("change_kind=full", old_scope.stdout)
+            actual = classify(event_base, source, "--tested-merge", tested)
+            self.assertEqual(actual.returncode, 0, actual.stderr)
+            packet = json.loads((root / "plan.json").read_text())
+            self.assertEqual(packet["change_kind"], "mixed")
+            self.assertEqual(packet["merge_base_sha"], tested_base)
+            self.assertEqual(packet["head_sha"], source)
+            self.assertEqual(packet["checkout_sha"], tested)
+            self.assertEqual({item["path"] for item in packet["changes"]},
+                             {"loopx/cli.py", "apps/presentation/dashboard/src/App.tsx"})
+            self.assertTrue(packet["backend_tests"])
+            self.assertTrue(packet["frontend_tests"])
+            self.assertFalse(packet["python_tests"])
+
+            for base, head, checkout, message in (
+                (event_base, source, source, "must be the current checkout"),
+                (event_base, tested_base, tested, "exact source head"),
+                (source, source, tested, "does not descend from the event base"),
+            ):
+                with self.subTest(message=message):
+                    rejected = classify(base, head, "--tested-merge", checkout)
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn(message, rejected.stderr)
+
+            git("switch", "-q", "topic")
+            commit_file(POLICY_PATHS[0], "topic changes the CI policy")
+            source_with_policy = git("rev-parse", "HEAD")
+            git("switch", "-q", "--detach", tested_base)
+            git("merge", "--no-ff", "--no-edit", source_with_policy)
+            actual_policy = classify(event_base, source_with_policy, "--tested-merge", git("rev-parse", "HEAD"))
+            self.assertEqual(actual_policy.returncode, 0, actual_policy.stderr)
+            self.assertIn("change_kind=full", actual_policy.stdout)
+            self.assertIn("python_tests=true", actual_policy.stdout)
+
     def test_real_git_policy_force_full_and_type_boundaries(self):
         script = str(Path(__file__).with_name("review_gate.py"))
         with tempfile.TemporaryDirectory() as directory:
