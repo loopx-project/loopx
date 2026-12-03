@@ -731,6 +731,18 @@ with tempfile.TemporaryDirectory() as td:
     assert.equal(regenFromStale.status, 'preview_ready');
     assert.equal(regenFromStale.regeneratedFrom, ready.ids.stale_live);
 
+    const waitForCardAttr = async (attr: string, expected: string) => {
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        await act(async () => {
+          await tick();
+          await new Promise((r) => setTimeout(r, 15));
+        });
+        const card = renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' });
+        if (card.props[attr] === expected) return;
+      }
+    };
+
     // 2c. Live 409 stale transition via CoreActionProposalCard -> switches to stale without Cancel, then Regenerate succeeds!
     const willStale = await getCoreAction('tok', ready.ids.will_stale!);
     await act(async () => {
@@ -740,9 +752,8 @@ with tempfile.TemporaryDirectory() as td:
     await act(async () => {
       renderer!.root.findByProps({ 'data-action': 'apply' }).props.onClick();
       await tick();
-      await tick();
-      await new Promise((r) => setTimeout(r, 30));
     });
+    await waitForCardAttr('data-stale', 'true');
     assert.equal(renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' }).props['data-stale'], 'true');
     assert.equal(renderer!.root.findAllByProps({ 'data-action': 'cancel' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ 'data-action': 'regenerate' }).length, 1);
@@ -765,9 +776,8 @@ with tempfile.TemporaryDirectory() as td:
     await act(async () => {
       renderer!.root.findByProps({ 'data-action': 'apply' }).props.onClick();
       await tick();
-      await tick();
-      await new Promise((r) => setTimeout(r, 30));
     });
+    await waitForCardAttr('data-gated', 'true');
     const gatedCard = renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' });
     assert.equal(gatedCard.props['data-gated'], 'true');
     assert.equal(gatedCard.props['data-status'], 'gated');
