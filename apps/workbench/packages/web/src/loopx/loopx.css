@@ -212,3 +212,15 @@
 .original-messages li { border-block-end: 1px solid var(--border); padding-block: 8px; }
 .original-messages strong { font-size: 12px; color: var(--muted); }
 .original-messages p { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.original-composer { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; margin-top: .75rem; }
+.original-composer textarea, .original-task select {
+  box-sizing: border-box; max-width: 100%; min-width: 0; font: inherit; color: var(--text);
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px;
+}
+.original-composer textarea { flex: 1 1 12rem; resize: vertical; }
+.original-task { margin-top: .5rem; }
+.original-task summary { cursor: pointer; }
+.original-task select { display: block; width: 100%; margin: .5rem 0; }
+.original-task p { overflow-wrap: anywhere; }
+.original-composer .goal-failure { flex-basis: 100%; }

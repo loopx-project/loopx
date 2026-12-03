@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { originalConversations, originalHistory } from '../src/loopx/original-conversations.js';
+import { originalConversations, originalHistory, originalTaskTurn } from '../src/loopx/original-conversations.js';
 import { parseLoopxStatus } from '../src/loopx/status.js';
 
 const session = { session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', agent_id: 'codex',
@@ -42,4 +42,36 @@ test('reject an old unscoped directory and a snapshot returned for the other sib
   t.mock.method(globalThis, 'fetch', async () => Response.json(replies.shift()));
   await assert.rejects(originalConversations('goal', 'writer', undefined, signal));
   await assert.rejects(originalHistory(target, undefined, signal));
+});
+
+const attempt = { todo: 'verify', operation: 'first-request' };
+const accepted = { session_id: 'second', turn_id: 'native', client_turn_id: 'managed.first-request', status: 'running',
+  origin: 'native_loopx', loopx_execution: true, loopx_request: { operation: 'native_turn', todo_id: 'verify',
+    actor: { session_id: 'second', goal_id: 'goal', agent_id: 'writer', goal_instance_id: 'lifetime' } } };
+const preview = { ok: true, available: true, session_id: 'second', registered_agents: ['writer'], managed_agent_id: 'writer' };
+
+test('an accepted task is read back by operation without a second submission', async t => {
+  const replies = [directory, snapshot, { ...preview, turn: accepted }];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    assert.equal(init.method ?? 'GET', 'GET');
+    return Response.json(replies.shift());
+  });
+  assert.deepEqual(await originalTaskTurn(target, undefined, signal, attempt, true),
+    { turnId: 'native', status: 'running', validated: false });
+  assert.equal(replies.length, 0);
+});
+
+test('a sibling task receipt cannot be displayed as the selected task', async t => {
+  const replies = [directory, snapshot, { ...preview, turn: null },
+    { ok: true, created: true, session_id: 'second', turn: { ...accepted, loopx_request: { ...accepted.loopx_request,
+      actor: { ...accepted.loopx_request.actor, session_id: 'first' } } } }];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'POST') {
+      assert.equal(url, '/api/loopx/api/chat/sessions/second/native-turn');
+      assert.deepEqual(JSON.parse(String(init.body)), { agent_id: 'writer', todo_id: 'verify', operation_id: 'first-request' });
+    }
+    return Response.json(replies.shift());
+  });
+  await assert.rejects(originalTaskTurn(target, undefined, signal, attempt, true), /identity mismatch/);
+  assert.equal(replies.length, 0);
 });

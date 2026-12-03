@@ -52,3 +52,39 @@ export async function originalHistory(target: OriginalConversation, token: strin
     || snapshot.session.session_id !== target.sessionId || !Array.isArray(snapshot.messages)) throw new Error('Unverified conversation history');
   return parseManagerHistory(snapshot.messages);
 }
+
+export interface OriginalTaskAttempt { todo: string; operation: string }
+
+export async function originalTaskTurn(target: OriginalConversation, token: string | undefined, signal: AbortSignal,
+  attempt: OriginalTaskAttempt, submit = false) {
+  await originalHistory(target, token, signal);
+  const path = base + '/' + encodeURIComponent(target.sessionId) + '/native-turn';
+  const query = new URLSearchParams({ agent_id: target.agentId, operation_id: attempt.operation });
+  const before = await get(path + '?' + query, token, signal);
+  if (before.session_id !== target.sessionId || before.managed_agent_id !== target.agentId ||
+    !Array.isArray(before.registered_agents) || !before.registered_agents.includes(target.agentId)) throw new Error('Unverified native session');
+  let turn = before.turn;
+  if (turn === null && submit) {
+    if (before.available !== true) throw new Error('Managed turn unavailable');
+    const res = await fetch(path, { method: 'POST', signal, headers: { Authorization: 'Bearer ' + (token ?? ''), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agent_id: target.agentId, todo_id: attempt.todo, operation_id: attempt.operation }) });
+    if (!res.ok) throw new Error('Managed turn declined');
+    const ack: unknown = await res.json();
+    if (!object(ack) || ack.ok !== true || ack.session_id !== target.sessionId || typeof ack.created !== 'boolean') throw new Error('Invalid managed acknowledgement');
+    turn = ack.turn;
+  }
+  if (turn === null) return null;
+  if (!object(turn) || turn.session_id !== target.sessionId || turn.origin !== 'native_loopx' || turn.loopx_execution !== true
+    || turn.client_turn_id !== 'managed.' + attempt.operation || typeof turn.turn_id !== 'string' || !turn.turn_id
+    || typeof turn.status !== 'string' || !object(turn.loopx_request)) throw new Error('Invalid managed turn');
+  const {actor, operation, todo_id} = turn.loopx_request;
+  if (!object(actor) || actor.goal_id !== target.goalId || actor.session_id !== target.sessionId || actor.agent_id !== target.agentId
+    || actor.goal_instance_id !== target.instance || operation !== 'native_turn' || todo_id !== attempt.todo) throw new Error('Managed identity mismatch');
+  const native = object(turn.response) && turn.response.native_loopx;
+  const validation = object(native) && object(native.validation) && native.validation;
+  const lineage = object(native) && object(native.receipt) && native.receipt.lineage;
+  const validated = turn.status === 'completed' && object(native) && native.status === 'committed'
+    && object(lineage) && lineage.goal_id === target.goalId && lineage.agent_id === target.agentId && lineage.todo_id === attempt.todo
+    && validation && validation.status === 'passed' && validation.ok === true;
+  return { turnId: turn.turn_id, status: turn.status, validated: Boolean(validated) };
+}
