@@ -254,10 +254,10 @@ def _environment(python, overrides=None):
     return env
 
 
-def _run(python, arguments, cwd, *, environment=None, expected=0):
+def _run(python, arguments, cwd, *, environment=None, expected=0, stdin=None):
     result = subprocess.run(_command(python, arguments), cwd=cwd,
         env=_environment(python, environment),
-        capture_output=True, text=True, timeout=90)
+        input=stdin, capture_output=True, text=True, timeout=90)
     assert result.returncode == expected, (result.stdout, result.stderr)
     return result
 
@@ -394,6 +394,78 @@ print(json.dumps({'package':str(Path(loopx.__file__).resolve())}))
     reader_help = _run(core_python, ["explore", "turn-context", "--help"], tmp_path)
     assert "--result-revision" in reader_help.stdout
     assert not list(tmp_path.iterdir())
+
+
+def test_installed_core_lark_inbox_uses_local_provider_authority(core_python, tmp_path):
+    registry = tmp_path / "registry.json"
+    registry.write_text('{"goals": []}', encoding="utf-8")
+    route = ["--registry", str(registry), "--runtime-root", str(tmp_path / "runtime")]
+    config = tmp_path / ".loopx" / "config" / "lark-inbox.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({
+        "schema_version": "lark_event_inbox_config_v0",
+        "enabled": True,
+        "inbox_dir": ".loopx/inbox/feedback",
+        "capture_scope": "configured_chat_all",
+        "reply": {
+            "enabled": True,
+            "sender_profile": "fixture-bot",
+            "sender_identity": "bot",
+            "bot_display_name": "Fixture Bot",
+            "chat_id": "oc_topic_fixture",
+            "placement_policy": "source_context",
+            "received_reaction_emoji": "",
+        },
+    }), encoding="utf-8")
+
+    def run(*args, expected=0, stdin=None):
+        result = _run(core_python, [*route, "--format", "json", *args], tmp_path,
+                      expected=expected, stdin=stdin)
+        return json.loads(result.stdout)
+
+    def inbox(action, *args, expected=0, stdin=None):
+        return run("lark-inbox", action, "--project", str(tmp_path),
+                   "--config", str(config), *args, expected=expected, stdin=stdin)
+
+    invalid = _run(core_python, [*route, "lark-inbox", "drain", "--limit", "invalid"],
+                   tmp_path, expected=2)
+    assert "argument --limit: invalid int value" in invalid.stderr
+    event_id = "om_message_fixture"
+    event = json.dumps({
+        "schema_version": "lark_event_inbox_event_v0",
+        "message_id": event_id,
+        "chat_id": "oc_topic_fixture",
+        "parent_id": "om_topic_root_fixture",
+        "root_id": "om_topic_root_fixture",
+        "content": "Please review this example.",
+    })
+    stored = tmp_path / ".loopx" / "inbox" / "feedback" / f"{event_id}.json"
+    refusal = inbox("ingest", "--execute", expected=1, stdin=event)
+    assert "not installed" in refusal["error"]
+    assert not stored.exists()
+
+    install = run("extension", "install", "--bundled", "loopx-lark", "--execute")
+    assert install["doctor"]["verified"] is True
+    first = inbox("ingest", "--execute", stdin=event)
+    assert first["accepted_count"] == 1 and first["write_performed"] is True
+    replay = inbox("ingest", "--execute", stdin=event)
+    assert replay["duplicate_count"] == 1 and replay["write_performed"] is False
+    assert [item["message_id"] for item in inbox("drain")["items"]] == [event_id]
+    original = stored.read_bytes()
+
+    reply_args = ("--message-id", event_id, "--text", "Reviewed the example.")
+    preview = inbox("reply", *reply_args)
+    assert preview["placement"] == "source_thread"
+    assert preview["status"] == "preview_ready"
+    assert preview["extension_activation"]["required_permissions"] == ["lark.reply.send"]
+    assert preview["provider_preview_performed"] is False
+    assert preview["external_write_performed"] is False
+    assert stored.read_bytes() == original
+
+    run("extension", "disable", "loopx-lark", "--execute")
+    assert "disabled" in inbox("reply", *reply_args, expected=1)["error"]
+    run("extension", "enable", "loopx-lark", "--execute")
+    assert inbox("reply", *reply_args) == preview
 
 
 def test_installed_core_lists_benchmark_as_unavailable(core_python, tmp_path):

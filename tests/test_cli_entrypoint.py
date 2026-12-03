@@ -2473,6 +2473,7 @@ def test_standalone_core_keeps_explore_turn_context_and_refuses_research_workflo
         "deepresearch",
         "external-evidence",
         "agent-turn-recall",
+        "lark-inbox",
         "chat",
         "chat-endpoint",
         "dashboard",
