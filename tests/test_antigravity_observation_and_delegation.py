@@ -246,11 +246,13 @@ def test_watchdog_preserves_wake_when_native_child_result_content_is_unreadable(
                         outcome="started", entrypoint_id="codex_native_tools")
     record_native_child(**report, stage="result", outcome="completed",
                         _host_result_text="Independent evidence.\n" * 2_000)
+    query = {
+        "operation": "turn_start", "attention_only": True,
+        "goal_id": goal, "agent_id": agent,
+        "read_command": "loopx manager-inbox read --attention-only",
+    }
     with collaboration_goal_scope(registry, goal_id=goal, agents=(agent,)) as scope:
-        inbox = read_inbox_transaction(runtime, {
-            "operation": "turn_start", "goal_id": goal, "agent_id": agent,
-            "read_command": "loopx manager-inbox read --attention-only",
-        }, scope=scope)["result"]
+        inbox = read_inbox_transaction(runtime, query, scope=scope)["result"]
     [result] = inbox["native_child_results"]["items"]
     content = Path(result["content_file"])
     original = content.read_bytes()
@@ -271,6 +273,13 @@ def test_watchdog_preserves_wake_when_native_child_result_content_is_unreadable(
     committed = json.loads(state_file.read_text(encoding="utf-8"))["last_woken_inbox_digest"]
 
     content.write_bytes(b"damaged result body")
+    with collaboration_goal_scope(registry, goal_id=goal, agents=(agent,)) as scope:
+        unreadable = read_inbox_transaction(runtime, query, scope=scope)
+    assert unreadable["context"]["unfinished_delegations"]["scan_complete"] is True
+    native_results = unreadable["result"]["native_child_results"]
+    assert native_results["scan_complete"] is True
+    assert native_results["unavailable_count"] == 1
+    assert native_results["items"] == []
     assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
     after_damage = json.loads(state_file.read_text(encoding="utf-8"))
     content.write_bytes(original)
