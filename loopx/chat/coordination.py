@@ -48,7 +48,7 @@ PROJECT_CONTEXT_VERSION = 2
 
 def check_preparation_tool() -> dict[str, Any]:
     """Project the existing proposal action for a newly bound managed thread."""
-    from ..chat_loopx_mode import TOOL
+    from .loopx_mode import TOOL
     tool: dict[str, Any] = deepcopy(TOOL)
     tool["description"] = (
         "Prepare a reviewable delivery check for this original registered Goal and Agent. "
@@ -238,7 +238,7 @@ class _GoalSessionCheckPreparation:
         return document
 
     def __call__(self, tool: str, arguments: Any) -> dict[str, Any]:
-        from ..chat_loopx_mode import TOOL
+        from .loopx_mode import TOOL
         if tool != TOOL["name"]:
             return self.read(tool, arguments)
         from ..chat_action_store import ActionConflictError
@@ -279,7 +279,7 @@ def apply_context_handoff(
     if scope["kind"] == "unavailable":
         raise ValueError("context handoff requires a scoped conversation")
     from ..capabilities.manager_context.execution import handoff_response
-    from ..chat_manager_context import manager_authorization_scope_is_current
+    from .manager_context import manager_authorization_scope_is_current
 
     expected_scope_id = context.get("authorization_scope_id")
     if scope["kind"] == "external_audience" and expected_scope_id is None:
@@ -318,7 +318,7 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
 
     session_id = session["session_id"]
     runtime_root = getattr(controller, "coordination_runtime_root", controller.store.root.parent)
-    from ..chat_manager_context import collect_manager_turn_context
+    from .manager_context import collect_manager_turn_context
     observation_only = getattr(adapter, "observation_only", False) is True
     turn = controller.store.load_turn(session_id, turn_id) or {}
     interactive_reader = isinstance(adapter, CodexAppServerAdapter) and not observation_only
@@ -395,6 +395,7 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
                     runtime_profile=str(
                         manager_runtime["runtime_profile"]
                     ),
+                    steward_context=session.get("steward_context"),
                 ),
                 goal_id=MANAGER_AGENT_GOAL_ID,
                 objective=MANAGER_AGENT_OBJECTIVE,
@@ -433,7 +434,7 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
     )
     if isinstance(adapter, CodexAppServerAdapter) or antigravity_report:
         from ..capabilities.manager_context.inspection import ManagerInspection, manager_index
-        from ..chat_manager_context import manager_authorization_scope_is_current
+        from .manager_context import manager_authorization_scope_is_current
         expected_scope_id = context.get("authorization_scope_id")
         def scope_valid() -> bool:
             if scope["kind"] == "owner_portfolio":

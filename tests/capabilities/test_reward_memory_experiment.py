@@ -89,6 +89,21 @@ class _RecallProvider:
         )
 
 
+def _preview_ingest(capsys, registry_path: Path, event_path: Path) -> tuple[int, dict[str, object]]:
+    return _run(
+        capsys,
+        registry_path,
+        "reward-memory",
+        "ingest-event",
+        "--goal-id",
+        "reward-memory-goal",
+        "--agent-id",
+        "pilot",
+        "--input",
+        str(event_path),
+    )
+
+
 def _experiment(
     tmp_path: Path,
     fixture_path: Path = PUBLIC_FIXTURE,
@@ -808,18 +823,7 @@ def test_configured_ingest_accepts_only_compact_event_and_stays_dry_run(
 ) -> None:
     registry_path, event_path, _ = _experiment(tmp_path)
 
-    result, receipt = _run(
-        capsys,
-        registry_path,
-        "reward-memory",
-        "ingest-event",
-        "--goal-id",
-        "reward-memory-goal",
-        "--agent-id",
-        "pilot",
-        "--input",
-        str(event_path),
-    )
+    result, receipt = _preview_ingest(capsys, registry_path, event_path)
 
     assert result == 0
     assert receipt["status"] != "planned"
@@ -873,18 +877,7 @@ def test_scoped_feedback_uses_the_shared_ingest_core(tmp_path: Path, capsys) -> 
         goal_id="reward-memory-goal",
         agent_id="pilot",
     )
-    result, receipt = _run(
-        capsys,
-        registry_path,
-        "reward-memory",
-        "ingest-event",
-        "--goal-id",
-        "reward-memory-goal",
-        "--agent-id",
-        "pilot",
-        "--input",
-        str(event_path),
-    )
+    result, receipt = _preview_ingest(capsys, registry_path, event_path)
 
     assert status["status"] == "available"
     assert status["adapter"] == "scoped_feedback"
@@ -906,18 +899,7 @@ def test_configured_route_rejects_adapter_override(tmp_path: Path, capsys) -> No
     source["adapter"] = "issue_fix_maintainer_feedback"
     event_path.write_text(json.dumps(source), encoding="utf-8")
 
-    result, receipt = _run(
-        capsys,
-        registry_path,
-        "reward-memory",
-        "ingest-event",
-        "--goal-id",
-        "reward-memory-goal",
-        "--agent-id",
-        "pilot",
-        "--input",
-        str(event_path),
-    )
+    result, receipt = _preview_ingest(capsys, registry_path, event_path)
 
     assert result == 2
     assert receipt["status"] == "invalid_request"
@@ -932,18 +914,7 @@ def test_scoped_feedback_rejects_unmodelled_event_fields(
     source["event"]["raw_comment"] = "not accepted"
     event_path.write_text(json.dumps(source), encoding="utf-8")
 
-    result, receipt = _run(
-        capsys,
-        registry_path,
-        "reward-memory",
-        "ingest-event",
-        "--goal-id",
-        "reward-memory-goal",
-        "--agent-id",
-        "pilot",
-        "--input",
-        str(event_path),
-    )
+    result, receipt = _preview_ingest(capsys, registry_path, event_path)
 
     assert result == 2
     assert receipt["status"] == "invalid_request"
@@ -986,18 +957,7 @@ def test_v1_configured_ingest_selects_the_event_surface(tmp_path: Path, capsys) 
     registry_path, event_path, _ = _experiment(tmp_path, SCOPED_PUBLIC_FIXTURE)
     _write_v1_config(registry_path, _v1_config())
 
-    result, receipt = _run(
-        capsys,
-        registry_path,
-        "reward-memory",
-        "ingest-event",
-        "--goal-id",
-        "reward-memory-goal",
-        "--agent-id",
-        "pilot",
-        "--input",
-        str(event_path),
-    )
+    result, receipt = _preview_ingest(capsys, registry_path, event_path)
 
     assert result == 0
     assert receipt["status"] != "planned"
@@ -1017,18 +977,7 @@ def test_v1_configured_ingest_preserves_explicit_automatic_recall_disable(
     config["automation"]["automatic_recall"] = False
     _write_v1_config(registry_path, config)
 
-    result, receipt = _run(
-        capsys,
-        registry_path,
-        "reward-memory",
-        "ingest-event",
-        "--goal-id",
-        "reward-memory-goal",
-        "--agent-id",
-        "pilot",
-        "--input",
-        str(event_path),
-    )
+    result, receipt = _preview_ingest(capsys, registry_path, event_path)
 
     assert result == 0
     assert receipt["experiment"]["automatic_recall"] is False

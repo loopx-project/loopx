@@ -72,13 +72,41 @@ These are implementation roles, not a new capability catalog or seven services t
 
 [`machine_defaults.py`](../../../loopx/capabilities/todo_replan_cadence/machine_defaults.py) gives Goals without an explicit cadence override review every **6 effective work Turns** and `evidence_conditioned_v1` Stride when machine configuration has not overridden them. Explicit off, machine settings and legacy configuration retain their meanings; the underlying schema's off is not the complete product default. Yardstick independently defaults to false; Explore is off without explicit/machine configuration. Progress-review, Reward Memory, Decision Context and Material Lifecycle retain their activation boundaries.
 
-| In-flight work / inspected head | Reusable direction | Not a fact about this main revision |
-| --- | --- | --- |
-| [C1 #8266](https://github.com/loopx-project/loopx/pull/8266) · `c3cb8b2fe7bf` | Unified work source, capture/reader and recovery. | Complete ordinary writer/consumer cutover. |
-| [Turn #8484](https://github.com/loopx-project/loopx/pull/8484) · `b7e4e01cc423` | Single/dual roles and a unified runtime entry. | Shipped `loopx turn run`, dual-session benefit or default promotion. |
-| [Method operators #8516](https://github.com/loopx-project/loopx/pull/8516) · `5afb98cf8ea8` | Five stages organize six advisory methods over shared measurements/summaries. | Merged operators or Turn execution authority for methodology stages. |
+The replacement inventory was verified against [`6b12a4906eccdc9151de117e13abff69564fdf99`](https://github.com/loopx-project/loopx/commit/6b12a4906eccdc9151de117e13abff69564fdf99).
 
-All three were OPEN when checked. Their reported tests are not this RFC's validation.
+| Original proposal / final head | Replacements at this checkpoint | Remaining qualification |
+| --- | --- | --- |
+| [C1 #8266, closed](https://github.com/loopx-project/loopx/pull/8266#issuecomment-7077914025) · `eb21cab8e2f2` | [Default C1 work contract](https://github.com/loopx-project/loopx/pull/8956), [Complete Turn default and legacy selector retirement](https://github.com/loopx-project/loopx/pull/9176) and [selected-scope native replay across epochs](https://github.com/loopx-project/loopx/pull/8942). | Finish ordinary caller migration and retire replaced writers with named history readers. |
+| [Turn #8484, closed](https://github.com/loopx-project/loopx/pull/8484#issuecomment-7077914928) · `b7e4e01cc423` | [Batch planning](https://github.com/loopx-project/loopx/pull/9090) and [managed Codex Worker writeback isolation](https://github.com/loopx-project/loopx/pull/9129) support the single-Worker path. | Qualify the opt-in Controller/Worker session lifecycle through its actual callers and compare same-budget outcomes before promotion. |
+| [Method operators #8516, closed](https://github.com/loopx-project/loopx/pull/8516#issuecomment-7077915849) · `92c3d38d7adc` | [Todo meta-goal specification](https://github.com/loopx-project/loopx/pull/9209) and [persistence](https://github.com/loopx-project/loopx/pull/9214), the [verifier hook contract](https://github.com/loopx-project/loopx/pull/9262) and [opt-in staged prefetch](https://github.com/loopx-project/loopx/pull/9213) landed under their respective owners. | Qualify adoption and outcomes through each real caller. The Turn lifecycle keeps execution authority. |
+
+The [opt-in Codex CLI preview](https://github.com/loopx-project/loopx/pull/9941)
+uses two native sessions inside one C1 Turn. After Core exits before recording
+the result, the preview can recover a matching native Controller completion and
+continue independent validation and settlement on the same attempt. An open or
+ambiguous native attempt stays unresolved.
+
+The CLI continuation candidate validates the Goal's original canonical creation
+receipt and the latest completed native input in each role before reusing the
+pair in a new admitted Turn. File and SQLite runs with fixed responses verified
+that the new Turn settled once, attributed only its new requests to each role,
+and left the predecessor unchanged. Stale predecessors were refused before
+launch. File and SQLite recovery checks also interrupt Core after the Controller
+completes and before final usage is saved. The original Turn settles with usage
+unobserved, then the next Turn can still qualify the original role pair.
+Installed Workbench use and same-budget product qualification remain open.
+
+The [existing benchmark worker](../../../benchmark/README.md#c1-controllerworker-conformance)
+can select the same C1 preview and carry its original Turn identity through
+recovery. A local Codex run with fixed model responses on File and SQLite
+verified independent rejection, one debit on success, and receipt replay
+without new model requests. On SQLite, after Core exited before recording the
+result, the worker found the original Turn by its instance ID and resumed at
+validation without a new model request. This qualifies the shared entrypoint.
+The same Turn retains each role's reported cumulative tokens as a stable
+measurement. Success, independent rejection, and recovery preserve the
+attribution. Incomplete reports stay unobserved.
+Matched accepted outcomes and complete costs remain to be measured.
 
 ### 4.4 Composition this design adds
 
@@ -164,13 +192,13 @@ Old context-applied receipts still describe context artifacts only. Missing orig
 
 | Change | Existing placement and target responsibility | Evidence of completed convergence |
 | --- | --- | --- |
-| Ordinary execution and recovery | `quota.py::_publish_quota_result`, `quota/cli_projection.py`, `turn_driver/driver.py::build_loopx_turn_plan` and heartbeat callers enter one lifecycle through C1/C4/C9. | One owner maintains common post-admission rules/result writeback; callers migrate, duplicate normal writers/failure interpreters retire, and historical readers have explicit consumers. |
+| Ordinary execution and recovery | `quota_result_delivery.py::_publish_quota_result`, `quota/cli_projection.py`, `turn_driver/driver.py::build_loopx_turn_plan` and heartbeat callers enter one lifecycle through C1/C4/C9. | One owner maintains common post-admission rules/result writeback; callers migrate, duplicate normal writers/failure interpreters retire, and historical readers have explicit consumers. |
 | Input for one method judgment | `explore/turn_context.py`, `work_items/replan_context.ts`, `yardstick_decision.ts` and capability hooks deliver evidence from the same then-visible sources. | Duplicate reading/scope interpretation has one typed owner; no capability chain produces competing next actions or makes Decision Context a mandatory global entry. |
 | Expectations, execution and the next choice | `stride_policy.ts`, `explore/result_writeback.py`, `explore_execution_observation.ts`, `projectWorkYardstickCue` and `decisionFollowthrough`. | A real caller traces expectations, actual methods, results and next work. Repair missing producers/consumers and retire replaced summary reconstruction or parallel judgments rather than only adding fields. |
 | Cross-task knowledge and calibration | Reward Memory's `experience_quality.py`, `turn_hooks.py`, `application.py` and `memory_utility.py`; forecast evaluation remains with research experiments and Target/Stride ownership. | Experience references, forecast calibration and policy benefit have separate consumers/evidence. Add needed relations without making recall, the utility reducer or Core another policy scheduler. |
-| Product readback | Existing Goal workspace, work details, research history and CLI. | Original records explain then-visible basis, expectations, feedback, next actual work and unknowns; changed journeys qualify App/CLI and supported Lark. |
+| Product readback | Existing Goal workspace, work details, research history and CLI. | Original records explain then-visible basis, expectations, feedback, next actual work and unknowns. Qualify changed journeys within the product and adapter boundaries in §9. |
 
-Reshape internal APIs for this target and migrate real callers together rather than indefinitely adding adapters to preserve old code. Independently evolving rules keep separate owners. Temporary coexistence must name callers, exit conditions and recovery purposes; a common rule has one owner at completion. Respect #8516's review/merge boundary for its in-flight primitives rather than copying an implementation or prebuilding a mechanism-composer.
+Reshape internal APIs for this target and migrate real callers together rather than indefinitely adding adapters to preserve old code. Independently evolving rules keep separate owners. Temporary coexistence must name callers, exit conditions and recovery purposes; a common rule has one owner at completion. Reuse the scope and owners of the focused replacements for #8516 in §4.3.
 
 **Route A and C1 context readback.** [Route A](monorepo-distribution-split-v0.md#product-and-benchmark-execution) ships Explore orchestration, branch planning and replay in the matching Research wheel. The small kernel owns the existing `explore turn-context` read, including the bounded evidence projection, source Goal and Agent checks, and revision-bound paging. Both new [C1](controller-executor-unified-contract-v0.md#9-validation-and-acceptance) Turns and saved Turn commands use this reader across installation, removal and reinstallation. Without a ready Research wheel, the reader returns existing scoped evidence and its read commands. Optional planning, full summaries and direct Explore recording remain gated on the matching wheel. Page continuations still check the result revision and restart at the first page when the projection changes. The original capture, admission, authorized settlement and evidence ledger retain their existing owners.
 
@@ -258,6 +286,39 @@ Qualify real cross-owner behavior while retaining individual specifications. Fir
 | Off, failure, older Hosts and recovery | Preserve lawful work and obligations without new mandatory fields/evaluation calls. Replay neither rewrites old forecasts nor double-writes/spends; old context-applied retains unknown method adoption. |
 | Utility and procedural publication | Report forecast calibration, experience adoption and matched-budget policy benefit separately. Success is not automatically helpful; Skill qualification/publication/installation/activation each has readback. |
 
+The installed Core and Research 2.4.1 composition passed the shared regression
+on File and SQLite. After removal, the saved Turn command and a newly captured
+command paged the same Goal's confirmed and refuted evidence. A stale cursor
+required a restart at the first page, and a companion-only write was refused.
+Matching reinstallation restored the summary and recording commands. The
+original capture, registry and result log remained byte-identical, with zero
+quota debit. This qualifies the local installation and readback boundary.
+[Installed regression](../../../tests/test_core_research_distribution.py#L628)
+
+A local C1 composition also ran the native Codex CLI with fixed loopback
+responses on File and SQLite. The first Turn settled with both wheels
+installed. After Research removal, a newly admitted Turn reused the same
+Controller and Worker sessions and settled independently. Both saved execution
+captures paged the same four findings, and the old cursor refused the new
+revision. Matching reinstallation restored the summary and recording template.
+Readback and reinstallation added zero model requests or debits and preserved
+both captures, the Goal registry and the Explore result log byte for byte.
+
+For an original managed App Session opened through a local global registry, the
+native command transport resolves the registered Goal to its source registry and
+runtime. Todo selection, lease preparation, declared validation and settlement
+use that source. Replay returns the original Turn and a missing source refuses
+a new Turn before reservation. [Managed App regression](../../../tests/test_native_steward_turn_host.py)
+
+The same Goal source holds the managed Session's calendar and result receipts.
+With File and SQLite, an unavailable source prevents a calendar Task from
+starting. Restoring the source admits the original schedule. After a lost
+completion acknowledgement and a restart, App reads back the same Task result
+with one Host execution and one debit. A scheduled Session report also reuses
+its original message and publication cursor after restart.
+[Calendar Task regression](../../../tests/test_managed_session_calendar_tasks.py) ·
+[Session report regression](../../../tests/test_native_steward_reports.py)
+
 For an existing Todo-bound Turn, `turn plan` and `turn run-once` read the original heartbeat receipt through the same selection owner as `quota should-run`. A pending dependency keeps the original Todo's closeout command and blocks Host dispatch. An admitted attached heartbeat without a Host journal retains its original quota recovery command. An explicit replacement Todo produces `heartbeat_receipt_identity_conflict`. After closeout, the original Turn stays closed and a fresh Turn can select the successor. [File and SQLite regression](../../../tests/test_quota_bound_wait_recovery.py)
 
 `refresh-state` uses the same source resolution before settlement admission
@@ -286,11 +347,13 @@ selection takes precedence. [File and SQLite readback](../../../tests/control_pl
 
 App and Lark use the existing Core receipt validator before returning a native report or scheduled result. The material receipt must match the original Goal, Agent, Todo and Turn settlement identity, including the existing saved-candidate recovery for the same frozen report. When a no-host recovery completes the remaining effects, the original journal supplies the durable writeback and spend evidence. The first App calendar reply stays reserved until its verified Core receipt and single original result event support publication. A temporary receipt-read failure leaves the calendar configuration readable. Restored proof finalizes the reserved reply on the original Turn using the existing Host result. Lark can read the original committed event after the Chat response is lost. The existing body and original-audience checks govern publication.
 
-Qualify implementation through isolated File/SQLite real entrypoints, retaining original required qualification for other affected backends. Product readback covers current basis, prior expectations, negative feedback, next work and unknowns through App/CLI and affected Lark. Semantic tests do not establish benefit.
+Qualify implementation through isolated File/SQLite real entrypoints, retaining original required qualification for other affected backends. Product readback covers current basis, prior expectations, negative feedback, next work and unknowns through App and CLI. For this RFC, Lark coverage ends at the local adapter. Its File and SQLite cases exercise original-receipt checks, loss of the Chat response and recovery from the original result event. Live Lark delivery and provider recovery are unverified. [Local Lark regression](../../../tests/test_lark_steward_reports.py#L107)
 
 Effect evaluation reuses the [existing pilot and decision-episode acceptance](long-horizon-harness-benchmark-research-program-v0.md#action-value-episode), freezing task/model, budget/start state, visible information, horizon, arms and analysis. Change execution topology, feedback guidance or learned policy separately, retaining strong continuing controls, failures and complete costs. Distinguish forecast calibration, same-checkpoint continuation contrasts and frozen-policy new-task gains. Single successes, token reduction or receipt growth establish none of these. The from-start evidence below covers the selected local engineering tasks.
 
 ### Local matched acceptance for engineering workflows
+
+Use the local matched comparison below as this RFC's workflow evaluation. EdgeBench remains a separate benchmark for broader Host and workload coverage. Report the measured pairs, failed arms and missing cost components together. Claims about comparative benefit still require accepted outcomes and complete costs under the matched conditions.
 
 Use the native Codex CLI through the existing LoopX Turn entry point and an
 isolated local backend. Compare the current method policy with the same entry
@@ -321,6 +384,20 @@ execution and validation took about 510 and 651 seconds respectively, with about
 26 seconds of shared setup. Planning also used more uncached input and output
 tokens. Billing and shared human effort remain unmeasured.
 
+**Sensitivity to the settlement failure.** In the five pairs that settled in
+both arms, each arm passed all 98 independent checks. Planning added 128.903
+seconds of execution and independent validation. Removing any one pair from the
+six scheduled pairs still leaves 65.490–148.036 additional seconds for planning.
+The registered comparison retains all six pairs and the failed Turn.
+
+Across the five jointly settled pairs, the original usage records also show
+40,040 additional uncached input tokens, 81,024 additional cached input tokens,
+and 3,941 additional output tokens for planning. Removing any one of these five
+pairs leaves all three token differences and the measured time difference
+positive. At common nonnegative rates for the recorded token categories, any
+positive rate yields higher usage-based cost for planning on these pairs.
+Actual billing and shared human effort remain unmeasured.
+
 The original Host events show about 143 more native seconds for the planning
 arm across the six pairs. About 51 seconds accumulated before the first
 visible check, 22 from that check to the first visible pass, and 70 after it.
@@ -345,6 +422,12 @@ all-pass result that did not occur. The two completed outcomes with recorded
 duration forecasts took 159–234 seconds less than predicted. These observations
 leave calibration stability, transfer improvement and policy benefit open.
 [Recompute the timing, forecast exclusions and frozen evaluator scores](https://github.com/loopx-project/loopx/pull/9668#issuecomment-7287223827).
+
+For the all-pass forecasts, the current method's mean Brier score over both
+tasks is 0.4148. Planning's one recorded forecast scores 0.0324. If the missing
+forecast can take any probability from 0 to 1, planning's mean over both tasks
+ranges from 0.0162 to 0.5162. This range includes the current-method score,
+leaving the calibration ranking unresolved.
 
 For the next local comparison, keep the current method as the control. Declare
 the forecast limits and exact input vocabulary in the shared task. Freeze a
@@ -383,6 +466,15 @@ Both arms ran without external human intervention. Account billing and
 experiment design effort remain unmeasured. These tasks provide no evidence
 of an outcome or measured cost advantage from selective planning.
 [Recompute settlement, independent checks, forecast order and timing error for each Turn](https://github.com/loopx-project/loopx/pull/9681#issuecomment-7292653898).
+
+**Fixed duration reference.** A retrospective calculation used the median of
+the four earlier current-method Turns that settled and had a recorded forecast.
+Remaining time runs from the first observed forecast to Host completion. The
+same 61.7-second estimate had mean absolute errors of 17.1 and 21.7 seconds on
+the four later current-method and four selective-planning Turns, respectively.
+The reference retained lower errors after excluding any one case from the
+earlier fit. The cohorts ran on different revisions, and the later Turns all
+passed. A future prospective comparison can freeze this reference in advance.
 
 **Request usage in the saved sessions.** The request records reconciled with
 the native cumulative counters in all 24 sessions from the three comparisons
@@ -718,6 +810,15 @@ qualifies cross-version CLI readback and local activation on File and SQLite.
 | Evidence-supported cross-task improvement | Reward Memory carries conditional experience; the original policy owner decides whether to use calibrated/learned values; Skills qualify separately. | Real choices, execution and outcomes in new tasks, including mismatch/counterexamples/revocation and complete cost. Extend application only for callers missing the needed relation. |
 | Execution convergence | Continue C1/C4/C9 caller migration from the shipped [C1 work contract](https://github.com/loopx-project/loopx/pull/8956), [Complete Turn default](https://github.com/loopx-project/loopx/pull/9176) and [original-Turn execution-loss closeout](https://github.com/loopx-project/loopx/pull/9246). | Preserve single-session semantics, outcomes, costs and recovery. Retire duplicate normal paths and qualify dual roles separately. |
 
+The opt-in [native role preview](../../reference/protocols/loopx-turn-v0.md#repeatable-codex-cli-qualification)
+now uses the built-in C1 Codex entry. It binds both roles to the original
+attempt in the existing Turn journal and exposes scoped inspection. Independent
+validation and replay use the original result and debit. A failed or unknown
+Host attempt retains its source observations for reconciliation. The CLI
+continuation candidate exercises a new admission with the original role pair on
+canonical Goals. Automatic reconnection of a lost attempt, packaged Workbench
+adoption, and complete-cost qualification remain open.
+
 **Source checkpoint: ordinary execution linkage (2026-11-15).** The existing
 [`work Yardstick reader`](../../../loopx/control_plane/work_items/yardstick_decision.ts)
 consumes confirmed ordinary execution findings without requiring a repeated
@@ -773,6 +874,8 @@ unchanged runtime at the pinned base and author/composition sources supports
 this path; the obsolete test consumer failed before its reader migration.
 This scripted exercise qualifies the local caller path.
 
+**C1 settlement readback for DSH context folding (author source check).** [The DSH fold](https://github.com/loopx-project/loopx/pull/9503) reads the original Turn with `quota receipt --include-settlement`. On File and SQLite, ordinary CLI calls through a registered global link returned the same verified completion as direct source calls. The read rejected an unavailable source and returned the original receipt after restoration. The same checks exercised a different Turn ID, the default read without settlement detail and unchanged source log bytes.
+
 **Author readback of native feedback on one installed Todo (2026-11-30).** Two native Codex CLI
 0.172.0 Turns with GPT-6.2-Sol ran on SQLite at the [recorded source revision](https://github.com/loopx-project/loopx/commit/d57f9a75243ba3c18dbc473eb52885bc2208569b).
 After the first independent six-case check, a confirmed Explore finding was
@@ -827,6 +930,15 @@ setting or activation, and omission/false retains the existing explicit query.
 The guarded wake validates the existing Host attempt echo through the same typed
 owner. Session adoption and retry eligibility require the matching attempt ID.
 A receipt with an absent or mismatched ID leaves the original attempt pending.
+The guarded replan uses this same observation for worker state and status
+readback. A successful receipt also confirms the original digest when a
+recovery handoff is pending. A zero exit with an unconfirmed attempt or handoff
+keeps the original replan outcome unknown and holds the wake across restart.
+If the runtime fails to start, reports a typed request error, or returns no
+usable observation, the worker keeps the original Host attempt pending and
+publishes the unknown replan outcome for recovery.
+Original settlement still owns acknowledgement and spend.
+[Worker and status readback regression](../../../tests/control_plane/test_external_worker_replan_cli.py)
 The [original worker](../../../tests/test_external_scheduler_worker.py),
 [boundary checks](../../../tests/control_plane/test_host_failure_policy_transport.py)
 and [File/SQLite managed CLI](../../../tests/test_loopx_turn_managed_step.py)
@@ -843,6 +955,39 @@ fixture names. Moving the existing block to its owning scope restores both
 checks without changing runtime logic. File/SQLite recovery, effect-free replay,
 new disabled capture refusal and ordinary no-evidence settlement now run through
 the public CLI; earlier results retain their original narrower coverage.
+
+With the same state file, the ordinary single-worker path verifies the registered Goal
+source before resuming across the project registry and its global link. The
+[File/SQLite worker regression](../../../tests/control_plane/test_worker_observation_recovery_cli.py)
+keeps the original unknown attempt in both restart directions, holds on a missing
+or changed source, and honors Core Stop. The
+[original-receipt check](../../../tests/control_plane/test_external_worker_replan_cli.py)
+admits successor work only after verifying the exact original settlement and its
+single debit. For a settled Turn, the worker reads its exact identity and verified
+settlement result. The settlement reader supplies original records while recovery
+is pending.
+
+The prepared C1 capture also survives a quiescent File/SQLite provider cutover
+in either direction. On the isolated soft-claim Goal, the linked C4 worker and
+Turn adapter exposed the original pending effect and prevented a fresh Host
+start. The readback used the original capture bytes. Settlement appended one
+debit, replay appended none, and a fresh Turn selected the successor.
+
+**Installed C1/C4/C9 recovery.** On main at `afa833a7d8`, the installed Core
+2.4.1 worker recovered the original Turn through the linked Goal on File and
+SQLite, then selected the same successor Todo as the CLI. A later capture
+held new work while the prepared Turn was unsettled. Addressing that Turn
+replayed its original proof with no extra debit. The C9 host request used the
+C1 capture decision directly, with the legacy paired input absent. This
+qualifies local installed selection and recovery for the exercised workflow.
+At `82d0bdef8c`, the installed C9 host prompt also retained the same successor
+and C1 decision digest, with the retired packet absent.
+[Verified host prompt revision](https://github.com/loopx-project/loopx/commit/82d0bdef8cda3abd306ecc542518ce1779ecb58f).
+Matched outcome and complete-cost comparisons remain open.
+[Exact main revision](https://github.com/loopx-project/loopx/commit/afa833a7d868f91a05742c7e97e99e11d8a8e634) ·
+[C1 readback](https://github.com/loopx-project/loopx/pull/10011) ·
+[C4 settlement](https://github.com/loopx-project/loopx/pull/10001) ·
+[C9 planning](https://github.com/loopx-project/loopx/pull/10024)
 
 Backend names also need actual provider evidence. The shared
 [local authority fixture](../../../tests/control_plane/canonical_authority_fixture.py)

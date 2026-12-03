@@ -64,6 +64,20 @@ def _policy_reject_result(**overrides: object) -> dict[str, object]:
     )
 
 
+def _reduce_materialized_todo(*, todo):
+    return completion_transaction.reduce_todo_completion_transaction(
+        todo=todo,
+        projection_source="materialized",
+        goal_id="goal-example",
+        todo_id="todo_example001",
+        completion_turn_key=None,
+        completion_identity_source=None,
+        no_followup=False,
+        requested_has_successor=False,
+        dry_run=False,
+    )
+
+
 def test_python_adapter_sends_one_coarse_transaction(monkeypatch) -> None:
     captured: dict[str, object] = {}
 
@@ -85,17 +99,7 @@ def test_python_adapter_sends_one_coarse_transaction(monkeypatch) -> None:
         "validation_timeout_seconds": None,
     }
 
-    result = completion_transaction.reduce_todo_completion_transaction(
-        todo=todo,
-        projection_source="materialized",
-        goal_id="goal-example",
-        todo_id="todo_example001",
-        completion_turn_key=None,
-        completion_identity_source=None,
-        no_followup=False,
-        requested_has_successor=False,
-        dry_run=False,
-    )
+    result = _reduce_materialized_todo(todo=todo)
 
     assert result == _commit_result()
     assert captured == {
@@ -131,6 +135,21 @@ def test_source_snapshot_detects_completion_authority_drift() -> None:
     )
 
 
+def _reduce_open_todo(policy_request):
+    return completion_transaction.reduce_todo_completion_transaction(
+        todo={"status": "open"},
+        projection_source="materialized",
+        goal_id="goal-example",
+        todo_id="todo_example001",
+        completion_turn_key=None,
+        completion_identity_source=None,
+        no_followup=False,
+        requested_has_successor=True,
+        dry_run=False,
+        completion_policy_request=policy_request,
+    )
+
+
 def test_python_adapter_requires_requested_completion_policy_projection(
     monkeypatch,
 ) -> None:
@@ -146,18 +165,7 @@ def test_python_adapter_requires_requested_completion_policy_projection(
         return _commit_result(completion_policy=_completion_policy_result())
 
     monkeypatch.setattr(completion_transaction, "effect_runtime_result", call)
-    result = completion_transaction.reduce_todo_completion_transaction(
-        todo={"status": "open"},
-        projection_source="materialized",
-        goal_id="goal-example",
-        todo_id="todo_example001",
-        completion_turn_key=None,
-        completion_identity_source=None,
-        no_followup=False,
-        requested_has_successor=True,
-        dry_run=False,
-        completion_policy_request=policy_request,
-    )
+    result = _reduce_open_todo(policy_request)
 
     assert result["completion_policy"] == _completion_policy_result()
     assert captured["params"]["completion_policy_request"] == policy_request
@@ -168,36 +176,14 @@ def test_python_adapter_requires_requested_completion_policy_projection(
         lambda _method, _params: _commit_result(),
     )
     with pytest.raises(RuntimeError, match="result shape mismatch"):
-        completion_transaction.reduce_todo_completion_transaction(
-            todo={"status": "open"},
-            projection_source="materialized",
-            goal_id="goal-example",
-            todo_id="todo_example001",
-            completion_turn_key=None,
-            completion_identity_source=None,
-            no_followup=False,
-            requested_has_successor=True,
-            dry_run=False,
-            completion_policy_request=policy_request,
-        )
+        _reduce_open_todo(policy_request)
 
     monkeypatch.setattr(
         completion_transaction,
         "effect_runtime_result",
         lambda _method, _params: _policy_reject_result(),
     )
-    failure_result = completion_transaction.reduce_todo_completion_transaction(
-        todo={"status": "open"},
-        projection_source="materialized",
-        goal_id="goal-example",
-        todo_id="todo_example001",
-        completion_turn_key=None,
-        completion_identity_source=None,
-        no_followup=False,
-        requested_has_successor=True,
-        dry_run=False,
-        completion_policy_request=policy_request,
-    )
+    failure_result = _reduce_open_todo(policy_request)
     assert failure_result["completion_policy_failure"] == (
         _completion_policy_failure()
     )
@@ -220,18 +206,7 @@ def test_python_adapter_and_typescript_runtime_share_agent_identity_semantics() 
         "linked_successors": [],
     }
 
-    result = completion_transaction.reduce_todo_completion_transaction(
-        todo={"status": "open"},
-        projection_source="materialized",
-        goal_id="goal-example",
-        todo_id="todo_example001",
-        completion_turn_key=None,
-        completion_identity_source=None,
-        no_followup=False,
-        requested_has_successor=True,
-        dry_run=False,
-        completion_policy_request=policy_request,
-    )
+    result = _reduce_open_todo(policy_request)
 
     assert result["completion_policy"] == _completion_policy_result(
         registered_agents=["agent-a", "agent-b"],
@@ -326,17 +301,7 @@ def test_python_adapter_rejects_malformed_runtime_results(
     )
 
     with pytest.raises(RuntimeError, match="result (must be|shape mismatch)"):
-        completion_transaction.reduce_todo_completion_transaction(
-            todo={"status": "open"},
-            projection_source="materialized",
-            goal_id="goal-example",
-            todo_id="todo_example001",
-            completion_turn_key=None,
-            completion_identity_source=None,
-            no_followup=False,
-            requested_has_successor=False,
-            dry_run=False,
-        )
+        _reduce_materialized_todo(todo={"status": "open"})
 
 
 def test_python_adapter_preserves_typed_rejection(monkeypatch) -> None:
@@ -346,14 +311,4 @@ def test_python_adapter_preserves_typed_rejection(monkeypatch) -> None:
     monkeypatch.setattr(completion_transaction, "effect_runtime_result", reject)
 
     with pytest.raises(ValueError, match="typed transaction rejected"):
-        completion_transaction.reduce_todo_completion_transaction(
-            todo={"status": "open"},
-            projection_source="materialized",
-            goal_id="goal-example",
-            todo_id="todo_example001",
-            completion_turn_key=None,
-            completion_identity_source=None,
-            no_followup=False,
-            requested_has_successor=False,
-            dry_run=False,
-        )
+        _reduce_materialized_todo(todo={"status": "open"})

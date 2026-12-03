@@ -274,6 +274,19 @@ def attention_item(status_payload: dict) -> dict:
     return items[0]
 
 
+def _check_agent_quota(registry_path, runtime):
+    return run_cli(
+        "quota",
+        "should-run",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        registry_path=registry_path,
+        runtime=runtime,
+    )
+
+
 def assert_typed_repeat_requires_two_equivalent_observations() -> None:
     with tempfile.TemporaryDirectory(prefix="loopx-typed-replan-") as tmp:
         registry_path, runtime = write_fixture(Path(tmp), typed_repeat_count=1)
@@ -282,16 +295,7 @@ def assert_typed_repeat_requires_two_equivalent_observations() -> None:
 
     with tempfile.TemporaryDirectory(prefix="loopx-typed-replan-") as tmp:
         registry_path, runtime = write_fixture(Path(tmp), typed_repeat_count=2)
-        guard = run_cli(
-            "quota",
-            "should-run",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-            registry_path=registry_path,
-            runtime=runtime,
-        )
+        guard = _check_agent_quota(registry_path, runtime)
         obligation = guard["autonomous_replan_obligation"]
         assert obligation["triggers"][0]["kind"] == "typed_progress_repeat", guard
         assert obligation["triggers"][0]["run_count"] == 2, guard
@@ -333,16 +337,7 @@ def _write_stride_stop_vision(path: Path, guard: dict) -> Path:
 def assert_equivalent_observation_is_rejected_before_write() -> None:
     with tempfile.TemporaryDirectory(prefix="loopx-typed-replan-") as tmp:
         registry_path, runtime = write_fixture(Path(tmp), typed_repeat_count=2)
-        guard = run_cli(
-            "quota",
-            "should-run",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-            registry_path=registry_path,
-            runtime=runtime,
-        )
+        guard = _check_agent_quota(registry_path, runtime)
         vision_path = _write_stride_stop_vision(Path(tmp) / "stop-vision.json", guard)
         runs_index = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
         before = runs_index.read_text(encoding="utf-8")
@@ -376,16 +371,7 @@ def assert_equivalent_observation_is_rejected_before_write() -> None:
 def assert_new_typed_surface_closes_exact_obligation() -> None:
     with tempfile.TemporaryDirectory(prefix="loopx-typed-replan-") as tmp:
         registry_path, runtime = write_fixture(Path(tmp), typed_repeat_count=2)
-        before = run_cli(
-            "quota",
-            "should-run",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-            registry_path=registry_path,
-            runtime=runtime,
-        )
+        before = _check_agent_quota(registry_path, runtime)
         obligation_id = before["autonomous_replan_obligation"]["obligation_id"]
         vision_path = _write_stride_stop_vision(Path(tmp) / "stop-vision.json", before)
         # Execute the host projection itself; a hand-authored command can hide
@@ -421,16 +407,7 @@ def assert_new_typed_surface_closes_exact_obligation() -> None:
         assert semantic_delta["obligation_id"] == obligation_id, refresh
         assert semantic_delta["satisfying_outcomes"] == ["new_surface"], refresh
 
-        after = run_cli(
-            "quota",
-            "should-run",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            AGENT_ID,
-            registry_path=registry_path,
-            runtime=runtime,
-        )
+        after = _check_agent_quota(registry_path, runtime)
         assert "autonomous_replan_obligation" not in after, after
 
 

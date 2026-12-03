@@ -1,4 +1,5 @@
 """Default media journeys and failed downloads must never silently lose input."""
+from contextlib import closing
 import json
 from pathlib import Path
 
@@ -36,7 +37,7 @@ def test_default_images_reach_codex_in_original_session_and_replay_once(ordinary
     store, runtime, provider, transport = connect(ordinary)
     capture = ordinary[4]
     transport.runner = image_runner(provider)
-    try:
+    with closing(runtime):
         transport.admit("notes-app", provider.event("notes-app", "first", "Remember our context"))
         first = transport.core.pending()[0]
         runtime.wait_for_turn(session_id=first["session_id"], turn_id=first["turn_id"], timeout_sec=10)
@@ -58,8 +59,6 @@ def test_default_images_reach_codex_in_original_session_and_replay_once(ordinary
         if kind == "post":
             assert "Keep the caption" in row["message"]
         assert all(s["goal_id"] is None for s in store.list_sessions())
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("failure,content,notice", [(True, "![Image](img_example)", "下载失败"),
@@ -69,14 +68,12 @@ def test_default_images_reach_codex_in_original_session_and_replay_once(ordinary
 def test_unavailable_or_partial_media_never_executes_text_alone(ordinary, failure, content, notice):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     transport.runner = image_runner(provider, fail=failure)
-    try:
+    with closing(runtime):
         event = provider.event("notes-app", "unavailable", content, kind="image" if not content else "post")
         assert transport.admit("notes-app", event)["status"] == "command_recorded"
         transport.reconcile()
         assert store.list_sessions() == []
         assert any(notice in text and "未提交执行" in text for _, text in provider.writes)
-    finally:
-        runtime.close()
 
 
 def test_revoked_during_image_download_cannot_create_native_work(ordinary):  # noqa: F811
@@ -84,12 +81,10 @@ def test_revoked_during_image_download_cannot_create_native_work(ordinary):  # n
     binding = transport.bindings.read()["bindings"][0]
     transport.runner = image_runner(provider, revoke=lambda: transport.bindings.disconnect(
         binding["binding_id"], expected_revision=transport.bindings.read()["revision"]))
-    try:
+    with closing(runtime):
         event = provider.event("notes-app", "revoked-image", "![Image](img_example)", kind="image")
         assert transport.admit("notes-app", event)["status"] == "command_rejected"
         assert store.list_sessions() == [] and transport.core.pending() == []
-    finally:
-        runtime.close()
 
 
 def test_queued_image_survives_runtime_restart_and_changed_replay_is_rejected(ordinary, monkeypatch):  # noqa: F811
@@ -114,15 +109,13 @@ def test_queued_image_survives_runtime_restart_and_changed_replay_is_rejected(or
             message=original["message"], attachments=[], origin="lark")
     restarted = ChatRuntimeController(store=restored, codex_bin=str(ordinary[5]),
         project_contexts=ordinary[2], registry_path=runtime.registry_path)
-    try:
+    with closing(restarted):
         restarted.resume_session_queue(session_id=sid, work_dir=ordinary[6], objective="")
         assert restarted.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)["status"] == "completed"
         assert restored.load_session(sid)["upstream_thread_id"] == thread
         requests = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
         wire = [r["params"]["input"] for r in requests if r.get("method") == "turn/start"][-1]
         assert any(part.get("type") == "image" and part["url"] == PNG_DATA_URL for part in wire)
-    finally:
-        restarted.close()
 
 
 @pytest.mark.parametrize("raw,notice", [(b"<svg/>", "支持 PNG"),
@@ -138,20 +131,18 @@ def test_resource_bytes_are_checked_before_core_admission(raw, notice):
 def test_image_control_caption_never_starts_or_controls_native_work(ordinary, command):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     transport.runner = image_runner(provider)
-    try:
+    with closing(runtime):
         event = provider.event("notes-app", "image-control",
             command + "\n![Image](img_example)", kind="post")
         assert transport.admit("notes-app", event)["status"] == "command_recorded"
         transport.reconcile()
         assert store.list_sessions() == []
         assert any("未提交执行" in text for _, text in provider.writes)
-    finally:
-        runtime.close()
 
 
 def test_help_describes_default_images_without_creating_work(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         event = provider.event("notes-app", "image-help", "/help")
         assert transport.admit("notes-app", event)["status"] == "command_recorded"
         transport.reconcile()
@@ -160,5 +151,3 @@ def test_help_describes_default_images_without_creating_work(ordinary):  # noqa:
         assert "文件与音视频暂不支持" in answer
         assert "仅支持文字" in answer
         assert store.list_sessions() == []
-    finally:
-        runtime.close()

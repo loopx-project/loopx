@@ -14,8 +14,8 @@ import stat
 import time
 from collections import deque
 
-from .inbox import _entry, _read, _write
-from .peers import input_readiness, require_operation_id
+from .inbox import _entry, _read, _root, _write
+from .peers import input_readiness, require_operation_id, return_result
 from ..effect_runtime import (
     EffectRuntimeRemoteError,
     effect_runtime_request_scope,
@@ -60,6 +60,21 @@ def accepted_result(service, binding):
             "checked_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         })
         return {"artifacts": after, "validation": observation}
+
+
+def publish_accepted_conclusion(service, binding, request_id, artifacts):
+    conclusion = _root(service.root) / "replies" / request_id / "conclusion.json"
+    try:
+        _read(conclusion)
+    except FileNotFoundError:
+        return_result(
+            service.root, service.goal_id, binding["agent_id"], request_id,
+            json.dumps({
+                "todo_id": binding["todo_id"], "status": "accepted",
+                "artifacts": [{k: v for k, v in item.items() if k != "text"} for item in artifacts],
+            }),
+            registry=service.registry, caller_goal_ref=service._caller_goal_ref(),
+        )
 
 
 def operation_brief(service, row):

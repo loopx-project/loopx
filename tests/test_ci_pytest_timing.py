@@ -494,6 +494,30 @@ def test_killed_controller_leaves_partial_readable_native_observations(tmp_path,
     assert not (tmp_path / "junit.xml").exists()
 
 
+def test_worker_crash_does_not_invalidate_completed_timing_observations(tmp_path):
+    (tmp_path / "test_subject.py").write_text(
+        "import os\n"
+        "def test_completed(): pass\n"
+        "def test_worker_exits(): os._exit(7)\n",
+        encoding="utf-8",
+    )
+    log = tmp_path / "crashed.log"
+    with log.open("w") as output:
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-n", "1", "--max-worker-restart=0",
+             "-p", "scripts.ci.pytest_timing"],
+            cwd=tmp_path, env=environment(), stdout=output, stderr=subprocess.STDOUT,
+            timeout=30, check=False,
+        )
+    log_text = log.read_text(encoding="utf-8")
+    assert result.returncode == 1, log_text
+    assert "crashed" in log_text
+    report = read_log(log)
+    assert report["pytest_exit_code"] == 1
+    assert report["execution_complete"] is False
+    assert report["selected_cases"] == 2
+    assert report["finished_cases"] == 1
+
 def rows_log(tmp_path, rows):
     log = tmp_path / "records.log"
     log.write_text("\n".join(PREFIX + json.dumps({"elapsed_seconds": index, **row})

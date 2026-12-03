@@ -45,11 +45,7 @@ def test_absent_boundary_keeps_delivery_and_capability_decisions() -> None:
         assert not (packet.get("delivery_workspace") or {}).get("allowed_write_scopes")
 
 
-def test_facade_builds_through_bounded_should_run_module(monkeypatch) -> None:
-    # Compare both entrypoints at one observation instant; all freshness and
-    # authority fields remain part of the exact parity assertion below.
-    monkeypatch.setattr("loopx.control_plane.runtime.time.now_utc",
-        lambda: datetime(2026, 1, 1, tzinfo=timezone.utc))
+def _advancement_quota_payload():
     todo_text = "[P1] Advance the bounded slice."
     payload = quota_status_payload(
         goal_id=GOAL_ID,
@@ -67,6 +63,15 @@ def test_facade_builds_through_bounded_should_run_module(monkeypatch) -> None:
         recommended_action=todo_text,
         next_action=todo_text,
     )
+    return payload
+
+
+def test_facade_builds_through_bounded_should_run_module(monkeypatch) -> None:
+    # Compare both entrypoints at one observation instant; all freshness and
+    # authority fields remain part of the exact parity assertion below.
+    monkeypatch.setattr("loopx.control_plane.runtime.time.now_utc",
+        lambda: datetime(2026, 1, 1, tzinfo=timezone.utc))
+    payload = _advancement_quota_payload()
 
     facade_packet = facade_build_quota_should_run(payload, goal_id=GOAL_ID)
     bounded_packet = bounded_build_quota_should_run(payload, goal_id=GOAL_ID)
@@ -76,23 +81,7 @@ def test_facade_builds_through_bounded_should_run_module(monkeypatch) -> None:
 
 
 def test_advancement_run_parity_surface() -> None:
-    todo_text = "[P1] Advance the bounded slice."
-    payload = quota_status_payload(
-        goal_id=GOAL_ID,
-        status="active",
-        agent_todo_items=[
-            {
-                "index": 1,
-                "text": todo_text,
-                "role": "agent",
-                "status": "open",
-                "priority": "P1",
-                "task_class": "advancement_task",
-            }
-        ],
-        recommended_action=todo_text,
-        next_action=todo_text,
-    )
+    payload = _advancement_quota_payload()
 
     parity = build_quota_should_run_parity(payload, goal_id=GOAL_ID)
 

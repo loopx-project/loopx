@@ -344,6 +344,16 @@ print(json.dumps({entry.name: entry.value for entry in distribution("loopx-core"
             assert "usage:" in result.stdout.lower(), (command, result.stdout)
 
 
+def test_installed_core_leased_delegation_launcher_uses_packaged_cli(core_python, tmp_path, without_node):
+    result = subprocess.run(
+        [core_python, "-P", "-m", "loopx.control_plane.turn_driver.delegated_cli", "--help"],
+        cwd=tmp_path, env=_environment(core_python, without_node),
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "usage:" in result.stdout.lower()
+
+
 def test_installed_core_identity_help_and_unavailable_workspace(core_python, tmp_path):
     script = '''import importlib.util as u,json,loopx
 from pathlib import Path
@@ -813,6 +823,28 @@ def _spends(runtime):
                for line in index.read_text().splitlines()) if index.exists() else 0
 
 
+def test_installed_core_inspects_goal_capabilities_without_writes(core_python, task):
+    workspace, runtime, registry, _ = task
+    arguments = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "capability", "inspect", "--goal-id", GOAL,
+    ]
+    before = registry.read_bytes(), _spends(runtime)
+
+    observed = json.loads(_run(core_python, arguments, workspace).stdout)
+    assert observed["schema_version"] == "loopx_goal_capability_inspection_v0"
+    assert observed["read_only"] is True
+    assert observed["configuration"]["goal_id"] == GOAL
+    assert observed["agent_context_status"] == "not_requested"
+    assert observed["agent_context"] is None
+
+    invalid = json.loads(_run(
+        core_python, [*arguments, "--phase", "before_plan"], workspace, expected=2,
+    ).stdout)
+    assert invalid == {"ok": False, "read_only": True, "error": "--agent-id and --phase must be provided together"}
+    assert (registry.read_bytes(), _spends(runtime)) == before
+
+
 def test_installed_core_ordinary_turn_defers_explore_evaluation(core_python, task, tmp_path, monkeypatch):
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
@@ -1101,6 +1133,16 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(
     adapter = workspace / "original-adapter.py"
     adapter.write_text(HOST_SOURCE)
     arguments[arguments.index("--host-adapter-command-json") + 1] = json.dumps([core_python, "-I", str(adapter)])
+    watched_validator = VALIDATOR_SOURCE.replace(
+        "json.load(sys.stdin)\n",
+        "json.load(sys.stdin)\n"
+        "with pathlib.Path('validator-invocations').open('a') as log:\n"
+        "    log.write('called\\n')\n",
+        1,
+    )
+    arguments[arguments.index("--validation-command-json") + 1] = json.dumps(
+        [core_python, "-I", "-c", watched_validator],
+    )
     process = subprocess.Popen(_command(core_python, arguments), cwd=workspace,
         env=_environment(core_python), stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True)
@@ -1132,6 +1174,8 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(
     adapter.unlink()
     assert not journal.get("quota_spend")
     assert _spends(runtime) == 0
+    validator_invocations = workspace / "validator-invocations"
+    assert validator_invocations.read_text().splitlines() == ["called"]
     resume = _resume_without_adapter(arguments, journal["turn_key"], needs_validator=True)
     if lease_change:
         todo_id = journal["plan"]["work_contract"]["selected_todo"]["todo_id"]
@@ -1143,6 +1187,9 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(
             "--expected-version", str(lease["version"])], workspace)
         rejected = json.loads(_run(core_python, resume, workspace, expected=1).stdout)
         assert rejected["status"] == "failed"
+        assert validator_invocations.read_text().splitlines() == ["called"]
+        assert rejected["validation"]["status"] == "unavailable"
+        assert "original task lease" in rejected["validation"]["summary"].lower()
         assert rejected["effects"]["host_invoked"] is False
         assert rejected["effects"]["state_written"] is False
         assert rejected["effects"]["quota_spent"] is False
@@ -1166,6 +1213,7 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(
     settled = json.loads(_run(core_python, replay, workspace).stdout)
     assert settled["replayed"] is True and all(value is False for value in settled["effects"].values())
     assert (workspace / "host-invocations").read_text().splitlines() == ["called"]
+    assert validator_invocations.read_text().splitlines() == ["called", "called"]
 
 
 def test_installed_core_resume_without_adapter_refuses_new_host_attempt(core_python, task):

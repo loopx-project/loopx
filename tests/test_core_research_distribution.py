@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from hashlib import sha256
 import importlib.util
 import json
 import os
@@ -642,29 +643,50 @@ def test_installed_c1_explore_readback_across_research_reinstall(tmp_path, monke
     workspace, runtime, registry, _ = _prepare_task(
         tmp_path, monkeypatch, python, provider=provider, claim=True,
     )
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
     route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     binding = ("--goal-id", GOAL, "--agent-id", AGENT)
 
     def cli(*arguments, expected=0):
         return _run(python, [*route, *arguments], workspace, expected=expected)
 
-    def read(command):
+    def read_json(command):
         result = subprocess.run(command, cwd=workspace, env=_environment(python),
                                 capture_output=True, text=True, timeout=45)
         assert result.returncode == 0, result.stderr
-        payload = json.loads(result.stdout)
+        return json.loads(result.stdout)
+
+    def read(command):
+        payload = read_json(command)
         assert (payload["goal_id"], payload["agent_id"]) == (GOAL, AGENT)
         return payload["graph"]
 
     def capture(turn):
         directory = tmp_path / turn
         shown = json.loads(cli("quota", "should-run", *binding, "--turn-instance-id", turn,
-                               "--context-delivery", "off", "--decision-output-dir", str(directory)).stdout)
-        assert shown["schema_version"] == "loopx_turn_envelope_v1" and shown["should_run"]
-        decision = directory / "decision.json"
-        channel = json.loads(decision.read_bytes())["interaction_contract"]["agent_channel"]
-        [source] = [row for row in channel["work_context"]["sources"]
-                    if row.get("hook_id") == "explore.turn_context"]
+                               "--decision-output-dir", str(directory)).stdout)
+        if os.name == "posix" and callable(getattr(os, "getuid", None)):
+            assert shown["schema_version"] == "context_capture_navigation_v1" and shown["ok"]
+            recovery = shown["recovery"]
+            sources_pointer = "/interaction_contract/agent_channel/work_context/sources"
+            page = read_json([*shlex.split(recovery["command"]),
+                              "--select", "/should_run", "--select", sources_pointer])
+            assert page["schema_version"] == "context_capture_selection_page_v1"
+            assert page["eof"] is True and page["offset"] == 0
+            reference = json.loads(Path(recovery["reference_file"]).read_bytes())
+            assert reference["schema_version"] == "context_capture_read_reference_v1"
+            decision = Path(reference["path"]).resolve(strict=True)
+            assert decision.is_relative_to(tmp_path.resolve())
+            assert reference["sha256"] == sha256(decision.read_bytes()).hexdigest()
+            selected = {row["pointer"]: row["value"] for row in json.loads(page["content"])["selections"]}
+            assert selected["/should_run"] is True
+            sources = selected[sources_pointer]
+        else:
+            assert shown["schema_version"] == "loopx_turn_envelope_v1" and shown["should_run"]
+            decision = directory / "decision.json"
+            channel = json.loads(decision.read_bytes())["interaction_contract"]["agent_channel"]
+            sources = channel["work_context"]["sources"]
+        [source] = [row for row in sources if row.get("hook_id") == "explore.turn_context"]
         return decision, shlex.split(source["command"])
 
     cli("configure-goal", "--goal-id", GOAL, "--explore-mode", "planning", "--execute")
@@ -691,15 +713,26 @@ def test_installed_c1_explore_readback_across_research_reinstall(tmp_path, monke
     original, original_read = capture("before-research-removal")
     installed = read(original_read)
     assert installed["result_page"]["total"] == len(findings) and installed["record_finding_template"]
+    stale_page = installed["result_page"]["next_command"]
+    cli("explore", "node", *binding, "--node-id", "fixture-question", "--kind", "question",
+        "--status", "resolved", "--title", "Check the existing projection")
+    revised = read(original_read)
+    assert revised["result_page"]["revision"] != installed["result_page"]["revision"]
     original_bytes = original.read_bytes()
     log = runtime / "goals" / GOAL / "explore-result-log.jsonl"
     goal_bytes, log_bytes = registry.read_bytes(), log.read_bytes()
 
     pip("uninstall", DISTRIBUTION)
     _, new_read = capture("after-research-removal")
+    stale = subprocess.run(stale_page, cwd=workspace, env=_environment(python),
+                           capture_output=True, text=True, timeout=45)
+    assert stale.returncode == 1
+    error = json.loads(stale.stdout)
+    assert error["schema_version"] == "loopx_explore_error_v0" and not error["ok"]
+    assert "restart at result_offset 0" in error["error"]
     for command in (original_read, new_read):
         first = read(command)
-        assert first["result_page"]["revision"] == installed["result_page"]["revision"]
+        assert first["result_page"]["revision"] == revised["result_page"]["revision"]
         second = read(first["result_page"]["next_command"])
         assert second["result_page"]["offset"] == 3
         observed = {row["finding_id"]: row["status"] for page in (first, second) for row in page["writeback_results"]}
@@ -712,7 +745,7 @@ def test_installed_c1_explore_readback_across_research_reinstall(tmp_path, monke
 
     pip("install", "--offline", research_wheel)
     restored = read(original_read)
-    assert restored["result_page"]["revision"] == installed["result_page"]["revision"]
+    assert restored["result_page"]["revision"] == revised["result_page"]["revision"]
     assert restored["record_finding_template"] == installed["record_finding_template"]
     summary = json.loads(cli("explore", "summary", "--goal-id", GOAL).stdout)
     assert summary["counts"]["finding_count"] == len(findings)

@@ -49,13 +49,16 @@ def _confirms_foreign_peer_link(
     host_surface: str | None,
 ) -> bool:
     from ..thread_agent_binding import (
+        ANTIGRAVITY_THREAD_HOST_SURFACES,
         CODEX_THREAD_HOST_SURFACES,
         ThreadBindingRequestError,
         resolve_registry_thread_agent_binding,
     )
 
     # Route selection compares the raw surface. Binding lookup normalizes it.
-    if host_surface is not None and host_surface not in CODEX_THREAD_HOST_SURFACES:
+    if host_surface is not None and host_surface not in (
+        CODEX_THREAD_HOST_SURFACES | ANTIGRAVITY_THREAD_HOST_SURFACES
+    ):
         return False
     try:
         binding = resolve_registry_thread_agent_binding(
@@ -497,6 +500,17 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 requested_turn_id=getattr(args, "turn_instance_id", None),
                 context_directory=context_directory, context_root=context_root,
             )
+            if turn_id is None and context_directory is None:
+                from ..hosts.agy.thread_activity import antigravity_inbox_read_turn
+
+                turn_id = antigravity_inbox_read_turn(
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                    requested_turn_id=getattr(args, "turn_instance_id", None),
+                    context_root=context_root,
+                )
             result = read_inbox(runtime_root, registry_path, args.goal_id, args.agent_id,
                                 workspace=Path.cwd(), cursor=cursor, operation_cursor=operation_cursor,
                                 request_id=request_id, attention_only=attention_only, turn_instance_id=turn_id)

@@ -1018,7 +1018,7 @@ def test_every_production_steward_caller_passes_the_machine_defaults() -> None:
     assert len(call_sites) >= 14, call_sites
     assert {path for path, _line, _name, _ok in call_sites} >= {
         "loopx/chat_manager.py",
-        "loopx/chat_manager_context.py",
+        "loopx/chat/manager_context.py",
         "loopx/chat_runtime.py",
         "loopx/extensions/lark/manager_routing.py",
     }

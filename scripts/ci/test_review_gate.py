@@ -1,10 +1,12 @@
 """An intentionally exempt job must be skipped; all required jobs must pass."""
 from __future__ import annotations
 import copy
+from itertools import product
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -51,6 +53,45 @@ class GateTests(unittest.TestCase):
                     capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("qualification complete", result.stdout)
+
+    def test_workflow_core_gate_exit_code_tracks_required_lanes(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = yaml.safe_load((root / ".github/workflows/python-tests.yml").read_text())
+        step = next(step for step in workflow["jobs"]["checks"]["steps"]
+                    if step.get("name") == "Require the planned backend and Dashboard qualification")
+        interpreter, *arguments = shlex.split(step["run"])
+        self.assertEqual(interpreter, "python")
+
+        for state in ("success", "failure"):
+            with self.subTest(state=state):
+                packet = needs(jobs=CHECK_OUTPUT)
+                packet["dashboard-acceptance"]["result"] = state
+                result = subprocess.run(
+                    [sys.executable, *arguments], cwd=root,
+                    env={**os.environ, "NEEDS_JSON": json.dumps(packet)},
+                    capture_output=True, text=True,
+                )
+                if state == "success":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("dashboard-acceptance must be success", result.stderr)
+
+    def test_core_gate_requires_every_planned_parallel_lane(self):
+        jobs = ("kernel-static-checks", "kernel-contracts", "typescript-coverage",
+                "dashboard-acceptance", "chat-bundle-browser")
+        for kind in ("full", "mixed", "backend", "presentation"):
+            packet = needs(kind, jobs=jobs)
+            expected = tuple(packet[job]["result"] for job in jobs)
+            for states in product(("success", "failure", "cancelled", "skipped"), repeat=len(jobs)):
+                for job, state in zip(jobs, states):
+                    packet[job]["result"] = state
+                with self.subTest(kind=kind, states=states):
+                    if states == expected:
+                        verify_checks(packet)
+                    else:
+                        with self.assertRaises(ValueError):
+                            verify_checks(packet)
 
     def test_closed_pr_cancels_same_lane_and_skips_qualification(self):
         workflow = yaml.load(

@@ -325,7 +325,10 @@ def test_isolated_wheel_preserves_legacy_hooks_and_dsh_entrypoints(
             "-I",
             "-c",
             (
+                "import importlib\n"
                 "import importlib.resources as r\n"
+                "import warnings\n"
+                "warnings.simplefilter('always', DeprecationWarning)\n"
                 "from loopx.agy_goal_mode import AGY_HOST_CAPABILITIES as LEGACY_AGY\n"
                 "from loopx.dsh_goal_mode import DSH_HOST_CAPABILITIES as LEGACY_DSH\n"
                 "from loopx.dsh_goal_mode.host_failure_map import classify_dsh_failure as LEGACY_CLASSIFY\n"
@@ -333,6 +336,8 @@ def test_isolated_wheel_preserves_legacy_hooks_and_dsh_entrypoints(
                 "from loopx.hosts.agy import AGY_HOST_CAPABILITIES as CANONICAL_AGY\n"
                 "from loopx.hosts.dsh.host_failure_map import classify_dsh_failure as CANONICAL_CLASSIFY\n"
                 "from loopx.hosts.dsh.turn_host_adapter import DSH_HOST_CAPABILITIES as CANONICAL_DSH\n"
+                "importlib.reload(importlib.import_module('loopx.agy_goal_mode'))\n"
+                "importlib.reload(importlib.import_module('loopx.dsh_goal_mode'))\n"
                 "assert LEGACY_AGY is CANONICAL_AGY\n"
                 "assert LEGACY_CLASSIFY is CANONICAL_CLASSIFY\n"
                 "assert LEGACY_DSH is CANONICAL_DSH and LEGACY_DSH_ADAPTER is CANONICAL_DSH\n"
@@ -346,6 +351,9 @@ def test_isolated_wheel_preserves_legacy_hooks_and_dsh_entrypoints(
         check=False,
     )
     assert resource_probe.returncode == 0, resource_probe.stderr
+    for legacy in ("loopx.agy_goal_mode", "loopx.dsh_goal_mode"):
+        warning = f"DeprecationWarning: {legacy} is deprecated."
+        assert resource_probe.stderr.count(warning) == 1, resource_probe.stderr
 
     # Legacy Stop hook command installed before consolidation must keep working in-place.
     stop_event = json.dumps(

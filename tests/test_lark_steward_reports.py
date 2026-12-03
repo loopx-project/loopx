@@ -406,7 +406,7 @@ def test_unknown_send_without_locator_is_retained_without_second_create_or_model
 def test_original_production_wake_and_outbound_loops_complete_the_report_without_manual_submit(steward, tmp_path, monkeypatch):
     import threading
     import time
-    from loopx.chat_loopx_mode import DelegationWakeService
+    from loopx.chat.loopx_mode import DelegationWakeService
     from loopx.extensions.lark.goal_topic_runtime_service import LarkGoalTopicRuntimeService
 
     _, runtime, _, transport, _, _, _ = steward

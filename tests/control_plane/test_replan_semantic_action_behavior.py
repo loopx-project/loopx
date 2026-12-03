@@ -593,6 +593,13 @@ def _explore_context_action(
     return ScriptedExecToolAction(command=read["command"])
 
 
+def _replan_actor(transport):
+    return DoubaoReplanSemanticActionBehaviorActor(
+        api_key="test-only-placeholder",
+        transport=transport,
+    )
+
+
 def test_context_delivery_off_keeps_original_ordinary_call_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -613,10 +620,7 @@ def test_context_delivery_off_keeps_original_ordinary_call_budget(
         ]
     )
 
-    receipt = DoubaoReplanSemanticActionBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _replan_actor(transport).qualify(
         qualification_id="replan-inline-ordinary-budget",
         fixture_root=tmp_path / "actor",
     )
@@ -679,10 +683,7 @@ def test_real_tool_loop_chooses_and_persists_semantic_replan_action(
             _projected_spend,
         ]
     )
-    receipt = DoubaoReplanSemanticActionBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _replan_actor(transport).qualify(
         qualification_id="replan-semantic-action-001",
         fixture_root=tmp_path / "actor",
     )
@@ -807,10 +808,7 @@ def test_semantic_cli_execution_failure_retains_command_kind(
         return original_execute(command, **kwargs)
 
     monkeypatch.setattr(replan_behavior, "_execute_loopx", fail_semantic_writeback)
-    receipt = DoubaoReplanSemanticActionBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _replan_actor(transport).qualify(
         qualification_id="replan-semantic-action-cli-failure",
         fixture_root=tmp_path / "actor",
     )
@@ -951,10 +949,7 @@ def test_real_tool_loop_allows_bounded_refresh_state_help(
             _projected_spend,
         ]
     )
-    receipt = DoubaoReplanSemanticActionBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _replan_actor(transport).qualify(
         qualification_id="replan-bounded-refresh-state-help",
         fixture_root=tmp_path / "actor",
     )
@@ -991,10 +986,7 @@ def test_real_tool_loop_preserves_projected_targets_through_content_pipelines(
             _projected_spend,
         ]
     )
-    receipt = DoubaoReplanSemanticActionBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _replan_actor(transport).qualify(
         qualification_id="replan-bounded-content-pipelines",
         fixture_root=tmp_path / "actor",
     )
@@ -1021,10 +1013,7 @@ def test_refresh_state_help_requires_projected_frontier_reads(
             ScriptedExecToolAction(command="loopx refresh-state --help"),
         ]
     )
-    receipt = DoubaoReplanSemanticActionBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _replan_actor(transport).qualify(
         qualification_id="replan-help-before-frontier",
         fixture_root=tmp_path / "actor",
     )
@@ -1048,10 +1037,7 @@ def test_model_exits_after_replan_confirms_goal_coverage_is_exhausted(
         ]
     )
 
-    receipt = DoubaoReplanSemanticActionBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _replan_actor(transport).qualify(
         qualification_id="replan-exhausted-exit-001",
         fixture_root=tmp_path / "actor",
         exhausted_frontier=True,
@@ -1148,10 +1134,7 @@ def test_real_tool_loop_selects_composition_gap_and_creates_bound_successor(
         ],
         capture_pointers=("/interaction_contract", "/bounded_research_frontier"),
     )
-    receipt = DoubaoReplanSemanticActionBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _replan_actor(transport).qualify(
         qualification_id="replan-composition-successor-001",
         fixture_root=tmp_path / "actor",
         composition_frontier=True,
@@ -1278,10 +1261,7 @@ def test_action_outside_observed_frontier_is_rejected(tmp_path: Path) -> None:
         ]
     )
 
-    receipt = DoubaoReplanSemanticActionBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _replan_actor(transport).qualify(
         qualification_id="replan-repeat-rejected",
         fixture_root=tmp_path / "actor",
     )
@@ -1316,10 +1296,7 @@ def test_fully_repeated_observation_cannot_close_replan(tmp_path: Path) -> None:
             repeated_action,
         ]
     )
-    receipt = DoubaoReplanSemanticActionBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _replan_actor(transport).qualify(
         qualification_id="replan-full-repeat-rejected",
         fixture_root=tmp_path / "actor",
     )
@@ -1345,10 +1322,7 @@ def test_manual_evidence_read_is_context_not_replan_completion(
             ),
         ]
     )
-    receipt = DoubaoReplanSemanticActionBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _replan_actor(transport).qualify(
         qualification_id="replan-read-only-rejected",
         fixture_root=tmp_path / "actor",
     )
@@ -1365,10 +1339,7 @@ def test_semantic_action_must_follow_real_frontier_read(tmp_path: Path) -> None:
             _semantic_action,
         ]
     )
-    receipt = DoubaoReplanSemanticActionBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _replan_actor(transport).qualify(
         qualification_id="replan-action-before-frontier-read",
         fixture_root=tmp_path / "actor",
     )
@@ -1411,10 +1382,7 @@ def test_model_can_create_and_bind_a_real_runnable_successor(tmp_path: Path) -> 
             _projected_spend,
         ]
     )
-    receipt = DoubaoReplanSemanticActionBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _replan_actor(transport).qualify(
         qualification_id="replan-real-successor",
         fixture_root=tmp_path / "actor",
     )
@@ -1594,10 +1562,7 @@ def test_semantic_writeback_before_quota_is_rejected(tmp_path: Path) -> None:
             )
         ]
     )
-    receipt = DoubaoReplanSemanticActionBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _replan_actor(transport).qualify(
         qualification_id="replan-action-before-quota",
         fixture_root=tmp_path,
     )
@@ -1610,10 +1575,7 @@ def test_prose_intent_without_typed_action_is_rejected(tmp_path: Path) -> None:
     transport = _context_aware_transport(
         [ScriptedAssistantAction(content="I would explore a new surface next.")]
     )
-    receipt = DoubaoReplanSemanticActionBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _replan_actor(transport).qualify(
         qualification_id="replan-prose-only",
         fixture_root=tmp_path,
     )
@@ -1664,10 +1626,7 @@ def _qualify_exhausted_with_readback_override(
             _projected_spend,
         ]
     )
-    return DoubaoReplanSemanticActionBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    return _replan_actor(transport).qualify(
         qualification_id=qualification_id,
         fixture_root=tmp_path / "actor",
         exhausted_frontier=True,

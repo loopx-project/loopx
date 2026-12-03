@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -15,20 +14,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from examples.fixture_support import assert_public_safe_payload  # noqa: E402
 from loopx.capabilities.content_ops.surface import (  # noqa: E402
     CONTENT_OPS_EXPLORATION_PLAN_PACKET_SCHEMA_VERSION,
     EXPLORATION_PLAN_SCHEMA_VERSION,
 )
 
-
-PRIVATE_PATTERNS = [
-    re.compile(r"/Users/[A-Za-z0-9._-]+/"),
-    re.compile(r"/home/[A-Za-z0-9._-]+/"),
-    re.compile(r"/private/"),
-    re.compile(r"[A-Za-z]:\\\\Users\\\\"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._-]+"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-]
 
 FORBIDDEN_VALUES = [
     "full chat transcript",
@@ -41,16 +32,7 @@ FORBIDDEN_VALUES = [
 
 
 def assert_public_safe(payload: dict[str, Any] | str) -> None:
-    text = (
-        payload
-        if isinstance(payload, str)
-        else json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    )
-    for pattern in PRIVATE_PATTERNS:
-        if pattern.search(text):
-            raise AssertionError(f"payload matched private pattern {pattern.pattern!r}")
-    leaked = [value for value in FORBIDDEN_VALUES if value in text]
-    assert not leaked, leaked
+    assert_public_safe_payload(payload, FORBIDDEN_VALUES)
 
 
 def run_cli(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:

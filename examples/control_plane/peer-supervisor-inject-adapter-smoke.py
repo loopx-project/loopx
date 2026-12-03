@@ -91,6 +91,18 @@ def write_registry(root: Path) -> tuple[Path, dict]:
     return registry_path, goal["coordination"]["supervisor"]
 
 
+def _preview_canary_injection(log_path, *, execution_id, adapter, execute):
+    return execute_supervisor_inject(
+        log_path=log_path,
+        goal_id=GOAL_ID,
+        decision_id="inject-canary",
+        execution_id=execution_id,
+        authority_ref="owner-gate:inject-canary",
+        adapter=adapter,
+        execute=execute,
+    )
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="loopx-supervisor-inject-") as tmp:
         root = Path(tmp)
@@ -112,26 +124,15 @@ def main() -> int:
         )
 
         adapter = FixtureInjectAdapter()
-        preview = execute_supervisor_inject(
-            log_path=log_path,
-            goal_id=GOAL_ID,
-            decision_id="inject-canary",
-            execution_id="inject-execution-1",
-            authority_ref="owner-gate:inject-canary",
-            adapter=adapter,
-            execute=False,
-        )
+        preview = _preview_canary_injection(log_path, execution_id="inject-execution-1", adapter=adapter, execute=False)
         assert preview["dry_run"] is True and preview["would_execute"] is True, preview
         assert preview["host_called"] is False and not adapter.requests, preview
 
         missing = MissingCapabilityAdapter()
         try:
-            execute_supervisor_inject(
-                log_path=log_path,
-                goal_id=GOAL_ID,
-                decision_id="inject-canary",
+            _preview_canary_injection(
+                log_path,
                 execution_id="inject-execution-missing-capability",
-                authority_ref="owner-gate:inject-canary",
                 adapter=missing,
                 execute=True,
             )
@@ -143,12 +144,9 @@ def main() -> int:
 
         missing_rollback = MissingRollbackAdapter()
         try:
-            execute_supervisor_inject(
-                log_path=log_path,
-                goal_id=GOAL_ID,
-                decision_id="inject-canary",
+            _preview_canary_injection(
+                log_path,
                 execution_id="inject-execution-missing-rollback",
-                authority_ref="owner-gate:inject-canary",
                 adapter=missing_rollback,
                 execute=True,
             )
@@ -158,15 +156,7 @@ def main() -> int:
             raise AssertionError("missing rollback policy must fail before host execution")
         assert not missing_rollback.requests
 
-        executed = execute_supervisor_inject(
-            log_path=log_path,
-            goal_id=GOAL_ID,
-            decision_id="inject-canary",
-            execution_id="inject-execution-1",
-            authority_ref="owner-gate:inject-canary",
-            adapter=adapter,
-            execute=True,
-        )
+        executed = _preview_canary_injection(log_path, execution_id="inject-execution-1", adapter=adapter, execute=True)
         assert executed["host_called"] is True and len(adapter.requests) == 1, executed
         receipt = executed["receipt"]
         assert receipt["outcome"] == "executed", receipt
@@ -178,15 +168,7 @@ def main() -> int:
             "requires_explicit_authority": True,
         }, receipt
 
-        repeated = execute_supervisor_inject(
-            log_path=log_path,
-            goal_id=GOAL_ID,
-            decision_id="inject-canary",
-            execution_id="inject-execution-2",
-            authority_ref="owner-gate:inject-canary",
-            adapter=adapter,
-            execute=True,
-        )
+        repeated = _preview_canary_injection(log_path, execution_id="inject-execution-2", adapter=adapter, execute=True)
         assert repeated["already_executed"] is True, repeated
         assert repeated["host_called"] is False and len(adapter.requests) == 1, repeated
 

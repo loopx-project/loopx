@@ -273,6 +273,9 @@ def extract_turn_authority(
             if key not in {"replan_action_packet", "replan_read_argv", "core_goal", "planning_horizon", "acceptance_index"}}
         authority["action_signature"] = signature
     authority.update(host_context_projection(request))
+    retry_remediation = request.get("retry_remediation")
+    if isinstance(retry_remediation, str) and retry_remediation.strip():
+        authority["retry_remediation"] = retry_remediation.strip()
     return authority
 
 
@@ -347,6 +350,19 @@ def ordinary_work_segment_instruction(source: bool | Mapping[str, Any] | None) -
     )
 
 
+def captured_context_read_instruction(detail: Mapping[str, Any]) -> str:
+    if not detail.get("context_read"):
+        return ""
+    return (
+        "For required additional detail, run detail_ref.context_read from this Turn. "
+        "Add one --select '<pointer>' per known field in the same command. "
+        "For a rejected pointer, use recovery_command to locate the field in this capture "
+        "and correct the selection. "
+        "Follow next_command for any remaining bytes, checking contiguous offsets and the original hash. "
+        "If the capture is missing or the digest differs, restore the original before dependent work. "
+    )
+
+
 def render_prompt(
     authority: Mapping[str, Any], *, allow_completion: bool = False, detail_read_instruction: str | None = None,
 ) -> str:
@@ -406,6 +422,11 @@ def render_prompt(
         )
         if owner_blocker:
             owner_blocker += "\n"
+        detail_read_instruction = detail_read_instruction or captured_context_read_instruction(detail) or (
+            "For required additional detail, use detail_ref.full_decision from the "
+            "saved original observation identified by detail_ref.captured_decision; "
+            "verify Goal/Agent/Turn and source_decision_hash. "
+        )
         input_prompt = (
             "You are executing one bounded LoopX-governed work segment.\n"
             "Use task_context for the admitted work. The outer executor retains "
@@ -425,11 +446,7 @@ def render_prompt(
             "qualify work, including artifact, validation, outcome and degradation rules.\n"
             f"{work_segment}"
             f"{owner_blocker}"
-            + (detail_read_instruction or (
-                "For required additional detail, use detail_ref.full_decision from the "
-                "saved original observation identified by detail_ref.captured_decision; "
-                "verify Goal/Agent/Turn and source_decision_hash. "
-            ))
+            + detail_read_instruction
             + "Never re-enter admission "
             "for detail reads. Missing or invalid evidence holds dependent planning "
             "and closure; independent work retains existing authority. Guidance, "
@@ -482,6 +499,12 @@ def render_prompt(
             "Turn executor. The profile grants no new permissions.\n"
             if authority.get("execution_profile") else ""
         )
+        retry_instruction = (
+            str(authority["retry_remediation"]).strip() + "\n"
+            if isinstance(authority.get("retry_remediation"), str)
+            and str(authority["retry_remediation"]).strip()
+            else ""
+        )
         input_prompt = (
             "You are executing one bounded LoopX-governed work segment.\n"
             "The JSON below is the complete host authority for this Turn. Execute "
@@ -502,6 +525,7 @@ def render_prompt(
             f"{replan_instruction}"
             f"{acceptance_instruction}"
             f"{work_instruction}"
+            f"{retry_instruction}"
             f"{fold_instruction}"
             f"Turn authority JSON:\n{authority_json}\n\n"
         )

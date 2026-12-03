@@ -6,6 +6,7 @@ import {isDeepStrictEqual} from "node:util";
 import {visionAuthoringContract} from "../goals/vision_checkpoint.ts";
 import {exploreResultWritebackAffordance} from "../capabilities/explore_context_delivery.ts";
 import {completeGoalNarrative} from "../work_items/goal_context_source.ts";
+import {matchesQuestionYardstick} from "../work_items/meta_goal_measurements.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
 import {GOAL_OUTCOMES_SCHEMA, isGoalOutcomeIdentifier, OUTCOME_CONTEXT_NAVIGATION_SCHEMA} from "../goals/outcome_requirements.ts";
@@ -648,7 +649,7 @@ export function progressiveContextPlan(request: JsonObject,
       carriers.push({path: [...sourcePath, i, "content", "goal_acceptance_contract"], suggestedIds: suggested});
     }
     const agenda = requiredManagerAgenda(value, agentRequiredReads);
-    if (agenda && Buffer.byteLength(JSON.stringify(agenda.items), "utf8") >= 2048) {
+    if (managerAgendaOpeningFields(agenda)) {
       const agendaPath = [...sourcePath, i, "content", "unfinished_delegations"];
       deferred.push({
         path: [...agendaPath, "items"],
@@ -1198,34 +1199,47 @@ function boundReplanReview(decision: JsonObject) {
   return {todo, review};
 }
 
+function openQuestion(scope: NonNullable<ReturnType<typeof boundReplanReview>>) {
+  if (!Array.isArray(scope.review.todo_meta_goals)) return undefined;
+  const index = scope.review.todo_meta_goals.findIndex(value => {
+    const goal = jsonObject(jsonObject(value)?.meta_goal);
+    return goal?.todo_id === scope.todo && goal.resolution === undefined;
+  });
+  return index < 0 ? undefined : {entry: scope.review.todo_meta_goals[index] as JsonObject,
+    path: [...REPLAN_CONTEXT_PATH, "todo_meta_goals", index]};
+}
+
 export function scopedReplanMetaGoalMeasurements(decision: JsonObject) {
   const scope = boundReplanReview(decision);
-  const entries = scope?.review.todo_meta_goals;
-  if (!scope || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
-    || !Array.isArray(entries)) return undefined;
-  const index = entries.findIndex(value => {
-    const entry = jsonObject(value), goal = jsonObject(entry?.meta_goal);
-    return goal?.todo_id === scope.todo && goal.resolution === undefined
-      && Array.isArray(entry?.evidence) && entry.evidence.some(row => jsonObject(jsonObject(row)?.measurement_preview));
-  });
-  return index < 0 ? undefined : {entry: entries[index], path: [...REPLAN_CONTEXT_PATH, "todo_meta_goals", index]};
+  if (!scope || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) return undefined;
+  const question = openQuestion(scope);
+  if (!question || !Array.isArray(question.entry.evidence)) return undefined;
+  const explore = jsonObject(scope.review.explore_basis);
+  const cues = explore?.availability === "available" ? explore.work_yardsticks : undefined;
+  const hasCue = Array.isArray(cues) && cues.some(value => jsonObject(value)?.todo_id === scope.todo);
+  const hasResult = question.entry.evidence.some(row => jsonObject(row)?.verification_result);
+  return hasCue || hasResult || question.entry.evidence.some(row => jsonObject(row)?.measurement_preview)
+    ? {...question, hasCue, hasResult} : undefined;
 }
 
 export function scopedReplanYardstickReversal(decision: JsonObject) {
   const scope = boundReplanReview(decision);
   const explore = jsonObject(scope?.review.explore_basis);
   if (!scope || explore?.availability !== "available" || !Array.isArray(explore.work_yardsticks)) return undefined;
-
+  const question = openQuestion(scope);
   const index = explore.work_yardsticks.findIndex(value => {
     const cue = jsonObject(value);
     return cue?.todo_id === scope.todo && cue.proxy_order_reversed === true
-      && typeof cue.source_finding_id === "string" && typeof cue.comparison_candidate_ref === "string";
+      && typeof cue.source_finding_id === "string" && typeof cue.comparison_candidate_ref === "string"
+      && (!question || matchesQuestionYardstick(question.entry, cue));
   });
   if (index < 0) return undefined;
   const cue = explore.work_yardsticks[index] as JsonObject;
   const fields = ["todo_id", "source_finding_id", "comparison_candidate_ref", "proxy_order_reversed", "proxy_comparison_scope",
     "fidelity_status", "paired_candidates"].filter(field =>
     ["string", "boolean", "number"].includes(typeof cue[field]));
+  if (question && typeof cue.node_id === "string") fields.push("node_id");
+  if (question && typeof cue.method_id === "string") fields.push("method_id", "acceptance_ref");
   if (Array.isArray(cue.comparison_finding_ids) && cue.comparison_finding_ids.length > 0
       && cue.comparison_finding_ids.length <= 4 && cue.comparison_finding_ids.every(id => typeof id === "string")) {
     fields.push("comparison_finding_ids");
@@ -1233,7 +1247,7 @@ export function scopedReplanYardstickReversal(decision: JsonObject) {
   return {cue, fields, path: [...REPLAN_CONTEXT_PATH, "explore_basis", "work_yardsticks", index]};
 }
 
-function requiredManagerAgenda(value: unknown, requiredReads: unknown[]): JsonObject | undefined {
+function requiredManagerAgenda(value: unknown, requiredReads: unknown[], deferredPointer?: string): JsonObject | undefined {
   const {content, ...read} = jsonObject(value) ?? {};
   const source = jsonObject(content), agenda = jsonObject(source?.unfinished_delegations);
   if (read.source !== "turn_start_capability_hook" || read.kind !== "operator_inbox"
@@ -1242,24 +1256,29 @@ function requiredManagerAgenda(value: unknown, requiredReads: unknown[]): JsonOb
       || source?.ok !== true || source.read_complete !== false
       || !agenda || agenda.read_command !== read.command || agenda.count_unit !== "request"
       || agenda.scan_complete !== true || agenda.unavailable_count !== 0
-      || !Array.isArray(agenda.items)
-      || !known(agenda, ["count_unit", "items", "incoming_count", "outgoing_count", "omitted_count",
-        "return_attention", "scan_complete", "unavailable_count", "observed_at", "read_command", "instruction"])
       || !requiredReads.some(required => isDeepStrictEqual(required, read))) return undefined;
+  // A projected agenda keeps its counts and return cues at this exact source;
+  // only its rows move to the pinned detail capture.
+  const deferred = deferredPointer !== undefined && agenda.supporting_material_pointer === deferredPointer
+    && !Object.hasOwn(agenda, "items");
+  if ((!deferred && !Array.isArray(agenda.items))
+      || !known(agenda, ["count_unit", deferred ? "supporting_material_pointer" : "items", "incoming_count", "outgoing_count", "omitted_count",
+        "return_attention", "scan_complete", "unavailable_count", "observed_at", "read_command", "instruction"])) return undefined;
   return agenda;
 }
 
 /** A pending Manager Inbox read already delivers these scoped request rows. */
-function managerAgendaOpeningFields(value: unknown, requiredReads: unknown[]): string[] | undefined {
-  const agenda = requiredManagerAgenda(value, requiredReads);
+function managerAgendaOpeningFields(agenda: JsonObject | undefined): string[] | undefined {
   if (!agenda) return undefined;
+  if (agenda.return_attention !== undefined && !managerReturnAttention(agenda)
+      && !isDeepStrictEqual(agenda.return_attention, {count: 0, items: [], omitted_count: 0})) return undefined;
   const {incoming_count: incoming, outgoing_count: outgoing, omitted_count: omitted, items} = agenda;
   if (typeof incoming !== "number" || !Number.isSafeInteger(incoming) || incoming < 0
       || typeof outgoing !== "number" || !Number.isSafeInteger(outgoing) || outgoing < 0
       || typeof omitted !== "number" || !Number.isSafeInteger(omitted) || omitted < 0
-      || !Array.isArray(items)
-      || !Number.isSafeInteger(incoming + outgoing) || incoming + outgoing !== items.length + omitted
-      || Buffer.byteLength(JSON.stringify(items), "utf8") < 2048) return undefined;
+      || !Number.isSafeInteger(incoming + outgoing) || omitted > incoming + outgoing
+      || (Array.isArray(items) && (incoming + outgoing !== items.length + omitted
+        || Buffer.byteLength(JSON.stringify(items), "utf8") < 2048))) return undefined;
   const fields = ["incoming_count", "outgoing_count", "scan_complete"];
   if (omitted === 0) return fields;
   // A complete scan can have a bounded display. Preserve the omission count
@@ -1271,8 +1290,7 @@ function managerAgendaOpeningFields(value: unknown, requiredReads: unknown[]): s
 }
 
 /** Keep only returned-result identities in the first page; full Inbox text stays on its owner read. */
-function managerReturnAttention(value: unknown, requiredReads: unknown[]): JsonObject | undefined {
-  const agenda = requiredManagerAgenda(value, requiredReads);
+function managerReturnAttention(agenda: JsonObject | undefined): JsonObject | undefined {
   const attention = jsonObject(agenda?.return_attention);
   if (!attention || !known(attention, ["count", "items", "omitted_count"])
       || typeof attention.count !== "number" || !Number.isSafeInteger(attention.count) || attention.count <= 0
@@ -1385,14 +1403,20 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   const requiredInboxReads = ((normalWork || replanningBeforeWork) && channel?.must_attempt === true || recoveryReads)
     && Array.isArray(channel?.required_reads)
     ? channel.required_reads : [];
+  const work = ["interaction_contract", "agent_channel", "work_context"];
   const sources = object(channel?.work_context)?.sources;
-  const sourceRows = Array.isArray(sources) ? sources.map((source, index) => ({source, index})) : [];
-  const attentionSources = sourceRows.filter(({source}) => managerReturnAttention(source, requiredInboxReads));
+  const sourceRows = Array.isArray(sources) ? sources.map((source, index) => ({
+    source, index, agenda: requiredManagerAgenda(source, requiredInboxReads,
+      supportingSource && details && details.path === supportingSource.path && details.sha256 === supportingSource.sha256
+        ? pointer([...work, "sources", index, "content", "unfinished_delegations"]) : undefined),
+  })) : [];
+  const attentionSources = sourceRows.filter(({agenda}) => managerReturnAttention(agenda));
   const requiredReadsPath = ["interaction_contract", "agent_channel", "required_reads"];
   if (!attentionSources.length) include(...requiredReadsPath);
-  const work = ["interaction_contract", "agent_channel", "work_context"];
+  const workQuestion = object(object(channel?.work_context)?.stride_meta_goal);
+  const measuredQuestion = object(workQuestion?.meta_goal)?.measurement_basis !== undefined;
   include(...work, "instruction");
-  if (normalWork && object(channel?.work_context)?.stride_meta_goal) {
+  if (normalWork && workQuestion && !measuredQuestion) {
     include(...work, "stride_meta_goal");
   }
   if (deferredReentry) {
@@ -1409,21 +1433,31 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       include(...work, "sources", index, "content", "unfinished_delegations", "return_attention");
     }
   }
+  if (normalWork && measuredQuestion) include(...work, "stride_meta_goal");
   const selectedTodo = object(context.selected_todo);
   const identityAgent = object(context.agent_identity)?.agent_id;
   const agentId = context.agent_id ?? identityAgent;
   // Deliver the opted-in decision cue before work, while the candidate or
   // test can still change. The template and evidence stay on their owner read.
-  if (replanReversal) {
-    for (const field of replanReversal.fields) include(...replanReversal.path, field);
-  }
   const metaGoal = inlineReplan ? scopedReplanMetaGoalMeasurements(context) : undefined;
   if (metaGoal) {
     include(...metaGoal.path, "meta_goal");
     include(...metaGoal.path, "decision_ref");
+    if (metaGoal.entry.question_ref) include(...metaGoal.path, "question_ref");
     const evidence = metaGoal.entry.evidence as JsonObject[];
     evidence.forEach((row, index) => {
-      if (jsonObject(jsonObject(row)?.measurement_preview)) include(...metaGoal.path, "evidence", index);
+      if (row.verification_result) {
+        include(...metaGoal.path, "evidence", index, "evidence_ref");
+        include(...metaGoal.path, "evidence", index, "verification_result");
+      }
+    });
+  }
+  if (replanReversal) {
+    for (const field of replanReversal.fields) include(...replanReversal.path, field);
+  }
+  if (metaGoal) {
+    (metaGoal.entry.evidence as JsonObject[]).forEach((row, index) => {
+      if (jsonObject(row.measurement_preview)) include(...metaGoal.path, "evidence", index);
     });
   }
   if (context.effective_action === EffectiveAction.NORMAL_RUN && context.normal_delivery_allowed === true
@@ -1436,7 +1470,6 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
           || view.agent_id !== agentId || (view.todo_id !== undefined && view.todo_id !== selectedTodo.todo_id)
           || typeof object(graph?.work_yardstick_capture)?.guidance !== "string") continue;
       const graphPath = [...work, "sources", index, "content", "graph"];
-      include(...graphPath, "work_yardstick_capture", "guidance");
       const measurements = graph?.work_measurements;
       if (Array.isArray(measurements)) {
         const current = measurements.findIndex(card => object(card)?.todo_id === selectedTodo.todo_id);
@@ -1444,9 +1477,15 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       }
       const cues = graph?.work_yardsticks;
       if (Array.isArray(cues)) {
-        const current = cues.findIndex(cue => object(cue)?.todo_id === selectedTodo.todo_id);
+        const current = cues.findIndex(value => {
+          const cue = object(value);
+          return cue && cue.todo_id === selectedTodo.todo_id && (!workQuestion || workQuestion.agent_id === agentId
+            && object(workQuestion.meta_goal)?.todo_id === selectedTodo.todo_id && matchesQuestionYardstick(workQuestion, cue));
+        });
         if (current >= 0) include(...graphPath, "work_yardsticks", current);
       }
+      // Read existing comparisons before instructions for recording another one.
+      include(...graphPath, "work_yardstick_capture", "guidance");
       break;
     }
   }
@@ -1469,7 +1508,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   const hasText = (source: unknown): boolean => typeof object(object(source)?.content)?.text === "string";
   const deferredSuggestedOutcomes: string[] = [];
   sourceRows.sort((left, right) => Number(hasText(right.source)) - Number(hasText(left.source)));
-  sourceRows.forEach(({source: _source, index}) => {
+  sourceRows.forEach(({source: _source, index, agenda}) => {
     const source = [...work, "sources", index];
     for (const field of ["source", "kind", "reason", "ordering", "command"])
       include(...source, field);
@@ -1482,7 +1521,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       include(...source, "content", field);
     include(...source, "content", "read_complete");
     const agendaPath = [...source, "content", "unfinished_delegations"];
-    const agendaFields = managerAgendaOpeningFields(_source, requiredInboxReads);
+    const agendaFields = managerAgendaOpeningFields(agenda);
     if (agendaFields) {
       for (const field of agendaFields) include(...agendaPath, field);
     } else include(...agendaPath);

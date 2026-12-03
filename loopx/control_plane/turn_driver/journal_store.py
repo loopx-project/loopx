@@ -9,6 +9,7 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 
+from ...authority import validate_public_safe_text
 from ...file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
 from ..coordination.shadow_management import (
     runtime_artifact_lock_target,
@@ -20,6 +21,8 @@ from ..effect_runtime import (
     effect_runtime_request_scope,
     effect_runtime_result,
 )
+from ..quota.codex_session_usage import CODEX_USAGE_PROVIDER
+from ..quota.usage_collector import build_compact_usage_row
 from .turn_journal_runtime import (
     write_turn_journal,
 )
@@ -46,6 +49,69 @@ def load_turn_journal(path: Path) -> dict[str, Any] | None:
     ):
         raise ValueError("LoopX Turn journal has an unsupported schema")
     return value
+
+
+def _host_attempt_usage_row(
+    turn_key: str, attempt: int, measurement: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    counts = [measurement.get("input_tokens"), measurement.get("output_tokens")]
+    if "cache_tokens" in measurement:
+        counts.append(measurement["cache_tokens"])
+    if any(type(count) is not int or not 0 <= count <= 2**53 - 1 for count in counts):
+        return None
+    if not (counts[0] or counts[1]) or (len(counts) == 3 and counts[2] > counts[0]):
+        return None
+    model = measurement.get("model")
+    if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}", model):
+        return None
+    try:
+        validate_public_safe_text("Codex model", model)
+        return build_compact_usage_row(
+            input_tokens=counts[0],
+            output_tokens=counts[1],
+            cache_tokens=measurement.get("cache_tokens"),
+            provider=CODEX_USAGE_PROVIDER,
+            model=model,
+            source_snapshot_id=f"{turn_key}:host-attempt:{attempt}",
+        )
+    except ValueError:
+        return None
+
+
+def record_host_attempt_usage(
+    journal: dict[str, Any], measurement: Mapping[str, Any] | None,
+) -> None:
+    """Attach an observation to the reserved Host attempt before its next checkpoint."""
+    observations = journal.get("host_attempt_usage")
+    if measurement is None or not isinstance(observations, dict):
+        return
+    attempt = journal["host_attempt_count"]
+    row = _host_attempt_usage_row(journal["turn_key"], attempt, measurement)
+    if row is not None:
+        observations.setdefault(str(attempt), row)
+
+
+def project_host_attempt_usage(journal: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Project exact, content-free measurements from a lineage-checked journal."""
+    observations = journal.get("host_attempt_usage")
+    total = journal.get("host_attempt_count")
+    if not isinstance(observations, Mapping) or type(total) is not int or not 1 <= total <= 2**53 - 1:
+        return None
+    measurements = []
+    for key, observation in observations.items():
+        if not isinstance(key, str) or not re.fullmatch(r"[1-9][0-9]{0,15}", key):
+            continue
+        attempt = int(key)
+        if attempt > total or not isinstance(observation, Mapping):
+            continue
+        row = _host_attempt_usage_row(journal["turn_key"], attempt, observation)
+        if row is not None and row == observation:
+            measurements.append({"attempt": attempt, "usage": row})
+    return {
+        "recorded_attempts": total,
+        "measurements": sorted(measurements, key=lambda entry: entry["attempt"]),
+        "unobserved_attempts": total - len(measurements),
+    }
 
 
 def journal_committed_effect_id(journal: Mapping[str, Any]) -> str | None:

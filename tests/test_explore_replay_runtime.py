@@ -400,6 +400,15 @@ def test_replay_point_atomically_binds_cursor_and_adapter_state() -> None:
     assert registry.release(point.replay_point_id) == released
 
 
+def _capture_agent_cursor(registry, trace, agent_states, adapter):
+    return registry.capture_at_head(
+        trace,
+        _agent_cursor(),
+        agent_state_store=agent_states,
+        adapter=adapter,
+    )
+
+
 def test_capture_failure_leaves_no_partial_replay_point() -> None:
     trace = TraceLog("trace-3", "branch-main")
     agent_states = SyntheticAgentStateStore()
@@ -410,12 +419,7 @@ def test_capture_failure_leaves_no_partial_replay_point() -> None:
     )
 
     with pytest.raises(SyntheticReplayError, match="adapter capture failed"):
-        registry.capture_at_head(
-            trace,
-            _agent_cursor(),
-            agent_state_store=agent_states,
-            adapter=adapter,
-        )
+        _capture_agent_cursor(registry, trace, agent_states, adapter)
 
     assert registry.records() == ()
     assert trace.events == ()
@@ -431,12 +435,7 @@ def test_non_replayable_marker_has_no_adapter_binding() -> None:
         event_id_factory=lambda: "event-marker",
     )
 
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
     assert point.fidelity == ReplayFidelity.NON_REPLAYABLE
     assert fidelity_meets(ReplayFidelity.EXACT, ReplayFidelity.SEMANTIC_EQUIVALENT)
     assert not fidelity_meets(
@@ -457,12 +456,7 @@ def test_failed_release_is_retryable_without_double_releasing_agent_state() -> N
         id_factory=lambda: "replay-retry-release",
         event_id_factory=lambda: "event-retry-release",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
 
     with pytest.raises(SyntheticReplayError, match="adapter release failed"):
         registry.release(point.replay_point_id)
@@ -609,12 +603,7 @@ def test_capture_commit_failure_reports_compensation_and_orphan_state(
     )
 
     with pytest.raises(ValueError, match="event_id is duplicated") as raised:
-        registry.capture_at_head(
-            trace,
-            _agent_cursor(),
-            agent_state_store=agent_states,
-            adapter=adapter,
-        )
+        _capture_agent_cursor(registry, trace, agent_states, adapter)
 
     metrics = registry.metrics()
     assert metrics["capture_failure_count"] == 1
@@ -639,12 +628,7 @@ def test_isolated_child_sessions_overlap_only_with_distinct_runtime_keys() -> No
         id_factory=lambda: "replay-child-parallel",
         event_id_factory=lambda: "event-child-parallel",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
     barrier = threading.Barrier(2)
     lock = threading.Lock()
     active = 0
@@ -712,12 +696,7 @@ def test_process_isolated_children_parallelize_with_distinct_worker_identities()
         id_factory=lambda: "replay-process-workers",
         event_id_factory=lambda: "event-process-workers",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
     barrier = threading.Barrier(2)
 
     def execute(context: object) -> str:
@@ -762,12 +741,7 @@ def test_process_isolated_children_downgrade_when_worker_identity_is_reused() ->
         id_factory=lambda: "replay-reused-worker",
         event_id_factory=lambda: "event-reused-worker",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
     active = 0
     max_active = 0
 
@@ -826,12 +800,7 @@ def test_child_group_uses_serial_fallback_without_two_sided_isolation() -> None:
         id_factory=lambda: "replay-child-fallback",
         event_id_factory=lambda: "event-child-fallback",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
     lock = threading.Lock()
     active = 0
     max_active = 0
@@ -889,12 +858,7 @@ def test_isolated_child_group_downgrades_parallel_without_adapter_grant() -> Non
         id_factory=lambda: "replay-child-downgrade",
         event_id_factory=lambda: "event-child-downgrade",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
     active = 0
     max_active = 0
 
@@ -942,12 +906,7 @@ def test_isolated_child_group_rejects_reused_adapter_child_key() -> None:
         id_factory=lambda: "replay-child-duplicate",
         event_id_factory=lambda: "event-child-duplicate",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
 
     with pytest.raises(ValueError, match="child keys must be unique"):
         registry.run_child_group_from(
@@ -987,12 +946,7 @@ def test_isolated_child_execution_failure_releases_child_and_keeps_parent_ready(
         id_factory=lambda: "replay-child-execution-failure",
         event_id_factory=lambda: "event-child-execution-failure",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
 
     def fail_after_fork(_: object) -> None:
         raise SyntheticReplayError("isolated suffix failed")
@@ -1028,12 +982,7 @@ def test_parallel_child_group_is_all_settled_when_one_suffix_fails() -> None:
         id_factory=lambda: "replay-child-all-settled",
         event_id_factory=lambda: "event-child-all-settled",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
     barrier = threading.Barrier(2)
     completed: list[str] = []
 
@@ -1088,12 +1037,7 @@ def test_child_release_failure_quarantines_parent_without_duplicate_cleanup() ->
         id_factory=lambda: "replay-child-release-failure",
         event_id_factory=lambda: "event-child-release-failure",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
 
     with pytest.raises(SyntheticReplayError, match="child release failed"):
         registry.run_child_group_from(
@@ -1129,12 +1073,7 @@ def test_intent_denial_blocks_suffix_without_quarantining_parent() -> None:
         id_factory=lambda: "replay-intent-denied",
         event_id_factory=lambda: "event-intent-denied",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
     executed = False
 
     def execute(_: object) -> None:
@@ -1177,12 +1116,7 @@ def test_outcome_denial_cleans_child_then_quarantines_parent() -> None:
         id_factory=lambda: "replay-outcome-denied",
         event_id_factory=lambda: "event-outcome-denied",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
 
     with pytest.raises(ReplayRiskRejectedError, match="outcome denied") as raised:
         registry.run_child_group_from(
@@ -1219,12 +1153,7 @@ def test_allowed_risk_assessments_are_recorded_without_runtime_handles() -> None
         id_factory=lambda: "replay-risk-allowed",
         event_id_factory=lambda: "event-risk-allowed",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
 
     result = registry.run_child_group_from(
         point.replay_point_id,
@@ -1265,12 +1194,7 @@ def test_partial_child_risk_protocol_is_rejected_before_fork() -> None:
         id_factory=lambda: "replay-partial-risk",
         event_id_factory=lambda: "event-partial-risk",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
 
     with pytest.raises(ValueError, match="must implement both protocol methods"):
         registry.run_child_group_from(
@@ -1554,12 +1478,7 @@ def test_full_scope_composes_adaptive_children_risk_and_promotion() -> None:
         id_factory=lambda: "replay-full-scope",
         event_id_factory=lambda: "event-replay-full-scope",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
     first_effect = TraceEvent(
         event_id="event-first-effect",
         trace_id=trace.trace_id,
@@ -1729,12 +1648,7 @@ def test_settled_child_group_preserves_safe_sibling_after_intent_denial() -> Non
         id_factory=lambda: "replay-child-settled",
         event_id_factory=lambda: "event-child-settled",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
     executed: list[str] = []
 
     results = registry.run_child_group_settled_from(
@@ -1787,12 +1701,7 @@ def test_settled_child_group_still_quarantines_unsafe_outcome() -> None:
         id_factory=lambda: "replay-child-settled-unsafe",
         event_id_factory=lambda: "event-child-settled-unsafe",
     )
-    point = registry.capture_at_head(
-        trace,
-        _agent_cursor(),
-        agent_state_store=agent_states,
-        adapter=adapter,
-    )
+    point = _capture_agent_cursor(registry, trace, agent_states, adapter)
 
     with pytest.raises(ReplayRiskRejectedError) as denied:
         registry.run_child_group_settled_from(

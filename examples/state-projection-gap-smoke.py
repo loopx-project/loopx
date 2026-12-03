@@ -198,6 +198,17 @@ def test_refresh_state_warns() -> None:
         assert "requires_todo_expansion=True" in markdown, markdown
 
 
+def _eligible_quota():
+    return {
+        "compute": 1.0,
+        "slot_minutes": 1,
+        "allowed_slots": 1440,
+        "spent_slots": 0,
+        "state": "eligible",
+        "reason": "eligible fixture",
+    }
+
+
 def test_quota_routes_gap_to_projection_repair(gap: dict) -> None:
     status_payload = {
         "ok": True,
@@ -233,14 +244,7 @@ def test_quota_routes_gap_to_projection_repair(gap: dict) -> None:
                     "recommended_action": (
                         "Run the trace reducer backfill and validate the benchmark compact output."
                     ),
-                    "quota": {
-                        "compute": 1.0,
-                        "slot_minutes": 1,
-                        "allowed_slots": 1440,
-                        "spent_slots": 0,
-                        "state": "eligible",
-                        "reason": "eligible fixture",
-                    },
+                    "quota": _eligible_quota(),
                     "project_asset": {
                         "owner": "codex",
                         "next_action": (
@@ -248,14 +252,7 @@ def test_quota_routes_gap_to_projection_repair(gap: dict) -> None:
                         ),
                         "stop_condition": "stop on fixture boundary",
                         "state_projection_gap": gap,
-                        "quota": {
-                            "compute": 1.0,
-                            "slot_minutes": 1,
-                            "allowed_slots": 1440,
-                            "spent_slots": 0,
-                            "state": "eligible",
-                            "reason": "eligible fixture",
-                        },
+                        "quota": _eligible_quota(),
                     },
                     "state_projection_gap": gap,
                 }
@@ -335,14 +332,7 @@ def test_quota_revalidates_stale_user_wait_gap_with_current_parser() -> None:
                     "recommended_action": (
                         "Keep/suppress decision packet rows in the runner sidecar."
                     ),
-                    "quota": {
-                        "compute": 1.0,
-                        "slot_minutes": 1,
-                        "allowed_slots": 1440,
-                        "spent_slots": 0,
-                        "state": "eligible",
-                        "reason": "eligible fixture",
-                    },
+                    "quota": _eligible_quota(),
                     "project_asset": {
                         "owner": "codex",
                         "next_action": (
@@ -352,14 +342,7 @@ def test_quota_revalidates_stale_user_wait_gap_with_current_parser() -> None:
                         "state_projection_gap": stale_technical_gap,
                         "user_todos": {"open_count": 0, "items": []},
                         "agent_todos": open_agent_todos,
-                        "quota": {
-                            "compute": 1.0,
-                            "slot_minutes": 1,
-                            "allowed_slots": 1440,
-                            "spent_slots": 0,
-                            "state": "eligible",
-                            "reason": "eligible fixture",
-                        },
+                        "quota": _eligible_quota(),
                     },
                     "state_projection_gap": stale_technical_gap,
                 }

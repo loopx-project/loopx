@@ -3150,6 +3150,14 @@ def test_open_completion_todo_accepts_only_matching_in_flight_writeback(
     )
 
 
+def _check_prior_turn(registry_path, runtime, prior_turn_id):
+    return _run_cli(
+        registry_path, runtime, "quota", "should-run", "--codex-app",
+        "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+        "--turn-instance-id", prior_turn_id, "--todo-id", TODO_ID,
+    )
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_unterminated_prior_guard_is_not_a_recovery_precondition(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
@@ -3161,11 +3169,7 @@ def test_unterminated_prior_guard_is_not_a_recovery_precondition(
         project, runtime, registry_path = _write_fixture(case_root)
         _initialize_fixture_authority(project, runtime, provider=provider)
         prior_turn_id = f"turn-{case}-prior"
-        rc, prior = _run_cli(
-            registry_path, runtime, "quota", "should-run", "--codex-app",
-            "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
-            "--turn-instance-id", prior_turn_id, "--todo-id", TODO_ID,
-        )
+        rc, prior = _check_prior_turn(registry_path, runtime, prior_turn_id)
         assert rc == 0, prior
         assert prior["heartbeat_receipt"]["closeout_required"] is True
         log = runtime / "goals" / GOAL_ID / "rollout-event-log.jsonl"
@@ -3213,21 +3217,7 @@ def test_recovery_does_not_bind_current_replan_and_reenters_same_turn(
     prior_turn_id = "turn-unsettled-prior"
 
     _initialize_fixture_authority(project, runtime, provider=provider)
-    prior_rc, prior = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        prior_turn_id,
-        "--todo-id",
-        TODO_ID,
-    )
+    prior_rc, prior = _check_prior_turn(registry_path, runtime, prior_turn_id)
     assert prior_rc == 0, prior
     assert prior["heartbeat_receipt"]["closeout_required"] is True
 
@@ -3380,21 +3370,7 @@ def test_recovery_guard_accepts_the_todo_it_must_settle(
     recovery_turn_id = "turn-unsettled-bound-recovery"
 
     _initialize_fixture_authority(project, runtime)
-    prior_rc, prior = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        prior_turn_id,
-        "--todo-id",
-        TODO_ID,
-    )
+    prior_rc, prior = _check_prior_turn(registry_path, runtime, prior_turn_id)
     assert prior_rc == 0, prior
     assert prior["heartbeat_receipt"]["closeout_required"] is True
 
@@ -3426,21 +3402,7 @@ def test_prior_turn_with_several_receipts_recovers_once(tmp_path: Path) -> None:
     project, runtime, registry_path = _write_fixture(tmp_path)
     prior_turn_id = "turn-multi-receipt-prior"
     _initialize_fixture_authority(project, runtime)
-    prior_rc, prior = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        prior_turn_id,
-        "--todo-id",
-        TODO_ID,
-    )
+    prior_rc, prior = _check_prior_turn(registry_path, runtime, prior_turn_id)
     assert prior_rc == 0, prior
     assert prior["heartbeat_receipt"]["closeout_required"] is True
 
@@ -3776,6 +3738,39 @@ def test_prior_host_closeout_reads_archived_exact_todo(
     assert observed["quota"]["spent_slots"] == prior["quota"]["spent_slots"]
 
 
+def _check_turn_quota(registry_path, runtime):
+    return _run_cli(
+        registry_path,
+        runtime,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--turn-instance-id",
+        TURN_ID,
+    )
+
+
+def _spend_bound_turn(binding, registry_path, runtime):
+    spend_args = (
+        "quota",
+        "spend-slot",
+        "--goal-id",
+        GOAL_ID,
+        "--slots",
+        "1",
+        "--source",
+        "heartbeat",
+        "--execute",
+        *binding,
+    )
+    spend_rc, spend = _run_cli(registry_path, runtime, *spend_args)
+    return spend_args, spend_rc, spend
+
+
 def test_standard_codex_app_settlement_is_receipted_and_idempotent(
     tmp_path: Path, scheduler_host_home: Path,
 ) -> None:
@@ -3903,19 +3898,7 @@ def test_standard_codex_app_settlement_is_receipted_and_idempotent(
     assert fresh_guard["selected_todo"]["todo_id"] == successor_id
     assert fresh_guard["heartbeat_receipt"]["turn_instance_id"] == "turn-settlement-cli-successor"
 
-    spend_args = (
-        "quota",
-        "spend-slot",
-        "--goal-id",
-        GOAL_ID,
-        "--slots",
-        "1",
-        "--source",
-        "heartbeat",
-        "--execute",
-        *binding,
-    )
-    spend_rc, spend = _run_cli(registry_path, runtime, *spend_args)
+    spend_args, spend_rc, spend = _spend_bound_turn(binding, registry_path, runtime)
     replay_rc, replay = _run_cli(registry_path, runtime, *spend_args)
 
     assert spend_rc == 0, spend
@@ -3928,19 +3911,7 @@ def test_standard_codex_app_settlement_is_receipted_and_idempotent(
     assert replay["appended"] is False
     assert _spend_run_count(runtime) == 1
 
-    settled_replay_rc, settled_replay = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        TURN_ID,
-    )
+    settled_replay_rc, settled_replay = _check_turn_quota(registry_path, runtime)
     assert settled_replay_rc == 0, settled_replay
     assert settled_replay["decision"] == "skip"
     assert settled_replay["effective_action"] == "heartbeat_settled_skip"
@@ -4091,19 +4062,7 @@ def _assert_material_monitor_writeback_can_add_workspace_before_spend(
     )
 
     _initialize_fixture_authority(project, runtime)
-    guard_rc, guard = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        TURN_ID,
-    )
+    guard_rc, guard = _check_turn_quota(registry_path, runtime)
     assert guard_rc == 0, guard
     assert (
         guard["heartbeat_receipt"]["delivery_workspace_causality"]["requirement"]
@@ -4362,19 +4321,7 @@ def test_same_turn_identityless_guard_upgrades_and_settles_full_chain(
     assert successor_guard_rc == 0, successor_guard
     assert successor_guard["selected_todo"]["todo_id"] == successor_id
 
-    spend_args = (
-        "quota",
-        "spend-slot",
-        "--goal-id",
-        GOAL_ID,
-        "--slots",
-        "1",
-        "--source",
-        "heartbeat",
-        "--execute",
-        *binding,
-    )
-    spend_rc, spend = _run_cli(registry_path, runtime, *spend_args)
+    spend_args, spend_rc, spend = _spend_bound_turn(binding, registry_path, runtime)
     spend_replay_rc, spend_replay = _run_cli(registry_path, runtime, *spend_args)
 
     assert spend_rc == 0, spend
@@ -4940,16 +4887,8 @@ def test_todo_guard_defers_replan_obligation_created_after_admission(
     assert refresh["turn_instance_id"] == identity["turn_instance_id"]
 
 
-def test_legacy_todo_guard_keeps_current_replan_gate_strict(
-    tmp_path: Path,
-) -> None:
-    project, runtime, registry_path = _write_fixture(tmp_path)
-    _configure_selected_todo_replan_fixture(project, registry_path)
-    _initialize_git_checkout(project)
-    turn_instance_id = "turn-legacy-replan-guard"
-
-    _initialize_fixture_authority(project, runtime)
-    guard_rc, guard = _run_cli(
+def _check_codex_quota(registry_path, runtime, turn_instance_id):
+    return _run_cli(
         registry_path,
         runtime,
         "quota",
@@ -4962,6 +4901,18 @@ def test_legacy_todo_guard_keeps_current_replan_gate_strict(
         "--turn-instance-id",
         turn_instance_id,
     )
+
+
+def test_legacy_todo_guard_keeps_current_replan_gate_strict(
+    tmp_path: Path,
+) -> None:
+    project, runtime, registry_path = _write_fixture(tmp_path)
+    _configure_selected_todo_replan_fixture(project, registry_path)
+    _initialize_git_checkout(project)
+    turn_instance_id = "turn-legacy-replan-guard"
+
+    _initialize_fixture_authority(project, runtime)
+    guard_rc, guard = _check_codex_quota(registry_path, runtime, turn_instance_id)
     assert guard_rc == 0, guard
     assert guard["decision"] == "autonomous_replan_required", guard
 
@@ -5479,12 +5430,7 @@ def test_host_owned_turn_executes_projected_selection_and_replays_identity(
     assert _spend_run_count(runtime) == 1
 
 
-def test_agent_can_select_eligible_todo_outside_bounded_suggestions(
-    tmp_path: Path,
-) -> None:
-    project, runtime, registry_path = _write_fixture(tmp_path)
-    _configure_selectable_alternative(project)
-    turn_instance_id = "turn-agent-selection-invalid"
+def _begin_guarded_turn(turn_instance_id, project, runtime, registry_path):
     guard_args = (
         "quota",
         "should-run",
@@ -5498,6 +5444,16 @@ def test_agent_can_select_eligible_todo_outside_bounded_suggestions(
     )
     _initialize_fixture_authority(project, runtime)
     first_rc, first = _run_cli(registry_path, runtime, *guard_args)
+    return guard_args, first_rc, first
+
+
+def test_agent_can_select_eligible_todo_outside_bounded_suggestions(
+    tmp_path: Path,
+) -> None:
+    project, runtime, registry_path = _write_fixture(tmp_path)
+    _configure_selectable_alternative(project)
+    turn_instance_id = "turn-agent-selection-invalid"
+    guard_args, first_rc, first = _begin_guarded_turn(turn_instance_id, project, runtime, registry_path)
     selected_rc, selected = _run_cli(
         registry_path,
         runtime,
@@ -5550,19 +5506,7 @@ def test_agent_can_select_an_owned_todo_outside_every_bounded_lane(
     project, runtime, registry_path = _write_fixture(tmp_path)
     _configure_deep_alternative(project)
     turn_instance_id = "turn-agent-selection-beyond-lanes"
-    guard_args = (
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        turn_instance_id,
-    )
-    _initialize_fixture_authority(project, runtime)
-    first_rc, first = _run_cli(registry_path, runtime, *guard_args)
+    guard_args, first_rc, first = _begin_guarded_turn(turn_instance_id, project, runtime, registry_path)
     selected_rc, selected = _run_cli(
         registry_path,
         runtime,
@@ -5605,19 +5549,7 @@ def test_same_turn_can_select_eligible_todo_created_after_unbound_receipt(
     project, runtime, registry_path = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     turn_instance_id = "turn-agent-selection-after-todo-create"
-    guard_args = (
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        turn_instance_id,
-    )
-    _initialize_fixture_authority(project, runtime)
-    first_rc, first = _run_cli(registry_path, runtime, *guard_args)
+    guard_args, first_rc, first = _begin_guarded_turn(turn_instance_id, project, runtime, registry_path)
     assert first_rc == 0, first
     assert "settlement_identity" not in first["heartbeat_receipt"]
 
@@ -6477,19 +6409,7 @@ def test_pending_action_selection_does_not_preempt_newly_due_monitor(
     project, runtime, registry_path = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     turn_instance_id = "turn-pending-selection-monitor-preemption"
-    guard_args = (
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        turn_instance_id,
-    )
-    _initialize_fixture_authority(project, runtime)
-    first_rc, first = _run_cli(registry_path, runtime, *guard_args)
+    guard_args, first_rc, first = _begin_guarded_turn(turn_instance_id, project, runtime, registry_path)
     assert first_rc == 0, first
     assert "settlement_identity" not in first["heartbeat_receipt"]
 
@@ -6651,19 +6571,7 @@ def test_pending_action_selection_can_bind_exact_newly_due_monitor(
     project, runtime, registry_path = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     turn_instance_id = "turn-pending-selection-exact-due-monitor"
-    guard_args = (
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        turn_instance_id,
-    )
-    _initialize_fixture_authority(project, runtime)
-    first_rc, first = _run_cli(registry_path, runtime, *guard_args)
+    guard_args, first_rc, first = _begin_guarded_turn(turn_instance_id, project, runtime, registry_path)
     assert first_rc == 0, first
     assert "settlement_identity" not in first["heartbeat_receipt"]
 
@@ -7045,19 +6953,7 @@ def test_pending_action_selection_does_not_commit_after_new_user_gate(
     project, runtime, registry_path = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     turn_instance_id = "turn-pending-selection-user-gate"
-    guard_args = (
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        turn_instance_id,
-    )
-    _initialize_fixture_authority(project, runtime)
-    first_rc, first = _run_cli(registry_path, runtime, *guard_args)
+    guard_args, first_rc, first = _begin_guarded_turn(turn_instance_id, project, runtime, registry_path)
     assert first_rc == 0, first
     assert "settlement_identity" not in first["heartbeat_receipt"]
 
@@ -7119,19 +7015,7 @@ def test_todoless_autonomous_replan_settles_quota_refresh_spend_chain(
     _initialize_fixture_authority(project, runtime)
     turn_instance_id = "turn-autonomous-replan-settlement-1"
 
-    guard_rc, guard = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        turn_instance_id,
-    )
+    guard_rc, guard = _check_codex_quota(registry_path, runtime, turn_instance_id)
 
     assert guard_rc == 0, guard
     assert guard["decision"] == "autonomous_replan_required", guard
@@ -7253,19 +7137,7 @@ def test_todoless_autonomous_replan_settles_quota_refresh_spend_chain(
     assert replay["appended"] is False
     assert _spend_run_count(runtime) == 1
 
-    settled_rc, settled = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        turn_instance_id,
-    )
+    settled_rc, settled = _check_codex_quota(registry_path, runtime, turn_instance_id)
 
     assert settled_rc == 0, settled
     assert settled["decision"] == "skip", settled
@@ -7451,19 +7323,7 @@ def test_todoless_blocked_replan_settles_read_only_external_evidence_without_wor
     turn_instance_id = "turn-autonomous-replan-blocked-external-evidence"
 
     _initialize_fixture_authority(project, runtime)
-    guard_rc, guard = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        turn_instance_id,
-    )
+    guard_rc, guard = _check_codex_quota(registry_path, runtime, turn_instance_id)
 
     assert guard_rc == 0, guard
     assert guard["decision"] == "autonomous_replan_required", guard
@@ -7705,19 +7565,7 @@ def test_autonomous_replan_semantic_delta_keeps_accountable_receipt_chain(
     turn_instance_id = "turn-autonomous-replan-semantic-1"
 
     _initialize_fixture_authority(project, runtime, provider=provider)
-    guard_rc, guard = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        turn_instance_id,
-    )
+    guard_rc, guard = _check_codex_quota(registry_path, runtime, turn_instance_id)
     assert guard_rc == 0, guard
     assert guard["decision"] == "autonomous_replan_required", guard
     assert guard["selected_todo"]["todo_id"] == SELECTED_REPLAN_TODO_ID
@@ -7904,19 +7752,7 @@ def test_open_replan_rejects_missing_semantic_delta_before_durable_write(
     turn_instance_id = "turn-autonomous-replan-noop-1"
 
     _initialize_fixture_authority(project, runtime)
-    guard_rc, guard = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        turn_instance_id,
-    )
+    guard_rc, guard = _check_codex_quota(registry_path, runtime, turn_instance_id)
     assert guard_rc == 0, guard
     assert guard["decision"] == "autonomous_replan_required", guard
     assert guard["selected_todo"]["todo_id"] == SELECTED_REPLAN_TODO_ID
@@ -8327,19 +8163,7 @@ def test_peer_refresh_rejects_implicit_canonical_workspace_before_writeback(
         "--turn-instance-id",
         TURN_ID,
     )
-    _guard_rc, guard = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        TURN_ID,
-    )
+    _guard_rc, guard = _check_turn_quota(registry_path, runtime)
     assert guard["heartbeat_receipt"]["settlement_identity"]["todo_id"] == TODO_ID
 
     registry = json.loads(registry_path.read_text(encoding="utf-8"))
@@ -8620,19 +8444,7 @@ def test_same_turn_receipt_replay_defers_newly_due_higher_priority_monitor(
     assert refresh_replay["idempotent_replay"] is True
     assert _classification_count(runtime, "receipt_bound_delivery_validated") == 1
 
-    spend_args = (
-        "quota",
-        "spend-slot",
-        "--goal-id",
-        GOAL_ID,
-        "--slots",
-        "1",
-        "--source",
-        "heartbeat",
-        "--execute",
-        *binding,
-    )
-    spend_rc, spend = _run_cli(registry_path, runtime, *spend_args)
+    spend_args, spend_rc, spend = _spend_bound_turn(binding, registry_path, runtime)
     spend_replay_rc, spend_replay = _run_cli(
         registry_path,
         runtime,
@@ -9018,19 +8830,7 @@ def test_read_only_settlement_omits_non_causal_delivery_workspace(
         TURN_ID,
     )
 
-    guard_rc, guard = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        TURN_ID,
-    )
+    guard_rc, guard = _check_turn_quota(registry_path, runtime)
     assert guard_rc == 0, guard
     assert guard["heartbeat_receipt"]["delivery_workspace_causality"] == {
         "schema_version": "delivery_workspace_causality_v0",
@@ -9133,19 +8933,7 @@ def test_read_only_settlement_omits_non_causal_delivery_workspace(
     )
     assert ordinary_todo["completed_at"]
 
-    spend_args = (
-        "quota",
-        "spend-slot",
-        "--goal-id",
-        GOAL_ID,
-        "--slots",
-        "1",
-        "--source",
-        "heartbeat",
-        "--execute",
-        *binding,
-    )
-    spend_rc, spend = _run_cli(registry_path, runtime, *spend_args)
+    spend_args, spend_rc, spend = _spend_bound_turn(binding, registry_path, runtime)
     replay_rc, replay = _run_cli(registry_path, runtime, *spend_args)
 
     assert spend_rc == 0, spend
@@ -9598,6 +9386,23 @@ def test_exact_later_ack_executes_original_todo_settlement_commands(
     assert rc == 0 and todo["todo"]["status"] == "open", todo
 
 
+def _vision_patch(later_admitted):
+    return {
+        "schema_version": "goal_vision_replan_contract_v0",
+        "state": "vision_patch_proposed",
+        "vision_patch": {"acceptance_summary": "Verified fixture artifact; original work remains open."},
+        "todo_delta": [f"retain:{SELECTED_REPLAN_TODO_ID}"],
+        "path_delta": {
+            "outcome": "replan",
+            "prior_assumption": "Fixture work needs a verified next route.",
+            "observed_reality": "A fixture check supports continuing the existing work.",
+            "retained": ["Original requirements and the existing Todo."],
+            "evidence_refs": ["evidence:fixture-check"],
+        },
+        "stride_decision": later_admitted["replan_action_packet"]["stride_control"]["minimal_example"],
+    }
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("order", [
     "after", "before", "time_after_log_before", "time_before_log_after",
@@ -9619,20 +9424,7 @@ def test_same_second_historical_ack_requires_writeback_after_admission(
     later_admitted = _bind_selected_replan_guard(registry, runtime, project, later_turn)
     assert later_admitted["replan_action_packet"]["obligation_id"] == obligation
     vision = project / "vision.json"
-    vision.write_text(json.dumps({
-        "schema_version": "goal_vision_replan_contract_v0",
-        "state": "vision_patch_proposed",
-        "vision_patch": {"acceptance_summary": "Verified fixture artifact; original work remains open."},
-        "todo_delta": [f"retain:{SELECTED_REPLAN_TODO_ID}"],
-        "path_delta": {
-            "outcome": "replan",
-            "prior_assumption": "Fixture work needs a verified next route.",
-            "observed_reality": "A fixture check supports continuing the existing work.",
-            "retained": ["Original requirements and the existing Todo."],
-            "evidence_refs": ["evidence:fixture-check"],
-        },
-        "stride_decision": later_admitted["replan_action_packet"]["stride_control"]["minimal_example"],
-    }), encoding="utf-8")
+    vision.write_text(json.dumps(_vision_patch(later_admitted)), encoding="utf-8")
     rc, refreshed = _run_cli(
         registry, runtime, "refresh-state", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
         "--todo-id", SELECTED_REPLAN_TODO_ID, "--turn-instance-id", later_turn,
@@ -9743,20 +9535,7 @@ def test_retired_instance_writeback_cannot_drop_same_second_historical_ack(
     later_admitted = _bind_selected_replan_guard(registry, runtime, project, later_turn)
     assert later_admitted["replan_action_packet"]["obligation_id"] == obligation
     vision = project / "vision.json"
-    vision.write_text(json.dumps({
-        "schema_version": "goal_vision_replan_contract_v0",
-        "state": "vision_patch_proposed",
-        "vision_patch": {"acceptance_summary": "Verified fixture artifact; original work remains open."},
-        "todo_delta": [f"retain:{SELECTED_REPLAN_TODO_ID}"],
-        "path_delta": {
-            "outcome": "replan",
-            "prior_assumption": "Fixture work needs a verified next route.",
-            "observed_reality": "A fixture check supports continuing the existing work.",
-            "retained": ["Original requirements and the existing Todo."],
-            "evidence_refs": ["evidence:fixture-check"],
-        },
-        "stride_decision": later_admitted["replan_action_packet"]["stride_control"]["minimal_example"],
-    }), encoding="utf-8")
+    vision.write_text(json.dumps(_vision_patch(later_admitted)), encoding="utf-8")
     rc, refreshed = _run_cli(
         registry, runtime, "refresh-state", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
         "--todo-id", SELECTED_REPLAN_TODO_ID, "--turn-instance-id", later_turn,

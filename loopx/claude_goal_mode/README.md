@@ -12,6 +12,11 @@ with LoopX's deterministic gate).
   goal/agent. It only SETS UP a goal; the work runs under native `/loop`.
 - **Optional hardening** — an opt-in `PreToolUse` `should_run` gate (`--harden`).
 
+An oversized successful `complete_task` reply keeps the Todo status, Turn
+identity and spend result inline. Run `result_details.command` to read the
+complete original receipt when needed, including after Claude exits. Follow
+`next_command` for additional pages. Reading a receipt adds no quota spend.
+
 ## Install (opt-in)
 
 The adapter is **never** installed by the normal LoopX installer. You enable it
