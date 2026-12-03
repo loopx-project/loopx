@@ -947,6 +947,55 @@ test('queued thread message via agentSend preserves expectedLastTurnId across us
     assert.ok(rejectedItem, 'rejected queued item should remain visible in thread.queued with error');
     assert.equal(rejectedItem!.error, 'user_intervened');
     assert.equal(h.store.listTurns(targetThread.id).length, 3);
+
+    // Start a newer normal user turn (Turn D) and click "Retry" (send-now) on the rejected stale queued item:
+    // send-now MUST reject with HTTP 409 user_intervened BEFORE clearing error, reordering, or cancelling Turn D.
+    const turnDRes = await fetch(`http://127.0.0.1:${h.port}/api/threads/${encodeURIComponent(targetThread.id)}/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'newer active user turn D' }),
+    });
+    assert.equal(turnDRes.status, 202);
+    const turnDBody = await turnDRes.json() as Record<string, any>;
+    const turnDId = String(turnDBody.turnId);
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    const turnD = h.adapter.popTurn()!;
+    assert.match(turnD.prompt, /newer active user turn D/);
+
+    const retryStaleRes = await fetch(
+      `http://127.0.0.1:${h.port}/api/threads/${encodeURIComponent(targetThread.id)}/queue/${encodeURIComponent(fencedQueued.queuedId)}/now`,
+      { method: 'POST' },
+    );
+    assert.equal(retryStaleRes.status, 409);
+    assert.equal(((await retryStaleRes.json()) as Record<string, any>).error, 'user_intervened');
+
+    // Active Turn D remains running (never cancelled) and completes normally, while stale steward message never runs.
+    assert.equal(h.manager.activeTurnId(targetThread.id), turnDId);
+    turnD.finish('Turn D done');
+    await waitFor(() => h.store.getThread(targetThread.id)?.status !== 'running');
+    const turnsAfter = h.store.listTurns(targetThread.id);
+    assert.equal(turnsAfter.length, 4);
+    assert.equal(turnsAfter.at(-1)?.turnId, turnDId);
+    const turnDDone = h.store
+      .listEvents(targetThread.id)
+      .find((e) => e.turnId === turnDId && e.type === 'turn.done');
+    assert.equal((turnDDone?.data as Record<string, unknown> | undefined)?.stopReason, 'end_turn');
+    assert.equal(
+      h.adapter.prompts.some((p) => p.text.includes('stale queued steward follow-up')),
+      false,
+    );
+
+    // Stale queued item still retains its error and can still be explicitly retrieved via DELETE to edit & resend.
+    const viewAfterRetry = await fetch(`http://127.0.0.1:${h.port}/api/threads/${encodeURIComponent(targetThread.id)}`)
+      .then((r) => r.json() as Promise<Record<string, any>>);
+    const stillRejected = (viewAfterRetry.queued as Array<Record<string, any>>).find((q) => q.id === fencedQueued.queuedId);
+    assert.equal(stillRejected?.error, 'user_intervened');
+    const takeBackRes = await fetch(
+      `http://127.0.0.1:${h.port}/api/threads/${encodeURIComponent(targetThread.id)}/queue/${encodeURIComponent(fencedQueued.queuedId)}`,
+      { method: 'DELETE' },
+    );
+    assert.equal(takeBackRes.status, 200);
+    assert.match(((await takeBackRes.json()) as Record<string, any>).text, /stale queued steward follow-up/);
   } finally {
     await h.cleanup();
   }

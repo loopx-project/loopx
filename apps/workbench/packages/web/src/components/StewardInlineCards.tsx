@@ -926,6 +926,8 @@ export function StewardStatusDock({
 }) {
   const [openTab, setOpenTab] = useState<DockTab>(null);
   const [dockTier, setDockTier] = useState<DockTierFilter>('all');
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [trayError, setTrayError] = useState<Record<string, string>>({});
   const needsYouCount = waitingGoals.length + (surface?.counts.needsYou ?? 0);
   const inProgressItems = surface?.inProgress ?? [];
   const reviewingItems = surface?.stewardReviewing ?? [];
@@ -933,6 +935,78 @@ export function StewardStatusDock({
   const ledgerItems = ledger && ledger.ledgerCapture !== false ? ledger.items : [];
   const filteredLedgerItems =
     dockTier === 'all' ? ledgerItems : ledgerItems.filter((item) => ledgerItemTier(item) === dockTier);
+  const globalSupervisionOn = surface?.supervisionEnabled === true;
+
+  const runTrayAction = async (itemId: string, fn: () => Promise<unknown>) => {
+    setBusyKey(itemId);
+    setTrayError((prev) => {
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
+    try {
+      await fn();
+      onChanged();
+    } catch (err) {
+      setTrayError((prev) => ({
+        ...prev,
+        [itemId]: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      setBusyKey((cur) => (cur === itemId ? null : cur));
+    }
+  };
+
+  const renderTaskSupervisionControls = (item: StewardSurfaceSnapshot['inProgress'][number]) => {
+    if (!item.taskId || !api) return null;
+    const grant = item.supervisionGrant ?? null;
+    const activeGrant = grant && grant.revokedAt === null ? grant : null;
+    const isBusy = busyKey === item.id;
+    const err = trayError[item.id];
+    const scopeText = activeGrant
+      ? t('loopx.stewardSupervision.granted', activeGrant.actions.join(', '), activeGrant.scopeCwd)
+      : grant?.revokedAt
+        ? t('loopx.stewardSupervision.revoked', item.cwd)
+        : t('loopx.stewardSupervision.notGranted', item.cwd);
+    return (
+      <div className="steward-tray-supervision" data-task-supervision={item.taskId}>
+        <span className="steward-tray-sub">
+          {scopeText}
+          {!globalSupervisionOn ? ` · ${t('loopx.stewardSupervision.globalOff')}` : ''}
+        </span>
+        {activeGrant && api.stewardRevokeTaskSupervision && (
+          <button
+            type="button"
+            className="steward-tray-stop"
+            data-supervision-action="revoke"
+            disabled={isBusy}
+            onClick={() => void runTrayAction(item.id, () => api.stewardRevokeTaskSupervision(item.taskId!))}
+          >
+            {t('loopx.stewardSupervision.revoke')}
+          </button>
+        )}
+        {!activeGrant && api.stewardGrantTaskSupervision && (
+          <button
+            type="button"
+            className="steward-tray-stop"
+            data-supervision-action="grant"
+            disabled={isBusy}
+            onClick={() =>
+              void runTrayAction(item.id, () =>
+                api.stewardGrantTaskSupervision(item.taskId!, {
+                  actions: ['retry', 'review', 'rework'],
+                  scopeCwd: item.cwd,
+                }),
+              )
+            }
+          >
+            {t('loopx.stewardSupervision.grant')}
+          </button>
+        )}
+        {err && <p className="steward-card-err" role="alert">{err}</p>}
+      </div>
+    );
+  };
 
   if (
     needsYouCount === 0 &&
@@ -1007,11 +1081,13 @@ export function StewardStatusDock({
                   <span className="steward-tray-title">{item.title}</span>
                   {item.summary && <span className="steward-tray-sub">{item.summary}</span>}
                 </button>
+                {renderTaskSupervisionControls(item)}
                 {item.threadId && api?.stewardInterruptAgent && (
                   <button
                     type="button"
                     className="steward-tray-stop"
-                    onClick={() => void api.stewardInterruptAgent(item.threadId!).then(onChanged)}
+                    disabled={busyKey === item.id}
+                    onClick={() => void runTrayAction(item.id, () => api.stewardInterruptAgent(item.threadId!))}
                   >
                     {t('loopx.stewardCard.stop')}
                   </button>
@@ -1038,11 +1114,13 @@ export function StewardStatusDock({
                   <span className="steward-tray-title">{item.title}</span>
                   {item.summary && <span className="steward-tray-sub">{item.summary}</span>}
                 </button>
+                {renderTaskSupervisionControls(item)}
                 {item.taskId && api?.stewardReviewTask && (
                   <button
                     type="button"
                     className="steward-tray-stop"
-                    onClick={() => void api.stewardReviewTask(item.taskId!).then(onChanged)}
+                    disabled={busyKey === item.id}
+                    onClick={() => void runTrayAction(item.id, () => api.stewardReviewTask(item.taskId!))}
                   >
                     {t('loopx.stewardCard.reviewNow')}
                   </button>
