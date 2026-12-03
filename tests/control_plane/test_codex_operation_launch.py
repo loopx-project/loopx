@@ -493,7 +493,6 @@ def test_native_turn_dispatch_failure_drains_before_stop_writer_is_released(
     source = executable.read_text()
     assert source.count(named_reply + turn_start) == 1
     executable.write_text(source.replace(named_reply + turn_start, named_reply + stall_reads + turn_start, 1))
-    arguments[arguments.index("--timeout-seconds") + 1] = "1"
     original_input = codex_operation_host.prepare_codex_cli_input
 
     def oversized_input(request):
@@ -508,6 +507,8 @@ def test_native_turn_dispatch_failure_drains_before_stop_writer_is_released(
 
     def start(**kwargs):
         session = original_start(**kwargs)
+        # Apply the short Turn deadline after the normal startup handshake.
+        session.hard_timeout_sec = 1
         sessions.append(session)
         return session
 
