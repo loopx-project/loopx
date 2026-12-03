@@ -333,6 +333,7 @@ def render_loopx_turn_journal_inspection_markdown(
         return f"LoopX Turn journal inspection failed: {error}"
     completed_phases = payload.get("completed_phases")
     violations = payload.get("violations")
+    host_attempt_usage = payload.get("host_attempt_usage")
     recovery = (
         payload.get("recovery_decision")
         if isinstance(payload.get("recovery_decision"), dict)
@@ -374,6 +375,11 @@ def render_loopx_turn_journal_inspection_markdown(
             f"- recovery_checks: {rendered_checks or 'none'}",
             f"- journal_consistent: {payload.get('journal_consistent')}",
             f"- original_turn_recorded_effects: {payload.get('recorded_effects')}",
+            *(
+                [f"- host_attempt_usage: {json.dumps(host_attempt_usage, ensure_ascii=False)}"]
+                if isinstance(host_attempt_usage, dict)
+                else []
+            ),
             *(
                 [
                     f"- last_recovery_plan: {last_planned.get('action')}",
