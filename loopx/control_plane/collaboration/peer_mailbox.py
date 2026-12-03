@@ -11,7 +11,9 @@ import sqlite3
 import tempfile
 from collections.abc import Callable
 from contextlib import closing, contextmanager
+from os import fsencode
 from pathlib import Path
+from urllib.parse import quote_from_bytes
 from random import uniform
 from time import sleep
 from typing import TypeVar
@@ -168,9 +170,11 @@ def _database(root: Path, *, create: bool = False) -> Path | None:
 @contextmanager
 def _connection(path: Path, *, write: bool = False, create: bool = False):
     mode = "rwc" if create else "rw" if write else "ro"
+    # Keep Windows extended-length prefixes in the SQLite URI path.
+    filename = quote_from_bytes(fsencode(path.absolute()), safe="")
     try:
         connection = sqlite3.connect(
-            f"{path.absolute().as_uri()}?mode={mode}", uri=True, timeout=_LOCK_WAIT_SECONDS,
+            f"file:{filename}?mode={mode}", uri=True, timeout=_LOCK_WAIT_SECONDS,
         )
         with closing(connection) as db, db:
             if write or create:

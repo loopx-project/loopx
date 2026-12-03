@@ -10,7 +10,7 @@ import json
 import shutil
 import sqlite3
 import tempfile
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 from pathlib import Path
 
 from loopx.control_plane.collaboration import peer_mailbox
@@ -18,6 +18,7 @@ from loopx.control_plane.collaboration.inbox import _hash, _project_peer_entry, 
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
 from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.runtime.document_io import fsync_state_directory
+from loopx.control_plane.runtime.file_paths import windows_extended_path
 from loopx.turn_identity import TURN_INSTANCE_ID_RE
 
 
@@ -192,7 +193,7 @@ def _export(owner: Path) -> tuple[int, int]:
     if database is None:
         return 0, 0
     count = results = 0
-    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+    with peer_mailbox._connection(database) as db:
         _validate_database(db)
         _validate_result_routes(db)
         for sender, key, rid, body in db.execute("SELECT sender_scope, operation, request_id, body FROM requests"):
@@ -240,7 +241,7 @@ def _index_receiver_history(owner: Path, database: Path) -> None:
     runtime = owner.parents[1]
     after = ""
     while True:
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        with peer_mailbox._connection(database) as db:
             rows = db.execute("""
                 SELECT request_id, sender_scope, operation, receiver_scope, COALESCE(receiver_override, body) FROM requests
                 WHERE request_id>? AND EXISTS (SELECT 1 FROM results
@@ -276,9 +277,11 @@ def _index_receiver_history(owner: Path, database: Path) -> None:
 def convert(source: Path, output: Path, backend: str) -> tuple[int, int]:
     if backend not in {"sqlite", "file"}:
         raise ValueError("unknown mailbox backend")
-    source, output = source.resolve(strict=True), output.absolute()
+    source = windows_extended_path(source).resolve(strict=True)
+    output = windows_extended_path(output.absolute())
     if not source.is_dir() or output.exists() or output.is_symlink() or output.resolve().is_relative_to(source):
         raise ValueError("select a cold source directory and an unused destination outside it")
+    source = windows_extended_path(source)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         stage = Path(temp) / ".local" / "manager-context"
         shutil.copytree(source, stage, symlinks=True)
@@ -289,11 +292,11 @@ def convert(source: Path, output: Path, backend: str) -> tuple[int, int]:
             counts = _import(stage)
             database = peer_mailbox._database(stage)
             if database is not None:
-                with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+                with peer_mailbox._connection(database) as db:
                     _validate_result_routes(db)
                 peer_mailbox.prepare_agenda_history(stage)
                 _index_receiver_history(stage, database)
-                with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+                with peer_mailbox._connection(database) as db:
                     _validate_database(db)
         else:
             counts = _export(stage)
