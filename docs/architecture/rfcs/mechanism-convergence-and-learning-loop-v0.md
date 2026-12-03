@@ -375,6 +375,12 @@ execution and validation took about 510 and 651 seconds respectively, with about
 26 seconds of shared setup. Planning also used more uncached input and output
 tokens. Billing and shared human effort remain unmeasured.
 
+**Sensitivity to the settlement failure.** In the five pairs that settled in
+both arms, each arm passed all 98 independent checks. Planning added 128.903
+seconds of execution and independent validation. Removing any one pair from the
+six scheduled pairs still leaves 65.490–148.036 additional seconds for planning.
+The registered comparison retains all six pairs and the failed Turn.
+
 The original Host events show about 143 more native seconds for the planning
 arm across the six pairs. About 51 seconds accumulated before the first
 visible check, 22 from that check to the first visible pass, and 70 after it.
@@ -399,6 +405,12 @@ all-pass result that did not occur. The two completed outcomes with recorded
 duration forecasts took 159–234 seconds less than predicted. These observations
 leave calibration stability, transfer improvement and policy benefit open.
 [Recompute the timing, forecast exclusions and frozen evaluator scores](https://github.com/loopx-project/loopx/pull/9668#issuecomment-7287223827).
+
+For the all-pass forecasts, the current method's mean Brier score over both
+tasks is 0.4148. Planning's one recorded forecast scores 0.0324. If the missing
+forecast can take any probability from 0 to 1, planning's mean over both tasks
+ranges from 0.0162 to 0.5162. This range includes the current-method score,
+leaving the calibration ranking unresolved.
 
 For the next local comparison, keep the current method as the control. Declare
 the forecast limits and exact input vocabulary in the shared task. Freeze a
