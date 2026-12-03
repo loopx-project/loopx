@@ -1,0 +1,200 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { registerHooks } from 'node:module';
+import * as React from 'react';
+import { createElement } from 'react';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+
+(globalThis as unknown as { React: typeof React }).React = React;
+
+registerHooks({
+  load(url, context, next) {
+    return url.endsWith('.svg') ? { format: 'module', source: 'export default "icon.svg"', shortCircuit: true } : next(url, context);
+  },
+});
+
+const { StewardConversation } = await import('../src/components/StewardConversation.js');
+const { groupStewardMessages } = await import('../src/components/StewardInlineCards.js');
+import type { Api, StewardSurfaceSnapshot } from '../src/api.js';
+
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+const json = (value: unknown) => new Response(JSON.stringify(value));
+
+test('groupStewardMessages folds consecutive background supervision turns while keeping user turns open', () => {
+  const groups = groupStewardMessages([
+    { id: 'm1', role: 'user', text: '帮我看下今天进展', createdAt: null, turnId: 't1' },
+    { id: 'm2', role: 'agent', text: '目前 2 个任务在跑', createdAt: null, turnId: 't1' },
+    { id: 'm3', role: 'user', text: '📋 督办：task-1 仍在跑', createdAt: null, turnId: 't2' },
+    { id: 'm4', role: 'agent', text: '静默记录，无需打扰', createdAt: null, turnId: 't2' },
+    { id: 'm5', role: 'agent', text: '[background] 巡检完成，一切正常', createdAt: null, turnId: 't3' },
+    { id: 'm6', role: 'user', text: '太好了', createdAt: null, turnId: 't4' },
+  ]);
+  assert.equal(groups.length, 4);
+  assert.equal(groups[0]!.kind, 'message');
+  assert.equal(groups[1]!.kind, 'message');
+  assert.equal(groups[2]!.kind, 'background_fold');
+  assert.equal(groups[2]!.kind === 'background_fold' ? groups[2]!.messages.length : 0, 3);
+  assert.equal(groups[3]!.kind, 'message');
+});
+
+test('StewardConversation renders inline cards, separated status dock pills, and folds background rounds', async () => {
+  const originalFetch = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  const approvedPlans: string[] = [];
+  const decidedApprovals: Array<{ id: string; optionId: string }> = [];
+  const answeredInputs: Array<{ id: string; answers: Record<string, string[]> }> = [];
+  const ackedConcerns: string[] = [];
+
+  globalThis.fetch = async (input) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 'steward-session' });
+    if (path.endsWith('/sessions/steward-session')) {
+      return json({
+        messages: [
+          { id: 'u1', role: 'user', text: '帮我修导出 bug' },
+          { id: 'a1', role: 'assistant', text: '已派给 Codex 在独立 worktree 执行。' },
+          { id: 'bg1', role: 'user', text: '📋 督办：worker 正在跑单测' },
+          { id: 'bg2', role: 'assistant', text: '静默观察中' },
+        ],
+      });
+    }
+    throw new Error(`unexpected fetch: ${path}`);
+  };
+
+  const sampleSurface: StewardSurfaceSnapshot = {
+    generatedAt: '2026-12-01T05:00:00Z',
+    counts: { needsYou: 4, inProgress: 1, stewardReviewing: 1, openConcerns: 1, dueFollowups: 0 },
+    inlineCards: [
+      {
+        id: 'plan:plan_1',
+        kind: 'plan_approval',
+        planId: 'plan_1',
+        title: '发布新版本',
+        ownerSteps: ['outward'],
+        tasks: [
+          { taskId: 't1', title: '发版本公告', objective: '发到飞书群', doneWhen: ['群消息已发'], cwd: '/repo', agent: 'codex', ownerStep: 'outward' },
+        ],
+        createdAt: '2026-12-01T05:00:00Z',
+      },
+      {
+        id: 'approval:ap_1',
+        kind: 'thread_approval',
+        approvalId: 'ap_1',
+        threadId: 'th_db',
+        threadTitle: 'DB 迁移',
+        title: 'Run SQL migration?',
+        options: [{ optionId: 'allow_once', name: '允许一次', kind: 'allow_once' }],
+      },
+      {
+        id: 'input:in_1',
+        kind: 'thread_input',
+        inputId: 'in_1',
+        threadId: 'th_exp',
+        threadTitle: '导出脚本',
+        inputKind: 'question',
+        title: '格式选择',
+        questions: [{ id: 'q1', question: '导出 CSV 还是 JSON？', options: [{ value: 'csv', label: 'CSV' }] }],
+      },
+      {
+        id: 'concern:c_1',
+        kind: 'concern_report',
+        concernId: 'c_1',
+        title: '导出测试',
+        reportText: '全部通过 14/14',
+        reportEvidence: 'pytest exit 0',
+        targetThreadId: 'th_exp',
+        closedAt: '2026-12-01T05:00:00Z',
+      },
+    ],
+    inProgress: [
+      { id: 'task:t_run', kind: 'task', taskId: 't_run', threadId: 'th_run', title: '修导出 bug', agent: 'codex', cwd: '/repo', status: 'running', summary: '正在跑测试', doneWhen: ['pytest pass'], queuedBehindTaskId: null, updatedAt: '2026-12-01T05:00:00Z' },
+    ],
+    stewardReviewing: [
+      { id: 'task:t_rev', kind: 'task', taskId: 't_rev', threadId: 'th_rev', title: '重构日志模块', agent: 'codex', cwd: '/repo', status: 'steward_reviewing', summary: '待管家验收', doneWhen: ['单测通过'], queuedBehindTaskId: null, updatedAt: '2026-12-01T05:00:00Z' },
+    ],
+    concerns: [
+      { id: 'c_open', title: '盯紧 CI', conditionSummary: 'PR green', targetThreadId: null, originLaneKey: 'lobby', status: 'open', reportText: null, reportEvidence: null, acknowledgedAt: null, createdAt: '2026-12-01T05:00:00Z', updatedAt: '2026-12-01T05:00:00Z', closedAt: null },
+    ],
+    followups: [],
+  };
+
+  const fakeApi = {
+    async stewardSurface() {
+      return sampleSurface;
+    },
+    async stewardApprovePlan(planId: string) {
+      approvedPlans.push(planId);
+      return { id: planId, tasks: [] };
+    },
+    async decide(id: string, decision: { optionId: string }) {
+      decidedApprovals.push({ id, optionId: decision.optionId });
+    },
+    async answerInput(id: string, answer: { answers: Record<string, string[]> }) {
+      answeredInputs.push({ id, answers: answer.answers });
+    },
+    async stewardAckConcern(id: string) {
+      ackedConcerns.push(id);
+      return sampleSurface.concerns[0]!;
+    },
+  } as unknown as Api;
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        createElement(StewardConversation, { token: 'tok', failure: null, api: fakeApi }),
+        { createNodeMock: () => ({ scrollIntoView() {} }) },
+      );
+      await tick();
+      await tick();
+    });
+
+    // Background supervision messages folded in <details class="steward-bg-fold">.
+    const folds = renderer!.root.findAllByProps({ className: 'steward-bg-fold' });
+    assert.equal(folds.length, 1);
+
+    // Status dock separates Needs you, In progress, and Steward reviewing pills.
+    assert.equal(renderer!.root.findAllByProps({ 'data-dock-pill': 'needs_you' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-dock-pill': 'in_progress' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-dock-pill': 'reviewing' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-dock-pill': 'concerns' }).length, 1);
+
+    // Click inline actions on all 4 card types directly inside Steward stream.
+    const planCard = renderer!.root.findByProps({ 'data-card-kind': 'plan_approval' });
+    await act(async () => {
+      planCard.findAllByType('button')[0]!.props.onClick();
+      await tick();
+    });
+    assert.deepEqual(approvedPlans, ['plan_1']);
+
+    const approvalCard = renderer!.root.findByProps({ 'data-card-kind': 'thread_approval' });
+    await act(async () => {
+      approvalCard.findAllByType('button')[0]!.props.onClick();
+      await tick();
+    });
+    assert.deepEqual(decidedApprovals, [{ id: 'ap_1', optionId: 'allow_once' }]);
+
+    const inputCard = renderer!.root.findByProps({ 'data-card-kind': 'thread_input' });
+    await act(async () => {
+      inputCard.findAllByType('button')[0]!.props.onClick();
+      await tick();
+    });
+    assert.deepEqual(answeredInputs, [{ id: 'in_1', answers: { q1: ['csv'] } }]);
+
+    const receiptCard = renderer!.root.findByProps({ 'data-card-kind': 'concern_report' });
+    await act(async () => {
+      receiptCard.findAllByType('button')[0]!.props.onClick();
+      await tick();
+    });
+    assert.deepEqual(ackedConcerns, ['c_1']);
+  } finally {
+    await act(async () => {
+      renderer?.unmount();
+    });
+    globalThis.fetch = originalFetch;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+  }
+});

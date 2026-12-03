@@ -17,6 +17,12 @@ from loopx.capabilities.manager_context.inspection import (
     STEWARD_ACTION_TOOL_NAMES,
     STEWARD_AGENT_INTERRUPT_TOOL_NAME,
     STEWARD_AGENT_SEND_TOOL_NAME,
+    STEWARD_CONCERN_CREATE_TOOL_NAME,
+    STEWARD_CONCERN_LIST_TOOL_NAME,
+    STEWARD_CONCERN_REPORT_TOOL_NAME,
+    STEWARD_FOLLOWUP_CANCEL_TOOL_NAME,
+    STEWARD_FOLLOWUP_LIST_TOOL_NAME,
+    STEWARD_FOLLOWUP_SCHEDULE_TOOL_NAME,
     STEWARD_LEDGER_TOOLS,
     STEWARD_PLAN_APPROVE_TOOL_NAME,
     STEWARD_PLAN_REJECT_TOOL_NAME,
@@ -107,6 +113,18 @@ def _start_fake_dispatch_socket(sock_dir: Path, expected_token: str):
                 self._send(200, {"ok": True, "result": {"id": params["id"], "tasks": [{"id": "task_1", "status": "running"}]}})
             elif method == "steward_plan_reject":
                 self._send(200, {"ok": True, "result": {"id": params["id"], "cancelledCount": 1}})
+            elif method == "steward_concern_create":
+                self._send(200, {"ok": True, "result": {"id": "concern_1", "status": "open", "title": params["title"]}})
+            elif method == "steward_concern_report":
+                self._send(200, {"ok": True, "result": {"id": params["id"], "status": "reported", "reportText": params["summary"]}})
+            elif method == "steward_concern_list":
+                self._send(200, {"ok": True, "result": {"concerns": [{"id": "concern_1", "status": "reported"}]}})
+            elif method == "steward_followup_schedule":
+                self._send(200, {"ok": True, "result": {"id": "followup_1", "status": "scheduled", "prompt": params["prompt"]}})
+            elif method == "steward_followup_list":
+                self._send(200, {"ok": True, "result": {"followups": [{"id": "followup_1", "status": "scheduled"}]}})
+            elif method == "steward_followup_cancel":
+                self._send(200, {"ok": True, "result": {"id": params["id"], "status": "cancelled"}})
             else:
                 self._send(400, {"ok": False, "error": f"unsupported:{method}"})
 
@@ -197,8 +215,22 @@ def test_private_owner_steward_dispatches_controls_and_surfaces_409_conflict(mon
         assert rejected["ok"] is True
         assert rejected["cancelledCount"] == 1
 
-        assert len(calls) == 7
-        assert len(records) == 7
+        c_new = inspector.read(STEWARD_CONCERN_CREATE_TOOL_NAME, {"title": "盯导出测试"})
+        assert c_new["ok"] is True and c_new["status"] == "open"
+        c_rep = inspector.read(STEWARD_CONCERN_REPORT_TOOL_NAME, {"id": "concern_1", "summary": "14/14 passed"})
+        assert c_rep["ok"] is True and c_rep["status"] == "reported"
+        c_list = inspector.read(STEWARD_CONCERN_LIST_TOOL_NAME, {"status": "reported"})
+        assert c_list["ok"] is True and len(c_list["concerns"]) == 1
+
+        f_new = inspector.read(STEWARD_FOLLOWUP_SCHEDULE_TOOL_NAME, {"prompt": "check CI", "after_minutes": 15})
+        assert f_new["ok"] is True and f_new["status"] == "scheduled"
+        f_list = inspector.read(STEWARD_FOLLOWUP_LIST_TOOL_NAME, {})
+        assert f_list["ok"] is True and len(f_list["followups"]) == 1
+        f_cancel = inspector.read(STEWARD_FOLLOWUP_CANCEL_TOOL_NAME, {"id": "followup_1"})
+        assert f_cancel["ok"] is True and f_cancel["status"] == "cancelled"
+
+        assert len(calls) == 13
+        assert len(records) == 13
         assert len(STEWARD_WORKBENCH_TOOLS) == len(STEWARD_LEDGER_TOOLS) + len(STEWARD_ACTION_TOOL_NAMES)
     finally:
         server.shutdown()

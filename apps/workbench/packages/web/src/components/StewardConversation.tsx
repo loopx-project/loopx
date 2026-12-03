@@ -5,9 +5,14 @@ import remarkGfm from 'remark-gfm';
 import { MARKDOWN_REHYPE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
 import brandIconLight from '../assets/loo-icon-paper.svg';
 import brandIconDark from '../assets/loo-icon-dark.svg';
-import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardSessionFindHit, StewardSessionsFindResult } from '../api';
+import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
 import { mentionAt } from '../mentions';
-import { IconChevron, IconChevronRight, IconSend, IconStop } from './icons';
+import { IconSend, IconStop } from './icons';
+import {
+  groupStewardMessages,
+  StewardInlineCards,
+  StewardStatusDock,
+} from './StewardInlineCards';
 import {
   applyManagerEvent, interruptManagerTurn, openManagerSession, readManagerCapabilities, readManagerHistory,
   restoreTrustedOwnerProfile, sendManagerTurn, streamManagerEvents, switchManagerAgent,
@@ -97,7 +102,7 @@ export function StewardConversation({
   const [mentionLoading, setMentionLoading] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
   const composerAnchorRef = useRef<HTMLDivElement | null>(null);
-  const [trayOpen, setTrayOpen] = useState(false);
+  const [surface, setSurface] = useState<StewardSurfaceSnapshot | null>(null);
   const [sessionOpening, setSessionOpening] = useState(false);
   const openingSession = useRef<AbortController | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -105,20 +110,25 @@ export function StewardConversation({
     setSessionOpening(false);
     return () => { openingSession.current?.abort(); openingSession.current = null; };
   }, [token]);
+  const refreshSurface = React.useCallback((signal?: AbortSignal) => {
+    if (!api?.stewardSurface) return;
+    api
+      .stewardSurface(signal)
+      .then((snap) => {
+        if (!signal?.aborted) setSurface(snap);
+      })
+      .catch(() => undefined);
+  }, [api]);
   useEffect(() => {
-    if (waitingGoals.length === 0) setTrayOpen(false);
-  }, [waitingGoals.length]);
-  useEffect(() => {
-    if (!trayOpen || typeof document === 'undefined') return;
-    const onEsc = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented && !document.querySelector('.pop-panel, [role=menu], [role=dialog][aria-modal=true]')) {
-        event.preventDefault();
-        setTrayOpen(false);
-      }
+    if (!api?.stewardSurface) return;
+    const controller = new AbortController();
+    refreshSurface(controller.signal);
+    const timer = setInterval(() => refreshSurface(controller.signal), 4000);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
     };
-    document.addEventListener('keydown', onEsc);
-    return () => document.removeEventListener('keydown', onEsc);
-  }, [trayOpen]);
+  }, [api, refreshSurface]);
   useEffect(() => {
     const el = textareaRef.current;
     if (!el || !el.style) return;
@@ -281,7 +291,13 @@ export function StewardConversation({
     // The stored history is the truth; the live turn is only its preview. Read it back once.
     const stillCurrent = () => attemptRef.current === attempt && sessionRef.current === id && turnRef.current?.turnId === ended.turnId;
     readManagerHistory(token, id)
-      .then(history => { if (stillCurrent()) { setMessages(history); showTurn(null); } })
+      .then(history => {
+        if (stillCurrent()) {
+          setMessages(history);
+          showTurn(null);
+          refreshSurface();
+        }
+      })
       .catch(() => {
         // The turn ended but the history did not come back; keep what streamed rather than blanking.
         if (!stillCurrent()) return;
@@ -469,7 +485,9 @@ export function StewardConversation({
     </div>;
   }
 
-  const empty = messages !== null && messages.length === 0 && !turn;
+  const hasInlineCards = (surface?.inlineCards.length ?? 0) > 0;
+  const empty = messages !== null && messages.length === 0 && !turn && !hasInlineCards;
+  const groupedMessages = messages ? groupStewardMessages(messages) : null;
   return <div className="steward-chat">
     {empty ? <div className="steward-greeting">
       <span className="steward-greeting-mark" aria-hidden="true">
@@ -484,10 +502,23 @@ export function StewardConversation({
       </div>
     </div> : null}
     <div className="steward-messages" hidden={empty}>
-      {messages === null ? <p className="steward-hint">{t('common.loading')}</p>
-        : messages.map(message => message.role === 'user'
-          ? <div key={message.id} className="row user"><div className="bubble">{message.text}</div></div>
-          : <div key={message.id} className="row assistant"><div className="markdown"><Markdown remarkPlugins={STEWARD_REMARK_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS}>{message.text}</Markdown></div></div>)}
+      {groupedMessages === null ? <p className="steward-hint">{t('common.loading')}</p>
+        : groupedMessages.map(entry => entry.kind === 'background_fold'
+          ? (
+            <details key={entry.id} className="steward-bg-fold">
+              <summary className="steward-bg-fold-summary">{t('loopx.stewardFold.background', entry.messages.length)}</summary>
+              <div className="steward-bg-fold-body">
+                {entry.messages.map(m => (
+                  <div key={m.id} className={`row ${m.role === 'user' ? 'user' : 'assistant'}`}>
+                    <div className="markdown"><Markdown remarkPlugins={STEWARD_REMARK_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS}>{m.text}</Markdown></div>
+                  </div>
+                ))}
+              </div>
+            </details>
+          )
+          : entry.message.role === 'user'
+            ? <div key={entry.message.id} className="row user"><div className="bubble">{entry.message.text}</div></div>
+            : <div key={entry.message.id} className="row assistant"><div className="markdown"><Markdown remarkPlugins={STEWARD_REMARK_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS}>{entry.message.text}</Markdown></div></div>)}
       {turn ? <>
         {turn.steps.length ? <ul className="steward-steps" aria-label={t('loopx.stewardSteps')}>
           {turn.steps.map((step, index) => <li key={index}>{step}</li>)}
@@ -497,53 +528,27 @@ export function StewardConversation({
         </div> : null}
         {turn.error ? <div className="row channel-note"><span role="alert">{turn.error}</span></div> : null}
       </> : null}
+      <StewardInlineCards
+        cards={surface?.inlineCards ?? []}
+        api={api}
+        onChanged={() => refreshSurface()}
+        onOpenThread={onOpenThread}
+      />
       {error && sessionId ? <div className="row channel-note"><span role="alert">{error}</span></div> : null}
       <div ref={scrollAnchor} />
     </div>
-    {/* The app's floating composer shell, with pending Goal items tucked in a quiet right-edge orb chip above it. */}
+    {/* Floating composer shell with separated Needs-you / In-progress / Steward-reviewing / Concerns pills. */}
     <div className="steward-composer-slot">
       <div className="steward-composer-inner">
-        {waitingGoals.length > 0 && (
-          <div className="steward-asks" aria-label={t('loopx.needsYou')}>
-            {trayOpen && (
-              <section className="steward-tray">
-                <ul className="steward-tray-list">
-                  {waitingGoals.slice(0, 5).map(item => (
-                    <li key={item.goalId} className="steward-tray-item">
-                      <button
-                        type="button"
-                        className="steward-tray-row"
-                        onClick={() => {
-                          setTrayOpen(false);
-                          if (item.threadId && onOpenThread) onOpenThread(item.threadId);
-                          else onOpenGoal?.(item.goalId);
-                        }}
-                      >
-                        <span className="steward-tray-title">{item.title}</span>
-                        {item.summary && <span className="steward-tray-sub">{item.summary}</span>}
-                      </button>
-                    </li>
-                  ))}
-                  {waitingGoals.length > 5 && onOpenGoalsOverview && (
-                    <li className="steward-tray-item">
-                      <button type="button" className="steward-tray-more" onClick={() => { setTrayOpen(false); onOpenGoalsOverview(); }}>
-                        <span>{t('overview.viewAll')}</span>
-                        <IconChevronRight size={12} />
-                      </button>
-                    </li>
-                  )}
-                </ul>
-              </section>
-            )}
-            <div className="steward-ask-orb-row">
-              <button type="button" className="steward-ask-orb" aria-expanded={trayOpen} onClick={() => setTrayOpen(open => !open)}>
-                <span className="steward-ask-dot" aria-hidden="true" />
-                <span>{t('loopx.needsYouCount', waitingGoals.length)}</span>
-                <IconChevron size={13} open={trayOpen} />
-              </button>
-            </div>
-          </div>
-        )}
+        <StewardStatusDock
+          waitingGoals={waitingGoals}
+          surface={surface}
+          api={api}
+          onChanged={() => refreshSurface()}
+          onOpenGoal={onOpenGoal}
+          onOpenThread={onOpenThread}
+          onOpenGoalsOverview={onOpenGoalsOverview}
+        />
         <form className="composer steward-composer" onSubmit={event => { event.preventDefault(); void send(draft); }}>
           <div className="composer-anchor" ref={composerAnchorRef}>
             {mentionActive ? (

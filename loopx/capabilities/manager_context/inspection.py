@@ -179,6 +179,12 @@ STEWARD_AGENT_INTERRUPT_TOOL_NAME = "steward_agent_interrupt"
 STEWARD_TASK_LIST_TOOL_NAME = "steward_task_list"
 STEWARD_PLAN_APPROVE_TOOL_NAME = "steward_plan_approve"
 STEWARD_PLAN_REJECT_TOOL_NAME = "steward_plan_reject"
+STEWARD_CONCERN_CREATE_TOOL_NAME = "steward_concern_create"
+STEWARD_CONCERN_REPORT_TOOL_NAME = "steward_concern_report"
+STEWARD_CONCERN_LIST_TOOL_NAME = "steward_concern_list"
+STEWARD_FOLLOWUP_SCHEDULE_TOOL_NAME = "steward_followup_schedule"
+STEWARD_FOLLOWUP_LIST_TOOL_NAME = "steward_followup_list"
+STEWARD_FOLLOWUP_CANCEL_TOOL_NAME = "steward_followup_cancel"
 
 STEWARD_TASK_PLAN_TOOL: dict[str, Any] = {
     "type": "function",
@@ -337,6 +343,99 @@ STEWARD_PLAN_REJECT_TOOL: dict[str, Any] = {
     },
 }
 
+STEWARD_CONCERN_CREATE_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_CONCERN_CREATE_TOOL_NAME,
+    "description": "Record an owner concern ('watch X and tell me when done') durably until closed by steward_concern_report.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "title": {"type": "string", "minLength": 1, "maxLength": 200},
+            "condition_summary": {"type": "string", "minLength": 1, "maxLength": 400},
+            "target_thread_id": {"type": "string", "minLength": 1},
+            "origin_lane_key": {"type": "string", "minLength": 1},
+        },
+        "required": ["title"],
+    },
+}
+
+STEWARD_CONCERN_REPORT_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_CONCERN_REPORT_TOOL_NAME,
+    "description": "Close an open owner concern with an explicit reported outcome and verifiable evidence.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": "string", "minLength": 1},
+            "summary": {"type": "string", "minLength": 1, "maxLength": 500},
+            "evidence": {"type": "string", "minLength": 1, "maxLength": 500},
+        },
+        "required": ["id", "summary"],
+    },
+}
+
+STEWARD_CONCERN_LIST_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_CONCERN_LIST_TOOL_NAME,
+    "description": "List open or recently reported owner concerns.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "status": {"type": "string", "enum": ["open", "reported", "cancelled"]},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        },
+    },
+}
+
+STEWARD_FOLLOWUP_SCHEDULE_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_FOLLOWUP_SCHEDULE_TOOL_NAME,
+    "description": "Schedule a one-shot or recurring Steward follow-up check (after_minutes / due_at / every_minutes).",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "prompt": {"type": "string", "minLength": 1, "maxLength": 500},
+            "after_minutes": {"type": "integer", "minimum": 0, "maximum": 43200},
+            "due_at": {"type": "string", "minLength": 1},
+            "every_minutes": {"type": "integer", "minimum": 1, "maximum": 43200},
+            "thread_id": {"type": "string", "minLength": 1},
+        },
+        "required": ["prompt"],
+    },
+}
+
+STEWARD_FOLLOWUP_LIST_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_FOLLOWUP_LIST_TOOL_NAME,
+    "description": "List scheduled and due Steward follow-ups.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "status": {"type": "string", "enum": ["scheduled", "due", "fired", "cancelled"]},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        },
+    },
+}
+
+STEWARD_FOLLOWUP_CANCEL_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_FOLLOWUP_CANCEL_TOOL_NAME,
+    "description": "Cancel a scheduled or due Steward follow-up.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": "string", "minLength": 1},
+        },
+        "required": ["id"],
+    },
+}
+
 STEWARD_ACTION_TOOLS = [
     STEWARD_TASK_PLAN_TOOL,
     STEWARD_SESSION_HANDOFF_TOOL,
@@ -345,6 +444,12 @@ STEWARD_ACTION_TOOLS = [
     STEWARD_TASK_LIST_TOOL,
     STEWARD_PLAN_APPROVE_TOOL,
     STEWARD_PLAN_REJECT_TOOL,
+    STEWARD_CONCERN_CREATE_TOOL,
+    STEWARD_CONCERN_REPORT_TOOL,
+    STEWARD_CONCERN_LIST_TOOL,
+    STEWARD_FOLLOWUP_SCHEDULE_TOOL,
+    STEWARD_FOLLOWUP_LIST_TOOL,
+    STEWARD_FOLLOWUP_CANCEL_TOOL,
 ]
 STEWARD_WORKBENCH_TOOLS = [*STEWARD_LEDGER_TOOLS, *STEWARD_ACTION_TOOLS]
 STEWARD_LEDGER_TOOL_BY_NAME = {tool["name"]: tool for tool in STEWARD_WORKBENCH_TOOLS}
@@ -1031,12 +1136,34 @@ class ManagerInspection:
             is_action = True
             params = {"id": arguments["id"]}
             view_name = "plan_approve"
-        else:
+        elif tool == STEWARD_PLAN_REJECT_TOOL_NAME:
             is_action = True
             params = {"id": arguments["id"]}
             if "reason" in arguments:
                 params["reason"] = arguments["reason"]
             view_name = "plan_reject"
+        elif tool == STEWARD_CONCERN_CREATE_TOOL_NAME:
+            is_action = True
+            params = dict(arguments)
+            view_name = "concern_create"
+        elif tool == STEWARD_CONCERN_REPORT_TOOL_NAME:
+            is_action = True
+            params = dict(arguments)
+            view_name = "concern_report"
+        elif tool == STEWARD_CONCERN_LIST_TOOL_NAME:
+            params = dict(arguments)
+            view_name = "concern_list"
+        elif tool == STEWARD_FOLLOWUP_SCHEDULE_TOOL_NAME:
+            is_action = True
+            params = dict(arguments)
+            view_name = "followup_schedule"
+        elif tool == STEWARD_FOLLOWUP_LIST_TOOL_NAME:
+            params = dict(arguments)
+            view_name = "followup_list"
+        else:
+            is_action = True
+            params = {"id": arguments["id"]}
+            view_name = "followup_cancel"
 
         result = call_workbench_steward_rpc(
             tool,
