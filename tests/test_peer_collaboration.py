@@ -1320,7 +1320,9 @@ def test_damaged_peer_database_requires_recovery_before_inbox_or_publication(sce
     import sqlite3
     from contextlib import closing
 
-    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.inbox_turn_start import turn_start_hook
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE, PROVISIONED
+    from scripts.convert_peer_mailbox import convert
 
     root, registry, brief, *_ = scenario
     rid = request(root, registry, "delivery", "builder", "reviewer", "original-review", brief)["request_id"]
@@ -1339,13 +1341,56 @@ def test_damaged_peer_database_requires_recovery_before_inbox_or_publication(sce
 
     failure = cli(root, registry, "reviewer", "read", ok=False)
     assert "io_failure" in failure["error"] and "database is damaged" in failure["error"]
+    if damage == "invalid_file":
+        assert "database is damaged" in cli(root, registry, "reviewer", "status", ok=False)["error"]
+    else:
+        status = cli(root, registry, "reviewer", "status")
+        assert status["coverage"]["unreadable"] == 1 and status["rows"] == []
+    observation = turn_start_hook(root, registry, "delivery", "reviewer").producer()
+    assert observation["status"] == "unavailable" and observation["error_code"] == "manager_context_unreadable"
     with pytest.raises(OSError, match="database is damaged.*restore"):
         request(root, registry, "delivery", "builder", "reviewer", "next-review", brief)
     assert database.read_bytes() == damaged
 
+    # A cold snapshot may have only the committed SQLite records and marker.
+    snapshot = root / "cold-source"
+    snapshot_database = snapshot / DATABASE
+    snapshot_database.parent.mkdir(parents=True)
+    snapshot_database.write_bytes(damaged)
+    (snapshot / PROVISIONED).write_bytes((_root(root) / PROVISIONED).read_bytes())
+    for backend in ("sqlite", "file"):
+        output = root / f"cold-damaged-{backend}"
+        with pytest.raises((OSError, ValueError), match="database is damaged|integrity check failed"):
+            convert(snapshot, output, backend)
+        assert not output.exists() and snapshot_database.read_bytes() == damaged
+
+    snapshot_database.write_bytes(original)
+    validated = root / "cold-validated-sqlite"
+    assert convert(snapshot, validated, "sqlite") == (0, 0)
+    assert (validated / DATABASE).read_bytes() == snapshot_database.read_bytes() == original
+
     database.write_bytes(original)
     assert request(root, registry, "delivery", "builder", "reviewer", "original-review", brief)["request_id"] == rid
     assert [item["request_id"] for item in cli(root, registry, "reviewer", "read")["items"]] == [rid]
+
+
+def test_cold_sqlite_copy_rejects_an_unrelated_sqlite_schema(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from scripts.convert_peer_mailbox import convert
+
+    snapshot, output = tmp_path / "unrelated", tmp_path / "converted"
+    database = snapshot / DATABASE
+    database.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("CREATE TABLE settings (name TEXT PRIMARY KEY)")
+    original = database.read_bytes()
+
+    with pytest.raises(ValueError, match="missing the peer mailbox tables"):
+        convert(snapshot, output, "sqlite")
+    assert not output.exists() and database.read_bytes() == original
 
 
 @pytest.mark.parametrize("reader", ["turn_start", "storage"])
