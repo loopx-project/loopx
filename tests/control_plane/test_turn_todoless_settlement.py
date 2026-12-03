@@ -16,7 +16,9 @@ from loopx.control_plane.todos.active_state_todo_parser import parse_active_stat
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope, turn_envelope_action_signature_document
 from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 from loopx.control_plane.turn_driver.executor import validate_loopx_turn_host_result
-from tests.control_plane.host_process_fixture import assert_host_task_context, write_python_host_fixture
+from tests.control_plane.host_process_fixture import (
+    assert_host_capture_reader, assert_host_task_context, write_python_host_fixture,
+)
 from test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, _classification_count, _configure_autonomous_replan_fixture,
     _initialize_git_checkout, _run_cli, _write_fixture,
@@ -151,7 +153,21 @@ def test_bound_todoless_planning_executes_and_settles_once(tmp_path, monkeypatch
     # Inspect the actual model input, not only the saved complete fixture.
     request = json.loads(prompt.split("Turn request:\n", 1)[1])
     detail = request["detail_ref"]
-    assert journal["plan"]["detail_ref"] == detail
+    reader = assert_host_capture_reader(detail, journal["plan"]["detail_ref"])
+    if reader is not None:
+        hash_pointer = "/contract_binding/content_hash"
+        receipt_pointer = "/interaction_contract/cli_channel/settlement_plan/identity"
+        reply = subprocess.run(
+            [*reader, "--select", hash_pointer, "--select", receipt_pointer],
+            capture_output=True, check=True, timeout=15,
+        ).stdout
+        assert len(reply) <= 12000
+        page = json.loads(reply)
+        assert page["eof"] and page["sha256"] == detail["captured_decision"]["sha256"]
+        assert json.loads(page["content"])["selections"] == [
+            {"pointer": hash_pointer, "value": request["source_decision_hash"]},
+            {"pointer": receipt_pointer, "value": identity},
+        ]
     # Recover the original signed source from the reader the Host received,
     # without re-entering quota or requiring the model to carry a second copy.
     captured = subprocess.run(shlex.split(detail["full_decision"]), capture_output=True, check=True)
