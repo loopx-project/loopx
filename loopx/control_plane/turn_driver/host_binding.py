@@ -77,9 +77,7 @@ EXECUTOR_KIND_GENERIC = "generic"
 INDIVIDUAL_CLI_HOSTS = frozenset({INDIVIDUAL_TURN_HOST, "claude-code"})
 MANAGED_HOST = MANAGED_TURN_HOST
 
-# The built-in dsh host launches the DeepSeek Harness runtime unless the caller
-# supplies the explicit runner hook, so that module being importable is the
-# launchability fact this projection checks without side effects.
+# SDK-backed callers can check the Python package without launching it.
 DSH_RUNTIME_MODULE = "deepseek_harness"
 DSH_RUNTIME_UNAVAILABLE = "dsh_runtime_unavailable"
 # Module availability is scoped to this interpreter, not the whole machine.
@@ -135,7 +133,7 @@ def _configured_env_name(name: str, environ: Mapping[str, str] | None) -> str | 
 def dsh_runtime_importable(
     module_probe: Callable[[str], bool] | None = None,
 ) -> bool:
-    """Whether the DeepSeek Harness runtime the built-in dsh host launches exists."""
+    """Whether this interpreter can import the DeepSeek Harness SDK."""
 
     if module_probe is not None:
         return bool(module_probe(DSH_RUNTIME_MODULE))
@@ -236,6 +234,7 @@ def managed_executor_binding(
     environ: Mapping[str, str] | None = None,
     dsh_runner_configured: bool = False,
     module_probe: Callable[[str], bool] | None = None,
+    ordinary_dsh_uses_oar: bool = False,
     provider: str | None = None,
     model: str | None = None,
     reasoning_effort: str | None = None,
@@ -277,9 +276,12 @@ def managed_executor_binding(
         # OAR checks its executable when opening a session. A passive plan
         # cannot infer its availability from the legacy Python SDK.
         runner_selected = dsh_runner_configured and not dsh_operation_module_configured
-        runtime_available = None if dsh_oar_tools else (
-            runner_selected or dsh_runtime_importable(module_probe)
-        )
+        if runner_selected:
+            runtime_available = True
+        elif dsh_oar_tools or (ordinary_dsh_uses_oar and not dsh_operation_module_configured):
+            runtime_available = None
+        else:
+            runtime_available = dsh_runtime_importable(module_probe)
         operator_credential_bound = bool(credential_env or runner_selected)
         profile = managed_execution_profile(
             environ,
@@ -411,6 +413,7 @@ def managed_executor_binding_from_host_args(
         host,
         environ=environ,
         module_probe=module_probe,
+        ordinary_dsh_uses_oar=True,
         dsh_runner_configured=bool(turn_host_arg_option(host_args, "--dsh-runner", strip=False)),
         provider=(
             turn_host_arg_option(host_args, "--dsh-provider")

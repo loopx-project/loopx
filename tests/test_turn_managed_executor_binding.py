@@ -59,12 +59,13 @@ def test_trusted_host_args_project_the_same_last_explicit_profile_without_raw_ar
             "--dsh-reasoning-effort=max",
         ],
         environ={"DEEPSEEK_API_KEY": "fixture-operator-token"},
-        module_probe=_RUNTIME,
+        module_probe=lambda _: pytest.fail("ordinary OAR Turn probed the Python SDK"),
     )
 
     assert binding["executor"] == "dsh"
     assert binding["execution_profile"] == "fixture-provider/fixture-model@max"
-    assert binding["available"] is True
+    assert binding["available"] is None
+    assert binding["runtime_probe"] is None
     assert "host_args" not in binding
     assert "fixture-operator-token" not in json.dumps(binding)
     assert (
