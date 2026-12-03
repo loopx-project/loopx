@@ -1,0 +1,202 @@
+"""Read-only usage evidence for one native Codex exec resume."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from hashlib import sha256
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from ...codex_app_thread_activity import indexed_active_codex_rollout
+from ...hosts.codex_rollout_file import complete_rollout_records
+from ..effect_runtime import MAX_REQUEST_BYTES
+from .decision_capture import open_regular_capture
+
+
+_COUNTER_FIELDS = ("input_tokens", "cache_tokens", "output_tokens")
+_ANCHOR_BYTES = 256
+_TURN_MARKERS = ("task_started", "task_complete", "turn_aborted")
+
+
+def codex_usage_counts(value: object) -> dict[str, int] | None:
+    if not isinstance(value, Mapping):
+        return None
+    counts: dict[str, int] = {}
+    for source, target in (("input_tokens", "input_tokens"), ("output_tokens", "output_tokens"),
+                           ("cached_input_tokens", "cache_tokens")):
+        if source == "cached_input_tokens" and source not in value:
+            continue
+        count = value.get(source)
+        if type(count) is not int or not 0 <= count <= 2**53 - 1:
+            return None
+        counts[target] = count
+    return counts if counts.get("cache_tokens", 0) <= counts["input_tokens"] else None
+
+
+def _file_anchor(stream: BinaryIO, opening_bytes: int) -> tuple[str, str]:
+    stream.seek(0)
+    header = stream.readline(min(opening_bytes, MAX_REQUEST_BYTES) + 1)
+    stream.seek(max(0, opening_bytes - _ANCHOR_BYTES))
+    tail = stream.read(min(opening_bytes, _ANCHOR_BYTES))
+    if not header.endswith(b"\n") or not tail.endswith(b"\n") or len(header) > opening_bytes:
+        raise ValueError("Incomplete native rollout anchor")
+    row = json.loads(header)
+    meta = row.get("payload") if isinstance(row, dict) else None
+    if (not isinstance(meta, dict) or row.get("type") != "session_meta"
+            or not isinstance(session := meta.get("id"), str)):
+        raise ValueError("Native rollout has no session identity")
+    return session, sha256(header + tail).hexdigest()
+
+
+def _revision(stamp: os.stat_result) -> tuple[int, int, int]:
+    return stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns
+
+
+@dataclass(frozen=True)
+class CodexResumeUsageCapture:
+    home: Path
+    session_id: str
+    path: Path
+    identity: tuple[int, int]
+    opening_bytes: int
+    prefix_digest: str
+
+    @classmethod
+    def before_launch(cls, project: Path, session_id: str) -> CodexResumeUsageCapture | None:
+        try:
+            home = (project / Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()).resolve()
+            path = indexed_active_codex_rollout(home, session_id)
+            if path is None:
+                return None
+            with os.fdopen(open_regular_capture(path), "rb") as stream:
+                stamp = os.fstat(stream.fileno())
+                observed, digest = _file_anchor(stream, stamp.st_size)
+                if observed != session_id or _revision(os.fstat(stream.fileno())) != _revision(stamp):
+                    return None
+            return cls(home, session_id, path, (stamp.st_dev, stamp.st_ino), stamp.st_size, digest)
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    def _read_append(self) -> bytes:
+        if indexed_active_codex_rollout(self.home, self.session_id) != self.path:
+            raise ValueError("The original native rollout binding changed")
+        with os.fdopen(open_regular_capture(self.path), "rb") as stream:
+            stamp = os.fstat(stream.fileno())
+            appended = stamp.st_size - self.opening_bytes
+            if self.identity != (stamp.st_dev, stamp.st_ino) or not 0 < appended <= MAX_REQUEST_BYTES:
+                raise ValueError("Missing, replaced or oversized native append")
+            if _file_anchor(stream, self.opening_bytes) != (self.session_id, self.prefix_digest):
+                raise ValueError("The opening native rollout anchor changed")
+            stream.seek(self.opening_bytes)
+            raw = stream.read(appended)
+            if len(raw) != appended or _revision(os.fstat(stream.fileno())) != _revision(stamp):
+                raise ValueError("Native rollout advanced during usage readback")
+            return raw
+
+    def read_attempt(self, prompt: str, terminal: Mapping[str, Any]) -> dict[str, Any] | None:
+        try:
+            turns = _one_completed_turn(self._read_append(), prompt, terminal["model"])
+            if turns is None or "cache_tokens" not in terminal:
+                return None
+            turn_id, root_id, requests = turns
+            counters = _reconcile_requests(
+                requests, session=self.session_id, turn_id=turn_id, root_id=root_id,
+                terminal={key: terminal[key] for key in _COUNTER_FIELDS},
+            )
+            return {**counters, "model": terminal["model"]} if counters is not None else None
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+
+def _prompt_matches(payload: Mapping[str, Any], prompt: str) -> bool:
+    if payload.get("type") != "message" or payload.get("role") != "user":
+        return False
+    parts = payload.get("content")
+    return bool(
+        isinstance(parts, list) and parts
+        and all(isinstance(part, dict) and part.get("type") == "input_text"
+                and isinstance(part.get("text"), str) for part in parts)
+        and "".join(part["text"] for part in parts) == prompt
+    )
+
+
+def _one_completed_turn(
+    raw: bytes, prompt: str, model: str,
+) -> tuple[str, str, list[dict[str, Any]]] | None:
+    marks = []
+    requests = []
+    matching_inputs = 0
+    matched_context = False
+    with BytesIO(raw) as stream:
+        for _, row, payload in complete_rollout_records(stream):
+            record_type = row.get("type")
+            if record_type == "session_meta":
+                return None
+            if record_type == "event_msg" and payload.get("type") in _TURN_MARKERS:
+                marks.append(payload)
+                if len(marks) > 2:
+                    return None
+            if record_type == "token_usage_record":
+                if len(marks) != 1:
+                    return None
+                requests.append(payload)
+            if len(marks) != 1:
+                continue
+            if record_type == "response_item" and _prompt_matches(payload, prompt):
+                matching_inputs += 1
+            elif record_type == "turn_context":
+                if payload.get("turn_id") != marks[0].get("turn_id") or payload.get("model") != model:
+                    return None
+                matched_context = True
+    if len(marks) != 2 or matching_inputs != 1 or not matched_context:
+        return None
+    start, end = marks
+    turn_id, root_id = start.get("turn_id"), start.get("root_turn_id")
+    if (start.get("type") != "task_started" or end.get("type") != "task_complete"
+            or not all(isinstance(value, str) and value for value in (turn_id, root_id))
+            or end.get("turn_id") != turn_id or end.get("root_turn_id") != root_id
+            or end.get("error")):
+        return None
+    return turn_id, root_id, requests
+
+
+def _reconcile_requests(
+    requests: list[dict[str, Any]], *, session: str, turn_id: str, root_id: str, terminal: dict[str, int],
+) -> dict[str, int] | None:
+    seen: dict[str, tuple[dict[str, int], ...]] = {}
+    total = dict.fromkeys(_COUNTER_FIELDS, 0)
+    thread: dict[str, int] | None = None
+    for row in requests:
+        response = row.get("response_id")
+        if (
+            not isinstance(response, str) or not response
+            or row.get("session_id") != session or row.get("thread_id") != session
+            or row.get("turn_id") != turn_id or row.get("root_turn_id") != root_id
+        ):
+            return None
+        own = codex_usage_counts(row.get("usage"))
+        cumulative = codex_usage_counts(row.get("turn_token_usage"))
+        observed_thread = codex_usage_counts(row.get("thread_token_usage"))
+        if not own or not cumulative or not observed_thread or any(
+            "cache_tokens" not in counts for counts in (own, cumulative, observed_thread)
+        ):
+            return None
+        measurement = own, cumulative, observed_thread
+        if response in seen:
+            if seen[response] != measurement:
+                return None
+            continue
+        total = {key: total[key] + own[key] for key in _COUNTER_FIELDS}
+        if cumulative != total or any(observed_thread[key] < total[key] for key in _COUNTER_FIELDS):
+            return None
+        if thread is not None and any(observed_thread[key] - thread[key] != own[key] for key in _COUNTER_FIELDS):
+            return None
+        seen[response] = measurement
+        thread = observed_thread
+    if thread == terminal and (total["input_tokens"] or total["output_tokens"]):
+        return total
+    return None
