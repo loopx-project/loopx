@@ -363,11 +363,13 @@ def returns(root, goal_id, agent_id, *, mark_read=False, scope=None, turn_instan
     return read_inbox_transaction(root, query, scope=scope)
 
 
+@effect_runtime_request_scope()
 def read_turn_peer_returns(root, registry, goal_id, agent_id, *,
                            turn_instance_id: str, caller_goal_ref, cursor: str | None):
     """Supply pending peer results under the host's current Goal and Turn."""
-    from ..effect_runtime import EffectRuntimeResponseAmbiguous
+    from ..effect_runtime import EffectRuntimeResponseAmbiguous, _runtime_fingerprint_for_request
 
+    _runtime_fingerprint_for_request()
     try:
         with collaboration_goal_scope(
             registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref,

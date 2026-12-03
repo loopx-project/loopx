@@ -11,7 +11,7 @@ import pytest
 
 from loopx.capabilities.manager_context.roundtrip import report
 from loopx.control_plane.collaboration.inbox import acknowledge, pending
-from loopx.control_plane.collaboration.peers import read_inbox, request
+from loopx.control_plane.collaboration.peers import read_inbox, read_turn_peer_returns, request
 
 
 @pytest.fixture
@@ -43,26 +43,46 @@ def exchange(tmp_path):
     return tmp_path, registry, rid, healthy
 
 
-def test_inbox_resolves_one_runtime_revision_outside_the_goal_guard(exchange, monkeypatch):
+@pytest.mark.parametrize("bound_returns", [False, True], ids=["receiver-page", "requester-returns"])
+def test_inbox_resolves_one_runtime_revision_outside_the_goal_guard(exchange, monkeypatch, bound_returns):
     from loopx.control_plane import effect_runtime
     from loopx.control_plane.goals.source_session_registry_state import guard_path
     from loopx.file_lock import try_exclusive_file_lock
 
-    root, registry, _, healthy = exchange
+    root, registry, rid, healthy = exchange
     resolve = effect_runtime._runtime_fingerprint
+    dispatch = effect_runtime._request_with_info
     guard_was_free = []
+    inbox_rpc_was_guarded = []
+
+    def guard_is_free():
+        with try_exclusive_file_lock(guard_path(registry, "delivery"), preserve_holder=True) as lock:
+            return lock is not None
 
     def observe_resolution():
-        with try_exclusive_file_lock(guard_path(registry, "delivery"), preserve_holder=True) as lock:
-            guard_was_free.append(lock is not None)
+        guard_was_free.append(guard_is_free())
         return resolve()
 
+    def observe_dispatch(*args, **kwargs):
+        if kwargs["method"] == "collaboration.inbox.read":
+            inbox_rpc_was_guarded.append(not guard_is_free())
+        return dispatch(*args, **kwargs)
+
     monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", observe_resolution)
-    page = read_inbox(root, registry, "delivery", "receiver")
-    assert [item["request_id"] for item in page["items"]] == [healthy]
-    receipt_path = root / ".local/manager-context/reads" / f"{healthy}.json"
-    assert json.loads(receipt_path.read_text())["request_id"] == healthy
+    monkeypatch.setattr(effect_runtime, "_request_with_info", observe_dispatch)
+    if bound_returns:
+        page = read_turn_peer_returns(root, registry, "delivery", "sender",
+            turn_instance_id="sha256:" + "a" * 64, caller_goal_ref=None, cursor=None)
+        [result] = page["items"]
+        assert result["request_id"] == rid
+        assert result["read_token"]
+    else:
+        page = read_inbox(root, registry, "delivery", "receiver")
+        assert [item["request_id"] for item in page["items"]] == [healthy]
+        receipt_path = root / ".local/manager-context/reads" / f"{healthy}.json"
+        assert json.loads(receipt_path.read_text())["request_id"] == healthy
     assert guard_was_free == [True]
+    assert inbox_rpc_was_guarded and all(inbox_rpc_was_guarded)
 
 
 @pytest.mark.parametrize("damage", ["json", "identity", "instance", "decision", "empty", "non_json_number"])
