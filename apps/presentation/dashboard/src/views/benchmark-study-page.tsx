@@ -44,6 +44,21 @@ function durationLabel(value: number | null | undefined) {
   return minutes >= 120 ? `${(minutes / 60).toFixed(1)} h` : `${compactNumber(minutes)} min`;
 }
 
+const estimatedUsd = new Intl.NumberFormat("en", {
+  style: "currency",
+  currency: "USD",
+  maximumSignificantDigits: 4,
+});
+
+function measuredEffortLabel(
+  metric: { measured_run_count: number; observed_sum: number | null },
+  terminalRunCount: number,
+  format: (value: number) => string,
+) {
+  const value = metric.observed_sum == null ? "—" : format(metric.observed_sum);
+  return `${value} · ${metric.measured_run_count}/${terminalRunCount} measured`;
+}
+
 function countList(values: Record<string, number>) {
   const entries = Object.entries(values);
   return entries.length ? entries.map(([name, count]) => `${name} (${count})`).join(", ") : "—";
@@ -181,7 +196,23 @@ function ArmsView({ packet }: { packet: BenchmarkStudyDashboard }) {
               <div key={metric.metric_name}><dt>{metric.role} · {metric.metric_name}</dt><dd>{metricAggregate(arm, metric.metric_name)}</dd></div>
             ))}
             <div><dt>Runs terminal / observed</dt><dd>{arm.terminal_run_count}/{arm.run_count}</dd></div>
-            <div><dt>Median duration</dt><dd>{durationLabel(arm.effort.duration_ms?.median)}</dd></div>
+            {arm.terminal_effort && arm.terminal_run_count > 0 && (
+              <>
+                <div>
+                  <dt>Closed-run duration sum</dt>
+                  <dd>{measuredEffortLabel(arm.terminal_effort.duration_ms, arm.terminal_run_count, durationLabel)}</dd>
+                </div>
+                <div>
+                  <dt>Closed-run tokens</dt>
+                  <dd>{measuredEffortLabel(arm.terminal_effort.token_count, arm.terminal_run_count, compactNumber)}</dd>
+                </div>
+                <div>
+                  <dt>Closed-run est. USD</dt>
+                  <dd>{measuredEffortLabel(arm.terminal_effort.estimated_cost_usd, arm.terminal_run_count, estimatedUsd.format)}</dd>
+                </div>
+              </>
+            )}
+            <div><dt>Selected-run median duration</dt><dd>{durationLabel(arm.effort.duration_ms?.median)}</dd></div>
             <div><dt>Protocols</dt><dd>{countList(arm.protocol_counts)}</dd></div>
             <div><dt>Runner revisions</dt><dd>{countList(arm.runner_revision_counts)}</dd></div>
             <div><dt>Orchestrator runtimes</dt><dd>{Object.keys(arm.orchestrator_runtime_counts).length || 0} distinct</dd></div>

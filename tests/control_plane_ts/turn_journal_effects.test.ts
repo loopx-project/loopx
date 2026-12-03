@@ -144,6 +144,56 @@ test("ordinary object journals retain native bytes and operation identity with n
   }
 });
 
+test("native role observations stay distinct and append-only in the original Host attempt", async () => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-journal-roles-"));
+  const path = join(root, "turn.json");
+  try {
+    const snapshot = journal();
+    (snapshot.plan as Record<string, unknown>).host = {
+      kind: "codex-cli", execution_mode: "isolated-headless", codex_role_preview: "a".repeat(64),
+    };
+    snapshot.host_attempt_count = 1;
+    const observation = (sessions: Record<string, string>, attempt = 1) => ({
+      ...snapshot, codex_role_observation: {attempt, sessions},
+    });
+    await commitTurnJournal({path, journal: observation({controller: "control"})});
+    await assert.rejects(commitTurnJournal({path,
+      journal: observation({controller: "control", worker: "control"})}), /codex_role_observation_invalid/);
+    await commitTurnJournal({path, journal: observation({controller: "control", worker: "work"})});
+    const original = await readFile(path, "utf8");
+    await assert.rejects(commitTurnJournal({path, journal: observation({controller: "control"})}), /immutable/);
+    await assert.rejects(commitTurnJournal({path,
+      journal: observation({controller: "replacement", worker: "work"})}), /immutable/);
+    await assert.rejects(commitTurnJournal({path,
+      journal: observation({controller: "control", worker: "work"}, 2)}), /codex_role_observation_invalid/);
+    assert.equal(await readFile(path, "utf8"), original);
+    const both = observation({controller: "control", worker: "work"});
+    const delivery = (digest: string) => ({
+      ...both, codex_role_observation: {...both.codex_role_observation, controller_input_sha256: digest},
+    });
+    await assert.rejects(commitTurnJournal({path, journal: delivery("unbound")}), /codex_role_observation_invalid/);
+    await commitTurnJournal({path, journal: delivery("a".repeat(64))});
+    await commitTurnJournal({path, journal: delivery("b".repeat(64))});
+    await assert.rejects(commitTurnJournal({path, journal: both}), /Controller delivery can only advance/);
+    const observed = delivery("b".repeat(64));
+    const usage = (token_usage: Record<string, unknown>) => ({
+      ...observed, codex_role_observation: {...observed.codex_role_observation, token_usage},
+    });
+    const counters = {input_tokens: 10, output_tokens: 3, cached_input_tokens: 4};
+    await assert.rejects(commitTurnJournal({path, journal: usage({other: counters})}), /codex_role_observation_invalid/);
+    await assert.rejects(commitTurnJournal({path, journal: usage({controller: {...counters, cached_input_tokens: 11}})}),
+      /codex_role_observation_invalid/);
+    await assert.rejects(commitTurnJournal({path, journal: usage({controller: {...counters, input_tokens: 2 ** 53}})}),
+      /codex_role_observation_invalid/);
+    await commitTurnJournal({path, journal: usage({controller: counters})});
+    await assert.rejects(commitTurnJournal({path, journal: usage({controller: {...counters, output_tokens: 4}})}),
+      /Final native role usage and session observations are immutable/);
+    await assert.rejects(commitTurnJournal({path, journal: observed}), /Final native role usage and session observations are immutable/);
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
 test("numeric source differences are not mistaken for replay or immutable-plan equality", async () => {
   const root = await mkdtemp(join(tmpdir(), "loopx-journal-number-identity-"));
   try {

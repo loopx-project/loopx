@@ -291,6 +291,28 @@ function requireJournalTransition(
   if (operationId(asObject(existing.plan), previousNumbers) !== operationId(asObject(incoming.plan), nextNumbers)) {
     conflict("Turn journal transaction plan is immutable", "journal_plan_conflict");
   }
+  const previousObservation = asObject(existing.codex_role_observation);
+  const nextObservation = asObject(incoming.codex_role_observation);
+  const previousRoles = asObject(previousObservation.sessions);
+  const nextRoles = asObject(nextObservation.sessions);
+  if (Object.entries(previousRoles).some(([role, id]) => nextRoles[role] !== id)) {
+    conflict("Original native role session observations are immutable");
+  }
+  if (Object.hasOwn(previousObservation, "token_usage")) {
+    if (operationId(previousObservation, previousNumbers) !== operationId(nextObservation, nextNumbers)) {
+      conflict("Final native role usage and session observations are immutable");
+    }
+  } else if (Object.hasOwn(nextObservation, "token_usage")
+    && (previous.status !== "in_progress" || next.status !== "in_progress"
+      || previous.completedPhases.length !== 0 || next.completedPhases.length !== 0)) {
+    conflict("Native role usage can only be captured before the original Host result");
+  }
+  if (previousObservation.controller_input_sha256 !== nextObservation.controller_input_sha256
+    && (typeof nextObservation.controller_input_sha256 !== "string" || !previousRoles.worker
+      || previous.status !== "in_progress" || next.status !== "in_progress"
+      || previous.completedPhases.length !== 0 || next.completedPhases.length !== 0)) {
+    conflict("Controller delivery can only advance before the original Host finishes");
+  }
   if (terminalStatuses.has(previous.status)) {
     const auditOnly =
       previous.status === next.status &&
