@@ -222,6 +222,8 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
         Follow next_cursor for requests, peer_returns.next_cursor for peer results, or native_child_results.next_cursor for host results.
         Omit cursor to start a fresh scan.
         Pages are live; reading all pages does not complete outstanding work.
+        In a bound Turn, use consume_peer_result for evaluated peer results on this page.
+        Include read_token when the result supplies it.
         """
         try:
             result = read_inbox(
