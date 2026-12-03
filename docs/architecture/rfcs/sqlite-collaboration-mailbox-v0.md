@@ -69,7 +69,7 @@ When the database opens and SQLite fails during Inbox storage operations, the er
 
 ## Migration and rollback
 
-SQLite publication records the initialization marker before committing a request. The first publication through the upgraded runtime also records it for existing SQLite stores. Include that marker with a cold manager-context backup. A successful reverse export removes it from the File output. Recovery after loss of the entire runtime requires an independent backup that includes the database and its companion state.
+SQLite publication records the initialization marker before committing a request. The first Python write through the upgraded runtime also records it for existing SQLite stores, including a result returned for an already published request. Include that marker with a cold manager-context backup. A successful reverse export removes it from the File output. Recovery after loss of the entire runtime requires an independent backup that includes the database and its companion state.
 
 Both conversion directions verify the SQLite mailbox tables, integrity and foreign keys in the private staging copy before exposing an output. A healthy SQLite-only snapshot can be copied even when there are no File records to migrate.
 

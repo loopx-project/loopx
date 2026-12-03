@@ -1289,6 +1289,29 @@ def test_peer_result_outbox_and_inbox_share_one_message_after_lost_ack(scenario,
     assert accept()["replay"] and receipt.exists()
 
 
+def test_writing_an_existing_peer_result_protects_the_mailbox_directory(scenario):
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE, PROVISIONED
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "existing-review", brief)["request_id"]
+    cli(root, registry, "reviewer", "read")
+    cli(root, registry, "reviewer", "acknowledge", "--request-id", rid, "--decision", "adopt", "--reason", "Review")
+    owner = _root(root)
+    marker = owner / PROVISIONED
+    marker.unlink()  # Recreate the layout produced before the marker existed.
+
+    result = cli(root, registry, "reviewer", "report", "--request-id", rid, "--reply-text", "Reviewed")
+    assert result["status"] == "queued_for_requester"
+    assert marker.is_file()
+
+    mailbox = (owner / DATABASE).parent
+    retained = mailbox.rename(owner.with_name("retained-mailbox"))
+    failed = cli(root, registry, "builder", "read", ok=False)
+    assert "Restore the existing database" in failed["error"]
+    retained.rename(mailbox)
+    assert [item["text"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == ["Reviewed"]
+
+
 def test_provisioned_mailbox_directory_cannot_be_replaced(scenario):
     from loopx.control_plane.collaboration.peer_mailbox import DATABASE
     from scripts.convert_peer_mailbox import convert

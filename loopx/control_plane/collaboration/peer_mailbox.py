@@ -44,6 +44,15 @@ CREATE INDEX result_inbox ON results(recipient_scope, operation, result_key) WHE
 """
 
 
+def _mark_provisioned(provisioned: Path, *, sync_existing: bool = False) -> None:
+    # Keep the marker outside the database directory so loss differs from first use.
+    if not provisioned.exists():
+        atomic_write_state_text(provisioned, "SQLite peer mailbox initialized\n")
+    elif sync_existing:
+        # A concurrent first publisher can make the marker visible before fsync.
+        fsync_state_directory(provisioned)
+
+
 def _database(root: Path, *, create: bool = False) -> Path | None:
     path = root / DATABASE
     provisioned = root / PROVISIONED
@@ -67,13 +76,7 @@ def _database(root: Path, *, create: bool = False) -> Path | None:
     if not path.is_file():
         raise OSError("peer mailbox database is missing; restore the existing mailbox and retry")
     if create:
-        # Keep this outside the database directory so losing that directory is
-        # distinguishable from first use. Concurrent writers record the same fact.
-        if not provisioned.exists():
-            atomic_write_state_text(provisioned, "SQLite peer mailbox initialized\n")
-        else:
-            # Another first publisher may have made the marker visible before fsync.
-            fsync_state_directory(provisioned)
+        _mark_provisioned(provisioned, sync_existing=True)
     return path
 
 
@@ -83,6 +86,7 @@ def _connection(path: Path, *, write: bool = False):
     try:
         with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode={mode}", uri=True)) as db, db:
             if write:
+                _mark_provisioned(path.parents[1] / PROVISIONED)
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA synchronous=FULL")
             yield db
