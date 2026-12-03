@@ -889,6 +889,20 @@ def execute_turn_run_once(
 
             on_candidate_session_stored = _record_candidate_doc
 
+        observed_host_usage: Mapping[str, Any] | None = None
+
+        def observe_usage(measurement: Mapping[str, Any]) -> None:
+            nonlocal observed_host_usage
+            observed_host_usage = measurement
+
+        observe_codex_usage = (
+            args.host == "codex-cli" and role_preview is None
+            and not getattr(args, "codex_operation_tools", False)
+        )
+
+        def read_host_usage() -> Mapping[str, Any] | None:
+            return observed_host_usage
+
         if args.host == "codex-app-server":
             native_admission = (goal_admission or FirstPartyHostGoalAdmission.for_plan(
                 registry_path=registry_path, goal_id=args.goal_id, planned_goal_ref=goal_ref,
@@ -916,6 +930,7 @@ def execute_turn_run_once(
                     current_launch_decision=current_launch_decision,
                     run_codex_cli_host=run_codex_cli_host,
                     on_session_stored=on_candidate_session_stored,
+                    on_usage_observed=observe_usage if observe_codex_usage else None,
                 )
 
             def resolve_built_in_session_binding(
@@ -1049,6 +1064,7 @@ def execute_turn_run_once(
             host_argv=raw_argv,
             host_adapter_request_schema=getattr(args, "host_adapter_request_schema", None),
             host_runner=host_runner,
+            host_usage_readback=read_host_usage if observe_codex_usage else None,
             session_binding_resolver=session_binding_resolver,
             project=project,
             runtime_root=runtime_root,

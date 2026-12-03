@@ -56,9 +56,9 @@ def open_rollout(path: Path) -> BinaryIO:
         raise
 
 
-def _rollout_records(stream: BinaryIO, *, deadline: float):
+def complete_rollout_records(stream: BinaryIO, *, deadline: float | None = None):
     while True:
-        if time.monotonic() >= deadline:
+        if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError('Failed native rollout readback window closed')
         raw = stream.readline(_MAX_ROLLOUT_RECORD_BYTES + 1)
         if not raw:
@@ -79,7 +79,7 @@ def read_completed_exec_turn_message(
         before = os.fstat(stream.fileno())
         if before.st_size > 32 * 1024 * 1024:
             return None
-        records = _rollout_records(stream, deadline=time.monotonic() + 4)
+        records = complete_rollout_records(stream, deadline=time.monotonic() + 4)
         _, first, meta = next(records, (None, {}, {}))
         if (first.get("type") != "session_meta" or meta.get("id") != session_id
                 or meta.get("cwd") != workspace or meta.get("source") != "exec"):
@@ -129,7 +129,7 @@ def read_failed_turn_cursor(path: Path, *, session_id: str, workspace: str,
                             deadline: float) -> dict[str, str | float]:
     """Read one failed native Turn from the precise records of the observed process."""
     with open_rollout(path) as stream:
-        records = _rollout_records(stream, deadline=deadline)
+        records = complete_rollout_records(stream, deadline=deadline)
         _, first, meta = next(records, (None, {}, {}))
         if (first.get('type') != 'session_meta' or meta.get('id') != session_id
                 or meta.get('cwd') != workspace):

@@ -82,6 +82,7 @@ from .journal_store import (
     TURN_KEY_RE,
     journal_committed_effect_id as _journal_committed_effect_id,
     load_turn_journal as _load_journal,
+    record_host_attempt_usage,
     turn_journal_path,
     write_turn_journal_checkpoint as _write_journal,
 )
@@ -943,6 +944,7 @@ def _host_result_stage(
     confirm_start: Callable[[], None] | None = None,
     usage_runtime_root: Path | None = None,
     usage_goal_id: str = "",
+    host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     host_launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
     finalize_request: HostRequestFinalizer | None = None,
 ) -> tuple[dict[str, Any] | None, list[str], dict[str, Any] | None]:
@@ -955,6 +957,8 @@ def _host_result_stage(
     )
     if "typed_result" not in completed_phases:
         journal["host_attempt_count"] = int(journal.get("host_attempt_count") or 0) + 1
+        if host_usage_readback is not None:
+            journal.setdefault("host_attempt_usage", {})
         persist_journal(journal)
         from ...extensions.codex_native_child import configured_native_child_limit
         if configured_native_child_limit(request) is not None:
@@ -1007,6 +1011,8 @@ def _host_result_stage(
                 raise
             rejected_launch = exc.code
             host_observation = {"ok": False, "reason": str(exc), "failure_kind": "contract_rejected"}
+        if host_usage_readback is not None:
+            record_host_attempt_usage(journal, host_usage_readback())
         effects["host_invoked"] = rejected_launch is None
         if not host_observation.get("ok"):
             failure = _host_failure(
@@ -1565,6 +1571,7 @@ def run_loopx_turn_once(
     host_argv: Sequence[str] | None = None,
     host_adapter_request_schema: str | None = None,
     host_runner: HostRunner | None = None,
+    host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     session_binding_resolver: SessionBindingResolver | None = None,
     project: Path,
     runtime_root: Path,
@@ -1873,6 +1880,7 @@ def run_loopx_turn_once(
             host_runner=host_runner,
             usage_runtime_root=runtime_root,
             usage_goal_id=goal_id,
+            host_usage_readback=host_usage_readback,
             argv=argv,
             completion_lifecycle_configured=completion_lifecycle_configured,
             project=project,

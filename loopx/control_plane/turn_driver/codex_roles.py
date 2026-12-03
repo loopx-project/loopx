@@ -275,10 +275,10 @@ def recover_codex_role_result(
     if not isinstance(digest, str):
         return None
     controller = observation["sessions"]["controller"]
-    from ...codex_app_thread_activity import codex_thread_rollout_paths
+    from ...codex_app_thread_activity import indexed_active_codex_rollout
     from ...hosts.codex_rollout_file import read_completed_exec_turn_message
 
-    path = codex_thread_rollout_paths([controller], [home]).get(controller)
+    path = indexed_active_codex_rollout(home, controller)
     if path is None:
         return None
     try:

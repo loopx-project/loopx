@@ -13,7 +13,7 @@ from ...file_lock import LockAcquireTimeoutError, exclusive_file_lock
 from ...runtime import validate_goal_id_path_segment
 from .decision_capture import stage_turn_decision_capture
 from .execution_readback import project_codex_role_observation
-from .journal_store import load_turn_journal, turn_journal_path
+from .journal_store import load_turn_journal, project_host_attempt_usage, turn_journal_path
 from .replan_successor import is_todoless_autonomous_replan_plan
 from .session_recovery import (
     SessionBindingResolver,
@@ -186,7 +186,10 @@ def inspect_loopx_turn_journal(
                     raise ValueError("Turn decision capture could not be read") from None
             inspected = assessment.inspection
             if inspected.get("journal_consistent") is True:
-                return {**inspected, **project_codex_role_observation(journal, journal["plan"])}
+                inspected.update(project_codex_role_observation(journal, journal["plan"]))
+                host_usage = project_host_attempt_usage(journal)
+                if host_usage is not None:
+                    inspected["host_attempt_usage"] = host_usage
             return inspected
     except json.JSONDecodeError:
         raise ValueError("LoopX Turn journal contains malformed JSON") from None

@@ -61,8 +61,8 @@ elif prompt.startswith("Worker return:"):
         work_evidence=["artifact:marker"], validation_evidence=["check:independent-marker"])
     result = {"instruction": None, "result": final}
     home = Path(os.environ["CODEX_HOME"])
-    home.mkdir(exist_ok=True)
-    path = home / "rollout.jsonl"
+    path = home / "sessions" / "rollout.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
     records = [
         ("session_meta", {"id": session, "cwd": str(Path.cwd()), "source": "exec"}),
         ("event_msg", {"type": "task_started", "turn_id": "provider-finish", "root_turn_id": "provider-finish",
@@ -168,6 +168,7 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
     inspect_code, inspection = smoke["_run_cli"]([*argv[:6], "turn", "inspect-journal", "--goal-id", goal,
         "--agent-id", smoke["AGENT_ID"], "--turn-key", key, "--retry-failed-turn"])
     assert inspect_code == 0 and inspection["codex_role_preview"] == completed["codex_role_preview"]
+    assert "host_attempt_usage" not in inspection and "host_attempt_usage" not in json.loads(first)
     calls = [json.loads(line) for line in activity.read_text().splitlines()]
     if case == "aliased_session":
         assert completed["reason"] == "codex_role_session_identity_changed"
