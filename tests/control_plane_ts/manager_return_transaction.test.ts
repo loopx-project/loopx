@@ -177,6 +177,11 @@ test("an ambiguous expired external admission never dispatches another send", as
   const f = await fixture(true, true);
   try {
     assert.equal((await f.run("prepare")).action, "send");
+    const admitted = await f.state();
+    const scanned = await f.run("scan", { candidates: [{ request_id: id, result_key: "conclusion" }] });
+    assert.deepEqual(scanned.candidates, []);
+    assert.equal((await f.run("prepare")).action, "skip");
+    assert.deepEqual(await f.state(), admitted);
     assert.equal((await f.run("prepare", { now: "2026-01-02T03:06:05.123456+00:00" })).action, "skip");
     assert.equal((await f.state()).status, "explicit_unverified");
     assert.equal((await f.state()).error, "provider_delivery_unverified");

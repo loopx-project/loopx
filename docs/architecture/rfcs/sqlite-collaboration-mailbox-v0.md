@@ -2,7 +2,7 @@
 
 - **RFC status:** Accepted
 - **Supersedes / closes:** none
-- **Delivery maturity:** Proposal (candidate Core peer mailbox implementation is under review in open PR [#9880](https://github.com/loopx-project/loopx/pull/9880) and not yet merged to `main`)
+- **Delivery maturity:** The initial local SQLite peer mailbox landed in [#9880](https://github.com/loopx-project/loopx/pull/9880). Follow-up recovery and scale changes record their own qualification below.
 - **Language mirror:** [中文版](sqlite-collaboration-mailbox-v0.zh-CN.md) is the semantic mirror.
 
 The lifecycle header takes effect on merge of this RFC, while implementation maturity is recorded independently. The schema, rollout and performance thresholds below are design choices awaiting agreement.
@@ -30,6 +30,14 @@ A's outbox and B's inbox share one request. B's outbox and A's inbox share one r
 The candidate stores SQLite in the local runtime's private peer-mailbox-v1 directory. After validating the frozen return route, one transaction commits the request body, sender, recipient and timestamp. The receiver can read the committed message even if the publisher exits before materializing its file view. Controlled changes update the receiver view of the same row. B's result takes its recipient from the original request. The request ID and result key identify a single result. A terminal acknowledgement and removal from the unconsumed-result index commit together. The delegated executor checks the same result store on reconnect before attempting to publish a conclusion.
 
 The first implementation retains file-backed authorization routes, adoption decisions and turn-bound read receipts, and materializes a receiver entry for compatibility. Existing file operations can replay and finish under their original IDs. Upgrade all CLI, MCP and hosted processes sharing a runtime together. Older binaries require a reverse export to read new traffic. Production-scale historical migration remains unqualified. External-channel delivery and wake retain their existing mechanisms. The candidate uses rollback journaling and FULL synchronization. Enabling WAL requires qualifying the SQLite versions used by every participating process under concurrent recovery.
+
+## Default behavior and evolution
+
+**Single-host teams.** New Core peer mail uses the runtime's dedicated SQLite database regardless of the Goal provider. Finish existing File operations by their original identities. Keep transactions and durable synchronization for publication and final consumption, and retain the Goal lifetime fence at authorization changes. Use the same key after contention or response loss. Reads may observe a later committed page, and wake signals may coalesce. On restart, reconstruct pending work from committed state. A wake prompts the receiver to read and adopt the request under its own scope. A delivery receipt, a work lease and an acceptance decision each establish a distinct fact.
+
+**Larger local teams.** Qualify both quiet teams with large history and hot teams with many concurrent writers against the same durable SQLite profile. Measure oldest actionable item age, discovery and end-to-end tail latency, writer wait by owner, retry rate and backlog drain after restart. Use indexed due work, bounded batches and fairness across active recipients to keep one busy lane from starving others. Add or tune these mechanisms where measurements show the limiting owner. A sustained SQLite writer bottleneck would justify testing routing by stable runtime or collaboration domain. Preserve one owner for each request and its return route through a move.
+
+**Multiple hosts.** Treat a process restart or a temporary store outage as local recovery. Host loss and network partitions need an explicit remote owner with durable replication, a writer epoch and replayable relay receipts across owners. Test owner loss and reconnect with competing claimants before making this a default. Preserve original addressing, per-request result order, receiver authorization and independent acceptance through any transport change. Hundred-Agent and multi-host qualification remain separate from the local default.
 
 ## Proposed transaction boundaries
 
@@ -95,6 +103,10 @@ On one local disk, six alternating warm samples used the same SQLite snapshot, 1
 The original File scanner also found its only due Chat result on a local volume with 100,000 historical File peer results and their delivery receipts. Its first scan took 98.48 s, and three warm scans reusing the terminal receipt cache gave 61.19/94.88 s p50/p95. The scheduled path delivered the result once to the original turn and the following scan produced zero deliveries.
 
 A separate local Chat rehearsal added 145 original turns and 147 results to the SQLite history. The first scan found 145 eligible initial results across the discovery batch boundary. Each delivery tick processed at most 20 results. A fresh pump process resumed after the first 60 durable deliveries. All 147 results arrived at their original turns, including two ordered follow-ups. Two final scans recorded zero extra deliveries. The rehearsal verified ordering, restart and readback with the shipped local Chat store. Live provider dispatch requires separate measurement.
+
+The installed local App plus the Codex app-server completed two review rounds with scripted loopback responses. One reviewer process was terminated after adoption and resumed its original thread. With App offline, the final result remained queued. Normal App startup discovered and returned it to the original turn without a manual read or drain. A separate process-kill rehearsal stopped App after the transcript write and before delivery settlement. Before the local admission change, the restarted App took 62.6 seconds to settle, with one original message and no delivery to a sibling conversation.
+
+Local-only Chat returns are eligible again as soon as the per-result effect lock is free. The next drain revalidates the frozen route and authorization and reuses the same transcript message ID. A live worker still holds the effect lock. External or ambiguous dispatch keeps its admission grace and existing verification rules. Repeating the same process-kill rehearsal with only this change, startup settled the original result in 2.2 seconds. The original message ID was unchanged, the sibling conversation stayed empty, and a subsequent restart produced no extra delivery. Each timing is one local run.
 
 ### SQLite return-page follow-up
 

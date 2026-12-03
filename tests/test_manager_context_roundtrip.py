@@ -2654,7 +2654,8 @@ def test_stored_empty_attachments_list_replays_without_delivery_conflict(flow):
     assert len(stored) == 1 and stored[0]["attachments"] == []
 
 
-def test_exact_loop_payload_conflict_sets_terminal_state_without_retry(tmp_path):
+@pytest.fixture
+def exact_local_return(tmp_path):
     from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
 
     registry = tmp_path / ".loopx" / "registry.json"
@@ -2679,6 +2680,12 @@ def test_exact_loop_payload_conflict_sets_terminal_state_without_retry(tmp_path)
     rid = receipt["request_id"]
     acknowledge(tmp_path, "research", "worker", rid, "adopt", "Checked", registry=registry)
     report(tmp_path, "research", "worker", rid, "conclusion", "Checked the evidence.", registry=registry)
+    return registry, store, session, turn, receipt
+
+
+def test_exact_loop_payload_conflict_sets_terminal_state_without_retry(tmp_path, exact_local_return):
+    registry, store, session, turn, receipt = exact_local_return
+    rid = receipt["request_id"]
     mid = "handoff." + _hash([rid, "conclusion"])
     store.append_message(session["session_id"], role="agent", text="An earlier, different conclusion.",
                          turn_id=turn["turn_id"], origin="manager_followup", message_id=mid)
@@ -2692,6 +2699,49 @@ def test_exact_loop_payload_conflict_sets_terminal_state_without_retry(tmp_path)
     assert state["goal_ref"] == receipt["goal_ref"]
     assert drain(tmp_path, registry, ChatSessionStore(tmp_path), None) == 0
     assert json.loads(state_path.read_text()) == state
+
+
+def test_exact_local_return_recovers_after_append_as_soon_as_effect_lock_is_free(
+    tmp_path, exact_local_return, monkeypatch,
+):
+    from loopx.file_lock import exclusive_file_lock
+
+    class InterruptedAfterAppend(Exception):
+        pass
+
+    registry, store, session, turn, receipt = exact_local_return
+    sid, tid, rid = session["session_id"], turn["turn_id"], receipt["request_id"]
+    folder = _root(tmp_path)
+    state_path = folder / "replies" / rid / "conclusion.delivery.json"
+    append = store.append_message
+
+    def interrupted(*args, **kwargs):
+        append(*args, **kwargs)
+        raise InterruptedAfterAppend
+
+    def no_provider(*_):
+        pytest.fail("a local return must not dispatch through a provider")
+
+    now = datetime.now(timezone.utc)
+    with monkeypatch.context() as patch, pytest.raises(InterruptedAfterAppend):
+        patch.setattr(store, "append_message", interrupted)
+        drain(tmp_path, registry, store, no_provider, now=now)
+
+    admitted = json.loads(state_path.read_text())
+    assert admitted["status"] == "admitted"
+    reopened = ChatSessionStore(tmp_path)
+    before = [row for row in reopened.messages(sid) if row.get("origin") == "manager_followup"]
+    assert len(before) == 1 and before[0]["turn_id"] == tid
+    with exclusive_file_lock(folder / "return-effect-locks" / rid / "conclusion"):
+        assert drain(tmp_path, registry, reopened, no_provider, now=now) == 0
+    assert json.loads(state_path.read_text()) == admitted
+
+    assert drain(tmp_path, registry, reopened, no_provider, now=now) == 1
+    settled = json.loads(state_path.read_text())
+    assert settled["status"] == "delivered"
+    assert settled["message_id"] == before[0]["message_id"]
+    assert [row for row in reopened.messages(sid) if row.get("origin") == "manager_followup"] == before
+    assert drain(tmp_path, registry, reopened, no_provider, now=now) == 0
 
 
 def test_explicit_channel_return_completes_transcript_only_without_sender(flow):
