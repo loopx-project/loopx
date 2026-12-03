@@ -570,3 +570,45 @@ def test_material_review_receipt_path_damage_is_not_an_empty_ledger(
             message_id="om_material_text",
             no_follow_up_reason="Reviewed before ledger damage.",
         )
+
+
+def test_read_material_disposition_tracks_event_and_never_acknowledges(tmp_path: Path) -> None:
+    from loopx.extensions.lark.routed_inbox import read_routed_material_review
+
+    config = _config(tmp_path)
+    _ingest(tmp_path, config)
+    inbox = tmp_path / ".loopx/inbox/lark/material-review"
+
+    def lookup(message: str) -> dict:
+        before = {p: p.read_bytes() for p in inbox.rglob("*") if p.is_file()}
+        result = read_routed_material_review(project=tmp_path, config_path=config, message_id=message)
+        assert before == {p: p.read_bytes() for p in inbox.rglob("*") if p.is_file()}
+        assert result["write_performed"] is False
+        return result
+
+    assert lookup("om_material_text")["status"] == "pending"
+    assert lookup("om_direct")["status"] == "not_material_review"
+    assert lookup("om_missing")["status"] == "not_captured"
+    settled = _settle_informational_message(tmp_path, config, no_follow_up_reason="Recorded.")
+    receipt_path = inbox / "material-review/receipts.json"
+    ledger = json.loads(receipt_path.read_text())
+    row = ledger["receipts"]["om_material_text"]
+    row["extra"] = "private material"
+    receipt_path.write_text(json.dumps(ledger))
+    observed = lookup("om_material_text")
+    assert observed["status"] == "committed"
+    assert observed["receipt"] == {
+        "effect_kind": "no_follow_up", "event_ref": settled["event_ref"], "effect_ref": row["effect_ref"]
+    }
+    processed = (inbox / "processed.json").read_bytes()
+    (inbox / "processed.json").unlink()
+    assert lookup("om_material_text") == observed
+    (inbox / "processed.json").write_bytes(processed)
+    for key, bad in (("event_ref", "wrong"), ("effect_ref", "raw effect id"), ("effect_kind", "unknown"), ("status", "proposed")):
+        receipt_path.write_text(json.dumps({**ledger, "receipts": {"om_material_text": {**row, key: bad}}}))
+        result = lookup("om_material_text")
+        assert result["status"] == "readback_unavailable" and "receipt" not in result
+    receipt_path.unlink()
+    assert lookup("om_material_text")["status"] == "processed_without_receipt"
+    (inbox / "om_material_text.json").write_text("[]")
+    assert lookup("om_material_text")["status"] == "readback_unavailable"

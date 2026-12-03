@@ -1048,3 +1048,23 @@ def test_disabled_route_inbox_message_resolution_fails_closed(
             config_path=collector,
             message_id="om_public_fixture_disabled",
         )
+
+
+def test_read_material_disposition_obeys_explicit_source_and_ambiguous_identity(tmp_path: Path) -> None:
+    from loopx.extensions.lark.routed_inbox import read_routed_material_review
+
+    project, config, alpha, beta = _two_route_config(tmp_path)
+    event = {"schema_version": "lark_event_inbox_event_v0", "message_id": "om_shared", "content": "Example"}
+
+    def lookup(route_key: str | None = None) -> dict:
+        return read_routed_material_review(
+            project=project, config_path=config, message_id="om_shared", route_key=route_key
+        )
+
+    assert lookup()["status"] == "not_captured"
+    ingest_routed_lark_event_inbox(project=project, config_path=config, events=[{**event, "chat_id": alpha}], execute=True)
+    assert lookup("requirements-beta")["status"] == "not_captured"
+    assert lookup() == lookup("requirements-alpha")
+    ingest_routed_lark_event_inbox(project=project, config_path=config, events=[{**event, "chat_id": beta}], execute=True)
+    assert lookup()["status"] == "ambiguous_route"
+    assert lookup("requirements-alpha")["status"] != "ambiguous_route"

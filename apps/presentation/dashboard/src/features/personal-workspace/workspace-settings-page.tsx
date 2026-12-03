@@ -266,6 +266,7 @@ export function WorkspaceSettingsPage({
         {tab === "capabilities" && scope === "machine" ? <MachineConfigurationSettings onChanged={onChanged} section="other" /> : null}
         {tab === "capabilities" && editableGoal ? (
           <GoalCapabilitySettings
+            registeredAgentIds={editableGoal.registeredAgentIds}
             key={editableGoal.goalId}
             callbacks={callbacks}
             goalId={editableGoal.goalId}
