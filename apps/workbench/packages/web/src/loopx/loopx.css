@@ -205,3 +205,10 @@
 .goal-task-gate { display: grid; gap: 4px; padding: 8px 10px; border: 1px solid var(--loopx-blue); border-radius: 8px; background: var(--loopx-blue-soft); color: var(--text); font-size: 12.5px; }
 .goal-task-gate p { margin: 0; }
 .goal-task-gate-next { color: var(--muted); font-size: 12px; }
+
+.original-selection { display: flex; align-items: center; gap: 8px; }
+.original-selection small { color: var(--muted); overflow-wrap: anywhere; }
+.original-messages { list-style: none; padding: 0; margin: 0; }
+.original-messages li { border-block-end: 1px solid var(--border); padding-block: 8px; }
+.original-messages strong { font-size: 12px; color: var(--muted); }
+.original-messages p { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }

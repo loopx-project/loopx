@@ -29,13 +29,13 @@ test('Goal details fetch each heavy reader only when opened, with list-only task
     await act(async () => { renderer = create(React.createElement(GoalDetails, { goalId: 'g', goal, threads: [thread], onBrowseFiles() {}, onOpenConversation() {} })); });
     assert.equal(paths.length, 0, 'collapsed details mount no readers');
     const toggles = () => renderer!.root.findAllByProps({ className: 'goal-detail-toggle' });
-    assert.deepEqual(toggles().map(button => button.props['aria-expanded']), [false, false, false, false]);
+    assert.deepEqual(toggles().map(button => button.props['aria-expanded']), [false, false, false, false, false]);
     await act(async () => { toggles()[1].props.onClick(); await tick(); });
     assert.equal(paths.length, 1);
     assert.match(JSON.stringify(renderer!.toJSON()), /Write a proposal/);
     assert.equal(renderer!.root.findAllByProps({ className: 'goal-tasks-board' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ className: 'goal-tasks-switch' }).length, 0);
-    await act(async () => { toggles()[2].props.onClick(); await tick(); });
+    await act(async () => { toggles()[3].props.onClick(); await tick(); });
     assert.equal(paths.length, 2);
     assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1);
     filesFail = false;
@@ -44,7 +44,7 @@ test('Goal details fetch each heavy reader only when opened, with list-only task
     assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 0);
     assert.match(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.files.empty')));
     assert.ok(!paths.some(path => path.includes('acceptance')), 'acceptance stays unread until requested');
-    await act(async () => { toggles()[3].props.onClick(); await tick(); });
+    await act(async () => { toggles()[4].props.onClick(); await tick(); });
     assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1, 'an unavailable acceptance read is visible');
     assert.doesNotMatch(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.accept.noChecks')), 'an unavailable reader never claims there are no checks');
     assert.ok(paths.length > 3);
@@ -62,7 +62,7 @@ test('a section a link named opens on arrival and reads only that section', asyn
   try {
     await act(async () => { renderer = create(React.createElement(GoalDetails, { goalId: 'g', goal, threads: [], onBrowseFiles() {}, section: 'files' })); await tick(); });
     const toggles = renderer!.root.findAllByProps({ className: 'goal-detail-toggle' });
-    assert.deepEqual(toggles.map(button => button.props['aria-expanded']), [false, false, true, false], 'files is open without another click');
+    assert.deepEqual(toggles.map(button => button.props['aria-expanded']), [false, false, false, true, false], 'files is open without another click');
     assert.ok(paths.length > 0 && paths.every(path => path.includes('goal-results')), 'only the files reader ran');
   } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
 });
@@ -88,7 +88,7 @@ test('steward Goals share the same lazy details, including stopped Goals', async
     const open = renderer!.root.findAll(node => node.type === 'button' && node.children.includes(t('loopx.panel.openGoal')))[0];
     await act(async () => open.props.onClick());
     assert.equal(renderer!.root.findAllByProps({ 'data-goal-detail': 'g' }).length, 1);
-    assert.deepEqual(renderer!.root.findAllByProps({ className: 'goal-detail-toggle' }).map(button => button.props['aria-expanded']), [false, false, false, false]);
+    assert.deepEqual(renderer!.root.findAllByProps({ className: 'goal-detail-toggle' }).map(button => button.props['aria-expanded']), [false, false, false, false, false]);
   } finally { await act(async () => renderer?.unmount()); }
 });
 
@@ -110,8 +110,8 @@ test('an unbound Core Goal reads every section without creating a conversation',
     await act(async () => expand.props.onClick());
     assert.equal(calls.length, 0);
     const toggles = () => renderer!.root.findAllByProps({ className: 'goal-detail-toggle' });
-    assert.deepEqual(toggles().map(button => button.props['aria-expanded']), [false, false, false, false]);
-    for (let index = 0; index < 4; index++) await act(async () => { toggles()[index].props.onClick(); await tick(); });
+    assert.deepEqual(toggles().map(button => button.props['aria-expanded']), [false, false, false, false, false]);
+    for (let index = 0; index < toggles().length; index++) await act(async () => { toggles()[index].props.onClick(); await tick(); });
     const details = renderer!.root.findByProps({ 'data-goal-detail': 'g' });
     assert.match(JSON.stringify(renderer!.toJSON()), /A verifiable result/);
     assert.match(JSON.stringify(renderer!.toJSON()), /Write a proposal/);
