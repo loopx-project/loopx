@@ -19,7 +19,8 @@ cleanup suggestion instead.
 """
 from __future__ import annotations
 
-from typing import Any, Callable, NamedTuple
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, NamedTuple
 
 import argparse
 import json
@@ -220,6 +221,48 @@ def _has_mcp(py: str | Path) -> bool:
     try:
         return subprocess.run([str(py), "-c", MCP_PROBE], capture_output=True).returncode == 0
     except (FileNotFoundError, OSError):
+        return False
+
+
+_MCP_SCRIPT_PROBE = (
+    "import importlib.util, pathlib, sys\n"
+    "script = pathlib.Path(sys.argv[1]).resolve()\n"
+    "if sys.path and sys.path[0] == '':\n"
+    "    sys.path[0] = str(script.parent)\n"
+    "spec = importlib.util.spec_from_file_location('_loopx_mcp_probe', script)\n"
+    "if spec is None or spec.loader is None:\n"
+    "    raise SystemExit(1)\n"
+    "mod = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(mod)\n"
+    "if not hasattr(mod, 'mcp'):\n"
+    "    raise SystemExit(1)\n"
+)
+
+
+def _can_run_mcp_script(
+    py: str | Path,
+    *,
+    script_path: str | Path,
+    python_args: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """True when ``[py, *python_args]`` imports ``script_path`` in its real module context."""
+    probe_env: dict[str, str] | None = None
+    if env:
+        probe_env = dict(os.environ)
+        probe_env.update(env)
+    try:
+        return (
+            subprocess.run(
+                [str(py), *python_args, "-c", _MCP_SCRIPT_PROBE, str(script_path)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                env=probe_env,
+                timeout=15,
+            ).returncode
+            == 0
+        )
+    except (FileNotFoundError, OSError, subprocess.SubprocessError):
         return False
 
 
@@ -569,25 +612,58 @@ def _resolve_live_python_command(
     return ok
 
 
+_McpProbeCacheKey = tuple[str, tuple[str, ...], str | None, tuple[tuple[str, str], ...]]
+
+
 def _resolve_live_mcp_python_command(
     raw_cmd: str,
     *,
+    python_args: Sequence[str] = (),
+    script_path: str | None = None,
+    env: Mapping[str, str] | None = None,
     live_py_cache: dict[str, bool] | None = None,
-    mcp_py_cache: dict[str, bool] | None = None,
+    mcp_py_cache: dict[_McpProbeCacheKey, bool] | None = None,
 ) -> bool:
-    """True when ``raw_cmd`` resolves to a live Python 3.11+ interpreter that imports FastMCP."""
+    """True when ``raw_cmd`` is a live Python 3.11+ interpreter that loads FastMCP / the MCP script."""
     if not raw_cmd:
         return False
-    if mcp_py_cache is not None and raw_cmd in mcp_py_cache:
-        return mcp_py_cache[raw_cmd]
+    args_key = tuple(python_args)
+    env_key = tuple(sorted(env.items())) if env else ()
+    cache_key: _McpProbeCacheKey = (raw_cmd, args_key, script_path, env_key)
+    if mcp_py_cache is not None and cache_key in mcp_py_cache:
+        return mcp_py_cache[cache_key]
     resolved = _resolve_python_executable(raw_cmd)
-    ok = (
-        bool(resolved)
-        and _resolve_live_python_command(raw_cmd, live_py_cache=live_py_cache)
-        and _has_mcp(resolved)  # type: ignore[arg-type]
-    )
+    if not resolved or not _resolve_live_python_command(raw_cmd, live_py_cache=live_py_cache):
+        ok = False
+    elif script_path is not None:
+        ok = _can_run_mcp_script(
+            resolved,
+            script_path=script_path,
+            python_args=args_key,
+            env=env,
+        )
+    elif args_key or env:
+        probe_env: dict[str, str] | None = None
+        if env:
+            probe_env = dict(os.environ)
+            probe_env.update(env)
+        try:
+            ok = (
+                subprocess.run(
+                    [resolved, *args_key, "-c", MCP_PROBE],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    env=probe_env,
+                    timeout=15,
+                ).returncode
+                == 0
+            )
+        except (FileNotFoundError, OSError, subprocess.SubprocessError):
+            ok = False
+    else:
+        ok = _has_mcp(resolved)
     if mcp_py_cache is not None:
-        mcp_py_cache[raw_cmd] = ok
+        mcp_py_cache[cache_key] = ok
     return ok
 
 
@@ -1397,20 +1473,45 @@ def _mcp_venv_prepare_cmd(py_exe: str) -> str:
     )
 
 
-def _migration_mcp_python_cmd(base_py: str | None = None) -> str | None:
-    """Return a live Python interpreter that can import ``mcp.server.fastmcp``, or ``None``.
-
-    Prefer the running LoopX Python interpreter when it can import FastMCP,
-    otherwise reuse the dedicated ``mcp-venv`` interpreter if it can import
-    FastMCP. Returns ``None`` when neither interpreter can run the MCP server
-    so callers preserve ``.mcp.json`` instead of writing an unstartable command.
-    """
+def _migration_mcp_python_candidates(base_py: str | None = None) -> list[str]:
+    """Ordered candidate interpreters for Claude MCP migration (running Python, then standalone mcp-venv)."""
     resolved = base_py if base_py is not None else _migration_python_cmd()
-    if _has_mcp(resolved):
-        return resolved
-    vpy = _venv_python(_mcp_venv_dir())
-    if _has_mcp(vpy):
-        return str(vpy)
+    candidates: list[str] = []
+    if resolved:
+        candidates.append(resolved)
+    vpy = str(_venv_python(_mcp_venv_dir()))
+    if vpy and vpy not in candidates:
+        candidates.append(vpy)
+    return candidates
+
+
+def _migration_mcp_python_cmd(
+    base_py: str | None = None,
+    *,
+    python_args: Sequence[str] = (),
+    script_path: str | None = None,
+    env: Mapping[str, str] | None = None,
+    live_py_cache: dict[str, bool] | None = None,
+    mcp_py_cache: dict[_McpProbeCacheKey, bool] | None = None,
+) -> str | None:
+    """Return a live Python interpreter that can run the Claude MCP server, or ``None``.
+
+    Prefer the running LoopX Python interpreter when it can load FastMCP / the target
+    MCP script under ``python_args`` and ``env``, otherwise reuse the dedicated
+    ``mcp-venv`` interpreter if it satisfies the same probe. Returns ``None`` when
+    neither interpreter passes so callers preserve ``.mcp.json`` instead of writing
+    an unstartable command.
+    """
+    for candidate in _migration_mcp_python_candidates(base_py):
+        if _resolve_live_mcp_python_command(
+            candidate,
+            python_args=python_args,
+            script_path=script_path,
+            env=env,
+            live_py_cache=live_py_cache,
+            mcp_py_cache=mcp_py_cache,
+        ):
+            return candidate
     return None
 
 
@@ -1431,6 +1532,7 @@ class _McpMigrationInspection(NamedTuple):
     updated: dict[str, Any] | None
     diagnostic_status: str | None = None
     reason: str | None = None
+    suggested_py: str | None = None
 
 
 _MISSING_MCP_INTERPRETER_REASON = (
@@ -1442,8 +1544,9 @@ def _inspect_mcp_json_migration(
     raw_data: dict[str, Any],
     *,
     py_exe: str | Callable[[], str | None] | None = None,
+    base_py: str | Callable[[], str] | None = None,
     live_py_cache: dict[str, bool] | None = None,
-    mcp_py_cache: dict[str, bool] | None = None,
+    mcp_py_cache: dict[_McpProbeCacheKey, bool] | None = None,
 ) -> _McpMigrationInspection:
     servers = raw_data.get("mcpServers")
     if not isinstance(servers, dict):
@@ -1451,13 +1554,6 @@ def _inspect_mcp_json_migration(
     loopx_entry = servers.get("loopx")
     if not isinstance(loopx_entry, dict) or not _entry_mentions_legacy_mcp(loopx_entry):
         return _McpMigrationInspection(None)
-
-    def resolve_target_py() -> str | None:
-        if callable(py_exe):
-            return py_exe()
-        if py_exe is not None:
-            return py_exe
-        return _migration_mcp_python_cmd()
 
     cmd = loopx_entry.get("command")
     args = loopx_entry.get("args")
@@ -1468,8 +1564,98 @@ def _inspect_mcp_json_migration(
             "non-standard `mcpServers.loopx` entry around legacy Claude MCP launcher",
         )
 
+    raw_env = loopx_entry.get("env")
+    entry_env: dict[str, str] | None = None
+    if raw_env is not None:
+        if not isinstance(raw_env, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in raw_env.items()
+        ):
+            return _McpMigrationInspection(
+                None,
+                "manual_migration_required",
+                "non-string `env` mapping in `mcpServers.loopx` around legacy Claude MCP launcher",
+            )
+        entry_env = dict(raw_env)
+
     arg_list: list[Any] = list(args) if isinstance(args, list) else []
     new_mcp_script = _p("mcp", "loopx_mcp.py")
+
+    def resolve_target_candidates() -> list[str]:
+        if callable(py_exe):
+            resolved_target = py_exe()
+            return [resolved_target] if resolved_target else []
+        if py_exe is not None:
+            return [py_exe]
+        resolved_base = base_py() if callable(base_py) else base_py
+        return _migration_mcp_python_candidates(resolved_base)
+
+    def select_target_py(
+        py_flags: Sequence[str],
+        *,
+        preferred_cmd: str | None = None,
+    ) -> tuple[str | None, str | None, str | None, str | None]:
+        candidates: list[str] = []
+        if preferred_cmd:
+            candidates.append(preferred_cmd)
+        for cand in resolve_target_candidates():
+            if cand and cand not in candidates:
+                candidates.append(cand)
+
+        for cand in candidates:
+            if _resolve_live_mcp_python_command(
+                cand,
+                python_args=py_flags,
+                script_path=new_mcp_script,
+                env=entry_env,
+                live_py_cache=live_py_cache,
+                mcp_py_cache=mcp_py_cache,
+            ):
+                return (cand, None, None, None)
+
+        bare_py: str | None = None
+        for probe_env in (entry_env, None) if entry_env else (None,):
+            for cand in candidates:
+                if _resolve_live_mcp_python_command(
+                    cand,
+                    python_args=(),
+                    script_path=new_mcp_script,
+                    env=probe_env,
+                    live_py_cache=live_py_cache,
+                    mcp_py_cache=mcp_py_cache,
+                ):
+                    bare_py = cand
+                    break
+            if bare_py is not None:
+                break
+
+        if bare_py is not None:
+            if py_flags:
+                flag_summary = " ".join(py_flags)
+                reason = (
+                    f"preserved Python options `{flag_summary}` cannot load `{new_mcp_script}` "
+                    "with available MCP interpreter"
+                )
+            else:
+                reason = (
+                    f"configured `mcpServers.loopx` environment cannot load `{new_mcp_script}` "
+                    "with available MCP interpreter"
+                )
+            return (None, "manual_migration_required", reason, bare_py)
+
+        for cand in candidates:
+            if _resolve_live_mcp_python_command(
+                cand,
+                live_py_cache=live_py_cache,
+                mcp_py_cache=mcp_py_cache,
+            ):
+                return (
+                    None,
+                    "manual_migration_required",
+                    f"available MCP interpreter cannot load `{new_mcp_script}` in the configured launch context",
+                    cand,
+                )
+
+        return (None, "skipped_mcp_dependency_missing", _MISSING_MCP_INTERPRETER_REASON, None)
 
     if _looks_like_python_token(cmd):
         probe = 0
@@ -1488,13 +1674,19 @@ def _inspect_mcp_json_migration(
                     f"unsupported Python `{arg}` invocation around legacy Claude MCP launcher",
                 )
             if arg in _PYTHON_VALUE_FLAGS:
-                probe += 2
-                if probe > len(arg_list):
+                if probe + 1 >= len(arg_list):
                     return _McpMigrationInspection(
                         None,
                         "manual_migration_required",
                         f"incomplete Python `{arg}` option around legacy Claude MCP launcher",
                     )
+                if not isinstance(arg_list[probe + 1], str):
+                    return _McpMigrationInspection(
+                        None,
+                        "manual_migration_required",
+                        "non-string argument in `mcpServers.loopx` around legacy Claude MCP launcher",
+                    )
+                probe += 2
                 continue
             if arg.startswith(("-W", "-X", "--check-hash-based-pycs=")):
                 probe += 1
@@ -1521,6 +1713,7 @@ def _inspect_mcp_json_migration(
                 "manual_migration_required",
                 "non-standard Python entry in `mcpServers.loopx` around legacy Claude MCP launcher",
             )
+        py_flags: list[str] = [str(item) for item in arg_list[:probe]]
         script_arg = arg_list[probe]
         if not script_arg.replace("\\", "/").endswith(_LEGACY_MCP_SCRIPT_SUFFIX):
             return _McpMigrationInspection(
@@ -1528,23 +1721,24 @@ def _inspect_mcp_json_migration(
                 "manual_migration_required",
                 f"unowned Python script `{script_arg}` wrapping legacy Claude MCP launcher",
             )
-        live_mcp_cmd = _resolve_live_mcp_python_command(
-            cmd,
-            live_py_cache=live_py_cache,
-            mcp_py_cache=mcp_py_cache,
-        )
         live_shim = _is_live_legacy_shim_path(
             script_arg, legacy_suffix=_LEGACY_MCP_SCRIPT_SUFFIX
         )
-        if live_mcp_cmd and live_shim:
+        if live_shim and _resolve_live_mcp_python_command(
+            cmd,
+            python_args=py_flags,
+            script_path=script_arg,
+            env=entry_env,
+            live_py_cache=live_py_cache,
+            mcp_py_cache=mcp_py_cache,
+        ):
             return _McpMigrationInspection(None)
-        target_cmd = cmd if live_mcp_cmd else resolve_target_py()
+        target_cmd, diag_status, diag_reason, suggested_py = select_target_py(
+            py_flags,
+            preferred_cmd=cmd,
+        )
         if target_cmd is None:
-            return _McpMigrationInspection(
-                None,
-                "skipped_mcp_dependency_missing",
-                _MISSING_MCP_INTERPRETER_REASON,
-            )
+            return _McpMigrationInspection(None, diag_status, diag_reason, suggested_py)
         updated_args = list(arg_list)
         updated_args[probe] = new_mcp_script
     elif cmd.replace("\\", "/").endswith(_LEGACY_MCP_SCRIPT_SUFFIX):
@@ -1554,18 +1748,16 @@ def _inspect_mcp_json_migration(
             and os.access(Path(cmd), os.X_OK)
             and _resolve_live_mcp_python_command(
                 "python3",
+                script_path=cmd,
+                env=entry_env,
                 live_py_cache=live_py_cache,
                 mcp_py_cache=mcp_py_cache,
             )
         ):
             return _McpMigrationInspection(None)
-        target_cmd = resolve_target_py()
+        target_cmd, diag_status, diag_reason, suggested_py = select_target_py(())
         if target_cmd is None:
-            return _McpMigrationInspection(
-                None,
-                "skipped_mcp_dependency_missing",
-                _MISSING_MCP_INTERPRETER_REASON,
-            )
+            return _McpMigrationInspection(None, diag_status, diag_reason, suggested_py)
         updated_args = [new_mcp_script, *arg_list]
     else:
         return _McpMigrationInspection(
@@ -1591,7 +1783,7 @@ def _migrated_mcp_json_payload(
     *,
     py_exe: str | None = None,
     live_py_cache: dict[str, bool] | None = None,
-    mcp_py_cache: dict[str, bool] | None = None,
+    mcp_py_cache: dict[_McpProbeCacheKey, bool] | None = None,
 ) -> dict[str, Any] | None:
     return _inspect_mcp_json_migration(
         raw_data,
@@ -1625,7 +1817,7 @@ def migrate_legacy_claude_dir(
     mcp_py_resolved = False
     mcp_py_exe: str | None = None
     live_py_cache: dict[str, bool] = {}
-    mcp_py_cache: dict[str, bool] = {}
+    mcp_py_cache: dict[_McpProbeCacheKey, bool] = {}
 
     def resolve_py() -> str:
         nonlocal py_exe
@@ -1636,7 +1828,11 @@ def migrate_legacy_claude_dir(
     def resolve_mcp_py() -> str | None:
         nonlocal mcp_py_resolved, mcp_py_exe
         if not mcp_py_resolved:
-            mcp_py_exe = _migration_mcp_python_cmd(resolve_py())
+            mcp_py_exe = _migration_mcp_python_cmd(
+                resolve_py(),
+                live_py_cache=live_py_cache,
+                mcp_py_cache=mcp_py_cache,
+            )
             mcp_py_resolved = True
         return mcp_py_exe
 
@@ -1708,7 +1904,7 @@ def migrate_legacy_claude_dir(
             mcp_inspection = (
                 _inspect_mcp_json_migration(
                     raw_mcp,
-                    py_exe=resolve_mcp_py,
+                    base_py=resolve_py,
                     live_py_cache=live_py_cache,
                     mcp_py_cache=mcp_py_cache,
                 )
@@ -1728,7 +1924,7 @@ def migrate_legacy_claude_dir(
                 mcp_py = (
                     None
                     if mcp_inspection.diagnostic_status == "skipped_mcp_dependency_missing"
-                    else resolve_mcp_py()
+                    else (mcp_inspection.suggested_py or resolve_mcp_py())
                 )
                 recovery_py = mcp_py or base_py
                 new_mcp_script = _p("mcp", "loopx_mcp.py")

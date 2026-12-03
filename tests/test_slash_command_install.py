@@ -3046,3 +3046,296 @@ def test_claude_mcp_migration_preserves_retry_when_mcp_missing_and_migrates_afte
         and f"run {plain_py} " not in str(note)
         for note in res_wrap["notes"]  # type: ignore[attr-defined]
     )
+
+
+def test_claude_mcp_migration_validates_preserved_python_args_and_import_context(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("mcp.server.fastmcp")
+    import os
+    import subprocess
+    import sysconfig
+    import venv
+
+    from collections.abc import Mapping
+
+    from loopx.hosts.claude.scripts import install as claude_install
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    plain_venv = tmp_path / "plain-venv"
+    venv.EnvBuilder(with_pip=False, symlinks=(os.name != "nt")).create(plain_venv)
+    plain_py = claude_install._venv_python(plain_venv)
+    assert subprocess.run(
+        [str(plain_py), "-c", claude_install.MCP_PROBE],
+        capture_output=True,
+        check=False,
+    ).returncode != 0
+
+    source_sites: list[str] = []
+    for key in ("purelib", "platlib"):
+        val = sysconfig.get_path(key)
+        if val and val not in source_sites:
+            source_sites.append(val)
+    assert source_sites
+
+    base_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"CLAUDE_HOME", "CLAUDE_CONFIG_DIR", "LOOPX_RUNTIME_ROOT"}
+    }
+    base_env["PYTHONPATH"] = str(repo_root)
+
+    def seed_project_with_mcp_venv(
+        label: str,
+        *,
+        mcp_entry: Mapping[str, object],
+    ) -> tuple[Path, Path, Path, Path, dict[str, str]]:
+        root = tmp_path / label
+        home = root / "home"
+        (home / ".claude").mkdir(parents=True)
+        runtime_root = home / ".loopx"
+        runtime_root.mkdir(parents=True)
+        proj = root / "proj"
+        proj_claude = proj / ".claude"
+        (proj / ".loopx").mkdir(parents=True)
+        (proj / ".loopx" / "registry.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "0.1",
+                    "goals": [
+                        {
+                            "id": f"cc-{label}",
+                            "repo": str(proj),
+                            "coordination": {"agent_model": "peer_v1", "registered_agents": ["cc"]},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (runtime_root / "registry.global.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "0.1",
+                    "goals": [
+                        {
+                            "id": f"cc-{label}",
+                            "repo": str(proj),
+                            "source_registry": str(proj / ".loopx" / "registry.json"),
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        _seed_legacy_claude_dir(proj_claude, include_custom_statusline=False)
+        (proj_claude / "loop.md").write_text(
+            json.dumps({"goal_id": f"cc-{label}"}),
+            encoding="utf-8",
+        )
+        mcp_venv = home / ".local" / "share" / "loopx" / "mcp-venv"
+        venv.EnvBuilder(with_pip=False, symlinks=(os.name != "nt")).create(mcp_venv)
+        vpy = claude_install._venv_python(mcp_venv)
+        site_dir = Path(
+            subprocess.check_output(
+                [str(vpy), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                text=True,
+            ).strip()
+        )
+        (site_dir / "_loopx_test_mcp.pth").write_text(
+            "\n".join(source_sites) + "\n",
+            encoding="utf-8",
+        )
+        # Bare FastMCP probe succeeds without -S, while -S skips venv site-packages.
+        assert subprocess.run(
+            [str(vpy), "-c", claude_install.MCP_PROBE],
+            capture_output=True,
+            check=False,
+        ).returncode == 0
+        assert subprocess.run(
+            [str(vpy), "-S", "-c", claude_install.MCP_PROBE],
+            capture_output=True,
+            check=False,
+        ).returncode != 0
+
+        mcp_path = proj / ".mcp.json"
+        mcp_path.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "other": {"command": "other-bin", "args": ["--serve"]},
+                        "loopx": mcp_entry,
+                    }
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            **base_env,
+            "HOME": str(home),
+            "LOOPX_RUNTIME_ROOT": str(runtime_root),
+        }
+        return home, proj, mcp_path, vpy, env
+
+    def run_plain_install(
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        home: Path,
+        execute: bool,
+    ) -> dict[str, object]:
+        cmd = [
+            str(plain_py),
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "slash-commands",
+            "--install",
+            "--surface",
+            "claude-code",
+            "--codex-home",
+            str(home / ".codex"),
+            "--opencode-home",
+            str(home / ".config" / "opencode"),
+        ]
+        if not execute:
+            cmd.append("--dry-run")
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        return cast(dict[str, object], json.loads(proc.stdout))
+
+    stale_script = "/opt/removed-loopx/loopx/claude_goal_mode/mcp/loopx_mcp.py"
+
+    # (a) Legacy config with preserved `-S` (and combined `-uS`): standalone mcp-venv passes
+    #     bare FastMCP probe but fails under `-S`. Installer MUST NOT write a broken
+    #     `[vpy, "-S", new_mcp_script]` or report `updated`; it preserves original bytes and
+    #     retry condition with `manual_migration_required`, and removing `-S` migrates cleanly.
+    for label, flag in (("dash-S", "-S"), ("combined-uS", "-uS")):
+        home_s, proj_s, mcp_s, vpy_s, env_s = seed_project_with_mcp_venv(
+            label,
+            mcp_entry={
+                "command": "/opt/removed-venv/bin/python3",
+                "args": [flag, stale_script],
+                "env": {"LOOPX_KEEP_ENV": "yes"},
+            },
+        )
+        before_bytes = mcp_s.read_bytes()
+
+        dry_s = run_plain_install(cwd=proj_s, env=env_s, home=home_s, execute=False)
+        assert dry_s["ok"] is True
+        assert mcp_s.read_bytes() == before_bytes
+        dry_rows = [
+            row
+            for row in dry_s["installed"]  # type: ignore[attr-defined]
+            if isinstance(row, dict) and row.get("path") == str(mcp_s)
+        ]
+        assert len(dry_rows) == 1
+        assert dry_rows[0]["status"] == "manual_migration_required"
+        assert flag in str(dry_rows[0].get("reason", ""))
+
+        applied_s = run_plain_install(cwd=proj_s, env=env_s, home=home_s, execute=True)
+        assert applied_s["ok"] is True
+        assert mcp_s.read_bytes() == before_bytes
+        applied_rows = [
+            row
+            for row in applied_s["installed"]  # type: ignore[attr-defined]
+            if isinstance(row, dict) and row.get("path") == str(mcp_s)
+        ]
+        assert len(applied_rows) == 1
+        assert applied_rows[0]["status"] == "manual_migration_required"
+        assert flag in str(applied_rows[0].get("reason", ""))
+        assert "--scope project --project" in str(applied_rows[0].get("recovery", ""))
+        assert any(
+            str(mcp_s) in str(note) and str(vpy_s) in str(note) and "loopx_mcp.py" in str(note)
+            for note in applied_s["notes"]  # type: ignore[attr-defined]
+        )
+
+        # Control: removing `-S` while keeping the preserved legacy path lets retry migrate
+        # and pass real stdio MCP initialize + list_tools handshake without PYTHONPATH.
+        raw_obj = json.loads(mcp_s.read_text(encoding="utf-8"))
+        raw_obj["mcpServers"]["loopx"]["args"] = [stale_script]
+        mcp_s.write_text(json.dumps(raw_obj, indent=2), encoding="utf-8")
+
+        retried_s = run_plain_install(cwd=proj_s, env=env_s, home=home_s, execute=True)
+        assert retried_s["ok"] is True
+        retried_rows = [
+            row
+            for row in retried_s["installed"]  # type: ignore[attr-defined]
+            if isinstance(row, dict) and row.get("path") == str(mcp_s)
+        ]
+        assert len(retried_rows) == 1
+        assert retried_rows[0]["status"] == "updated"
+
+        migrated_s = json.loads(mcp_s.read_text(encoding="utf-8"))
+        loopx_s = migrated_s["mcpServers"]["loopx"]
+        assert loopx_s["command"] == str(vpy_s)
+        assert len(loopx_s["args"]) == 1
+        assert loopx_s["args"][0].endswith("/loopx/hosts/claude/mcp/loopx_mcp.py")
+        assert loopx_s["env"] == {"LOOPX_KEEP_ENV": "yes"}
+        tools_s = _run_mcp_initialize_handshake(
+            command=loopx_s["command"],
+            args=loopx_s["args"],
+            cwd=proj_s,
+            env={k: v for k, v in env_s.items() if k != "PYTHONPATH"},
+        )
+        assert {"host_prompt", "should_run", "claim_task", "complete_task"} <= tools_s
+
+    # (b) Preserved Python flags that genuinely succeed under the probe continue to migrate:
+    #     1) `-I` (isolated mode keeps venv site-packages)
+    #     2) `-S` paired with entry `env.PYTHONPATH` providing MCP dependencies.
+    home_i, proj_i, mcp_i, vpy_i, env_i = seed_project_with_mcp_venv(
+        "dash-I-works",
+        mcp_entry={
+            "command": "/opt/removed-venv/bin/python3",
+            "args": ["-I", stale_script],
+            "env": {"LOOPX_KEEP_ENV": "yes"},
+        },
+    )
+    applied_i = run_plain_install(cwd=proj_i, env=env_i, home=home_i, execute=True)
+    assert applied_i["ok"] is True
+    loopx_i = json.loads(mcp_i.read_text(encoding="utf-8"))["mcpServers"]["loopx"]
+    assert loopx_i["command"] == str(vpy_i)
+    assert loopx_i["args"][0] == "-I"
+    assert loopx_i["args"][1].endswith("/loopx/hosts/claude/mcp/loopx_mcp.py")
+    tools_i = _run_mcp_initialize_handshake(
+        command=loopx_i["command"],
+        args=loopx_i["args"],
+        cwd=proj_i,
+        env={k: v for k, v in env_i.items() if k != "PYTHONPATH"},
+    )
+    assert {"host_prompt", "should_run", "claim_task", "complete_task"} <= tools_i
+
+    mcp_pythonpath = os.pathsep.join(source_sites)
+    home_sp, proj_sp, mcp_sp, _, env_sp = seed_project_with_mcp_venv(
+        "dash-S-with-entry-pythonpath",
+        mcp_entry={
+            "command": "/opt/removed-venv/bin/python3",
+            "args": ["-S", stale_script],
+            "env": {"PYTHONPATH": mcp_pythonpath, "LOOPX_KEEP_ENV": "yes"},
+        },
+    )
+    applied_sp = run_plain_install(cwd=proj_sp, env=env_sp, home=home_sp, execute=True)
+    assert applied_sp["ok"] is True
+    loopx_sp = json.loads(mcp_sp.read_text(encoding="utf-8"))["mcpServers"]["loopx"]
+    assert loopx_sp["args"][0] == "-S"
+    assert loopx_sp["args"][1].endswith("/loopx/hosts/claude/mcp/loopx_mcp.py")
+    assert loopx_sp["env"] == {"PYTHONPATH": mcp_pythonpath, "LOOPX_KEEP_ENV": "yes"}
+    handshake_env_sp = {k: v for k, v in env_sp.items() if k != "PYTHONPATH"}
+    handshake_env_sp.update(loopx_sp["env"])
+    tools_sp = _run_mcp_initialize_handshake(
+        command=loopx_sp["command"],
+        args=loopx_sp["args"],
+        cwd=proj_sp,
+        env=handshake_env_sp,
+    )
+    assert {"host_prompt", "should_run", "claim_task", "complete_task"} <= tools_sp
