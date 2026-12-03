@@ -91,6 +91,7 @@ def handle_turn_journal_inspection(
                                 runtime_root,
                                 session_scope=scope,
                                 host=session_host,
+                                include_native_session_digest=True,
                                 **(contract_fields or {"turn_envelope": turn_envelope}),
                             )
                         ),
@@ -166,6 +167,7 @@ def handle_turn_journal_inspection(
                     runtime_root,
                     session_scope=scope,
                     host=session_host,
+                    include_native_session_digest=True,
                     **(contract_fields or {"turn_envelope": turn_envelope}),
                 )
             ),

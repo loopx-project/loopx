@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Callable
+from pathlib import Path
 
 from ..control_plane.operator_provider import operator_provider_environ
 from ..control_plane.quota.turn_envelope import COMPLETE_TURN_HOST_REQUEST_SCHEMA, LOOPX_TURN_HOST_REQUEST_SCHEMA
@@ -14,6 +15,7 @@ from ..control_plane.turn_driver.host_binding import (
     resolve_default_turn_host,
 )
 from ..control_plane.turn_driver.execution_profile import REASONING_EFFORTS
+from .turn_dsh_options import register_dsh_turn_options
 
 # Explicit host choices stay per-command: planning may name any host the Turn
 # driver routes, while run-once only ships built-in adapters for these three.
@@ -292,65 +294,7 @@ def register_turn_commands(
             "sessions without modifying user configuration."
         ),
     )
-    run_once.add_argument(
-        "--dsh-provider",
-        help=(
-            "Provider for the built-in dsh host; defaults to the managed "
-            "execution profile (LOOPX_TURN_PROVIDER)."
-        ),
-    )
-    run_once.add_argument(
-        "--dsh-model",
-        help=(
-            "Model for the built-in dsh host; defaults to the managed "
-            "execution profile (LOOPX_TURN_MODEL)."
-        ),
-    )
-    run_once.add_argument(
-        "--dsh-reasoning-effort",
-        help=(
-            "Reasoning effort for the built-in dsh host; defaults to the "
-            "managed execution profile (LOOPX_TURN_REASONING_EFFORT)."
-        ),
-    )
-    run_once.add_argument(
-        "--dsh-max-tokens",
-        type=int,
-        help=(
-            "Per-model-request output-token cap; defaults to LoopX's bounded "
-            "managed-host value. This is not a whole-Turn or tool-call budget."
-        ),
-    )
-    run_once.add_argument(
-        "--dsh-home",
-        help=(
-            "Explicit DeepSeek Harness home; defaults to DSH_HOME or "
-            "<project>/.local/.dsh-sessions."
-        ),
-    )
-    run_once.add_argument(
-        "--dsh-cordis",
-        help="cordis.yml used by the built-in dsh host runtime.",
-    )
-    run_once.add_argument("--dsh-runtime-bin")
-    run_once.add_argument(
-        "--dsh-context-pages",
-        action="store_true",
-        help="Use the built-in DSH read tool for line-sized pages of the original Turn context. "
-        "Available on the ordinary DSH SDK route. Omit to use the existing reader.",
-    )
-    run_once.add_argument(
-        "--dsh-operation-module",
-        help="Opt in to the owned DSH operation transport with this absolute compiled native-operation module. Requires the real SDK, not --dsh-runner; installation grants no execution permission.",
-    )
-    run_once.add_argument(
-        "--dsh-runner",
-        help=(
-            "Explicit runner hook intended for hermetic tests; this is not a "
-            "permission boundary. Path to a Python module exposing "
-            "run_dsh_turn(...) used instead of the DeepSeek Harness SDK."
-        ),
-    )
+    register_dsh_turn_options(run_once)
     run_once.add_argument("--timeout-seconds", type=float, default=None,
                           help="Optional execution deadline; by default wait for host completion or cancellation.")
     run_once.add_argument(
@@ -376,6 +320,12 @@ def register_turn_commands(
         "--execute",
         action="store_true",
         help="Invoke the host and commit validated writeback/quota effects.",
+    )
+    run_once.add_argument(
+        "--codex-controller-worker-preview",
+        type=Path,
+        metavar="WORKSPACE_SUBDIR",
+        help="Preview two native roles in a scoped project subdirectory on one isolated Codex Turn.",
     )
     run_once.add_argument(
         "--epoch-prefetch-json",
@@ -471,4 +421,20 @@ def _add_turn_decision_arguments(
         "--available-capability",
         dest="available_capabilities",
         action="append",
+    )
+    parser.add_argument(
+        "--context-strategy-mode",
+        choices=["off", "auto"],
+        default=None,
+        help=(
+            "Opt-in autonomous context working-set strategy mode (default off; "
+            "auto piggybacks KeepRaw / FoldToReceipt / EpochReset proposals onto "
+            "continuation/settlement Turns with HostCapabilities and Core gates)."
+        ),
+    )
+    parser.add_argument(
+        "--context-strategy-json",
+        type=json.loads,
+        default=None,
+        help="Optional context-strategy threshold and policy parameters JSON (default-off).",
     )

@@ -1019,7 +1019,7 @@ def _observe_antigravity_pool_capacity(
     ):
         capacity = AntigravityAdapter.metadata_review_capacity(
             cascade_id=str(native.get("upstream_thread_id") or native.get("thread_id")),
-            model_id=target_model,
+            model_id=target_canonical,
         )
         if capacity is not None:
             return capacity

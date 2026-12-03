@@ -239,6 +239,13 @@ Turn request/result objects and that CLI's prompt, session, and output model.
 Raw transcript text, process exit zero, and the host's own completion claim are
 never sufficient validation.
 
+For Claude Code, use the native `/loop` path for an attached session. For
+headless `turn run-once`, select `generic-cli` and supply a Claude adapter that
+implements the typed stdin/stdout contract above.
+
+Claude Code 的附着会话通过原生 `/loop` 运行。用 `turn run-once` 无头执行时，
+选择 `generic-cli`，并提供实现上述标准输入输出契约的 Claude 适配器。
+
 The TraeX reference adapter (`traex exec`) renders the checked complete
 request and accepts the shared typed result fields. LoopX owns Goal and Todo
 authority, independent validation, writeback and quota. For the public TRAE
@@ -259,6 +266,29 @@ A recorded v0 Turn keeps its original wire version. If recovery still needs
 the adapter, use a v0-compatible adapter and omit the declaration or pass
 `loopx_turn_host_request_v0`. Recovery with a saved typed result continues
 without launching an adapter.
+
+New generic and built-in Codex CLI v1 Turns on POSIX bind the original
+capture's byte digest in
+`detail_ref.captured_decision.sha256`. The shared model renderer exposes
+`detail_ref.context_read` for details needed during the Turn. Add one
+`--select '<pointer>'` per known field in the same command. If a pointer is
+rejected, use `recovery_command` to locate it in the same capture and correct
+the selection. Follow `next_command` through the remaining pages when needed.
+In a restricted built-in Codex CLI session, the shell uses the existing local
+stdio transport for the reader and its continuation commands.
+The reader checks the digest on every read. If the capture is missing or its
+digest differs, restore the original before dependent work. The v1 adapter
+still receives its complete inline `work_contract`, and
+`detail_ref.full_decision` still returns the original JSON for existing readers.
+
+POSIX 上新建的 generic 与内置 Codex CLI v1 Turn 会在 `detail_ref.captured_decision.sha256` 里
+绑定原始快照的字节摘要。共享模型呈现通过 `detail_ref.context_read` 补读本轮所需
+细节。在同一命令中为每个已知字段加一个 `--select '<pointer>'`。路径定位失败时，
+按 `recovery_command` 在同一份捕获中查找并修正选择。必要时沿 `next_command`
+读取余页。受沙箱限制的内置 Codex CLI shell 用现有的本地 stdio 传输运行读命令和续读命令。
+读入口逐页校验摘要。快照丢失或摘要不符时，先恢复原始快照，再推进依赖它的工作。
+v1 适配器继续接收完整的内联 `work_contract`，现有调用方也可通过
+`detail_ref.full_decision` 读取原始 JSON。
 
 A DeepSeek Harness adapter lives in the `loopx.hosts.dsh` subpackage
 (run with `python -m loopx.hosts.dsh`; the legacy
@@ -487,6 +517,52 @@ Other host contracts are unchanged.
 
 ### Repeatable Codex CLI Qualification
 
+`turn run-once --host codex-cli --codex-controller-worker-preview <subdir>`
+selects an isolated source preview. Use `--execution-mode isolated-headless`,
+`--iteration-context fresh`, `--codex-sandbox workspace-write`, a finite
+`--timeout-seconds`, and the existing independent validation command. The
+physical subdirectory must match the admitted Goal and Todo write scopes.
+Both roles use that directory. The Controller receives the complete C1 input;
+the Worker receives the scoped instruction and returns findings and relative
+artifact references. The existing project permission profile limits both roles
+and disables native MCP tools for the preview.
+
+The original Turn journal records the profile and the opaque native sessions
+observed for its Host attempt. `turn inspect-journal` projects the attempt and
+observed roles without session IDs. During an attempt each native call resumes
+its own recorded role. After a Core interruption, resume the original Turn with
+`--resume-turn-key`, its original preview options, Codex profile and independent
+validator. Core can recover a final Controller result when the current native
+record shows that the exact Worker return reached that Controller and the
+matching native Turn completed. Recovery starts at independent validation and
+reuses the original attempt and quota identity. Missing, unfinished or later
+native Turns leave the original outcome unknown. A closed Turn replays its
+original receipt. Single-session execution remains the default for new Turns.
+
+When a preview returns its final native result, the journal can also retain
+`codex_role_preview.token_usage` in readback. Each entry is the last verified
+cumulative token report for one session within the original attempt. Cached,
+cache-write and reasoning counters remain optional. Roles with incomplete or
+regressing reports appear in `unobserved_usage_roles`. The snapshot is
+read-only measurement evidence for the CLI and benchmark worker. Replay and
+recovery reuse it without repricing tokens or booking usage.
+
+`--codex-controller-worker-preview <subdir>` 是显式选择的隔离源码预览。通过现有
+`turn run-once --host codex-cli` 入口，使用 isolated-headless、fresh、workspace-write、
+有限超时和独立校验。共享子目录须与原准入 Goal 和 Todo 的写入范围一致。Controller 接收
+完整 C1 输入。Worker 接收有范围的指令，返回发现和工作区相对产物引用。
+原 Turn 日志保存 profile 和本次 Host 尝试观察到的原生会话。`turn inspect-journal` 可以
+读回尝试序号与角色，省略会话 ID。每次角色调用恢复自己的会话。Core 中断后，用
+`--resume-turn-key` 和原预览参数、Codex profile、独立校验器恢复原 Turn。只有原生记录
+能证明同一 Controller 收到本次 Worker 回传、相同原生 Turn 已结束且已有最终结果，
+才继续独立校验，沿用原尝试与额度身份。原生记录缺失、仍在执行或已有后继 Turn 时，
+原尝试继续保持状态不明。已关闭的 Turn 重放原回执。新 Turn 仍默认单会话。
+
+双角色预览交回最终原生结果时，日志可记录角色用量，在 `codex_role_preview.token_usage`
+回读每个原会话最后一次核验过的累计 token 数。缓存、缓存写入和推理计数依原生报告提供。
+报告不完整或计数回退的角色列在 `unobserved_usage_roles`。CLI 和 benchmark worker
+从原回执读取这份测量。恢复和重放沿用快照，额度结算沿用原路径。
+
 The repository includes an opt-in end-to-end qualification that creates an
 ephemeral LoopX project and workspace. Its default mode uses a no-model Codex
 fixture while exercising the built-in host adapter, independent validator,
@@ -513,6 +589,14 @@ according to local Codex policy so a later adapter turn can resume it. A compact
 `codex_cli_model_requires_newer_codex` failure is a host-compatibility result:
 the transaction must show zero state writes and zero quota spend; select a
 compatible model or update Codex before retrying.
+
+Multiple distinct `thread.started` session IDs make a Codex CLI invocation
+ambiguous in both Agent and Todo scopes. LoopX rejects its result before
+persisting a session binding or settling the Turn. Repeated observations of
+the same ID are accepted.
+
+Agent 和 Todo 作用域的 Codex CLI 调用如果通过 `thread.started` 报告多个不同的原生
+会话 ID，LoopX 会在保存会话绑定或结算 Turn 前拒绝该结果。重复报告同一个 ID 可以正常处理。
 
 For a coding collaboration, the validator may run focused tests and inspect the
 expected git diff. For operations, it may read back the declared resource
@@ -648,6 +732,28 @@ Boolean values mean checkpointed execution or no recorded attempt; `null` means
 unknown. A saved Host attempt precedes launch confirmation; a `prepared` writeback
 or spend is not a commit receipt. Inconsistent/foreign identity or phase lineage
 supplies only unknown effect facts. A scheduler phase does not imply host acknowledgement.
+
+`host_attempt_usage` reports the numbered Host attempts with observed token
+counts. The Codex CLI path requires an explicit model and one complete Turn with
+valid counters. Input includes cached input. A fresh session uses its completion
+event and the configured model label.
+For a resumed CLI session, LoopX resolves the indexed rollout from its selected
+native home and checks the newly appended records for exactly one completed
+native Turn and the original prompt. Its unique native requests must reconcile
+with the recorded Turn counters and the completion event's cumulative thread
+total. Attempts lacking this evidence remain `unobserved_attempts`. The journal
+stores compact counts with the existing attempt identity. A saved attempt can
+precede launch. Older journals may omit this section. The inspection records
+neither USD nor an extra Goal ledger entry. Replaying a saved result leaves the
+original observations intact.
+
+`host_attempt_usage` 按实际记录的 Host 尝试编号回读 token 用量。原生 Codex CLI
+在显式配置模型且返回一轮完整、计数有效的结束事件时可归因。
+输入 token 包含缓存命中部分。恢复会话时，从已绑定的原生索引定位文件，核对本次追加
+记录中唯一完成的宿主回合与实际输入，并以逐请求用量复核该回合计数和结束事件里的会话
+累计值。来源无法核验时计入 `unobserved_attempts`。日志沿用原有尝试标识来记录计数。预留尝试可能还未启动，
+旧日志可能没有此字段。检查回执只读，不估算美元费用、不追加 Goal 用量账本，
+回放保留原有观测。
 
 The inspector and journal writer share the original TS prepared-intent contract:
 one supported step, object shape, `prepared` status, exact settlement effect ref,
@@ -1259,6 +1365,39 @@ Host invocation. Use a fresh instance ID for a new admission.
 当前校验与写回后恢复流程保持；失败重试仍受既有有界策略约束。若包含 key 的回包丢失，可用
 `--resume-turn-instance-id ID` 按原 Goal、Agent 和轮次定位唯一 journal，再进入相同
 恢复流程。历史缺失、不可读或不唯一时停在 Host 调用前。新准入使用新轮次 ID。
+
+When opted in with `--context-strategy-mode auto` (default `off`; an explicit `off`
+from the CLI or benchmark worker overrides any Goal-level policy), the
+continuation/settlement Turn piggybacks an optional
+`context_strategy_proposal_json` field onto the existing host result without an
+extra model call. Read-only planning (`turn plan --include-transaction-detail`)
+opens existing SQLite stores in read-only mode without creating tables or
+mutating database bytes. The Agent may leave the field empty (`KeepRaw`,
+preserving live prefix KV-cache reuse) or propose `KeepRaw`, `FoldToReceipt`, or
+`EpochReset` with bounded failure facts, open obligations, and an optional
+read-only `next_command`. LoopX records the Agent's proposal, the selected
+host's physical `HostCapabilities` carrier, and Core's verified adoption
+separately: active raw-trace dependencies, unsettled or repair outcomes, native
+resumes that retain prior history without replacement, unsafe/failed prefetch
+probes, or net token savings below cold-prefix amortization deterministically
+retain `KeepRaw`. Before dispatching a staged `EpochReset`, both planning and
+`run-once` revalidate the current scope, staged source digest, and native
+session/rollout provenance—retaining `resume` and omitting the rejected handoff
+if the source moved—and failed-candidate rollback restores the backed-up
+binding under the native session lock only if the persisted binding is still
+that candidate.
+
+中文：显式启用 `--context-strategy-mode auto`（默认 `off`，且 CLI 或 benchmark worker
+显式传入的 `off` 优先于 Goal 级配置）时，接续／结算回合会在既有宿主返回结构上顺带承载可选的
+`context_strategy_proposal_json`，不增加独立模型调用；只读规划预览（`turn plan
+--include-transaction-detail`）以只读连接访问既有 SQLite 库，不建表、不改数据库字节。Agent
+可留空以维持 `KeepRaw`（保持当前前缀与 KV cache 复用），或在边界处提议 `KeepRaw`、
+`FoldToReceipt` 或 `EpochReset`，附带受界失败事实、未结义务与可选只读 `next_command`。
+LoopX 分别记录 Agent 提议、宿主 `HostCapabilities` 物理执行方式与 Core 核验采用结果：凡存在
+原始反例依赖、未结算或待修复结果、原生续跑仍保留旧历史、预取探测不安全／失败，或扣减冷前缀摊销后的净
+token 节省不足时，一律回退 `KeepRaw`。在投递已暂存 `EpochReset` 前，规划与 `run-once` 共用来源
+核验（校验当前作用域、来源摘要及原生会话／rollout 一致性），来源失效时续用原会话并省去已拒交接；新会话
+候选若校验失败，仅在原生会话锁下确认当前绑定仍为本次候选时才恢复备份，保留并发提交的较新绑定。
 
 ## Adapter Requirements
 

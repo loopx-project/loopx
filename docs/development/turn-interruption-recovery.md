@@ -50,6 +50,14 @@ This is a recovery preflight, not continuous fencing of legacy in-flight tools.
 | No duplicate settlement | `settlement.py`, `effect_program.ts` | Prepared effect reference, provider receipt, journal | Provider readback and original-identity replay | Existing mechanism; external tools are separate |
 | Physical stop | `host_process.ts`, `host_process_transport.py` | Optional process record and OS group observation | Child termination and stop readback | Not a sandbox or external service fence |
 
+A Run that claims a settlement effect must agree with the populated identity
+fields in its binding and provider metadata. An old debit containing just the
+original effect reference, Goal and Agent can still be recovered. Conflicting
+evidence holds the prepared step for reconciliation, including when its rollout
+receipt is missing. Restoring coherent evidence allows the original Turn to
+resume. A consistent business Run can repair a missing receipt without another
+writeback or debit.
+
 ## State machine and commit boundaries
 
 State names remain the existing journal vocabulary. Unknown is a recovery

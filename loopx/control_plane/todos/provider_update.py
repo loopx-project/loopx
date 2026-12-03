@@ -24,6 +24,7 @@ from ..coordination.local_authority import (
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
     EffectRuntimeResponseAmbiguous,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from .contract import compact_todo_text
@@ -281,6 +282,7 @@ def _optional_active_goal_request_fields(
     return {"active_goal_registry_path": str(source_registry)}
 
 
+@effect_runtime_request_scope()
 def update_canonical_todo_if_promoted(
     *, registry_path: Path, runtime_root: Path, goal_id: str, todo_id: str,
     actor_agent_id: str | None, role: str | None, text: str | None,

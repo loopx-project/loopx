@@ -365,6 +365,32 @@ def test_windows_lane_qualifies_the_host_native_settlement_turn_rendering() -> N
     )
 
 
+def _run_shard_with_stack(args: list[str], *, root: Path, env: dict[str, str]) -> None:
+    log = root / "shard-output.log"
+    release = root / "release-stall"
+    deadline = time.monotonic() + 60
+    with log.open("w", encoding="utf-8") as output, subprocess.Popen(
+        [*args, "--junitxml=results.xml"], cwd=root, env=env,
+        stdout=output, stderr=subprocess.STDOUT,
+    ) as process:
+        try:
+            while True:
+                text = log.read_text(encoding="utf-8", errors="replace")
+                if "LOOPX_PYTEST_STACK test_subject.py::" in text:
+                    break
+                assert process.poll() is None, text
+                assert time.monotonic() < deadline, text
+                time.sleep(0.01)
+            release.touch()
+            assert process.wait(timeout=max(0, deadline - time.monotonic())) == 0, log.read_text(
+                encoding="utf-8", errors="replace",
+            )
+        finally:
+            if process.poll() is None:
+                release.touch()
+                process.kill()
+
+
 def test_six_shards_execute_each_test_once_and_merge_portable_coverage(
     tmp_path: Path,
 ) -> None:
@@ -402,8 +428,10 @@ def test_six_shards_execute_each_test_once_and_merge_portable_coverage(
         (root / "test_subject.py").write_text(
             "from loopx.ci_subject import first, second\n"
             "import pytest, subprocess, sys, time\n"
+            "from pathlib import Path\n"
             "@pytest.fixture(autouse=True)\n"
-            "def slow_setup(): time.sleep(0.03)\n"
+            "def wait_for_stack():\n"
+            "    while not Path('release-stall').exists(): time.sleep(0.01)\n"
             "def test_first_one():\n"
             "    subprocess.run([sys.executable, '-c',\n"
             "                    'from loopx.ci_subject import second; from loopx.foreign_only import value; '\n"
@@ -427,12 +455,7 @@ def test_six_shards_execute_each_test_once_and_merge_portable_coverage(
         # stack must still permit complete collection, success and coverage.
         args[args.index("--ci-stall-after") + 1] = "0.01"
         args[0] = sys.executable
-        result = subprocess.run(
-            [*args, "--junitxml=results.xml"], cwd=root, env=env,
-            capture_output=True, text=True, timeout=60, check=False,
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert "LOOPX_PYTEST_STACK " in result.stdout + result.stderr
+        _run_shard_with_stack(args, root=root, env=env)
         diag = json.loads((root / "ci-shard-diagnostics.json").read_text(encoding="utf-8"))
         assert diag["execution_complete"] is True and diag["deadline_exceeded"] is False
         cases = ET.parse(root / "results.xml").findall(".//testcase")

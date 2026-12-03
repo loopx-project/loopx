@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import importlib
 import re
 import threading
@@ -328,6 +328,21 @@ def _validate_descriptor_fields(
 
 
 @dataclass(frozen=True)
+class NativeSessionFile:
+    """Built-in adapter choice of filename and profile-bound host."""
+
+    suffix: str
+    profile_host: str | None = None
+
+    def require_host(self, host: str) -> None:
+        if self.profile_host is not None and self.profile_host != host:
+            raise ValueError("native session file does not match the selected host")
+
+
+DEFAULT_NATIVE_SESSION_FILE = NativeSessionFile(".json")
+
+
+@dataclass(frozen=True)
 class HostHarnessCapabilities:
     """Canonical capability descriptor for a LoopX host harness adapter."""
 
@@ -342,6 +357,11 @@ class HostHarnessCapabilities:
     description: str = ""
     schema_version: HostHarnessCapabilitiesSchemaVersion = (
         HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION
+    )
+
+    # Local built-in adapter layout. The portable descriptor excludes filesystem details.
+    ordinary_session_file: NativeSessionFile = field(
+        default=DEFAULT_NATIVE_SESSION_FILE, kw_only=True, repr=False, compare=False,
     )
 
     def __post_init__(self) -> None:
@@ -368,6 +388,7 @@ class HostHarnessCapabilities:
             native_scheduler_primitive=self.native_scheduler_primitive,
             description=self.description,
         )
+        self.ordinary_session_file.require_host(host_id)
         object.__setattr__(self, "schema_version", schema_version)
         object.__setattr__(self, "host_id", host_id)
         object.__setattr__(self, "integration_tier", integration_tier)
@@ -637,7 +658,9 @@ def _register_builtin_host_capabilities(
     if registry is None:
         with _BUILTIN_DESCRIPTORS_LOCK:
             existing = _BUILTIN_DESCRIPTORS.get(validated.host_id)
-            if existing is not None and existing != validated:
+            if existing is not None and (
+                existing != validated or existing.ordinary_session_file != validated.ordinary_session_file
+            ):
                 raise ValueError(
                     f"conflicting host capabilities registration for {validated.host_id}"
                 )
@@ -667,6 +690,22 @@ def get_host_capabilities(
     descriptor = target.get(host_id)
     alias = _RUNTIME_HOST_ALIASES.get(host_id)
     return target.get(alias) if descriptor is None and alias is not None else descriptor
+
+
+def get_builtin_host_capabilities(host_id: str) -> HostHarnessCapabilities | None:
+    """Read an exact built-in adapter's descriptor, independent of registry overrides."""
+    module = BUILTIN_HOST_ADAPTER_MODULES.get(host_id)
+    if module is None:
+        return None
+    return _resolve_loaded_builtin_descriptor(host_id, importlib.import_module(module))
+
+
+def builtin_native_session_file(host: str, *, managed_operation: bool = False) -> NativeSessionFile:
+    """Managed operations retain their historical file; ordinary sessions use the built-in layout."""
+    if managed_operation:
+        return DEFAULT_NATIVE_SESSION_FILE
+    descriptor = get_builtin_host_capabilities(host)
+    return descriptor.ordinary_session_file if descriptor is not None else DEFAULT_NATIVE_SESSION_FILE
 
 
 def host_supports_capability(
