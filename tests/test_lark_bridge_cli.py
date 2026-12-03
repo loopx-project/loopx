@@ -196,6 +196,26 @@ def test_identity_failure_and_unavailable_executor_cannot_publish_binding(bridge
     assert not b.refreshes and not b.store.list_sessions()
 
 
+def test_cli_apply_issues_one_request_on_loopback_redirect(bridge, monkeypatch):
+    mutations = []
+
+    def redirect(handler):
+        mutations.append(handler.path)
+        handler.send_response(307)
+        handler.send_header("Location", bridge.endpoint + handler.path)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    monkeypatch.setattr(ChatRequestHandler, "_private_conversation_connect", redirect)
+    before = bridge.contexts.conversation_bindings.read()
+    result = bridge.connect("--execute")
+    assert not result["ok"] and "HTTP 307" in result["error"]
+    assert "may have applied" in result["next_action"]
+    assert len(mutations) == 1
+    assert bridge.contexts.conversation_bindings.read() == before
+    assert not bridge.refreshes
+
+
 @pytest.mark.parametrize("endpoint", [
     "https://127.0.0.1:8767", "http://example.com", "http://192.0.2.1", "http://127.0.0.1@evil.invalid",
     "http://user:secret@localhost", "http://localhost/api", "http://localhost?x=1", "http://localhost#fragment",
