@@ -865,10 +865,11 @@ def _delivery_fingerprint(path: Path) -> tuple[int, ...] | None:
 
 
 class _TerminalReturnScanCache:
-    """Skip already-verified terminal `.delivery.json` records while their stat fingerprint holds."""
+    """Retain verified terminal fingerprints and the hosted scan position between ticks."""
 
     def __init__(self) -> None:
         self._terminal: dict[tuple[bool, Path], tuple[int, ...]] = {}
+        self.after_request_id: str | None = None
 
     def matches(self, key: tuple[bool, Path], fp: tuple[int, ...]) -> bool:
         return self._terminal.get(key) == fp
@@ -959,7 +960,10 @@ def drain(root, registry, store, external_sender, *, now=None, cancelled=lambda:
         "root": root, "registry": registry, "store": store,
         "scan_at": scan_at, "clock": clock, "exact": exact, "cancelled": cancelled,
     }
-    paths = iter_result_paths(_root(root) / "replies")
+    paths = iter_result_paths(
+        _root(root) / "replies",
+        after_request_id=scan_cache.after_request_id if scan_cache is not None else None,
+    )
     for path in _pending_return_paths(host, paths, scan_cache=scan_cache):
         progress()
         if cancelled():
@@ -979,6 +983,8 @@ def drain(root, registry, store, external_sender, *, now=None, cancelled=lambda:
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             logging.getLogger(__name__).warning("Manager return transaction unavailable")
         if processed >= 20:
+            if scan_cache is not None:
+                scan_cache.after_request_id = path.parent.name
             break
     return processed
 

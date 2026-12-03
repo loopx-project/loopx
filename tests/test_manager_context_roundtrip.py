@@ -2107,6 +2107,42 @@ def test_return_service_can_close_before_start(flow):
     assert not service.thread.is_alive()
 
 
+def test_busy_return_service_reaches_later_requests_on_the_next_tick(flow):
+    root, registry, store, create = flow
+    routes = {}
+    for _ in range(21):
+        session, turn, receipt = create()
+        rid = receipt["request_id"]
+        routes[rid] = (session["session_id"], turn["turn_id"])
+        acknowledge(root, "research", "worker", rid, "adopt", "Reviewed")
+        report(root, "research", "worker", rid, "conclusion", "Initial result.")
+    *busy, waiting = sorted(routes)
+
+    def returned(rid):
+        sid, tid = routes[rid]
+        return [
+            row for row in store.messages(sid)
+            if row.get("origin") == "manager_followup" and row["turn_id"] == tid
+        ]
+
+    def no_provider(*_):
+        pytest.fail("local results must not be dispatched through a provider")
+
+    with closing(ReturnService(root, registry, store, no_provider)) as service:
+        service._return_step()
+        assert all(len(returned(rid)) == 1 for rid in busy)
+        assert returned(waiting) == []
+        for rid in busy:
+            report(root, "research", "worker", rid, "conclusion", "A new update.", update_id="update-1")
+
+        service._return_step()
+        assert len(returned(waiting)) == 1
+        service._return_step()
+        service._return_step()
+        assert all(len(returned(rid)) == 2 for rid in busy)
+        assert len(returned(waiting)) == 1
+
+
 def test_host_recovery_returns_the_original_result_once(flow, monkeypatch):
     from loopx.capabilities.manager_context import roundtrip
     root, registry, store, create = flow

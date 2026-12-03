@@ -10,8 +10,10 @@ import hashlib
 import json
 import logging
 import re
+from bisect import bisect_right
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from ...file_lock import (
@@ -632,7 +634,7 @@ def _result_observation(key, value):
     }
 
 
-def iter_result_paths(folder: Path):
+def iter_result_paths(folder: Path, *, after_request_id: str | None = None):
     folders = sorted(folder.glob("*"))
     request_ids = [path.name for path in folders if BARE_SHA256_PATTERN.fullmatch(path.name)]
     peer_requests = set()
@@ -642,7 +644,9 @@ def iter_result_paths(folder: Path):
         except (OSError, ValueError):
             # The original route checks still apply when ownership cannot be read.
             logging.getLogger(__name__).warning("Peer mailbox unavailable during return scan")
-    for request_folder in folders:
+    start = bisect_right(folders, folder / after_request_id) if after_request_id is not None else 0
+    for index in chain(range(start, len(folders)), range(start)):
+        request_folder = folders[index]
         if request_folder.name not in peer_requests and request_folder.is_dir():
             # SQLite peer results are available to their requester in the mailbox.
             yield from result_paths(request_folder, include_peer=False)

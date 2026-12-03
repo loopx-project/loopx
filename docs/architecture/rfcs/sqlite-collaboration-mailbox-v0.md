@@ -108,6 +108,10 @@ The installed local App plus the Codex app-server completed two review rounds wi
 
 Local-only Chat returns are eligible again as soon as the per-result effect lock is free. The next drain revalidates the frozen route and authorization and reuses the same transcript message ID. A live worker still holds the effect lock. External or ambiguous dispatch keeps its admission grace and existing verification rules. Repeating the same process-kill rehearsal with only this change, startup settled the original result in 2.2 seconds. The original message ID was unchanged, the sibling conversation stayed empty, and a subsequent restart produced no extra delivery. Each timing is one local run.
 
+When a hosted tick reaches its 20-delivery budget, the next tick starts after the last serviced request and wraps around to the earlier requests. Readiness checks still enforce result order within each request. The process-local scan position controls fairness only. After restart, persisted obligations and receipts determine what still needs delivery. The regression replenishes the first 20 requests after one tick and checks that request 21 gets its first result on the next tick.
+
+An installed App rehearsal used 41 original turns and added two rounds of updates to the first 20 requests. With the old scan order, the other 21 requests began receiving results on tick 4 and finished on tick 5. With rotation they began on tick 2 and finished on tick 3. Both variants delivered all 81 results in the correct per-request order, with no duplicates. The rehearsal gated ticks between rounds to keep backlog timing equal across variants.
+
 ### SQLite return-page follow-up
 
 The original SQLite candidate left a kernel-lock filename in the legacy sender directory for every operation. A V8 profile at 10k history placed synchronous directory enumeration first by self time. The revised publisher takes the sender-operation fence in a separate directory. The reader filters legacy sidecars before sorting. Offline conversion drops identifiable obsolete lock files from the new snapshot and preserves the source. Upgrade every writer before resuming publication.
