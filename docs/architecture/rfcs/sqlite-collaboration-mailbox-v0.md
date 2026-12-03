@@ -245,6 +245,19 @@ A 1k pre-index cold copy and validation rehearsal took 18 s on the local disk. T
 
 The 100k synthetic pre-index SQLite snapshot converted in 22 min 4 s on local disk alongside other validation. This run used the converter before the built-in integrity gate, with an independent post-conversion check. SQLite integrity and foreign keys passed. All 100,100 original request rows and 100,000 result rows matched column for column, and the source database digest was unchanged. The output indexed 100,000 decisions. Five CLI pages returned the 100 expected pending IDs in order, and an exact request read returned an archived settlement. The measured elapsed time includes copying the legacy sidecars. The due-pump gate and production cutover qualification remain open.
 
+### Mixed-team completion on installed Core
+
+An installed composition with this index, v3 result receipts and existing-file-only SQLite opening ([#9981](https://github.com/loopx-project/loopx/pull/9981)) replayed the same 100,000 closed and 100 pending requests. Twelve active pairs in a registered 100-Agent Goal ran beside a quieter pair. The operations were bound MCP send, read, adoption, return and consumption. Node used SQLite 3.54.1 and Python used SQLite 3.50.4, with rollback journaling and FULL synchronization. The test driver added no retries.
+
+| Mailbox layout | Two trials of 24 quieter exchanges each | One trial of 120 quieter exchanges |
+|---|---|---|
+| Shared | Both completed, with p95 of 336–461 ms and six partial quieter-team agendas. | Stopped at 35 of 120 when `read_context` exhausted SQLite busy retries. |
+| Separate stores on the same host | Both completed, with p95 of 293–301 ms and complete quieter-team agendas. | Completed all 120 at 413 ms p95 with complete quieter-team agendas. The hot team completed 257 exchanges during the quieter team's active window. |
+
+Completed trials checked the original pending IDs, historical row digest, SQLite integrity and one terminal consumption receipt per completed result. A separate instrumented shared run counted 22 `SQLITE_BUSY` failures on the indexed receiver row lookup, alongside contention in other statements. This reread guards receipt recording against a changed request. The trace identifies read/write interference. The long-run results support separate stores for independent teams at this load, with sustained shared-store qualification still open.
+
+A separate comparison held both SQLite drivers at 3.54.1 and alternated the order of two shared-store 120-exchange pairs. With WAL the quieter team completed 120 and 78 exchanges, with complete agendas throughout. The completed run had 622 ms p95. Rollback journaling stopped after one and two exchanges. The first stop was SQLite busy during Inbox read. In the reverse-order pair, both variants stopped on the hot Goal's lifetime lock during publication, as confirmed by the lock incident records. WAL warrants further qualification on supported drivers. These trials leave rollback journaling with FULL synchronization as the default. The Goal lifetime guard remains an independent capacity limit.
+
 ### Core peer mailbox measurements
 
 The production return-inbox reader was exercised against the File baseline and the SQLite candidate on the same local disk. Both fixtures included a retained lock filename per sender operation, as observed after real publication. Each history had 100 pending results at the end of operation order. Each warm read requested 20 and checked the exact returned IDs. Values are milliseconds over three runs of five reads per backend and size.
