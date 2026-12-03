@@ -1932,7 +1932,11 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch,
     assert created is not None and created.store_created is not None
     another = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
     assert another is not None and another.session_id != created.session_id
-    created.store_created()
+    assert created.session_id is not None
+    with pytest.raises(BuiltInHostError, match="dsh_session_binding_changed"):
+        created.store_created("unselected-session")
+    assert session_action() == "start_new"
+    created.store_created(created.session_id)
 
     assert session_action() == "resume"
     request["session"]["action"] = "resume"
@@ -3428,7 +3432,7 @@ def test_builtin_dsh_session_selection_after_failed_start(tmp_path, monkeypatch,
         if confirm := arguments.get("confirm_resume"):
             confirm()
         if store := arguments.get("store_created_session"):
-            store()
+            store(arguments["session_id"])
         return json.dumps({"result_kind": "iteration_failed", "classification": "fixture_stop",
                            "summary": "Fixture completed its observation.", "next_action": "Await next Turn."})
 

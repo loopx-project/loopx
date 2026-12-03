@@ -65,6 +65,7 @@ from ...entrypoint import pin_utf8_stdio
 from ..dsh_capabilities import DSH_HOST_CAPABILITIES as DSH_HOST_CAPABILITIES
 
 from .host_failure_map import classify_dsh_failure, classify_dsh_terminal_reason
+from .turn_session import DshSession as DshSession, DshSessionPreparer
 
 # The adapter reads the managed execution profile for these three fields; the
 # constants re-export the product defaults for callers that only need the
@@ -232,7 +233,7 @@ def run_dsh_turn(
     env: Mapping[str, str] | None = None,
     resume_existing: bool = False,
     confirm_resume: Callable[[], None] | None = None,
-    store_created_session: Callable[[], None] | None = None,
+    store_created_session: Callable[[str], None] | None = None,
     before_prompt: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run one bounded DeepSeek Harness session through the Python SDK.
@@ -295,7 +296,7 @@ def run_dsh_turn(
     # A proven new SDK session may be bound after the owned runtime has flushed
     # its history. A failed start must not adopt an unbound historical ID.
     if store_created_session is not None and terminal_error_reason(outcome) is None:
-        store_created_session()
+        store_created_session(result.session_id)
     return outcome
 
 
@@ -431,18 +432,6 @@ class DshHostConfig:
         )
 
 
-@dataclass(frozen=True)
-class DshSession:
-    session_id: str
-    confirm_resume: Callable[[], None] | None = None
-    store_created: Callable[[], None] | None = None
-
-
-DshSessionPreparer = Callable[
-    [Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]], DshSession | None,
-]
-
-
 def _work_identity(
     request: Mapping[str, Any], *, authority: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -570,10 +559,7 @@ def _execute_turn_host_request(
                     # A failed prompt may already have created native session history.
                     runner_arguments["session_id"] = None
                 if session is not None:
-                    runner_arguments["session_id"] = session.session_id
-                    runner_arguments["resume_existing"] = session.confirm_resume is not None
-                    runner_arguments["confirm_resume"] = session.confirm_resume
-                    runner_arguments["store_created_session"] = session.store_created
+                    runner_arguments.update(session.runner_options())
             if before_prompt is not None:
                 runner_arguments["before_prompt"] = before_prompt
         dsh_home.mkdir(parents=True, exist_ok=True)

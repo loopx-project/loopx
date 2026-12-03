@@ -108,14 +108,16 @@ def _prepare_dsh_session(
     # A failed first prompt can leave an SDK session without a LoopX binding.
     native_id = new_dsh_session_id(lineage_id)
 
-    def store_created() -> None:
+    def store_created(observed_id: str) -> None:
+        if observed_id != native_id:
+            raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
         written_doc: dict[str, Any] | None = None
 
         def store() -> None:
             nonlocal written_doc
             written_doc = _store_codex_cli_session(
                 runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
-                session_id=native_id, goal_ref=request.get("goal_ref"),
+                session_id=observed_id, goal_ref=request.get("goal_ref"),
                 session_profile_digest=profile_digest, session_file=DSH_SDK_SESSION_FILE, require_absent=True,
             )
 
