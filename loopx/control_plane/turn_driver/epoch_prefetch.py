@@ -212,15 +212,27 @@ def run_bounded_prefetch_subprocess(
     timed_out = False
     hard_overflow = False
 
-    process = subprocess.Popen(
-        argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        stdin=subprocess.DEVNULL,
-        shell=False,
-        cwd=str(cwd) if cwd is not None else None,
-        start_new_session=(os.name == "posix"),
-    )
+    try:
+        process = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            shell=False,
+            cwd=str(cwd) if cwd is not None else None,
+            start_new_session=(os.name == "posix"),
+        )
+    except OSError as exc:
+        return {
+            "executed": False,
+            "exit_code": None,
+            "timed_out": False,
+            "truncated": False,
+            "raw_bytes_read": 0,
+            "prefetched_output": "",
+            "latency_ms": max(0, int(round((time.monotonic() - start) * 1000))),
+            "error_observation": f"prefetch_command could not start ({type(exc).__name__})",
+        }
     assert process.stdout is not None and process.stderr is not None
     selector = selectors.DefaultSelector()
     try:
@@ -762,7 +774,7 @@ def resolve_or_execute_epoch_prefetch(
                 require_token_gate=require_token_gate,
                 token_counter=token_counter,
             )
-            executed = True
+            executed = probe.get("executed") is not False
 
         # Persist in BOTH File and SQLite before returning so crash/replay is strictly once-only.
         _write_sqlite_record(

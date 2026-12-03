@@ -209,7 +209,7 @@ def test_codex_context_hook_semantic_unit_fold_emits_consumes_and_replays_once(
 
 @pytest.mark.parametrize(
     "case_name",
-    ["missing_receipt", "non_quiescent", "command_error", "negative_savings", "prefix_mismatch"],
+    ["missing_receipt", "non_quiescent", "command_error", "missing_executable", "negative_savings", "prefix_mismatch"],
 )
 def test_codex_context_hook_semantic_unit_fails_closed_keep_raw(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case_name: str,
@@ -249,6 +249,8 @@ def test_codex_context_hook_semantic_unit_fails_closed_keep_raw(
 
     def spy_exec(argv: list[str], *, timeout_ms: int, max_output_bytes: int, cwd: str | None = None) -> Mapping[str, object]:
         obs_spawns.append(list(argv))
+        if case_name == "missing_executable":
+            argv = [str(tmp_path / "absent-observer"), *argv[1:]]
         return orig_exec(argv, timeout_ms=timeout_ms, max_output_bytes=max_output_bytes, cwd=cwd)
 
     monkeypatch.setattr(hook_mod, "run_bounded_prefetch_subprocess", spy_exec)
@@ -305,6 +307,10 @@ def test_codex_context_hook_semantic_unit_fails_closed_keep_raw(
     assert "retained obligation" in res["hookSpecificOutput"]["additionalContext"]
     if case_name in {"missing_receipt", "non_quiescent", "prefix_mismatch"}:
         assert obs_spawns == [], f"pre-check must prevent obs_next_cmd execution for {case_name}"
+    if case_name == "missing_executable":
+        assert len(obs_spawns) == 1
+        assert fold_out["executed"] is False
+        assert fold_out["fallback_reason"] == "command_error"
     saved_state = codex_context._state(ctx_dir)
     assert "todo_fail_1" in saved_state["semantic_unit_anchors"]
     assert not saved_state.get("semantic_unit_folds")
