@@ -611,7 +611,8 @@ def consume_return(
         raise ValueError("read the peer conclusion before acknowledging it; requested result is unavailable")
     delivery_path = result_path.with_name(result_key + ".delivery.json")
     reply = _read(result_path)
-    if not result_identity_matches(reply, row, result_path) or reply.get("phase") != "conclusion" or any(
+    identity_matches = result_identity_matches(reply, row, result_path, propagate_mailbox_busy=True)
+    if not identity_matches or reply.get("phase") != "conclusion" or any(
         reply.get(k) != row.get(k)
         for k in (
             "request_id",

@@ -613,7 +613,7 @@ def _result_history_observations(folder: Path, *, include_peer: bool = True) -> 
     return [observations[key] for key in sorted(observations, key=_result_sort_key)]
 
 
-def inspect_result_identity(reply, row, path):
+def inspect_result_identity(reply, row, path, *, propagate_mailbox_busy: bool = False):
     from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 
     try:
@@ -630,13 +630,15 @@ def inspect_result_identity(reply, row, path):
             "request_revision": reply.get("request_revision"), "legacy_assessment": legacy.get("value"),
             "results": observations,
         })
-    except (EffectRuntimeRejected, OSError, ValueError):
+    except (EffectRuntimeRejected, OSError, ValueError) as exc:
+        if propagate_mailbox_busy and isinstance(exc, peer_mailbox.PeerMailboxBusyError):
+            raise
         return None
     return inspected if reply.get("result_key", reply.get("phase")) == path.stem else None
 
 
-def result_identity_matches(reply, row, path):
-    return inspect_result_identity(reply, row, path) is not None
+def result_identity_matches(reply, row, path, *, propagate_mailbox_busy: bool = False):
+    return inspect_result_identity(reply, row, path, propagate_mailbox_busy=propagate_mailbox_busy) is not None
 
 
 def _result_observation(key, value):

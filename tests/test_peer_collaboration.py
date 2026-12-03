@@ -1137,6 +1137,87 @@ def test_peer_update_rejects_another_results_read_and_consumption_receipts(scena
         returns(root, "delivery", "builder")
 
 
+@pytest.mark.parametrize("during_backoff", ["release", "rebind", "keep_busy"])
+def test_peer_update_acknowledgement_retries_history_read_outside_goal_fence(
+    scenario, monkeypatch, during_backoff,
+):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+    from loopx.file_lock import exclusive_cross_runtime_file_lock
+
+    root, registry, brief, *_ = scenario
+    document = json.loads(registry.read_text())
+    document.update(schema_version="0.1", profile_id="source_session_v1", session_bindings=[],
+                    session_receipts=[], lifetime_receipts=[])
+    document["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    rid = request(root, registry, "delivery", "builder", "reviewer", "busy-update-ack", brief)["request_id"]
+    cli(root, registry, "reviewer", "acknowledge", "--request-id", rid, "--decision", "adopt",
+        "--reason", "Review accepted")
+    cli(root, registry, "reviewer", "report", "--request-id", rid, "--reply-text", "First observation.")
+    update = cli(root, registry, "reviewer", "report", "--request-id", rid,
+                 "--reply-text", "Second observation.", "--update-id", "second")
+    key = update["result_key"]
+    turn = "busy-update-ack-turn"
+    observed = read_inbox(root, registry, "delivery", "builder", turn_instance_id=turn)["peer_returns"]["items"]
+    readback, = [item for item in observed if item.get("result_key") == key]
+    args = ("--request-id", rid, "--result-key", key, "--turn-instance-id", turn,
+            "--read-token", readback["read_token"], "--disposition", "accepted")
+    database = _root(root) / peer_mailbox.DATABASE
+    native_read = peer_mailbox._read
+    backoffs = []
+    history_locks = []
+    with closing(sqlite3.connect(database)) as blocker:
+        def contend(owner, query, args):
+            if query.startswith("SELECT result_key, body FROM results") and args[0] == rid and (
+                not history_locks or during_backoff == "keep_busy"
+            ):
+                blocker.execute("BEGIN EXCLUSIVE")
+                history_locks.append(True)
+            return native_read(owner, query, args)
+
+        def release(delay):
+            backoffs.append(delay)
+            with exclusive_cross_runtime_file_lock(guard_path(registry, "delivery"), timeout_seconds=0):
+                assert blocker.execute(
+                    "SELECT consumed FROM results WHERE request_id=? AND result_key=?", (rid, key),
+                ).fetchone() == (None,)
+                if during_backoff == "rebind":
+                    document["goals"][0]["goal_instance_id"] = "ginst_" + "b" * 32
+                    registry.write_text(json.dumps(document), encoding="utf-8")
+                blocker.rollback()
+
+        with monkeypatch.context() as fault:
+            fault.setattr(peer_mailbox, "_read", contend)
+            fault.setattr(peer_mailbox, "_LOCK_WAIT_SECONDS", 0)
+            fault.setattr(peer_mailbox, "sleep", release)
+            outcome = cli(root, registry, "builder", "acknowledge-return", *args, ok=during_backoff == "release")
+        blocker.rollback()
+        if during_backoff == "keep_busy":
+            assert len(history_locks) == 5 and len(backoffs) == 4
+            assert outcome["error"].startswith("io_busy: ") and "SQLITE_BUSY" in outcome["error"]
+            assert blocker.execute(
+                "SELECT consumed FROM results WHERE request_id=? AND result_key=?", (rid, key),
+            ).fetchone() == (None,)
+            outcome = cli(root, registry, "builder", "acknowledge-return", *args)
+        else:
+            assert len(history_locks) == len(backoffs) == 1
+        terminal, = blocker.execute(
+            "SELECT consumed FROM results WHERE request_id=? AND result_key=?", (rid, key),
+        ).fetchone()
+    if during_backoff == "rebind":
+        assert "Goal changed" in outcome["error"]
+        assert terminal is None
+    else:
+        assert outcome["status"] == "consumed"
+        saved = json.loads(terminal)
+        assert saved["turn_instance_id"] == turn and saved["disposition"] == "accepted"
+        assert cli(root, registry, "builder", "acknowledge-return", *args)["replay"] is True
+
+
 def test_a_failed_input_readiness_leaves_no_read_receipt(scenario, monkeypatch):
     """A read that did not complete is not a delivered read.
 
