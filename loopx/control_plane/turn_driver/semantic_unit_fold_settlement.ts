@@ -156,6 +156,7 @@ function buildKeepRawProjectionPayload(params: {
   readonly failureFacts: string[];
   readonly openObligations: string[];
   readonly reason: string;
+  readonly historyErasureMode?: string | undefined;
 }): JsonObject {
   const receiptMu = asJsonRecord(params.latestFold.receipt_mu);
   const preservedFailures = params.failureFacts.length > 0
@@ -180,6 +181,11 @@ function buildKeepRawProjectionPayload(params: {
     prefix_digest: params.latestFold.prefix_digest ?? null,
     preserved_failure_facts: preservedFailures,
     preserved_open_obligations: preservedObligations,
+    bytes_saved: 0,
+    net_savings_tokens: null,
+    ...(params.historyErasureMode !== undefined
+      ? {history_erasure_mode: params.historyErasureMode}
+      : {}),
     error_observation: `Todo semantic-unit fold kept raw context (${params.reason}).`,
   };
 }
@@ -221,7 +227,7 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
   const failureFacts = cleanStringArray(latestFold.preserved_failure_facts);
   const openObligations = cleanStringArray(latestFold.preserved_open_obligations);
 
-  const failKeepRaw = (reason: string): JsonObject => {
+  const failKeepRaw = (reason: string, historyErasureMode?: string): JsonObject => {
     const foldPayload = buildKeepRawProjectionPayload({
       latestFold,
       contextEpoch,
@@ -229,6 +235,7 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
       failureFacts,
       openObligations,
       reason,
+      historyErasureMode,
     });
     return {
       decision: "keep_raw",
@@ -268,13 +275,21 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
     sessionAction,
     forcedSessionMode,
   });
-  if (!erasureSafety.erasesNativeHistory) {
-    return failKeepRaw(erasureSafety.fallbackReason ?? "native_resume_retains_history");
+  // Separate digest-verified inline replacement in this new request (`partition.hasFoldedInline`)
+  // from external/native host-retained history (`!partition.hasFoldedInline`):
+  // - External-observation-only on a bound resume without verified span erasure MUST stay KeepRaw.
+  // - Digest-verified inline covered exploration proceeds to the actual rendered prompt-cost gate,
+  //   which measures ONLY the byte/token delta of this new request's rendered payload.
+  if (!partition.hasFoldedInline && !erasureSafety.erasesNativeHistory) {
+    return failKeepRaw(
+      erasureSafety.fallbackReason ?? "native_resume_retains_history",
+      erasureSafety.executionMode,
+    );
   }
 
   const replaceInline = foldCfg.replace_exploratory_context !== false;
   if (partition.hasFoldedInline && !replaceInline) {
-    return failKeepRaw("negative_net_savings");
+    return failKeepRaw("negative_net_savings", erasureSafety.executionMode);
   }
 
   const receiptMu = asJsonRecord(latestFold.receipt_mu);
@@ -347,6 +362,7 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
       failureFacts,
       openObligations,
       reason: "negative_net_savings",
+      historyErasureMode: erasureSafety.executionMode,
     }),
   };
 }

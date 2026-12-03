@@ -1838,8 +1838,10 @@ def test_bound_codex_cli_resume_cannot_spoof_surface_replace_or_phantom_savings(
         evidence="Todo 1 committed via fresh session boundary.",
     )
 
-    # 3. Turn 2 with a bound codex-cli resume plan + surface_op=replace (both without and with inline exploration):
-    #    MUST remain KeepRaw (native_resume_retains_history), matching actual `codex exec ... resume <session_id>`.
+    # 3. Turn 2 with a bound codex-cli resume plan + surface_op=replace separates:
+    #    - external-observation-only (no inline covered copy): stays KeepRaw (native_resume_retains_history, 0 savings)
+    #    - digest-verified inline covered copy: enters render-cost gate, folds inline copy on positive net savings,
+    #      and stays honest (`history_erasure_mode == "retain_native_keep_raw"`, never `in_session_surface_replace`).
     codex_argv = _codex_command(
         codex_bin="codex",
         project=project,
@@ -1854,11 +1856,13 @@ def test_bound_codex_cli_resume_cannot_spoof_surface_replace_or_phantom_savings(
     )
     assert "resume" in codex_argv and "sess-bound-resume-1" in codex_argv
 
-    for case_label, exp_payload in (
-        ("no-inline", None),
-        ("with-inline", [*turn1_exp, {"todo_id": todo2_id, "step": 0, "output": "todo2 note"}]),
-    ):
-        plan_resume_2 = _plan_turn(route, f"turn-bound-resume-2-{case_label}")
+    def _run_bound_resume_turn2(
+        label: str,
+        exp_payload: list[dict[str, object]] | None,
+        *,
+        min_net_savings_tokens: int = 64,
+    ) -> dict[str, object]:
+        plan_resume_2 = _plan_turn(route, f"turn-bound-resume-2-{label}")
         plan_resume_2["session"] = {
             **dict(plan_resume_2.get("session") or {}),
             "action": "resume",
@@ -1877,7 +1881,7 @@ def test_bound_codex_cli_resume_cannot_spoof_surface_replace_or_phantom_savings(
             "surface_op": "replace",
             "iteration_context": "fresh",
             "host_id": "dsh",
-            "min_net_savings_tokens": 64,
+            "min_net_savings_tokens": min_net_savings_tokens,
         }
         if exp_payload is not None:
             fold_opt_2["exploratory_context"] = exp_payload
@@ -1892,10 +1896,252 @@ def test_bound_codex_cli_resume_cannot_spoof_surface_replace_or_phantom_savings(
             **_completion_callbacks(todo2_id, seen_resume_2, result_kind="validated_progress"),
         )
         assert res_resume_2["ok"] is True
-        delivered_2 = seen_resume_2[0]
-        fold_2 = delivered_2["semantic_unit_fold"]
-        assert fold_2["operator"] == "KeepRaw"
-        assert fold_2["fallback_reason"] == "native_resume_retains_history"
-        assert fold_2.get("history_erasure_mode") != "in_session_surface_replace"
-        if exp_payload is not None:
-            assert delivered_2["exploratory_context"] == exp_payload
+        return seen_resume_2[0]
+
+    # 3a. External-observation-only (no inline covered copy) MUST stay KeepRaw with 0 savings.
+    delivered_ext = _run_bound_resume_turn2("no-inline", None)
+    fold_ext = delivered_ext["semantic_unit_fold"]
+    assert fold_ext["operator"] == "KeepRaw"
+    assert fold_ext["fallback_reason"] == "native_resume_retains_history"
+    assert fold_ext["history_erasure_mode"] == "retain_native_keep_raw"
+    assert fold_ext["bytes_saved"] == 0
+    assert fold_ext["net_savings_tokens"] is None
+
+    # 3b. Verified inline covered exploration enters the render-cost gate and folds cleanly on positive net savings.
+    inline_exp = [*turn1_exp, {"todo_id": todo2_id, "step": 0, "output": "todo2 note"}]
+    delivered_inline = _run_bound_resume_turn2("with-inline", inline_exp)
+    fold_inline = delivered_inline["semantic_unit_fold"]
+    assert isinstance(fold_inline, Mapping)
+    assert fold_inline["operator"] == "FoldToReceipt"
+    assert fold_inline["history_erasure_mode"] == "retain_native_keep_raw"
+    assert int(fold_inline["rendered_prompt_delivered_bytes"]) < int(fold_inline["rendered_prompt_baseline_bytes"])
+    assert int(fold_inline["rendered_prompt_delta_bytes"]) < 0
+    assert int(fold_inline["net_savings_tokens"]) > 0
+    delivered_inline_exp = delivered_inline["exploratory_context"]
+    assert isinstance(delivered_inline_exp, list)
+    assert all(not (isinstance(row, Mapping) and row.get("output") == bloat) for row in delivered_inline_exp)
+    assert any(isinstance(row, Mapping) and row.get("todo_id") == todo2_id for row in delivered_inline_exp)
+    assert any(
+        isinstance(row, Mapping) and row.get("replaced_by_semantic_unit_fold") is True
+        for row in delivered_inline_exp
+    )
+
+    # 3c. Verified inline copy that fails the render-cost gate still rolls back atomically to KeepRaw.
+    delivered_inline_gate_reject = _run_bound_resume_turn2(
+        "with-inline-gate-reject",
+        inline_exp,
+        min_net_savings_tokens=10_000,
+    )
+    fold_inline_reject = delivered_inline_gate_reject["semantic_unit_fold"]
+    assert isinstance(fold_inline_reject, Mapping)
+    assert fold_inline_reject["operator"] == "KeepRaw"
+    assert fold_inline_reject["fallback_reason"] == "negative_net_savings"
+    assert fold_inline_reject["bytes_saved"] == 0
+    assert delivered_inline_gate_reject["exploratory_context"] == inline_exp
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_codex_cli_turn_run_once_same_session_resume_inline_vs_external(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """End-to-end `turn run-once` on File & SQLite capturing real codex-cli subprocess argv & stdin."""
+    import sys
+
+    from tests.control_plane.host_process_fixture import write_python_host_fixture
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    goal_id = "loopx-turn-fixture"
+    agent_id = "codex-fixture"
+
+    # Add Todo 2 up front so after Turn 1 completes Todo 1, Turn 2 cleanly selects Todo 2.
+    added = add_goal_todo(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id=goal_id,
+        role="agent",
+        text="Verify same-session resume inline fold vs external KeepRaw.",
+        priority="P1",
+    )
+    todo2_id = str(added["todo"]["todo_id"])
+
+    capture_path = tmp_path / f"codex-capture-{provider}.jsonl"
+    fake_codex = write_python_host_fixture(
+        tmp_path / f"fake-codex-{provider}",
+        f'''#!{sys.executable}
+import json, os, pathlib, re, sys
+
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+match = re.search(r'"turn_key":"([^"]+)"', prompt)
+assert match is not None
+turn_key = match.group(1)
+capture = pathlib.Path({str(capture_path)!r})
+with capture.open("a", encoding="utf-8") as handle:
+    handle.write(json.dumps({{
+        "turn_key": turn_key,
+        "argv": args,
+        "stdin_bytes": len(prompt.encode("utf-8")),
+        "stdin": prompt,
+    }}) + "\\n")
+print(json.dumps({{"type": "thread.started", "thread_id": "session-inline-fold-0001"}}), flush=True)
+output_path = pathlib.Path(args[args.index("--output-last-message") + 1])
+result_kind = os.environ.get("FAKE_CODEX_RESULT_KIND", "validated_progress")
+is_complete = result_kind == "validated_completion"
+output_path.write_text(json.dumps({{
+    "schema_version": "loopx_turn_result_v0",
+    "turn_key": turn_key,
+    "result_kind": result_kind,
+    "completed_phases": ["host_execute", "typed_result"],
+    "classification": "todo_fold_e2e",
+    "recommended_action": "continue next todo" if is_complete else "keep working",
+    "next_action": "continue next todo" if is_complete else "keep working",
+    "delivery_batch_scale": "implementation",
+    "delivery_outcome": "primary_goal_outcome" if is_complete else "outcome_progress",
+    "vision_unchanged_reason": "Goal acceptance remains unchanged.",
+    "summary": f"Codex fixture finished with {{result_kind}}.",
+    "work_evidence": ["artifact:codex-inline-fold"],
+    "validation_evidence": ["check:codex-inline-fold"],
+}}), encoding="utf-8")
+''',
+    )
+
+    shared_parent_prefix = {"goal_policy": "preserve parent KV prefix Q verbatim", "repo": "loopx"}
+    bloat_suffix = "verbose exploratory grep output for todo_fixture0001 " * 260
+    turn1_exp = [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat_suffix}]
+    next_obs = tmp_path / f"next-obs-{provider}.txt"
+    next_obs.write_text("NEXT_OBS_E2E_OK=true\n", encoding="utf-8")
+
+    def _run_cli_turn(turn_instance_id: str, fold_cfg: dict[str, object], *, result_kind: str) -> dict:
+        monkeypatch.setenv("FAKE_CODEX_RESULT_KIND", result_kind)
+        code, payload = _invoke_cli_json(
+            route,
+            [
+                "turn",
+                "run-once",
+                "--goal-id",
+                goal_id,
+                "--agent-id",
+                agent_id,
+                "--host",
+                "codex-cli",
+                "--project",
+                str(project),
+                "--codex-bin",
+                str(fake_codex),
+                "--codex-sandbox",
+                "read-only",
+                "--no-global-sync",
+                "--iteration-context",
+                "resume",
+                "--turn-instance-id",
+                turn_instance_id,
+                "--validation-command-json",
+                json.dumps([sys.executable, "-c", "pass"]),
+                "--semantic-unit-fold-json",
+                json.dumps(fold_cfg),
+                "--execute",
+            ],
+        )
+        assert code == 0, payload
+        assert payload["ok"] is True, payload
+        return payload
+
+    # Turn 1: fresh session starts & binds `session-inline-fold-0001`, settles Todo 1, commits FoldToReceipt.
+    res1 = _run_cli_turn(
+        "turn-e2e-inline-1",
+        {
+            "enabled": True,
+            "todo_id": "todo_fixture0001",
+            "context_epoch": "epoch-e2e-inline-1",
+            "parent_prefix": shared_parent_prefix,
+            "exploratory_context": turn1_exp,
+            "baseline_text": bloat_suffix,
+            "obs_next_cmd": {"command": ["cat", str(next_obs)], "max_output_bytes": 4096},
+            "min_net_savings_tokens": 64,
+        },
+        result_kind="validated_completion",
+    )
+    assert res1["semantic_unit_fold"]["operator"] == "FoldToReceipt"
+    assert res1["semantic_unit_fold"]["history_erasure_mode"] == "fresh_session_boundary"
+
+    # Turn 2A: SAME Codex session (`exec resume session-inline-fold-0001`) WITH Todo 1's verified covered records
+    # explicitly passed inline -> folds via render-cost gate and strictly shrinks subprocess stdin bytes.
+    inline_turn2_exp = [*turn1_exp, {"todo_id": todo2_id, "step": 0, "output": "fresh todo2 kickoff note"}]
+    res2_inline = _run_cli_turn(
+        "turn-e2e-inline-2a",
+        {
+            "enabled": True,
+            "todo_id": todo2_id,
+            "context_epoch": "epoch-e2e-inline-1",
+            "parent_prefix": shared_parent_prefix,
+            "exploratory_context": inline_turn2_exp,
+            "min_net_savings_tokens": 64,
+        },
+        result_kind="validated_progress",
+    )
+    assert res2_inline["ok"] is True
+
+    # Turn 2B: SAME Codex session (`exec resume session-inline-fold-0001`) WITHOUT inline covered copy
+    # (external-observation-only) even with `surface_op="replace"` -> stays KeepRaw with 0 phantom savings.
+    res2_external = _run_cli_turn(
+        "turn-e2e-inline-2b",
+        {
+            "enabled": True,
+            "todo_id": todo2_id,
+            "context_epoch": "epoch-e2e-inline-1",
+            "parent_prefix": shared_parent_prefix,
+            "surface_op": "replace",
+            "min_net_savings_tokens": 64,
+        },
+        result_kind="validated_progress",
+    )
+    assert res2_external["ok"] is True
+
+    captures = [json.loads(line) for line in capture_path.read_text(encoding="utf-8").splitlines()]
+    assert len(captures) == 3
+    cap_t1, cap_t2_inline, cap_t2_external = captures
+
+    # Turn 1 started fresh; Turn 2A and Turn 2B both resumed the EXACT same Codex session.
+    assert "resume" not in cap_t1["argv"]
+    assert "exec" in cap_t2_inline["argv"] and "resume" in cap_t2_inline["argv"]
+    assert "session-inline-fold-0001" in cap_t2_inline["argv"]
+    assert "exec" in cap_t2_external["argv"] and "resume" in cap_t2_external["argv"]
+    assert "session-inline-fold-0001" in cap_t2_external["argv"]
+
+    # Turn 2A folded the verified inline copy cleanly, strictly reducing stdin bytes vs Turn 2A's unfolded baseline!
+    assert "verbose exploratory grep output for todo_fixture0001" in cap_t1["stdin"]
+    assert "verbose exploratory grep output for todo_fixture0001" not in cap_t2_inline["stdin"]
+    assert "[Semantic-Unit Fold Receipt mu | trust=tool]" in cap_t2_inline["stdin"]
+    assert "NEXT_OBS_E2E_OK=true" in cap_t2_inline["stdin"]
+    assert "fresh todo2 kickoff note" in cap_t2_inline["stdin"]
+    assert cap_t2_inline["stdin_bytes"] < cap_t1["stdin_bytes"]
+
+    # Inspect exact durable Turn 2A and Turn 2B journal records for prompt-gate & KeepRaw audit parity.
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+
+    journal_t2_inline = json.loads(
+        turn_journal_path(runtime, goal_id=goal_id, turn_key=str(cap_t2_inline["turn_key"])).read_text(encoding="utf-8")
+    )
+    inline_audit = journal_t2_inline["semantic_unit_fold"]
+    assert inline_audit["operator"] == "FoldToReceipt"
+    assert inline_audit["history_erasure_mode"] == "retain_native_keep_raw"
+    assert inline_audit["rendered_prompt_delivered_bytes"] == cap_t2_inline["stdin_bytes"]
+    assert inline_audit["rendered_prompt_delivered_bytes"] < inline_audit["rendered_prompt_baseline_bytes"] - 10_000
+    assert inline_audit["rendered_prompt_delta_bytes"] < -10_000
+    assert inline_audit["net_savings_tokens"] > 0
+
+    # Turn 2B (external-only on same-session resume with surface_op=replace) stayed KeepRaw with 0 phantom savings.
+    assert "KeepRaw: reason=native_resume_retains_history" in cap_t2_external["stdin"]
+    assert "[Semantic-Unit Fold Receipt mu | trust=tool]" not in cap_t2_external["stdin"]
+    journal_t2_external = json.loads(
+        turn_journal_path(runtime, goal_id=goal_id, turn_key=str(cap_t2_external["turn_key"])).read_text(encoding="utf-8")
+    )
+    external_audit = journal_t2_external["semantic_unit_fold"]
+    assert external_audit["operator"] == "KeepRaw"
+    assert external_audit["fallback_reason"] == "native_resume_retains_history"
+    assert external_audit["bytes_saved"] == 0
+    assert external_audit["net_savings_tokens"] is None
+    assert external_audit["history_erasure_mode"] == "retain_native_keep_raw"

@@ -295,7 +295,7 @@ test("HostCapabilities native-history-erasure gate distinguishes DSH/hooks/fresh
   assert.equal(hooksAllowed.operator, "FoldToReceipt");
   assert.equal(hooksAllowed.history_erasure_mode, "hook_span_fold");
 
-  // Projection gate rejects native resume without fold_and_prefetch / in_tree_span_fold.
+  // Projection gate distinguishes external-only native resume (KeepRaw) from verified inline replacement (prompt gate).
   const req = {
     parent_prefix: "Q",
     exploratory_context: [{todo_id: "todo_host_1", output: "bloat"}],
@@ -307,17 +307,21 @@ test("HostCapabilities native-history-erasure gate distinguishes DSH/hooks/fresh
     contextEpoch: "epoch-host-1",
     ignoreExploratoryTodoId: "todo_host_1",
   });
-  const projDenied = planNextTurnSemanticUnitFoldProjection({
-    request: req,
-    latest_fold: {
-      ...hooksAllowed,
-      prefix_digest: prefixDigest,
-      covered_exploratory_digests: computeCoveredExploratoryDigests({
-        recordedBaseline: null,
-        request: req,
-        todoId: "todo_host_1",
-      }),
-    },
+  const latestFoldForProjection = {
+    ...hooksAllowed,
+    prefix_digest: prefixDigest,
+    covered_exploratory_digests: computeCoveredExploratoryDigests({
+      recordedBaseline: null,
+      request: req,
+      todoId: "todo_host_1",
+    }),
+  };
+
+  // External-observation-only (no verified inline covered records) on bound codex-cli resume MUST stay KeepRaw
+  // with 0 savings even when surface_op=replace is configured.
+  const projExternalDenied = planNextTurnSemanticUnitFoldProjection({
+    request: {parent_prefix: "Q"},
+    latest_fold: latestFoldForProjection,
     fold_cfg: {enabled: true, surface_op: "replace"},
     goal_id: "goal-h",
     agent_id: "agent-h",
@@ -327,8 +331,50 @@ test("HostCapabilities native-history-erasure gate distinguishes DSH/hooks/fresh
     session_action: "resume",
     surface_op: "replace",
   });
-  assert.equal(projDenied.decision, "keep_raw");
-  assert.equal((projDenied.fold_payload as Record<string, unknown>).fallback_reason, "native_resume_retains_history");
+  assert.equal(projExternalDenied.decision, "keep_raw");
+  const deniedPayload = projExternalDenied.fold_payload as Record<string, unknown>;
+  assert.equal(deniedPayload.operator, "KeepRaw");
+  assert.equal(deniedPayload.fallback_reason, "native_resume_retains_history");
+  assert.equal(deniedPayload.history_erasure_mode, "retain_native_keep_raw");
+  assert.equal(deniedPayload.bytes_saved, 0);
+  assert.equal(deniedPayload.net_savings_tokens, null);
+
+  // Verified inline covered exploration in THIS new request proceeds to the actual render-cost prompt gate
+  // without spoofing in_session_surface_replace or carrying over external savings.
+  const projInlineGate = planNextTurnSemanticUnitFoldProjection({
+    request: req,
+    latest_fold: latestFoldForProjection,
+    fold_cfg: {enabled: true, surface_op: "replace"},
+    goal_id: "goal-h",
+    agent_id: "agent-h",
+    context_epoch: "epoch-host-1",
+    host_id: "codex-cli",
+    iteration_context: "resume",
+    session_action: "resume",
+    surface_op: "replace",
+  });
+  assert.equal(projInlineGate.decision, "evaluate_prompt_gate");
+  assert.equal(projInlineGate.has_inline, true);
+  assert.deepEqual(projInlineGate.removed_span, [0, 1]);
+  const projectedInlineFold = projInlineGate.projected_fold as Record<string, unknown>;
+  assert.equal(projectedInlineFold.operator, "FoldToReceipt");
+  assert.equal(projectedInlineFold.history_erasure_mode, "retain_native_keep_raw");
+  assert.equal("net_savings_tokens" in projectedInlineFold, false);
+
+  // Explicit replace_exploratory_context=false on inline resume still fails closed KeepRaw.
+  const projInlineNoReplace = planNextTurnSemanticUnitFoldProjection({
+    request: req,
+    latest_fold: latestFoldForProjection,
+    fold_cfg: {enabled: true, replace_exploratory_context: false},
+    goal_id: "goal-h",
+    agent_id: "agent-h",
+    context_epoch: "epoch-host-1",
+    host_id: "codex-cli",
+    iteration_context: "resume",
+    session_action: "resume",
+  });
+  assert.equal(projInlineNoReplace.decision, "keep_raw");
+  assert.equal((projInlineNoReplace.fold_payload as Record<string, unknown>).fallback_reason, "negative_net_savings");
 
   // Settlement eval prep uses actual plan host/session dispatch, ignoring spoofed fold_cfg host/capability overrides.
   const settlementPrep = buildSettlementFoldEvalRequest({
