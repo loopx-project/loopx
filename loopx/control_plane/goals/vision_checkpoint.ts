@@ -75,11 +75,11 @@ const GOAL_PATH_DELTA_LIST_LIMITS = {
 
 // Guidance for the existing material-closeout qualification, not a new gate.
 export const VISION_MATERIAL_CLOSEOUT_HINT =
-  "For progress semantic_closeout, provide " +
-  `vision_patch.acceptance_summary and top-level path_delta (outcome=${OUTCOME_CHECKPOINT_CONTINUATION_OUTCOMES.join("/")}, ` +
+  "Progress semantic_closeout: provide vision_patch.acceptance_summary and path_delta " +
+  `(outcome=${OUTCOME_CHECKPOINT_CONTINUATION_OUTCOMES.join("/")}; ` +
   "prior_assumption, observed_reality, retained/changed/stopped, evidence_refs). " +
-  "An unchanged reason only reuses an already evidence-linked current vision. " +
-  "Checkpoint satisfied alone does not qualify the outcome.";
+  "An unchanged reason only reuses a current evidence-linked vision. " +
+  "Checkpoint satisfaction alone does not qualify.";
 
 /** Authoring hints share the validator's limits; they grant no transition authority. */
 export function visionAuthoringContract(autonomousReplan = false): JsonObject {
@@ -106,16 +106,15 @@ export function visionAuthoringContract(autonomousReplan = false): JsonObject {
         evidence_refs: ["evidence:verified-result"],
       },
     },
-    authoring_hint: "Adapt the example to observed evidence. Use its public-safe IDs or aliases in evidence_refs. " +
-      "Keep raw paths with the artifact. Follow the live contract and total limit. " +
-      "Keep verified Todos still needed for acceptance in todo_delta, including deferred work. " +
-      "Verbs are activate, create, reopen, resume and retain. Use a Todo ID verified by authoring or readback. " +
-      "These entries describe plans and grant no Todo mutation, claim or execution authority. " +
-      "For ordinary CLI writeback, pass --agent-vision-json <file>. JSON replaces the complete packet. " +
+    authoring_hint: "Adapt the example to observed evidence; use public-safe IDs in evidence_refs and keep raw paths with artifacts. " +
+      "Follow the live contract and total limit. Use retain:todo_<id> for verified acceptance Todos, including deferred work. " +
+      "Valid verbs: activate/create/reopen/resume/retain; IDs require authoring/readback. " +
+      "These plans grant no Todo mutation, claim, or execution authority. " +
+      "CLI writeback: --agent-vision-json <file>; JSON replaces the complete packet. " +
       (autonomousReplan
-        ? "For an existing Vision, the sparse minimal_example shows syntax. " +
-          "Use the current Agent's complete packet and full vision_patch. Read canonical status/history if unavailable. Never reconstruct intent from summaries. " +
-          "Edit only deliberately reviewed fields and supply a fresh path_delta. Keep the current state and all other fields. " +
+        ? "Existing Vision: minimal_example shows syntax. Use the current Agent's complete packet and full vision_patch; " +
+          "read canonical status/history if unavailable. Never infer intent from summaries. " +
+          "Review edits, supply a fresh path_delta, and keep the current state and other fields. " +
           "path_delta.retained text does not merge omitted fields. "
         : "") +
       "checkpoint-context is only for recovery after the original committed Turn writeback; " +
@@ -134,7 +133,7 @@ export function visionAuthoringContract(autonomousReplan = false): JsonObject {
       )),
     },
     rule: "Material closeout: acceptance_summary + evidence-linked path_delta. " +
-      "For a progress wait, set the Todo's resume_when and describe it in path_delta.reentry_condition. A blocked gap allows wait. " +
+      "Progress wait: set resume_when and path_delta.reentry_condition; blocked gap allows wait. " +
       (autonomousReplan
         ? `Autonomous review: changing ${GOAL_VISION_DURABLE_FIELDS.join(", ")} requires outcome=replan, even when the Goal objective stays unchanged. Retaining these fields permits continue/no_change. `
         : "Changed mainline: outcome=replan. ") +
