@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -49,6 +50,26 @@ def test_complete_wire_roundtrip_has_one_source_and_original_readers(complete_ho
     assert_host_capture_readback(rendered["detail_ref"], wire["detail_ref"])
     assert rendered["turn_key"] == wire["turn_key"]
     assert internal == before
+
+
+def test_powershell_model_reads_the_literal_original_capture(complete_host_request, tmp_path, monkeypatch):
+    from loopx.control_plane.quota import turn_envelope
+    from loopx.control_plane.turn_driver.codex_cli import _prompt
+
+    request = _captured_request(complete_host_request, tmp_path / "原任务 [1] O'Brien")
+    wire = complete_host_input(request)
+    before = deepcopy(wire)
+    capture = wire["detail_ref"]["captured_decision"]
+    path = Path(capture["path"])
+    literal = "'" + str(path).replace("'", "''") + "'"
+    expected = f"Get-Content -LiteralPath {literal} -Raw -Encoding utf8 -ErrorAction Stop"
+
+    monkeypatch.setattr(turn_envelope, "os", SimpleNamespace(name="nt"), raising=False)
+    model = json.loads(_prompt(wire).split("Turn request:\n", 1)[1])
+
+    assert model["detail_ref"] == {**wire["detail_ref"], "full_decision": expected}
+    assert model["source_decision_hash"] == wire["source_decision_hash"]
+    assert wire == before
 
 
 @pytest.mark.parametrize("host", ["codex", "structured"])

@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 from hashlib import sha256
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -163,7 +164,11 @@ def test_bound_todoless_planning_executes_and_settles_once(tmp_path, monkeypatch
         assert json.loads(page["content"])["selections"] == [{"pointer": pointer, "value": identity}]
     # Recover the original signed source from the compatible full reader,
     # without re-entering quota or requiring the model to carry a second copy.
-    captured = subprocess.run(shlex.split(detail["full_decision"]), capture_output=True, check=True)
+    full_reader = (
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", detail["full_decision"]]
+        if os.name == "nt" else shlex.split(detail["full_decision"])
+    )
+    captured = subprocess.run(full_reader, capture_output=True, check=True, timeout=15)
     source = json.loads(captured.stdout)
     assert source == journal["plan"]["work_contract"]
     context = assert_host_task_context(request, source)

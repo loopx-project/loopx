@@ -94,8 +94,12 @@ def assert_host_task_context(model_input, source):
 
 
 def assert_host_capture_readback(model_detail, saved_detail):
-    """The model can read a bounded page of the same capture used by the wire."""
+    """The model can read the same original capture referenced by the wire."""
     expected = dict(saved_detail)
+    if os.name == "nt":
+        path = saved_detail["captured_decision"]["path"]
+        literal = "'" + path.replace("'", "''") + "'"
+        expected["full_decision"] = f"Get-Content -LiteralPath {literal} -Raw -Encoding utf8 -ErrorAction Stop"
     if os.name != "posix" or not hasattr(os, "getuid"):
         assert model_detail == expected
         return None
