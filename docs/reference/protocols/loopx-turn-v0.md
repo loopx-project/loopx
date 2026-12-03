@@ -1306,6 +1306,16 @@ the unique journal for the original Goal, Agent and instance before entering
 that same path. Missing, unreadable or ambiguous history stops recovery before
 Host invocation. Use a fresh instance ID for a new admission.
 
+For a CLI start with a recorded Host dispatch receipt, resending the same
+`turn run-once --execute --turn-instance-id ID` and execution arguments reads
+back the original terminal receipt before start hooks or Host invocation. A
+changed request using that ID is rejected. An interrupted dispatch or a journal
+written before CLI argument digests were recorded uses explicit recovery.
+
+中文：若已有宿主派发回执，原命令以相同轮次 ID 和执行参数重发时，会在启动钩子和
+宿主调用前读回原终态回执。相同 ID 携带不同请求会被拒绝。中断的派发或缺少命令
+参数摘要的历史日志仍使用显式恢复入口。
+
 中文：显式 resume 先读原计划，不为恢复另建一次选任务、TurnEnvelope 或 Turn-start
 上下文、inbox 同步和 recall。原身份／Goal 生命周期、journal／Session 恢复、provider
 当前校验与写回后恢复流程保持；失败重试仍受既有有界策略约束。若包含 key 的回包丢失，可用

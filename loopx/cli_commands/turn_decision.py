@@ -53,7 +53,7 @@ from ..control_plane.effect_runtime import effect_runtime_result
 from ..control_plane.work_items.autonomous_replan_obligation import replan_obligation_id_from_packet
 from ..turn_identity import normalize_turn_instance_id
 from .lark_inbox import build_lark_operator_inbox_urgency_projector
-from .quota_action_selection import read_quota_action_selection, require_matching_receipt_todo
+from .quota_action_selection import RequestedQuotaActionSelection, read_quota_action_selection, require_matching_receipt_todo
 from .turn_selection import turn_controller_advisory_primary
 
 #: The route source every Turn owner attributes its decision to.
@@ -315,6 +315,7 @@ def build_fresh_turn_decision_owner(
     turn_context_projector: TurnStartContextProjector | None = None,
     goal_ref: Mapping[str, object] | None = None,
     request_subject: Mapping[str, Any] | None = None,
+    selection: RequestedQuotaActionSelection | None = None,
 ) -> FreshTurnDecisionOwner:
     """Read the live status and derive the shared decision inputs from it.
 
@@ -340,7 +341,7 @@ def build_fresh_turn_decision_owner(
     operator_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
         runtime_root_arg=runtime_root,
     )
-    selection = read_quota_action_selection(
+    selection = selection or read_quota_action_selection(
         runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
         turn_instance_id=turn_instance_id, goal_ref=goal_ref,
         requested_todo_id=getattr(args, "todo_id", None),

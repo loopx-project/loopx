@@ -154,6 +154,12 @@ def run_post_settlement_callback(
         persist_journal(journal)
 
 
+def needs_post_settlement_recovery(journal: Mapping[str, Any]) -> bool:
+    receipt = journal.get("post_settlement")
+    return (journal.get("status") == "committed"
+            and isinstance(receipt, Mapping) and receipt.get("status") in _RETRYABLE)
+
+
 def recover_post_settlement(
     *,
     plan: Mapping[str, Any],
@@ -165,9 +171,7 @@ def recover_post_settlement(
     This path has no journal writer or business-settlement adapter. Recovery
     uses the original result and capability effect identity, never a new host.
     """
-    if journal.get("status") != "committed" or not isinstance(
-        journal.get("post_settlement"), Mapping
-    ):
+    if not needs_post_settlement_recovery(journal):
         return {}
     receipt = post_settlement_receipt(
         plan=plan,
