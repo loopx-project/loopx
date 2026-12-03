@@ -561,7 +561,7 @@ def record_result(
         decision, error = _receipt(root, "decisions", row, propagate_mailbox_busy=local_peer)
         if "request_control" not in row and (error or not decision):
             raise ValueError("record the receiver decision before returning a reply")
-        observations = [_result_observation(path.stem, _read(path)) for path in result_paths(folder)]
+        observations = _result_history_observations(folder)
         try:
             plan = effect_runtime_result("collaboration.result.plan_publication", {
                 "request": row, "phase": phase, "text": text,
@@ -595,8 +595,22 @@ def result_paths(folder: Path, *, include_peer: bool = True):
              or re.fullmatch(r"(?:conclusion|decision)-[0-9]{8}", path.stem)}
     if include_peer:
         paths.update(folder / (key + ".json") for key in peer_mailbox.result_keys(folder))
-    return sorted(paths, key=lambda path: (path.stem not in {"decision", "conclusion"},
-                                          path.stem != "decision", path.stem))
+    return sorted(paths, key=lambda path: _result_sort_key(path.stem))
+
+
+def _result_sort_key(key: str) -> tuple[bool, bool, str]:
+    return key not in {"decision", "conclusion"}, key != "decision", key
+
+
+def _result_history_observations(folder: Path, *, include_peer: bool = True) -> list[dict]:
+    observations = {}
+    if include_peer:
+        for key, value in peer_mailbox.result_history(folder):
+            observations[key] = _result_observation(key, value)
+    for path in result_paths(folder, include_peer=False):
+        if path.stem not in observations:
+            observations[path.stem] = _result_observation(path.stem, _read_file(path))
+    return [observations[key] for key in sorted(observations, key=_result_sort_key)]
 
 
 def inspect_result_identity(reply, row, path):
@@ -605,8 +619,7 @@ def inspect_result_identity(reply, row, path):
     try:
         observations = [_result_observation(path.stem, reply)]
         if reply.get("update_id") is not None or reply.get("phase") == "decision":
-            observations = [_result_observation(candidate.stem, _read(candidate))
-                            for candidate in result_paths(path.parent)]
+            observations = _result_history_observations(path.parent)
         legacy = _observe_receipt(path.parent.parent.parent / "decisions" / (row["request_id"] + ".json")) if (
             "request_control" in row or "request_revision" in reply) else {}
         inspected = effect_runtime_result("collaboration.result.plan_publication", {

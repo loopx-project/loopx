@@ -1069,6 +1069,48 @@ def test_peer_updates_have_independent_read_and_consumption_receipts(scenario):
     assert returns(root, "delivery", "builder")["items"] == []
 
 
+def test_peer_update_batches_sqlite_history_and_keeps_legacy_results(scenario, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.capabilities.manager_context import acknowledge
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.collaboration.inbox import _root
+    from loopx.control_plane.collaboration.peers import return_result
+
+    root, registry, brief, _, _, _, parent = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "mixed-history", brief, parent)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Review accepted")
+    return_result(root, "delivery", "reviewer", rid, "First observation.")
+    update = return_result(root, "delivery", "reviewer", rid, "Second observation.", update_id="second")
+    folder = _root(root) / "replies" / rid
+    key = update["result_key"]
+    with closing(sqlite3.connect(_root(root) / peer_mailbox.DATABASE)) as db, db:
+        original, = db.execute("SELECT body FROM results WHERE request_id=? AND result_key='conclusion'", (rid,)).fetchone()
+        db.execute("DELETE FROM results WHERE request_id=? AND result_key='conclusion'", (rid,))
+    (folder / "conclusion.json").write_text(original)
+    (folder / (key + ".json")).write_text("unreadable compatibility copy")
+
+    original_read = peer_mailbox._read
+    history_reads = []
+
+    def observe_read(root, query, args):
+        if "FROM results WHERE request_id=" in query and args[0] == rid:
+            history_reads.append(query)
+        return original_read(root, query, args)
+
+    monkeypatch.setattr(peer_mailbox, "_read", observe_read)
+    result = return_result(root, "delivery", "reviewer", rid, "Third observation.", update_id="third")
+    assert len(history_reads) == 1, history_reads
+    assert result["result_key"] != key
+    assert [item["text"] for item in returns(root, "delivery", "builder")["items"]] == [
+        "First observation.", "Second observation.", "Third observation.",
+    ]
+    (folder / "conclusion.json").write_text(json.dumps({**json.loads(original), "source_id": "wrong-source"}))
+    with pytest.raises(ValueError, match="result receipt identity"):
+        return_result(root, "delivery", "reviewer", rid, "Fourth observation.", update_id="fourth")
+
+
 def test_peer_update_rejects_another_results_read_and_consumption_receipts(scenario):
     from loopx.capabilities.manager_context import acknowledge
     from loopx.control_plane.collaboration.peers import return_result

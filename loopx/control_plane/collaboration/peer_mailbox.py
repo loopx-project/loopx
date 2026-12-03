@@ -9,7 +9,7 @@ import json
 import re
 import sqlite3
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from os import fsencode
 from pathlib import Path
@@ -307,12 +307,30 @@ def _insert_request(db: sqlite3.Connection, path: Path, value: dict, receiver_sc
         raise ValueError("peer request readback failed")
 
 
-def result_keys(folder: Path) -> list[str]:
-    keys = [row[0] for row in _read(folder.parents[1],
-            _QUERIES["resultKeys"], (folder.name,))]
-    if any(not isinstance(key, str) or not re.fullmatch(r"conclusion(?:-[0-9]{8})?", key) for key in keys):
+def _validated_result_key(key: object) -> str:
+    if not isinstance(key, str) or not re.fullmatch(r"conclusion(?:-[0-9]{8})?", key):
         raise ValueError("invalid peer result key")
-    return keys
+    return key
+
+
+def result_keys(folder: Path) -> list[str]:
+    rows = _read(folder.parents[1], _QUERIES["resultKeys"], (folder.name,))
+    return [_validated_result_key(row[0]) for row in rows]
+
+
+def result_history(folder: Path) -> Iterator[tuple[str, dict]]:
+    """Read the existing result chain in bounded, indexed SQLite pages."""
+    root, request_id = folder.parents[1], folder.name
+    page_size = 64  # Result bodies are bounded at 128,000 bytes each.
+    select = "SELECT result_key, body FROM results WHERE request_id=?"
+    order = " ORDER BY result_key LIMIT ?"
+    rows = _read(root, select + order, (request_id, page_size))
+    while rows:
+        for key, body in rows:
+            yield _validated_result_key(key), _decode(body)
+        if len(rows) < page_size:
+            return
+        rows = _read(root, select + " AND result_key>?" + order, (request_id, rows[-1][0], page_size))
 
 
 def result(path: Path) -> dict | None:
