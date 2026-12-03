@@ -17,7 +17,7 @@ export interface StewardWaitingGoalItem {
 }
 
 const BACKGROUND_ROUND_RE =
-  /^\s*(?:📋\s*督办|\[(?:background|supervision|steward\.background|continuous_monitor)\]|<persona-supervision-round\s*\/>)/i;
+  /^\s*(?:📋\s*\u7763\u529e|\[(?:background|supervision|steward\.background|continuous_monitor)\]|<persona-supervision-round\s*\/>)/i;
 
 export function isBackgroundStewardMessage(message: ManagerMessage): boolean {
   return BACKGROUND_ROUND_RE.test(message.text);
