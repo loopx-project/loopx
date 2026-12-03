@@ -21,10 +21,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 GOAL = "goal-a"
 
 
-def _cli(registry: Path, runtime: Path | None, *arguments: str):
+def _run(registry: Path, runtime: Path | None, *arguments: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env.setdefault("LOOPX_USAGE_PING", "0")
-    completed = subprocess.run(
+    return subprocess.run(
         [
             sys.executable, "-m", "loopx.cli",
             "--registry", str(registry),
@@ -39,6 +39,10 @@ def _cli(registry: Path, runtime: Path | None, *arguments: str):
         check=False,
         env=env,
     )
+
+
+def _cli(registry: Path, runtime: Path | None, *arguments: str):
+    completed = _run(registry, runtime, *arguments)
     payload = json.loads(completed.stdout)
     return completed.returncode, payload
 
@@ -127,3 +131,36 @@ def test_linked_goal_todo_add_and_claim_use_source_authority(tmp_path, monkeypat
     assert not rollout_event_log_path(machine, GOAL).exists()
     source_log = rollout_event_log_path(runtime, GOAL).read_text(encoding="utf-8")
     assert "linked-add" in source_log or todo_id in source_log
+
+
+def test_static_plan_batch_schema_ignores_unreadable_linked_source(tmp_path, monkeypatch):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, _runtime, _state = promoted_create_fixture(
+        tmp_path, provider="file", registered_agents=["agent-a"],
+    )
+    machine = tmp_path / "machine"
+    synced = sync_project_registry_to_global(
+        registry_path=registry, runtime_root_override=str(machine), goal_id=GOAL,
+    )
+    assert synced["ok"], synced
+    linked = Path(str(synced["global_registry"]))
+    hidden = registry.with_suffix(".unavailable")
+    registry.rename(hidden)
+    try:
+        with_goal = _run(linked, None, "todo", "plan-batch", "--schema", "--goal-id", GOAL)
+        without_goal = _run(linked, None, "todo", "plan-batch", "--schema")
+        bound = _run(
+            linked, None, "todo", "plan-batch", "--schema",
+            "--goal-id", GOAL, "--agent-id", "agent-a", "--text", "Bind this checkpoint",
+        )
+    finally:
+        hidden.rename(registry)
+    assert with_goal.returncode == 0, with_goal.stdout
+    assert without_goal.returncode == 0, without_goal.stdout
+    assert with_goal.stdout == without_goal.stdout
+    payload = json.loads(with_goal.stdout)
+    assert payload["ok"] is True and payload["dry_run"] is True
+    assert bound.returncode == 1
+    refused = json.loads(bound.stdout)
+    assert refused["ok"] is False
+    assert "source_registry is unavailable" in refused["error"]

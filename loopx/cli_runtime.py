@@ -203,6 +203,17 @@ def user_supplied_registry(argv: list[str] | None) -> bool:
 	return any(value == "--registry" or value.startswith("--registry=") for value in values)
 
 
+def _static_plan_batch_schema_request(args: argparse.Namespace) -> bool:
+	"""True when plan-batch --schema has no --text and reads no Goal state."""
+
+	return (
+		getattr(args, "command", None) == "todo"
+		and getattr(args, "todo_command", None) == "plan-batch"
+		and bool(getattr(args, "schema", False))
+		and getattr(args, "text", None) is None
+	)
+
+
 def resolve_cli_registry(
 	args: argparse.Namespace, raw_argv: list[str]
 ) -> tuple[Path, bool]:
@@ -223,12 +234,7 @@ def resolve_cli_registry(
 		# native-session scope; machine defaults keep their separate route owner.
 		if args.quota_command in {"context-project", "replan-view"} or has_explicit_context_read_source(args):
 			return registry_path, registry_was_configured
-	if (
-		args.command == "todo"
-		and getattr(args, "todo_command", None) == "plan-batch"
-		and getattr(args, "schema", False)
-		and getattr(args, "text", None) is None
-	):
+	if _static_plan_batch_schema_request(args):
 		# Static plan-batch schema reads no Goal or runtime-root state;
 		# option validation still runs in handle_todo_command.
 		return registry_path, registry_was_configured
@@ -945,7 +951,7 @@ def _dispatch_common_command(
 			print_payload=print_payload,
 		)
 	if args.command == "todo":
-		if getattr(args, "goal_id", None):
+		if getattr(args, "goal_id", None) and not _static_plan_batch_schema_request(args):
 			from .control_plane.runtime.runtime_projection_route import resolve_goal_command_source
 
 			try:
