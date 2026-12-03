@@ -68,6 +68,11 @@ const metricAggregateSchema = z.object({
   suite_micro_denominator: z.number().finite().positive().optional(),
 }).passthrough();
 
+const terminalEffortMetricSchema = z.object({
+  measured_run_count: z.number().int().nonnegative(),
+  observed_sum: z.number().finite().nonnegative().nullable(),
+});
+
 const armSchema = z.object({
   arm_id: z.string(),
   arm_role: z.string(),
@@ -91,6 +96,11 @@ const armSchema = z.object({
     mean: z.number().finite().nullable(),
     median: z.number().finite().nullable(),
   })),
+  terminal_effort: z.object({
+    duration_ms: terminalEffortMetricSchema,
+    token_count: terminalEffortMetricSchema,
+    estimated_cost_usd: terminalEffortMetricSchema,
+  }).optional(),
   failure_class_counts: z.record(z.string(), z.number().int().nonnegative()),
 }).passthrough();
 
