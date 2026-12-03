@@ -286,8 +286,9 @@ def test_keep_raw_counterexamples_active_dependency_and_shallow_span(tmp_path: P
     assert str(unsafe_cmd["core_adoption"]["fallback_reason"]).startswith("prefetch_command_disallowed:")
 
 
-def test_end_to_end_settlement_stages_fresh_turn_and_rollback_preserves_prior_session(
-    tmp_path: Path,
+@pytest.mark.parametrize("has_prior", [True, False])
+def test_end_to_end_settlement_stages_fresh_turn_and_rollback_restores_original_binding(
+    tmp_path: Path, has_prior: bool,
 ) -> None:
     runtime_root = tmp_path / "runtime"
     workspace = tmp_path / "repo"
@@ -298,14 +299,16 @@ def test_end_to_end_settlement_stages_fresh_turn_and_rollback_preserves_prior_se
     goal_id = "goal-auto-cs"
     agent_id = "agent-bench"
     lineage = {"goal_id": goal_id, "agent_id": agent_id, "todo_id": "todo_1"}
-    original = _store_codex_cli_session(
-        runtime_root,
-        lineage=lineage,
-        session_id="sess-turn-1-original",
-        session_scope="agent",
-        session_profile_digest="prof-1",
-        goal_ref={"goal_id": goal_id},
-    )
+    original = None
+    if has_prior:
+        original = _store_codex_cli_session(
+            runtime_root,
+            lineage=lineage,
+            session_id="sess-turn-1-original",
+            session_scope="agent",
+            session_profile_digest="prof-1",
+            goal_ref={"goal_id": goal_id},
+        )
 
     strategy_cfg = {
         "mode": "auto",
@@ -393,6 +396,7 @@ def test_end_to_end_settlement_stages_fresh_turn_and_rollback_preserves_prior_se
         session_scope="agent",
         strategy_config=strategy_cfg,
         persist_backup=True,
+        candidate_turn_key=candidate_key,
     )
     assert exec_ctx == "fresh"
     assert "hello.txt" in str(exec_handoff.get("prefetched_output") or "")
@@ -429,13 +433,20 @@ def test_end_to_end_settlement_stages_fresh_turn_and_rollback_preserves_prior_se
         agent_id=agent_id,
         session_scope="agent",
         candidate_document=candidate_doc,
+        candidate_turn_key=candidate_key,
     ) is True
+    assert not restore_session_binding_on_unsettled_epoch_reset(
+        runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope="agent",
+        candidate_turn_key="sha256:" + "3" * 64, strategy_config=strategy_cfg,
+        turn_result={"ok": False, "status": "failed"},
+    )
     restored = restore_session_binding_on_unsettled_epoch_reset(
         runtime_root=runtime_root,
         goal_id=goal_id,
         agent_id=agent_id,
         session_scope="agent",
         strategy_config=strategy_cfg,
+        candidate_turn_key=candidate_key,
         turn_result={"ok": False, "status": "failed", "failed_phase": "validation"},
     )
     assert restored is True
@@ -444,8 +455,11 @@ def test_end_to_end_settlement_stages_fresh_turn_and_rollback_preserves_prior_se
         lineage={"goal_id": goal_id, "agent_id": agent_id, "todo_id": "todo_2"},
         session_scope="agent",
     )
-    assert doc_after_rollback is not None
-    assert doc_after_rollback["session_id"] == "sess-turn-1-original"
+    if has_prior:
+        assert doc_after_rollback is not None
+        assert doc_after_rollback["session_id"] == "sess-turn-1-original"
+    else:
+        assert doc_after_rollback is None
 
     # When Turn 2 subsequently succeeds with implicit KeepRaw, settlement finalizes
     # the EpochReset adoption and clears pending_handoff.

@@ -588,7 +588,11 @@ def prepare_planned_iteration_context_for_strategy(
                         session_scope=session_scope,
                         session_file=session_file,
                     )
-                if isinstance(existing_doc, dict) and not existing_doc.get("malformed"):
+                    prior_absent = existing_doc is None and not sess_file.is_symlink()
+                if (isinstance(existing_doc, dict) and not existing_doc.get("malformed")) or (
+                    prior_absent and candidate_turn_key
+                    and _as_dict(pending.get("staged_provenance")).get("had_native_session") is False
+                ):
                     state["prior_session_binding_backup"] = {
                         "session_file_path": str(sess_file),
                         "host": host,
@@ -610,6 +614,15 @@ def prepare_planned_iteration_context_for_strategy(
         return "fresh", pending
 
 
+def _backup_matches_candidate(backup: Mapping[str, Any], turn_key: str | None) -> bool:
+    recorded_key = backup.get("candidate_turn_key")
+    if isinstance(backup.get("document"), Mapping):
+        # Older backups of an existing session may lack a Turn key.
+        return recorded_key is None or turn_key is None or recorded_key == turn_key
+    return ("document" in backup and backup["document"] is None
+            and bool(turn_key) and turn_key == recorded_key)
+
+
 def record_candidate_session_binding_for_epoch_reset(
     *,
     runtime_root: Path,
@@ -628,14 +641,7 @@ def record_candidate_session_binding_for_epoch_reset(
             runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope, todo_id=todo_id,
         )
         backup = _as_dict(state.get("prior_session_binding_backup"))
-        if not backup or not isinstance(backup.get("document"), Mapping):
-            return False
-        recorded_turn_key = backup.get("candidate_turn_key")
-        if (
-            candidate_turn_key is not None
-            and recorded_turn_key is not None
-            and recorded_turn_key != candidate_turn_key
-        ):
+        if not _backup_matches_candidate(backup, candidate_turn_key):
             return False
         backup["candidate_document"] = dict(candidate_document)
         if candidate_turn_key is not None:
@@ -674,23 +680,17 @@ def restore_session_binding_on_unsettled_epoch_reset(
             runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope, todo_id=todo_id,
         )
         backup = _as_dict(state.get("prior_session_binding_backup"))
-        if not backup:
+        if not _backup_matches_candidate(backup, candidate_turn_key):
             return False
-        recorded_turn_key = backup.get("candidate_turn_key")
-        if (
-            candidate_turn_key is not None
-            and recorded_turn_key is not None
-            and recorded_turn_key != candidate_turn_key
-        ):
-            return False
-        doc = backup.get("document")
+        doc = backup["document"]
         expected_candidate = backup.get("candidate_document")
-        if not isinstance(doc, Mapping) or not isinstance(expected_candidate, Mapping):
+        if not isinstance(expected_candidate, Mapping):
             return False
-        host = str(backup.get("host") or doc.get("host") or "codex-cli")
-        b_scope = str(backup.get("session_scope") or doc.get("session_scope") or session_scope)
+        original = _as_dict(doc)
+        host = str(backup.get("host") or original.get("host") or "codex-cli")
+        b_scope = str(backup.get("session_scope") or original.get("session_scope") or session_scope)
         lineage = _as_dict(backup.get("lineage")) or {
-            key: str(doc.get(key) or "") for key in ("goal_id", "agent_id", "todo_id")
+            key: str(original.get(key) or "") for key in ("goal_id", "agent_id", "todo_id")
         }
         restored_ok = restore_codex_cli_session_if_current(
             runtime_root,
@@ -702,9 +702,7 @@ def restore_session_binding_on_unsettled_epoch_reset(
             expected_current_document=expected_candidate,
         )
         if restored_ok:
-            backup["candidate_document"] = None
-            backup["candidate_turn_key"] = None
-            state["prior_session_binding_backup"] = backup
+            state.pop("prior_session_binding_backup", None)
             _save_context_strategy_state(
                 runtime_root, goal_id=goal_id, scope_key=scope_key, state=state,
             )
@@ -875,10 +873,13 @@ def context_strategy_turn_registration(
             provenance = _as_dict(_as_dict(pending).get("staged_provenance"))
             matched = (
                 backup.get("candidate_turn_key") == planned_turn_key
-                and bool(prior)
-                and prior.get("session_id") == provenance.get("native_session_id")
+                and "document" in backup
+                and (
+                    (bool(prior) and prior.get("session_id") == provenance.get("native_session_id"))
+                    or (backup["document"] is None and provenance.get("had_native_session") is False)
+                )
             )
-            if matched or (not backup and provenance.get("had_native_session") is False):
+            if matched:
                 readback["context_strategy_state"]["prior_binding_sha256"] = stable_write_digest({
                     "turn_key": planned_turn_key, "document": prior or None,
                 })
