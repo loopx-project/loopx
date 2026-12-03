@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -715,13 +716,31 @@ def test_release_commit_qualification_and_cli_integration_with_evaluations_dir(
     assert cli_payload["ready_for_release"] is True
     assert cli_payload["evaluation_gate"]["a_scale_score"] == 54.6
 
-    # Failing evaluation gate blocks release readiness
+    # Failing evaluation gate blocks release readiness (both missing archive file + missing parent)
     broken_dest = tmp_path / "broken-eval"
     broken_dest.mkdir()
     (broken_dest / "horizon.json").write_text(
         (dest / "horizon.json").read_text(encoding="utf-8"), encoding="utf-8"
     )
     (broken_dest / "history").mkdir()
+    missing_archive_and_parent = build_exact_release_commit_qualification(
+        manifest,
+        observed_source=source,
+        evaluations_dir=broken_dest,
+        prior_stable_version="2.4.0",
+    )
+    assert missing_archive_and_parent["ready_for_release"] is False
+    assert missing_archive_and_parent["decision"] == "hold_evaluation_gate_failed"
+    assert missing_archive_and_parent["evaluation_gate"]["issues"] == [
+        "missing_archived_rubric_file:rubric_v0",
+        "missing_parent_evaluation:v2.4.0",
+    ]
+
+    (broken_dest / "archive" / "rubrics").mkdir(parents=True)
+    (broken_dest / "archive" / "rubrics" / "rubric_v0.json").write_text(
+        (dest / "archive" / "rubrics" / "rubric_v0.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
     fail_receipt = build_exact_release_commit_qualification(
         manifest,
         observed_source=source,
@@ -732,3 +751,263 @@ def test_release_commit_qualification_and_cli_integration_with_evaluations_dir(
     assert fail_receipt["decision"] == "hold_evaluation_gate_failed"
     assert fail_receipt["evaluation_gate"]["ready"] is False
     assert fail_receipt["evaluation_gate"]["issues"] == ["missing_parent_evaluation:v2.4.0"]
+
+
+def _recompute_scales_from_archived_rubric(
+    payload: dict[str, object],
+    horizon: dict[str, object],
+    archived_snap: dict[str, object],
+    *,
+    candidate_major: int,
+) -> None:
+    weights = {k: float(v) for k, v in archived_snap["domain_weights"].items()}
+    tiers = {
+        k: int(v)
+        for k, v in archived_snap["battleline_target_generation_major"].items()
+    }
+    domain_lines = {
+        str(d["id"]): [str(b["id"]) for b in d["battlelines"]]
+        for d in horizon["domains"]
+    }
+    scores: dict[str, float] = {}
+    for line in payload["battlelines"]:
+        dims = line["dimensions"]
+        score = round(sum(float(dims[k]) for k in ("A", "B", "C", "D")), 1)
+        line["score"] = score
+        scores[str(line["id"])] = score
+    a_domains: dict[str, float] = {}
+    b_domains: dict[str, float] = {}
+    b_count = 0
+    for did, ids in domain_lines.items():
+        a_domains[did] = round(sum(scores[i] for i in ids) / len(ids), 1)
+        core_ids = [i for i in ids if tiers[i] <= candidate_major]
+        b_count += len(core_ids)
+        b_domains[did] = round(sum(scores[i] for i in core_ids) / len(core_ids), 1)
+    payload["a_scale"]["domain_scores"] = a_domains
+    payload["a_scale"]["score"] = round(
+        sum(a_domains[did] * weights[did] for did in weights), 1
+    )
+    payload["b_scale"] = {
+        "generation_major": candidate_major,
+        "battleline_count": b_count,
+        "score": round(sum(b_domains[did] * weights[did] for did in weights), 1),
+        "delta_from_prior": None,
+        "domain_scores": b_domains,
+    }
+
+
+def _init_candidate_repo(repo: Path, version: str) -> dict[str, object]:
+    (repo / "loopx").mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "test@example.invalid"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Test"], check=True
+    )
+    (repo / "pyproject.toml").write_text(
+        f'[project]\nname = "loopx"\nversion = "{version}"\n', encoding="utf-8"
+    )
+    (repo / "loopx" / "__init__.py").write_text(
+        f'__version__ = "{version}"\n', encoding="utf-8"
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "pyproject.toml", "loopx/__init__.py"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", f"release {version}"],
+        check=True,
+        capture_output=True,
+    )
+    commit = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+    tree = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True
+    ).strip()
+    return {
+        "git_commit": commit,
+        "git_tree": tree,
+        "git_dirty": False,
+        "package_version": version,
+        "version_tag": f"v{version}",
+    }
+
+
+def _run_release_qualification_cli(
+    *,
+    manifest_path: Path,
+    repo: Path,
+    evaluations_dir: Path,
+    prior_stable_version: str,
+) -> tuple[int, dict[str, object]]:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "canary",
+            "release-qualification",
+            "--manifest-json",
+            str(manifest_path),
+            "--repo-root",
+            str(repo),
+            "--evaluations-dir",
+            str(evaluations_dir),
+            "--prior-stable-version",
+            prior_stable_version,
+        ],
+        cwd=str(REPO_ROOT),
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    return proc.returncode, json.loads(proc.stdout)
+
+
+def test_release_qualification_cli_rejects_archived_rubric_parity_drift(
+    tmp_path: Path,
+) -> None:
+    dest = _copy_ledger_subset(tmp_path)
+    repo = tmp_path / "patch-repo"
+    source = _init_candidate_repo(repo, "2.4.1")
+    manifest = _valid_manifest_for_source(source)
+    manifest_path = tmp_path / "manifest-241.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    # 1. Clean 2.4.1 patch qualification passes with exit code 0
+    rc_clean, payload_clean = _run_release_qualification_cli(
+        manifest_path=manifest_path,
+        repo=repo,
+        evaluations_dir=dest,
+        prior_stable_version="2.4.0",
+    )
+    assert rc_clean == 0
+    assert payload_clean["ready_for_release"] is True
+    assert payload_clean["decision"] == "ready_for_owner_release"
+
+    # 2. Drifting archive/rubrics/rubric_v0.json alone fails 2.4.1 CLI qualification
+    archive_v0_path = dest / "archive" / "rubrics" / "rubric_v0.json"
+    clean_archive_text = archive_v0_path.read_text(encoding="utf-8")
+    drifted_archive = _load_json(archive_v0_path)
+    drifted_archive["domain_weights"]["D5"] = 0.11
+    drifted_archive["domain_weights"]["D6"] = 0.11
+    archive_v0_path.write_text(json.dumps(drifted_archive, indent=2), encoding="utf-8")
+
+    rc_drift, payload_drift = _run_release_qualification_cli(
+        manifest_path=manifest_path,
+        repo=repo,
+        evaluations_dir=dest,
+        prior_stable_version="2.4.0",
+    )
+    assert rc_drift == 1
+    assert payload_drift["ready_for_release"] is False
+    assert payload_drift["decision"] == "hold_evaluation_gate_failed"
+    assert "archived_rubric_parity_mismatch:rubric_v0" in (
+        payload_drift["evaluation_gate"]["issues"]
+    )
+
+    # 3. Restore disk archive, make v2.4.0 parent over-cap (C=20 without paired evidence),
+    #    and relax horizon.json's archived rubric_v0 C-cap to 25.0: both parity mismatch
+    #    AND disk-enforced C-cap violation must block release qualification!
+    archive_v0_path.write_text(clean_archive_text, encoding="utf-8")
+    horizon_path = dest / "horizon.json"
+    horizon = _load_json(horizon_path)
+    v230 = _load_json(dest / "history" / "v2.3.0.json")
+    v240_path = dest / "history" / "v2.4.0.json"
+    overcap_v240 = _load_json(v240_path)
+    for row in overcap_v240["battlelines"]:
+        if row["id"] == "1.4":  # paired_public_evidence is False
+            row["dimensions"]["C"] = 20
+    _recompute_scales_from_archived_rubric(
+        overcap_v240,
+        horizon,
+        horizon["archived_rubrics"]["rubric_v0"],
+        candidate_major=2,
+    )
+    overcap_v240["a_scale"]["delta_from_prior"] = round(
+        float(overcap_v240["a_scale"]["score"]) - float(v230["a_scale"]["score"]), 1
+    )
+    v240_path.write_text(json.dumps(overcap_v240, indent=2), encoding="utf-8")
+
+    horizon["archived_rubrics"]["rubric_v0"]["anti_bloat_caps"][
+        "c_without_paired_public_evidence_max"
+    ] = 25.0
+    horizon_path.write_text(json.dumps(horizon, indent=2), encoding="utf-8")
+
+    rc_relaxed, payload_relaxed = _run_release_qualification_cli(
+        manifest_path=manifest_path,
+        repo=repo,
+        evaluations_dir=dest,
+        prior_stable_version="2.4.0",
+    )
+    assert rc_relaxed == 1
+    assert payload_relaxed["ready_for_release"] is False
+    assert payload_relaxed["decision"] == "hold_evaluation_gate_failed"
+    gate_issues = payload_relaxed["evaluation_gate"]["issues"]
+    assert "archived_rubric_parity_mismatch:rubric_v0" in gate_issues
+    assert "c_cap_exceeded_without_paired_evidence:1.4" in gate_issues
+
+
+def test_pre_2_5_series_rejects_premature_rubric_v1_adoption(tmp_path: Path) -> None:
+    dest = _copy_ledger_subset(tmp_path)
+    horizon = _load_json(dest / "horizon.json")
+    v230 = _load_json(dest / "history" / "v2.3.0.json")
+    v240_path = dest / "history" / "v2.4.0.json"
+    premature_v240 = _load_json(v240_path)
+    _upgrade_battlelines_to_rubric_v1(premature_v240)
+    _recompute_scales(premature_v240, horizon, candidate_major=2)
+    premature_v240["a_scale"]["delta_from_prior"] = round(
+        float(premature_v240["a_scale"]["score"]) - float(v230["a_scale"]["score"]), 1
+    )
+    v240_path.write_text(json.dumps(premature_v240, indent=2), encoding="utf-8")
+
+    expected_issue = (
+        "premature_rubric_version:rubric_v1:effective_from_2.5.0:expected_rubric_v0"
+    )
+
+    # 1. Direct v2.4.0 evaluation document & minor release gate reject rubric_v1
+    doc_issues = validate_evaluation_document(
+        premature_v240,
+        horizon=horizon,
+        expected_version="2.4.0",
+        prior_evaluation=v230,
+        evaluations_dir=dest,
+    )
+    assert expected_issue in doc_issues
+
+    minor_gate = validate_release_evaluation_gate(
+        evaluations_dir=dest,
+        candidate_source=premature_v240["source"],
+        prior_stable_version="2.3.0",
+    )
+    assert minor_gate["ready"] is False
+    assert expected_issue in minor_gate["issues"]
+
+    # 2. Inherited v2.4.1 patch qualification CLI rejects premature rubric_v1 parent
+    repo = tmp_path / "patch-241-premature"
+    source = _init_candidate_repo(repo, "2.4.1")
+    manifest = _valid_manifest_for_source(source)
+    manifest_path = tmp_path / "manifest-241-premature.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    rc, cli_payload = _run_release_qualification_cli(
+        manifest_path=manifest_path,
+        repo=repo,
+        evaluations_dir=dest,
+        prior_stable_version="2.4.0",
+    )
+    assert rc == 1
+    assert cli_payload["ready_for_release"] is False
+    assert cli_payload["decision"] == "hold_evaluation_gate_failed"
+    assert expected_issue in cli_payload["evaluation_gate"]["issues"]
+
+    # 3. Full ledger tree audit also flags v2.4.0.json
+    tree_receipt = validate_evaluation_ledger_tree(dest)
+    assert tree_receipt["ready"] is False
+    assert expected_issue in tree_receipt["issues_by_file"]["v2.4.0.json"]

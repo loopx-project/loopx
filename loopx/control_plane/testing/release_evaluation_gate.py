@@ -42,6 +42,8 @@ class _RubricSpec:
     d_cap: float
     b_dual_stack_ci_cap: float | None
     c_regression_cap: float | None
+    superseded_by: str | None = None
+    superseded_from_series: str | None = None
 
 
 def parse_semver_tuple(version: str) -> tuple[int, int, int]:
@@ -190,6 +192,16 @@ def _parse_archived_rubric_snapshot(
     )
     if effective_from is not None:
         parse_semver_tuple(effective_from)
+    superseded_by = _as_optional_str(
+        snapshot.get("superseded_by"),
+        field=f"{prefix}.superseded_by",
+    )
+    superseded_from = _as_optional_str(
+        snapshot.get("superseded_from_series"),
+        field=f"{prefix}.superseded_from_series",
+    )
+    if superseded_from is not None:
+        parse_semver_tuple(superseded_from)
 
     weights_map = _as_mapping(
         snapshot.get("domain_weights"), field=f"{prefix}.domain_weights"
@@ -238,6 +250,8 @@ def _parse_archived_rubric_snapshot(
         d_cap=d_cap,
         b_dual_stack_ci_cap=b_dual_stack_ci_cap,
         c_regression_cap=c_regression_cap,
+        superseded_by=superseded_by,
+        superseded_from_series=superseded_from,
     )
 
 
@@ -326,6 +340,31 @@ def _validate_horizon(
                 prefix=f"horizon.archived_rubrics.{key_str}",
             )
 
+    known_rubrics: dict[str, _RubricSpec] = {
+        **archived_specs,
+        active_spec.rubric_version: active_spec,
+    }
+    for key_str, arch_spec in archived_specs.items():
+        if arch_spec.superseded_by is not None:
+            successor = known_rubrics.get(arch_spec.superseded_by)
+            if successor is None:
+                raise ValueError(
+                    f"horizon.archived_rubrics.{key_str}.superseded_by references "
+                    f"unknown rubric {arch_spec.superseded_by!r}"
+                )
+            if (
+                arch_spec.superseded_from_series is not None
+                and successor.effective_from_series is not None
+                and parse_semver_tuple(arch_spec.superseded_from_series)[:2]
+                != parse_semver_tuple(successor.effective_from_series)[:2]
+            ):
+                raise ValueError(
+                    f"horizon.archived_rubrics.{key_str}.superseded_from_series "
+                    f"({arch_spec.superseded_from_series!r}) must match "
+                    f"{successor.rubric_version}.effective_from_series "
+                    f"({successor.effective_from_series!r})"
+                )
+
     exit_gates_by_major: dict[int, list[str]] = {}
     for raw_gen in _as_sequence(horizon.get("generations"), field="horizon.generations"):
         gen = _as_mapping(raw_gen, field="horizon.generation")
@@ -341,6 +380,50 @@ def _validate_horizon(
     return active_spec, archived_specs, exit_gates_by_major
 
 
+def _rubric_start_series(spec: _RubricSpec) -> tuple[int, int]:
+    if spec.effective_from_series is None:
+        return (0, 0)
+    return parse_semver_tuple(spec.effective_from_series)[:2]
+
+
+def _resolve_authorized_rubric_for_version(
+    expected_version: str,
+    *,
+    active_spec: _RubricSpec,
+    archived_specs: Mapping[str, _RubricSpec],
+) -> _RubricSpec | None:
+    target_series = parse_semver_tuple(expected_version)[:2]
+    ordered_specs = sorted(
+        [active_spec, *archived_specs.values()],
+        key=lambda item: (_rubric_start_series(item), item.rubric_version),
+    )
+    earliest_spec = ordered_specs[0]
+    eligible: list[_RubricSpec] = []
+    for spec in ordered_specs:
+        start_series = _rubric_start_series(spec)
+        started = start_series <= target_series or (
+            spec is earliest_spec
+            and target_series < (2, 3)
+            and start_series <= (2, 3)
+        )
+        if not started:
+            continue
+        if (
+            spec.superseded_from_series is not None
+            and parse_semver_tuple(spec.superseded_from_series)[:2] <= target_series
+        ):
+            continue
+        if any(
+            other is not spec
+            and _rubric_start_series(other) <= target_series
+            and _rubric_start_series(other) > start_series
+            for other in ordered_specs
+        ):
+            continue
+        eligible.append(spec)
+    return eligible[-1] if eligible else None
+
+
 def _resolve_rubric_for_evaluation(
     evaluation: Mapping[str, object],
     *,
@@ -353,21 +436,51 @@ def _resolve_rubric_for_evaluation(
         evaluation.get("rubric_version", "rubric_v0"),
         field="evaluation.rubric_version",
     )
-    if (
-        active_spec.effective_from_series is not None
-        and parse_semver_tuple(expected_version)
-        >= parse_semver_tuple(active_spec.effective_from_series)
-        and eval_rubric != active_spec.rubric_version
-    ):
-        issues.append(
-            f"stale_rubric_version:{eval_rubric}:expected_{active_spec.rubric_version}"
-        )
-    if eval_rubric == active_spec.rubric_version:
-        return active_spec
-    if eval_rubric in archived_specs:
-        return archived_specs[eval_rubric]
-    issues.append(f"unknown_rubric_version:{eval_rubric}")
-    return None
+    known_specs: dict[str, _RubricSpec] = {
+        **archived_specs,
+        active_spec.rubric_version: active_spec,
+    }
+    declared_spec = known_specs.get(eval_rubric)
+    if declared_spec is None:
+        issues.append(f"unknown_rubric_version:{eval_rubric}")
+        return None
+
+    target_series = parse_semver_tuple(expected_version)[:2]
+    authorized_spec = _resolve_authorized_rubric_for_version(
+        expected_version,
+        active_spec=active_spec,
+        archived_specs=archived_specs,
+    )
+    if authorized_spec is None:
+        if (
+            declared_spec.effective_from_series is not None
+            and _rubric_start_series(declared_spec) > target_series
+        ):
+            issues.append(
+                f"premature_rubric_version:{eval_rubric}:"
+                f"effective_from_{declared_spec.effective_from_series}"
+            )
+        else:
+            issues.append(
+                f"no_authorized_rubric_for_series:{target_series[0]}.{target_series[1]}"
+            )
+        return None
+
+    if eval_rubric != authorized_spec.rubric_version:
+        if (
+            declared_spec.effective_from_series is not None
+            and _rubric_start_series(declared_spec) > target_series
+        ):
+            issues.append(
+                f"premature_rubric_version:{eval_rubric}:"
+                f"effective_from_{declared_spec.effective_from_series}:"
+                f"expected_{authorized_spec.rubric_version}"
+            )
+        else:
+            issues.append(
+                f"stale_rubric_version:{eval_rubric}:expected_{authorized_spec.rubric_version}"
+            )
+    return authorized_spec
 
 
 def _validate_domain_map(
@@ -634,10 +747,84 @@ def _validate_major_promotion_gate(
             issues.append(f"major_promotion_gate_missing_evidence:{required_id}")
 
 
-def validate_evaluation_document(
+def _collect_archive_rubric_parity(
+    evaluations_dir: Path,
+    *,
+    active_spec: _RubricSpec,
+    archived_specs: Mapping[str, _RubricSpec],
+) -> tuple[dict[str, list[str]], dict[str, _RubricSpec]]:
+    """Cross-check horizon.archived_rubrics against evaluations_dir/archive/rubrics/*.json."""
+    issues_by_file: dict[str, list[str]] = {}
+    disk_specs: dict[str, _RubricSpec] = {}
+    canonical_domains = {
+        bid: meta[0] for bid, meta in active_spec.battleline_meta.items()
+    }
+    rubrics_dir = evaluations_dir / "archive" / "rubrics"
+    for rubric_id, expected_spec in sorted(archived_specs.items()):
+        rel_key = f"archive/rubrics/{rubric_id}.json"
+        snap_path = rubrics_dir / f"{rubric_id}.json"
+        if not snap_path.is_file():
+            issues_by_file[rel_key] = [f"missing_archived_rubric_file:{rubric_id}"]
+            continue
+        try:
+            disk_payload = _load_json_object(snap_path, label=rel_key)
+            disk_spec = _parse_archived_rubric_snapshot(
+                disk_payload,
+                expected_rubric_version=rubric_id,
+                canonical_battleline_domains=canonical_domains,
+                canonical_domain_battlelines=active_spec.domain_battlelines,
+                prefix=rel_key,
+            )
+        except ValueError as exc:
+            issues_by_file[rel_key] = [f"invalid_archived_rubric_snapshot:{exc}"]
+            continue
+        disk_specs[rubric_id] = disk_spec
+        if disk_spec != expected_spec:
+            issues_by_file[rel_key] = [f"archived_rubric_parity_mismatch:{rubric_id}"]
+
+    if rubrics_dir.is_dir():
+        for extra_path in sorted(rubrics_dir.glob("*.json")):
+            stem = extra_path.stem
+            if stem not in archived_specs and stem != active_spec.rubric_version:
+                rel_key = f"archive/rubrics/{extra_path.name}"
+                issues_by_file[rel_key] = [f"unindexed_archived_rubric_file:{stem}"]
+
+    return issues_by_file, disk_specs
+
+
+def _load_validated_ledger_rubrics(
+    evaluations_dir: Path,
+) -> tuple[
+    dict[str, object],
+    _RubricSpec,
+    dict[str, _RubricSpec],
+    dict[int, list[str]],
+    dict[str, list[str]],
+    dict[str, _RubricSpec],
+]:
+    horizon = _load_json_object(evaluations_dir / "horizon.json", label="horizon")
+    active_spec, archived_specs, exit_gates_by_major = _validate_horizon(horizon)
+    parity_issues_by_file, disk_specs = _collect_archive_rubric_parity(
+        evaluations_dir,
+        active_spec=active_spec,
+        archived_specs=archived_specs,
+    )
+    return (
+        horizon,
+        active_spec,
+        archived_specs,
+        exit_gates_by_major,
+        parity_issues_by_file,
+        disk_specs,
+    )
+
+
+def _validate_evaluation_against_specs(
     evaluation: Mapping[str, object],
     *,
-    horizon: Mapping[str, object],
+    active_spec: _RubricSpec,
+    archived_specs: Mapping[str, _RubricSpec],
+    exit_gates_by_major: Mapping[int, Sequence[str]],
     expected_version: str,
     candidate_source: Mapping[str, object] | None = None,
     prior_evaluation: Mapping[str, object] | None = None,
@@ -645,8 +832,8 @@ def validate_evaluation_document(
     repo_root: Path | None = None,
     verify_git_tags: bool = False,
     enforce_clean_gate: bool = True,
+    disk_archived_specs: Mapping[str, _RubricSpec] | None = None,
 ) -> list[str]:
-    """Validate one release evaluation payload against horizon rules and return issues."""
     issues: list[str] = []
     if evaluation.get("schema_version") != RELEASE_EVALUATION_SCHEMA_VERSION:
         issues.append("invalid_evaluation_schema_version")
@@ -658,7 +845,6 @@ def validate_evaluation_document(
     if status not in _GENERATION_STATUSES:
         issues.append(f"invalid_generation_status:{status}")
 
-    active_spec, archived_specs, exit_gates_by_major = _validate_horizon(horizon)
     _validate_source_and_git(
         evaluation,
         expected_version=expected_version,
@@ -678,15 +864,14 @@ def validate_evaluation_document(
     if resolved_spec is None:
         return sorted(set(issues))
 
+    specs_to_check = [resolved_spec]
+    if disk_archived_specs is not None and resolved_spec.rubric_version in disk_archived_specs:
+        disk_spec = disk_archived_specs[resolved_spec.rubric_version]
+        if disk_spec != resolved_spec:
+            specs_to_check.append(disk_spec)
+
     a_scale = _as_mapping(evaluation.get("a_scale"), field="evaluation.a_scale")
     a_reported = _as_float(a_scale.get("score"), field="evaluation.a_scale.score")
-    a_domains = _validate_domain_map(
-        a_scale.get("domain_scores"),
-        weights=resolved_spec.weights,
-        reported_total=a_reported,
-        label="a_scale",
-        issues=issues,
-    )
 
     if prior_evaluation is not None:
         prior_a = _as_float(
@@ -705,16 +890,25 @@ def validate_evaluation_document(
         evaluation.get("battleline_breakdown_scope"),
         field="evaluation.battleline_breakdown_scope",
     )
-    if scope not in _BREAKDOWN_SCOPES:
+    scope_valid = scope in _BREAKDOWN_SCOPES
+    if not scope_valid:
         issues.append(f"invalid_breakdown_scope:{scope}")
-    else:
-        if enforce_clean_gate and scope != "full_41_battlelines":
-            issues.append("clean_gate_requires_full_41_battlelines")
-        if scope == "full_41_battlelines":
+    elif enforce_clean_gate and scope != "full_41_battlelines":
+        issues.append("clean_gate_requires_full_41_battlelines")
+
+    for spec in specs_to_check:
+        a_domains = _validate_domain_map(
+            a_scale.get("domain_scores"),
+            weights=spec.weights,
+            reported_total=a_reported,
+            label="a_scale",
+            issues=issues,
+        )
+        if scope_valid and scope == "full_41_battlelines":
             candidate_major = parse_semver_tuple(expected_version)[0]
             _validate_battlelines(
                 evaluation,
-                spec=resolved_spec,
+                spec=spec,
                 a_domains=a_domains,
                 candidate_major=candidate_major,
                 issues=issues,
@@ -731,6 +925,49 @@ def validate_evaluation_document(
         )
 
     return sorted(set(issues))
+
+
+def validate_evaluation_document(
+    evaluation: Mapping[str, object],
+    *,
+    horizon: Mapping[str, object],
+    expected_version: str,
+    candidate_source: Mapping[str, object] | None = None,
+    prior_evaluation: Mapping[str, object] | None = None,
+    prior_major_for_gate: int | None = None,
+    repo_root: Path | None = None,
+    verify_git_tags: bool = False,
+    enforce_clean_gate: bool = True,
+    evaluations_dir: Path | None = None,
+) -> list[str]:
+    """Validate one release evaluation payload against horizon rules and return issues."""
+    active_spec, archived_specs, exit_gates_by_major = _validate_horizon(horizon)
+    parity_issues: list[str] = []
+    disk_specs: dict[str, _RubricSpec] | None = None
+    if evaluations_dir is not None:
+        parity_by_file, disk_specs = _collect_archive_rubric_parity(
+            evaluations_dir,
+            active_spec=active_spec,
+            archived_specs=archived_specs,
+        )
+        parity_issues = [
+            item for file_issues in parity_by_file.values() for item in file_issues
+        ]
+    doc_issues = _validate_evaluation_against_specs(
+        evaluation,
+        active_spec=active_spec,
+        archived_specs=archived_specs,
+        exit_gates_by_major=exit_gates_by_major,
+        expected_version=expected_version,
+        candidate_source=candidate_source,
+        prior_evaluation=prior_evaluation,
+        prior_major_for_gate=prior_major_for_gate,
+        repo_root=repo_root,
+        verify_git_tags=verify_git_tags,
+        enforce_clean_gate=enforce_clean_gate,
+        disk_archived_specs=disk_specs,
+    )
+    return sorted(set([*parity_issues, *doc_issues]))
 
 
 def _resolve_evaluation_path(
@@ -777,8 +1014,17 @@ def validate_release_evaluation_gate(
         candidate_source.get("package_version"), field="candidate.package_version"
     )
     transition_kind = classify_semver_transition(candidate_version, prior_stable_version)
-    horizon = _load_json_object(evaluations_dir / "horizon.json", label="horizon")
-    _validate_horizon(horizon)
+    (
+        _horizon,
+        active_spec,
+        archived_specs,
+        exit_gates_by_major,
+        parity_issues_by_file,
+        disk_specs,
+    ) = _load_validated_ledger_rubrics(evaluations_dir)
+    parity_issues = [
+        item for file_issues in parity_issues_by_file.values() for item in file_issues
+    ]
 
     if evaluation_json is not None and transition_kind != "patch":
         resolved_path: Path | None = evaluation_json if evaluation_json.is_file() else None
@@ -805,7 +1051,7 @@ def validate_release_evaluation_gate(
             "evaluation_path": None,
             "a_scale_score": None,
             "b_scale_score": None,
-            "issues": [issue],
+            "issues": sorted(set([*parity_issues, issue])),
         }
 
     evaluation = _load_json_object(resolved_path, label="release evaluation")
@@ -817,23 +1063,45 @@ def validate_release_evaluation_gate(
         and transition_kind in {"major", "minor"}
     ):
         prior_ver = prior_stable_version.strip()
-        prior_path, _ = _resolve_evaluation_path(
+        prior_path, prior_inherited = _resolve_evaluation_path(
             evaluations_dir, version=prior_ver, transition_kind="same"
         )
         if prior_path is None:
-            prior_path, _ = _resolve_evaluation_path(
+            prior_path, prior_inherited = _resolve_evaluation_path(
                 evaluations_dir, version=prior_ver, transition_kind="patch"
             )
         if prior_path is not None:
             prior_eval = _load_json_object(prior_path, label="prior stable evaluation")
+            prior_expected_ver = (
+                prior_inherited.removeprefix("v")
+                if prior_inherited is not None
+                else prior_ver
+            )
+            prior_doc_issues = _validate_evaluation_against_specs(
+                prior_eval,
+                active_spec=active_spec,
+                archived_specs=archived_specs,
+                exit_gates_by_major=exit_gates_by_major,
+                expected_version=prior_expected_ver,
+                candidate_source=None,
+                prior_evaluation=None,
+                prior_major_for_gate=None,
+                repo_root=None,
+                verify_git_tags=False,
+                enforce_clean_gate=parse_semver_tuple(prior_expected_ver) >= (2, 3, 0),
+                disk_archived_specs=disk_specs,
+            )
+            extra_issues.extend(f"prior_evaluation:{item}" for item in prior_doc_issues)
         else:
             extra_issues.append(f"missing_prior_stable_evaluation:v{prior_ver}")
 
     if transition_kind == "patch":
         parent_version = str(inherited_tag or "").removeprefix("v")
-        issues = validate_evaluation_document(
+        issues = _validate_evaluation_against_specs(
             evaluation,
-            horizon=horizon,
+            active_spec=active_spec,
+            archived_specs=archived_specs,
+            exit_gates_by_major=exit_gates_by_major,
             expected_version=parent_version,
             candidate_source=None,
             prior_evaluation=None,
@@ -841,6 +1109,7 @@ def validate_release_evaluation_gate(
             repo_root=repo_root,
             verify_git_tags=verify_git_tags,
             enforce_clean_gate=parse_semver_tuple(parent_version) >= (2, 3, 0),
+            disk_archived_specs=disk_specs,
         )
     else:
         candidate_major = parse_semver_tuple(candidate_version)[0]
@@ -853,9 +1122,11 @@ def validate_release_evaluation_gate(
                 prior_major = None
         else:
             prior_major = None
-        issues = validate_evaluation_document(
+        issues = _validate_evaluation_against_specs(
             evaluation,
-            horizon=horizon,
+            active_spec=active_spec,
+            archived_specs=archived_specs,
+            exit_gates_by_major=exit_gates_by_major,
             expected_version=candidate_version,
             candidate_source=candidate_source,
             prior_evaluation=prior_eval,
@@ -863,8 +1134,9 @@ def validate_release_evaluation_gate(
             repo_root=repo_root,
             verify_git_tags=verify_git_tags,
             enforce_clean_gate=True,
+            disk_archived_specs=disk_specs,
         )
-    issues = sorted(set([*issues, *extra_issues]))
+    issues = sorted(set([*parity_issues, *issues, *extra_issues]))
 
     a_scale = evaluation.get("a_scale")
     b_scale = evaluation.get("b_scale")
@@ -931,41 +1203,6 @@ def _validate_horizon_target_generations(
     return sorted(set(issues))
 
 
-def _validate_archive_rubric_parity(
-    evaluations_dir: Path,
-    *,
-    active_spec: _RubricSpec,
-    archived_specs: Mapping[str, _RubricSpec],
-    all_issues: dict[str, list[str]],
-) -> None:
-    if not archived_specs:
-        return
-    canonical_domains = {
-        bid: meta[0] for bid, meta in active_spec.battleline_meta.items()
-    }
-    rubrics_dir = evaluations_dir / "archive" / "rubrics"
-    for rubric_id, expected_spec in sorted(archived_specs.items()):
-        rel_key = f"archive/rubrics/{rubric_id}.json"
-        snap_path = rubrics_dir / f"{rubric_id}.json"
-        if not snap_path.is_file():
-            all_issues[rel_key] = [f"missing_archived_rubric_file:{rubric_id}"]
-            continue
-        try:
-            disk_payload = _load_json_object(snap_path, label=rel_key)
-            disk_spec = _parse_archived_rubric_snapshot(
-                disk_payload,
-                expected_rubric_version=rubric_id,
-                canonical_battleline_domains=canonical_domains,
-                canonical_domain_battlelines=active_spec.domain_battlelines,
-                prefix=rel_key,
-            )
-        except ValueError as exc:
-            all_issues[rel_key] = [f"invalid_archived_rubric_snapshot:{exc}"]
-            continue
-        if disk_spec != expected_spec:
-            all_issues[rel_key] = [f"archived_rubric_parity_mismatch:{rubric_id}"]
-
-
 def validate_evaluation_ledger_tree(
     evaluations_dir: Path,
     *,
@@ -973,8 +1210,14 @@ def validate_evaluation_ledger_tree(
     verify_git_tags: bool = False,
 ) -> dict[str, object]:
     """Validate horizon.json, archived rubrics, all history/*.json, and current.json."""
-    horizon = _load_json_object(evaluations_dir / "horizon.json", label="horizon")
-    active_spec, archived_specs, _exit_gates = _validate_horizon(horizon)
+    (
+        horizon,
+        active_spec,
+        archived_specs,
+        exit_gates_by_major,
+        parity_issues_by_file,
+        disk_specs,
+    ) = _load_validated_ledger_rubrics(evaluations_dir)
     history_dir = evaluations_dir / "history"
     history_files = sorted(
         history_dir.glob("v*.json"),
@@ -989,21 +1232,18 @@ def validate_evaluation_ledger_tree(
     )
     if horizon_target_issues:
         all_issues["horizon.json"] = horizon_target_issues
-    _validate_archive_rubric_parity(
-        evaluations_dir,
-        active_spec=active_spec,
-        archived_specs=archived_specs,
-        all_issues=all_issues,
-    )
+    all_issues.update(parity_issues_by_file)
 
     prior_eval: Mapping[str, object] | None = None
     for path in history_files:
         version = path.stem.removeprefix("v")
         payload = _load_json_object(path, label=path.name)
         parsed = parse_semver_tuple(version)
-        issues = validate_evaluation_document(
+        issues = _validate_evaluation_against_specs(
             payload,
-            horizon=horizon,
+            active_spec=active_spec,
+            archived_specs=archived_specs,
+            exit_gates_by_major=exit_gates_by_major,
             expected_version=version,
             candidate_source=None,
             prior_evaluation=prior_eval,
@@ -1011,6 +1251,7 @@ def validate_evaluation_ledger_tree(
             repo_root=repo_root,
             verify_git_tags=verify_git_tags,
             enforce_clean_gate=parsed >= (2, 3, 0),
+            disk_archived_specs=disk_specs,
         )
         if issues:
             all_issues[path.name] = issues
@@ -1023,9 +1264,11 @@ def validate_evaluation_ledger_tree(
         current_ver = _as_str(
             source.get("package_version"), field="current.source.package_version"
         )
-        current_issues = validate_evaluation_document(
+        current_issues = _validate_evaluation_against_specs(
             current_payload,
-            horizon=horizon,
+            active_spec=active_spec,
+            archived_specs=archived_specs,
+            exit_gates_by_major=exit_gates_by_major,
             expected_version=current_ver,
             candidate_source=None,
             prior_evaluation=None,
@@ -1033,6 +1276,7 @@ def validate_evaluation_ledger_tree(
             repo_root=repo_root,
             verify_git_tags=False,
             enforce_clean_gate=parse_semver_tuple(current_ver) >= (2, 3, 0),
+            disk_archived_specs=disk_specs,
         )
         if current_issues:
             all_issues["current.json"] = current_issues

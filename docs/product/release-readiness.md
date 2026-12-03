@@ -1734,23 +1734,31 @@ Evaluation Ledger under
 
 When running `loopx canary release-qualification` with `--evaluations-dir
 docs/product/releases/evaluations --prior-stable-version <prior>` (plus optional
-`--evaluation-json` and `--verify-git-tags`), SemVer transitions follow a
-two-tier deterministic policy:
+`--evaluation-json` and `--verify-git-tags`), the gate first verifies parity
+between `horizon.json` and `archive/rubrics/*.json`, resolves the single
+authorized rubric for the evaluated `major.minor` series (`rubric_v0` for
+`<= v2.4.x`, `rubric_v1` from `v2.5.0` onward — rejecting both stale rubrics on
+`>= v2.5.0` and premature `rubric_v1` declarations on `< v2.5.0`), and applies a
+three-tier SemVer policy:
 
 1. **Major `(a)` promotion (`a' > a`)**: requires a `release_gate_qualified`
-   `full_41_battlelines` artifact matching candidate `git_commit` / `git_tree`,
-   all arithmetic closures and `C/D` caps, plus `major_promotion_gate` marking
-   every `horizon.json` exit gate for the prior major as `met: true` with real
-   `evidence_ref`s and `breaking_migration_contract.verified: true`.
+   `full_41_battlelines` artifact matching candidate `git_commit` / `git_tree`
+   and the series-authorized rubric, all arithmetic closures and `B/C/D` caps,
+   plus `major_promotion_gate` marking every `horizon.json` exit gate for the
+   prior major as `met: true` with real `evidence_ref`s and
+   `breaking_migration_contract.verified: true`.
 2. **Minor `(b)` feature release (`a' == a`, `b' > b`)**: requires an exact
    `release_gate_qualified` evaluation matching candidate source and `v{version}`
-   metadata, closed `a`-Scale (`41` lines, `delta_from_prior` vs prior stable)
-   and `b`-Scale (`generation_major == a`), enforced `C <= 15` / `D <= 12` caps,
-   and non-contradictory `7.2` benchmark uplift claims
+   metadata under the series-authorized rubric, closed `a`-Scale (`41` lines,
+   `delta_from_prior` vs prior stable) and `b`-Scale (`generation_major == a`),
+   enforced `B/C/D` anti-bloat caps (`B <= 16`, `C <= 15` / `12`, `D <= 12` on
+   `rubric_v1`), and non-contradictory `7.2` benchmark uplift claims
    (`claims_net_benchmark_uplift`).
 3. **Patch `(c)` maintenance release (`a' == a`, `b' == b`, `c' > c`)**:
    inherits and re-validates the parent `a.b.0` evaluation (`v0.1.3` for `0.1.x`)
-   cleanly so ordinary hotfixes and patch PRs carry zero evaluation tax.
+   against that parent series' authorized rubric and verified
+   `archive/rubrics/*.json` snapshot so ordinary hotfixes and patch PRs carry
+   zero evaluation tax without bypassing frozen rubric parity.
 
 ## Related Docs
 
