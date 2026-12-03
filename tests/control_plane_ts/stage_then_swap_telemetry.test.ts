@@ -841,3 +841,211 @@ test('semantic-unit anchor & FoldToReceipt contract preserves parent KV prefix a
   assert.equal(sRotated.context_epoch, 'epoch-2');
   assert.equal(sRotated.semantic_unit_anchors, undefined);
 });
+
+test('buildSemanticUnitFoldSwap verifier_gate closes ordinary completion_receipt S1 counterexample and accepts external Domain Operator receipts', () => {
+  const prefixDigest = 'a'.repeat(64);
+  const candidateSha = 'sha256:' + 'c'.repeat(64);
+  const acceptanceDigest = 'd'.repeat(64);
+  const anchor = recordSemanticUnitAnchor({
+    goal_id: 'goal_vt_1',
+    todo_id: 'todo_vt_1',
+    turn_instance_id: 'turn_vt_1',
+    anchor_step_index: 2,
+    anchor_surface_seq: 6,
+    prefix_digest: prefixDigest,
+    context_epoch: 'epoch-vt-1',
+  });
+  const baseReceipt = {
+    todo_id: 'todo_vt_1',
+    completion_receipt_id: 'cqr_vt_1',
+    exit_code: 0,
+    sha256: 'b'.repeat(64),
+    failure_facts: [],
+    open_obligations: [],
+    source_ref: {path: 'runtime/turn-vt-1.json', sha256: 'e'.repeat(64)},
+  };
+  const validTokenizer = {name: 'tiktoken', encoding: 'o200k_base'};
+  const scopeIdentity = {
+    goal_id: 'goal_vt_1',
+    todo_id: 'todo_vt_1',
+    parent_epoch_ref: 'epoch-vt-1',
+    child_scope_ref: 'scope:vt:1',
+    candidate_sha: candidateSha,
+    acceptance_digest: acceptanceDigest,
+    verifier_version: 'byoc-operator:0.1.0',
+  };
+  const evidenceRefs = {
+    receipt_ref: 'verifier:vt:receipt:1',
+    oracle_evidence_ref: 'verifier:vt:oracle:1',
+    source_ref: 'capture:vt:raw:1',
+    summary_ref: 'capture:vt:summary:1',
+    counterexample_ref: 'verifier:vt:counterexample:1',
+  };
+  const commonSwapInput = {
+    enabled: true,
+    goal_id: 'goal_vt_1',
+    anchor,
+    todo_id: 'todo_vt_1',
+    turn_instance_id: 'turn_vt_1',
+    context_epoch: 'epoch-vt-1',
+    prefix_digest: prefixDigest,
+    now_step_index: 10,
+    now_surface_seq: 20,
+    completion_receipt: baseReceipt,
+    baseline_tokens: 2000,
+    replacement_tokens: 180,
+    tokenizer: validTokenizer,
+  };
+
+  // 1. S1 counterexample: ordinary exit_code=0 completion_receipt WITHOUT VerifierScopeReceipt fails closed to KeepRaw.
+  const missingVerifier = buildSemanticUnitFoldSwap({
+    ...commonSwapInput,
+    verifier_gate: {enabled: true},
+  });
+  assert.equal(missingVerifier.operator, 'KeepRaw');
+  assert.equal(missingVerifier.status, 'fallback_keep_raw');
+  assert.equal(missingVerifier.fallback_reason, 'missing_verifier_receipt');
+  assert.equal((missingVerifier.verifier_gate as Record<string, unknown>).action, 'KeepRaw');
+
+  // 2. External Domain Operator passed verdict bound to VerifiedScopeIdentity commits FoldToReceipt with zero DomainState leak.
+  const passedByoc = buildSemanticUnitFoldSwap({
+    ...commonSwapInput,
+    verifier_gate: {
+      enabled: true,
+      identity: scopeIdentity,
+      overlap: 'low',
+      open_obligations: false,
+      evidence_refs: evidenceRefs,
+      external_provider_result: {
+        schema_version: 'byoc_domain_operator_example_v0',
+        ok: true,
+        accepted: true,
+        candidate_sha: candidateSha,
+        checks: {shape: 'passed', store_binding: 'passed', allocation: 'passed'},
+        domain_state: {order: 'private-order-77', store_identity: 'postgresql:' + '1'.repeat(32)},
+      },
+    },
+  });
+  assert.equal(passedByoc.operator, 'FoldToReceipt');
+  assert.equal(passedByoc.status, 'committed');
+  assert.equal((passedByoc.verifier_gate as Record<string, unknown>).action, 'FoldToReceipt');
+  assert.equal((passedByoc.verifier_gate as Record<string, unknown>).receipt_ref, evidenceRefs.receipt_ref);
+  assert.match(String(passedByoc.replacement_text), /verifier_receipt_ref: verifier:vt:receipt:1/);
+  assert.equal(JSON.stringify(passedByoc).includes('private-order-77'), false);
+  assert.equal(JSON.stringify(passedByoc).includes('domain_state'), false);
+
+  // 3. Even with a passed external verdict, non-empty completion_receipt.open_obligations forces KeepRaw.
+  const openObligationsFold = buildSemanticUnitFoldSwap({
+    ...commonSwapInput,
+    completion_receipt: {...baseReceipt, open_obligations: ['verify downstream invariant']},
+    verifier_gate: {
+      enabled: true,
+      identity: scopeIdentity,
+      overlap: 'low',
+      open_obligations: false,
+      evidence_refs: evidenceRefs,
+      external_provider_result: {
+        ok: true,
+        accepted: true,
+        candidate_sha: candidateSha,
+        checks: {shape: 'passed', store_binding: 'passed', allocation: 'passed'},
+      },
+    },
+  });
+  assert.equal(openObligationsFold.operator, 'KeepRaw');
+  assert.equal(openObligationsFold.fallback_reason, 'verifier_open_obligations');
+
+  // 4. External Domain Operator failed allocation rolls back to KeepRaw and retains counterexample_ref.
+  const failedByoc = buildSemanticUnitFoldSwap({
+    ...commonSwapInput,
+    verifier_gate: {
+      enabled: true,
+      identity: scopeIdentity,
+      overlap: 'low',
+      open_obligations: false,
+      evidence_refs: evidenceRefs,
+      external_provider_result: {
+        ok: true,
+        accepted: false,
+        candidate_sha: candidateSha,
+        checks: {shape: 'passed', store_binding: 'passed', allocation: 'failed'},
+      },
+    },
+  });
+  assert.equal(failedByoc.operator, 'KeepRaw');
+  assert.equal(failedByoc.fallback_reason, 'verifier_verdict_failed');
+  assert.equal((failedByoc.verifier_gate as Record<string, unknown>).counterexample_ref, evidenceRefs.counterexample_ref);
+  assert.deepEqual((failedByoc.verifier_gate as Record<string, unknown>).falsification_refs, ['check:allocation']);
+
+  // 5. Cross-epoch identity mismatch fails closed to KeepRaw.
+  const epochMismatch = buildSemanticUnitFoldSwap({
+    ...commonSwapInput,
+    verifier_gate: {
+      enabled: true,
+      identity: {...scopeIdentity, parent_epoch_ref: 'epoch-stale'},
+      overlap: 'low',
+      open_obligations: false,
+      evidence_refs: evidenceRefs,
+      external_provider_result: {
+        ok: true,
+        accepted: true,
+        candidate_sha: candidateSha,
+        checks: {shape: 'passed'},
+      },
+    },
+  });
+  assert.equal(epochMismatch.operator, 'KeepRaw');
+  assert.equal(epochMismatch.fallback_reason, 'verifier_epoch_mismatch');
+
+  // 6. Top-level open_obligations must not be shadowed by empty completion_receipt.open_obligations: [].
+  const shadowedObligations = buildSemanticUnitFoldSwap({
+    ...commonSwapInput,
+    completion_receipt: {...baseReceipt, open_obligations: []},
+    open_obligations: ['pending downstream verification'],
+    verifier_gate: {
+      enabled: true,
+      identity: scopeIdentity,
+      overlap: 'low',
+      open_obligations: false,
+      evidence_refs: evidenceRefs,
+      external_provider_result: {
+        ok: true,
+        accepted: true,
+        candidate_sha: candidateSha,
+        checks: {shape: 'passed'},
+      },
+    },
+  });
+  assert.equal(shadowedObligations.operator, 'KeepRaw');
+  assert.equal(shadowedObligations.fallback_reason, 'verifier_open_obligations');
+  assert.deepEqual(shadowedObligations.preserved_open_obligations, ['pending downstream verification']);
+
+  // 7. Explicit external_provider_result: null must fall through to direct gate.receipt + evidence_records.
+  const directWithNullExternal = buildSemanticUnitFoldSwap({
+    ...commonSwapInput,
+    verifier_gate: {
+      enabled: true,
+      external_provider_result: null,
+      identity: scopeIdentity,
+      receipt_ref: evidenceRefs.receipt_ref,
+      overlap: 'low',
+      open_obligations: false,
+      receipt: {
+        identity: scopeIdentity,
+        oracle_evidence_ref: evidenceRefs.oracle_evidence_ref,
+        source_ref: evidenceRefs.source_ref,
+        falsification_refs: [],
+        verdict: 'passed',
+        summary_ref: evidenceRefs.summary_ref,
+      },
+      evidence_records: [
+        {ref: evidenceRefs.oracle_evidence_ref, role: 'oracle_evidence', identity: scopeIdentity},
+        {ref: evidenceRefs.source_ref, role: 'source', identity: scopeIdentity},
+        {ref: evidenceRefs.summary_ref, role: 'summary', identity: scopeIdentity},
+      ],
+    },
+  });
+  assert.equal(directWithNullExternal.operator, 'FoldToReceipt');
+  assert.equal(directWithNullExternal.status, 'committed');
+  assert.equal((directWithNullExternal.verifier_gate as Record<string, unknown>).receipt_ref, evidenceRefs.receipt_ref);
+});

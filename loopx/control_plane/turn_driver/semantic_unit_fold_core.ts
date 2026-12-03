@@ -297,6 +297,8 @@ export function formatSemanticUnitReceiptText(params: {
   readonly sourceRefSha256: string;
   readonly failureFacts: readonly string[];
   readonly openObligations: readonly string[];
+  readonly verifierReceiptRef?: string | null | undefined;
+  readonly verifierSummaryRef?: string | null | undefined;
   readonly obsOutput?: string | null | undefined;
 }): string {
   const lines = [
@@ -313,6 +315,16 @@ export function formatSemanticUnitReceiptText(params: {
     `failure_facts: ${JSON.stringify(params.failureFacts)}`,
     `open_obligations: ${JSON.stringify(params.openObligations)}`,
   ];
+  if (
+    params.verifierReceiptRef !== undefined
+    && params.verifierReceiptRef !== null
+    && params.verifierReceiptRef.length > 0
+  ) {
+    lines.push(
+      `verifier_receipt_ref: ${params.verifierReceiptRef}`,
+      `verifier_summary_ref: ${params.verifierSummaryRef ?? ""}`,
+    );
+  }
   if (params.obsOutput !== undefined && params.obsOutput !== null && params.obsOutput.length > 0) {
     lines.push("--- obs_next_cmd ---", params.obsOutput);
   }

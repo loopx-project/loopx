@@ -32,7 +32,10 @@ from .epoch_prefetch import (
     _safe_rendered_prompt,
 )
 from .quiet_turn_store import init_turn_prefetch_sqlite_db
-from .semantic_unit_hook import _evaluate_semantic_unit_fold
+from .semantic_unit_hook import (
+    _evaluate_semantic_unit_fold,
+    replayed_fold_satisfies_verifier_gate,
+)
 
 
 SEMANTIC_UNIT_STORE_SCHEMA = "loopx_semantic_unit_settlement_store_v0"
@@ -605,8 +608,12 @@ def commit_turn_semantic_unit_fold_after_settlement(
         if store_conflict:
             return None
         folds_map = _as_dict(state.get("folds"))
-        if isinstance(folds_map.get(replay_key), Mapping):
-            return {**_as_dict(folds_map[replay_key]), "replayed": True, "executed": False}
+        cached_fold = folds_map.get(replay_key)
+        if (
+            isinstance(cached_fold, Mapping)
+            and replayed_fold_satisfies_verifier_gate(cached_fold, fold_cfg)
+        ):
+            return {**_as_dict(cached_fold), "replayed": True, "executed": False}
 
         explicit_source = fold_cfg.get("source_ref")
         source_ref = (

@@ -157,6 +157,7 @@ function buildKeepRawProjectionPayload(params: {
   readonly openObligations: string[];
   readonly reason: string;
   readonly historyErasureMode?: string | undefined;
+  readonly verifierGate?: JsonObject | null | undefined;
 }): JsonObject {
   const receiptMu = asJsonRecord(params.latestFold.receipt_mu);
   const preservedFailures = params.failureFacts.length > 0
@@ -165,6 +166,10 @@ function buildKeepRawProjectionPayload(params: {
   const preservedObligations = params.openObligations.length > 0
     ? params.openObligations
     : cleanStringArray(receiptMu.open_obligations);
+  const verifierGateOutcome =
+    params.verifierGate !== undefined
+      ? params.verifierGate
+      : jsonObject(params.latestFold.verifier_gate);
   return {
     schema_version:
       typeof params.latestFold.schema_version === "string" && params.latestFold.schema_version
@@ -186,6 +191,7 @@ function buildKeepRawProjectionPayload(params: {
     ...(params.historyErasureMode !== undefined
       ? {history_erasure_mode: params.historyErasureMode}
       : {}),
+    ...(verifierGateOutcome !== null ? {verifier_gate: verifierGateOutcome} : {}),
     error_observation: `Todo semantic-unit fold kept raw context (${params.reason}).`,
   };
 }
@@ -305,6 +311,7 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
         : foldMarker)
     : null;
 
+  const committedVerifierGate = jsonObject(latestFold.verifier_gate);
   const projectedFold: JsonObject = {
     schema_version: latestFold.schema_version ?? SEMANTIC_UNIT_FOLD_SWAP_SCHEMA_VERSION,
     operator: "FoldToReceipt",
@@ -325,6 +332,7 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
     receipt_sha256: latestFold.receipt_sha256 ?? null,
     replayed: true,
     history_erasure_mode: erasureSafety.executionMode,
+    ...(committedVerifierGate !== null ? {verifier_gate: committedVerifierGate} : {}),
   };
 
   const encodingName = optionalNonEmptyString(foldCfg.tokenizer_encoding, "tokenizer_encoding") ?? DEFAULT_TOKENIZER_ENCODING;
@@ -549,6 +557,7 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
 
   const foldEvalReq: JsonObject = {
     ...sanitizedFoldCfg,
+    goal_id: goalId,
     todo_id: todoId,
     turn_instance_id: turnInstanceId,
     prefix_digest: prefixDigest,

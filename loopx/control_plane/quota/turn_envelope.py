@@ -816,6 +816,8 @@ def build_semantic_unit_fold_swap(
     session_action: str | None = None,
     forced_session_mode: str | None = None,
     surface_op: str | None = None,
+    goal_id: str | None = None,
+    verifier_gate: Mapping[str, Any] | bool | None = None,
 ) -> dict[str, Any]:
     """Evaluate a receipt-gated Todo-unit suffix fold swap or fail closed to KeepRaw via TS."""
     payload: dict[str, Any] = {
@@ -858,6 +860,10 @@ def build_semantic_unit_fold_swap(
         payload["forced_session_mode"] = forced_session_mode
     if surface_op is not None:
         payload["surface_op"] = surface_op
+    if goal_id is not None:
+        payload["goal_id"] = goal_id
+    if verifier_gate is not None:
+        payload["verifier_gate"] = dict(verifier_gate) if isinstance(verifier_gate, Mapping) else verifier_gate
     return _turn_envelope_result("semantic_unit_fold_swap", **payload)
 
 
@@ -976,3 +982,40 @@ def adjudicate_context_strategy_adoption(
     if next_context_epoch is not None:
         payload["next_context_epoch"] = next_context_epoch
     return _turn_envelope_result("context_strategy_adjudicate", **payload)
+
+
+def normalize_external_verifier_scope_receipt(
+    *,
+    identity: Mapping[str, Any],
+    provider_result: Mapping[str, Any],
+    evidence_refs: Mapping[str, Any],
+    falsification_refs: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Normalize an external Domain Operator verdict into a VerifiedScopeIdentity-bound receipt via TS."""
+    return _turn_envelope_result(
+        "verifier_scope_receipt_normalize",
+        identity=dict(identity),
+        provider_result=dict(provider_result),
+        evidence_refs=dict(evidence_refs),
+        falsification_refs=list(falsification_refs),
+    )
+
+
+def evaluate_semantic_unit_verifier_gate(
+    *,
+    verifier_gate: Mapping[str, Any] | bool | None,
+    todo_id: str,
+    context_epoch: str,
+    goal_id: str | None = None,
+    has_open_obligations: bool = False,
+) -> dict[str, Any]:
+    """Evaluate the Verifier Tree close gate via the single TS control-plane owner."""
+    payload: dict[str, Any] = {
+        "verifier_gate": dict(verifier_gate) if isinstance(verifier_gate, Mapping) else verifier_gate,
+        "todo_id": todo_id,
+        "context_epoch": context_epoch,
+        "has_open_obligations": bool(has_open_obligations),
+    }
+    if goal_id is not None:
+        payload["goal_id"] = goal_id
+    return _turn_envelope_result("verifier_fold_gate_evaluate", **payload)

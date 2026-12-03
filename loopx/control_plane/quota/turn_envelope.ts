@@ -21,6 +21,10 @@ import {
   semanticUnitPrefixDigestOp,
   semanticUnitWireStripOp,
 } from "../turn_driver/semantic_unit_fold_settlement.ts";
+import {
+  evaluateSemanticUnitVerifierGate,
+  normalizeExternalVerifierScopeReceipt,
+} from "../turn_driver/verifier_hook_contract.ts";
 import { EffectiveAction, type QuotaEffectiveActionValue } from "./effective_action.generated.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {
@@ -1986,6 +1990,21 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
   if (operation === "semantic_unit_fold_partition_exploratory") return semanticUnitPartitionExploratoryOp(request);
   if (operation === "semantic_unit_fold_wire_strip") return semanticUnitWireStripOp(request);
   if (operation === "semantic_unit_fold_covered_digests") return semanticUnitCoveredDigestsOp(request);
+  if (operation === "verifier_scope_receipt_normalize") return normalizeExternalVerifierScopeReceipt(request);
+  if (operation === "verifier_fold_gate_evaluate") {
+    const evalResult = evaluateSemanticUnitVerifierGate(request.verifier_gate, {
+      todo_id: typeof request.todo_id === "string" ? request.todo_id : "",
+      context_epoch: typeof request.context_epoch === "string" ? request.context_epoch : "",
+      goal_id: typeof request.goal_id === "string" ? request.goal_id : null,
+      has_open_obligations: request.has_open_obligations === true,
+    });
+    return {
+      enabled: evalResult.enabled,
+      passed: evalResult.passed,
+      fallback_reason: evalResult.fallback_reason,
+      outcome: evalResult.outcome,
+    };
+  }
   if (operation === "quiet_turn_evaluate") return evaluateQuietTurn(request);
   if (operation === "quiet_turn_state_digest") return computeQuietTurnStateDigest(request);
   if (operation === "context_strategy_parse_proposal") return parseContextStrategyProposal(request);
