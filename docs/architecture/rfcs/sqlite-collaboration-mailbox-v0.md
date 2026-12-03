@@ -58,6 +58,8 @@ The watchdog resolves its registry and runtime through the same rules as the CLI
 
 A failed or unreadable scheduler observation leaves new mail pending and creates no wake reservation. A later tick can retry admission against the same Inbox. The `source_session_v1` registry supports lifecycle readback. Its generic governed scheduler continues to refuse execution for that profile.
 
+The watchdog saves opaque, scoped signal keys with the original wake attempt and promotes them only on confirmed delivery. An Inbox observation covered by the retained wake receipts adds no new Inbox wake, even when some previously visible results are temporarily absent. Newly observed mail can still wake the Agent while another result is unavailable. A confirmed empty Inbox clears the matching deduplication keys, and older receipts without keys use the existing page digest. The existing eight-delivery history bounds this suppression window.
+
 | Injection | Required observation after restart |
 |---|---|
 | Exit before publication commits, or lose the response after commit | The former leaves no visible request. Retrying the latter with the same operation returns one ID and one recipient entry. |

@@ -828,6 +828,57 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
     assert len(set(attempted_prompts)) == len(attempted_prompts)
 
 
+def test_watchdog_wakes_for_new_signals_without_repeating_confirmed_mail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    registry = tmp_path / "registry.json"
+    conversation = "fixture-thread"
+    registry.write_text(json.dumps({"goals": [{
+        "id": "delivery", "repo": str(tmp_path), "status": "active",
+        "coordination": {"registered_agents": ["reviewer"], "thread_agent_bindings": [
+            {"agent_id": "reviewer", "host_surface": "agy", "thread_id": conversation},
+        ]},
+    }]}), encoding="utf-8")
+    args = Namespace(cli_bin="loopx", registry=str(registry), runtime_root=str(tmp_path / "runtime"),
+                     goal_id="delivery", agent_id="reviewer", conversation_id=conversation,
+                     state_dir=str(tmp_path / "watchdog"))
+    pending: tuple[str, ...] = ("request-a", "result-b")
+    clock = [time.time()]
+    last_turn = clock[0] - 120
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(host_runtime, "_discover_endpoint", lambda: ("http://127.0.0.1:4100", "synthetic", 9001))
+    monkeypatch.setattr(host_runtime, "_process_start_epoch", lambda _pid: last_turn - 600)
+    monkeypatch.setattr(host_runtime, "_probe_cascade_summary", lambda *_: ("CASCADE_RUN_STATUS_IDLE", last_turn))
+    monkeypatch.setattr(host_runtime, "_admitted", lambda _args: True)
+    monkeypatch.setattr(host_runtime, "_probe_pending_inbox_attention", lambda *_: SimpleNamespace(
+        status="pending" if pending else "empty",
+        digest=":".join(pending) if pending else None,
+        signal_keys=pending,
+    ))
+    wakes: list[str] = []
+    monkeypatch.setattr(host_runtime, "_send_wake_message", lambda _u, _t, cid, _prompt: wakes.append(cid))
+
+    assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
+    clock[0] += host_runtime.MIN_INBOX_WAKE_COOLDOWN_SECONDS + 1
+    pending = ("request-a",)
+    assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+
+    pending = ("request-a", "new-request")
+    assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
+    clock[0] += host_runtime.MIN_INBOX_WAKE_COOLDOWN_SECONDS + 1
+    pending = ("request-a", "result-b", "new-request")
+    assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+    assert wakes == [conversation, conversation]
+
+    pending = ()
+    assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+    pending = ("result-b",)
+    assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
+    assert wakes == [conversation, conversation, conversation]
+
+
 @pytest.mark.parametrize("revocation", ["unbound", "reassigned", "agent_removed", "after_admission", "goal_stopped"])
 def test_watchdog_requires_current_authorized_route_for_restart_wake(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, revocation: str,
@@ -1050,7 +1101,9 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
         conversation_id="agy-worker-conv",
         state_dir=str(tmp_path / "watchdog-state"),
     )
-    assert host_runtime._probe_pending_inbox_attention(args, host_runtime._watchdog_route(args)).digest == digest_before
+    observed_inbox = host_runtime._probe_pending_inbox_attention(args, host_runtime._watchdog_route(args))
+    assert observed_inbox.digest == digest_before
+    assert observed_inbox.signal_keys
     accepted_prompts: list[str] = []
     visible_steps: list[dict[str, Any]] = []
     last_turn = time.time() - 120
@@ -1147,6 +1200,7 @@ print(json.dumps(host_runtime.heartbeat_tick(Namespace(**packet['args']))))
             assert state["last_woken_inbox_digest"] == digest_before
             assert len(state["confirmed_deliveries"]) == 1
             assert state["confirmed_deliveries"][0]["agent_id"] == AGENT_ID
+            assert state["confirmed_deliveries"][0]["inbox_signal_keys"] == list(observed_inbox.signal_keys)
         finally:
             server.shutdown()
             runner.join(timeout=5)

@@ -522,6 +522,12 @@ def _is_confirmed_unsent_error(exc: BaseException) -> bool:
     return False
 
 
+def _wake_signal_keys(value: object) -> tuple[str, ...]:
+    if not isinstance(value, (tuple, list)):
+        return ()
+    return tuple(key for key in value if isinstance(key, str))
+
+
 def _append_confirmed_delivery(
     state: dict[str, Any],
     *,
@@ -531,8 +537,9 @@ def _append_confirmed_delivery(
     sent_at_epoch: float,
     delivered_at: str,
     prompt_sha256: str,
+    signal_keys: tuple[str, ...] = (),
 ) -> None:
-    entry = {
+    entry: dict[str, Any] = {
         "goal_id": goal_id,
         "agent_id": agent_id,
         "conversation_id": conversation_id,
@@ -540,6 +547,8 @@ def _append_confirmed_delivery(
         "delivered_at": delivered_at,
         "prompt_sha256": prompt_sha256,
     }
+    if signal_keys:
+        entry["inbox_signal_keys"] = list(signal_keys)
     raw_list = state.get("confirmed_deliveries")
     history = [item for item in raw_list if isinstance(item, dict)] if isinstance(raw_list, list) else []
     history.append(entry)
@@ -684,6 +693,7 @@ def _reconcile_state_in_memory(
                         sent_at_epoch=reserved_at,
                         delivered_at=receipt_iso,
                         prompt_sha256=str(inflight.get("prompt_sha256") or ""),
+                        signal_keys=_wake_signal_keys(inflight.get("signal_keys")),
                     )
                 working.pop("inflight_inbox_wake", None)
                 changed = True
@@ -691,11 +701,36 @@ def _reconcile_state_in_memory(
                 inflight["state"] = "ambiguous"
                 changed = True
 
-    if probe_status == "empty" and "last_woken_inbox_digest" in working:
-        working.pop("last_woken_inbox_digest", None)
-        changed = True
+    if probe_status == "empty":
+        if "last_woken_inbox_digest" in working:
+            working.pop("last_woken_inbox_digest", None)
+            changed = True
+        receipts = working.get("confirmed_deliveries")
+        if isinstance(receipts, list):
+            for receipt in (*receipts, working.get("last_confirmed_delivery")):
+                if (isinstance(receipt, dict) and receipt.get("goal_id") == str(args.goal_id)
+                        and receipt.get("agent_id") == str(args.agent_id)
+                        and "inbox_signal_keys" in receipt):
+                    # The provider receipt remains evidence after the Inbox empties.
+                    receipt.pop("inbox_signal_keys")
+                    changed = True
 
     return changed
+
+
+def _has_new_inbox_attention(state: Mapping[str, object], digest: str | None, keys: tuple[str, ...]) -> bool:
+    if not digest:
+        return False
+    receipts = state.get("confirmed_deliveries")
+    if keys and isinstance(receipts, list):
+        confirmed = {
+            key
+            for receipt in receipts if isinstance(receipt, dict)
+            for key in _wake_signal_keys(receipt.get("inbox_signal_keys"))
+        }
+        if confirmed:
+            return not confirmed.issuperset(keys)
+    return state.get("last_woken_inbox_digest") != digest
 
 
 def _wake_reason(
@@ -708,6 +743,7 @@ def _wake_reason(
     long_idle_seconds: int,
     cooldown_seconds: int,
     pending_inbox_digest: str | None = None,
+    pending_inbox_signal_keys: tuple[str, ...] = (),
 ) -> str | None:
     # The inbox digest can change while the same conversation's wake is in flight.
     if isinstance(state.get("inflight_inbox_wake"), Mapping):
@@ -730,11 +766,7 @@ def _wake_reason(
         if not same_ls_instance:
             return "ls_restarted_since_last_turn"
 
-    if (
-        isinstance(pending_inbox_digest, str)
-        and pending_inbox_digest
-        and state.get("last_woken_inbox_digest") != pending_inbox_digest
-    ):
+    if _has_new_inbox_attention(state, pending_inbox_digest, pending_inbox_signal_keys):
         prior_inbox_wake = state.get("last_inbox_woken_at")
         since_inbox_wake = (
             now - float(prior_inbox_wake)
@@ -817,6 +849,7 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         long_idle_seconds=long_idle,
         cooldown_seconds=cooldown,
         pending_inbox_digest=inbox_digest,
+        pending_inbox_signal_keys=_wake_signal_keys(getattr(inbox_probe, "signal_keys", None)),
     ) is None:
         inflight = prior_state.get("inflight_inbox_wake")
         held_ambiguous = (
@@ -857,6 +890,7 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
     reserved_reason: str | None = None
     locked_now = 0.0
     locked_inbox_digest: str | None = None
+    locked_signal_keys: tuple[str, ...] = ()
     prior_snapshot: dict[str, Any] = {}
     wake_fields = (
         "last_woken_at", "last_wake_reason", "last_woken_modified_at",
@@ -871,6 +905,8 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
                 if getattr(locked_probe, "status", None) == "pending" and locked_probe.digest
                 else None
             )
+            if locked_inbox_digest is not None:
+                locked_signal_keys = _wake_signal_keys(getattr(locked_probe, "signal_keys", None))
         if _watchdog_route(args) != route:
             return {"ok": True, "action": "skipped", "reason": "conversation_changed", "status": status}
         reserved_reason = _wake_reason(
@@ -882,6 +918,7 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
             long_idle_seconds=long_idle,
             cooldown_seconds=cooldown,
             pending_inbox_digest=locked_inbox_digest,
+            pending_inbox_signal_keys=locked_signal_keys,
         )
         if reserved_reason is None:
             return {"ok": True, "action": "skipped", "reason": "cooldown_or_dedup_under_lock", "status": status}
@@ -902,6 +939,7 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
                 "reserved_at": locked_now,
                 "prompt_sha256": prompt_sha256,
                 "state": "inflight",
+                "signal_keys": list(locked_signal_keys),
             }
         if reserved_reason == "ls_restarted_since_last_turn" and ls_pid is not None and ls_start_epoch is not None:
             state["last_woken_ls_pid"] = ls_pid
@@ -957,6 +995,7 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
             sent_at_epoch=locked_now,
             delivered_at=delivered_iso,
             prompt_sha256=prompt_sha256,
+            signal_keys=locked_signal_keys,
         )
     return result
 
