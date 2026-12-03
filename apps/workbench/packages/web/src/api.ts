@@ -1,3 +1,4 @@
+import type { GoalBinding } from './loopx/launch';
 import type { PreviewNote, PreviewPick } from './preview-notes';
 import type { ContextReference } from './context-references';
 import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
@@ -326,6 +327,8 @@ export interface Thread {
    * daemon): the row mixes into the list by time, and clicking it imports the session.
    */
   external?: ExternalSession;
+  /** Bound Goal identity and permission supplied by the daemon on a Workbench thread. */
+  loopx?: GoalBinding | null;
   /** Which Goal this conversation is on, for lists; absent on an ordinary one. */
   loopxInfo?: SessionLoopx | null;
   /** Which front end started the agent session (its app or its terminal client), when its file says. */
