@@ -35,7 +35,7 @@ from .codex_cli import (
 )
 from .codex_sessions import _lineage, select_managed_operation_session
 from .host_candidate import assert_turn_host_request_version
-from .host_failure import BuiltInHostError
+from .host_failure import BuiltInHostError, bind_recovery_native_session
 from .operation_requests import (
     operation_request_source, request_reference_instruction,
 )
@@ -119,6 +119,7 @@ def run_codex_operation_host(
         reasoning_effort=reasoning_effort, goal_admission=goal_admission,
     )
     binding = selection.binding
+    request = bind_recovery_native_session(request, binding["session_id"] if binding else None)
     operations.require_confirmed_operation_resume(
         runtime_root=runtime_root, registry_path=registry_path, request=request,
         lineage=lineage, binding=binding, host="codex-cli", profile_digest=profile_digest,
@@ -219,7 +220,7 @@ def run_codex_operation_host(
             except (ValueError, KeyError, TypeError, RuntimeError) as exc:
                 raise BuiltInHostError(
                     "codex_operation_host_start_unrecorded", failure_kind="unknown",
-                    recovery_kind="resume_session",
+                    native_session_id=session.thread_id,
                 ) from exc
 
         child_observer = native_child_observer(request, runtime_root=runtime_root, lineage=lineage,
@@ -284,7 +285,9 @@ def run_codex_operation_host(
             failure_kind="executor_timeout"
             if "timeout" in exc.error_code
             else "unknown",
-            recovery_kind="resume_session" if binding_committed else None,
+            native_session_id=(
+                session.thread_id if session is not None and binding_committed else None
+            ),
         ) from exc
     finally:
         if session is not None:

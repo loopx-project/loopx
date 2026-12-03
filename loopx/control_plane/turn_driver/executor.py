@@ -955,7 +955,7 @@ def _run_host_runner(
             "returncode": None,
             "failure_kind": exc.failure_kind,
             **(
-                {"recovery_kind": exc.recovery_kind}
+                {"recovery_kind": exc.recovery_kind, "native_session_sha256": exc.native_session_sha256}
                 if exc.recovery_kind is not None
                 else {}
             ),
@@ -1086,9 +1086,15 @@ def _host_result_stage(
                 journal,
                 kind=str(host_observation.get("failure_kind") or "unknown"),
             )
-            recovery_kind = host_observation.get("recovery_kind")
+            # A failed retry must retain the original witness, including a
+            # refusal after the earlier binding check but before native launch.
+            pinned_session = (request.get("session") or {}).get("native_session_sha256")
+            recovery_kind = "resume_session" if pinned_session is not None else host_observation.get("recovery_kind")
             if recovery_kind is not None:
-                journal["host_recovery"] = build_host_recovery_record(recovery_kind)
+                journal["host_recovery"] = build_host_recovery_record(
+                    recovery_kind,
+                    native_session_sha256=pinned_session or host_observation.get("native_session_sha256"),
+                )
             else:
                 journal.pop("host_recovery", None)
             persist_journal(journal)

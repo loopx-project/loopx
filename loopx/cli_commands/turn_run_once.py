@@ -918,6 +918,7 @@ def execute_turn_run_once(
                 return codex_cli_session_binding(
                     runtime_root, goal_admission=goal_admission,
                     session_scope=session_scope,
+                    include_native_session_digest=True,
                     **({"work_contract": payload["work_contract"]} if "work_contract" in payload
                        else {"turn_envelope": turn_envelope}),
                 )
