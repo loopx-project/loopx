@@ -455,11 +455,7 @@ def _handle_registry_inspection_command(
 
 
 def _build_selected_parser(command: str) -> LoopXArgumentParser:
-	parser_class = (
-		LoopXArgumentParser
-		if command in _CORE_UPDATE_COMMANDS or command == "lark-inbox"
-		else _SelectedArgumentParser
-	)
+	parser_class = LoopXArgumentParser if command in _CORE_UPDATE_COMMANDS else _SelectedArgumentParser
 	parser, subparsers = build_cli_parser(parser_class=parser_class)
 	if command in _CORE_UPDATE_COMMANDS:
 		from .cli_commands.support_control_update import register_update_command
@@ -1306,13 +1302,17 @@ def _workspace_installed() -> bool:
 	return bool(inspect_workspace_distribution(builtin_cli_present=False)["ready"])
 
 
-def _run_full_cli(raw_argv: list[str]) -> int:
+def _run_full_cli(
+	raw_argv: list[str], *, core_parse_error: _SelectedParseRejected | None = None,
+) -> int:
 	try:
 		from .cli import main as cli_main
 	except ModuleNotFoundError as exc:
 		if exc.name != "loopx.cli" or not _standalone_core():
 			raise
 		# Only the omitted full CLI is optional; never hide a broken dependency.
+		if core_parse_error is not None:
+			LoopXArgumentParser.error(core_parse_error.parser, str(core_parse_error))
 		parser, _ = build_cli_parser()
 		parser.error(
 			"this command or argument is unavailable in the standalone core; "
@@ -1468,7 +1468,9 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 	):
 		try:
 			args = parse_cli_args(_build_selected_parser(command), raw_argv)
-		except _SelectedParseRejected:
+		except _SelectedParseRejected as exc:
+			if command == "lark-inbox":
+				return _run_full_cli(raw_argv, core_parse_error=exc)
 			return _run_full_cli(raw_argv)
 		if command == "capability" and args.capability_command == "inspect" and _standalone_core():
 			return _dispatch_selected(args, raw_argv)

@@ -1013,6 +1013,8 @@ def test_selected_parser_matches_full_help_and_diagnostics() -> None:
 		["manager-inbox", "report", "--unknown-option"],
 		["manager-inbox", "report", "--request-revision", "not-an-integer"],
 		["manager-inbox", "acknowledge", "--decision", "unknown-decision"],
+		["--format", "unknown", "lark-inbox", "drain"],
+		["--cli-bin", "", "lark-inbox", "drain"],
 		["turn", "--help"],
 		["turn", "run-once", "--help"],
 		["status", "--unknown-option"],
