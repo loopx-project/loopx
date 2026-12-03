@@ -59,7 +59,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
         return capture, page
 
     def check_native_probe(capture, turn, digest, advice):
-        journal = tmp_path / "native-reader"
+        journal = tmp_path / f"native-reader-{turn}"
         journal.mkdir(mode=0o700)
         with monkeypatch.context() as host:
             host.setenv("CODEX_THREAD_ID", "fixture-yardstick")
@@ -203,7 +203,8 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     def build_ref(name):
         return "sha256:" + sha256(build_file(name).read_bytes()).hexdigest()
 
-    def choice(turn, target, measured, previous=None, first_candidate="candidate:one", *, reverse=True):
+    def choice(turn, target, measured, previous=None, first_candidate="candidate:one", *,
+               reverse=True, sampled_values=None):
         proxy = {**measured, "evaluation_ref": "evaluator:screen"}
         candidates = [first_candidate, "candidate:two"]
         labels = {}
@@ -214,6 +215,8 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
                 zip(candidates, ("initial-build", "second-build", "another-build"), strict=True)]
             # The lowest eligible value is neither the overall best nor the last sample.
             sampled, screened = (92, 97, 119), (4, 2, 3) if reverse else (2, 4, 3)
+        if sampled_values is not None:
+            sampled = sampled_values
         rows = [{**p, "candidate_ref": candidate, "value": value, "evidence_ref": f"pair:{turn}"}
                 for p, scores in [(proxy, screened), (measured, sampled)]
                 for candidate, value in zip(candidates, scores, strict=True)]
@@ -401,3 +404,34 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     _, read = opening("after-retest", guard)
     check_latest(guard, read["content"], ("current-retest", 104))
     assert "proxy_order_reversed" not in read["content"] and "next_probe_instruction" not in read
+    prior = detail()["latest_verification"]
+
+    cli("configure-goal", "--goal-id", g, "--execution-yardstick-enabled", "--execution-replan-after-turns", "6", "--execute")
+    failed_build = prior["verification_result"]["candidate_ref"]
+    finding = choice("fresh-comparison", entry["question_ref"], profile, previous, first_candidate=failed_build,
+                     sampled_values=(97, 83, 119))
+    leader = build_ref("second-over-budget")
+    next_probe = dict(candidate_ref=leader, label="second-build", finding_id=finding,
+                      evidence_ref="pair:fresh-comparison", value=83)
+    excluded = dict(candidate_ref=failed_build, evidence_ref=prior["evidence_ref"])
+    guard = cli("quota", "should-run", "--codex-app", *identity, "--turn-instance-id", "retain-leader")
+    assert guard["effective_action"] == "normal_run"
+    capture, read = opening("retain-leader", guard)
+    check_latest(guard, read["content"], ("current-retest", 104))
+    sources = guard["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+    [graph] = [source["content"]["graph"] for source in sources if source.get("kind") == "explore_turn_context"]
+    [cue] = graph["work_yardsticks"]
+    assert cue["comparison_candidate_ref"] == leader and cue["rejected_candidate"] == excluded
+    assert cue["next_probe_candidate"] == next_probe and "second-build" in read["next_probe_instruction"]
+    check_native_probe(capture, "retain-leader", read["sha256"], read["next_probe_instruction"])
+
+    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "1", "--execute")
+    packet, view, _ = review("retained-leader-review")
+    cue = view["capabilities"]["explore"]["work_yardstick_next_probe"]
+    assert cue["comparison_candidate_ref"] == leader and cue["rejected_candidate"] == excluded
+    assert cue["next_probe_candidate"] == next_probe
+    sources = packet["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+    [graph] = [source["content"]["graph"] for source in sources if source.get("kind") == "explore_turn_context"]
+    [expanded] = graph["work_yardsticks"]
+    assert expanded["comparison_candidate_ref"] == leader and expanded["next_probe_candidate"] == next_probe
+    assert expanded["rejected_candidate"] == excluded and "labeled_comparison_points" not in expanded

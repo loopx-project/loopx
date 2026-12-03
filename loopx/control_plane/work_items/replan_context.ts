@@ -595,27 +595,34 @@ function publicYardstickCues(cues: unknown[]): unknown[] {
   });
 }
 
-/** Keep the sample evidence reachable when the same candidate's newer, settled check is outside the original limit. */
+/** Apply settled verification to the ranked candidates for this same question. */
 function qualifyYardstickComparisons(
   cues: unknown, question: JsonObject, verifications: ReadonlyMap<string, MetaGoalWorkVerification>,
 ): unknown[] | undefined {
   const goal = objectOrNull(question.meta_goal);
   const basis = goal?.measurement_basis as MetaGoalMeasurementBasis | undefined;
   if (!Array.isArray(cues) || !basis?.verification || !verifications.size || goal?.resolution) return undefined;
+  // An unavailable value or a process error cannot overturn a measured exclusion.
+  const measured = [...verifications.values()].filter(({result}) => hasMetaGoalVerificationValue(result));
+  const rejected = [...currentCandidateVerifications(measured)].filter(({result}) => !passesMetaGoalVerification(result, basis));
+  if (!rejected.length) return undefined;
   let changed = false;
   const qualified = cues.map(raw => {
     const cue = objectOrNull(raw);
     if (!cue || cue.todo_id !== goal?.todo_id || typeof cue.comparison_candidate_ref !== "string"
         || !matchesQuestionYardstick(question, cue)) return raw;
-    // An unavailable value or a process error cannot overturn a measured exclusion.
-    const observed = [...verifications.values()].find(({result}) =>
-      result.candidate_ref === cue.comparison_candidate_ref && hasMetaGoalVerificationValue(result));
-    if (!observed || passesMetaGoalVerification(observed.result, basis)) return raw;
+    const rejectedLeader = rejected.find(({result}) => result.candidate_ref === cue.comparison_candidate_ref);
+    const labeled = Array.isArray(cue.labeled_comparison_points) ? cue.labeled_comparison_points : [];
+    const compared = new Set(labeled.map(point => objectOrNull(point)?.candidate_ref));
+    const observed = rejectedLeader ?? rejected.find(({result}) => compared.has(result.candidate_ref));
+    if (!observed) return raw;
     const {item, result} = observed;
-    const {comparison_candidate_ref: _candidate, comparison_cue: _comparison, cue: _action, ...source} = cue;
     const next = nextYardstickProbe(cue, verifications, basis);
+    if (!rejectedLeader && !next) return raw;
+    const {comparison_candidate_ref, comparison_cue: _comparison, cue: _action, ...source} = cue;
     changed = true;
-    return {...source, rejected_candidate: {candidate_ref: result.candidate_ref, evidence_ref: item.ref},
+    return {...source, ...(!rejectedLeader ? {comparison_candidate_ref} : {}),
+      rejected_candidate: {candidate_ref: result.candidate_ref, evidence_ref: item.ref},
       comparison_cue: next
         ? `Try ${JSON.stringify(next.label)} for the next bounded full check. It leads the labeled samples still awaiting a full check. The original threshold decides acceptance.`
         : "The sampled candidate is outside the original threshold in its latest completed verification.",
