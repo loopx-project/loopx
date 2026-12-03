@@ -611,6 +611,43 @@ def test_typed_result_recovery_does_not_start_a_pending_goal_host(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("second_id", ["session-fixture-0001", "different-native-session"])
+def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, monkeypatch, provider, second_id):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=1)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(), state_path=state, item_limit=None)
+    initialize_canonical_authority(runtime, fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(goal_id=fixture.GOAL_ID, handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"]), state_path=state, provider=provider)
+    executable = fixture._write_fake_codex(tmp_path)
+    result_line = "output_path = pathlib.Path("
+    source = executable.read_text().replace(result_line,
+        f'print(json.dumps({{"type":"thread.started","thread_id":{second_id!r}}}), flush=True)\n' + result_line,
+        1)
+    executable.write_text(source)
+    expected_marker = fixture._marker_value(1)
+    argv = fixture._base_argv(registry=registry, runtime=runtime, workspace=workspace,
+        codex_bin=executable, model=None, timeout_seconds=20,
+        expected_marker=expected_marker, turn_instance_id="native-session-authority")
+    code, result = fixture._run_cli([*argv, "--session-scope", "todo", "--execute"])
+    assert fixture._marker_matches(workspace, expected_marker)
+    bindings = list((runtime / "goals" / fixture.GOAL_ID / "turn-sessions").glob("*.json"))
+    if second_id == "session-fixture-0001":
+        assert code == 0 and result["status"] == "committed", result
+        assert len(bindings) == 1
+        assert json.loads(bindings[0].read_bytes())["session_id"] == second_id
+        assert fixture._quota_spend_count(runtime) == 1
+    else:
+        assert code == 1 and result["status"] == "failed", result
+        assert result["reason"] == "codex_cli_session_identity_unconfirmed"
+        assert not bindings
+        assert result["effects"]["state_written"] is False
+        assert fixture._quota_spend_count(runtime) == 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize(("first_attempt_fails", "restore_live_work"), [
     pytest.param(False, False, id="committed"),
     pytest.param(True, True, id="restore-live-work"),

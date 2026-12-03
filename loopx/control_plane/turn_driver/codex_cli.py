@@ -1294,8 +1294,8 @@ def run_codex_cli_host(
         output_observation_incomplete = not (observed["output_complete"] and events.complete and diagnostics.complete)
         if observed["outcome"] not in {"exited", "timeout"}:
             raise BuiltInHostError("codex_cli_process_" + observed["outcome"])
-        if session_scope == "agent" and (
-            len(observed_session) > 1 or (returncode == 0 and not observed_session)
+        if len(observed_session) > 1 or (
+            session_scope == "agent" and returncode == 0 and not observed_session
         ):
             raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
         if session_id and any(candidate != session_id for candidate in observed_session):
