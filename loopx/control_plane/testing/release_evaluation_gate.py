@@ -824,6 +824,8 @@ def _validate_archived_assessments(
     *,
     archived_specs: Mapping[str, _RubricSpec],
     disk_archived_specs: Mapping[str, _RubricSpec] | None,
+    scope: str,
+    scope_valid: bool,
     issues: list[str],
 ) -> None:
     raw_archived = evaluation.get("archived_assessments")
@@ -895,6 +897,8 @@ def _validate_archived_assessments(
                     candidate_major=arch_major,
                     issues=sub_issues,
                 )
+            elif scope_valid and scope == "full_41_battlelines":
+                sub_issues.append("missing_battlelines_for_full_scope")
             elif entry.get("b_scale") is not None:
                 arch_b = _as_mapping(
                     entry.get("b_scale"),
@@ -1014,6 +1018,8 @@ def _validate_evaluation_against_specs(
         evaluation,
         archived_specs=archived_specs,
         disk_archived_specs=disk_archived_specs,
+        scope=scope,
+        scope_valid=scope_valid,
         issues=issues,
     )
 

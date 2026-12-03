@@ -986,6 +986,16 @@ def test_release_qualification_cli_rejects_archived_rubric_parity_drift(
         for item in arch_issues
     )
 
+    stripped_v240 = _load_json(EVAL_DIR / "history" / "v2.4.0.json")
+    stripped_v240["archived_assessments"]["rubric_v0"].pop("battlelines")
+    assert "archived_rubric_v0:missing_battlelines_for_full_scope" in (
+        validate_evaluation_document(
+            stripped_v240,
+            horizon=_load_json(EVAL_DIR / "horizon.json"),
+            expected_version="2.4.0",
+        )
+    )
+
 
 def test_series_rejects_premature_future_rubric_adoption(tmp_path: Path) -> None:
     dest = _copy_ledger_subset(tmp_path)
