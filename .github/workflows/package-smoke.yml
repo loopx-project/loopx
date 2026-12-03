@@ -114,6 +114,8 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: apps/presentation/dashboard/package-lock.json
       - uses: astral-sh/setup-uv@v7
       - name: Prepare source validation environment
         run: uv sync --extra test

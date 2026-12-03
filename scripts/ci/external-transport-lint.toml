@@ -36,6 +36,8 @@ select = ["TID251"]
 "loopx/control_plane/testing/doubao_model_behavior_actor.py" = ["TID251"]
 "loopx/dashboard_launcher.py" = ["TID251"]
 "loopx/extensions/lark/goal_channel_operation.py" = ["TID251"]
+# Native Chat connection setup sends one bounded request to a literal loopback origin.
+"loopx/extensions/lark/native_chat_transport.py" = ["TID251"]
 "loopx/extensions/public_github_research.py" = ["TID251"]
 "loopx/extensions/public_source_reader.py" = ["TID251"]
 "loopx/hosts/managed_service_runtime.py" = ["TID251"]

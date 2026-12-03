@@ -34,11 +34,11 @@ def write_source(tmp_path, value):
     return operation_request_source(path, hashlib.sha256(path.read_bytes()).hexdigest())
 
 
-def setup(tmp_path, *, host="dsh", value=None, configured=True):
+def setup(tmp_path, *, host="dsh", value=None, configured=True, transport=None):
     service, store = fixtures.service(tmp_path)
     lineage = {"goal_id": fixtures.GOAL_ID, "agent_id": "finance-fixture-agent", "todo_id": "todo-managed"}
     _store_codex_cli_session(store.root.parent.parent, lineage=lineage, host=host,
-        session_id="owned-dsh", operation_profile_digest="d" * 64,
+        session_id="owned-dsh", operation_transport=transport, operation_profile_digest="d" * 64,
         operation_model="fixture-model", operation_reasoning_effort="high")
     source = write_source(tmp_path, intent() if value is None else value)
     turn = {"turn_key": "sha256:" + "a" * 64, "goal_ref": {"instance": "one"}}
@@ -129,6 +129,19 @@ def test_ref_reuses_canonical_prepare_subject_audience_and_expiry_gates(tmp_path
     store, _, bound, handler, native, *_ = setup(tmp_path, value=value)
     result = handler("loopx_operation", {"action": "prepare", "request": {"ref": bound.ref}}, native)
     assert result["ok"] is False and store.list() == []
+
+
+@pytest.mark.parametrize("host", ["codex-cli", "dsh"])
+def test_unqualified_session_transport_cannot_prepare_an_operation(tmp_path, host):
+    store, _, bound, handler, native, *_ = setup(
+        tmp_path, host=host, transport="fixture-unqualified-transport",
+    )
+    context = handler("loopx_operation", {"action": "context"}, native)
+    assert context["ok"] and context["prepared_request"] == {"ref": bound.ref}
+
+    result = handler("loopx_operation", {"action": "prepare", "request": {"ref": bound.ref}}, native)
+    assert result["ok"] is False and result["execution_allowed"] is False
+    assert store.list() == []
 
 
 def test_unconfigured_handler_preserves_inline_context_and_prepare(tmp_path):

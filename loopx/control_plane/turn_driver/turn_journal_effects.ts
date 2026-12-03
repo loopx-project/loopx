@@ -307,11 +307,17 @@ function requireJournalTransition(
       || previous.completedPhases.length !== 0 || next.completedPhases.length !== 0)) {
     conflict("Native role usage can only be captured before the original Host result");
   }
-  if (previousObservation.controller_input_sha256 !== nextObservation.controller_input_sha256
+  const controllerDeliveryChanged = previousObservation.controller_input_sha256 !== nextObservation.controller_input_sha256;
+  if (controllerDeliveryChanged
     && (typeof nextObservation.controller_input_sha256 !== "string" || !previousRoles.worker
       || previous.status !== "in_progress" || next.status !== "in_progress"
       || previous.completedPhases.length !== 0 || next.completedPhases.length !== 0)) {
     conflict("Controller delivery can only advance before the original Host finishes");
+  }
+  const workerDeliveryChanged = previousObservation.worker_input_sha256 !== nextObservation.worker_input_sha256;
+  if ((workerDeliveryChanged && (!controllerDeliveryChanged || typeof nextObservation.worker_input_sha256 !== "string"))
+    || (controllerDeliveryChanged && !workerDeliveryChanged && Object.hasOwn(previousObservation, "worker_input_sha256"))) {
+    conflict("Controller and Worker delivery digests must advance together");
   }
   if (terminalStatuses.has(previous.status)) {
     const auditOnly =
