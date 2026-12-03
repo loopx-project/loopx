@@ -181,6 +181,21 @@ def _route(root, row, *, scope=None):
     return value
 
 
+def _registered_chat_route(root, request_id):
+    if not isinstance(request_id, str) or not BARE_SHA256_PATTERN.fullmatch(request_id):
+        raise ValueError("invalid context request id")
+    try:
+        route = _read_file(_root(root) / "roundtrips" / (request_id + ".json"))
+    except FileNotFoundError:
+        return None
+    if route.get("kind") == "peer" or any(
+        not isinstance(route.get(key), str) or not route[key]
+        for key in ("session_id", "client_turn_id", "channel_id")
+    ):
+        return None
+    return route
+
+
 def report(
     root,
     goal_id,
@@ -224,8 +239,11 @@ def report(
                 request_revision=request_revision,
                 remaining_work=remaining_work,
             )
-    row = _entry(root, goal_id, agent_id, request_id, scope=scope)
+    original_route = _registered_chat_route(root, request_id)
+    row = _entry(root, goal_id, agent_id, request_id, scope=scope, include_peer=original_route is None)
     route = _route(root, row, scope=scope)
+    if original_route is not None and route != original_route:
+        raise ValueError("context return route changed during publication")
     if route.get("kind") == "peer" and phase != "conclusion":
         raise ValueError("peer replies require a conclusion; report a concrete result or blocker")
     audience_text = text + ("\n" + json.dumps(remaining_work, ensure_ascii=False) if remaining_work is not None else "")

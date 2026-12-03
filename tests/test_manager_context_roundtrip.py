@@ -405,6 +405,7 @@ def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_data
              "acceptance": ["Inspect the evidence"], "return_requirement": "Return the finding"}
     peer = request(root, registry, "research", "worker", "reviewer", "independent-peer", brief)
     assert peer["request_id"] != chat["request_id"]
+    acknowledge(root, "research", "reviewer", peer["request_id"], "adopt", "Review the peer input", registry=registry)
     path = _root(root) / "roundtrips" / (chat["request_id"] + ".json")
     saved = path.read_bytes()
     database = _root(root) / DATABASE
@@ -449,6 +450,21 @@ def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_data
         assert returned["message_id"] == committed["message_id"] and returned["turn_id"] == turn["turn_id"]
         assert returned["return_delivery"]["status"] == "delivered"
 
+        def publish_update():
+            return report(root, "research", "worker", rid, "conclusion", "Verified a correction after restart",
+                          update_id="correction", registry=registry)
+
+        update = publish_update()
+        assert update["status"] == "queued_for_original_conversation" and update["result_key"] != "conclusion"
+        assert publish_update()["result_key"] == update["result_key"]
+        assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 1
+        assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 0
+        messages = project_chat_return_deliveries(root, sid, reopened.messages(sid), source_store=reopened, registry=registry)
+        returns = [message for message in messages if message.get("origin") == "manager_followup"]
+        assert [message["return_delivery"]["status"] for message in returns] == ["delivered", "delivered"]
+        assert {message["turn_id"] for message in returns} == {turn["turn_id"]}
+        assert returns[1]["text"].startswith("Verified a correction after restart")
+
     if peer_database == "exclusive_writer":
         with closing(sqlite3.connect(database)) as writer:
             writer.execute("BEGIN EXCLUSIVE")
@@ -461,6 +477,25 @@ def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_data
         database.rename(offline)
         try:
             original_readback()
+            with pytest.raises(OSError, match="peer mailbox database is missing"):
+                report(root, "research", "reviewer", peer["request_id"], "conclusion", "Peer input verified",
+                       registry=registry)
+            peer_route = path.with_name(peer["request_id"] + ".json")
+            prior_route = peer_route.read_bytes() if peer_route.exists() else None
+            [peer_entry] = (_root(root) / "entries").glob(f"*/{peer['request_id']}.json")
+            original = json.loads(peer_entry.read_bytes())
+            _write(peer_route, {**json.loads(saved), **{key: original[key]
+                   for key in ("request_id", "source_id", "agent_id")}})
+            try:
+                with pytest.raises(ValueError, match="peer return route identity conflict"):
+                    report(root, "research", "reviewer", peer["request_id"], "conclusion", "Peer input verified",
+                           registry=registry)
+            finally:
+                if prior_route is None:
+                    peer_route.unlink()
+                else:
+                    peer_route.write_bytes(prior_route)
+            assert not (_root(root) / "replies" / peer["request_id"] / "conclusion.json").exists()
         finally:
             offline.rename(database)
 

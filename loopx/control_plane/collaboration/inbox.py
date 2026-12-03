@@ -483,12 +483,12 @@ def record_read(root: Path, items: list[dict], *, scope: CollaborationGoalScope 
             row["request_read_receipt"] = receipt
 
 
-def _receipt(root: Path, lane: str, row: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+def _receipt(root: Path, lane: str, row: dict[str, Any], *, include_peer: bool = True) -> tuple[dict[str, Any], str | None]:
     path = _root(root) / lane / (row["request_id"] + ".json")
     if not path.exists():
         return {}, None
     try:
-        value = _read(path)
+        value = _read(path) if include_peer else _read_file(path)
         if any(
             value.get(k) != row.get(k)
             for k in ("goal_id", "agent_id", "request_id", "goal_ref")
@@ -568,12 +568,22 @@ def record_result(
     from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 
     folder = _root(root) / "replies" / request_id
+    include_peer = route is None or route.get("kind") == "peer"
+    read = _read if include_peer else _read_file
     with _request_lock(root, request_id, scope, folder / "report.lock", force_exact="recipient" in row):
-        row = _entry(root, row.get("goal_id"), row.get("agent_id"), request_id, scope=scope, recipient=row.get("recipient"))
-        decision, error = _receipt(root, "decisions", row)
+        row = _entry(root, row.get("goal_id"), row.get("agent_id"), request_id,
+                     scope=scope, recipient=row.get("recipient"), include_peer=include_peer)
+        if not include_peer:
+            registered = _read_file(_root(root) / "roundtrips" / (request_id + ".json"))
+            if (registered != route or (row.get("source_kind") == "peer" and "recipient" not in row)
+                    or any(row.get(key) != registered.get(key)
+                           for key in ("request_id", "goal_id", "agent_id", "source_id", "goal_ref"))):
+                raise ValueError("context return route changed during publication")
+        decision, error = _receipt(root, "decisions", row, include_peer=include_peer)
         if "request_control" not in row and (error or not decision):
             raise ValueError("record the receiver decision before returning a reply")
-        observations = [_result_observation(path.stem, _read(path)) for path in result_paths(folder)]
+        observations = [_result_observation(path.stem, read(path))
+                        for path in result_paths(folder, include_peer=include_peer)]
         try:
             plan = effect_runtime_result("collaboration.result.plan_publication", {
                 "request": row, "phase": phase, "text": text,
@@ -588,7 +598,8 @@ def record_result(
         path = folder / (plan["result_key"] + ".json")
         if not plan["replay"]:
             value = plan["value"] | {"created_at": _now()}
-            if phase != "conclusion" or row.get("source_kind") != "peer" or not peer_mailbox.publish_result(path, value):
+            if (not include_peer or phase != "conclusion" or row.get("source_kind") != "peer"
+                    or not peer_mailbox.publish_result(path, value)):
                 _write(path, value)
     return {
         "ok": True, "request_id": request_id, "phase": phase, "delivered": False,
