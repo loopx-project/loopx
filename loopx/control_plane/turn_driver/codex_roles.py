@@ -26,6 +26,7 @@ from .codex_cli import (
 )
 from .decision_capture import open_regular_capture
 from .codex_sessions import codex_session_profile_digest
+from .codex_resume_usage import CodexResumeUsageCapture, codex_usage_counts
 from .executor import MATERIAL_HOST_RESULT_KINDS
 from .host_failure import BuiltInHostError
 from .host_process_transport import HostOutputLines
@@ -56,6 +57,23 @@ def _observe_role_tokens(value: object, previous: dict[str, int] | None) -> dict
     if inputs is None or outputs is None or not (inputs or outputs) or counters.get("cached_input_tokens", 0) > inputs:
         return None
     return counters
+
+
+def _continued_role_tokens(
+    value: object, previous: dict[str, int] | None, source: CodexResumeUsageCapture | None,
+    *, model: str | None, message: str,
+) -> dict[str, int] | None:
+    """Measure the source-bound native appends of this new C1 attempt."""
+    counts = codex_usage_counts(value)
+    if counts is None or previous is None or source is None or not model:
+        return None
+    delta = source.read_attempt(message, {**counts, "model": model})
+    if delta is None:
+        return None
+    tokens = {field: previous.get(field, 0) + delta[field] for field in ("input_tokens", "output_tokens")}
+    if "cache_tokens" in delta and (not previous or "cached_input_tokens" in previous):
+        tokens["cached_input_tokens"] = previous.get("cached_input_tokens", 0) + delta["cache_tokens"]
+    return _observe_role_tokens(tokens, {})
 
 
 def _toml(value: Any) -> str:
@@ -127,6 +145,7 @@ def run_codex_roles(
     model: str | None, reasoning_effort: str | None, timeout_seconds: float, write_scope: str,
     profile_digest: str,
     admission: FirstPartyHostGoalAdmission, record_observation: Callable[[Mapping[str, Any]], None],
+    inherited_sessions: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Keep role IO native and leave task acceptance and settlement with Core."""
     if request.get("schema_version") != "loopx_turn_host_request_v1":
@@ -148,7 +167,8 @@ def run_codex_roles(
     options = _role_options(workspace, binary, remaining())
     decision_schema = _object_schema({"instruction": {"type": ["string", "null"]},
         "result": {"anyOf": [result_schema, {"type": "null"}]}})
-    sessions: dict[str, str] = {}
+    sessions = dict(inherited_sessions or {})
+    observed_sessions: dict[str, str] = {}
     role_tokens: dict[str, dict[str, int] | None] = {}
     role_token_floors: dict[str, dict[str, int]] = {}
 
@@ -163,6 +183,7 @@ def run_codex_roles(
         if current_profile != profile_digest:
             raise BuiltInHostError("codex_role_profile_changed")
         previous = sessions.get(role)
+        source = CodexResumeUsageCapture.before_launch(workspace, previous) if inherited_sessions and previous and model else None
         observed = completed = None
         native_error = None
         usage, starts, usage_stream_valid = None, 0, True
@@ -185,9 +206,10 @@ def run_codex_roles(
                         or any(candidate == session for other, session in sessions.items() if other != role)):
                     native_error = "codex_role_session_identity_changed"
                     return
-                if observed is None and previous is None:
+                if observed is None and role not in observed_sessions:
                     sessions[role] = candidate
-                    record_observation({"sessions": dict(sessions)})
+                    observed_sessions[role] = candidate
+                    record_observation({"sessions": dict(observed_sessions)})
                 observed = candidate
             kind = event.get("type")
             if kind == "turn.started":
@@ -221,13 +243,17 @@ def run_codex_roles(
             if (status["outcome"] != "exited" or status["returncode"] != 0 or not status["output_complete"]
                     or not events.complete or not completed):
                 raise BuiltInHostError("codex_role_native_completion_unconfirmed")
-            floor = role_token_floors.setdefault(role, {})
-            tokens = _observe_role_tokens(usage if usage_stream_valid and starts == 1 else None,
-                floor if role_tokens.get(role, {}) is not None else None)
-            role_tokens[role] = tokens
-            if tokens is not None:
-                # An omitted optional counter does not erase its earlier lower bound.
-                floor.update(tokens)
+            raw_usage = usage if usage_stream_valid and starts == 1 else None
+            if inherited_sessions:
+                role_tokens[role] = _continued_role_tokens(raw_usage, role_tokens.get(role, {}),
+                    source, model=model, message=message)
+            else:
+                floor = role_token_floors.setdefault(role, {})
+                tokens = _observe_role_tokens(raw_usage, floor if role_tokens.get(role, {}) is not None else None)
+                role_tokens[role] = tokens
+                if tokens is not None:
+                    # An omitted optional counter does not erase its earlier lower bound.
+                    floor.update(tokens)
             with os.fdopen(open_regular_capture(output), "rb") as stream:
                 data = stream.read(131073)
             if len(data) > 131072:
@@ -244,27 +270,31 @@ def run_codex_roles(
         "corrections if needed. Return only the typed result to close the Turn, or a scoped instruction "
         "to continue. Set the unused field to null. Core independently validates and settles the result."
     )
-    worker_returned = False
+    worker_input_digest = None
     while True:
         decision = send("controller", message, decision_schema)
         instruction, result = decision.get("instruction"), decision.get("result")
         if result is not None:
             if instruction is not None or not isinstance(result, dict):
                 raise ValueError("Controller returned an ambiguous decision")
-            if not worker_returned and result.get("result_kind") in MATERIAL_HOST_RESULT_KINDS:
+            if worker_input_digest is None and result.get("result_kind") in MATERIAL_HOST_RESULT_KINDS:
                 raise ValueError("Controller material result requires a Worker return")
             record_observation({"token_usage": {role: tokens for role, tokens in role_tokens.items() if tokens is not None}})
             return normalize_codex_result(request, result)
         if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 16000:
             raise ValueError("Controller returned an invalid scoped instruction")
-        returned = send("worker", instruction + "\nReturn a finding and workspace-relative artifact references.",
-            _WORKER_RESULT)
+        worker_input = (instruction + "\nReturn a finding and workspace-relative artifact references."
+                        + f"\nDelivery reference: {uuid.uuid4().hex}")
+        returned = send("worker", worker_input, _WORKER_RESULT)
+        worker_input_digest = hashlib.sha256(worker_input.encode()).hexdigest()
         report = _worker_report(returned, workspace)
         # The exact native user message identifies this delivery even when
         # successive Worker reports have identical content.
         message = f"Worker return:\nDelivery reference: {uuid.uuid4().hex}\n{report}"
-        record_observation({"controller_input_sha256": hashlib.sha256(message.encode()).hexdigest()})
-        worker_returned = True
+        record_observation({
+            "controller_input_sha256": hashlib.sha256(message.encode()).hexdigest(),
+            "worker_input_sha256": worker_input_digest,
+        })
 
 
 def recover_codex_role_result(

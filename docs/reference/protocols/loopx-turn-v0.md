@@ -547,6 +547,18 @@ regressing reports appear in `unobserved_usage_roles`. The snapshot is
 read-only measurement evidence for the CLI and benchmark worker. Replay and
 recovery reuse it without repricing tokens or booking usage.
 
+For a new Turn, keep the preview workspace and Codex profile and supply
+`--iteration-context resume --codex-controller-worker-continue-from <turn-key>`.
+The predecessor must be committed for the same Goal creation, Agent and session
+scope. Both role histories must still end at their matching native completions.
+The journal records the Worker delivery and the Controller input together
+before sending that input. A recovered Turn can qualify as a predecessor even
+when its final usage snapshot was lost.
+The new Turn passes the normal work, quota and scope checks and settles
+independently. For a resumed pair with an explicit model, the usage snapshot
+counts only requests attributed to the new Turn. A Goal without its original
+canonical creation receipt can still use the fresh preview.
+
 `--codex-controller-worker-preview <subdir>` 是显式选择的隔离源码预览。通过现有
 `turn run-once --host codex-cli` 入口，使用 isolated-headless、fresh、workspace-write、
 有限超时和独立校验。共享子目录须与原准入 Goal 和 Todo 的写入范围一致。Controller 接收
@@ -562,6 +574,14 @@ recovery reuse it without repricing tokens or booking usage.
 回读每个原会话最后一次核验过的累计 token 数。缓存、缓存写入和推理计数依原生报告提供。
 报告不完整或计数回退的角色列在 `unobserved_usage_roles`。CLI 和 benchmark worker
 从原回执读取这份测量。恢复和重放沿用快照，额度结算沿用原路径。
+
+新 Turn 沿用预览工作区和 Codex profile，并提供
+`--iteration-context resume --codex-controller-worker-continue-from <turn-key>`。
+前驱已结算，且须匹配 Goal 原创建回执、Agent 与会话范围。两个会话末尾都须保留匹配的
+原生完成记录。日志在发送 Controller 输入前一并写下 Worker 交接和 Controller 输入的指纹。
+最终用量丢失时，已恢复的 Turn 仍可凭两份完成记录作为前驱。新 Turn 通过原工作、额度和
+范围检查后独立结算。接续时显式指定模型，用量
+快照只计入新 Turn 的请求。缺少原始权威创建回执的 Goal 仍可使用 fresh 预览。
 
 The repository includes an opt-in end-to-end qualification that creates an
 ephemeral LoopX project and workspace. Its default mode uses a no-model Codex

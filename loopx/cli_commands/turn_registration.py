@@ -385,6 +385,10 @@ def register_turn_commands(
         help="Preview two native roles in a scoped project subdirectory on one isolated Codex Turn.",
     )
     run_once.add_argument(
+        "--codex-controller-worker-continue-from", metavar="TURN_KEY",
+        help="Admit a new preview Turn using the verified role sessions of this committed Turn.",
+    )
+    run_once.add_argument(
         "--epoch-prefetch-json",
         type=json.loads,
         default=None,

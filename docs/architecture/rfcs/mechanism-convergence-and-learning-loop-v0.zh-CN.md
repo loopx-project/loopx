@@ -83,7 +83,13 @@
 [显式启用的 Codex CLI 预览](https://github.com/loopx-project/loopx/pull/9941)
 在一个 C1 Turn 内使用两个原生会话。Core 在保存结果前退出时，可读回与原尝试匹配的
 Controller 完成记录，沿用原尝试继续独立校验和结算。原生尝试未结束或归属不明时继续
-挂起。跨 Turn 的角色连续性与同预算产品验收仍待完成。
+挂起。
+
+CLI 接续候选在复用原会话对前核对 Goal 的原始权威创建回执和各角色最近完成的原生输入。
+File 和 SQLite 固定响应演练验证了新 Turn 重新准入、只结算一次、各角色只计入新请求，
+以及前驱 Turn 字节不变。过期前驱在启动前被拒绝。File 和 SQLite 的恢复用例还在
+Controller 已完成、Core 尚未保存最终用量时中断。原 Turn 以用量未知结算，后继 Turn
+仍能核验并续接原会话对。Workbench 安装版和同预算产品验收仍待完成。
 
 [既有 benchmark worker](../../../benchmark/README.md#c1-controllerworker-conformance)
 可选用同一 C1 双角色预览，恢复沿用原 Turn 身份。File 和 SQLite 的本地 Codex 演练采用
@@ -607,8 +613,9 @@ Goal、Agent、Todo 与原启动配置，再建立绑定。需用安装版 CLI �
 
 [原生双角色预览](../../reference/protocols/loopx-turn-v0.md#repeatable-codex-cli-qualification)
 已接入 C1 内置 Codex 入口。两个角色沿用原 Turn 日志和 Host 尝试绑定，可按原作用域读回。
-独立校验、回执与扣额沿用原 Turn，失败或状态不明时保留原生观察供核对。失去尝试后的自动
-重连、跨新准入 Turn 的角色连续性、Workbench 安装版接入和完整成本对照仍待验证。
+独立校验、回执与扣额沿用原 Turn，失败或状态不明时保留原生观察供核对。CLI 接续候选已在
+有原始权威创建回执的 Goal 上验证新准入 Turn 复用原会话对。失去尝试后的自动重连、
+Workbench 安装版接入和完整成本对照仍待验证。
 
 **源码 checkpoint：普通执行关联（2026-11-15）。** 既有
 [`work Yardstick 读取模块`](../../../loopx/control_plane/work_items/yardstick_decision.ts)

@@ -208,6 +208,7 @@ class JournaledRoleHostRunner:
     profile_digest: str | None
     write_scope: str | None
     recover: Callable[[Mapping[str, Any], Mapping[str, Any]], dict[str, Any] | None]
+    prepare: Callable[[Mapping[str, Any]], None] | None = None
 
     def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("native role preview requires a durable Turn journal")
@@ -305,6 +306,8 @@ def _stage_host_dispatch(
         if configured_native_child_limit(source) is not None:
             raise ValueError("Codex role preview cannot reuse an admitted native-child topology")
         complete_turn_host_source(source, operation="host_dispatch_context", required_write_scope=runner.write_scope)
+        if runner.prepare is not None:
+            runner.prepare(source)
     else:
         complete_turn_host_source(source, operation="host_dispatch_context")
     return capture
