@@ -292,6 +292,10 @@ COMMAND_GROUPS: list[dict[str, object]] = [
                 "command": "loopx resolve-peer-route",
                 "purpose": "Resolve an existing peer to one exact host route before sending work.",
             },
+            {
+                "command": "loopx lark-bridge",
+                "purpose": "List and manage native Feishu/Lark connections through the running Chat service.",
+            },
             {"command": "loopx lark-kanban", "purpose": "Project LoopX state into a Feishu/Lark Base board."},
             {
                 "command": "loopx presentation",
