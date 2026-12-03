@@ -11,14 +11,14 @@ def normalize_registered_agents(values: Any) -> list[str]:
         return []
     if not isinstance(values, list):
         values = [values]
-    agents: list[str] = []
+    agents: dict[str, None] = {}
     for value in values:
         if isinstance(value, dict):
             value = value.get("id") or value.get("agent_id") or value.get("name")
         agent = normalize_todo_claimed_by(value)
-        if agent and agent not in agents:
-            agents.append(agent)
-    return agents
+        if agent:
+            agents[agent] = None
+    return list(agents)
 
 
 def agent_registration_tokens(values: Any) -> tuple[list[str], list[str]]:
@@ -58,12 +58,11 @@ def registered_agent_ids_for_goal(goal: dict[str, Any] | None) -> list[str]:
     spawn_policy = goal.get("spawn_policy")
     if isinstance(spawn_policy, dict):
         candidates.append(spawn_policy.get("registered_agents"))
-    agents: list[str] = []
+    agents: dict[str, None] = {}
     for candidate in candidates:
         for agent in normalize_registered_agents(candidate):
-            if agent not in agents:
-                agents.append(agent)
-    return agents
+            agents[agent] = None
+    return list(agents)
 
 
 def agent_profile_for_goal(goal: dict[str, Any] | None, agent_id: str | None) -> dict[str, Any] | None:

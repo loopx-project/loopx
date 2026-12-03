@@ -105,6 +105,10 @@ An isolated A/B varied only SQLite's synchronous mode for the publishing connect
 
 ### Goal lifetime lock under team load
 
+The lifetime fence validates all operation participants against one current Goal roster. Ordered, hash-based deduplication preserves the original source precedence and skips repeated list scans. The fence still covers the same authority check and protected commit. The two-participant roster check on a local source fixture with 1,000 registered Agents took 8.16 ms p95 before and 0.33 ms after, across 41 calls per version. This measurement isolates membership validation.
+
+Three alternating installed-Core pairs on the same local volume used a 1,000-Agent roster, eight active hot pairs and a quiet pair sharing the SQLite mailbox. Each trial offered 88 hot exchanges at 11 per second and eight quiet exchanges. Hot offered-to-consumed p95 fell from 3.18 to 0.33, 1.64 to 0.18, and 2.38 to 0.17 seconds. Hot publication p95 across those trials moved from 377–541 to 36–49 ms. Quiet end-to-end p95 was 109–145 ms before and 109–162 ms after. Every exchange reached its original requester with one Turn-bound terminal receipt. SQLite integrity, foreign keys and rollback journal mode checked out. The trial varies the roster check on a fixed number of active pairs over an eight-second arrival window.
+
 A single local source-session Goal used SQLite for new peer messages. In each isolated run, every registered Agent sent one request to the next Agent and read its addressed inbox. The workload reused a warm Effect runtime and started a fresh CLI process per call. At 2, 10, 30 and 100 Agents with at most eight concurrent calls, every request had one SQLite row and appeared in exactly the expected inbox.
 
 The controlled comparison varied only the lifetime-lock polling interval. There were two trials per interval and concurrency, alternating the order, with 100 Agents each. The table reports the median of per-trial p95 values in milliseconds. The SQLite column covers the publishing connection through commit. The first-page wall time includes CLI process startup.

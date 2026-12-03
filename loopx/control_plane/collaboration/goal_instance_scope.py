@@ -72,8 +72,8 @@ def _registered_goal(
         ),
         None,
     )
-    if goal is None or any(
-        agent not in registered_agent_ids_for_goal(goal) for agent in agents
+    if goal is None or (
+        agents and not set(agents).issubset(registered_agent_ids_for_goal(goal))
     ):
         raise ValueError("collaboration requires registered Agents of the same Goal")
     if require_active and not goal_accepts_collaboration(goal):
