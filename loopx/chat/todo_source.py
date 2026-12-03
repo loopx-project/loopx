@@ -184,15 +184,31 @@ def resolve_chat_todo_source(host: Any, goal_id: str) -> ChatTodoSource:
 
 
 def review_todo_create(
-    host: Any, *, goal_id: str, text: str, preview_id: str | None,
+    host: Any,
+    *,
+    goal_id: str,
+    text: str,
+    preview_id: str | None,
+    role: str = "agent",
+    priority: str | None = None,
+    claimed_by: str | None = None,
+    resume_when: str | None = None,
+    unblocks_todo_id: str | None = None,
 ) -> dict[str, Any]:
     source = resolve_chat_todo_source(host, goal_id)
+    extra = {
+        "role": role,
+        "priority": priority,
+        "claimed_by": claimed_by,
+        "resume_when": resume_when,
+        "unblocks_todo_id": unblocks_todo_id,
+    }
     if preview_id is None:
         return build_todo_review_preview(
-            **source.writer_scope(), goal_id=goal_id, text=text, source_identity=source.source_identity,
+            **source.writer_scope(), goal_id=goal_id, text=text, source_identity=source.source_identity, **extra,
         )
     return apply_todo_review_preview(
         **source.writer_scope(), goal_id=goal_id, text=text, preview_id=preview_id,
         source_identity=source.source_identity, expected_registry_sha256=source.registry_sha256,
-        routing_registry_witness=source.routing_registry_witness,
+        routing_registry_witness=source.routing_registry_witness, **extra,
     )

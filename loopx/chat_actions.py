@@ -13,6 +13,7 @@ from .agent_registry import (
     agent_profile_for_goal,
     registered_agent_ids_for_goal,
 )
+from .capabilities.native_chat.project_context import goal_workspace_labels, resolve_workspace_roots
 from .control_plane.effect_runtime import effect_runtime_request_scope
 from .control_plane.projects.identity import GoalCreationConflictError
 from .control_plane.coordination.new_goal_storage_transport import initialize_goal_storage_target
@@ -160,30 +161,6 @@ def goal_workspace_ref(root: Path) -> str:
     return f"workspace-{hashlib.sha256(str(root).encode('utf-8')).hexdigest()[:12]}"
 
 
-def goal_workspace_labels(directories: Sequence[Path]) -> dict[Path, str]:
-    """Owner-facing names for workspace directories, without checkout paths.
-
-    A directory is named by its own name; parent names are added, one at a
-    time, only while two different directories would otherwise read the same.
-    The filesystem anchor is never shown.
-    """
-
-    unique = list(dict.fromkeys(directories))
-    parts = {path: path.parts[1:] if path.anchor else path.parts for path in unique}
-    depth = dict.fromkeys(unique, 1)
-    while True:
-        labels = {path: "/".join(parts[path][-depth[path]:]) or str(path) for path in unique}
-        readers: dict[str, list[Path]] = {}
-        for path, label in labels.items():
-            readers.setdefault(label, []).append(path)
-        ambiguous = [path for group in readers.values() if len(group) > 1
-                     for path in group if depth[path] < len(parts[path])]
-        if not ambiguous:
-            return labels
-        for path in ambiguous:
-            depth[path] += 1
-
-
 def _normalize_cadence(value: object) -> str:
     candidate = str(value or "").strip().lower().replace("-", "_")
     aliases = {
@@ -267,6 +244,7 @@ class ChatActionService(
         chat_store: ChatSessionStore | None = None,
         runtime_controller: _RuntimeController | None = None,
         workspace_roots: Sequence[Path] = (),
+        workspace_roots_file: Path | None = None,
         runtime_root_override: str | Path | None = None,
     ) -> None:
         self.store = store
@@ -282,9 +260,18 @@ class ChatActionService(
         self.runtime_root_override = (
             str(runtime_root_override) if runtime_root_override else None
         )
-        self.workspace_roots = tuple(
-            Path(root).expanduser().resolve() for root in workspace_roots
+        self._base_workspace_roots = tuple(Path(r).expanduser().resolve() for r in workspace_roots)
+        self._workspace_roots_file = (
+            Path(workspace_roots_file).expanduser().resolve() if workspace_roots_file is not None else None
         )
+
+    @property
+    def workspace_roots(self) -> tuple[Path, ...]:
+        return resolve_workspace_roots(self._base_workspace_roots, self._workspace_roots_file)
+
+    @workspace_roots.setter
+    def workspace_roots(self, value: Sequence[Path]) -> None:
+        self._base_workspace_roots = tuple(Path(r).expanduser().resolve() for r in value)
 
     def _turn_store(self) -> ChatSessionStore | None:
         if self.chat_store is not None:
@@ -631,6 +618,9 @@ class ChatActionService(
                     "id": "", "domain": "project-goal-control-plane", "repo": str(selected),
                     "adapter": {"kind": "generic_project_goal_v0"},
                 }
+            subpath_target = self._resolve_configured_workspace_subpath(parameters, workspace_ref)
+            if subpath_target is not None:
+                return subpath_target
             available = [root for root in self.workspace_roots if root.is_dir()]
             labels = self._workspace_labels_for(available)
             gate_candidates = [{"workspace_ref": goal_workspace_ref(root), "label": labels[root]} for root in available]
@@ -687,7 +677,10 @@ class ChatActionService(
         """
 
         goal_id = str(source_goal.get("id") or "")
-        label = self.workspace_labels().get(project) or project.name
+        available = [root for root in self.workspace_roots if root.is_dir()]
+        if project not in available:
+            available.append(project)
+        label = self._workspace_labels_for(available).get(project) or project.name
         return {
             "schema_version": "loopx_goal_workspace_binding_v0",
             "workspace_ref": goal_id or goal_workspace_ref(project),
