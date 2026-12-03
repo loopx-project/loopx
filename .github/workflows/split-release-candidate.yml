@@ -92,6 +92,8 @@ jobs:
           "$install_dir/bin/python" -m pip check
           cd "$RUNNER_TEMP"
           "$install_dir/bin/loopx" --format json doctor --installation-only --deep
+          "$install_dir/bin/loopx" --format json preset list > "$RUNNER_TEMP/split-presets.json"
+          "$install_dir/bin/python" -c 'import json, sys; reply = json.load(open(sys.argv[1])); assert reply["ok"] is True and reply["schema_version"] == "loopx_beginner_preset_picker_v0" and reply["presets"]' "$RUNNER_TEMP/split-presets.json"
       - name: Save the verified split candidate for review
         uses: actions/upload-artifact@v7
         with:
