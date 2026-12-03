@@ -430,6 +430,7 @@ class DshHostConfig:
 class DshSession:
     resume_existing: bool = False
     store_created: Callable[[], None] | None = None
+    new_session_id: str | None = None
 
 
 DshSessionPreparer = Callable[
@@ -456,6 +457,10 @@ def _work_identity(
             "todo_id": selected.get("todo_id")}
 
 
+def iteration_session_id(turn_key: str) -> str:
+    return "dsh-iteration-v1-" + _canonical_hash([turn_key]).removeprefix("sha256:")
+
+
 def _derive_session_id(
     request: Mapping[str, Any], turn_key: str, *, work_identity: Mapping[str, Any] | None = None,
 ) -> str:
@@ -465,9 +470,7 @@ def _derive_session_id(
         # A fresh context is scoped to one LoopX iteration. The turn key is
         # stable for retries of that iteration but changes for the next one,
         # so dsh cannot silently resume an earlier iteration's local session.
-        return "dsh-iteration-v1-" + _canonical_hash(
-            [turn_key]
-        ).removeprefix("sha256:")
+        return iteration_session_id(turn_key)
 
     # Keep the opaque dsh session keyed by the same (goal, agent, todo) lineage
     # LoopX already uses for the Turn transaction. The exact value is a local
@@ -560,6 +563,8 @@ def _execute_turn_host_request(
             if prepare_session is not None:
                 session = prepare_session(request, work_identity, runner_arguments)
                 if session is not None:
+                    if session.new_session_id is not None:
+                        runner_arguments["session_id"] = session.new_session_id
                     runner_arguments["resume_existing"] = session.resume_existing
                     runner_arguments["store_created_session"] = session.store_created
             if before_prompt is not None:

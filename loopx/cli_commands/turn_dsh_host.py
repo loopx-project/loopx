@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ..hosts.dsh.session_profile import dsh_session_profile_digest
-from ..hosts.dsh.turn_host_adapter import DshHostConfig, DshSession, run_dsh_host
+from ..hosts.dsh.turn_host_adapter import DshHostConfig, DshSession, iteration_session_id, run_dsh_host
 from ..hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from ..control_plane.turn_driver.codex_sessions import (
@@ -64,7 +64,9 @@ def _prepare_dsh_session(
 
     profile_digest = dsh_session_profile_digest(arguments)
     if action == "start_new" and profile_digest is None:
-        return None
+        # Without a resumable profile there will be no binding to reopen.
+        # A later start_new on the same Todo must get its own native session.
+        return DshSession(new_session_id=iteration_session_id(request["turn_key"]))
     lineage = _lineage(
         request,
         session_scope=session_scope,

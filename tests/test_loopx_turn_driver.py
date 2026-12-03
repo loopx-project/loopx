@@ -3386,6 +3386,37 @@ def run_dsh_turn(**kwargs):
     assert state_path.read_text(encoding="utf-8") == before_state
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unbound_builtin_dsh_starts_separate_sessions_on_consecutive_turns(tmp_path, monkeypatch, capsys, provider):
+    from loopx.cli_commands import turn_dsh_host
+    from loopx.control_plane.turn_driver import host_binding
+    from loopx.hosts.dsh import turn_host_adapter
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _: True)
+    monkeypatch.setattr(turn_dsh_host, "dsh_session_profile_digest", lambda _: None)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-only")
+    sessions = []
+
+    def start(**arguments):
+        sessions.append(arguments["session_id"])
+        return json.dumps({"result_kind": "iteration_failed", "classification": "fixture_stop",
+                           "summary": "Fixture completed its observation.", "next_action": "Await next Turn."})
+
+    monkeypatch.setattr(turn_host_adapter, "run_dsh_turn", start)
+    for instance in ("first", "second"):
+        code = cli_main([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+            "--host", "dsh", "--turn-instance-id", instance, "--no-global-sync", "--execute",
+            "--project", str(project),
+        ])
+        result = json.loads(capsys.readouterr().out)
+        assert code == 0 and result["status"] == "stopped", result
+    assert len(sessions) == 2 and sessions[0] != sessions[1]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="native pages use a verified private POSIX capture")
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", ["off", "active", "epoch", "stage_unavailable", "missing", "changed", "wrong_turn"])
