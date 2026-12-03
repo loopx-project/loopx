@@ -16,6 +16,7 @@ from .event_inbox import (
     _event_from_file,
     load_lark_event_inbox_config,
 )
+from .identity_shapes import LARK_APP_ID_PATTERN, LARK_OPEN_ID_PATTERN
 from .inbox_reactions import complete_lark_event_inbox_reactions
 from .presentation.markdown_post import (
     lark_markdown_post_content,
@@ -36,6 +37,7 @@ from .outbound import (
 )
 
 CommandRunner = Callable[[Sequence[str]], Mapping[str, Any]]
+PublisherAttemptRecorder = Callable[[Mapping[str, str | None], Mapping[str, str]], None]
 # Internal transport callback: return the freshly Core-verified App name and
 # exact source verdict separately. A changed source is not an identity mismatch.
 # Neither observation is reused by a later operation.
@@ -227,20 +229,27 @@ def _bot_identity_verification(
     runner: CommandRunner,
     base: Sequence[str],
     expected_name: str,
+    observe_publisher: Callable[[dict[str, str]], None] | None = None,
 ) -> BotIdentityVerification:
     auth = _call(runner, [*base, "auth", "status", "--verify", "--json"])
     if auth.get("returncode") != 0:
         return BotIdentityVerification.REJECTED
-    identities = _json_object(auth.get("stdout")).get("identities")
+    payload = _json_object(auth.get("stdout"))
+    identities = payload.get("identities")
     identity = identities.get("bot") if isinstance(identities, Mapping) else None
     if not isinstance(identity, Mapping):
         return BotIdentityVerification.REJECTED
     if identity.get("available") is True and identity.get("verified") is True:
-        return (
-            BotIdentityVerification.VERIFIED
-            if str(identity.get("appName") or "") == expected_name
-            else BotIdentityVerification.REJECTED
-        )
+        if str(identity.get("appName") or "") != expected_name:
+            return BotIdentityVerification.REJECTED
+        app_id = payload.get("appId")
+        if observe_publisher is not None and isinstance(app_id, str) and LARK_APP_ID_PATTERN.fullmatch(app_id):
+            publisher = {"app_id": app_id}
+            open_id = identity.get("openId")
+            if isinstance(open_id, str) and LARK_OPEN_ID_PATTERN.fullmatch(open_id):
+                publisher["bot_open_id"] = open_id
+            observe_publisher(publisher)
+        return BotIdentityVerification.VERIFIED
     if str(identity.get("status") or "") == "verify_failed":
         return BotIdentityVerification.RETRYABLE_VERIFY_FAILED
     return BotIdentityVerification.REJECTED
@@ -251,6 +260,7 @@ def _bot_identity_verified(
     runner: CommandRunner,
     base: Sequence[str],
     expected_name: str,
+    observe_publisher: Callable[[dict[str, str]], None] | None = None,
 ) -> bool:
     """Retry only the provider's explicit transient verification state."""
 
@@ -259,6 +269,7 @@ def _bot_identity_verified(
             runner=runner,
             base=base,
             expected_name=expected_name,
+            observe_publisher=observe_publisher,
         )
         if result is BotIdentityVerification.VERIFIED:
             return True
@@ -272,6 +283,7 @@ def _verified_sender_and_source(
     message_id: str, expected_name: str,
     source_membership_verifier: Callable[[], bool] | None,
     source_authority_verifier: SourceAuthorityVerifier | None,
+    observe_publisher: Callable[[dict[str, str]], None] | None = None,
 ) -> tuple[bool, bool]:
     if source_authority_verifier is not None:
         if source_membership_verifier is not None or not message_id:
@@ -282,13 +294,33 @@ def _verified_sender_and_source(
         name, source_verified = observation
         verified = isinstance(name, str) and bool(name)
         return verified and name == expected_name, source_verified is True
-    identity = _bot_identity_verified(runner=runner, base=base, expected_name=expected_name)
+    identity = _bot_identity_verified(runner=runner, base=base, expected_name=expected_name,
+                                      observe_publisher=observe_publisher)
     if not identity:
         return False, False
     membership = ({"returncode": 0 if source_membership_verifier() else 1}
                   if source_membership_verifier is not None else _call(runner,
                       [*base, "im", "chats", "get", "--chat-id", chat_id, "--as", "bot", "--format", "json"]))
     return True, membership.get("returncode") == 0
+
+
+def _readback_publisher_matches(message: Mapping[str, Any], publisher: Mapping[str, object]) -> bool | None:
+    sender = message.get("sender")
+    deleted = message.get("deleted", False)
+    if deleted is True:
+        return False
+    if deleted is not False or not publisher.get("app_id") or not isinstance(sender, Mapping):
+        return None
+    if sender.get("sender_type") != "app":
+        return False if sender.get("sender_type") == "user" else None
+    identifier, kind = sender.get("id"), sender.get("id_type")
+    if not isinstance(identifier, str):
+        return None
+    if kind in (None, "app_id") and LARK_APP_ID_PATTERN.fullmatch(identifier):
+        return identifier == publisher["app_id"]
+    if kind in (None, "open_id") and LARK_OPEN_ID_PATTERN.fullmatch(identifier) and publisher.get("bot_open_id"):
+        return identifier == publisher["bot_open_id"]
+    return None
 
 
 def _result(
@@ -506,6 +538,7 @@ def _deliver_lark_inbox_outbound(
     before_provider_send: Callable[[], None] | None = None,
     before_send: Callable[[str], Mapping[str, Any]] | None = None,
     delivery_attempt_recorder: Callable[[Mapping[str, str | None]], None] | None = None,
+    publisher_attempt_recorder: PublisherAttemptRecorder | None = None,
     short_message_limit: int | None = DEFAULT_LARK_TEXT_LIMIT,
     finalize_reactions: bool = True,
     attachment_keys: tuple[str, ...] = (),
@@ -651,12 +684,16 @@ def _deliver_lark_inbox_outbound(
             "json",
         ]
     )
+    publisher: dict[str, str] = {}
+
     def verify_source() -> tuple[bool, bool]:
+        publisher.clear()
         return _verified_sender_and_source(
             runner=runner, base=base, profile=profile, chat_id=chat_id,
             message_id=source_message_id, expected_name=str(reply_config["bot_display_name"]),
             source_membership_verifier=source_membership_verifier,
             source_authority_verifier=source_authority_verifier,
+            observe_publisher=publisher.update if publisher_attempt_recorder is not None else None,
         )
 
     preview = None
@@ -767,6 +804,14 @@ def _deliver_lark_inbox_outbound(
                         **({"delivery_id": delivery_id} if delivery_id is not None else {}),
                         "finalize_reactions": finalize_reactions,
                         "attachment_keys": attachment_keys, "attachment_names": attachment_names, "image_keys": image_keys})
+    original_publisher = publisher.copy()
+    configured_app = reply_config.get("bot_app_id")
+    if publisher_attempt_recorder is not None and (
+        not publisher or configured_app and configured_app != publisher["app_id"]
+    ):
+        return _result(status="gate_required", ok=False, execute=execute, receipt=receipt,
+                       placement=placement, blocker="lark_inbox_reply_sender_identity_mismatch",
+                       format_preflight_passed=True)
     guidance = None
     if before_send is not None:
         # Bind review to destination/profile as well as content and placement.
@@ -814,7 +859,8 @@ def _deliver_lark_inbox_outbound(
         # time and can recheck the original source and grant. Leave a full
         # CLI timeout before the provider's one-hour deduplication limit.
         try:
-            authorized = all(verify_source()) and scoped_hook(intent_digest).get("continue_delivery") is True
+            authorized = (all(verify_source()) and publisher == original_publisher
+                          and scoped_hook(intent_digest).get("continue_delivery") is True)
         except (OSError, ValueError, KeyError, RuntimeError):
             authorized = False
         elapsed = (time() - started[0], monotonic() - started[1])
@@ -884,17 +930,19 @@ def _deliver_lark_inbox_outbound(
             provider_preview_performed=True,
             provider_preview_verified=True,
         )
-    if delivery_attempt_recorder is not None:
+    if delivery_attempt_recorder is not None or publisher_attempt_recorder is not None:
         try:
-            delivery_attempt_recorder(
-                {
-                    "schema_version": "manager_return_delivery_attempt_v0",
-                    "provider": "lark",
-                    "message_ref": reply_message_id,
-                    "intent_digest": intent_digest,
-                    "provider_receipt": receipt,
-                }
-            )
+            attempt = {
+                "schema_version": "manager_return_delivery_attempt_v0",
+                "provider": "lark",
+                "message_ref": reply_message_id,
+                "intent_digest": intent_digest,
+                "provider_receipt": receipt,
+            }
+            if publisher_attempt_recorder is not None:
+                publisher_attempt_recorder(attempt, original_publisher)
+            elif delivery_attempt_recorder is not None:
+                delivery_attempt_recorder(attempt)
         except (OSError, TypeError, ValueError):
             return _result(
                 status="sent_unverified",
@@ -942,6 +990,7 @@ def _deliver_lark_inbox_outbound(
         readback.get("returncode") == 0
         and readback_message is not None
         and placement_ok is True
+        and (publisher_attempt_recorder is None or _readback_publisher_matches(readback_message, original_publisher) is True)
         and (lark_markdown_readback_matches(text=reply_text, message=readback_message, attachment_keys=attachment_keys,
                                           attachment_names=attachment_names, image_keys=image_keys)
              if markdown else lark_readback_matches_outbound(
@@ -1023,6 +1072,7 @@ def reply_lark_event_inbox(
     before_provider_send: Callable[[], None] | None = None,
     before_send: Callable[[str], Mapping[str, Any]] | None = None,
     delivery_attempt_recorder: Callable[[Mapping[str, str | None]], None] | None = None,
+    publisher_attempt_recorder: PublisherAttemptRecorder | None = None,
     short_message_limit: int | None = DEFAULT_LARK_TEXT_LIMIT,
     finalize_reactions: bool = True,
     attachment_keys: tuple[str, ...] = (),
@@ -1074,6 +1124,7 @@ def reply_lark_event_inbox(
         before_provider_send=before_provider_send,
         before_send=before_send,
         delivery_attempt_recorder=delivery_attempt_recorder,
+        publisher_attempt_recorder=publisher_attempt_recorder,
         short_message_limit=short_message_limit,
         finalize_reactions=finalize_reactions,
         attachment_keys=attachment_keys,
@@ -1095,6 +1146,7 @@ def verify_lark_inbox_reply(
     delivery_id: str | None = None,
     text: str,
     attempt: Mapping[str, Any],
+    original_publisher: Mapping[str, object] | None = None,
     runner: CommandRunner = _default_runner,
     source_membership_verifier: Callable[[], bool] | None = None,
     source_authority_verifier: SourceAuthorityVerifier | None = None,
@@ -1187,13 +1239,19 @@ def verify_lark_inbox_reply(
             "blocker": "provider_delivery_intent_conflict",
         }
     base = ["lark-cli", "--profile", profile]
+    publisher: dict[str, str] = {}
     identity, membership = _verified_sender_and_source(
         runner=runner, base=base, profile=profile, chat_id=chat_id, message_id=message_id,
         expected_name=str(reply_config.get("bot_display_name") or ""),
         source_membership_verifier=source_membership_verifier,
         source_authority_verifier=source_authority_verifier,
+        observe_publisher=publisher.update if original_publisher is not None else None,
     )
-    if not identity or not membership:
+    publisher_authorized = original_publisher is None or (
+        bool(original_publisher.get("app_id"))
+        and all(publisher.get(key) == identifier for key, identifier in original_publisher.items())
+    )
+    if not identity or not membership or not publisher_authorized:
         return {
             "ok": False,
             "verification_performed": False,
@@ -1269,19 +1327,20 @@ def verify_lark_inbox_reply(
         source_message_id=source_message_id,
         source_event=source_event,
     )
-    if placement_ok is None:
-        return {
-            "ok": False,
-            "verification_performed": False,
-            "reply_verified": False,
-            "blocker": "provider_verification_unavailable",
-        }
-    if placement_ok is not True:
+    publisher_ok = True if original_publisher is None else _readback_publisher_matches(message, original_publisher)
+    if placement_ok is False or publisher_ok is False:
         return {
             "ok": False,
             "verification_performed": True,
             "reply_verified": False,
             "blocker": "provider_delivery_mismatch",
+        }
+    if placement_ok is None or publisher_ok is None:
+        return {
+            "ok": False,
+            "verification_performed": False,
+            "reply_verified": False,
+            "blocker": "provider_verification_unavailable",
         }
     return _verified_reply_result(project=project, config_path=config_path, message_id=message_id,
                                   runner=runner, finalize_reactions=finalize_reactions)
