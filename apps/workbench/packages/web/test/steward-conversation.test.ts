@@ -612,3 +612,58 @@ test('pending waiting Goals float in a quiet orb chip above the steward composer
     await act(async () => renderer?.unmount());
   }
 });
+
+test('retry a lost POST receipt with the same identity only for the restored draft and session', async t => {
+  const location = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const submissions: { client_turn_id: string; message: string }[] = [];
+  let renderer: ReactTestRenderer | undefined;
+  let loseReceipt = true;
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/sessions')) return json({ session_id: 'original' });
+    if (url.endsWith('/sessions/original')) return json({ messages: [] });
+    if (url.endsWith('/turns')) {
+      submissions.push(JSON.parse(String(init.body)));
+      if (loseReceipt) throw new TypeError('response lost after acceptance');
+      return json({ turn_id: 'accepted', events_url: '/api/chat/sessions/original/turns/accepted/events' });
+    }
+    if (url.endsWith('/events')) return new Response('event: turn.completed\ndata: {}\n\n');
+    throw new Error('Unexpected endpoint ' + url);
+  });
+  const submit = async (text?: string) => {
+    if (text !== undefined) await act(async () => {
+      renderer!.root.findByType('textarea').props.onChange({ target: { value: text } });
+    });
+    await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
+  };
+  const open = async (token: string) => {
+    const element = createElement(StewardConversation, { token, failure: null });
+    await act(async () => {
+      if (renderer) renderer.update(element);
+      else renderer = create(element, { createNodeMock: () => ({ scrollIntoView() {} }) });
+      await tick();
+    });
+  };
+  try {
+    await open('scope-one');
+    await submit('Check the draft');
+    assert.equal(renderer!.root.findByType('textarea').props.value, 'Check the draft');
+    loseReceipt = false;
+    await submit();
+    assert.deepEqual(submissions[1], submissions[0]);
+    loseReceipt = true;
+    await submit('Check the draft');
+    assert.notEqual(submissions[2]!.client_turn_id, submissions[1]!.client_turn_id);
+    await submit('Check the revision');
+    assert.notEqual(submissions[3]!.client_turn_id, submissions[2]!.client_turn_id);
+    await open('scope-two');
+    await submit('Check the revision');
+    assert.notEqual(submissions[4]!.client_turn_id, submissions[3]!.client_turn_id);
+  } finally {
+    await act(async () => renderer?.unmount());
+    if (location) Object.defineProperty(globalThis, 'location', location);
+    else Reflect.deleteProperty(globalThis, 'location');
+  }
+});

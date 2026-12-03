@@ -92,6 +92,7 @@ export function StewardConversation({
   const turnRef = useRef<ManagerTurn | null>(null);
   const attemptRef = useRef(0);
   const cursorRef = useRef<string>('');
+  const unconfirmedPost = useRef<{ sessionId: string; message: string; clientTurnId: string } | null>(null);
   const sendAbort = useRef<AbortController | null>(null);
   const streamAbort = useRef<AbortController | null>(null);
   const scrollAnchor = useRef<HTMLDivElement | null>(null);
@@ -122,6 +123,7 @@ export function StewardConversation({
     // a later status refresh does not open another session over the one already open.
     if (sessionOwner.current !== token) {
       sessionOwner.current = token;
+      unconfirmedPost.current = null;
       attemptRef.current++;
       sendAbort.current?.abort();
       streamAbort.current?.abort();
@@ -233,7 +235,10 @@ export function StewardConversation({
     }
     setError(null);
     const localId = `local-${Date.now()}-${attempt}`;
-    const clientTurnId = (crypto.randomUUID?.() ?? `${Date.now()}-${attempt}`);
+    const previous = unconfirmedPost.current;
+    const clientTurnId = previous?.sessionId === id && previous.message === body
+      ? previous.clientTurnId : (crypto.randomUUID?.() ?? `${Date.now()}-${attempt}`);
+    unconfirmedPost.current = null;
     showTurn({ turnId: clientTurnId, eventsPath: '', state: 'sending', steps: [], answer: '', error: null });
     setDraft('');
     setMessages(current => [...(current ?? []), { id: localId, role: 'user', text: body, createdAt: null, turnId: null }]);
@@ -256,6 +261,11 @@ export function StewardConversation({
         showTurn({ turnId, eventsPath, state: 'streaming', steps: [], answer: '', error: null });
         await runStream(id, turnId, eventsPath, attempt);
         return;
+      }
+      // A transport or gateway failure can hide a committed Core Turn. Resubmitting
+      // the restored draft must recover that receipt with its original request ID.
+      if (!(cause instanceof ManagerError) || cause.status >= 500 || cause.status === 408) {
+        unconfirmedPost.current = { sessionId: id, message: body, clientTurnId };
       }
       showTurn(null);
       const message = managerErrorText(cause);
@@ -453,7 +463,7 @@ export function StewardConversation({
                 placeholder={t('loopx.stewardAskInput')}
                 disabled={busy || messages === null}
                 aria-label={t('composer.message')}
-                onChange={event => setDraft(event.target.value)}
+                onChange={event => { unconfirmedPost.current = null; setDraft(event.target.value); }}
                 onKeyDown={event => {
                   if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(draft); }
                 }}
