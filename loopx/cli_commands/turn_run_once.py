@@ -928,6 +928,7 @@ def execute_turn_run_once(
                 )
 
             else:
+                context_state = payload.get("context_strategy_state")
                 host_runner = getattr(_sys.modules[__name__], "build_dsh_host_runner")(
                     args, workspace=project, environ=operator_environ,
                     runtime_root=runtime_root, goal_admission=goal_admission,
@@ -936,6 +937,7 @@ def execute_turn_run_once(
                         host_dispatch_turn_key=transaction["turn_key"],
                     ) if native_dsh_dispatch else None),
                     on_session_stored=on_candidate_session_stored,
+                    epoch_prior_digest=(context_state.get("prior_binding_sha256") if isinstance(context_state, Mapping) else None),
                 )
             if dsh_operation or (not getattr(args, "dsh_runner", None)
                                  and (payload.get("session") or {}).get("action") == "resume"):

@@ -27,6 +27,7 @@ from ...control_plane.quota.turn_envelope import (
 )
 from ...control_plane.runtime.document_io import atomic_write_private_json
 from ...paths import validate_goal_id_path_segment
+from ...control_plane.runtime.local_state_write_correctness import stable_write_digest
 from ...control_plane.turn_driver.codex_sessions import (
     DEFAULT_NATIVE_SESSION_FILE,
     _read_codex_cli_session_document,
@@ -859,6 +860,19 @@ def context_strategy_turn_registration(
                 "handoff_sha256": public_handoff.get("handoff_sha256") if public_handoff else None,
             }
         }
+        if public_handoff and planned_turn_key and strategy_config.get("finalize_auto_epoch_reset") is True:
+            backup = _as_dict(state.get("prior_session_binding_backup"))
+            prior = _as_dict(backup.get("document"))
+            provenance = _as_dict(_as_dict(pending).get("staged_provenance"))
+            matched = (
+                backup.get("candidate_turn_key") == planned_turn_key
+                and bool(prior)
+                and prior.get("session_id") == provenance.get("native_session_id")
+            )
+            if matched or (not backup and provenance.get("had_native_session") is False):
+                readback["context_strategy_state"]["prior_binding_sha256"] = stable_write_digest({
+                    "turn_key": planned_turn_key, "document": prior or None,
+                })
         return {
             "readback": readback,
             "context_fields": {"context_strategy_contract": contract},

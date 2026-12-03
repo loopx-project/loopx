@@ -280,7 +280,7 @@ def test_end_to_end_settlement_stages_fresh_turn_and_rollback_preserves_prior_se
     goal_id = "goal-auto-cs"
     agent_id = "agent-bench"
     lineage = {"goal_id": goal_id, "agent_id": agent_id, "todo_id": "todo_1"}
-    _store_codex_cli_session(
+    original = _store_codex_cli_session(
         runtime_root,
         lineage=lineage,
         session_id="sess-turn-1-original",
@@ -350,6 +350,19 @@ def test_end_to_end_settlement_stages_fresh_turn_and_rollback_preserves_prior_se
         runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope="agent",
     )
     assert "prior_session_binding_backup" not in state_after_preview
+
+    # The replacement precondition belongs to the frozen Turn and stays out of the host input.
+    from loopx.control_plane.runtime.local_state_write_correctness import stable_write_digest
+
+    candidate_key = "sha256:" + "2" * 64
+    frozen = context_strategy_turn_registration(
+        {**plan_t1, "transaction": {"turn_key": candidate_key}},
+        runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
+        strategy_config={**strategy_cfg, "finalize_auto_epoch_reset": True},
+    ).producer()
+    digest = stable_write_digest({"turn_key": candidate_key, "document": original})
+    assert frozen["readback"]["context_strategy_state"]["prior_binding_sha256"] == digest
+    assert digest not in str(frozen["context_fields"])
 
     # Executing Turn 2 preparation snapshots the original session and switches to `fresh`.
     exec_ctx, exec_handoff = prepare_planned_iteration_context_for_strategy(

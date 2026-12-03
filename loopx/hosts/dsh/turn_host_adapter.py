@@ -464,12 +464,16 @@ def _derive_session_id(
             [turn_key]
         ).removeprefix("sha256:")
 
+    identity = _work_identity(request) if work_identity is None else work_identity
+    return dsh_lineage_session_id(request, turn_key, identity)
+
+
+def dsh_lineage_session_id(request: Mapping[str, Any], turn_key: str, identity: Mapping[str, Any]) -> str:
     # Keep the opaque dsh session keyed by the same (goal, agent, todo) lineage
     # LoopX already uses for the Turn transaction. The exact value is a local
     # adapter concern and must not enter public LoopX state. Encode every
     # component position before hashing: delimiter-joined ids can collide when
     # an id itself contains the delimiter.
-    identity = _work_identity(request) if work_identity is None else work_identity
     lineage = [identity.get(key) for key in ("goal_id", "agent_id", "todo_id")]
     # Keep the legacy truthiness boundary: empty or non-string false-like
     # values are not lineage identities, while their positions stay encoded.

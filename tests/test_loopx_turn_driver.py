@@ -1949,6 +1949,25 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch,
     # restore must invalidate the prior selection even if both are valid.
     binding_path = _session_path(runtime, lineage, session_file=turn_dsh_host.DSH_SDK_SESSION_FILE)
     binding = json.loads(binding_path.read_text())
+
+    # Only the auto handoff can replace the selected ordinary document.
+    from loopx.control_plane.runtime.local_state_write_correctness import stable_write_digest
+
+    fresh = {**request, "turn_key": "candidate", "session": {"action": "start_new", "context_policy": {"mode": "fresh"}}}
+    assert turn_dsh_host._prepare_dsh_session(runtime, None, fresh, lineage, profile) is None
+    fresh["context_strategy_contract"] = {"handoff_receipt": {"adopted_operator": "EpochReset"}}
+    digest = stable_write_digest({"turn_key": "candidate", "document": binding})
+    with pytest.raises(BuiltInHostError, match="dsh_session_binding_changed"):
+        turn_dsh_host._prepare_dsh_session(runtime, None, {**fresh, "turn_key": "other"}, lineage, profile,
+                                           epoch_prior_digest=digest)
+    candidate = turn_dsh_host._prepare_dsh_session(runtime, None, fresh, lineage, profile, epoch_prior_digest=digest)
+    assert candidate and candidate.store_created and candidate.session_id
+    candidate.store_created(candidate.session_id)
+    assert json.loads(binding_path.read_text())["session_id"] == candidate.session_id
+    with pytest.raises(ValueError, match="session binding changed"):
+        candidate.store_created(candidate.session_id)
+    assert operation_path.read_bytes() == original_operation
+    atomic_write_private_json(binding_path, binding)
     atomic_write_private_json(binding_path, {**binding, "session_id": profile["session_id"]})
     with pytest.raises(turn_dsh_host.BuiltInHostError, match="dsh_session_binding_changed"):
         restored.confirm_resume()

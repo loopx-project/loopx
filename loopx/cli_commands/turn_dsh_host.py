@@ -10,10 +10,12 @@ from ..hosts.dsh.session_profile import (
     dsh_session_profile_digest,
     new_dsh_session_id,
 )
-from ..hosts.dsh.turn_host_adapter import DshHostConfig, DshSession, run_dsh_host
+from ..hosts.dsh.turn_host_adapter import DshHostConfig, DshSession, dsh_lineage_session_id, run_dsh_host
 from ..hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+from ..control_plane.runtime.local_state_write_correctness import stable_write_digest
 from ..control_plane.turn_driver.codex_sessions import (
+    _select_codex_cli_session_snapshot,
     _lineage,
     _session_path,
     _store_codex_cli_session,
@@ -44,14 +46,19 @@ def _prepare_dsh_session(
     arguments: Mapping[str, Any],
     *,
     on_session_stored: Callable[[dict[str, Any]], None] | None = None,
+    epoch_prior_digest: str | None = None,
 ) -> DshSession | None:
     plan = request.get("session") or {}
     action = plan.get("action")
     context = plan.get("context_policy") or {}
     session_scope = str(context.get("binding_scope") or "todo")
+    strategy = request.get("context_strategy_contract")
+    handoff = strategy.get("handoff_receipt") if isinstance(strategy, Mapping) else None
+    replacing = (context.get("mode") == "fresh" and action == "start_new"
+                 and isinstance(handoff, Mapping) and handoff.get("adopted_operator") == "EpochReset")
     if (
         "work_contract" not in request
-        or context.get("mode") != "resume"
+        or (context.get("mode") != "resume" and not replacing)
         or action not in {"start_new", "resume"}
         or session_scope not in {"todo", "agent"}
         or (session_scope == "todo" and not identity.get("todo_id"))
@@ -68,6 +75,8 @@ def _prepare_dsh_session(
 
     profile_digest = dsh_session_profile_digest(arguments)
     if action == "start_new" and profile_digest is None:
+        if replacing:
+            raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
         return None
     lineage = _lineage(
         request,
@@ -102,10 +111,24 @@ def _prepare_dsh_session(
     binding_path = _session_path(
         runtime_root, lineage, session_scope=session_scope, session_file=DSH_SDK_SESSION_FILE,
     )
-    if binding_path.exists() or binding_path.is_symlink():
+    prior = None
+    if replacing:
+        prior, binding = _select_codex_cli_session_snapshot(
+            runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
+            goal_admission=goal_admission, session_file=DSH_SDK_SESSION_FILE,
+        )
+        valid_profile = binding is not None and (
+            binding.get("session_profile_digest") == profile_digest and binding.get("goal_ref") == request.get("goal_ref")
+        )
+        digest = stable_write_digest({"turn_key": request.get("turn_key"), "document": prior})
+        if (prior is not None and not valid_profile) or not request.get("turn_key") or digest != epoch_prior_digest:
+            raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
+    elif binding_path.exists() or binding_path.is_symlink():
         raise BuiltInHostError("dsh_session_binding_conflict", failure_kind="contract_rejected")
 
     # A failed first prompt can leave an SDK session without a LoopX binding.
+    if replacing:
+        lineage_id = dsh_lineage_session_id(request, request["turn_key"], identity)
     native_id = new_dsh_session_id(lineage_id)
 
     def store_created(observed_id: str) -> None:
@@ -118,7 +141,8 @@ def _prepare_dsh_session(
             written_doc = _store_codex_cli_session(
                 runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
                 session_id=observed_id, goal_ref=request.get("goal_ref"),
-                session_profile_digest=profile_digest, session_file=DSH_SDK_SESSION_FILE, require_absent=True,
+                session_profile_digest=profile_digest, session_file=DSH_SDK_SESSION_FILE,
+                require_absent=prior is None, expected_document=prior,
             )
 
         if goal_admission is None:
@@ -140,6 +164,7 @@ def build_dsh_host_runner(
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     before_prompt: Callable[[], None] | None = None,
     on_session_stored: Callable[[dict[str, Any]], None] | None = None,
+    epoch_prior_digest: str | None = None,
 ) -> DshHostRunner:
     """Bind CLI-owned DSH options to the in-process Turn host adapter."""
     resume_turn_key = getattr(args, "resume_turn_key", None)
@@ -190,7 +215,7 @@ def build_dsh_host_runner(
             config=config,
             prepare_session=lambda req, identity, arguments: _prepare_dsh_session(
                 runtime_root, goal_admission, req, identity, arguments,
-                on_session_stored=on_session_stored,
+                on_session_stored=on_session_stored, epoch_prior_digest=epoch_prior_digest,
             ),
             before_prompt=before_prompt,
         )
