@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack
 from pathlib import Path
 from typing import Any
@@ -17,6 +17,9 @@ from ...file_lock import lock_holder_host_label
 from ..effect_runtime import _node_executable
 from ..runtime.node_probe import node_typescript_flags
 from .host_bridge_transport import GuardedHostBridge
+
+HOST_RESULT_MAX_BYTES = 12_000
+HostRequestFinalizer = Callable[[Mapping[str, Any]], Mapping[str, Any]]
 
 # Keep Python's Windows executable/batch launcher compatibility. No timeout,
 # buffering or lifecycle decision lives in this transport-only child.
@@ -299,7 +302,7 @@ def run_host_process(
     argv: Sequence[str],
     *,
     project: Path,
-    input_text: str,
+    input_text: str | Callable[[], str],
     timeout_seconds: float | None,
     stdout_limit_bytes: int | None = None,
     drain_timeout_seconds: float = 2,
@@ -317,12 +320,13 @@ def run_host_process(
     TS owns deadlines, byte budgets, termination and the final observation.
     An owning admission guard covers request delivery through spawn observation,
     then releases before Host output. Optional running checks continue on a silent
-    stream and run outside that launch fence.
+    stream and run outside that launch fence. A deferred input is finalized
+    inside the launch fence before sending the frame.
     """
     request = _host_process_request(
         argv,
         project=project,
-        input_text=input_text,
+        input_text=input_text if isinstance(input_text, str) else "",
         timeout_seconds=timeout_seconds,
         stdout_limit_bytes=stdout_limit_bytes,
         drain_timeout_seconds=drain_timeout_seconds,
@@ -338,6 +342,8 @@ def run_host_process(
     launch_deadline = time.monotonic() + launch_budget if launch_guard is not None else None
     launch_arguments = (["--guarded-launch", str((time.time() + launch_budget) * 1000)]
                         if launch_guard is not None else [])
+    from ...extensions.process_runtime import no_console_creationflags
+
     with ExitStack() as containment:
         windows_job = None
         if sys.platform == "win32":
@@ -360,6 +366,7 @@ def run_host_process(
             errors="strict",
             start_new_session=True,
             env=bridge_environment,
+            creationflags=no_console_creationflags(),
         )
         assert proc.stdin is not None and proc.stdout is not None
         result: dict[str, Any] | None = None
@@ -378,6 +385,8 @@ def run_host_process(
             if record is not None and windows_job is not None:
                 record["windows_job"] = windows_job.name
                 _write_host_process_record(record_path, record)
+            if callable(input_text):
+                request["input"] = input_text()
             frame = json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n"
             if guarded is not None:
                 guarded.send(frame)
@@ -549,3 +558,106 @@ def _bridge_record_scope(
         supervises = HOST_PROCESS_SUPERVISES_NESTED_HOST
         supervision = "leased"
     return bridge_environment, record_value, record_path, supervision, supervises
+
+
+def serialize_generic_cli_host_input(request: Mapping[str, Any]) -> str:
+    """Serialize the exact JSON payload delivered on stdin to a generic-cli host."""
+    from ..quota.turn_envelope import captured_turn_host_input
+
+    host_input: Mapping[str, Any] = (
+        captured_turn_host_input(request) if "work_contract" in request else request
+    )
+    if isinstance(host_input.get("epoch_prefetch"), Mapping):
+        from .epoch_prefetch import strip_internal_epoch_prefetch_audit_fields
+
+        host_input = {
+            **host_input,
+            "epoch_prefetch": strip_internal_epoch_prefetch_audit_fields(host_input["epoch_prefetch"]),
+        }
+    if isinstance(host_input.get("semantic_unit_fold"), Mapping):
+        from .todo_unit_settlement import strip_internal_semantic_unit_fold_audit_fields
+
+        host_input = {**dict(host_input), "semantic_unit_fold": strip_internal_semantic_unit_fold_audit_fields(host_input["semantic_unit_fold"])}
+    return json.dumps(host_input, ensure_ascii=False, separators=(",", ":"))
+
+
+def run_generic_cli_host(
+    request: Mapping[str, Any],
+    *,
+    argv: Sequence[str],
+    project: Path,
+    timeout_seconds: float | None,
+    launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
+    finalize_request: HostRequestFinalizer | None = None,
+) -> dict[str, Any]:
+    # Dispatch has checked the source and its internal effect adapter before
+    # journal/cadence admission. External stdin gets the same single complete
+    # input as native model prompts, not another executable authority carrier.
+    from ..goals.first_party_host_admission import FirstPartyHostRuntimeRejected
+
+    stdout: list[str] = []
+    stderr_chars = 0
+
+    def count_stderr(text: str) -> None:
+        nonlocal stderr_chars
+        stderr_chars += len(text)
+
+    try:
+        observed = run_host_process(
+            argv,
+            project=project,
+            input_text=(
+                serialize_generic_cli_host_input(request)
+                if finalize_request is None
+                else lambda: serialize_generic_cli_host_input(finalize_request(request))
+            ),
+            timeout_seconds=timeout_seconds,
+            stdout_limit_bytes=HOST_RESULT_MAX_BYTES,
+            on_stdout=stdout.append,
+            on_stderr=count_stderr,
+            launch_guard=launch_guard,
+        )
+    except FirstPartyHostRuntimeRejected:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"ok": False, "reason": type(exc).__name__, "returncode": None}
+    if observed["outcome"] == "output_limit":
+        return {
+            "ok": False,
+            "reason": "host stdout exceeded the result budget",
+            "returncode": observed["returncode"],
+        }
+    if observed["outcome"] != "exited":
+        return {
+            "ok": False,
+            "reason": "host process " + observed["outcome"],
+            "returncode": observed["returncode"],
+        }
+    if not observed["output_complete"]:
+        return {
+            "ok": False,
+            "reason": "host output observation incomplete",
+            "returncode": observed["returncode"],
+        }
+    if observed["returncode"] != 0:
+        return {
+            "ok": False,
+            "reason": "host command returned non-zero",
+            "returncode": observed["returncode"],
+            "stderr_chars": stderr_chars,
+        }
+    try:
+        value = json.loads("".join(stdout))
+    except json.JSONDecodeError:
+        return {
+            "ok": False,
+            "reason": "host stdout is not one JSON value",
+            "returncode": 0,
+        }
+    if not isinstance(value, dict):
+        return {
+            "ok": False,
+            "reason": "host stdout must be one JSON object",
+            "returncode": 0,
+        }
+    return {"ok": True, "value": value, "returncode": 0}

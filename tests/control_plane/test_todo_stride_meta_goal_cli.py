@@ -15,12 +15,19 @@ from research_comparison_fixture import vision
 import test_quota_settlement_cli as fixture
 
 
+@pytest.fixture(autouse=True)
+def _isolated_stride_cli_runtime(tmp_path, monkeypatch):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    monkeypatch.setattr(fixture, "_INPROCESS_CLI_ENABLED", False)
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("compact", [False, True], ids=["inline", "by-reference"])
 @pytest.mark.parametrize("no_debit", [False, True], ids=["charged", "no-debit"])
 def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, monkeypatch, provider, compact, no_debit):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    # Keep compact delivery on fresh CLI processes through writeback and replay.
+    monkeypatch.setattr(fixture, "_INPROCESS_CLI_ENABLED", not compact)
     project, runtime, registry = fixture._write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     config["goals"][0]["quota"]["allowed_slots"] = 12
@@ -339,9 +346,8 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("count", [6, 7])
-def test_stride_review_keeps_the_bound_todos_open_question(tmp_path, monkeypatch, provider, count):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+def test_stride_review_keeps_the_bound_todos_open_question(tmp_path, provider, count):
+    # Exercise fresh CLI invocations for every route and generated settlement command.
     project, runtime, registry = fixture._write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     config["goals"][0]["quota"]["allowed_slots"] = 20

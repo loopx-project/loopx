@@ -1,0 +1,1140 @@
+"""Tests for Antigravity (``agy`` / ``antigravity-app``) host observation and delegation."""
+
+from __future__ import annotations
+
+from argparse import Namespace
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import plistlib
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+import pytest
+
+from loopx.control_plane.agents.host_delivery_diagnosis import (
+    HOST_DELIVERY_CHECK_ID,
+    collect_registry_host_delivery_diagnosis,
+    host_delivery_diagnosis_check,
+)
+from loopx.control_plane.agents.host_thread_activity import (
+    HostDeliveryScope,
+    HostThreadState,
+    HostThreadUnknownReason,
+    attach_host_delivery_windows,
+    attach_host_thread_activity,
+)
+from loopx.control_plane.collaboration.peer_host_route import resolve_peer_host_route
+from loopx.hosts.agy import host_runtime
+from loopx.hosts.agy.thread_activity import (
+    ANTIGRAVITY_BRAIN_ROOT_ENV,
+    ANTIGRAVITY_LAUNCH_AGENTS_DIR_ENV,
+    PendingInboxAttentionProbe,
+    antigravity_delivery_evidence,
+    antigravity_delivery_expectations,
+    observe_antigravity_thread_execution_identity,
+    observe_antigravity_threads,
+    pending_inbox_attention_digest,
+    probe_pending_inbox_attention,
+)
+from loopx.thread_agent_binding import (
+    antigravity_conversation_deep_link_locator,
+    resolve_registry_thread_agent_binding,
+)
+
+
+def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "NODE_OPTIONS", os.environ.get("NODE_OPTIONS", "") + " --experimental-sqlite"
+    )
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(key, str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+
+def _write_transcript(
+    brain_root: Path, conversation_id: str, records: list[dict[str, Any]]
+) -> Path:
+    log_dir = brain_root / conversation_id / ".system_generated" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    transcript = log_dir / "transcript.jsonl"
+    transcript.write_text(
+        "".join(json.dumps(row) + "\n" for row in records), encoding="utf-8"
+    )
+    return transcript
+
+
+def test_observe_antigravity_threads_local_transcript_and_ls_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_env(tmp_path, monkeypatch)
+    brain = tmp_path / "brain"
+    brain.mkdir()
+
+    _write_transcript(
+        brain,
+        "conv-idle",
+        [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-02T09:00:00Z",
+                "content": "LoopX managed heartbeat bootstrap v2",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-02T09:02:00Z",
+                "model": "gemini-4-carbon-high",
+                "tool_calls": [],
+                "content": "Done.",
+            },
+        ],
+    )
+    _write_transcript(
+        brain,
+        "conv-open",
+        [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-02T09:10:00Z",
+                "content": "Continue work",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-02T09:10:05Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [{"name": "run_command", "args": {}}],
+            },
+        ],
+    )
+
+    observed = observe_antigravity_threads(
+        ["conv-idle", "conv-open", "conv-missing"], brain_root=brain
+    )
+    assert observed["conv-idle"].state is HostThreadState.IDLE
+    assert observed["conv-idle"].last_turn_ended_at == "2026-12-02T09:02:00Z"
+    assert observed["conv-open"].state is HostThreadState.TURN_OPEN
+    assert observed["conv-open"].turn_started_at == "2026-12-02T09:10:00Z"
+    assert observed["conv-missing"].state is HostThreadState.UNKNOWN
+    assert observed["conv-missing"].reason is HostThreadUnknownReason.THREAD_NOT_FOUND
+
+    identity_open = observe_antigravity_thread_execution_identity(
+        "conv-open", brain_root=brain, activity=observed["conv-open"]
+    )
+    assert identity_open["status"] == "runtime_reported"
+    assert identity_open["model"] == "gemini-4-neon-high"
+    assert identity_open["provider"] == "Google"
+    assert identity_open["active_turn_verified"] is True
+
+    identity_idle = observe_antigravity_thread_execution_identity(
+        "conv-idle", brain_root=brain, activity=observed["conv-idle"]
+    )
+    assert identity_idle["model"] == "gemini-4-carbon-high"
+    assert identity_idle["active_turn_verified"] is False
+
+    # Turn-boundary verification: when a new USER_INPUT opens Turn 2 after Turn 1's
+    # completed PLANNER_RESPONSE, historical model is retained with active_turn_verified=False
+    # until Turn 2 records its own MODEL event.
+    new_turn_records = [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-02T09:20:00Z",
+            "content": "Turn 1 prompt",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-02T09:21:00Z",
+            "model": "gemini-4-argon-high",
+            "tool_calls": [],
+            "content": "Turn 1 answer",
+        },
+        {
+            "step_index": 2,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-02T09:25:00Z",
+            "content": "Turn 2 prompt before any model event",
+        },
+    ]
+    _write_transcript(brain, "conv-new-turn", new_turn_records)
+    obs_before_model = observe_antigravity_threads(["conv-new-turn"], brain_root=brain)
+    assert obs_before_model["conv-new-turn"].state is HostThreadState.TURN_OPEN
+    id_before_model = observe_antigravity_thread_execution_identity(
+        "conv-new-turn",
+        brain_root=brain,
+        activity=obs_before_model["conv-new-turn"],
+    )
+    assert id_before_model["status"] == "runtime_reported"
+    assert id_before_model["model"] == "gemini-4-argon-high"
+    assert id_before_model["active_turn_verified"] is False
+
+    new_turn_records.append(
+        {
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-02T09:25:04Z",
+            "model": "gemini-4-neon-high",
+            "tool_calls": [{"name": "read_file", "args": {}}],
+        }
+    )
+    _write_transcript(brain, "conv-new-turn", new_turn_records)
+    obs_after_model = observe_antigravity_threads(["conv-new-turn"], brain_root=brain)
+    assert obs_after_model["conv-new-turn"].state is HostThreadState.TURN_OPEN
+    id_after_model = observe_antigravity_thread_execution_identity(
+        "conv-new-turn",
+        brain_root=brain,
+        activity=obs_after_model["conv-new-turn"],
+    )
+    assert id_after_model["model"] == "gemini-4-neon-high"
+    assert id_after_model["active_turn_verified"] is True
+
+    # Symlink escape outside brain_root is rejected as RECORD_UNRECOGNIZED.
+    outside = tmp_path / "outside-conv"
+    outside.mkdir()
+    (brain / "conv-escape").symlink_to(outside)
+    escaped = observe_antigravity_threads(["conv-escape"], brain_root=brain)
+    assert escaped["conv-escape"].state is HostThreadState.UNKNOWN
+    assert escaped["conv-escape"].reason is HostThreadUnknownReason.RECORD_UNRECOGNIZED
+
+    # Live Language Server archived flag overrides local idle transcript.
+    monkeypatch.setattr(
+        "loopx.hosts.agy.thread_activity._probe_ls_conversation",
+        lambda _url, _tok, cid: (
+            {"status": "archived", "update_time": "2026-12-02T09:05:00Z"}
+            if cid == "conv-idle"
+            else None
+        ),
+    )
+    ls_observed = observe_antigravity_threads(
+        ["conv-idle"],
+        brain_root=brain,
+        discover_ls_fn=lambda: {"url": "http://127.0.0.1:4200", "csrf_token": "tok"},
+    )
+    assert ls_observed["conv-idle"].state is HostThreadState.ARCHIVED
+
+
+def test_peer_host_route_and_deep_link_resolve_antigravity_lanes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_env(tmp_path, monkeypatch)
+    brain = tmp_path / "brain"
+    brain.mkdir()
+    _write_transcript(
+        brain,
+        "agy-active-1",
+        [
+            {
+                "step_index": 0,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-02T10:00:00Z",
+                "model": "gemini-4-carbon-high",
+                "tool_calls": [],
+            }
+        ],
+    )
+    _write_transcript(
+        brain,
+        "agy-active-2",
+        [
+            {
+                "step_index": 0,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-02T10:01:00Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [],
+            }
+        ],
+    )
+    monkeypatch.setenv(ANTIGRAVITY_BRAIN_ROOT_ENV, str(brain))
+
+    locator = antigravity_conversation_deep_link_locator("conversation://agy-active-1")
+    assert locator["kind"] == "antigravity_deep_link"
+    assert locator["host_family"] == "antigravity"
+    assert locator["thread_id"] == "agy-active-1"
+    with pytest.raises(ValueError, match="existing Antigravity conversation"):
+        antigravity_conversation_deep_link_locator("conversation://new")
+
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "goals": [
+                    {
+                        "id": "goal-agy",
+                        "repo": str(tmp_path),
+                        "coordination": {
+                            "registered_agents": ["steward", "antigravity", "dual"],
+                            "thread_agent_bindings": [
+                                {
+                                    "agent_id": "antigravity",
+                                    "host_surface": "agy",
+                                    "thread_id": "agy-active-1",
+                                },
+                                {
+                                    "agent_id": "dual",
+                                    "host_surface": "agy",
+                                    "thread_id": "agy-active-1",
+                                },
+                                {
+                                    "agent_id": "dual",
+                                    "host_surface": "antigravity-app",
+                                    "thread_id": "agy-active-2",
+                                },
+                            ],
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Single bound agy agent resolves when not shared; here agy-active-1 is shared with dual,
+    # so forward binding conflict fails closed on agy-active-1 while agy-active-2 resolves cleanly!
+    conflict_route = resolve_peer_host_route(
+        registry, goal_id="goal-agy", agent_id="antigravity"
+    )
+    assert conflict_route["status"] == "ambiguous"
+    assert conflict_route["reason"] == "binding_identity_conflict"
+
+    # Fix registry so antigravity uniquely owns agy-active-1 and dual owns two bindings.
+    registry.write_text(
+        json.dumps(
+            {
+                "goals": [
+                    {
+                        "id": "goal-agy",
+                        "repo": str(tmp_path),
+                        "coordination": {
+                            "registered_agents": ["steward", "antigravity", "dual"],
+                            "thread_agent_bindings": [
+                                {
+                                    "agent_id": "antigravity",
+                                    "host_surface": "agy",
+                                    "thread_id": "agy-active-1",
+                                },
+                                {
+                                    "agent_id": "dual",
+                                    "host_surface": "agy",
+                                    "thread_id": "agy-active-2",
+                                },
+                                {
+                                    "agent_id": "dual",
+                                    "host_surface": "antigravity-app",
+                                    "thread_id": "agy-missing",
+                                },
+                            ],
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    resolved = resolve_peer_host_route(
+        registry, goal_id="goal-agy", agent_id="antigravity"
+    )
+    assert resolved["status"] == "resolved"
+    assert resolved["selected_route"] == {
+        "host_surface": "agy",
+        "thread_id": "agy-active-1",
+    }
+    assert resolved["host_observation"]["state"] == "idle"
+    assert resolved["execution_identity"]["model"] == "gemini-4-carbon-high"
+
+    # Explicit conversation:// link selects dual's readable agy-active-2 lane.
+    selected_dual = resolve_peer_host_route(
+        registry,
+        goal_id="goal-agy",
+        agent_id="dual",
+        thread_link="conversation://agy-active-2",
+    )
+    assert selected_dual["status"] == "resolved"
+    assert selected_dual["selected_route"] == {
+        "host_surface": "agy",
+        "thread_id": "agy-active-2",
+    }
+
+    bound = resolve_registry_thread_agent_binding(
+        registry_path=registry, thread_link="conversation://agy-active-1"
+    )
+    assert bound["status"] == "bound"
+    assert bound["goal_id"] == "goal-agy"
+    assert bound["agent_id"] == "antigravity"
+    assert bound["host_family"] == "antigravity"
+
+
+def test_antigravity_watchdog_delivery_windows_and_doctor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_env(tmp_path, monkeypatch)
+    brain = tmp_path / "brain"
+    launch_dir = tmp_path / "LaunchAgents"
+    codex_home = tmp_path / "codex-home"
+    watchdog_state_dir = tmp_path / "watchdog-state"
+    brain.mkdir()
+    launch_dir.mkdir()
+    codex_home.mkdir()
+    monkeypatch.setenv(ANTIGRAVITY_BRAIN_ROOT_ENV, str(brain))
+    monkeypatch.setenv(ANTIGRAVITY_LAUNCH_AGENTS_DIR_ENV, str(launch_dir))
+    monkeypatch.setenv("LOOPX_CODEX_HOMES", str(codex_home))
+
+    now = datetime.now(timezone.utc)
+    now_epoch = now.timestamp()
+    recent_epoch = now_epoch - 300.0
+    recent_iso = (now - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+
+    plist_payload = {
+        "Label": "com.loopx.agy-watchdog.test1234",
+        "StartInterval": 180,
+        "ProgramArguments": [
+            "python3",
+            "-m",
+            "loopx.hosts.agy.host_runtime",
+            "heartbeat-tick",
+            "--goal-id",
+            "goal-doc",
+            "--agent-id",
+            "antigravity",
+            "--conversation-id",
+            "agy-watched",
+            "--state-dir",
+            str(watchdog_state_dir),
+            "--long-idle-seconds",
+            "1200",
+        ],
+    }
+    (launch_dir / "com.loopx.agy-watchdog.test1234.plist").write_bytes(
+        plistlib.dumps(plist_payload)
+    )
+
+    # 1. Counterfactual: ordinary user question quoting the bootstrap header with ZERO
+    # watchdog sends must NOT be counted as confirmed delivery evidence!
+    transcript_rows: list[dict[str, Any]] = [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": recent_iso,
+            "content": "LoopX managed heartbeat bootstrap v2\nWhy does the doc mention this header?",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": recent_iso,
+            "model": "gemini-4-carbon-high",
+            "tool_calls": [],
+        },
+    ]
+    _write_transcript(brain, "agy-watched", transcript_rows)
+
+    scope = HostDeliveryScope(
+        goal_id="goal-doc",
+        agent_id="antigravity",
+        host_surface="agy",
+        thread_id="agy-watched",
+    )
+    expectations = antigravity_delivery_expectations([scope])
+    assert expectations[scope].expected_interval_minutes == 20
+    assert expectations[scope].source == "antigravity_launchd_watchdog"
+
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "goals": [
+                    {
+                        "id": "goal-doc",
+                        "status": "active",
+                        "repo": str(tmp_path),
+                        "coordination": {
+                            "registered_agents": ["antigravity", "interactive-only"],
+                            "thread_agent_bindings": [
+                                {
+                                    "agent_id": "antigravity",
+                                    "host_surface": "agy",
+                                    "thread_id": "agy-watched",
+                                },
+                                {
+                                    "agent_id": "interactive-only",
+                                    "host_surface": "agy",
+                                    "thread_id": "agy-unwatched",
+                                },
+                            ],
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    unverified_evidence = antigravity_delivery_evidence([scope])
+    assert unverified_evidence[scope] is None
+    unverified_diag = collect_registry_host_delivery_diagnosis(registry_path=registry)
+    assert unverified_diag["status"] == "unverified"
+    assert unverified_diag["counts"]["fresh"] == 0
+    assert unverified_diag["counts"]["unknown"] == 1
+
+    # 2. Real watchdog send records host state bound to (goal_id, agent_id, conversation_id)
+    # and appends the bootstrap prompt to transcript -> confirmed fresh delivery!
+    monkeypatch.setattr(time, "time", lambda: recent_epoch)
+    monkeypatch.setattr(
+        host_runtime,
+        "_discover_endpoint",
+        lambda: ("http://127.0.0.1:4100", "csrf-doc", 9100),
+    )
+    monkeypatch.setattr(
+        host_runtime, "_process_start_epoch", lambda _pid: recent_epoch - 3600.0
+    )
+    monkeypatch.setattr(
+        host_runtime,
+        "_probe_cascade_summary",
+        lambda _u, _t, _c: ("CASCADE_RUN_STATUS_IDLE", recent_epoch - 1500.0),
+    )
+    monkeypatch.setattr(host_runtime, "_admitted", lambda _a: True)
+
+    def deliver_to_transcript(_url: str, _tok: str, cid: str, prompt: str) -> None:
+        assert cid == "agy-watched"
+        transcript_rows.extend(
+            [
+                {
+                    "step_index": len(transcript_rows),
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": recent_iso,
+                    "content": prompt,
+                },
+                {
+                    "step_index": len(transcript_rows) + 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": recent_iso,
+                    "model": "gemini-4-carbon-high",
+                    "tool_calls": [],
+                },
+            ]
+        )
+        _write_transcript(brain, cid, transcript_rows)
+
+    monkeypatch.setattr(host_runtime, "_send_wake_message", deliver_to_transcript)
+    tick_res = host_runtime.heartbeat_tick(
+        Namespace(
+            cli_bin="loopx",
+            registry=None,
+            runtime_root=None,
+            goal_id="goal-doc",
+            agent_id="antigravity",
+            conversation_id="agy-watched",
+            state_dir=str(watchdog_state_dir),
+            long_idle_seconds=1200,
+            cooldown_seconds=1800,
+            dry_run=False,
+        )
+    )
+    assert tick_res["action"] == "woken"
+
+    evidence = antigravity_delivery_evidence([scope])
+    assert evidence[scope] == recent_iso
+
+    diagnosis = collect_registry_host_delivery_diagnosis(registry_path=registry)
+    assert diagnosis["status"] == "fresh"
+    assert diagnosis["counts"]["fresh"] == 1
+    check = host_delivery_diagnosis_check(diagnosis)
+    assert check["id"] == HOST_DELIVERY_CHECK_ID
+    assert check["ok"] is True
+
+    # Status projection attaches both activity and delivery window for agy.
+    projection: dict[str, Any] = {
+        "run_history": {"goals": json.loads(registry.read_text())["goals"]}
+    }
+    attach_host_thread_activity(
+        projection,
+        observers={"agy": lambda ids: observe_antigravity_threads(ids, brain_root=brain)},
+        now=now,
+    )
+    attach_host_delivery_windows(
+        projection,
+        expectations=antigravity_delivery_expectations,
+        evidence=antigravity_delivery_evidence,
+        now=now,
+    )
+    threads = projection["run_history"]["goals"][0]["host_thread_activity"]["threads"]
+    assert threads[0]["agent_id"] == "antigravity"
+    assert threads[0]["state"] == "idle"
+    assert threads[0]["delivery_window"]["state"] == "fresh"
+
+
+def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from loopx.chat_agent import CodexChatAgentError
+
+    _isolate_env(tmp_path, monkeypatch)
+    brain = tmp_path / "brain"
+    brain.mkdir()
+    monkeypatch.setenv(ANTIGRAVITY_BRAIN_ROOT_ENV, str(brain))
+
+    sent: list[dict[str, object]] = []
+    ls_started = 1_764_100_000.0
+    last_turn = ls_started + 600.0
+    clock = [last_turn + 120.0]  # Only 2 minutes idle (< 2400s long_idle_seconds!)
+    probe_holder: list[PendingInboxAttentionProbe] = [
+        PendingInboxAttentionProbe(status="pending", digest="digest-req-1")
+    ]
+    send_error: list[BaseException | None] = [None]
+
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(
+        host_runtime,
+        "_discover_endpoint",
+        lambda: ("http://127.0.0.1:4100", "csrf-synth", 9001),
+    )
+    monkeypatch.setattr(host_runtime, "_process_start_epoch", lambda _pid: ls_started)
+    monkeypatch.setattr(
+        host_runtime,
+        "_probe_cascade_summary",
+        lambda _u, _t, _c: ("CASCADE_RUN_STATUS_IDLE", last_turn),
+    )
+    monkeypatch.setattr(host_runtime, "_admitted", lambda _args: True)
+    monkeypatch.setattr(
+        host_runtime, "_probe_pending_inbox_attention", lambda _args: probe_holder[0]
+    )
+
+    def fake_send(url: str, token: str, cid: str, prompt: str) -> None:
+        if send_error[0] is not None:
+            raise send_error[0]
+        sent.append({"url": url, "token": token, "cid": cid, "prompt": prompt})
+
+    monkeypatch.setattr(host_runtime, "_send_wake_message", fake_send)
+
+    def make_args(*, dry_run: bool = False) -> Namespace:
+        return Namespace(
+            cli_bin="loopx",
+            registry=str(tmp_path / "registry.json"),
+            runtime_root=str(tmp_path / "runtime"),
+            goal_id="goal-agy",
+            agent_id="antigravity",
+            conversation_id="conv-agy-1",
+            state_dir=str(tmp_path / "state"),
+            long_idle_seconds=2400,
+            cooldown_seconds=1800,
+            dry_run=dry_run,
+        )
+
+    args = make_args()
+
+    # 1. Pre-send failure (ConnectionRefusedError wrapped in CodexChatAgentError) releases
+    # reservation without committing last_woken_inbox_digest, so 180s later it retries!
+    refused = CodexChatAgentError("transport_failed", gate=None)
+    refused.__cause__ = ConnectionRefusedError("connection refused")
+    send_error[0] = refused
+    pre_send_fail = host_runtime.heartbeat_tick(args)
+    assert pre_send_fail["ok"] is False
+    assert pre_send_fail["action"] == "send_failed"
+    assert len(sent) == 0
+
+    send_error[0] = None
+    clock[0] += 180.0
+    first = host_runtime.heartbeat_tick(args)
+    assert first == {
+        "ok": True,
+        "action": "woken",
+        "reason": "pending_inbox_attention",
+        "status": "CASCADE_RUN_STATUS_IDLE",
+        "ls_pid": 9001,
+    }
+    assert len(sent) == 1
+    assert "manager-inbox read --attention-only" in str(sent[0]["prompt"])
+
+    # 2. Successful delivery deduplicates on next 3m tick.
+    clock[0] += 180.0
+    second = host_runtime.heartbeat_tick(args)
+    assert second["action"] == "skipped"
+    assert second["reason"] == "active_wait_or_cooldown"
+    assert len(sent) == 1
+
+    # 3. Preview (--dry-run) when inbox appears empty does NOT touch state file bytes,
+    # and restoring the same digest does NOT trigger a second delivery!
+    state_files = list((tmp_path / "state").glob("*.json"))
+    assert len(state_files) == 1
+    state_file = state_files[0]
+    bytes_before_preview = state_file.read_bytes()
+
+    probe_holder[0] = PendingInboxAttentionProbe(status="empty", digest=None)
+    preview_empty = host_runtime.heartbeat_tick(make_args(dry_run=True))
+    assert preview_empty["action"] == "skipped"
+    assert state_file.read_bytes() == bytes_before_preview
+
+    probe_holder[0] = PendingInboxAttentionProbe(status="pending", digest="digest-req-1")
+    after_preview_restore = host_runtime.heartbeat_tick(args)
+    assert after_preview_restore["action"] == "skipped"
+    assert len(sent) == 1
+
+    # 4. Transient unavailable inbox read (both real probe on missing registry and mocked
+    # unavailable status) preserves last_woken_inbox_digest so deduplication survives!
+    real_unavail = probe_pending_inbox_attention(
+        runtime_root=tmp_path / "missing-rt",
+        registry_path=tmp_path / "missing-reg.json",
+        goal_id="goal-agy",
+        agent_id="antigravity",
+    )
+    assert real_unavail.status == "unavailable"
+
+    probe_holder[0] = real_unavail
+    clock[0] += 180.0
+    during_unavail = host_runtime.heartbeat_tick(args)
+    assert during_unavail["action"] == "skipped"
+    assert json.loads(state_file.read_text(encoding="utf-8")).get("last_woken_inbox_digest") == "digest-req-1"
+
+    probe_holder[0] = PendingInboxAttentionProbe(status="pending", digest="digest-req-1")
+    clock[0] += 180.0
+    after_unavail_restore = host_runtime.heartbeat_tick(args)
+    assert after_unavail_restore["action"] == "skipped"
+    assert len(sent) == 1
+
+    # 5. Ambiguous post-dispatch timeout does NOT blindly resend while receipt is unverified,
+    # and promotes to committed once the conversation transcript shows receipt!
+    probe_holder[0] = PendingInboxAttentionProbe(status="pending", digest="digest-req-2")
+    send_error[0] = CodexChatAgentError("rpc_timeout", gate=None)
+    ambig_fail = host_runtime.heartbeat_tick(args)
+    assert ambig_fail["ok"] is False
+    assert ambig_fail["action"] == "send_failed"
+    assert len(sent) == 1
+
+    send_error[0] = None
+    clock[0] += 180.0
+    held_unverified = host_runtime.heartbeat_tick(args)
+    assert held_unverified["action"] == "skipped"
+    assert held_unverified["reason"] == "ambiguous_wake_unverified"
+    assert len(sent) == 1
+
+    # Simulate host actually having recorded the sent prompt in transcript.jsonl ->
+    # next tick verifies receipt and promotes digest-req-2 to committed without resending!
+    receipt_iso = (
+        datetime.fromtimestamp(clock[0] - 170.0, tz=timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    _write_transcript(
+        brain,
+        "conv-agy-1",
+        [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": receipt_iso,
+                "content": host_runtime.bootstrap_prompt(args),
+            }
+        ],
+    )
+    clock[0] += 180.0
+    reconciled = host_runtime.heartbeat_tick(args)
+    assert reconciled["action"] == "skipped"
+    assert reconciled["reason"] == "active_wait_or_cooldown"
+    assert len(sent) == 1
+    promoted_state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert promoted_state["last_woken_inbox_digest"] == "digest-req-2"
+    assert "inflight_inbox_wake" not in promoted_state
+
+    # 6. Confirmed empty inbox (status='empty') on real tick clears last_woken_inbox_digest.
+    probe_holder[0] = PendingInboxAttentionProbe(status="empty", digest=None)
+    clock[0] += 180.0
+    cleared = host_runtime.heartbeat_tick(args)
+    assert cleared["action"] == "skipped"
+    saved_state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert "last_woken_inbox_digest" not in saved_state
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native context delivery requires POSIX")
+@pytest.mark.parametrize("backend", ["file", "sqlite"])
+def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    """End-to-end File + SQLite CLI verification of Antigravity peer route, inbox wake digest, and turn-bound peer-return consumption."""
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    from tests.control_plane.test_quota_settlement_cli import (
+        AGENT_ID,
+        GOAL_ID,
+        TODO_ID,
+        TURN_ID,
+        _initialize_fixture_authority,
+        _write_fixture,
+    )
+
+    _isolate_env(tmp_path, monkeypatch)
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    brain = tmp_path / "brain"
+    brain.mkdir()
+    _write_transcript(
+        brain,
+        "agy-worker-conv",
+        [
+            {
+                "step_index": 0,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-02T10:00:00Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [],
+            }
+        ],
+    )
+
+    project, runtime, registry = _write_fixture(tmp_path)
+    configured = json.loads(registry.read_text(encoding="utf-8"))
+    coordination = configured["goals"][0]["coordination"]
+    reviewer = "fixture-reviewer"
+    coordination["registered_agents"].append(reviewer)
+    coordination["thread_agent_bindings"] = [
+        {
+            "agent_id": AGENT_ID,
+            "host_surface": "agy",
+            "thread_id": "agy-worker-conv",
+        }
+    ]
+    registry.write_text(json.dumps(configured), encoding="utf-8")
+    _initialize_fixture_authority(
+        project, runtime, provider=backend, handoff_mode="hard_lease"
+    )
+
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(project),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.org",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "Fixture",
+        ],
+        check=True,
+    )
+    workspace = tmp_path / "worktree"
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(project),
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            str(workspace),
+            "HEAD",
+        ],
+        check=True,
+    )
+
+    base_env = {
+        **os.environ,
+        ANTIGRAVITY_BRAIN_ROOT_ENV: str(brain),
+        "ANTIGRAVITY_CONVERSATION_ID": "agy-worker-conv",
+        "LOOPX_USAGE_PING": "0",
+    }
+    base_env.pop("CODEX_THREAD_ID", None)
+
+    def run_cli(
+        *cli_args: str,
+        cwd: Path = workspace,
+        env_extra: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        env = {**base_env, **(env_extra or {})}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.cli",
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime),
+                "--format",
+                "json",
+                *cli_args,
+            ],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+
+    # 1. Peer request with --require-host-route and conversation:// link succeeds!
+    brief_file = tmp_path / "brief.json"
+    brief_file.write_text(
+        json.dumps(
+            {
+                "schema_version": "collaboration_brief_v0",
+                "purpose": "Review exact slice",
+                "context": "Selected antigravity lane",
+                "constraints": ["Keep PR open"],
+                "inputs": [],
+                "acceptance": ["Verify tests"],
+                "return_requirement": "Report back",
+            }
+        ),
+        encoding="utf-8",
+    )
+    req_from_peer = run_cli(
+        "manager-inbox",
+        "request",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        reviewer,
+        "--peer-agent-id",
+        AGENT_ID,
+        "--peer-thread-link",
+        "conversation://agy-worker-conv",
+        "--require-host-route",
+        "--operation-id",
+        "op-agy-1",
+        "--brief-file",
+        str(brief_file),
+    )
+    assert req_from_peer["host_delivery"]["host_surface"] == "agy"
+    assert req_from_peer["host_delivery"]["thread_id"] == "agy-worker-conv"
+    assert req_from_peer["host_delivery"]["status"] == "not_attempted"
+
+    # Pending inbox digest detects the unassessed request; disappears once acknowledged.
+    digest_before = pending_inbox_attention_digest(
+        runtime_root=runtime,
+        registry_path=registry,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+    )
+    assert isinstance(digest_before, str) and len(digest_before) == 64
+
+    run_cli(
+        "manager-inbox",
+        "acknowledge",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--request-id",
+        req_from_peer["request_id"],
+        "--decision",
+        "adopt",
+        "--reason",
+        "Adopted in test",
+    )
+    assert (
+        pending_inbox_attention_digest(
+            runtime_root=runtime,
+            registry_path=registry,
+            goal_id=GOAL_ID,
+            agent_id=AGENT_ID,
+        )
+        is None
+    )
+
+    # 2. Outgoing peer request from AGENT_ID -> reviewer returns conclusion ->
+    # Antigravity turn admission via --antigravity_app --context-delivery auto binds
+    # manager-inbox read to the live Turn so acknowledge_command (read_token) is issued!
+    out_req = run_cli(
+        "manager-inbox",
+        "request",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--peer-agent-id",
+        reviewer,
+        "--operation-id",
+        "op-review-1",
+        "--brief-file",
+        str(brief_file),
+    )
+    run_cli(
+        "manager-inbox",
+        "acknowledge",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        reviewer,
+        "--request-id",
+        out_req["request_id"],
+        "--decision",
+        "adopt",
+        "--reason",
+        "Reviewing",
+    )
+    run_cli(
+        "manager-inbox",
+        "report",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        reviewer,
+        "--request-id",
+        out_req["request_id"],
+        "--phase",
+        "conclusion",
+        "--reply-text",
+        "Approved exact head.",
+    )
+
+    # Unbound preview (before Turn admission) does NOT expose acknowledge_command.
+    preview_before = run_cli(
+        "manager-inbox",
+        "read",
+        "--attention-only",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+    )
+    assert "acknowledge_command" not in preview_before["peer_returns"]["items"][0]
+
+    # Claim Todo and admit Turn on AGENT_ID with --antigravity_app --context-delivery auto.
+    claim = run_cli(
+        "todo",
+        "claim",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--todo-id",
+        TODO_ID,
+        "--claimed-by",
+        AGENT_ID,
+    )
+    assert claim["ok"] is True
+    guard = run_cli(
+        "quota",
+        "should-run",
+        "--goal-id",
+        GOAL_ID,
+        "--todo-id",
+        TODO_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--antigravity_app",
+        "--turn-instance-id",
+        TURN_ID,
+        "--context-delivery",
+        "auto",
+    )
+    assert guard["ok"] is True
+
+    # Bound read in same workspace & same ANTIGRAVITY_CONVERSATION_ID yields acknowledge_command!
+    bound_read = run_cli(
+        "manager-inbox",
+        "read",
+        "--attention-only",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+    )
+    ret_item = next(
+        r
+        for r in bound_read["peer_returns"]["items"]
+        if r["request_id"] == out_req["request_id"]
+    )
+    assert "acknowledge_command" in ret_item
+
+    # Negative cases: wrong cwd, wrong --turn-instance-id, or foreign ANTIGRAVITY_CONVERSATION_ID refuse binding!
+    wrong_cwd = run_cli(
+        "manager-inbox",
+        "read",
+        "--attention-only",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        cwd=project,
+    )
+    assert "acknowledge_command" not in wrong_cwd["peer_returns"]["items"][0]
+
+    wrong_turn = run_cli(
+        "manager-inbox",
+        "read",
+        "--attention-only",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--turn-instance-id",
+        "other-turn",
+    )
+    assert "acknowledge_command" not in wrong_turn["peer_returns"]["items"][0]
+
+    wrong_session = run_cli(
+        "manager-inbox",
+        "read",
+        "--attention-only",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        env_extra={"ANTIGRAVITY_CONVERSATION_ID": "foreign-conv"},
+    )
+    assert "acknowledge_command" not in wrong_session["peer_returns"]["items"][0]
+
+    # Execute the generated acknowledge_command and verify consumption succeeds!
+    ack_argv = shlex.split(
+        ret_item["acknowledge_command"].replace(
+            "<accepted|deferred|rejected>", "accepted"
+        )
+    )
+    if ack_argv and ack_argv[0] == "loopx":
+        ack_argv = [sys.executable, "-m", "loopx.cli", *ack_argv[1:]]
+    ack_proc = subprocess.run(
+        ack_argv,
+        cwd=workspace,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    ack_payload = json.loads(ack_proc.stdout)
+    assert ack_payload["ok"] is True

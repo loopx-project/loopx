@@ -301,6 +301,16 @@ def test_situation_is_prompt_independent_and_fingerprints_material_changes() -> 
     assert preview["provider_call_count"] == 0
 
 
+def _recall_with_checkpoints(config, provider):
+    return run_agent_turn_recall(
+        config,
+        situation(),
+        observed_at="2026-08-02T10:00:00+00:00",
+        read_authority_checkpoints=checkpoints(config),
+        provider=provider,
+    )
+
+
 def test_recall_injects_private_guidance_without_granting_authority(
     tmp_path: Path,
 ) -> None:
@@ -309,13 +319,7 @@ def test_recall_injects_private_guidance_without_granting_authority(
         active_record(config, expires_at="2026-08-03T00:00:00+00:00")
     )
 
-    result = run_agent_turn_recall(
-        config,
-        situation(),
-        observed_at="2026-08-02T10:00:00+00:00",
-        read_authority_checkpoints=checkpoints(config),
-        provider=provider,
-    )
+    result = _recall_with_checkpoints(config, provider)
 
     assert result["status"] == "applied"
     assert result["provider_call_count"] == 1
@@ -331,13 +335,7 @@ def test_wrong_peer_blocks_before_provider_call(tmp_path: Path) -> None:
     config = normalized_config(tmp_path, peer_ref="agent:other")
     provider = RecallProvider()
 
-    result = run_agent_turn_recall(
-        config,
-        situation(),
-        observed_at="2026-08-02T10:00:00+00:00",
-        read_authority_checkpoints=checkpoints(config),
-        provider=provider,
-    )
+    result = _recall_with_checkpoints(config, provider)
 
     assert result["status"] == "not_available"
     assert provider.calls == 0
@@ -351,13 +349,7 @@ def test_expired_memory_is_not_injected(tmp_path: Path) -> None:
         active_record(config, expires_at="2026-08-02T09:59:59+00:00")
     )
 
-    result = run_agent_turn_recall(
-        config,
-        situation(),
-        observed_at="2026-08-02T10:00:00+00:00",
-        read_authority_checkpoints=checkpoints(config),
-        provider=provider,
-    )
+    result = _recall_with_checkpoints(config, provider)
 
     assert result["status"] == "not_available"
     assert result["context"]["guidance"] == []
@@ -368,13 +360,7 @@ def test_provider_failure_fails_open_without_user_gate(tmp_path: Path) -> None:
     config = normalized_config(tmp_path)
     provider = RecallProvider(unavailable=True)
 
-    result = run_agent_turn_recall(
-        config,
-        situation(),
-        observed_at="2026-08-02T10:00:00+00:00",
-        read_authority_checkpoints=checkpoints(config),
-        provider=provider,
-    )
+    result = _recall_with_checkpoints(config, provider)
 
     assert result["status"] == "provider_unavailable"
     assert result["context"]["guidance"] == []

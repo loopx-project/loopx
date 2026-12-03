@@ -6,7 +6,7 @@ import sys
 import pytest
 
 from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
-from loopx.chat_manager_context import manager_turn_context
+from loopx.chat.manager_context import manager_turn_context
 from loopx.capabilities.manager_context.inspection import manager_index
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.status import collect_status

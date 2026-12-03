@@ -49,14 +49,18 @@ PROVIDER_TOKENS = (
 )
 
 
+def _public_kanban_config():
+    return LarkKanbanConfig(
+        base_token="base_public_fixture",
+        table_id="tbl_public_fixture",
+        cli_bin="lark-cli",
+        identity="user",
+    )
+
+
 def _kanban_record_text(title: str, *, sink_visibility: str, tmp_path: Path) -> str:
     packet = sync_loopx_projection_to_lark_kanban(
-        LarkKanbanConfig(
-            base_token="base_public_fixture",
-            table_id="tbl_public_fixture",
-            cli_bin="lark-cli",
-            identity="user",
-        ),
+        _public_kanban_config(),
         projection={
             "schema_version": "goal_channel_projection_v0",
             "goal_id": "goal_public_fixture",
@@ -139,12 +143,7 @@ def _sync_todos_record_text(title: str, *, tmp_path: Path) -> str:
         encoding="utf-8",
     )
     packet = sync_loopx_todos_to_lark_kanban(
-        LarkKanbanConfig(
-            base_token="base_public_fixture",
-            table_id="tbl_public_fixture",
-            cli_bin="lark-cli",
-            identity="user",
-        ),
+        _public_kanban_config(),
         registry_path=registry_path,
         goal_id="goal_public_fixture",
     )
@@ -519,12 +518,7 @@ def test_heartbeat_writeback_redacts_worker_output(tmp_path: Path) -> None:
         }
 
     packet = lark_kanban_heartbeat(
-        LarkKanbanConfig(
-            base_token="base_public_fixture",
-            table_id="tbl_public_fixture",
-            cli_bin="lark-cli",
-            identity="user",
-        ),
+        _public_kanban_config(),
         fixture=_heartbeat_fixture(),
         worker_command="echo fixture",
         execute_worker=True,
@@ -556,12 +550,7 @@ def test_heartbeat_redacts_private_key_body_from_worker_outputs(tmp_path: Path) 
         }
 
     packet = lark_kanban_heartbeat(
-        LarkKanbanConfig(
-            base_token="base_public_fixture",
-            table_id="tbl_public_fixture",
-            cli_bin="lark-cli",
-            identity="user",
-        ),
+        _public_kanban_config(),
         fixture=_heartbeat_fixture(),
         worker_command="echo fixture",
         execute_worker=True,
@@ -736,12 +725,7 @@ def test_record_upsert_command_redacts_nested_credentials() -> None:
     credential = "gh" "p_" + "A" * 36
 
     command = build_record_upsert_command(
-        LarkKanbanConfig(
-            base_token="base_public_fixture",
-            table_id="tbl_public_fixture",
-            cli_bin="lark-cli",
-            identity="user",
-        ),
+        _public_kanban_config(),
         record_id=None,
         values={"Evidence": [{"text": f"token {credential}"}]},
     )
@@ -753,12 +737,7 @@ def test_record_upsert_command_redacts_nested_credentials() -> None:
 def test_seed_writers_default_to_shared_and_redact_nested_values() -> None:
     credential = "gh" "p_" + "A" * 36
     local_path = r"C:\Users\operator\private"
-    config = LarkKanbanConfig(
-        base_token="base_public_fixture",
-        table_id="tbl_public_fixture",
-        cli_bin="lark-cli",
-        identity="user",
-    )
+    config = _public_kanban_config()
     task = {
         "Task": f"Rotate {credential}",
         "Workdir": local_path,

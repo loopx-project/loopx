@@ -335,6 +335,123 @@ def test_host_result_contract_failure_retries_with_remediation_prompt(tmp_path: 
     assert "replan_successor_json" in seen_prompts[1]
 
 
+def test_retry_remediation_surfaces_host_result_contract_for_todo_bound_turn() -> None:
+    from loopx.control_plane.turn_driver.recovery import host_result_contract_retry_remediation
+
+    journal = {
+        "schema_version": "loopx_turn_journal_v0",
+        "plan": {
+            "action": "execute_selected_todo",
+            "turn_envelope": {
+                "effective_action": "execute_selected_todo",
+                "selected_todo_id": "todo_fixture0001",
+            },
+        },
+        "outcome": {
+            "status": "failed",
+            "validation_stage": "host_result_contract",
+        },
+        "status": "failed",
+        "validation_stage": "host_result_contract",
+        "result_kind": "validation_failed",
+        "reason": (
+            "host_result_contract failed: "
+            "host_result.work_evidence[0] contains disallowed path "
+            "/tmp/loopx-benchmark-research/out.txt"
+        ),
+        "steps": {
+            "host_execute": {"status": "completed"},
+            "host_result_contract": {
+                "status": "failed",
+                "errors": [
+                    "host_result.work_evidence[0] contains disallowed path "
+                    "/tmp/loopx-benchmark-research/out.txt"
+                ],
+            },
+        },
+    }
+    remediation = host_result_contract_retry_remediation(journal)
+    assert remediation is not None
+    assert "work_evidence[0]" in remediation
+    assert "/tmp/loopx-benchmark-research/out.txt" not in remediation
+
+    legacy_prompt = render_prompt({
+        "primary_action": "Execute todo_fixture0001",
+        "write_scope": ["docs/**"],
+        "workspace_guard": {"allowed": True},
+        "retry_remediation": remediation,
+    })
+    assert "work_evidence[0]" in legacy_prompt
+    assert "/tmp/loopx-benchmark-research/out.txt" not in legacy_prompt
+
+
+def test_todo_bound_turn_failed_host_result_contract_reinvokes_host_with_remediation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, runtime, registry = _write_live_fixture(tmp_path, provider="file")
+    host_project = project / "isolated-host-workspace"
+    host_project.mkdir()
+
+    seen_prompts: list[str] = []
+    seen_remediation: list[str] = []
+    calls = {"host": 0}
+
+    def responder(request: Mapping[str, Any], prompt: str, _schema: dict[str, Any]) -> dict[str, Any]:
+        calls["host"] += 1
+        seen_prompts.append(prompt)
+        seen_remediation.append(str(request.get("retry_remediation") or ""))
+        (host_project / "done.txt").write_text("ok", encoding="utf-8")
+        if calls["host"] == 1:
+            work_evidence = ["/tmp/loopx-benchmark-research/private.log"]
+        else:
+            work_evidence = ["artifact:done.txt"]
+        return {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": request["turn_key"],
+            "result_kind": "validated_completion",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "fixture_done",
+            "recommended_action": "Next",
+            "next_action": "Next",
+            "delivery_batch_scale": "implementation",
+            "delivery_outcome": "outcome_progress",
+            "vision_unchanged_reason": "Done.",
+            "path_delta_mode": "unchanged",
+            "agent_vision_json": "",
+            "progress_observation_json": "",
+            "replan_successor_json": "",
+            "summary": "Completed fixture todo.",
+            "work_evidence": work_evidence,
+            "validation_evidence": ["check:done.txt"],
+        }
+
+    _patch_codex_cli_host(monkeypatch, responder)
+    val_script = (
+        "import json, pathlib, sys; json.load(sys.stdin); "
+        "raise SystemExit(0 if pathlib.Path('done.txt').exists() else 1)"
+    )
+    base_args = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--validation-command-json", json.dumps([sys.executable, "-c", val_script]),
+        "--no-global-sync", "--execute",
+    ]
+    rc1, out1 = _cli_json(base_args)
+    assert rc1 != 0, out1
+    assert out1["validation_stage"] == "host_result_contract", out1
+
+    rc2, out2 = _cli_json([*base_args, "--retry-failed-turn"])
+    assert rc2 == 0, out2
+    assert out2["status"] == "committed", out2
+    assert calls["host"] == 2
+    assert seen_remediation[0] == ""
+    assert "work_evidence[0]" in seen_remediation[1]
+    assert "work_evidence[0]" in seen_prompts[1]
+    assert "/tmp/loopx-benchmark-research/private.log" not in seen_remediation[1]
+    assert "/tmp/loopx-benchmark-research/private.log" not in seen_prompts[1]
+
+
 def _cli_json(argv: list[str]) -> tuple[int, dict[str, Any]]:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -393,6 +510,13 @@ def _complete_initial_todo(
     ])
     assert rc == 0, out
     return out
+
+
+def _list_fixture_todos(registry, runtime):
+    return _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture",
+    ])
 
 
 def test_e2e_turn_run_once_create_successor_links_outcome_and_replays(
@@ -502,10 +626,7 @@ def test_e2e_turn_run_once_create_successor_links_outcome_and_replays(
     assert out["effects"]["state_written"] is True
     assert out["effects"]["quota_spent"] is True
 
-    _, listed = _cli_json([
-        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
-        "todo", "list", "--goal-id", "loopx-turn-fixture",
-    ])
+    _, listed = _list_fixture_todos(registry, runtime)
     todos = listed["todos"]
     open_successors = [t for t in todos if t.get("status") == "open" and t.get("target_key") == "followup-verify"]
     assert len(open_successors) == 1
@@ -590,10 +711,7 @@ def test_e2e_turn_run_once_settle_no_followup(
     rc, out = _cli_json(argv)
     assert rc == 0, out
     assert out["status"] == "committed"
-    _, listed = _cli_json([
-        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
-        "todo", "list", "--goal-id", "loopx-turn-fixture",
-    ])
+    _, listed = _list_fixture_todos(registry, runtime)
     done_todo = next(t for t in listed["todos"] if t["todo_id"] == "todo_fixture0001")
     assert done_todo["no_followup"] is True
     assert done_todo["completion_continuation"] == "no_followup"
@@ -678,10 +796,7 @@ def test_settle_no_followup_invalid_explore_rejects_before_todo_mutation_and_rec
     assert out_fail["validation_stage"] == "task_postcondition", out_fail
     assert out_fail["receipt"]["failed_phase"] == "validation", out_fail
 
-    _, listed = _cli_json([
-        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
-        "todo", "list", "--goal-id", "loopx-turn-fixture",
-    ])
+    _, listed = _list_fixture_todos(registry, runtime)
     trigger_todo = next(t for t in listed["todos"] if t["todo_id"] == "todo_fixture0001")
     assert trigger_todo["completion_continuation"] == "active_goal"
     assert not trigger_todo.get("no_followup")
@@ -696,13 +811,21 @@ def test_settle_no_followup_invalid_explore_rejects_before_todo_mutation_and_rec
     assert rc_ok == 0, out_ok
     assert out_ok["status"] == "committed"
     assert calls["host"] == 2
-    _, listed_after = _cli_json([
-        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
-        "todo", "list", "--goal-id", "loopx-turn-fixture",
-    ])
+    _, listed_after = _list_fixture_todos(registry, runtime)
     settled_todo = next(t for t in listed_after["todos"] if t["todo_id"] == "todo_fixture0001")
     assert settled_todo["completion_continuation"] == "no_followup"
     assert settled_todo["no_followup"] is True
+
+
+def _successor_proposal():
+    return {
+        "schema_version": "turn_replan_successor_v0",
+        "mode": "create_successor",
+        "text": "Follow-up step",
+        "priority": "P1",
+        "action_kind": "implement",
+        "target_key": "followup-step",
+    }
 
 
 def _assert_writeback_abort_defers_and_same_turn_resume_publishes_once(
@@ -734,14 +857,7 @@ def _assert_writeback_abort_defers_and_same_turn_resume_publishes_once(
             "vision_unchanged_reason": "Same path.",
             "agent_vision_json": "",
             "progress_observation_json": "",
-            "replan_successor_json": json.dumps({
-                "schema_version": "turn_replan_successor_v0",
-                "mode": "create_successor",
-                "text": "Follow-up step",
-                "priority": "P1",
-                "action_kind": "implement",
-                "target_key": "followup-step",
-            }),
+            "replan_successor_json": json.dumps(_successor_proposal()),
             "summary": "Attempt writeback.",
             "work_evidence": ["artifact:plan"],
             "validation_evidence": ["check:plan"],
@@ -766,10 +882,7 @@ def _assert_writeback_abort_defers_and_same_turn_resume_publishes_once(
     assert "effect_attempts" not in journal
     assert journal["settlement_result"]["failure"]["kind"] == "writeback_rejected"
 
-    _, listed_fail = _cli_json([
-        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
-        "todo", "list", "--goal-id", "loopx-turn-fixture",
-    ])
+    _, listed_fail = _list_fixture_todos(registry, runtime)
     open_fail = [t for t in listed_fail["todos"] if t.get("status") == "open"]
     assert open_fail == [], open_fail
     deferred_fail = [
@@ -802,10 +915,7 @@ def _assert_writeback_abort_defers_and_same_turn_resume_publishes_once(
     assert out_ok["status"] == "committed"
     assert calls["host"] == 1
 
-    _, listed_ok = _cli_json([
-        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
-        "todo", "list", "--goal-id", "loopx-turn-fixture",
-    ])
+    _, listed_ok = _list_fixture_todos(registry, runtime)
     successors = [t for t in listed_ok["todos"] if t.get("title") == "Follow-up step"]
     assert len(successors) == 1, listed_ok
     assert successors[0]["todo_id"] == staged_id
@@ -940,14 +1050,7 @@ def test_create_successor_with_unmarked_durable_vision_change_fails_in_validatio
             "vision_unchanged_reason": "",
             "agent_vision_json": json.dumps(bad_vision),
             "progress_observation_json": "",
-            "replan_successor_json": json.dumps({
-                "schema_version": "turn_replan_successor_v0",
-                "mode": "create_successor",
-                "text": "Follow-up step",
-                "priority": "P1",
-                "action_kind": "implement",
-                "target_key": "followup-step",
-            }),
+            "replan_successor_json": json.dumps(_successor_proposal()),
             "summary": "Attempt create_successor with unmarked durable vision edit.",
             "work_evidence": ["artifact:plan"],
             "validation_evidence": ["check:plan"],
@@ -971,10 +1074,7 @@ def test_create_successor_with_unmarked_durable_vision_change_fails_in_validatio
         turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=out_fail["resume_turn_key"]).read_text(encoding="utf-8")
     )
 
-    _, listed = _cli_json([
-        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
-        "todo", "list", "--goal-id", "loopx-turn-fixture",
-    ])
+    _, listed = _list_fixture_todos(registry, runtime)
     open_todos = [t for t in listed["todos"] if t.get("status") == "open"]
     assert open_todos == [], open_todos
 
@@ -1067,10 +1167,7 @@ def test_staged_deferred_successor_superseded_when_retry_switches_to_settle_no_f
     assert rc1 == 1 and out1["status"] == "failed", out1
 
     monkeypatch.setattr(turn_run_once_command, "refresh_state_run", real_refresh)
-    _, listed1 = _cli_json([
-        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
-        "todo", "list", "--goal-id", "loopx-turn-fixture",
-    ])
+    _, listed1 = _list_fixture_todos(registry, runtime)
     staged = next(t for t in listed1["todos"] if t.get("title") == "Temporary follow-up")
     assert staged["status"] == "deferred"
 
@@ -1187,10 +1284,7 @@ def test_todoless_autonomous_replan_skips_workspace_validator_unless_reflection_
     ])
     assert rc_default == 1, out_default
     assert out_default["validation_stage"] == "task_postcondition", out_default
-    _, listed_before = _cli_json([
-        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
-        "todo", "list", "--goal-id", "loopx-turn-fixture",
-    ])
+    _, listed_before = _list_fixture_todos(registry, runtime)
     assert [t for t in listed_before["todos"] if t["status"] == "open"] == []
 
     # Opting into --validation-command-scope selected_todo skips workspace validator on Todo-less governance replan.
@@ -1386,14 +1480,7 @@ def _staged_successor_responder(req: Mapping[str, Any], _p: str, _s: dict[str, A
         "vision_unchanged_reason": "Same path.",
         "agent_vision_json": "",
         "progress_observation_json": "",
-        "replan_successor_json": json.dumps({
-            "schema_version": "turn_replan_successor_v0",
-            "mode": "create_successor",
-            "text": "Follow-up step",
-            "priority": "P1",
-            "action_kind": "implement",
-            "target_key": "followup-step",
-        }),
+        "replan_successor_json": json.dumps(_successor_proposal()),
         "summary": "Stage successor.",
         "work_evidence": ["artifact:plan"],
         "validation_evidence": ["check:plan"],
@@ -1822,10 +1909,7 @@ def test_replan_successor_priority_p4_parity_and_default_p1(
     ])
     assert rc_add == 0 and out_add["ok"] is True, out_add
 
-    _, listed = _cli_json([
-        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
-        "todo", "list", "--goal-id", "loopx-turn-fixture",
-    ])
+    _, listed = _list_fixture_todos(registry, runtime)
     manual = next(t for t in listed["todos"] if t.get("title") == "Manual P4 backlog item")
     assert manual["priority"] == "P4"
     successor = next(t for t in listed["todos"] if t.get("title") == "Successor priority check")
@@ -1902,6 +1986,12 @@ def test_before_publish_exit_projects_read_only_plan_and_reconciles_via_quota_sh
     assert plan["route"].get("effective_action") == "normal_run", plan
     assert (plan["route"].get("selected_todo") or {}).get("todo_id") == staged_id, plan
     assert plan["route"].get("would_invoke_host") is True, plan
+    status = _probe_cli_subprocess(registry, runtime, "status", "--goal-id", "loopx-turn-fixture")
+    goal = next(item for item in status["attention_queue"]["items"] if item["goal_id"] == "loopx-turn-fixture")
+    assert any(
+        todo["todo_id"] == staged_id and todo["status"] == "open"
+        for todo in goal["agent_todos"]["items"]
+    ), goal["agent_todos"]
     listed_ro = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
     assert [t for t in listed_ro["todos"] if t.get("status") == "open"] == [], listed_ro
     assert len([t for t in listed_ro["todos"] if t.get("todo_id") == staged_id and t.get("status") == "deferred"]) == 1
@@ -2683,6 +2773,7 @@ def test_builtin_dsh_todoless_autonomous_replan_session_selection_and_restrictio
     rc_ordinary, plan_ordinary = _cli_json([
         "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
         "turn", "plan", "--host", "dsh", "--execution-mode", "isolated-headless",
+        "--session-scope", "agent",
         "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
         "--turn-instance-id", f"dsh-ord-{provider}", "--include-transaction-detail",
     ])
@@ -2804,14 +2895,7 @@ def test_builtin_dsh_todoless_autonomous_replan_session_selection_and_restrictio
             "validation_evidence": ["check:dsh-plan"],
         }
         if not mode["missing"]:
-            payload["replan_successor_json"] = json.dumps({
-                "schema_version": "turn_replan_successor_v0",
-                "mode": "create_successor",
-                "text": "Follow-up step",
-                "priority": "P1",
-                "action_kind": "implement",
-                "target_key": "followup-step",
-            })
+            payload["replan_successor_json"] = json.dumps(_successor_proposal())
         return {
             "session_id": kwargs["session_id"],
             "finish_reason": "stop",
@@ -2884,7 +2968,7 @@ def test_builtin_dsh_todoless_autonomous_replan_session_selection_and_restrictio
     _assert_successor_published(registry, runtime, staged_id)
 
     # 7. _prepare_dsh_session handles agent-scoped Todo-less session persistence & resume.
-    monkeypatch.setattr(turn_dsh_host, "version", lambda _distribution: "0.2.2rc2")
+    monkeypatch.setattr(turn_dsh_host, "dsh_session_profile_digest", lambda _settings: "a" * 64)
     dsh_identity = {"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture", "todo_id": ""}
     dsh_profile = {
         "provider": "deepseek-official", "model": "fixture-model", "reasoning_effort": "high",

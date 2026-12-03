@@ -655,3 +655,187 @@ test('thread preparation failure during FIFO dequeue settles head as failed and 
     await h.cleanup();
   }
 });
+
+test('queued continue handoff with explicit expectedLastTurnId=null settles user_intervened on dequeue after user turn and advances FIFO', async () => {
+  const h = await createDispatchHarness({ autoFinish: false });
+  try {
+    // 1. Create an idle target thread with 0 turns in plainDir, and occupy plainDir with Writer 1.
+    const targetThread = await h.manager.createThread({
+      agent: 'codex',
+      cwd: h.plainDir,
+      title: 'Empty target thread',
+      worktree: false,
+    });
+    assert.equal(h.store.listTurns(targetThread.id).length, 0);
+
+    const blocker = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Dir holder', objective: 'Hold plainDir', cwd: h.plainDir, doneWhen: ['held'] }],
+    });
+    const holderTask = blocker.tasks[0]!;
+    assert.equal(holderTask.status, 'running');
+    await waitFor(() => h.adapter.pendingCount() === 1);
+
+    // 2. Submit a continue handoff over real HTTP with explicit expectedLastTurnId: null.
+    const queuedHandoffRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'continue',
+        targetKind: 'workbench_thread',
+        targetId: targetThread.id,
+        message: 'stale queued handoff instruction',
+        expectedLastTurnId: null,
+      }),
+    });
+    assert.equal(queuedHandoffRes.status, 200);
+    const queuedHandoff = (await queuedHandoffRes.json()) as Record<string, any>;
+    assert.equal(queuedHandoff.task.status, 'queued_workspace');
+    assert.equal(queuedHandoff.task.expectedLastTurnId, null);
+
+    // Queue a compliant third writer behind the handoff in the same directory.
+    const nextPlan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Compliant next writer', objective: 'Run after skipped handoff', cwd: h.plainDir, doneWhen: ['done'] }],
+    });
+    const nextTask = nextPlan.tasks[0]!;
+    assert.equal(nextTask.status, 'queued_workspace');
+
+    // 3. While queued, the user directly sends and completes a turn on targetThread.
+    const userTurnRes = await fetch(`http://127.0.0.1:${h.port}/api/threads/${encodeURIComponent(targetThread.id)}/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'user direct update on target thread' }),
+    });
+    assert.equal(userTurnRes.status, 202);
+    await waitFor(() => h.adapter.pendingCount() === 2);
+
+    // Pop the holder turn first vs target turn: finish the user's direct turn on targetThread.
+    const holderTurn = h.adapter.popTurn()!;
+    const userDirectTurn = h.adapter.popTurn()!;
+    assert.match(userDirectTurn.prompt, /user direct update on target thread/);
+    userDirectTurn.finish('user turn done');
+    await waitFor(() => h.store.getThread(targetThread.id)?.status !== 'running');
+    assert.equal(h.store.listTurns(targetThread.id).length, 1);
+
+    // Live HTTP handoff with the same stale expectedLastTurnId: null returns 409 user_intervened.
+    const staleLiveRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'continue',
+        targetKind: 'workbench_thread',
+        targetId: targetThread.id,
+        message: 'live stale retry',
+        expectedLastTurnId: null,
+      }),
+    });
+    assert.equal(staleLiveRes.status, 409);
+    const staleLiveBody = (await staleLiveRes.json()) as Record<string, any>;
+    assert.equal(staleLiveBody.error, 'user_intervened');
+
+    // 4. Release plainDir by finishing the holder task -> queued handoff MUST settle as
+    // user_intervened without opening a second Turn on targetThread, and nextTask MUST run!
+    holderTurn.finish('holder done');
+    await waitFor(() => h.ledger.dispatch.getTask(queuedHandoff.task.id)?.status === 'user_intervened');
+    await waitFor(() => h.ledger.dispatch.getTask(nextTask.id)?.status === 'running');
+    await waitFor(() => h.adapter.pendingCount() === 1);
+
+    const settledHandoff = h.ledger.dispatch.getTask(queuedHandoff.task.id)!;
+    assert.equal(settledHandoff.status, 'user_intervened');
+    assert.equal(settledHandoff.errorMessage, 'user_intervened');
+    assert.equal(settledHandoff.startedAt, null);
+    assert.ok(settledHandoff.settledAt);
+    assert.equal(settledHandoff.workspaceResolved.queued, false);
+    assert.equal(h.store.listTurns(targetThread.id).length, 1, 'stale queued handoff must not start a second turn');
+    assert.equal(
+      h.adapter.prompts.some((p) => p.text.includes('stale queued handoff instruction')),
+      false,
+    );
+
+    const nextTurn = h.adapter.popTurn()!;
+    assert.match(nextTurn.prompt, /Run after skipped handoff/);
+    nextTurn.finish('next writer done');
+    await waitFor(() => h.ledger.dispatch.getTask(nextTask.id)?.status === 'idle');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('queued continue handoff runs cleanly when expectedLastTurnId still matches or when omitted', async () => {
+  const h = await createDispatchHarness({ autoFinish: false });
+  try {
+    // Prepare target thread with 1 completed turn so we test a non-null matching fence.
+    const targetThread = await h.manager.createThread({
+      agent: 'codex',
+      cwd: h.plainDir,
+      title: 'Target thread with turn 1',
+      worktree: false,
+    });
+    const initialStarted = await h.manager.startTurn(targetThread.id, { text: 'initial turn' });
+    assert.ok('turnId' in initialStarted);
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    h.adapter.popTurn()!.finish('initial reply');
+    await waitFor(() => h.store.getThread(targetThread.id)?.status !== 'running');
+    const turn1Id = h.store.listTurns(targetThread.id).at(-1)!.turnId;
+
+    // Occupy plainDir with Writer 1.
+    const blocker = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Dir holder 1', objective: 'Hold 1', cwd: h.plainDir, doneWhen: ['done'] }],
+    });
+    const holder1 = blocker.tasks[0]!;
+    await waitFor(() => h.adapter.pendingCount() === 1);
+
+    // (b) Queued handoff with matching expectedLastTurnId executes once dir frees.
+    const matchingRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'continue',
+        targetKind: 'workbench_thread',
+        targetId: targetThread.id,
+        message: 'matched fenced follow-up',
+        expectedLastTurnId: turn1Id,
+      }),
+    }).then((r) => r.json() as Promise<Record<string, any>>);
+    assert.equal(matchingRes.task.status, 'queued_workspace');
+    assert.equal(matchingRes.task.expectedLastTurnId, turn1Id);
+
+    // (c) Queued handoff WITHOUT expectedLastTurnId (omitted/undefined) queued behind it:
+    // even though the matched handoff advances targetThread to turn 2 first, this unfenced
+    // handoff MUST still run normally as turn 3.
+    const unfencedRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'continue',
+        targetKind: 'workbench_thread',
+        targetId: targetThread.id,
+        message: 'unfenced queued follow-up',
+      }),
+    }).then((r) => r.json() as Promise<Record<string, any>>);
+    assert.equal(unfencedRes.task.status, 'queued_workspace');
+    assert.equal('expectedLastTurnId' in unfencedRes.task, false);
+
+    // Finish holder 1 -> matched fenced handoff runs as turn 2.
+    h.adapter.popTurn()!.finish('holder 1 done');
+    await waitFor(() => h.ledger.dispatch.getTask(matchingRes.task.id)?.status === 'running');
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    assert.equal(h.store.listTurns(targetThread.id).length, 2);
+    const matchedTurn = h.adapter.popTurn()!;
+    assert.match(matchedTurn.prompt, /matched fenced follow-up/);
+    matchedTurn.finish('matched done');
+    await waitFor(() => h.ledger.dispatch.getTask(matchingRes.task.id)?.status === 'idle');
+
+    // Now unfenced handoff dequeues and runs as turn 3 despite targetThread having advanced.
+    await waitFor(() => h.ledger.dispatch.getTask(unfencedRes.task.id)?.status === 'running');
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    assert.equal(h.store.listTurns(targetThread.id).length, 3);
+    const unfencedTurn = h.adapter.popTurn()!;
+    assert.match(unfencedTurn.prompt, /unfenced queued follow-up/);
+    unfencedTurn.finish('unfenced done');
+    await waitFor(() => h.ledger.dispatch.getTask(unfencedRes.task.id)?.status === 'idle');
+    assert.equal(h.store.listTurns(targetThread.id).length, 3);
+    assert.equal(h.ledger.dispatch.getTask(holder1.id)?.status, 'idle');
+  } finally {
+    await h.cleanup();
+  }
+});

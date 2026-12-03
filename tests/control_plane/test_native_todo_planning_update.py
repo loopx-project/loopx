@@ -3,16 +3,21 @@ from __future__ import annotations
 
 from canonical_authority_fixture import assert_todo_read_unchanged
 
+import contextlib
+import io
 import json
+import os
 import shlex
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos
 
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.todos.contract import format_todo_metadata_line
 from loopx.todos import list_goal_todos, update_goal_todo
 
@@ -55,13 +60,95 @@ def fixture(tmp_path: Path, provider: str = "file") -> tuple[Path, Path]:
     return registry, state
 
 
-def update(registry: Path, *args: str, ok: bool = True, actor: str = "agent-a") -> dict:
-    process = subprocess.run([
-        sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry),
+@pytest.fixture(autouse=True)
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _invoke_loopx_cli(
+    argv: list[str],
+    *,
+    env_overrides: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
+    from loopx.cli import main as cli_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_env = {k: os.environ.get(k) for k in (env_overrides or {})}
+    try:
+        if env_overrides:
+            os.environ.update(env_overrides)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = cli_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        for key, prev in previous_env.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+def _run_json_cli_result(
+    *args: str,
+    registry_path: Path,
+    via_subprocess: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    if via_subprocess:
+        from loopx.control_plane.testing.canary_harness import run_json_cli_result
+
+        return run_json_cli_result(*args, registry_path=registry_path)
+    code, stdout, stderr = _invoke_loopx_cli(
+        ["--registry", str(registry_path), "--format", "json", *args],
+        env_overrides={"LOOPX_CONTEXT_DELIVERY": "off"},
+    )
+    if not stdout.strip():
+        raise AssertionError(f"empty CLI output for {args!r}: {stderr}")
+    payload = json.loads(stdout)
+    assert isinstance(payload, dict), payload
+    return code, payload
+
+
+def _run_json_cli(
+    *args: str,
+    registry_path: Path,
+    include_returncode: bool = True,
+    via_subprocess: bool = False,
+) -> dict[str, Any]:
+    code, payload = _run_json_cli_result(*args, registry_path=registry_path, via_subprocess=via_subprocess)
+    if code != 0:
+        raise AssertionError(payload)
+    if include_returncode:
+        payload["_returncode"] = code
+    return payload
+
+
+def update(registry: Path, *args: str, ok: bool = True, actor: str = "agent-a", via_subprocess: bool = False) -> dict:
+    argv = [
+        "--format", "json", "--registry", str(registry),
         "todo", "update", "--goal-id", "goal-a", "--todo-id", "todo_target", "--agent-id", actor, *args,
-    ], capture_output=True, text=True, timeout=45)
-    result = json.loads(process.stdout)
-    assert (process.returncode == 0) is ok, (result, process.stderr)
+    ]
+    if via_subprocess:
+        process = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *argv],
+            capture_output=True, text=True, timeout=45,
+        )
+        returncode, stdout, stderr = process.returncode, process.stdout, process.stderr
+    else:
+        returncode, stdout, stderr = _invoke_loopx_cli(argv)
+    result = json.loads(stdout)
+    assert (returncode == 0) is ok, (result, stderr)
     return result
 
 
@@ -73,7 +160,7 @@ def records(registry: Path) -> dict[str, dict]:
 @pytest.mark.parametrize("claim_flag", [False, True])
 def test_cli_imported_completion_repairs_only_metadata(tmp_path, monkeypatch, provider, claim_flag):
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
-    from loopx.control_plane.testing.canary_harness import run_json_cli, run_json_cli_result
+    run_json_cli, run_json_cli_result = _run_json_cli, _run_json_cli_result
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = source_fixture(tmp_path)
@@ -103,7 +190,7 @@ def test_cli_imported_completion_repairs_only_metadata(tmp_path, monkeypatch, pr
     assert preview["dry_run"] is True, preview
     assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a") == before
     assert state.read_bytes() == source_before
-    applied = run_json_cli(*repair, registry_path=registry)
+    applied = run_json_cli(*repair, registry_path=registry, via_subprocess=(provider == "sqlite" and not claim_flag))
     assert applied["changed"] is True and applied["completion_policy"] is None, applied
     original = next(row for row in before["todos"] if row["todo_id"] == "todo_target")
     current = records(registry)["todo_target"]
@@ -123,7 +210,7 @@ def test_cli_imported_completion_repairs_only_metadata(tmp_path, monkeypatch, pr
 @pytest.mark.parametrize("command", ["complete", "supersede"])
 def test_cli_same_title_terminal_successor_preserves_peers_and_replay(tmp_path, monkeypatch, provider, command):
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
-    from loopx.control_plane.testing.canary_harness import run_json_cli, run_json_cli_result
+    run_json_cli, run_json_cli_result = _run_json_cli, _run_json_cli_result
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = fixture(tmp_path, provider)
@@ -559,19 +646,19 @@ def test_bound_user_action_metadata_through_real_cli(
         update(registry, "--role", "user", *attempt, ok=False)
     assert records(registry) == after
     # Authoring an updated reminder must not make an execution claim possible.
-    claimed = subprocess.run([
-        sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry),
+    claim_rc, claim_out, _ = _invoke_loopx_cli([
+        "--format", "json", "--registry", str(registry),
         "todo", "claim", "--goal-id", "goal-a", "--todo-id", "todo_target",
         "--agent-id", "agent-a", "--claimed-by", "agent-a",
-    ], capture_output=True, text=True, timeout=45)
-    assert claimed.returncode == 1
-    assert json.loads(claimed.stdout)["error_code"] == "todo_not_agent"
-    inspected = subprocess.run([
-        sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry),
+    ])
+    assert claim_rc == 1
+    assert json.loads(claim_out)["error_code"] == "todo_not_agent"
+    inspect_rc, inspect_out, _ = _invoke_loopx_cli([
+        "--format", "json", "--registry", str(registry),
         "task-lease", "inspect", "--goal-id", "goal-a", "--todo-id", "todo_target",
-    ], capture_output=True, text=True, timeout=45)
-    assert inspected.returncode == 0
-    assert json.loads(inspected.stdout)["lease"] is None
+    ])
+    assert inspect_rc == 0
+    assert json.loads(inspect_out)["lease"] is None
     # A fresh CAS permits recovery after the rejected stale attempt.
     recovered = update(registry, "--role", "user", "--note", "Recovered copy",
                        "--update-operation-id", "recovered-action-copy",
@@ -605,12 +692,12 @@ def test_bound_user_action_releases_retained_execution_before_administrative_cop
     state.unlink()
 
     def lease(action: str, *args: str) -> dict:
-        process = subprocess.run([
-            sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry),
+        code, stdout, stderr = _invoke_loopx_cli([
+            "--format", "json", "--registry", str(registry),
             "task-lease", action, "--goal-id", "goal-a", "--todo-id", "todo_target", *args,
-        ], capture_output=True, text=True, timeout=45)
-        assert process.returncode == 0, process.stderr
-        return json.loads(process.stdout)
+        ])
+        assert code == 0, stderr
+        return json.loads(stdout)
 
     proof = ["--task-lease-idempotency-key", "retained-copy",
              "--task-lease-expected-version", str(retained["version"])]
@@ -679,12 +766,12 @@ def test_promoted_hard_lease_deferred_todo_resumes_through_real_cli(
     registry, state = deferred_hard_lease_fixture(tmp_path, monkeypatch, provider)
 
     def acquire(operation_id: str) -> tuple[int, dict]:
-        process = subprocess.run([
-            sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry),
+        code, stdout, _ = _invoke_loopx_cli([
+            "--format", "json", "--registry", str(registry),
             "task-lease", "acquire", "--goal-id", "goal-a", "--todo-id", "todo_target",
             "--owner", "agent-a", "--idempotency-key", operation_id, "--ttl-seconds", "120",
-        ], capture_output=True, text=True, timeout=45)
-        return process.returncode, json.loads(process.stdout)
+        ])
+        return code, json.loads(stdout)
 
     blocked_code, blocked = acquire(f"before-resume-{provider}")
     assert blocked_code == 1 and blocked["error_code"] == "todo_not_open", blocked
@@ -693,7 +780,7 @@ def test_promoted_hard_lease_deferred_todo_resumes_through_real_cli(
             "--update-operation-id", f"resume-{provider}"]
     assert update(registry, *args, "--dry-run")["status"] == "planned"
     assert not state.exists()
-    accepted = update(registry, *args)
+    accepted = update(registry, *args, via_subprocess=(provider == "sqlite"))
     assert accepted["status"] == "applied"
     assert accepted["source_authority"] == f"{provider}_v0"
     assert records(registry)["todo_target"]["status"] == "open"
@@ -712,12 +799,12 @@ def test_promoted_hard_lease_deferred_todo_supersedes_through_real_cli(
     registry, state = deferred_hard_lease_fixture(tmp_path, monkeypatch, provider)
 
     def supersede(*args: str) -> tuple[int, dict]:
-        process = subprocess.run([
-            sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry),
+        code, stdout, _ = _invoke_loopx_cli([
+            "--format", "json", "--registry", str(registry),
             "todo", "supersede", "--goal-id", "goal-a", "--todo-id", "todo_target",
             "--agent-id", "agent-a", "--reason", "Retire a synthetic wait", *args,
-        ], capture_output=True, text=True, timeout=45)
-        return process.returncode, json.loads(process.stdout)
+        ])
+        return code, json.loads(stdout)
 
     planned_code, planned = supersede("--dry-run")
     assert planned_code == 0 and planned["status"] == "planned", planned

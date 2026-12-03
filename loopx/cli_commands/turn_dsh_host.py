@@ -2,14 +2,12 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping
-import hashlib
-from importlib.metadata import PackageNotFoundError, version
-import json
-import os
 from pathlib import Path
 from typing import Any
 
+from ..hosts.dsh.session_profile import dsh_session_profile_digest
 from ..hosts.dsh.turn_host_adapter import DshHostConfig, DshSession, run_dsh_host
+from ..hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from ..control_plane.turn_driver.codex_sessions import (
     _lineage,
@@ -34,38 +32,14 @@ from ..control_plane.operator_provider import (
 DshHostRunner = Callable[[Mapping[str, Any]], dict[str, Any]]
 
 
-def _dsh_session_profile(arguments: Mapping[str, Any]) -> str | None:
-    if arguments.get("runtime_bin") is not None:
-        return None
-    distributions = ("deepseek-harness-sdk", "deepseek-harness-runtime-bin")
-    try:
-        versions = {name: version(name) for name in distributions}
-    except PackageNotFoundError:
-        return None
-    if set(versions.values()) != {"0.2.2rc2"}:
-        return None
-
-    cordis = arguments.get("cordis")
-    patch = Path(cordis).expanduser().resolve() if cordis is not None else None
-    profile = {
-        **{key: arguments[key] for key in ("provider", "model", "reasoning_effort", "max_tokens")},
-        "workspace": str(arguments["workspace"]),
-        "dsh_home": str(arguments["session_root"]),
-        # Bind the resolved endpoint without retaining its URL or authentication.
-        "endpoint": arguments["env"].get(OPERATOR_ENDPOINT_ENV_VAR, os.environ.get(OPERATOR_ENDPOINT_ENV_VAR)),
-        "cordis": str(patch) if patch is not None else None,
-        "cordis_digest": hashlib.sha256(patch.read_bytes()).hexdigest() if patch is not None else None,
-        "versions": versions,
-    }
-    return hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
-
-
 def _prepare_dsh_session(
     runtime_root: Path,
     goal_admission: FirstPartyHostGoalAdmission | None,
     request: Mapping[str, Any],
     identity: Mapping[str, Any],
     arguments: Mapping[str, Any],
+    *,
+    on_session_stored: Callable[[dict[str, Any]], None] | None = None,
 ) -> DshSession | None:
     plan = request.get("session") or {}
     action = plan.get("action")
@@ -88,7 +62,7 @@ def _prepare_dsh_session(
     ):
         return None
 
-    profile_digest = _dsh_session_profile(arguments)
+    profile_digest = dsh_session_profile_digest(arguments)
     if action == "start_new" and profile_digest is None:
         return None
     lineage = _lineage(
@@ -100,7 +74,7 @@ def _prepare_dsh_session(
     if action == "resume":
         original = select_codex_cli_session(
             runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
-            goal_admission=goal_admission, ordinary_dsh=True,
+            goal_admission=goal_admission, session_file=DSH_SDK_SESSION_FILE,
         )
         if original is None:
             if profile_digest is None:
@@ -111,22 +85,29 @@ def _prepare_dsh_session(
             raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
         return DshSession(resume_existing=True)
 
-    binding_path = _session_path(runtime_root, lineage, session_scope=session_scope, ordinary_dsh=True)
+    binding_path = _session_path(
+        runtime_root, lineage, session_scope=session_scope, session_file=DSH_SDK_SESSION_FILE,
+    )
     if binding_path.exists() or binding_path.is_symlink():
         raise BuiltInHostError("dsh_session_binding_conflict", failure_kind="contract_rejected")
 
     def store_created() -> None:
+        written_doc: dict[str, Any] | None = None
+
         def store() -> None:
-            _store_codex_cli_session(
+            nonlocal written_doc
+            written_doc = _store_codex_cli_session(
                 runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
                 session_id=native_id, goal_ref=request.get("goal_ref"),
-                session_profile_digest=profile_digest, ordinary_dsh=True, require_absent=True,
+                session_profile_digest=profile_digest, session_file=DSH_SDK_SESSION_FILE, require_absent=True,
             )
 
         if goal_admission is None:
             store()
         else:
             goal_admission.accept_result(store)
+        if written_doc is not None and on_session_stored is not None:
+            on_session_stored(written_doc)
 
     return DshSession(store_created=store_created)
 
@@ -139,8 +120,19 @@ def build_dsh_host_runner(
     runtime_root: Path,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     before_prompt: Callable[[], None] | None = None,
+    on_session_stored: Callable[[dict[str, Any]], None] | None = None,
 ) -> DshHostRunner:
     """Bind CLI-owned DSH options to the in-process Turn host adapter."""
+    resume_turn_key = getattr(args, "resume_turn_key", None)
+    if getattr(args, "execute", False) and resume_turn_key and not args.dsh_runner:
+        from ..control_plane.turn_driver.journal_store import turn_journal_path
+        from ..hosts.dsh.context_pages import reclaim_abandoned_context_pages
+
+        # Recover old SDK page copies even when paging is off and the
+        # driver can replay the Turn without invoking the host.
+        journal = turn_journal_path(runtime_root, goal_id=args.goal_id, turn_key=resume_turn_key)
+        reclaim_abandoned_context_pages(journal.parent / "decisions")
+
     # The Turn planner and this host launch receive the same already-resolved
     # environment. Forward only the operator provider pair: unrelated service
     # variables are not part of the child host's credential contract.
@@ -179,6 +171,7 @@ def build_dsh_host_runner(
             config=config,
             prepare_session=lambda req, identity, arguments: _prepare_dsh_session(
                 runtime_root, goal_admission, req, identity, arguments,
+                on_session_stored=on_session_stored,
             ),
             before_prompt=before_prompt,
         )
