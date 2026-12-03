@@ -429,7 +429,7 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     assert telemetry["prefix_kv"]["warm"] == {"requests": 1, "uncached_prefix_kv_tokens": 200, "cached_prefix_kv_tokens": 600}
 
 
-@pytest.mark.parametrize("failure_mode", ["command_error", "launch_error", "timeout", "policy_violation", "passive_plugin", "reject_truncation"])
+@pytest.mark.parametrize("failure_mode", ["command_error", "launch_error", "pipe_error", "timeout", "policy_violation", "passive_plugin", "reject_truncation"])
 def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str,
 ) -> None:
@@ -466,6 +466,14 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
     }
     if failure_mode == "command_error":
         cfg["prefetch_command"] = ["cat", str(tmp_path / "does-not-exist.txt")]
+    elif failure_mode == "pipe_error":
+        from loopx.control_plane.turn_driver import epoch_prefetch as ep_mod
+
+        def unavailable_selector():
+            raise OSError("cannot observe child pipes")
+
+        monkeypatch.setattr(ep_mod, "selectors", SimpleNamespace(DefaultSelector=unavailable_selector))
+        cfg["prefetch_command"] = ["cat", str(large_file)]
     elif failure_mode == "launch_error":
         cfg["prefetch_command"] = ["cat", str(large_file)]
     elif failure_mode == "timeout":
@@ -496,6 +504,8 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
     ep = hook_out["epochPrefetch"]
     if failure_mode == "launch_error":
         assert ep["executed"] is False
+    elif failure_mode == "pipe_error":
+        assert ep["executed"] is True
     assert ep["operator"] == "KeepRaw"
     assert ep["status"] == "fallback_keep_raw"
     assert ep["round_trips_saved"] == 0

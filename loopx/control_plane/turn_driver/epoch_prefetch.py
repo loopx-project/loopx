@@ -212,6 +212,8 @@ def run_bounded_prefetch_subprocess(
     timed_out = False
     hard_overflow = False
 
+    process: subprocess.Popen[bytes] | None = None
+    selector: selectors.BaseSelector | None = None
     try:
         process = subprocess.Popen(
             argv,
@@ -222,20 +224,8 @@ def run_bounded_prefetch_subprocess(
             cwd=str(cwd) if cwd is not None else None,
             start_new_session=(os.name == "posix"),
         )
-    except OSError as exc:
-        return {
-            "executed": False,
-            "exit_code": None,
-            "timed_out": False,
-            "truncated": False,
-            "raw_bytes_read": 0,
-            "prefetched_output": "",
-            "latency_ms": max(0, int(round((time.monotonic() - start) * 1000))),
-            "error_observation": f"prefetch_command could not start ({type(exc).__name__})",
-        }
-    assert process.stdout is not None and process.stderr is not None
-    selector = selectors.DefaultSelector()
-    try:
+        assert process.stdout is not None and process.stderr is not None
+        selector = selectors.DefaultSelector()
         for stream, kind in ((process.stdout, "stdout"), (process.stderr, "stderr")):
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ, data=kind)
@@ -291,10 +281,29 @@ def run_bounded_prefetch_subprocess(
         else:
             process.wait()
             exit_code = None if timed_out else -1
+    except OSError as exc:
+        if process is None:
+            failure = "could not start"
+        else:
+            _terminate_process_group(process)
+            process.wait()
+            failure = "could not collect output"
+        return {
+            "executed": process is not None,
+            "exit_code": None,
+            "timed_out": timed_out,
+            "truncated": truncated,
+            "raw_bytes_read": raw_stdout_bytes,
+            "prefetched_output": "",
+            "latency_ms": max(0, int(round((time.monotonic() - start) * 1000))),
+            "error_observation": f"prefetch_command {failure} ({type(exc).__name__})",
+        }
     finally:
-        selector.close()
-        process.stdout.close()
-        process.stderr.close()
+        if selector is not None:
+            selector.close()
+        if process is not None:
+            process.stdout.close()
+            process.stderr.close()
 
     latency_ms = max(0, int(round((time.monotonic() - start) * 1000)))
     output_text, utf8_truncated = _utf8_prefix(bytes(stdout_kept), max_output_bytes)
