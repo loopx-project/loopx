@@ -48,6 +48,25 @@ Keep network calls outside transactions. A short write transaction claims due wo
 
 An adopted request keeps its original receiver and linked Todo after the Todo changes owners. Readback identifies confirmed handoffs on the linked Todo IDs and distinguishes open work from completed work without exposing the successor or private Todo text. When other linked work remains with the original receiver, the handoff action calls for a progress result with remaining work. Unavailable evidence keeps the recovery action. The original return obligation stays open until the receiver reports the final conclusion. The current assignee can take a newly addressed request linked to the same Todo. The Todo owner grants takeover after expiry and rejects the old lease's completion attempt. The successor validates the actual artifact before completion, while the requester reviews the result before consuming it. [File and SQLite Goal regression](../../../tests/control_plane/test_peer_lease_handoff.py)
 
+An installed macOS App rehearsal used the existing hard-lease Todo entry points
+with each of the File and SQLite Goal providers and a SQLite peer mailbox. The
+bound receiver accepted the request, linked the existing Todo and was terminated.
+The replacement's claim was rejected before the 18-second lease expired. After
+expiry, it took the same Todo at the next lease epoch. The old witness failed
+completion against a valid artifact while the new lease and open Todo remained
+intact. The replacement's own completion required the independent artifact
+validator to pass.
+
+On restart, the former receiver read the handoff on the original request and
+returned it through its own route. The replacement returned the verified artifact
+digest through its separately addressed request. The requester checked the
+artifact and consumed both results with the matching Turn tokens. It then reported
+to the original App Turn while the peer SQLite directory was suspended. The App
+was terminated between transcript append and receipt settlement. Both runs
+recovered one original message and two terminal peer receipts. The fixture used
+real CLI, Codex app-server, MCP and the App HTTP surface with synthetic local
+inference and a registry that supports the hard-lease commands.
+
 ## Evolution of the team runtime
 
 The default local team uses SQLite for new Core peer mail. A peer exchange starts with an explicitly addressed request. Registered identity, current Goal authority and the original return destination govern the exchange. An idle Agent can pick up its pending request after reconnect. Work that needs an exclusive claim uses the existing Todo and lease owner. A result is evidence for the requester's acceptance decision. Reading, deferring or receiving it leaves that decision open.
