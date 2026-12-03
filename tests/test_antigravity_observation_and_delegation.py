@@ -977,7 +977,7 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
             [
                 sys.executable,
                 "-m",
-                "loopx.cli",
+                "loopx.entrypoint",
                 "--registry",
                 str(registry),
                 "--runtime-root",
@@ -1115,6 +1115,18 @@ print(json.dumps(host_runtime.heartbeat_tick(Namespace(**packet['args']))))
                 )
                 return json.loads(child.stdout)
 
+            installed_cli = args.cli_bin
+            unavailable_core = tmp_path / "unavailable-core"
+            unavailable_core.write_text(f"#!{sys.executable}\nraise SystemExit(23)\n", encoding="utf-8")
+            unavailable_core.chmod(0o700)
+            args.cli_bin = str(unavailable_core)
+            unavailable = tick()
+            assert unavailable["action"] == "skipped"
+            assert unavailable["reason"] == "scheduler_admission_unavailable"
+            assert accepted_prompts == []
+            assert host_runtime._read_state(args) == {}
+
+            args.cli_bin = installed_cli
             first = tick()
             assert first["action"] == "send_failed"
             assert first["reason"] == ("ls_restarted_since_last_turn" if backend == "file" else "pending_inbox_attention")
@@ -1316,7 +1328,7 @@ print(json.dumps(host_runtime.heartbeat_tick(Namespace(**packet['args']))))
         )
     )
     if ack_argv and ack_argv[0] == "loopx":
-        ack_argv = [sys.executable, "-m", "loopx.cli", *ack_argv[1:]]
+        ack_argv = [sys.executable, "-m", "loopx.entrypoint", *ack_argv[1:]]
     ack_proc = subprocess.run(
         ack_argv,
         cwd=workspace,

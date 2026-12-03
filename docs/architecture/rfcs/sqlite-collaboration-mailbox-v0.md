@@ -56,6 +56,8 @@ Where a bound Antigravity watchdog is active, it checks the addressed Agent's ma
 
 The watchdog resolves its registry and runtime through the same rules as the CLI, including `@host-global`. It uses the same project registry reader as Core collaboration, including `source_session_v1`. Every new wake, including restart and idle recovery, requires a current conversation binding to a registered Agent whose Goal permits continuation. Recheck that route before reserving a send. Existing in-flight attempts can still be reconciled against their saved scope after a binding changes.
 
+A failed or unreadable scheduler observation leaves new mail pending and creates no wake reservation. A later tick can retry admission against the same Inbox. The `source_session_v1` registry supports lifecycle readback. Its generic governed scheduler continues to refuse execution for that profile.
+
 | Injection | Required observation after restart |
 |---|---|
 | Exit before publication commits, or lose the response after commit | The former leaves no visible request. Retrying the latter with the same operation returns one ID and one recipient entry. |

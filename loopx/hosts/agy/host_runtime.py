@@ -109,7 +109,10 @@ def _admitted(args: argparse.Namespace) -> bool:
         check=True,
         env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
     )
-    return json.loads(read.stdout).get("should_run") is True
+    observation = json.loads(read.stdout)
+    if not isinstance(observation, dict) or type(observation.get("should_run")) is not bool:
+        raise ValueError("scheduler observation requires a boolean admission decision")
+    return observation["should_run"]
 
 
 class _WatchdogRoute(NamedTuple):
@@ -832,7 +835,11 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
     pinned_args = argparse.Namespace(
         **{**vars(args), "registry": str(route.registry), "runtime_root": str(route.runtime_root)},
     )
-    if not _admitted(pinned_args):
+    try:
+        admitted = _admitted(pinned_args)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {"ok": False, "action": "skipped", "reason": "scheduler_admission_unavailable", "status": status}
+    if not admitted:
         return {"ok": True, "action": "skipped", "reason": "not_admitted", "status": status}
     if is_dry_run:
         if _watchdog_route(args) != route:
