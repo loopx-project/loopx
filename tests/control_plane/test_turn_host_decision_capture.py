@@ -1730,6 +1730,114 @@ def test_task_view_resolves_authoring_and_explore_before_hiding_effects(complete
     assert json.dumps(contract, sort_keys=True, ensure_ascii=False) == before
 
 
+@pytest.mark.skipif(os.name != "posix", reason="native context references require a private capture")
+@pytest.mark.parametrize(("measured", "matched", "passing"), [
+    pytest.param(True, False, False, id="different-question"),
+    pytest.param(True, True, False, id="matching-question"),
+    pytest.param(False, False, False, id="textual-question"),
+    pytest.param(True, True, True, id="same-candidate-already-passed"),
+])
+def test_host_scopes_yardstick_and_retains_its_original_reader(complete_host_request, tmp_path, measured, matched, passing):
+    from copy import deepcopy
+
+    from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+    from loopx.control_plane.turn_driver.codex_cli import _prompt
+    from tests.control_plane.codex_checkpoint_fixture import selected_context_values
+
+    request, original = complete_host_request
+    source = deepcopy({k: v for k, v in original.items() if k not in {"schema_version", "contract_binding"}})
+    work = source["interaction_contract"]["agent_channel"]["work_context"]
+    todo_id, agent_id = source["selected_todo"]["todo_id"], source["agent_identity"]["agent_id"]
+    profile = {
+        "metric": "peak RSS", "unit": "MiB", "higher_is_better": False,
+        "comparison_scope": "batch", "input_revision": "revision-1", "evaluation_ref": "independent-verifier",
+    }
+    meta_goal = {"todo_id": todo_id, "resolution_criterion": "Accept the original workload."}
+    if measured:
+        meta_goal["measurement_basis"] = {"authoritative": profile}
+    work["stride_meta_goal"] = {
+        "agent_id": agent_id, "question_ref": "question:current",
+        "meta_goal": meta_goal,
+        "latest_verification": {"evidence_ref": "history:original", "verification_result": {"value": 95}},
+    }
+    candidate = "sha256:" + "a" * 64
+    if passing:
+        meta_goal["measurement_basis"]["verification"] = {"evaluation_ref": "independent-verifier", "threshold": 100}
+        work["stride_meta_goal"]["current_passing_verification"] = {
+            "evidence_ref": "history:passing", "verification_result": {"candidate_ref": candidate, "value": 95},
+        }
+        work["stride_meta_goal"]["latest_verification"]["verification_result"]["value"] = 114
+    cue = {
+        "todo_id": todo_id, "acceptance_ref": "question:different" if measured and not matched else "question:current",
+        "source_finding_id": "finding:current", "authoritative": profile, "proxy_order_reversed": True,
+        "method_id": "bounded-check", "future_fact": 2**60 + 1, "comparison_candidate_ref": candidate,
+    }
+    template = {"schema_version": "work_yardstick_decision_v0", "authoritative": profile,
+                "target": {"acceptance_ref": "", "scope": "", "summary": ""}}
+    guide = {"optional": True, "field": "work_yardstick_decision", "template": template,
+             "guidance": "Apply the original criterion before accepting a proxy."}
+    query = ["loopx", "--registry", str(tmp_path / "registry.json"), "--runtime-root", str(tmp_path / "runtime"),
+             "explore", "turn-context", "--todo-id", "<todo-id>"]
+    graph = {"work_yardstick_capture": guide, "work_yardstick_command": query,
+             "work_yardsticks": [{**cue, "todo_id": "todo_sibling"}, cue], "omitted_work_yardsticks": 0}
+    work["sources"].append({
+        "kind": "explore_turn_context", "capability_id": "explore",
+        "content": {"ok": True, "graph_enabled": True, "goal_id": source["goal_id"], "agent_id": agent_id,
+                    "todo_id": todo_id, "graph": graph},
+    })
+    contract = compose_turn_decision(source)
+    capture = tmp_path / "yardstick-decision.json"
+    digest = write_decision_capture(capture, contract)
+    complete = {k: v for k, v in request.items() if k != "turn_envelope"}
+    complete.update(
+        schema_version="loopx_turn_host_request_v1",
+        work_contract=contract,
+        source_decision_hash=contract["contract_binding"]["content_hash"],
+        detail_ref={
+            "full_decision": shlex.join(["cat", "--", str(capture)]),
+            "captured_decision": {
+                "path": str(capture), "sha256": digest, "turn_key": request["turn_key"],
+                "goal_id": source["goal_id"], "agent_id": agent_id, "source_hash_ref": "$.source_decision_hash",
+            },
+        },
+    )
+    model = json.loads(_prompt(complete).split("Turn request:\n", 1)[1])
+    context = model["task_context"]["interaction_contract"]["agent_channel"]["work_context"]
+    view = context["sources"][-1]["content"]["graph"]
+    assert context["stride_meta_goal"] == work["stride_meta_goal"]
+    inline = matched and not passing
+    assert view["work_yardsticks"] == ([cue] if inline else [])
+    assert view["omitted_work_yardsticks"] == (1 if inline else 2)
+    projected_capture = view["work_yardstick_capture"]
+    assert "template" not in projected_capture and "work_yardstick_command" not in view
+    expected = {projected_capture["template_ref"]: template, view["work_yardstick_command_ref"]: query}
+    if inline:
+        assert projected_capture["guidance"] == guide["guidance"] and "guidance_ref" not in projected_capture
+    else:
+        assert "guidance" not in projected_capture
+        expected[projected_capture["guidance_ref"]] = guide["guidance"]
+        if passing:
+            index = len(work["sources"]) - 1
+            prefix = f"/interaction_contract/agent_channel/work_context/sources/{index}/content/graph"
+            expected[f"{prefix}/work_yardsticks/1"] = cue
+    command = shlex.split(model["detail_ref"]["context_read"])
+    assert command[command.index("--capture-sha256") + 1] == digest
+    selectors = [argument for pointer in expected for argument in ("--select", pointer)]
+    page = subprocess.run([*command, *selectors], check=True, capture_output=True, text=True)
+    readback = json.loads(page.stdout)
+    assert readback["eof"] is True
+    fields = selected_context_values(readback["content"])
+    assert {pointer: fields[pointer] for pointer in expected} == expected
+
+    # Digest-free captures preserve the old, complete inline view.
+    complete["detail_ref"]["captured_decision"].pop("sha256")
+    fallback = json.loads(_prompt(complete).split("Turn request:\n", 1)[1])
+    assert "context_read" not in fallback["detail_ref"]
+    fallback_context = fallback["task_context"]["interaction_contract"]["agent_channel"]["work_context"]
+    assert fallback_context["sources"][-1]["content"]["graph"] == graph
+    assert json.loads(capture.read_bytes()) == contract
+
+
 @pytest.mark.parametrize("operation_tools", [False, True])
 def test_complete_codex_launch_shares_input_check_only_within_attempt(
     complete_host_request, tmp_path, monkeypatch, operation_tools,

@@ -838,11 +838,21 @@ all six match and its target cites the opening decision's `question_ref` or
 the same explicitly declared `measurement_basis.acceptance_ref`. The opening
 reference survives intermediate reviews. An ordinary Turn on that Todo uses
 the same question and profile when selecting a Yardstick cue for its opening.
-Other cues remain available in Explore.
+Other cues remain available in Explore. When a question is open, the initial
+read prioritizes general Yardstick guidance only alongside a matching cue.
+When the comparison points to a candidate whose current settled verification
+passes the original threshold, the opening prioritizes the proof. The
+comparison and its general guidance remain available from the original capture.
+A native Host with a digest-bound context reader uses that same selection.
+The original capture supplies deferred guidance, larger optional authoring
+templates and cross-Todo queries via `guidance_ref`, `template_ref` and
+`work_yardstick_command_ref` when present.
+Use `detail_ref.context_read --select` with that pointer when needed.
+Enable Yardstick on the Goal when a proxy could change candidate selection.
+
 When Explore is available, the Stride writeback contract supplies the
 `meta_goal_measurement` fields for opening a measured question. The same form
-works with Yardstick off. Enable Yardstick when a proxy could change candidate
-selection.
+works with Yardstick off.
 
 For a question that requires a passing candidate, also declare
 `measurement_basis.verification` with the evaluator's `evaluation_ref` and
@@ -870,9 +880,16 @@ negative conclusion.
 已绑定复盘只在六项均吻合且 Yardstick 目标引用原问题的 `question_ref` 或双方明确声明的
 `measurement_basis.acceptance_ref` 时，把排序分歧与问题一并交付。中途复盘沿用首次
 提问的引用。这个 Todo 的普通执行轮也按同一问题和测量条件选取首读的 Yardstick 提示。
-其他提示仍可从 Explore 读取。Explore 可用时，Stride 写回契约通过
-`meta_goal_measurement` 提供首次提出量化问题所需的字段。关闭 Yardstick 时也可采用这套字段。
-代理指标可能改变候选选择时，可在 Goal 设置中开启 Yardstick。
+其他提示仍可从 Explore 读取。有未决问题时，首读仅在存在匹配提示时优先交付通用指南。
+当比较指向的候选已有符合原阈值的当前已结算核验时，首读优先交付这份证据。
+候选比较和通用指南可从原捕获按需回读。
+宿主支持按摘要读取原捕获时，内联内容使用同一选取规则。延后的通用指南、较长的可选
+写回模板和跨 Todo 查询可按需回读。看到 `guidance_ref`、`template_ref` 或
+`work_yardstick_command_ref` 时，可把该指针传给
+`detail_ref.context_read --select`。代理指标可能改变候选选择时，可在 Goal 设置中开启 Yardstick。
+
+Explore 可用时，Stride 写回契约通过 `meta_goal_measurement` 提供首次提出量化问题所需的字段。
+关闭 Yardstick 时也可采用这套字段。
 
 如果收口条件要求至少一个候选达标，再用 `measurement_basis.verification` 声明验证评估器的
 `evaluation_ref` 和含边界的数值 `threshold`。后续已结算 Explore 写回的 `evidence_refs`
