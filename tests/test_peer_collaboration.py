@@ -1252,21 +1252,36 @@ def test_peer_result_outbox_and_inbox_share_one_message_after_lost_ack(scenario,
     assert accept()["replay"] and receipt.exists()
 
 
-def test_cold_peer_export_preserves_extended_database_address(tmp_path):
+def test_cold_peer_roundtrip_preserves_result_at_extended_database_address(scenario):
+    from loopx.control_plane.collaboration.inbox import acknowledge
     from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.collaboration.peers import return_result
     from loopx.control_plane.runtime.file_paths import windows_extended_path
     from scripts.convert_peer_mailbox import convert
 
-    source = tmp_path / ("a" * 108) / ("b" * 108) / "peer #1%"
-    output = source.with_name("export #1%")
-    database = peer_mailbox._database(windows_extended_path(source), create=True)
-    assert database is not None
-    original = database.read_bytes()
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "long-cold-review", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Verify the demand record")
+    return_result(root, "delivery", "reviewer", rid, "Demand verified", registry=registry)
 
-    assert convert(source, output, "file") == (0, 0)
-    assert windows_extended_path(output).is_dir()
-    assert not (windows_extended_path(output) / peer_mailbox.DATABASE).exists()
+    owner = _root(root)
+    source = root / ("a" * 108) / ("b" * 108) / "peer #1%"
+    native_source = windows_extended_path(source)
+    native_source.parent.mkdir(parents=True)
+    owner.rename(native_source)
+    database = native_source / peer_mailbox.DATABASE
+    assert len(str(source / peer_mailbox.DATABASE)) > 260
+    original = database.read_bytes()
+    exported = source.with_name("export #1%")
+    restored = source.with_name("import #1%")
+
+    assert convert(source, exported, "file") == (1, 1)
+    assert not (windows_extended_path(exported) / peer_mailbox.DATABASE).exists()
+    assert convert(exported, restored, "sqlite") == (1, 1)
     assert database.read_bytes() == original
+    windows_extended_path(restored).rename(owner)
+    [result] = cli(root, registry, "builder", "read")["peer_returns"]["items"]
+    assert (result["request_id"], result["text"]) == (rid, "Demand verified")
 
 
 def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario):
