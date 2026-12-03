@@ -191,6 +191,7 @@ class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
     def _agent_decision(self) -> None:
         """Read one registered local lane through the scheduler's effect-free preview."""
         from ..agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
+        from ..control_plane.quota.effective_action import EffectiveAction
         from ..capabilities.native_chat.steward_commands import native_command
 
         if not self._require_loopback_origin():
@@ -219,7 +220,7 @@ class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
                 return
             # An unbound recommendation can describe earlier Goal work, even on a terminal lane.
             selected = decision.get("selected_todo") or {}
-            describe_work = bool(selected.get("todo_id")) or decision["effective_action"] == "operator_gate_notify"
+            describe_work = bool(selected.get("todo_id")) or decision["effective_action"] == EffectiveAction.OPERATOR_GATE_NOTIFY.value
             self._send_json({
                 "goal_id": goal_id, "agent_id": agent_id, "effective_action": decision["effective_action"],
                 "description": public_safe_compact_text(

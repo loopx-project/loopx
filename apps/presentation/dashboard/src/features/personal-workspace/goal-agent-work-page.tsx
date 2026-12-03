@@ -1,3 +1,4 @@
+import {EffectiveAction} from "../../../../../../loopx/control_plane/quota/effective_action.generated.js";
 import {useQuery} from "@tanstack/react-query";
 import {CircleHelp, RefreshCw} from "lucide-react";
 import {ContextHelp} from "./context-help";
@@ -80,11 +81,11 @@ function AgentNextAction({goalId, agentId, zh}: {goalId: string; agentId: string
   const decision = read.isFetching || read.isError ? undefined : read.data;
   let action = decision?.description;
   switch (decision?.effective_action) {
-    case "autonomous_replan_required": action = zh ? "重新规划剩余工作" : "Replan the remaining work"; break;
-    case "terminal_no_followup": action = zh ? "此 Agent 暂无后续工作" : "No further work for this Agent"; break;
-    case "monitor_quiet_skip": action = zh ? "等待监控对象发生变化" : "Waiting for a monitored change"; break;
-    case "normal_run": action ||= zh ? "可开始下一轮工作" : "Ready for the next turn"; break;
-    case "operator_gate_notify": {
+    case EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED: action = zh ? "重新规划剩余工作" : "Replan the remaining work"; break;
+    case EffectiveAction.TERMINAL_NO_FOLLOWUP: action = zh ? "此 Agent 暂无后续工作" : "No further work for this Agent"; break;
+    case EffectiveAction.MONITOR_QUIET_SKIP: action = zh ? "等待监控对象发生变化" : "Waiting for a monitored change"; break;
+    case EffectiveAction.NORMAL_RUN: action ||= zh ? "可开始下一轮工作" : "Ready for the next turn"; break;
+    case EffectiveAction.OPERATOR_GATE_NOTIFY: {
       const gate = zh ? "等待人工决定" : "Waiting for a decision";
       action = action ? `${gate} · ${action}` : gate;
       break;
