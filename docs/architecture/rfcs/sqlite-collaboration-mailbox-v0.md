@@ -126,6 +126,8 @@ Both directions verify that each SQLite result's indexed sender, recipient and o
 
 The cold File import writes requests, results and terminal receipts in one FULL-synchronous transaction with foreign keys enabled on the private staging database. Each record is read back before commit. The staged directory is published after index rebuilding, route checks and database validation.
 
+For an existing SQLite snapshot, validation of retained receiver entries reuses one connection on the staged copy. The backfill loads decision presence with each bounded request batch. It keeps the archived SQLite decision authoritative when present and reads legacy decision files for the remaining rows.
+
 On one local SSD, four interleaved trials converted the same 2,140 requests and 2,040 results. Reusing one staging transaction reduced median import time from 36.23 to 21.58 seconds. File copying took 17.68–33.01 seconds across those trials and a follow-up using the final implementation. In that follow-up, the import phase took 17.32 seconds. Canonical SQLite rows and retained File records matched across every run.
 
 Before the first SQLite write, revert the selector directly. Afterwards, fence writers again and reverse-export changes, including unverified send attempts. Verify that the old reader can resume from those exact states before switching back. If export cannot represent a state or parity fails, stay paused and recover from the database. Restoring a stale backup would discard new mail.

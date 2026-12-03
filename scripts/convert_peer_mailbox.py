@@ -10,7 +10,7 @@ import json
 import shutil
 import sqlite3
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 from loopx.control_plane.collaboration import peer_mailbox
@@ -146,12 +146,21 @@ def _import(owner: Path) -> tuple[int, int]:
             path.unlink()
             count += 1
             results += len(publications)
-    for entry_path in (owner / "entries").glob("*/*.json"):
-        if entry_path in verified_entries:
-            continue
-        entry = _record(entry_path)
-        if entry.get("source_kind") == "peer" and "recipient" not in entry and peer_mailbox.receiver_entry(entry_path) is None:
-            raise ValueError("peer receiver entry has no matching sender operation")
+    database = peer_mailbox._database(owner)
+    # Reuse one connection to verify projections on the isolated staging copy.
+    connection = peer_mailbox._connection(database) if database is not None else nullcontext(None)
+    with connection as db:
+        for entry_path in (owner / "entries").glob("*/*.json"):
+            if entry_path in verified_entries:
+                continue
+            entry = _record(entry_path)
+            if entry.get("source_kind") != "peer" or "recipient" in entry:
+                continue
+            stored = db.execute(peer_mailbox._QUERIES["receiver"],
+                                (entry_path.parent.name, entry_path.stem)).fetchone() if db is not None else None
+            if stored is None:
+                raise ValueError("peer receiver entry has no matching sender operation")
+            peer_mailbox._decode_receiver_row(stored)
     # The staging copy has no live file descriptors. The upgraded writer acquires
     # fresh kernel locks outside the mixed-format message index.
     for old_lock in (owner / "peer-operations").glob("*/*.lock.lock"):
@@ -243,7 +252,8 @@ def _index_receiver_history(owner: Path, database: Path) -> None:
     while True:
         with peer_mailbox._connection(database) as db:
             rows = db.execute("""
-                SELECT request_id, sender_scope, operation, receiver_scope, COALESCE(receiver_override, body) FROM requests
+                SELECT request_id, sender_scope, operation, receiver_scope,
+                       COALESCE(receiver_override, body), receiver_decision IS NOT NULL FROM requests
                 WHERE request_id>? AND EXISTS (SELECT 1 FROM results
                     WHERE results.request_id=requests.request_id AND result_key='conclusion')
                 ORDER BY request_id LIMIT 128
@@ -252,7 +262,7 @@ def _index_receiver_history(owner: Path, database: Path) -> None:
             return
         after = rows[-1][0]
         candidates = []
-        for rid, sender, operation, receiver, body in rows:
+        for rid, sender, operation, receiver, body, archived_decision in rows:
             row = json.loads(body)
             if row.get("request_id") != rid or "request_control" in row:
                 continue
@@ -263,7 +273,7 @@ def _index_receiver_history(owner: Path, database: Path) -> None:
                 continue
             if entry.parent.name != receiver or result_paths(owner / "replies" / rid, include_peer=False):
                 continue
-            decision, error = _receipt(runtime, "decisions", row)
+            decision, error = _receipt(runtime, "decisions", row, include_peer=bool(archived_decision))
             if decision and not error:
                 candidates.append((row, decision))
         if candidates:

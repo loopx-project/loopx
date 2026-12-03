@@ -1797,6 +1797,34 @@ def test_cold_conversion_rejects_a_result_indexed_under_the_wrong_peer(scenario,
     assert database.read_bytes() == before
 
 
+def test_cold_sqlite_copy_reindexes_the_archived_decision_without_a_file(scenario):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration.inbox import acknowledge
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import return_result
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "archived-result", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Inspect the artifact", registry=registry)
+    return_result(root, "delivery", "reviewer", rid, "Verified the artifact", registry=registry)
+    store = _root(root)
+    (store / "decisions" / (rid + ".json")).unlink()
+    with closing(sqlite3.connect(store / DATABASE)) as source, source:
+        [archived] = source.execute("SELECT receiver_decision FROM requests WHERE request_id=?", (rid,)).fetchone()
+        assert json.loads(archived)["decision"] == "adopt"
+        source.execute("UPDATE requests SET receiver_settled=0 WHERE request_id=?", (rid,))
+
+    snapshot = root / "reindexed-copy"
+    assert convert(store, snapshot, "sqlite") == (0, 0)
+    with closing(sqlite3.connect(snapshot / DATABASE)) as converted:
+        assert converted.execute(
+            "SELECT receiver_settled, receiver_decision FROM requests WHERE request_id=?", (rid,)
+        ).fetchone() == (1, archived)
+
+
 def test_cold_sqlite_conversion_rejects_missing_database_and_orphaned_result(tmp_path):
     from contextlib import closing
     import sqlite3

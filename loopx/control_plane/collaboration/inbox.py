@@ -466,11 +466,12 @@ def record_read(root: Path, items: list[dict], *, scope: CollaborationGoalScope 
 
 
 def _receipt(
-    root: Path, lane: str, row: dict[str, Any], *, propagate_mailbox_busy: bool = False,
+    root: Path, lane: str, row: dict[str, Any], *, include_peer: bool = True,
+    propagate_mailbox_busy: bool = False,
 ) -> tuple[dict[str, Any], str | None]:
     path = _root(root) / lane / (row["request_id"] + ".json")
     try:
-        value = _read(path)
+        value = _read(path) if include_peer else _read_file(path)
         if any(
             value.get(k) != row.get(k)
             for k in ("goal_id", "agent_id", "request_id", "goal_ref")
