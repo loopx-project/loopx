@@ -1699,7 +1699,7 @@ vocabulary is introduced. Fresh two-provider settlement uses five RPCs (prefligh
 return admission and persisted acknowledgement per provider), versus three
 previously; fully committed replay remains one. This is an explicit correctness
 cost while Python hosts IO, not a latency optimization. PR evidence compares the
-same base/head workload. See the [bounded recovery checkpoint](composable-state-machines-recovery-verification-v0.md#turn-settlement-qualification-boundary)
+same base/head workload. See the [bounded recovery checkpoint](verify-tree-v0.md#turn-settlement-qualification-boundary)
 for qualification boundaries.
 
 M7.4: expand one bounded family at a time only when it removes duplicate
@@ -1803,7 +1803,7 @@ receipts, authority rejection and recovery, not only equal return values.
 Identity and associativity apply to regrouping the same ordered program, not
 reordering or speculative parallel execution. Preserve the existing decision
 against a universal executor until a real shared authority boundary justifies
-one. Use [composition verification](composable-state-machines-recovery-verification-v0.md)
+one. Use [composition verification](verify-tree-v0.md)
 for multi-domain sequences and [provider acceptance](provider-effect-acceptance-v0.md)
 for protected external effects; neither contract implies cross-system exactly-once.
 

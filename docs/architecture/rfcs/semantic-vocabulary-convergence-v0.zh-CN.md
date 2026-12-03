@@ -596,7 +596,7 @@ external_input | compatibility_only | unknown
 F3 消费者定义域和 F6 持久化 reader 兼容工作保持既有范围与证据边界。每个选中
 持久化变更用合法、损坏和历史记录执行具名支持 reader 与版本转换。声明和源码
 扫描只算相应证据，不等于已经执行兼容性或行为健全性验证。序列／恢复正确性
-归[组合验证 RFC](composable-state-machines-recovery-verification-v0.zh-CN.md)。
+归[组合验证 RFC](verify-tree-v0.zh-CN.md)。
 本修订不声称扩大扫描覆盖或交付新的阻断检查。
 
 ### 状态模型与 schema
