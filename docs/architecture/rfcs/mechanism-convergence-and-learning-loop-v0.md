@@ -384,6 +384,20 @@ execution and validation took about 510 and 651 seconds respectively, with about
 26 seconds of shared setup. Planning also used more uncached input and output
 tokens. Billing and shared human effort remain unmeasured.
 
+**Sensitivity to the settlement failure.** In the five pairs that settled in
+both arms, each arm passed all 98 independent checks. Planning added 128.903
+seconds of execution and independent validation. Removing any one pair from the
+six scheduled pairs still leaves 65.490–148.036 additional seconds for planning.
+The registered comparison retains all six pairs and the failed Turn.
+
+Across the five jointly settled pairs, the original usage records also show
+40,040 additional uncached input tokens, 81,024 additional cached input tokens,
+and 3,941 additional output tokens for planning. Removing any one of these five
+pairs leaves all three token differences and the measured time difference
+positive. At common nonnegative rates for the recorded token categories, any
+positive rate yields higher usage-based cost for planning on these pairs.
+Actual billing and shared human effort remain unmeasured.
+
 The original Host events show about 143 more native seconds for the planning
 arm across the six pairs. About 51 seconds accumulated before the first
 visible check, 22 from that check to the first visible pass, and 70 after it.
@@ -408,6 +422,12 @@ all-pass result that did not occur. The two completed outcomes with recorded
 duration forecasts took 159–234 seconds less than predicted. These observations
 leave calibration stability, transfer improvement and policy benefit open.
 [Recompute the timing, forecast exclusions and frozen evaluator scores](https://github.com/loopx-project/loopx/pull/9668#issuecomment-7287223827).
+
+For the all-pass forecasts, the current method's mean Brier score over both
+tasks is 0.4148. Planning's one recorded forecast scores 0.0324. If the missing
+forecast can take any probability from 0 to 1, planning's mean over both tasks
+ranges from 0.0162 to 0.5162. This range includes the current-method score,
+leaving the calibration ranking unresolved.
 
 For the next local comparison, keep the current method as the control. Declare
 the forecast limits and exact input vocabulary in the shared task. Freeze a
@@ -446,6 +466,15 @@ Both arms ran without external human intervention. Account billing and
 experiment design effort remain unmeasured. These tasks provide no evidence
 of an outcome or measured cost advantage from selective planning.
 [Recompute settlement, independent checks, forecast order and timing error for each Turn](https://github.com/loopx-project/loopx/pull/9681#issuecomment-7292653898).
+
+**Fixed duration reference.** A retrospective calculation used the median of
+the four earlier current-method Turns that settled and had a recorded forecast.
+Remaining time runs from the first observed forecast to Host completion. The
+same 61.7-second estimate had mean absolute errors of 17.1 and 21.7 seconds on
+the four later current-method and four selective-planning Turns, respectively.
+The reference retained lower errors after excluding any one case from the
+earlier fit. The cohorts ran on different revisions, and the later Turns all
+passed. A future prospective comparison can freeze this reference in advance.
 
 **Request usage in the saved sessions.** The request records reconciled with
 the native cumulative counters in all 24 sessions from the three comparisons
