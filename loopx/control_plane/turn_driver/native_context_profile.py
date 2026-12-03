@@ -4,11 +4,12 @@ from __future__ import annotations
 import os
 
 
-# Use the configured output profile for every native caller, including App
-# shells that do not inherit the generated environment override. Smaller
-# explicit reader budgets remain available for same-capture recovery.
+# Use the bulk profile when no narrower host or caller budget applies.
 NATIVE_CONTEXT_PAGE_BYTES = 64000
 NATIVE_CONTEXT_PAGE_OUTPUT_BYTES = 64000
+# The Antigravity CLI's command results can truncate a bulk JSON page before
+# it reaches inference. This default includes the JSON framing and cursor.
+ANTIGRAVITY_CONTEXT_PAGE_OUTPUT_BYTES = 10000
 # Native openings cross a tool boundary, whether attached or linked. When
 # that tool's cap is unknown, avoid the bulk-reader profile.
 NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES = 12000
@@ -19,6 +20,7 @@ NATIVE_INBOX_MARKDOWN_OUTPUT_BYTES = 5000
 NATIVE_CONTEXT_LARGE_OUTPUT_BYTES = 64000
 NATIVE_CONTEXT_HISTORY_TOKENS = 20000
 NATIVE_CONTEXT_OUTPUT_ENV = "LOOPX_CONTEXT_PAGE_OUTPUT_BYTES"
+NATIVE_CONTEXT_STDIO_CONFIG_KEY = "shell_environment_policy.set.LOOPX_EFFECT_RUNTIME_TRANSPORT"
 
 
 def private_capture_supported() -> bool:
@@ -26,5 +28,8 @@ def private_capture_supported() -> bool:
     return os.name == "posix" and callable(getattr(os, "getuid", None))
 
 
-def native_context_page_budget() -> tuple[int, int]:
-    return NATIVE_CONTEXT_PAGE_BYTES, NATIVE_CONTEXT_PAGE_OUTPUT_BYTES
+def native_context_page_budget(max_page_output_bytes: int | None = None) -> tuple[int, int]:
+    output_bytes = NATIVE_CONTEXT_PAGE_OUTPUT_BYTES
+    if max_page_output_bytes is not None:
+        output_bytes = min(output_bytes, max_page_output_bytes)
+    return min(NATIVE_CONTEXT_PAGE_BYTES, output_bytes), output_bytes

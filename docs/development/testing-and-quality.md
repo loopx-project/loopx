@@ -816,13 +816,19 @@ active users and recoverable dependency definitions. Keep this an explicit maint
 `npm run typecheck:control-plane` discovers all TypeScript sources under
 `loopx/control_plane/` and `loopx/zcode_goal_mode/`, including standalone bridges
 launched from Python and control-plane test drivers. New source files in these
-owners need no per-file compiler registration. Tests and examples retain their
-explicit compile entries; `npm run test:control-plane` separately discovers and executes
+owners need no per-file compiler registration. All TypeScript tests under
+`tests/control_plane_ts/` and examples under `examples/coordination/` are included
+by default. The explicit legacy test exclusions in `tsconfig.control-plane.json`
+remain outside this typecheck until their existing errors are fixed; the coverage
+test bounds that list and checks its ordering, uniqueness and paths.
+`npm run test:control-plane` separately discovers and executes
 `tests/control_plane_ts/*.test.ts`.
 
 `npm run typecheck:control-plane` 按既有目录发现全部控制面与 ZCode TypeScript
 源码，包含 Python 启动的独立桥接入口和控制面测试驱动；新增源码无需逐个登记。
-测试与示例仍保留显式编译范围，不代表全部 TypeScript 测试均已通过类型检查；
+`tests/control_plane_ts/` 下的全部 TypeScript 测试及 `examples/coordination/`
+下的示例默认纳入类型检查。`tsconfig.control-plane.json` 中显式排除的历史测试，
+仍需修复已有类型错误后再纳入；覆盖测试约束该列表的数量上限、排序、唯一性和路径。
 `npm run test:control-plane` 另行发现并运行 `tests/control_plane_ts/*.test.ts`。
 
 Run from the repository or dedicated worktree root with `uv`. The project's

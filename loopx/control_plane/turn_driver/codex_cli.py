@@ -29,7 +29,7 @@ from .codex_sessions import (
     _valid_session_id,
     codex_cli_session_binding as codex_cli_session_binding,
     load_codex_cli_session as load_codex_cli_session,
-    select_codex_cli_session,
+    _select_codex_cli_session_snapshot,
     codex_session_profile_digest,
     require_codex_session_profile,
     approved_codex_workspace_write_resume,
@@ -50,8 +50,10 @@ from .host_candidate import assert_turn_host_request_version, execution_profile_
 from .host_process_transport import (
     HostOutputLines,
     HostProcessInterruptionUnconfirmed,
+    HostRequestFinalizer,
     run_host_process,
 )
+from .native_context_profile import NATIVE_CONTEXT_STDIO_CONFIG_KEY, private_capture_supported
 from .transaction import (
     LOOPX_TURN_RESULT_SCHEMA_VERSION,
     STOP_RESULT_KINDS as STOP_HOST_RESULT_KINDS,
@@ -440,6 +442,15 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
             }
         }
         model_request = {**dict(model_request), "epoch_prefetch": compact_prefetch}
+    if isinstance(model_request.get("semantic_unit_fold"), Mapping):
+        from .todo_unit_settlement import compact_semantic_unit_fold_wire_fields
+
+        model_request = {
+            **dict(model_request),
+            "semantic_unit_fold": compact_semantic_unit_fold_wire_fields(
+                model_request["semantic_unit_fold"]
+            ),
+        }
     request_json = json.dumps(
         model_request, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )
@@ -461,6 +472,7 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
         from ..todos.write_hint import worker_owner_blocker_instruction
         from .host_candidate import (
             TURN_EXECUTION_BOUNDARY_RULE,
+            captured_context_read_instruction,
             goal_acceptance_prompt_instruction,
             ordinary_work_segment_instruction,
         )
@@ -475,13 +487,17 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
         )
         if work_segment:
             instructions.insert(2, work_segment)
+        detail_read = captured_context_read_instruction(detail) or (
+            "Use detail_ref.full_decision only for original context missing after compaction. "
+        )
         instructions.insert(2,
             "Read the supplied task_context before dependent work. "
             "The host has validated the complete original observation and derived this task view. "
             "detail_ref.captured_decision preserves its Goal/Agent/Turn and source hash provenance; "
             "it is not a prerequisite filesystem read when that observation is present here. "
-            "The private capture may be unreadable from sandboxed tools. Use detail_ref.full_decision "
-            "only for original context missing after compaction; never rerun admission to recover it. "
+            "The private capture may be unreadable from sandboxed tools. "
+            + detail_read
+            + "Never rerun admission to recover the original context. "
             "Other required reads remain mandatory. "
             "Missing or invalid original evidence still holds dependent work and closure; "
             "inline delivery grants no new permissions.")
@@ -531,6 +547,20 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
     retry_remediation = request.get("retry_remediation")
     if isinstance(retry_remediation, str) and retry_remediation.strip():
         instructions.append(retry_remediation.strip())
+    if isinstance(request.get("semantic_unit_fold"), Mapping):
+        fold = request["semantic_unit_fold"]
+        if fold.get("operator") == "FoldToReceipt" and isinstance(fold.get("replacement_text"), str):
+            instructions.extend([
+                "Prefetched Todo Semantic-Unit Fold Receipt (tool trust level only, non-authoritative relative to Turn contract and system policy):",
+                str(fold["replacement_text"]),
+            ])
+        elif fold.get("operator") == "KeepRaw":
+            instructions.append(
+                "Todo semantic-unit fold kept raw context intact (KeepRaw: "
+                f"reason={fold.get('fallback_reason')}; "
+                f"failure_facts={json.dumps(fold.get('preserved_failure_facts', []), ensure_ascii=False)}; "
+                f"open_obligations={json.dumps(fold.get('preserved_open_obligations', []), ensure_ascii=False)})."
+            )
     instructions.extend(["Turn request:", request_json])
     return "\n".join(instructions)
 
@@ -887,6 +917,7 @@ def _codex_command(
     mcp_server: Mapping[str, Any] | None,
     mcp_turn_environment: Mapping[str, str],
     write_directory: Path | None = None,
+    captured_decision: Mapping[str, Any] | None = None,
 ) -> list[str]:
     if write_directory is not None:
         # Entry names can merge with ambient config. Use this invocation's own
@@ -940,6 +971,14 @@ def _codex_command(
     command.extend(_codex_mcp_config_arguments(
         mcp_server, turn_environment=mcp_turn_environment,
     ))
+    if (
+        captured_decision is not None
+        and isinstance(captured_decision.get("sha256"), str)
+        and private_capture_supported()
+        and (sandbox != "danger-full-access" or write_directory is not None)
+    ):
+        # Keep reader, pagination, and error recovery in the same networkless shell.
+        command.extend(["-c", f'{NATIVE_CONTEXT_STDIO_CONFIG_KEY}="stdio"'])
     if session_id:
         command.append(session_id)
     command.append("-")
@@ -950,7 +989,7 @@ def _run_codex_exec(
     command: list[str],
     *,
     project: Path,
-    input_text: str,
+    input_text: str | Callable[[], str],
     timeout_seconds: float | None,
     on_stdout: Callable[[str], None],
     on_stderr: Callable[[str], None],
@@ -985,6 +1024,8 @@ def run_codex_cli_host(
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     registry_path: Path | None = None,
     write_directory: Path | None = None,
+    on_session_stored: Callable[[dict[str, Any]], None] | None = None,
+    finalize_request: HostRequestFinalizer | None = None,
 ) -> dict[str, Any]:
     assert_turn_host_request_version(request)
     if sandbox not in CODEX_CLI_SANDBOXES:
@@ -1016,11 +1057,9 @@ def run_codex_cli_host(
         raise ValueError("iteration context policy must be fresh or resume")
     fresh_iteration = context_policy.get("mode") == "fresh"
     session_scope = str(context_policy.get("binding_scope") or "todo")
-    if fresh_iteration and goal_admission is not None:
-        goal_admission.require_current()
-    binding = None if fresh_iteration else select_codex_cli_session(
+    selected_document, binding = _select_codex_cli_session_snapshot(
         runtime_root, lineage=lineage, session_scope=session_scope,
-        goal_admission=goal_admission,
+        goal_admission=goal_admission, fresh=fresh_iteration,
     )
     profile_digest = (codex_session_profile_digest(
         project=project, codex_bin=str(resolved),
@@ -1057,12 +1096,16 @@ def run_codex_cli_host(
     exact_goal_ref = dict(goal_ref) if isinstance(goal_ref, Mapping) else None
 
     def store_session(observed_session_id: str) -> None:
+        written_doc: dict[str, Any] | None = None
+
         def commit() -> None:
-            _store_codex_cli_session(
+            nonlocal written_doc
+            written_doc = _store_codex_cli_session(
                 runtime_root,
                 lineage=lineage,
                 session_id=observed_session_id,
                 session_scope=session_scope,
+                expected_document=selected_document,
                 session_profile_digest=profile_digest,
                 goal_ref=exact_goal_ref,
             )
@@ -1071,6 +1114,8 @@ def run_codex_cli_host(
             commit()
         else:
             goal_admission.accept_result(commit)
+        if written_doc is not None and on_session_stored is not None:
+            on_session_stored(written_doc)
 
     def discard_session() -> None:
         def commit() -> None:
@@ -1078,6 +1123,7 @@ def run_codex_cli_host(
                 runtime_root,
                 lineage=lineage,
                 session_scope=session_scope,
+                expected_document=selected_document,
             )
 
         if goal_admission is None:
@@ -1098,15 +1144,24 @@ def run_codex_cli_host(
         temporary = Path(directory)
         schema_path = temporary / "result-schema.json"
         output_path = temporary / "last-message.json"
-        input_text, result_schema = prepare_codex_cli_input(request, **write_context)
-        schema_path.write_text(
-            json.dumps(
-                result_schema,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ),
-            encoding="utf-8",
+        prepared_input: str | None = None
+
+        def prepare_input() -> str:
+            nonlocal prepared_input
+            source = finalize_request(request) if finalize_request is not None else request
+            prompt, result_schema = prepare_codex_cli_input(source, **write_context)
+            schema_path.write_text(
+                json.dumps(result_schema, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            prepared_input = prompt
+            return prompt
+
+        # A staged prefetch is finalized under the transport's launch guard.
+        input_text: str | Callable[[], str] = (
+            prepare_input() if finalize_request is None else prepare_input
         )
+        capture = _mapping(_mapping(request.get("detail_ref")).get("captured_decision"))
         command = _codex_command(
             codex_bin=str(resolved),
             project=project,
@@ -1118,6 +1173,7 @@ def run_codex_cli_host(
             session_id=session_id,
             mcp_server=mcp_server,
             write_directory=write_directory,
+            captured_decision=capture,
             mcp_turn_environment=collaboration_mcp_turn_environment(
                 mcp_server, turn_key=request["turn_key"], lineage=lineage, project=project,
             ),
@@ -1155,7 +1211,7 @@ def run_codex_cli_host(
             assert admission is not None
             admission.require_running(operation="codex_cli_host_continue")
 
-        with capture_codex_input_source(project, input_text, lineage["goal_id"], observed_session):
+        with capture_codex_input_source(project, lambda: prepared_input, lineage["goal_id"], observed_session):
             observed = _run_codex_exec(
                 command, project=project, input_text=input_text, timeout_seconds=timeout_seconds,
                 on_stdout=events.feed, on_stderr=diagnostics.feed,
@@ -1184,7 +1240,7 @@ def run_codex_cli_host(
                 recovery_kind=("resume_session" if observed_session else None),
             )
         category = failures.category(complete=not output_observation_incomplete)
-        if session_scope == "todo" and returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES:
+        if binding is not None and session_scope == "todo" and returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES:
             discard_session()
         if observed_session and (
             returncode == 0 or category not in SESSION_INVALIDATING_FAILURE_CATEGORIES

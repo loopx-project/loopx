@@ -501,35 +501,25 @@ def test_launch_dashboard_reuses_existing_matching_chat_service(
     assert opened == ["http://127.0.0.1:8767/chat/?goalId=demo-goal"]
 
 
-def test_launch_dashboard_rejects_foreign_chat_service(
+@pytest.mark.parametrize(
+    ("service", "error"),
+    [("foreign", "not LoopX Chat"), ("stale", "different installed runtime")],
+)
+def test_launch_dashboard_rejects_incompatible_chat_service(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    service: str,
+    error: str,
 ) -> None:
     from loopx.dashboard_launcher import launch_dashboard
 
     monkeypatch.setenv("LOOPX_RELEASE_ROOT", str(tmp_path))
     monkeypatch.setattr(
         "loopx.dashboard_launcher._probe_existing_chat",
-        lambda _host, _port, **_kwargs: "foreign",
+        lambda _host, _port, **_kwargs: service,
     )
 
-    with pytest.raises(RuntimeError, match="not LoopX Chat"):
-        launch_dashboard(open_browser=False)
-
-
-def test_launch_dashboard_rejects_stale_chat_service(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    from loopx.dashboard_launcher import launch_dashboard
-
-    monkeypatch.setenv("LOOPX_RELEASE_ROOT", str(tmp_path))
-    monkeypatch.setattr(
-        "loopx.dashboard_launcher._probe_existing_chat",
-        lambda _host, _port, **_kwargs: "stale",
-    )
-
-    with pytest.raises(RuntimeError, match="different installed runtime"):
+    with pytest.raises(RuntimeError, match=error):
         launch_dashboard(open_browser=False)
 
 

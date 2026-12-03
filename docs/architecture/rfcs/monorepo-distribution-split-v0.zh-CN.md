@@ -245,10 +245,8 @@ benchmark 机制与管家路由继续独立可选。这选定 R2 的目标，现
 已有 TypeScript 进程监督器的原始 stdio relay。公开 `loopx.file_lock` API
 继续负责 provider 私有状态的锁与原子写入。两种 import 都不授予工作权限。
 
-MemT 只使用这两个公开模块，不能直接 import executor 或其他内核私有模块。
-这是明确的接入接缝，不是任意包到内核 import 的许可；import ratchet 钉住这两条
-边。Ark/JEV 的既有私有边仍是迁移积压，不新增豁免。facade 只转发现有行为，
-不能复制候选、验收、进程生命周期或文件锁决策。
+Ark 和 MemT 通过这两个公开模块接入，import ratchet 分别记录两条依赖。Finance 和 JEV
+仍有已记录的私有依赖待迁移。候选构造、验收、进程生命周期和文件锁由各自现有的 owner 负责。
 
 独立安装的 Codex provider-routing host 通过
 `loopx.extensions.chat_service_guard` 接入其已有、已获授权的托管 Chat consumer
@@ -509,7 +507,7 @@ parsing、global options、输出、错误与 exit code 合格；不兼容版本
 | 无 Node 的仅内核安装 | 只安装 Core wheel。Node 不可用且无运行中的 Effect runtime 时，在新项目和有效空 registry 下执行 `loopx --help` 和 `loopx status --format json` | 退出码 0，报告零个 Goal，并提示投影签封不可用 | 完整 Goal 状态和投影缓存操作仍需 Effect runtime |
 | 无 Node 的有副作用命令类型化失败 | 在同样的运行时条件下，对干净项目运行 `loopx --format json connect --project . --no-global-sync` | 返回 `node_unavailable` 诊断，非零退出，且未创建 registry | 只生成提示词的命令可以在无需 Effect runtime 的情况下完成 |
 | 缺失 capability 包 = off state | 仅安装 `loopx-core`；`loopx capability list` | capability 报告不可用，核心命令不受影响 | — |
-| 无内核真相重复 | import 边界测试 + 审查 `packages/*/src` 是否 import 内核私有模块；过渡守卫：`tests/architecture/test_package_kernel_import_ratchet.py` 钉住每一个 `loopx.*` import，未经评审的新边失败，退役的边必须在同一 PR 降低 pin | 零内核私有违规 | 仅静态 import。Ark、Finance、JEV 的 13 条既有边仍作为迁移积压跟踪，与 MemT 的 2 条受支持公开接入边区分。守卫变绿不消除积压，也不满足本行；受支持的公开边不要求消失 |
+| 无内核真相重复 | import 边界测试 + 审查 `packages/*/src` 是否 import 内核私有模块；过渡守卫：`tests/architecture/test_package_kernel_import_ratchet.py` 钉住每一个 `loopx.*` import，未经评审的新边失败，退役的边必须在同一 PR 降低 pin | 零内核私有违规 | 仅静态 import。Ark 和 MemT 使用受支持的公开宿主接口。Finance 和 JEV 仍有已记录的迁移积压。验收要求清理私有依赖，并通过 import ratchet |
 | meta-package 一致性 | `pip install loopx` 后跑现有完整 smoke | 与拆分前 smoke 一致 | — |
 
 以上七条结构性验收继续约束对应迁移/打包里程碑。运行时与旅程资格增加以下条目。

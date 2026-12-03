@@ -29,7 +29,7 @@ from ..periodic_report.goal_configuration import configuration_summary
 from ..periodic_report.machine_defaults import resolve_active_goal_periodic_report_subscription
 from ..periodic_report.pending_intent import _canonical_digest
 from ..periodic_report.private_generation import attempt_directory
-from .steward_commands import native_command
+from .steward_commands import native_command, native_goal_source
 from .steward_reports import ManagedSessionReports
 from .steward_turn_common import (
     as_dict,
@@ -52,7 +52,9 @@ class SessionCalendarTasks(ManagedSessionReports):
         actor = as_mapping(self.selected(session_id)["actor"])
         if expected_actor is not None and actor != expected_actor:
             return None
-        goal = load_goal_from_registry(cast(Path, self.controller.registry_path), str(actor["goal_id"]))
+        goal_id = str(actor["goal_id"])
+        registry_path, _ = native_goal_source(self.controller, goal_id)
+        goal = load_goal_from_registry(registry_path, goal_id)
         config = as_optional_dict(configuration_summary(goal or {}))
         if (not config or config.get("profile_preset") != "session-task"
                 or config.get("route_ref") != "managed-session:" + session_id):
@@ -63,7 +65,7 @@ class SessionCalendarTasks(ManagedSessionReports):
         return subscription
 
     def _definition(self, window: Mapping[str, object]) -> dict[str, object] | None:
-        path = attempt_directory(self.root, dict(window)) / "task.json"
+        path = attempt_directory(self.goal_runtime_root(str(window["goal_id"])), dict(window)) / "task.json"
         if not path.is_file():
             return None
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -88,9 +90,11 @@ class SessionCalendarTasks(ManagedSessionReports):
         if not rows:
             # Active-list absence never permits another execution. A finished
             # task may already be in the canonical completed-history view.
+            goal_id = str(actor["goal_id"])
+            registry_path, root = native_goal_source(self.controller, goal_id)
             history = as_mapping(list_goal_todos(
-                registry_path=cast(Path, self.controller.registry_path), goal_id=str(actor["goal_id"]),
-                runtime_root_arg=str(self.root), role="agent", status="done", read_scope="completed_history", limit=None,
+                registry_path=registry_path, goal_id=goal_id, runtime_root_arg=str(root),
+                role="agent", status="done", read_scope="completed_history", limit=None,
             ))
             rows = [row for row in as_dict_list(history["todos"]) if row.get("target_key") == window["window_id"]]
         if len(rows) > 1:
@@ -102,20 +106,20 @@ class SessionCalendarTasks(ManagedSessionReports):
     ) -> tuple[dict[str, object] | None, dict[str, object]]:
         """Read a completed native Task; configuration supplies no host argv."""
         from ...control_plane.todos.list_readback import list_goal_todos
-        reg_path = cast(Path, self.controller.registry_path)
         goal_id = str(actor["goal_id"])
+        reg_path, root = native_goal_source(self.controller, goal_id)
         source_todo_id = str(task["source_todo_id"])
         row = as_optional_dict(list_goal_todos(
             registry_path=reg_path, goal_id=goal_id,
-            runtime_root_arg=str(self.root), todo_id=source_todo_id, role="agent",
+            runtime_root_arg=str(root), todo_id=source_todo_id, role="agent",
         ).get("todo"))
         if row is None:
             row = as_optional_dict(list_goal_todos(
                 registry_path=reg_path, goal_id=goal_id,
-                runtime_root_arg=str(self.root), todo_id=source_todo_id, role="agent",
+                runtime_root_arg=str(root), todo_id=source_todo_id, role="agent",
                 status="done", read_scope="completed_history",
             ).get("todo"))
-        return row, self._source_validation(actor, row)
+        return row, self._source_validation(actor, row, runtime_root=root)
 
     @staticmethod
     def _source_candidate(actor: Mapping[str, object], row: Mapping[str, object] | None) -> bool:
@@ -130,12 +134,14 @@ class SessionCalendarTasks(ManagedSessionReports):
                 and not re.fullmatch(r"cadence_[a-f0-9]{64}", target_key if isinstance(target_key, str) else "")
                 and actor["agent_id"] not in excluded_list)
 
-    def _source_validation(self, actor: Mapping[str, object], row: Mapping[str, object] | None) -> dict[str, object]:
+    def _source_validation(
+        self, actor: Mapping[str, object], row: Mapping[str, object] | None, *, runtime_root: Path,
+    ) -> dict[str, object]:
         if not self._source_candidate(actor, row) or row is None:
             raise ValueError("select this Agent's existing completed Task with independent argv validation")
         expected_digest = row["completion_validation_sha256"]
         declaration = as_optional_dict(read_completion_validation_declaration(
-            runtime_root=self.root,
+            runtime_root=runtime_root,
             goal_id=str(actor["goal_id"]),
             todo_id=str(row["todo_id"]),
             expected_digest=expected_digest if isinstance(expected_digest, str) else None,
@@ -154,9 +160,11 @@ class SessionCalendarTasks(ManagedSessionReports):
         from ...control_plane.todos.list_readback import list_goal_todos
         try:
             actor = as_mapping(self.selected(session_id)["actor"])
+            goal_id = str(actor["goal_id"])
+            registry_path, root = native_goal_source(self.controller, goal_id)
             snapshot = as_mapping(list_goal_todos(
-                registry_path=cast(Path, self.controller.registry_path), goal_id=str(actor["goal_id"]),
-                runtime_root_arg=str(self.root), role="agent", status="done", read_scope="completed_history", limit=None,
+                registry_path=registry_path, goal_id=goal_id, runtime_root_arg=str(root),
+                role="agent", status="done", read_scope="completed_history", limit=None,
             ))
             sources: list[dict[str, object]] = []
             for row in as_dict_list(snapshot["todos"]):
@@ -164,7 +172,7 @@ class SessionCalendarTasks(ManagedSessionReports):
                     continue
                 # An unreadable or changed declaration must fail the read instead
                 # of turning a source-coverage failure into an empty valid catalog.
-                validation = self._source_validation(actor, row)
+                validation = self._source_validation(actor, row, runtime_root=root)
                 sources.append({"source_todo_id": row["todo_id"], "title": row.get("title") or row["text"],
                     "completion_validation_sha256": row["completion_validation_sha256"],
                     "validation_label": validation.get("validation_label"),
@@ -188,7 +196,7 @@ class SessionCalendarTasks(ManagedSessionReports):
         source_task, validation = self.source_task(actor, as_mapping(subscription["task"]))
         expected_digest = todo.get("completion_validation_sha256")
         declaration = as_optional_dict(read_completion_validation_declaration(
-            runtime_root=self.root,
+            runtime_root=self.goal_runtime_root(str(actor["goal_id"])),
             goal_id=str(actor["goal_id"]),
             todo_id=str(todo["todo_id"]),
             expected_digest=expected_digest if isinstance(expected_digest, str) else None,
@@ -218,7 +226,9 @@ class SessionCalendarTasks(ManagedSessionReports):
                 or request.get("todo_id") != todo["todo_id"] or request.get("schedule_window_id") != window["window_id"]
                 or request.get("schedule_subscription_revision") != window["subscription_revision"]
                 or todo.get("completion_turn_key") != request.get("turn_instance_id")
-                or not committed_steward_result_matches_request(native, request, runtime_root=self.root)):
+                or not committed_steward_result_matches_request(
+                    native, request, runtime_root=self.goal_runtime_root(str(actor["goal_id"])),
+                )):
             return None
         turn_id = str(turn["turn_id"])
         results = [row["payload"] for row in self.controller.store.events_after(session_id, turn_id, None)
@@ -286,7 +296,7 @@ class SessionCalendarTasks(ManagedSessionReports):
             "--clear-resume-when", "--reason",
             "Owner cancelled this known failed calendar task; retain original work, effects and failure evidence, not completion.", "--execute"])
         retire = _retire_failed_cadence_window_locked if cadence_locked else retire_failed_cadence_window
-        retire(runtime_root=self.root, goal_id=goal_id, expected_window_id=str(window["window_id"]),
+        retire(runtime_root=self.goal_runtime_root(goal_id), goal_id=goal_id, expected_window_id=str(window["window_id"]),
             source_receipt_id=failure["turn_id"], reason="owner_cancelled_failed_task")
 
     def frontier(self, session_id: str) -> tuple[dict[str, object] | None, bool]:
@@ -297,30 +307,31 @@ class SessionCalendarTasks(ManagedSessionReports):
         subscription = self.subscription(session_id)
         if not subscription or not subscription.get("schedule"):
             return None, False
-        journal = as_optional_dict(read_cadence_journal(runtime_root=self.root, goal_id=goal_id))
+        root = self.goal_runtime_root(goal_id)
+        journal = as_optional_dict(read_cadence_journal(runtime_root=root, goal_id=goal_id))
         if journal and not journal.get("task_completion"):
             journal_window = as_dict(journal["window"])
             if as_mapping(journal_window["profile_ref"]).get("profile_id") == "session_task":
                 receipt = self._completion(journal_window)
                 if receipt:
-                    record_cadence_task_completion(runtime_root=self.root, goal_id=goal_id,
+                    record_cadence_task_completion(runtime_root=root, goal_id=goal_id,
                         expected_window_id=str(journal_window["window_id"]), receipt=receipt)
-        admitted = as_mapping(admit_cadence_window(runtime_root=self.root, goal_id=goal_id,
+        admitted = as_mapping(admit_cadence_window(runtime_root=root, goal_id=goal_id,
             agent_id=agent_id, subscription=subscription, now=datetime.now(timezone.utc),
             subscription_resolver=lambda: self.subscription(session_id)))
         if admitted["status"] != "pending":
             return None, False
         window = as_dict(admitted["window"])
         window_id = str(window["window_id"])
-        with exclusive_file_lock(cadence_journal_path(self.root, goal_id), operation="prepare_calendar_task"):
+        with exclusive_file_lock(cadence_journal_path(root, goal_id), operation="prepare_calendar_task"):
             current = self.subscription(session_id, expected_revision=str(window["subscription_revision"]))
-            live_journal = as_optional_dict(read_cadence_journal(runtime_root=self.root, goal_id=goal_id))
+            live_journal = as_optional_dict(read_cadence_journal(runtime_root=root, goal_id=goal_id))
             if current is None or not live_journal or live_journal["window"] != window:
                 return None, False
             source_task, validation = self.source_task(actor, as_mapping(current["task"]))
             if source_task is None:
                 raise ValueError("select this Agent's existing completed Task with independent argv validation")
-            path = attempt_directory(self.root, window) / "task.json"
+            path = attempt_directory(root, window) / "task.json"
             definition = self._definition(window)
             if definition is None:
                 priority = source_task.get("priority")
@@ -376,12 +387,13 @@ class SessionCalendarTasks(ManagedSessionReports):
         try:
             actor = as_mapping(self.selected(session_id)["actor"])
             goal_id = str(actor["goal_id"])
-            goal = load_goal_from_registry(cast(Path, self.controller.registry_path), goal_id)
+            registry_path, root = native_goal_source(self.controller, goal_id)
+            goal = load_goal_from_registry(registry_path, goal_id)
             config = as_optional_dict(configuration_summary(goal or {}))
             if not config or config.get("profile_preset") != "session-task" or config.get("route_ref") != "managed-session:" + session_id:
                 return {"available": True, "configured": False, "enabled": False}
             configured = True
-            journal = as_optional_dict(read_cadence_journal(runtime_root=self.root, goal_id=goal_id))
+            journal = as_optional_dict(read_cadence_journal(runtime_root=root, goal_id=goal_id))
             journal_window = as_dict(journal["window"]) if journal else None
             receipt = self._completion(journal_window) if journal_window else None
             client = ("managed." + str(receipt["turn_instance_id"]).removeprefix("managed-session.")

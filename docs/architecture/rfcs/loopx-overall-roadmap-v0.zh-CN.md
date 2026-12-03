@@ -142,6 +142,10 @@ LoopX 的权威与决策基座（`AuthorityStore`、`CAS`、`claim/lease`、`Tur
   `HostHarnessCapabilities` 契约声明事实能力（循环驱动归属、原生 goal/automation/cron/subagent-scope
   原语、支持 `EpochReset` 还是 `FoldAndPrefetch`、stdio/编码边界以及 stop/pause
   围栏保真度），绝不伪造宿主无法执行的自治承诺或预算强约束。
+  V1 独立声明本地指针读取、会话身份绑定、已捕获文件增量与生命周期 Hook 增量。
+  分支折叠、进程内区间折叠和轨迹大小观测须分别取得宿主证据。既有 v0 描述符仍可读取。
+  对已知的可见宿主，`loopx host-mode-plan --host-identity` 返回已登记的描述符和操作者
+  提供的就绪条件。
 - **把 `loopx/*_goal_mode/` 收敛至 `loopx/hosts/`：** 按
   [统一契约的退役门禁](controller-executor-unified-contract-v0.zh-CN.md#3-具名退役清单与棘轮规则)与
   [`top_level_module_budget.json`](../../../tests/architecture/top_level_module_budget.json)，将

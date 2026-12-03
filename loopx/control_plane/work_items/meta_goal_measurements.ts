@@ -1,0 +1,81 @@
+/** A measured Todo question keeps its original criterion, comparison profile and optional pass condition. */
+import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {jsonObject, requireJsonObject, type JsonObject} from "../runtime_decode.ts";
+import type {executedCandidateMeasurements} from "../capabilities/explore_measurements.ts";
+import {EXPLORE_RESULT_ATTACHMENT_SCHEMA} from "../capabilities/explore_context_delivery.ts";
+import {matchesWorkYardstickProfile, normalizeWorkYardstickProfile, yardstickObject, yardstickRef,
+  type WorkYardstickProfile} from "./yardstick_profile.ts";
+
+export type MetaGoalMeasurementBasis = {
+  authoritative: WorkYardstickProfile;
+  acceptance_ref?: string;
+  verification?: {evaluation_ref: string; threshold: number};
+};
+
+export function normalizeMetaGoalMeasurementBasis(value: unknown): MetaGoalMeasurementBasis {
+  const input = requireJsonObject(value, "meta-goal measurement basis");
+  const fields = ["authoritative", ...(input.acceptance_ref === undefined ? [] : ["acceptance_ref"]),
+    ...(input.verification === undefined ? [] : ["verification"])];
+  yardstickObject(input, fields, "meta-goal measurement basis");
+  const authoritative = normalizeWorkYardstickProfile(input.authoritative);
+  const basis: MetaGoalMeasurementBasis = {authoritative};
+  if (input.acceptance_ref !== undefined) basis.acceptance_ref = yardstickRef(input.acceptance_ref, "acceptance_ref");
+  if (input.verification !== undefined) {
+    const check = yardstickObject(input.verification, ["evaluation_ref", "threshold"], "meta-goal verification");
+    if (typeof check.threshold !== "number" || !Number.isFinite(check.threshold)
+        || Number.isInteger(check.threshold) && !Number.isSafeInteger(check.threshold)) {
+      throw new EffectRuntimeRequestError("meta-goal verification requires a finite, representable threshold");
+    }
+    basis.verification = {evaluation_ref: yardstickRef(check.evaluation_ref, "verification evaluation_ref"), threshold: check.threshold};
+  }
+  return basis;
+}
+
+/** Only an explicit question or shared acceptance reference identifies the owner. */
+export function matchesQuestionYardstick(entry: JsonObject, cue: JsonObject): boolean {
+  const basis = jsonObject(jsonObject(entry.meta_goal)?.measurement_basis);
+  const profile = jsonObject(basis?.authoritative);
+  const observed = jsonObject(cue.authoritative);
+  return typeof entry.question_ref === "string" && typeof cue.acceptance_ref === "string"
+    && (cue.acceptance_ref === entry.question_ref || cue.acceptance_ref === basis?.acceptance_ref)
+    && !!profile && !!observed && matchesWorkYardstickProfile(observed, profile);
+}
+
+export type MetaGoalVerification = {
+  candidate_ref: string; planned_method_id: string; executed_method_id: string;
+  change_reason?: string; result_ref: string; value: number | null; exit_code?: number;
+};
+
+/** The enclosing settlement supplies this exact writeback. Standalone findings cannot supply a result. */
+export function settledMetaGoalVerification(
+  writeback: JsonObject, questionRef: string, basis: MetaGoalMeasurementBasis,
+  readExecutedMeasurements?: typeof executedCandidateMeasurements,
+): MetaGoalVerification | undefined {
+  const attachment = jsonObject(writeback.explore_result);
+  if (!readExecutedMeasurements || !basis.verification || attachment?.schema_version !== EXPLORE_RESULT_ATTACHMENT_SCHEMA
+      || attachment.status !== "confirmed" || !Array.isArray(attachment.evidence_refs)
+      || !attachment.execution_observation || !Array.isArray(attachment.measurements)) return undefined;
+  const refs = attachment.evidence_refs;
+  if (!refs.includes(questionRef) && !(basis.acceptance_ref && refs.includes(basis.acceptance_ref))) return undefined;
+  try {
+    const observed = readExecutedMeasurements(attachment);
+    if (!observed || observed.execution.input_revision !== basis.authoritative.input_revision) return undefined;
+    const {execution, resultRef, candidateRef, points} = observed;
+    const profile = {...basis.authoritative, evaluation_ref: basis.verification.evaluation_ref};
+    const measured = points.find(row => matchesWorkYardstickProfile(row, profile));
+    if (!measured) return undefined;
+    return {candidate_ref: candidateRef, planned_method_id: execution.planned_method_id, executed_method_id: execution.executed_method_id,
+      ...(execution.change_reason ? {change_reason: execution.change_reason} : {}), result_ref: resultRef,
+      value: measured.value, ...(execution.exit_code == null ? {} : {exit_code: execution.exit_code})};
+  } catch (error) {
+    if (!(error instanceof EffectRuntimeRequestError)) throw error;
+    return undefined;
+  }
+}
+
+export function passesMetaGoalVerification(result: MetaGoalVerification, basis: MetaGoalMeasurementBasis): boolean {
+  if (!basis.verification || result.value === null || (result.exit_code !== undefined && result.exit_code !== 0)
+      || Number.isInteger(result.value) && !Number.isSafeInteger(result.value)) return false;
+  return basis.authoritative.higher_is_better
+    ? result.value >= basis.verification.threshold : result.value <= basis.verification.threshold;
+}
