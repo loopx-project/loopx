@@ -499,7 +499,11 @@ class LarkPrivateConversations(
             "reply": {
                 "enabled": True, "sender_profile": profile, "sender_identity": "bot",
                 "bot_display_name": observation["bot_display_name"], "chat_id": chat_id,
-                "placement_policy": "source_thread" if source.get("group_ref") else "source_context",
+                "placement_policy": (
+                    "source_thread"
+                    if source.get("group_ref") and str(event.get("chat_mode") or "").strip().lower() == "topic"
+                    else "source_context"
+                ),
                 "received_reaction_emoji": "Get" if self.reaction_feedback else "",
                 "received_reaction_policy": "retain",
                 "processing_reaction_emoji": "OnIt" if self.reaction_feedback else "",

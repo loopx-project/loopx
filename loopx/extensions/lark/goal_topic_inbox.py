@@ -48,6 +48,7 @@ def _agent_inbox_config(
             "sender_identity": "bot",
             "bot_display_name": bot_display_name,
             "chat_id": chat_id,
+            "placement_policy": "source_context",
         },
     }
     return config_path, config_ref, payload

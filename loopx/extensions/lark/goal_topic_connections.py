@@ -12,7 +12,7 @@ import hashlib
 import json
 import re
 from functools import partial
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -1179,6 +1179,7 @@ def decide_lark_topic_event(
     binding_payloads: Mapping[str, Mapping[str, Any]],
     event: Mapping[str, Any],
     runtime_root: str | Path | None = None,
+    peer_worker_identities: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Return a content-free routing decision for one provider event."""
 
@@ -1187,6 +1188,7 @@ def decide_lark_topic_event(
         binding_payloads=binding_payloads,
         event=event,
         runtime_root=runtime_root,
+        peer_worker_identities=peer_worker_identities,
     )
     if manager_decision is not None:
         return manager_decision
@@ -1395,26 +1397,50 @@ def reply_lark_goal_topic(
             reply_text,
         )
     )
+    reply_in_thread = bool(
+        str(route.get("topic_root_message_id") or "").strip()
+        or str(route.get("thread_id") or "").strip()
+        or str(route.get("chat_mode") or "").strip().lower() == "topic"
+    )
+    chat_id = str(route.get("chat_id") or "").strip()
+    tail = (
+        [
+            "im",
+            "+messages-reply",
+            "--message-id",
+            message_id,
+            "--text",
+            reply_text,
+            *(["--reply-in-thread"] if reply_in_thread else []),
+            "--idempotency-key",
+            key,
+            "--as",
+            "bot",
+            "--format",
+            "json",
+        ]
+        if reply_in_thread or not CHAT_ID_PATTERN.fullmatch(chat_id)
+        else [
+            "im",
+            "+messages-send",
+            "--chat-id",
+            chat_id,
+            "--text",
+            reply_text,
+            "--idempotency-key",
+            key,
+            "--as",
+            "bot",
+            "--format",
+            "json",
+        ]
+    )
     result = call(
         runner,
         lark_args(
             cli_bin=cli_bin,
             profile=profile,
-            tail=[
-                "im",
-                "+messages-reply",
-                "--message-id",
-                message_id,
-                "--text",
-                reply_text,
-                "--reply-in-thread",
-                "--idempotency-key",
-                key,
-                "--as",
-                "bot",
-                "--format",
-                "json",
-            ],
+            tail=tail,
         ),
     )
     reply_id = find_first_string(

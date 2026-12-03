@@ -570,9 +570,29 @@ def _deliver_lark_inbox_outbound(
 
     profile = str(reply_config["sender_profile"])
     chat_id = str(reply_config["chat_id"])
-    source_is_threaded = bool(
-        source_event and (source_event.get("parent_id") or source_event.get("root_id"))
-    )
+    chat_type = str((source_event or {}).get("chat_type") or "").strip().lower()
+    chat_mode = str((source_event or {}).get("chat_mode") or "").strip().lower()
+    thread_id = str((source_event or {}).get("thread_id") or "").strip()
+    topic_root = str(config.get("topic_root_message_id") or "").strip()
+    if chat_type == "group":
+        # Ordinary Feishu groups default to flat main-group replies; only an
+        # explicit thread_id, native topic-group mode, or pinned Goal Topic
+        # thread enters reply-in-thread.
+        source_is_threaded = bool(
+            source_event
+            and (
+                chat_mode == "topic"
+                or thread_id
+                or (
+                    topic_root
+                    and str(source_event.get("root_id") or "").strip() == topic_root
+                )
+            )
+        )
+    else:
+        source_is_threaded = bool(
+            source_event and (source_event.get("parent_id") or source_event.get("root_id"))
+        )
     placement = (
         "source_thread"
         if reply_placement == "source_thread"

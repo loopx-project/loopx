@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from enum import Enum
 from typing import Any
 from pathlib import Path
@@ -17,8 +17,12 @@ from ...chat_manager import (
 from ..external_connector_runtime import project_external_connector_status
 from .goal_channel_contracts import bindings_for_goal
 from .goal_channel_targets import goal_channel_target_for_name
-from .goal_channel_transport import CHAT_ID_PATTERN, MESSAGE_ID_PATTERN
-from .goal_topic_routing import is_event_addressed_to_bot
+from .goal_channel_transport import (
+    CHAT_ID_PATTERN,
+    MESSAGE_ID_PATTERN,
+    lark_provider_mention_identities,
+)
+from .goal_topic_routing import _normalize_mention_name, is_event_addressed_to_bot
 
 
 class ManagerAuthorityMode(str, Enum):
@@ -102,12 +106,171 @@ def has_manager_binding(payloads: Mapping[str, Any], target_ref: str) -> bool:
     )
 
 
+def _identity_tokens(identity: Mapping[str, Any]) -> set[str]:
+    return {
+        value
+        for value in (
+            str(identity.get("bot_app_id") or "").strip(),
+            str(identity.get("bot_open_id") or "").strip(),
+        )
+        if value
+    }
+
+
+def _is_provider_mention_for_identity(
+    event: Mapping[str, Any],
+    identity: Mapping[str, Any],
+) -> bool:
+    """Match a peer worker mention using provider-verified mentions[] only."""
+
+    mentions = event.get("mentions")
+    if not isinstance(mentions, list) or not mentions:
+        return False
+    expected_ids = _identity_tokens(identity)
+    normalized_display = _normalize_mention_name(
+        str(identity.get("bot_display_name") or identity.get("bot_name") or "")
+    )
+    normalized_profile = _normalize_mention_name(str(identity.get("sender_profile") or ""))
+    for item in mentions:
+        if not isinstance(item, Mapping):
+            continue
+        candidate_ids = lark_provider_mention_identities(item)
+        if expected_ids:
+            if candidate_ids.intersection(expected_ids):
+                return True
+            continue
+        item_name = _normalize_mention_name(str(item.get("name") or ""))
+        if normalized_display and item_name == normalized_display:
+            return True
+        if normalized_profile and item_name == normalized_profile:
+            return True
+    return False
+
+
+def _group_worker_identities(
+    *,
+    target_payload: Mapping[str, Any],
+    binding_payloads: Mapping[str, Any],
+    chat_id: str,
+    manager_target_ref: str,
+    manager_identity: Mapping[str, Any],
+    peer_worker_identities: Sequence[Mapping[str, Any]] | None = None,
+) -> list[Mapping[str, Any]]:
+    """Collect distinct non-manager bot identities active in the same group."""
+
+    manager_tokens = _identity_tokens(manager_identity)
+    workers: list[Mapping[str, Any]] = []
+    seen_targets: set[str] = {manager_target_ref}
+    manager_targets: set[str] = {manager_target_ref}
+
+    def add_identity(candidate: Mapping[str, Any] | None) -> None:
+        if not isinstance(candidate, Mapping):
+            return
+        tokens = _identity_tokens(candidate)
+        if manager_tokens and tokens.intersection(manager_tokens):
+            return
+        if not tokens and not (
+            str(candidate.get("bot_display_name") or "").strip()
+            or str(candidate.get("sender_profile") or "").strip()
+        ):
+            return
+        workers.append(candidate)
+
+    for goal_id, payload in binding_payloads.items():
+        if not isinstance(payload, Mapping):
+            continue
+        for binding in bindings_for_goal(payload, str(goal_id)):
+            if binding.get("enabled") is not True:
+                continue
+            target_ref = str(binding.get("target_ref") or "")
+            target = goal_channel_target_for_name(target_payload, target_ref) or {}
+            if (target.get("channel") or {}).get("chat_id") != chat_id:
+                continue
+            raw_routing = binding.get("routing")
+            routing = raw_routing if isinstance(raw_routing, Mapping) else {}
+            if routing.get("conversation_kind") == "manager":
+                manager_targets.add(target_ref)
+                continue
+            seen_targets.add(target_ref)
+            raw_id = target.get("identity")
+            add_identity(raw_id if isinstance(raw_id, Mapping) else None)
+
+    targets = target_payload.get("targets")
+    if isinstance(targets, Mapping):
+        for target_ref, target in targets.items():
+            ref = str(target_ref)
+            if ref in seen_targets or ref in manager_targets or not isinstance(target, Mapping):
+                continue
+            if target.get("enabled") is not True:
+                continue
+            channel = target.get("channel")
+            if not isinstance(channel, Mapping) or channel.get("chat_id") != chat_id:
+                continue
+            raw_id = target.get("identity")
+            add_identity(raw_id if isinstance(raw_id, Mapping) else None)
+
+    for candidate in peer_worker_identities or ():
+        add_identity(candidate)
+    return workers
+
+
+def canonical_topic_event(event: Mapping[str, object]) -> dict[str, object]:
+    """Normalize one provider topic event for Goal inbox persistence."""
+
+    def text_field(key: str) -> str:
+        value = event.get(key)
+        return value if isinstance(value, str) else ""
+
+    return {
+        "schema_version": "lark_event_inbox_event_v0",
+        "event_id": str(event.get("event_id") or event.get("message_id") or ""),
+        **{
+            key: text_field(key)
+            for key in (
+                "message_id", "create_time", "content", "sender_type",
+                "sender_id", "chat_type", "chat_mode", "root_id", "thread_id", "parent_id",
+            )
+        },
+        "thread_context": event.get("thread_context"),
+        "mentions": event.get("mentions") if isinstance(event.get("mentions"), list) else [],
+        "reply_context_verified": event.get("reply_context_verified") is True,
+        "reply_to_bot": event.get("reply_to_bot") is True,
+        "reply_context": event.get("reply_context"),
+    }
+
+
+def group_peer_worker_identities(
+    snapshot: Mapping[str, Any],
+    *,
+    profile: str = "",
+) -> list[dict[str, str]]:
+    """Collect active native group worker identities from the runtime snapshot."""
+
+    raw_profiles = snapshot.get("private_profiles")
+    if not isinstance(raw_profiles, Mapping):
+        return []
+    peers: list[dict[str, str]] = []
+    for peer_profile, raw_config in raw_profiles.items():
+        if str(peer_profile) == profile or not isinstance(raw_config, Mapping):
+            continue
+        if raw_config.get("audience") != "group":
+            continue
+        entry: dict[str, str] = {"sender_profile": str(peer_profile)}
+        for key in ("bot_app_id", "bot_open_id", "bot_display_name"):
+            value = str(raw_config.get(key) or "").strip()
+            if value:
+                entry[key] = value
+        peers.append(entry)
+    return peers
+
+
 def decide_manager_event(
     *,
     target_payload: Mapping[str, Any],
     binding_payloads: Mapping[str, Any],
     event: Mapping[str, Any],
     runtime_root: str | Path | None = None,
+    peer_worker_identities: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """A manager receives addressed messages; exact worker Topics keep priority.
 
@@ -172,6 +335,18 @@ def decide_manager_event(
     connector = binding.get("connector")
     if not _valid_manager_binding(goal_id, binding, routing):
         return ignored("invalid_routing_state")
+    worker_identities = _group_worker_identities(
+        target_payload=target_payload,
+        binding_payloads=binding_payloads,
+        chat_id=chat_id,
+        manager_target_ref=str(binding.get("target_ref") or ""),
+        manager_identity=identity,
+        peer_worker_identities=peer_worker_identities,
+    )
+    co_addressed_worker = any(
+        _is_provider_mention_for_identity(event, worker_identity)
+        for worker_identity in worker_identities
+    )
     profile = str(identity.get("sender_profile") or "default")
     raw_trigger = routing.get("turn_trigger")
     try:
@@ -181,6 +356,7 @@ def decide_manager_event(
             bot_message=event.get("sender_type") == "app",
             human=event.get("sender_type") == "user" and bool(event.get("sender_id")),
             historical=event.get("historical_context_only") is True,
+            co_addressed_worker=co_addressed_worker,
         )
     except ValueError:
         return ignored("invalid_routing_state")
