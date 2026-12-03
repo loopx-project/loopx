@@ -1477,7 +1477,7 @@ def test_peer_publication_rechecks_goal_after_releasing_fence_on_busy(scenario, 
             with pytest.raises(ValueError, match="Goal changed"):
                 request(*payload)
         elif during_backoff == "keep_busy":
-            with pytest.raises(OSError, match="SQLITE_BUSY"):
+            with pytest.raises(peer_mailbox.PeerMailboxBusyError, match="^io_busy:.*SQLITE_BUSY"):
                 request(*payload)
         else:
             first = request(*payload)
