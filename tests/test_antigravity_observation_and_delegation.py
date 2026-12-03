@@ -118,6 +118,68 @@ def test_watchdog_finds_pending_request_behind_an_adopted_inbox_page(
     assert probe().status == "unavailable"
 
 
+def test_watchdog_preserves_wake_when_native_child_result_content_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.capabilities.multi_subagent.native_child_receipts import record_native_child
+    from loopx.control_plane.collaboration.inbox import read_inbox_transaction
+    from loopx.control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
+    from loopx.rollout_event_log import append_rollout_event, build_rollout_event, rollout_event_log_path
+
+    _isolate_env(tmp_path, monkeypatch)
+    runtime, registry = tmp_path / "runtime", tmp_path / "registry.json"
+    state_dir = tmp_path / "state"
+    goal, agent, turn = "review", "reviewer", "turn-native-review"
+    registry.write_text(json.dumps({"goals": [{
+        "id": goal, "repo": str(tmp_path), "status": "active",
+        "coordination": {"registered_agents": [agent]},
+    }]}), encoding="utf-8")
+    append_rollout_event(rollout_event_log_path(runtime, goal), build_rollout_event(
+        goal_id=goal, event_kind="quota_should_run", agent_id=agent,
+        run_id=turn, todo_id="todo_native_review", status="normal_run",
+        details={"todo_id": "todo_native_review", "settlement_effect_id": f"{goal}:{agent}:todo_native_review:{turn}"},
+    ))
+    report = dict(runtime_root=runtime, goal_id=goal, agent_id=agent,
+                  turn_instance_id=turn, operation_id="review-artifact",
+                  configured_limit=1, execute=True, _host_observed=True)
+    record_native_child(**report, stage="decision", operation="spawn",
+                        outcome="started", entrypoint_id="codex_native_tools")
+    record_native_child(**report, stage="result", outcome="completed",
+                        _host_result_text="Independent evidence.\n" * 2_000)
+    with collaboration_goal_scope(registry, goal_id=goal, agents=(agent,)) as scope:
+        inbox = read_inbox_transaction(runtime, {
+            "operation": "turn_start", "goal_id": goal, "agent_id": agent,
+            "read_command": "loopx manager-inbox read --attention-only",
+        }, scope=scope)["result"]
+    [result] = inbox["native_child_results"]["items"]
+    content = Path(result["content_file"])
+    original = content.read_bytes()
+
+    clock = [time.time()]
+    last_turn = clock[0] - 120
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(host_runtime, "_discover_endpoint", lambda: ("http://127.0.0.1:4100", "synthetic", 9001))
+    monkeypatch.setattr(host_runtime, "_process_start_epoch", lambda _pid: last_turn - 600)
+    monkeypatch.setattr(host_runtime, "_probe_cascade_summary", lambda *_: ("CASCADE_RUN_STATUS_IDLE", last_turn))
+    monkeypatch.setattr(host_runtime, "_admitted", lambda _args: True)
+    wakes: list[str] = []
+    monkeypatch.setattr(host_runtime, "_send_wake_message", lambda _u, _t, cid, _prompt: wakes.append(cid))
+    args = Namespace(cli_bin="loopx", registry=str(registry), runtime_root=str(runtime),
+                     goal_id=goal, agent_id=agent, conversation_id="conv-native-review", state_dir=str(state_dir))
+    assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
+    [state_file] = state_dir.glob("*.json")
+    committed = json.loads(state_file.read_text(encoding="utf-8"))["last_woken_inbox_digest"]
+
+    content.write_bytes(b"damaged result body")
+    assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+    after_damage = json.loads(state_file.read_text(encoding="utf-8"))
+    content.write_bytes(original)
+    clock[0] += host_runtime.MIN_INBOX_WAKE_COOLDOWN_SECONDS + 1
+    assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+    assert after_damage["last_woken_inbox_digest"] == committed
+    assert wakes == ["conv-native-review"]
+
+
 def test_observe_antigravity_threads_local_transcript_and_ls_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

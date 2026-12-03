@@ -19,6 +19,8 @@ Existing tests cover lost read responses, process termination during a page, dam
 
 Use a two-agent exchange as the unit of acceptance. A requests an independent review. B adopts the request and returns a finding that requires revision. A opens a new client process, reads the reply with its original request identity, revises the work and starts a second review. B returns its conclusion. A consumes it and reports to the original conversation. Verify distinct request IDs across rounds, a stable ID on retry, disappearance of the consumed result after duplicate acknowledgement, and one final delivery to the original conversation. Restart clients after publication, after result creation and before acknowledgement, verifying the addressed agent at each step. Also exercise B reconnecting after absence, two recipients with concurrent work, and competing turn-bound acknowledgements. Count and explain any manual status checks, resends or context restatements.
 
+An enabled local Host watchdog checks for work requiring assessment and unconsumed results before waking the bound Agent conversation. Within the bounded agenda scan, requests awaiting assessment stay discoverable behind already adopted work. When no wake signal is observed and coverage is incomplete, the watchdog preserves the previous wake receipt and checks again on a later tick. This covers a scan that reaches the end while a committed native child result has unreadable content. Restoring the content preserves the existing wake identity. The watchdog clears the receipt only after a complete, readable scan finds no wake signal.
+
 The existing two-round review uses real CLI subprocesses and local conversation storage with scripted review responses. It qualifies transport semantics. Agent decision quality, automatic wake after absence and end-to-end latency require separate measurements. [Two-round review scenario](../../../tests/test_peer_collaboration.py)
 
 ## First Core implementation
@@ -58,8 +60,6 @@ An adopted request keeps its original receiver and linked Todo after the Todo ch
 | Delay the original provider call until its lease expires and the new claimant's first readback finds nothing, then let the original call succeed | Observe one external send. Reject a late local commit by the old claimant. Keep the original delivery unverified until the new claimant reconciles it, and preserve the order of later obligations. |
 | The provider explicitly rejects the original call before any external write | Permit a new send attempt for the same delivery and original route after rechecking scope and authority. Confirm a single delivered result. |
 | Contend for a write lock, fill the disk, damage a receipt or revoke the original route | Bound the wait or return an explicit failure. No false success, silently empty inbox or retargeting. Use the same key to recover the local transaction or verify an in-flight attempt after storage recovers. |
-
-An enabled local Host watchdog checks for work requiring assessment and unconsumed results before waking the bound Agent conversation. Within the bounded agenda scan, requests awaiting assessment stay discoverable behind already adopted work. When no wake signal is observed and coverage is incomplete, the watchdog preserves the previous wake receipt and checks again on a later tick. A complete scan with no wake signal can clear that receipt.
 
 ## Migration and rollback
 

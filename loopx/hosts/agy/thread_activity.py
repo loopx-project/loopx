@@ -1244,6 +1244,7 @@ def probe_pending_inbox_attention(
             and agenda.get("scan_complete") is True
             and not inbox.get("unavailable_count")
             and native_results.get("scan_complete") is not False
+            and not native_results.get("unavailable_count")
         )
         return PendingInboxAttentionProbe(status="empty" if complete else "unavailable")
     digest_hex = hashlib.sha256(
