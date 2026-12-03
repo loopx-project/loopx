@@ -1,6 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DEFAULT_BROWSE, laneTasks, owners, parseGoalTasks } from '../src/loopx/tasks.js';
+import {
+  applyGoalTodo,
+  applyTodoMutation,
+  buildFallbackWorkMap,
+  buildTodoMutationPayload,
+  DEFAULT_BROWSE,
+  defaultTodoActorAgent,
+  dryRunGoalTodo,
+  fetchCompletedGoalTodos,
+  fetchGoalTodoDetail,
+  isUserGateTask,
+  knownAgents,
+  laneTasks,
+  owners,
+  parseDeliveryWorkMap,
+  parseGoalTasks,
+  previewTodoMutation,
+  TodoApiError,
+} from '../src/loopx/tasks.js';
 
 const todo = (id: string, over: Record<string, unknown> = {}) => ({ todo_id: id, text: `[P2] task ${id}`, title: `task ${id}`, status: 'open', done: false, priority: 'P2', claimed_by: 'codex', task_class: 'advancement_task', archive_state: 'active', updated_at: '2026-11-16T01:00:00Z', ...over });
 const payload = (agent: unknown[], user: unknown[], counts: { agent?: Record<string, number>; user?: Record<string, number> } = {}) => ({
@@ -10,11 +28,20 @@ const payload = (agent: unknown[], user: unknown[], counts: { agent?: Record<str
     user_todos: { items: user, total_count: user.length, open_count: user.length, done_count: 0, ...counts.user } }] },
 });
 
-test('rows parse with their state, priority and owner; a foreign or missing scope is refused', () => {
-  const g = parseGoalTasks(payload([todo('a'), todo('b', { status: 'blocked', blocked_reason: 'waiting for CI' }), todo('c', { done: true, status: 'done' }), todo('d', { claimed_by: null, priority: null, text: '[P0] urgent', title: undefined })], []), 'g');
+test('rows parse with their state, priority, owner and dependencies; a foreign or missing scope is refused', () => {
+  const g = parseGoalTasks(payload([
+    todo('a', { successor_todo_ids: ['b'], unblocks_todo_id: 'c' }),
+    todo('b', { status: 'blocked', blocked_reason: 'waiting for CI', depends_on: ['a'], blocked_by: ['a'] }),
+    todo('c', { done: true, status: 'done', resume_when: 'todo_done:a' }),
+    todo('d', { claimed_by: null, priority: null, text: '[P0] urgent', title: undefined }),
+  ], []), 'g');
   assert.deepEqual(g.agent.tasks.map(t => [t.id, t.state, t.priority, t.owner]), [['a', 'open', 'P2', 'codex'], ['b', 'blocked', 'P2', 'codex'], ['c', 'done', 'P2', 'codex'], ['d', 'open', 'P0', null]]);
   assert.equal(g.agent.tasks[1].blockedReason, 'waiting for CI');
   assert.equal(g.agent.tasks[3].title, 'urgent');
+  assert.deepEqual(g.agent.tasks[0].blocks, ['b', 'c']);
+  assert.deepEqual(g.agent.tasks[1].dependsOn, ['a']);
+  assert.deepEqual(g.agent.tasks[1].blockedBy, ['a']);
+  assert.deepEqual(g.agent.tasks[2].dependsOn, ['a']);
   assert.throws(() => parseGoalTasks(payload([], []), 'other'));
   assert.throws(() => parseGoalTasks({ goal_filter: 'g', attention_queue: { items: [] } }, 'g'));
 });
@@ -50,4 +77,180 @@ test('filters by state, owner and search narrow the lanes', () => {
   assert.deepEqual(ids({ query: 'DOCS' }), ['b']);
   assert.deepEqual(ids({ filter: 'done' }), []);
   assert.deepEqual(owners(g), { ids: ['claude-code', 'codex'], unassigned: true });
+});
+
+test('dryRunGoalTodo, applyGoalTodo, detail, completed history and mutations call real Core contracts', async () => {
+  const saved = globalThis.fetch;
+  const calls: { url: string; method: string; body: unknown }[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    calls.push({ url, method, body });
+    if (url.endsWith('/api/loopx/api/chat/todo/dry-run')) {
+      return Response.json({
+        ok: true, dry_run: true, applied: false, added: true, already_exists: false, preview_id: 'pv-1',
+        todo: { goal_id: 'g', todo_id: 't-new', text: 'Ship UI', status: 'open', role: 'agent', priority: 'P1', claimed_by: 'codex', resume_when: 'todo_done:a' },
+      });
+    }
+    if (url.endsWith('/api/loopx/api/chat/todo/apply')) {
+      return Response.json({
+        ok: true, dry_run: false, applied: true, added: true, already_exists: false, preview_id: 'pv-1',
+        todo: { goal_id: 'g', todo_id: 't-new', text: 'Ship UI', status: 'open', role: 'agent', priority: 'P1', claimed_by: 'codex', resume_when: 'todo_done:a' },
+        receipt: { outcome: 'todo_added' },
+      });
+    }
+    if (url.includes('/api/loopx/api/chat/todo/detail')) {
+      return Response.json({
+        ok: true, goal_id: 'g', todo_id: 't-new', role: 'agent', text: '[P1] Ship UI', status: 'blocked',
+        archive_state: 'active', priority: 'P1', claimed_by: 'codex', blocked_reason: 'Need API',
+        resume_when: 'todo_done:a', successor_todo_ids: ['t-next'], evidence: 'Unit tests passed',
+        completion_validation_required: true, completion_validation_revision: 'rev-2',
+      });
+    }
+    if (url.includes('/api/loopx/api/chat/completed-todos')) {
+      return Response.json({
+        ok: true, total: 2, next_cursor: 'tok:1',
+        items: [{ todo_id: 'done-1', text: 'Old task', status: 'done', done: true, claimed_by: 'codex', completed_at: '2026-11-16T03:00:00Z' }],
+      });
+    }
+    if (url.endsWith('/api/loopx/api/actions/preview')) {
+      return Response.json({
+        proposal: { proposal_id: 'prop-1', action_kind: 'todo.update', summary: 'Update task', status: 'previewed', validation_evidence: ['checked'] },
+      }, { status: 201 });
+    }
+    if (url.endsWith('/api/loopx/api/actions/prop-1/apply')) {
+      return Response.json({
+        proposal: { proposal_id: 'prop-1', action_kind: 'todo.update', summary: 'Update task', status: 'applied' },
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  };
+  try {
+    const preview = await dryRunGoalTodo('tok', { goalId: 'g', text: 'Ship UI', role: 'agent', priority: 'P1', claimedBy: 'codex', resumeWhen: 'todo_done:a' });
+    assert.equal(preview.previewId, 'pv-1');
+    assert.equal(preview.todo?.todoId, 't-new');
+
+    const applied = await applyGoalTodo('tok', { goalId: 'g', text: 'Ship UI', role: 'agent', priority: 'P1', claimedBy: 'codex', resumeWhen: 'todo_done:a', previewId: 'pv-1' });
+    assert.equal(applied.applied, true);
+    assert.equal((calls[1].body as Record<string, unknown>).preview_id, 'pv-1');
+
+    const detail = await fetchGoalTodoDetail('tok', 'g', 't-new', { role: 'agent' });
+    assert.equal(detail.blockedReason, 'Need API');
+    assert.deepEqual(detail.dependsOn, ['a']);
+    assert.deepEqual(detail.blocks, ['t-next']);
+    assert.equal(detail.evidence, 'Unit tests passed');
+    assert.equal(detail.completionValidationRevision, 'rev-2');
+
+    const page = await fetchCompletedGoalTodos('tok', 'g', { query: 'Old', agentId: 'codex' });
+    assert.equal(page.total, 2);
+    assert.equal(page.nextCursor, 'tok:1');
+    assert.equal(page.items[0].id, 'done-1');
+
+    const proposal = await previewTodoMutation('tok', { goalId: 'g', todoId: 't-new', role: 'agent', kind: 'archive', summary: 'Archive t-new' });
+    assert.equal(proposal.proposalId, 'prop-1');
+    const done = await applyTodoMutation('tok', proposal.proposalId);
+    assert.equal(done.status, 'applied');
+
+    // user_gate -> gate.resolve with agent_id and decision approve/reject/cancel
+    assert.deepEqual(
+      buildTodoMutationPayload({ goalId: 'g', todoId: 'u-gate', role: 'user', taskClass: 'user_gate', kind: 'resolve', decision: 'approve', agentId: 'codex', summary: 'Approve gate' }),
+      { action_kind: 'gate.resolve', normalized_parameters: { goal_id: 'g', todo_id: 'u-gate', decision: 'approve', agent_id: 'codex' } },
+    );
+    assert.deepEqual(
+      buildTodoMutationPayload({ goalId: 'g', todoId: 'u-gate', role: 'user', taskClass: 'user_gate', kind: 'resolve', decision: 'reject', agentId: 'codex', note: 'Needs tests', summary: 'Reject gate' }),
+      { action_kind: 'gate.resolve', normalized_parameters: { goal_id: 'g', todo_id: 'u-gate', decision: 'reject', agent_id: 'codex', note: 'Needs tests' } },
+    );
+    // user_action -> todo.update complete / defer (with resume_when) + agent_id; cancel -> gate.resolve(cancel)
+    assert.deepEqual(
+      buildTodoMutationPayload({ goalId: 'g', todoId: 'u-act', role: 'user', taskClass: 'user_action', kind: 'complete', agentId: 'codex', summary: 'Done' }),
+      { action_kind: 'todo.update', normalized_parameters: { goal_id: 'g', todo_id: 'u-act', operation: 'complete', agent_id: 'codex' } },
+    );
+    assert.deepEqual(
+      buildTodoMutationPayload({ goalId: 'g', todoId: 'u-act', role: 'user', taskClass: 'user_action', kind: 'defer', agentId: 'codex', resumeWhen: 'resume_at:2027-01-01T09:00:00+00:00', summary: 'Defer' }),
+      { action_kind: 'todo.update', normalized_parameters: { goal_id: 'g', todo_id: 'u-act', operation: 'defer', agent_id: 'codex', resume_when: 'resume_at:2027-01-01T09:00:00+00:00' } },
+    );
+    assert.deepEqual(
+      buildTodoMutationPayload({ goalId: 'g', todoId: 'u-act', role: 'user', taskClass: 'user_action', kind: 'resolve', decision: 'cancel', agentId: 'codex', summary: 'Cancel' }),
+      { action_kind: 'gate.resolve', normalized_parameters: { goal_id: 'g', todo_id: 'u-act', decision: 'cancel', agent_id: 'codex' } },
+    );
+    assert.equal(isUserGateTask('user_gate'), true);
+    assert.equal(isUserGateTask('user_action'), false);
+    assert.equal(defaultTodoActorAgent({ role: 'user', taskClass: 'user_gate', blocksAgent: 'claude-code', boundAgent: 'codex' }, ['codex']), 'claude-code');
+    assert.equal(defaultTodoActorAgent({ role: 'user', taskClass: 'user_action', blocksAgent: 'claude-code', boundAgent: 'codex' }, ['claude-code']), 'codex');
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
+test('TodoApiError preserves 409 protected_action gate guidance and knownAgents collects bound/blocks agents', async () => {
+  const g = parseGoalTasks(payload([], [
+    todo('u-1', { role: 'user', claimed_by: null, task_class: 'user_gate', blocks_agent: 'codex' }),
+    todo('u-2', { role: 'user', claimed_by: null, task_class: 'user_action', bound_agent: 'claude-code' }),
+  ]), 'g');
+  assert.deepEqual(knownAgents(g), ['claude-code', 'codex']);
+  assert.equal(g.user.tasks[0].blocksAgent, 'codex');
+  assert.equal(g.user.tasks[1].boundAgent, 'claude-code');
+
+  const saved = globalThis.fetch;
+  globalThis.fetch = async () => Response.json(
+    {
+      ok: false,
+      error: 'This action requires a protected canonical LoopX transition.',
+      error_code: 'protected_action',
+      gate: {
+        kind: 'decision_outcome_required',
+        summary: 'Deferring records no decision; the request stays open.',
+        next_action: 'Approve, reject or cancel the request when ready.',
+      },
+    },
+    { status: 409 },
+  );
+  try {
+    await assert.rejects(
+      applyTodoMutation('tok', 'prop-gated'),
+      (err: unknown) => err instanceof TodoApiError
+        && err.status === 409
+        && err.code === 'protected_action'
+        && err.gate?.kind === 'decision_outcome_required'
+        && err.gate?.summary === 'Deferring records no decision; the request stays open.'
+        && err.gate?.nextAction === 'Approve, reject or cancel the request when ready.',
+    );
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
+test('fallback work map computes topological depths and edges, and Core goal_map parses cleanly', () => {
+  const g = parseGoalTasks(payload([
+    todo('t1', { status: 'done', done: true }),
+    todo('t2', { status: 'open', resume_when: 'todo_done:t1' }),
+    todo('t3', { status: 'blocked', blocked_by: ['t2'] }),
+  ], [todo('u1', { unblocks_todo_id: 't3', claimed_by: null })]), 'g');
+  const fallback = buildFallbackWorkMap(g);
+  const depthById = new Map(fallback.nodes.map(n => [n.todoId, n.depth]));
+  assert.equal(depthById.get('t1'), 0);
+  assert.equal(depthById.get('t2'), 1);
+  assert.equal(depthById.get('t3'), 2);
+  assert.ok(fallback.edges.length >= 3);
+
+  const parsed = parseDeliveryWorkMap({
+    ok: true, goal_id: 'g', observed_at: '2026-11-16T02:00:00Z',
+    goal_map: {
+      schema_version: 'goal_task_map_v0', mode: 'read_only', goal_id: 'g',
+      limits: { node_limit: 50, emitted_node_count: 2, omitted_node_count: 0, source_truncated: false, missing_endpoint_count: 0, cycle_edge_count: 0, topology_complete: true },
+      nodes: [
+        { node_id: 'n1', kind: 'deliverable', title: 'Step 1', state: 'done', depth: 0, refs: { todo_ids: ['t1'] }, owner_agent: 'codex' },
+        { node_id: 'n2', kind: 'deliverable', title: 'Step 2', state: 'open', depth: 1, refs: { todo_ids: ['t2'] }, owner_agent: 'codex' },
+      ],
+      edges: [
+        { edge_id: 'e1', from_node_id: 'n2', to_node_id: 'n1', relation: 'depends_on', enforcement: 'typed_condition', reason: 'todo_done:t1' },
+      ],
+    },
+  }, 'g');
+  assert.ok(parsed);
+  assert.equal(parsed.source, 'core');
+  assert.equal(parsed.complete, true);
+  assert.equal(parsed.nodes.length, 2);
+  assert.equal(parsed.edges[0].fromNodeId, 'n2');
 });
