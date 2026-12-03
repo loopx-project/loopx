@@ -202,6 +202,10 @@ Rates and percentiles are medians of the three trial summaries. The nine busy re
 
 A separate caller-side experiment admitted at most four of the eight pairs at once within a single Goal. Each run completed 128 exchanges. At eight active pairs, throughput was 7.59 and 8.12 exchanges per second. With the four-pair limit it was 6.53 and 7.33. End-to-end p99 including caller queue time moved from 1.95 to 2.92 seconds in the first comparison and from 2.39 to 1.60 seconds in reverse order. Every run verified one terminal consumption per original request. Keep the current default concurrency until an admission policy shows a repeatable benefit with queue time and total completion rate included.
 
+### Recovery after a local mailbox lock deadline
+
+The CLI and collaboration MCP tools surface the existing `lock_acquire_timeout` code and the lock owner's recovery mode. The local CLI includes the operator incident. The agent-facing MCP error carries the recovery action and retry mode. In a real CLI and stdio MCP run, a held Goal lifetime guard made both publication calls time out before any request was recorded. After release, the original operation key published one SQLite request and replayed the same ID.
+
 ### Growth beyond a single runtime
 
 Use one SQLite mailbox per local runtime by default, with rollback journaling and FULL synchronization. Publication, result creation and terminal consumption each require a short atomic commit. The Goal lifetime fence protects admission from racing with a stop or rebind. Bound work per pass with indexed pages and retry transient contention with the original identity. Queue order and a return receipt establish what was visible or consumed. Work ownership and takeover continue to use the canonical Todo lease. When the owning mailbox is unavailable, pause its new admissions and recover it before confirming delivery.
