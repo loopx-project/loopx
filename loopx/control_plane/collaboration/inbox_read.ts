@@ -313,11 +313,9 @@ async function pendingPage(source: InboxSource, params: JsonObject): Promise<Jso
       "requests before it. The end of a page sequence is not work completion."};
 }
 function inspectResult(root: string, row: JsonObject, key: string, reply: JsonObject,
-    observations?: JsonObject[]): JsonObject | null {
-  const folder = join(root, "replies", requestId(row.request_id));
+    readHistory?: () => JsonObject[]): JsonObject | null {
   try {
-    const results = observations ?? (reply.update_id != null || reply.phase === "decision" ? resultKeys(folder).map(candidate =>
-      resultObservation(candidate, readRecord(join(folder, candidate + ".json")))) : [resultObservation(key, reply)]);
+    const results = readHistory ? readHistory() : [resultObservation(key, reply)];
     const legacy = Object.hasOwn(row, "request_control") || Object.hasOwn(reply, "request_revision")
       ? observe(join(root, "decisions", String(row.request_id) + ".json")) : {};
     const inspected = planCollaborationResult({request: row, phase: reply.phase, text: reply.text,
@@ -390,10 +388,16 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
     try { row = outgoingEntry(source, operation); }
     catch (error) { if (missing(error)) continue; throw error; }
     const replies = join(source.root, "replies", String(row.request_id));
-    for (const [resultIndex, key] of resultKeys(replies).entries()) {
+    const keys = resultKeys(replies);
+    let history: JsonObject[] | undefined;
+    const observeHistory = () => history ??= keys.map(candidate =>
+      resultObservation(candidate, readRecord(join(replies, candidate + ".json"))));
+    for (const [resultIndex, key] of keys.entries()) {
       if (resultIndex > 0 && resultIndex % 128 === 0) await yieldToRuntime();
       if (key === "decision" || (page?.afterOperation === operationId && key <= page.afterResult)) continue;
-      const reply = readRecord(join(replies, key + ".json")), inspected = inspectResult(source.root, row, key, reply);
+      const reply = readRecord(join(replies, key + ".json"));
+      const inspected = inspectResult(source.root, row, key, reply,
+        reply.update_id != null || reply.phase === "decision" ? observeHistory : undefined);
       if (["request_id", "goal_id", "agent_id", "source_id", "goal_ref", "recipient", "requester"].some(field => Object.hasOwn(row, field) && !equal(reply[field], row[field]))
           || reply.phase !== "conclusion" || !inspected) fail("peer reply identity conflict");
       const route = readRecord(join(source.root, "roundtrips", String(row.request_id) + ".json"));
@@ -485,9 +489,10 @@ function agendaResults(root: string, row: JsonObject, returns = replyStatuses(ro
   // Reuse immutable request-local observations; each result still goes through
   // the publication validator and its current delivery/consumption readback.
   const observations = replies.map(({key, reply}) => resultObservation(key, reply));
+  const observeHistory = () => observations;
   return replies.flatMap(({key, reply}) => {
     if (reply.phase !== "conclusion") return [];
-    if (!inspectResult(root, row, key, reply, observations)) fail("delegation result identity unavailable");
+    if (!inspectResult(root, row, key, reply, observeHistory)) fail("delegation result identity unavailable");
     const delivery = statuses.get(key);
     return [{result_key: key, request_revision: reply.request_revision ?? 1, status: delivery?.status,
       ...(delivery?.error === "manager_return_payload_conflict" ? {error: delivery.error} : {}),

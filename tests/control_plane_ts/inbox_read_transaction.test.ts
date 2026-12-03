@@ -567,3 +567,38 @@ test("peer result candidates keep the cursor operation and merge later SQLite ba
     [...peerReturnCandidates(join(f.base, "peer-operations", scope), address(20), files)]);
   assert.deepEqual(result, expected);
 });
+
+test("a full peer-return page reads its SQLite update history only once and rechecks it on retry", async t => {
+  const f = fixture(t);
+  const row = f.row(101, {agent_id: "reviewer", source_kind: "peer", source_agent_id: "worker"});
+  const {request_id, goal_id, agent_id, source_id, goal_ref} = row;
+  const identity = {request_id, goal_id, agent_id, source_id, goal_ref};
+  const mailbox = join(f.base, "peer-mailbox-v1");
+  for (const folder of [mailbox, join(f.base, "roundtrips"), join(f.base, "decisions")]) mkdirSync(folder, {recursive: true});
+  writeFileSync(join(f.base, "roundtrips", request_id + ".json"), JSON.stringify(identity));
+  writeFileSync(join(f.base, "decisions", request_id + ".json"), JSON.stringify({...identity, decision: "adopt"}));
+  const db = new DatabaseSync(join(mailbox, "messages.sqlite3"));
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE requests (request_id TEXT, sender_scope TEXT, operation TEXT, receiver_scope TEXT,
+    delivered_at TEXT, receiver_override TEXT, body TEXT);
+    CREATE TABLE results (request_id TEXT, result_key TEXT, recipient_scope TEXT, operation TEXT, body TEXT, consumed TEXT,
+        PRIMARY KEY(request_id, result_key))`);
+  db.prepare("INSERT INTO requests VALUES (?, ?, ?, ?, ?, NULL, ?)").run(request_id, targets.exact, request_id,
+    "5ab0deb53efce4b1d0cf830afb67ce662e0e9aff3127e2424a4ce768212b5586", "2026-10-19T00:00:00Z", JSON.stringify(row));
+  const key = (index: number) => index === 0 ? "conclusion" : `conclusion-${String(index).padStart(8, "0")}`;
+  const save = db.prepare("INSERT INTO results VALUES (?, ?, ?, ?, ?, NULL)");
+  for (let index = 0; index < 25; index++) save.run(request_id, key(index), targets.exact, request_id,
+    JSON.stringify({...identity, phase: "conclusion", decision: "adopt", text: `Checked finding ${index}`,
+      ...(index ? {result_key: key(index), previous_result_key: key(index - 1), update_id: `finding-${index}`} : {})}));
+
+  const prepared = t.mock.method(DatabaseSync.prototype, "prepare");
+  const page = await f.call("returns");
+  assert.deepEqual((page.items as JsonObject[]).map(result => result.result_key ?? "conclusion"),
+    Array.from({length: 20}, (_, index) => key(index)));
+  assert.equal(page.has_more, true);
+  const bodyReads = prepared.mock.calls.filter(call => call.arguments[0].includes("SELECT body FROM results"));
+  assert.ok(bodyReads.length <= 25 + 21, `Read ${bodyReads.length} SQLite result bodies for one page`);
+  db.prepare("UPDATE results SET body=json_set(body, '$.previous_result_key', ?) WHERE result_key=?")
+    .run(key(0), key(23));
+  await assert.rejects(f.call("returns"), /peer reply identity conflict/);
+});
