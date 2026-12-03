@@ -1337,6 +1337,33 @@ export class StewardSupervisionService {
     return { task, grant };
   }
 
+  private grantFingerprint(grant: StewardSupervisionGrant): string {
+    return `${grant.taskId}|${grant.grantedAt}|${grant.updatedAt}|${grant.scopeCwd}|${grant.scopeRevision}|${grant.actions.join(',')}`;
+  }
+
+  private verifyAutomaticReviewCommit(
+    taskId: string,
+    expectedTurnId: string | null,
+    expectedGrantFingerprint: string,
+  ): { ok: true; thread: ThreadView } | { ok: false; reason: string } {
+    if (!this.isEnabled()) return { ok: false, reason: 'supervision_disabled' };
+    const liveTask = this.opts.dispatch.getTask(taskId);
+    if (!liveTask || !liveTask.threadId) return { ok: false, reason: 'task_unavailable' };
+    if (liveTask.status !== 'idle') return { ok: false, reason: 'task_not_idle' };
+    const liveThread = this.opts.manager.threadView(liveTask.threadId);
+    if (!liveThread) return { ok: false, reason: 'thread_unavailable' };
+    if (liveThread.status === 'running' || liveThread.waiting || this.hasNativePendingInteraction(liveThread.id)) {
+      return { ok: false, reason: 'thread_active_or_waiting' };
+    }
+    const liveLatestTurnId = this.opts.store.listTurns(liveThread.id).at(-1)?.turnId ?? liveTask.lastTurnId;
+    if (liveLatestTurnId !== expectedTurnId) return { ok: false, reason: 'turn_superseded' };
+    const admitted = this.checkAutomaticEffectAdmission(liveThread, 'review');
+    if (!admitted) return { ok: false, reason: 'supervision_not_authorized' };
+    if (admitted.task.id !== taskId) return { ok: false, reason: 'task_superseded' };
+    if (this.grantFingerprint(admitted.grant) !== expectedGrantFingerprint) return { ok: false, reason: 'grant_changed' };
+    return { ok: true, thread: liveThread };
+  }
+
   /** Execute one deterministic rule-first supervision tick (called every 30s or directly in tests/API). */
   async tick(nowMs = this.now()): Promise<StewardSupervisionTickResult> {
     const checkedAt = new Date(nowMs).toISOString();
@@ -1635,11 +1662,14 @@ export class StewardSupervisionService {
     if (!taskId) throw new HttpError(400, 'missing_task_id');
     const task = this.opts.dispatch.getTask(taskId);
     if (!task) throw new HttpError(404, 'task_not_found');
+    let initialGrantFingerprint: string | null = null;
     if (opts.automatic === true) {
       const targetThread = task.threadId ? this.opts.manager.threadView(task.threadId) : null;
-      if (!targetThread || !this.checkAutomaticEffectAdmission(targetThread, 'review')) {
+      const initialAdmission = targetThread ? this.checkAutomaticEffectAdmission(targetThread, 'review') : null;
+      if (!targetThread || !initialAdmission) {
         throw new HttpError(403, 'supervision_not_authorized');
       }
+      initialGrantFingerprint = this.grantFingerprint(initialAdmission.grant);
     }
 
     const nowIso = new Date(this.now()).toISOString();
@@ -1717,6 +1747,44 @@ export class StewardSupervisionService {
       });
     }
 
+    // Re-verify live task, exact turn, global switch, and the exact same active grant right before
+    // committing any automatic review outcome (task completion, review record, memory, or rework).
+    if (opts.automatic === true && initialGrantFingerprint) {
+      const commitCheck = this.verifyAutomaticReviewCommit(task.id, latestTurnId, initialGrantFingerprint);
+      if (!commitCheck.ok) {
+        const abortAt = new Date(this.now()).toISOString();
+        const latestSup = this.getTaskSup(task.id) ?? sup;
+        const abortSummary = `自动验收结果已中止提交（${commitCheck.reason}），保持待核验`;
+        latestSup.review_status = 'pending_verification';
+        // Preserve previous last_reviewed_turn_id so user-intervened or re-authorized turns remain reviewable.
+        latestSup.last_summary = abortSummary;
+        latestSup.last_findings_json = JSON.stringify(findings);
+        latestSup.escalated_at = null;
+        latestSup.updated_at = abortAt;
+        this.upsertTaskSup(latestSup);
+        this.logEvent('review_commit_aborted', abortSummary, {
+          taskId: task.id,
+          threadId,
+          turnId: latestTurnId,
+        });
+        return {
+          id: `review_${randomUUID().slice(0, 12)}`,
+          taskId: task.id,
+          threadId,
+          turnId: latestTurnId,
+          round,
+          verdict: 'pending_verification',
+          blockingCount: findings.filter((f) => f.severity === 'blocking').length,
+          findings,
+          summary: abortSummary,
+          gitEvidence,
+          closeout,
+          reviewerThreadId,
+          createdAt: abortAt,
+        };
+      }
+    }
+
     if (verdict === 'rework') {
       if (opts.forceEscalate || sup.rework_count >= MAX_REVIEW_REWORK_ROUNDS || !threadId) {
         verdict = 'escalated';
@@ -1736,7 +1804,12 @@ export class StewardSupervisionService {
         const nextRound = sup.rework_count + 1;
         const reworkPrompt = this.buildReworkMessage(task, nextRound, findings, summary);
         const reworkThread = this.opts.manager.threadView(threadId);
-        if (opts.automatic === true && !this.checkAutomaticEffectAdmission(reworkThread, 'rework')) {
+        const reworkAdmitted = reworkThread ? this.checkAutomaticEffectAdmission(reworkThread, 'rework') : null;
+        if (
+          opts.automatic === true &&
+          (!reworkAdmitted ||
+            (initialGrantFingerprint && this.grantFingerprint(reworkAdmitted.grant) !== initialGrantFingerprint))
+        ) {
           verdict = 'pending_verification';
           sup.review_status = 'pending_verification';
           sup.last_reviewed_turn_id = latestTurnId;

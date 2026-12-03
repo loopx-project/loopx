@@ -3154,6 +3154,10 @@ export const zh = {
   'general.ledgerCaptureHint': '开启后，管家可按需检索并汇总这台机器上的 CLI 与工作台会话（只读，不自动导入）。',
   'general.ledgerCaptureOn': '开启',
   'general.ledgerCaptureOff': '关闭',
+  'general.supervisionEnabled': '管家自动督办',
+  'general.supervisionEnabledHint': '默认关闭。开启后，管家仅对已授予任务授权（grant）的任务执行瞬态续跑、自动验收与有界返工。',
+  'general.supervisionEnabledOn': '开启',
+  'general.supervisionEnabledOff': '关闭',
   'loopx.stewardMentionButton': '会话',
   'loopx.stewardMentionTitle': '定位本机会话',
   'loopx.stewardMentionPlaceholder': '筛选标题、目录或对话内容…',
@@ -3258,6 +3262,12 @@ export const zh = {
   'loopx.stewardCard.dismiss': '忽略',
   'loopx.stewardCard.reply': '回复',
   'loopx.stewardCard.reviewNow': '立即验收',
+  'loopx.stewardSupervision.grant': '授予自动督办',
+  'loopx.stewardSupervision.revoke': '撤回督办授权',
+  'loopx.stewardSupervision.granted': (actions: string, scope: string) => `自动督办已授权（${actions}）· ${scope}`,
+  'loopx.stewardSupervision.revoked': (scope: string) => `自动督办已撤回 · ${scope}`,
+  'loopx.stewardSupervision.notGranted': (scope: string) => `未授权自动督办 · ${scope}`,
+  'loopx.stewardSupervision.globalOff': '全局开关已关闭',
   'loopx.stewardFold.background': (n: number) => `已折叠 ${n} 条后台巡检/督办记录`,
 };
 

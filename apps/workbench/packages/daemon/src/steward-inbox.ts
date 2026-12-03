@@ -3,7 +3,7 @@ import type { UserQuestion } from './adapters/types.js';
 import { HttpError } from './errors.js';
 import type { Store } from './store.js';
 import type { StewardDispatchService, StewardOwnerStep, StewardTaskRecord } from './steward-dispatch.js';
-import type { StewardReviewFinding, StewardSupervisionService } from './steward-supervision.js';
+import type { StewardReviewFinding, StewardSupervisionGrant, StewardSupervisionService } from './steward-supervision.js';
 import type { ThreadManager } from './threads.js';
 
 export const STEWARD_CONCERN_STATUSES = ['open', 'reported', 'cancelled'] as const;
@@ -145,11 +145,13 @@ export interface StewardSurfaceItem {
   summary: string | null;
   doneWhen: string[];
   queuedBehindTaskId: string | null;
+  supervisionGrant?: StewardSupervisionGrant | null;
   updatedAt: string;
 }
 
 export interface StewardSurfaceSnapshot {
   generatedAt: string;
+  supervisionEnabled?: boolean;
   counts: {
     needsYou: number;
     inProgress: number;
@@ -764,6 +766,7 @@ export class StewardInboxService {
               : task.objective.slice(0, 80),
           doneWhen: task.doneWhen,
           queuedBehindTaskId: task.workspaceResolved.queuedBehindTaskId,
+          supervisionGrant: this.deps.supervision?.getTaskGrant(task.id) ?? null,
           updatedAt: task.updatedAt,
         });
       } else if (
@@ -792,6 +795,7 @@ export class StewardInboxService {
                 : thread?.report?.note || `待管家核验 ${task.doneWhen.length} 项验收标准`,
             doneWhen: task.doneWhen,
             queuedBehindTaskId: null,
+            supervisionGrant: this.deps.supervision?.getTaskGrant(task.id) ?? null,
             updatedAt: task.updatedAt,
           });
         }
@@ -818,6 +822,7 @@ export class StewardInboxService {
             : thread.report?.note || thread.preview || null,
           doneWhen: linked?.doneWhen ?? [],
           queuedBehindTaskId: null,
+          supervisionGrant: linked ? (this.deps.supervision?.getTaskGrant(linked.id) ?? null) : null,
           updatedAt: thread.updatedAt,
         });
       } else if (thread.report?.stage === 'review' && !thread.doneAt) {
@@ -833,6 +838,7 @@ export class StewardInboxService {
           summary: thread.report.note || '待管家验收',
           doneWhen: linked?.doneWhen ?? [],
           queuedBehindTaskId: null,
+          supervisionGrant: linked ? (this.deps.supervision?.getTaskGrant(linked.id) ?? null) : null,
           updatedAt: thread.updatedAt,
         });
       }
@@ -840,6 +846,7 @@ export class StewardInboxService {
 
     return {
       generatedAt: nowIso,
+      supervisionEnabled: this.deps.supervision?.isEnabled() ?? false,
       counts: {
         needsYou: inlineCards.length,
         inProgress: inProgress.length,

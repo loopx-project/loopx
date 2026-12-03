@@ -233,6 +233,20 @@ export type StewardInlineCard =
       updatedAt: string;
     };
 
+export type StewardSupervisionAction = 'retry' | 'continue' | 'review' | 'rework' | 'answer_choice';
+
+export interface StewardSupervisionGrant {
+  taskId: string;
+  threadId: string | null;
+  scopeCwd: string;
+  scopeRevision: string;
+  actions: StewardSupervisionAction[];
+  grantedAt: string;
+  revokedAt: string | null;
+  revokedReason: string | null;
+  updatedAt: string;
+}
+
 export interface StewardSurfaceItem {
   id: string;
   kind: 'task' | 'thread';
@@ -245,11 +259,13 @@ export interface StewardSurfaceItem {
   summary: string | null;
   doneWhen: string[];
   queuedBehindTaskId: string | null;
+  supervisionGrant?: StewardSupervisionGrant | null;
   updatedAt: string;
 }
 
 export interface StewardSurfaceSnapshot {
   generatedAt: string;
+  supervisionEnabled?: boolean;
   counts: {
     needsYou: number;
     inProgress: number;
@@ -1630,6 +1646,18 @@ export class Api {
     body: { action?: 'accept' | 'rework'; feedback?: string } = {},
   ): Promise<unknown> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
+  }
+  stewardSupervisionGrants(activeOnly = false): Promise<{ grants: StewardSupervisionGrant[] }> {
+    return this.request('GET', `/api/steward/supervision/grants${activeOnly ? '?activeOnly=true' : ''}`);
+  }
+  stewardGrantTaskSupervision(
+    taskId: string,
+    body: { actions?: StewardSupervisionAction[]; scopeCwd?: string } = {},
+  ): Promise<StewardSupervisionGrant> {
+    return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/grant`, body);
+  }
+  stewardRevokeTaskSupervision(taskId: string, reason?: string): Promise<StewardSupervisionGrant> {
+    return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/revoke`, reason ? { reason } : {});
   }
   exploreSources(): Promise<ExploreSource[]> { return this.request('GET', '/api/personal/explore/sources'); }
   startExplore(sources: ExploreSourceId[]): Promise<{ id: string }> { return this.request('POST', '/api/personal/explore', { sources }); }

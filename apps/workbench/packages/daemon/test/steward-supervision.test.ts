@@ -971,3 +971,152 @@ test('supervision admission: default off (unconfigured), explicit disabled, revo
     await hLive.cleanup();
   }
 });
+
+test('in-flight automatic review re-verifies grant, global switch, and turn before committing acceptance', async () => {
+  const runScenario = async (intervention: 'revoke' | 'disable_global' | 'user_turn' | 'none') => {
+    let releaseReview!: () => void;
+    let enteredReview!: () => void;
+    const reviewEntered = new Promise<void>((r) => { enteredReview = r; });
+    const reviewGate = new Promise<void>((r) => { releaseReview = r; });
+    let reviewCalls = 0;
+
+    const h = await createSupervisionHarness({
+      omitEnabledOption: true,
+      autoReviewOnIdle: true,
+      independentReviewer: async () => {
+        reviewCalls += 1;
+        if (reviewCalls === 1) {
+          enteredReview();
+          await reviewGate;
+        }
+        return {
+          verdict: 'accepted',
+          summary: 'independent check passed',
+          findings: [],
+        };
+      },
+    });
+    const base = `http://127.0.0.1:${h.port}`;
+    try {
+      // Enable global supervision via GeneralSettings API.
+      const putOn = await fetch(`${base}/api/general-settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ startupPage: 'new-thread', supervisionEnabled: true }),
+      });
+      assert.equal(putOn.status, 200);
+
+      h.adapter.enqueue(async (_input, hooks) => {
+        hooks.emit({
+          type: 'message.delta',
+          data: {
+            text: '<closeout status="done" merged="no" deployed="n/a">did: finished patch\nverified: unit tests pass</closeout>',
+          },
+        });
+        return { stopReason: 'end_turn' };
+      });
+      const plan = await h.ledger.dispatch.taskPlan({
+        tasks: [
+          {
+            title: `In-flight review (${intervention})`,
+            objective: 'implement feature',
+            cwd: h.workdir,
+            doneWhen: ['tests pass'],
+          },
+        ],
+      });
+      const taskId = plan.tasks[0]!.id;
+      const threadId = plan.tasks[0]!.threadId!;
+      await waitFor(() => h.ledger.dispatch.getTask(taskId)?.status === 'idle');
+
+      // Grant ONLY `review` for this task.
+      const grantRes = await fetch(`${base}/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/grant`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actions: ['review'] }),
+      });
+      assert.equal(grantRes.status, 200);
+
+      // Start HTTP tick and wait until it is inside independentReviewer.
+      const tickPromise = fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' });
+      await reviewEntered;
+
+      if (intervention === 'revoke') {
+        const res = await fetch(`${base}/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/revoke`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason: 'owner_revoked_mid_review' }),
+        });
+        assert.equal(res.status, 200);
+      } else if (intervention === 'disable_global') {
+        const res = await fetch(`${base}/api/general-settings`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ startupPage: 'new-thread', supervisionEnabled: false }),
+        });
+        assert.equal(res.status, 200);
+      } else if (intervention === 'user_turn') {
+        h.adapter.enqueue(async (_input, hooks) => {
+          hooks.emit({
+            type: 'message.delta',
+            data: {
+              text: '<closeout status="done" merged="no" deployed="n/a">did: updated per user\nverified: re-tested</closeout>',
+            },
+          });
+          return { stopReason: 'end_turn' };
+        });
+        const res = await fetch(`${base}/api/threads/${encodeURIComponent(threadId)}/turns`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'wait, please also adjust edge case' }),
+        });
+        assert.equal(res.status, 202);
+        await waitFor(
+          () =>
+            h.store.listTurns(threadId).length >= 2 &&
+            h.store.getThread(threadId)?.status === 'idle' &&
+            h.ledger.dispatch.getTask(taskId)?.status === 'idle',
+        );
+      }
+
+      // Release stale independent reviewer approval.
+      releaseReview();
+      const tickRes = await tickPromise;
+      assert.equal(tickRes.status, 200);
+
+      const taskAfter = h.ledger.dispatch.getTask(taskId)!;
+      const reviewsAfter = h.ledger.supervision.listTaskReviews(taskId);
+      const memoriesAfter = h.ledger.supervision.memory.list({ projectRoot: h.workdir });
+
+      if (intervention === 'none') {
+        assert.equal(taskAfter.status, 'completed');
+        assert.equal(reviewsAfter.length, 1);
+        assert.equal(reviewsAfter[0]!.verdict, 'accepted');
+        assert.ok(memoriesAfter.some((m) => m.verification === 'steward_accepted'));
+      } else {
+        assert.notEqual(taskAfter.status, 'completed', `${intervention} must not commit completed status`);
+        assert.equal(reviewsAfter.length, 0, `${intervention} must not persist accepted review record`);
+        assert.equal(
+          memoriesAfter.some((m) => m.verification === 'steward_accepted'),
+          false,
+          `${intervention} must not persist steward_accepted memory`,
+        );
+
+        // User-intervened newer turn remains reviewable on a subsequent tick once task is still granted & idle.
+        if (intervention === 'user_turn') {
+          const secondTick = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' });
+          assert.equal(secondTick.status, 200);
+          assert.equal(h.ledger.dispatch.getTask(taskId)!.status, 'completed');
+          assert.equal(h.ledger.supervision.listTaskReviews(taskId).length, 1);
+        }
+      }
+    } finally {
+      await h.cleanup();
+    }
+  };
+
+  await runScenario('revoke');
+  await runScenario('disable_global');
+  await runScenario('user_turn');
+  await runScenario('none');
+});

@@ -14,8 +14,9 @@ registerHooks({
 });
 
 const { StewardConversation } = await import('../src/components/StewardConversation.js');
-const { groupStewardMessages } = await import('../src/components/StewardInlineCards.js');
-import type { Api, StewardSurfaceSnapshot } from '../src/api.js';
+const { groupStewardMessages, StewardStatusDock } = await import('../src/components/StewardInlineCards.js');
+const { GeneralSettingsDialog } = await import('../src/components/GeneralSettingsDialog.js');
+import type { Api, GeneralSettings, StewardSurfaceSnapshot } from '../src/api.js';
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 const json = (value: unknown) => new Response(JSON.stringify(value));
@@ -322,5 +323,208 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
     });
     globalThis.fetch = originalFetch;
     if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+  }
+});
+
+test('GeneralSettingsDialog toggles supervisionEnabled and StewardStatusDock grants/revokes per-task supervision with error readback', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const savedSettings: GeneralSettings[] = [];
+  let currentSettings: GeneralSettings = {
+    startupPage: 'new-thread',
+    autoArchiveDays: null,
+    autoImportLocal: true,
+    ledgerCapture: true,
+    supervisionEnabled: false,
+  };
+  let failNextGrant = false;
+  const grantCalls: Array<{ taskId: string; scopeCwd?: string }> = [];
+  const revokeCalls: string[] = [];
+
+  const settingsApi = {
+    async generalSettings() {
+      return currentSettings;
+    },
+    async saveGeneralSettings(next: GeneralSettings) {
+      savedSettings.push(next);
+      currentSettings = next;
+      return next;
+    },
+  } as unknown as Api;
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        createElement(GeneralSettingsDialog, {
+          api: settingsApi,
+          onSave: () => {},
+          onClose: () => {},
+        }),
+      );
+      await tick();
+      await tick();
+    });
+
+    const supRow = renderer!.root.findByProps({ 'data-setting': 'supervision-enabled' });
+    const triggerBtn = supRow.findAllByType('button')[0]!;
+    assert.match(triggerBtn.children.filter((c) => typeof c === 'string').join(''), /关闭|Off/);
+    const popoverNode = supRow.find((n) => typeof n.props?.children === 'function' && n.props?.panelClassName === 'general-startup-menu');
+    const menuItems = popoverNode.props.children(() => {}) as Array<{ props: { onClick: () => void; 'aria-checked': boolean } }>;
+    assert.equal(menuItems.length, 2);
+    assert.equal(menuItems[0]!.props['aria-checked'], false);
+    assert.equal(menuItems[1]!.props['aria-checked'], true);
+    // Click "On"
+    await act(async () => {
+      menuItems[0]!.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(savedSettings.length, 1);
+    assert.equal(savedSettings[0]!.supervisionEnabled, true);
+  } finally {
+    await act(async () => {
+      renderer?.unmount();
+    });
+  }
+
+  let changedCount = 0;
+  const dockApi = {
+    async stewardGrantTaskSupervision(taskId: string, body: { actions?: string[]; scopeCwd?: string }) {
+      if (failNextGrant) throw new Error('grant_denied_by_scope');
+      grantCalls.push({ taskId, scopeCwd: body.scopeCwd });
+      return {
+        taskId,
+        threadId: 'th_rev',
+        scopeCwd: body.scopeCwd ?? '/repo',
+        scopeRevision: 'head',
+        actions: ['retry', 'review', 'rework'],
+        grantedAt: '2026-12-03T00:00:00Z',
+        revokedAt: null,
+        revokedReason: null,
+        updatedAt: '2026-12-03T00:00:00Z',
+      };
+    },
+    async stewardRevokeTaskSupervision(taskId: string) {
+      revokeCalls.push(taskId);
+      return {
+        taskId,
+        threadId: 'th_rev',
+        scopeCwd: '/repo',
+        scopeRevision: 'head',
+        actions: ['retry', 'review', 'rework'],
+        grantedAt: '2026-12-03T00:00:00Z',
+        revokedAt: '2026-12-03T00:01:00Z',
+        revokedReason: null,
+        updatedAt: '2026-12-03T00:01:00Z',
+      };
+    },
+  } as unknown as Api;
+
+  const baseSurface: StewardSurfaceSnapshot = {
+    generatedAt: '2026-12-03T00:00:00Z',
+    supervisionEnabled: true,
+    counts: { needsYou: 0, inProgress: 1, stewardReviewing: 1, openConcerns: 0, dueFollowups: 0 },
+    inlineCards: [],
+    inProgress: [
+      {
+        id: 'task:t_active',
+        kind: 'task',
+        taskId: 't_active',
+        threadId: 'th_active',
+        title: 'Active task',
+        agent: 'codex',
+        cwd: '/repo/a',
+        status: 'running',
+        summary: 'running',
+        doneWhen: ['pass'],
+        queuedBehindTaskId: null,
+        supervisionGrant: {
+          taskId: 't_active',
+          threadId: 'th_active',
+          scopeCwd: '/repo/a',
+          scopeRevision: 'head',
+          actions: ['retry', 'review'],
+          grantedAt: '2026-12-03T00:00:00Z',
+          revokedAt: null,
+          revokedReason: null,
+          updatedAt: '2026-12-03T00:00:00Z',
+        },
+        updatedAt: '2026-12-03T00:00:00Z',
+      },
+    ],
+    stewardReviewing: [
+      {
+        id: 'task:t_rev',
+        kind: 'task',
+        taskId: 't_rev',
+        threadId: 'th_rev',
+        title: 'Idle review task',
+        agent: 'codex',
+        cwd: '/repo/b',
+        status: 'steward_reviewing',
+        summary: 'waiting review',
+        doneWhen: ['tests'],
+        queuedBehindTaskId: null,
+        supervisionGrant: null,
+        updatedAt: '2026-12-03T00:00:00Z',
+      },
+    ],
+    concerns: [],
+    followups: [],
+  };
+
+  let dockRenderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      dockRenderer = create(
+        createElement(StewardStatusDock, {
+          waitingGoals: [],
+          surface: baseSurface,
+          api: dockApi,
+          onChanged: () => { changedCount += 1; },
+        }),
+      );
+      await tick();
+    });
+
+    // Open in_progress pill -> revoke active grant
+    await act(async () => {
+      dockRenderer!.root.findByProps({ 'data-dock-pill': 'in_progress' }).props.onClick();
+      await tick();
+    });
+    const activeBlock = dockRenderer!.root.findByProps({ 'data-task-supervision': 't_active' });
+    const revokeBtn = activeBlock.findByProps({ 'data-supervision-action': 'revoke' });
+    await act(async () => {
+      revokeBtn.props.onClick();
+      await tick();
+    });
+    assert.deepEqual(revokeCalls, ['t_active']);
+    assert.equal(changedCount, 1);
+
+    // Open reviewing pill -> grant failure surfaces alert, then grant succeeds
+    await act(async () => {
+      dockRenderer!.root.findByProps({ 'data-dock-pill': 'reviewing' }).props.onClick();
+      await tick();
+    });
+    failNextGrant = true;
+    const revBlock = dockRenderer!.root.findByProps({ 'data-task-supervision': 't_rev' });
+    await act(async () => {
+      revBlock.findByProps({ 'data-supervision-action': 'grant' }).props.onClick();
+      await tick();
+    });
+    const alert = revBlock.findByProps({ role: 'alert' });
+    assert.match(String(alert.props.children), /grant_denied_by_scope/);
+
+    failNextGrant = false;
+    await act(async () => {
+      revBlock.findByProps({ 'data-supervision-action': 'grant' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(grantCalls, [{ taskId: 't_rev', scopeCwd: '/repo/b' }]);
+    assert.equal(changedCount, 2);
+  } finally {
+    await act(async () => {
+      dockRenderer?.unmount();
+    });
   }
 });
