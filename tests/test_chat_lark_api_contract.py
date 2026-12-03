@@ -342,6 +342,48 @@ def test_chat_server_closes_lark_goal_topic_runtime() -> None:
     assert closed == ["topics", "setup", "chat"]
 
 
+def test_material_lookup_recommends_doctor_only_for_a_bound_inbox(tmp_path, monkeypatch):
+    from loopx.extensions import runtime
+
+    registry = tmp_path / "registry.json"
+    inbox = {"enabled": True, "config_path": "inbox.json"}
+    goal = {"control_plane": {"lark_event_inboxes": {"reviewer": inbox}}}
+    route = {"source_registry": str(registry), "source_runtime_root": str(tmp_path)}
+    monkeypatch.setattr(
+        "loopx.control_plane.runtime.goal_project_route.resolve_goal_project_route",
+        lambda **kwargs: (goal, tmp_path, route),
+    )
+    checked = []
+
+    def stale(extension_id, *, state_file, required_permissions):
+        checked.append((extension_id, state_file, required_permissions))
+        raise runtime.ExtensionDoctorNotReadyError("stale receipt")
+
+    monkeypatch.setattr(runtime, "resolve_extension_activation", stale)
+    override = tmp_path / "selected-runtime"
+    responses = []
+    body = {"goal_id": "research", "message_id": "example"}
+
+    class Handler(LarkChatRequestMixin):
+        server = SimpleNamespace(
+            server_address=("127.0.0.1", 0), registry_path=registry, runtime_root_override=override,
+        )
+
+        def _read_json(self):
+            return body
+
+        def _send_error(self, message, *, status, error_code):
+            responses.append((status, error_code))
+
+    handler = Handler()
+    handler._lark_material_read()
+    assert checked == []
+    body["agent_id"] = "reviewer"
+    handler._lark_material_read()
+    assert responses == [(409, "inbox_unavailable"), (409, "extension_doctor_not_ready")]
+    assert checked == [("loopx-lark", runtime.default_extension_state_file(override), ("lark.inbox.read",))]
+
+
 def test_lark_apps_reports_safe_missing_cli_diagnostic() -> None:
     responses: list[dict[str, Any]] = []
 

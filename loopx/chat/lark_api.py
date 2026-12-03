@@ -517,7 +517,11 @@ class LarkChatRequestMixin:
             goal_inbox_config,
         )
         from ..extensions.lark.routed_inbox import read_routed_material_review
-        from ..extensions.runtime import default_extension_state_file, resolve_extension_activation
+        from ..extensions.runtime import (
+            ExtensionDoctorNotReadyError,
+            default_extension_state_file,
+            resolve_extension_activation,
+        )
         from ..status_server import is_loopback_host
 
         if not is_loopback_host(str(self.server.server_address[0])):
@@ -538,6 +542,9 @@ class LarkChatRequestMixin:
             goal, project, route = resolve_goal_project_route(
                 registry_path=self.server.registry_path, goal_id=body["goal_id"]
             )
+            config = goal_inbox_config(goal, agent_id=body.get("agent_id"))
+            if config is None:
+                raise ValueError("unconfigured inbox")
             runtime_root = route["source_runtime_root"]
             if Path(route["source_registry"]).resolve() == self.server.registry_path.resolve():
                 runtime_root = self.server.runtime_root_override or runtime_root
@@ -546,9 +553,9 @@ class LarkChatRequestMixin:
                 state_file=default_extension_state_file(runtime_root),
                 required_permissions=(LARK_INBOX_READ_PERMISSION,),
             )
-            config = goal_inbox_config(goal, agent_id=body.get("agent_id"))
-            if config is None:
-                raise ValueError("unconfigured inbox")
+        except ExtensionDoctorNotReadyError as exc:
+            self._send_error(str(exc), status=409, error_code=exc.error_code)
+            return
         except (ValueError, OSError):
             self._send_error("The selected inbox is unavailable.", status=409, error_code="inbox_unavailable")
             return

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { z } from "zod";
-import { requestJson } from "../../data/chat";
+import { ChatApiError, requestJson } from "../../data/chat";
 import { useWorkspaceI18n } from "./i18n";
 
 const outcomes = {
@@ -34,14 +34,14 @@ export function LarkMaterialLookup({goalId, agents}: Readonly<{goalId: string; a
   const [message, setMessage] = useState("");
   const [route, setRoute] = useState("");
   const [result, setResult] = useState<z.infer<typeof lookupResult> | null>(null);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const generation = useRef(0);
   useEffect(() => () => { generation.current++; }, []);
   function reset() {
     generation.current++;
     setBusy(false);
-    setError(false);
+    setError(null);
     setResult(null);
   }
   async function lookup(event: FormEvent) {
@@ -56,8 +56,9 @@ export function LarkMaterialLookup({goalId, agents}: Readonly<{goalId: string; a
         }),
       }));
       if (current === generation.current) setResult(value);
-    } catch {
-      if (current === generation.current) setError(true);
+    } catch (cause) {
+      const code = cause instanceof ChatApiError ? cause.payload.error_code : null;
+      if (current === generation.current) setError(typeof code === "string" ? code : "unknown");
     } finally {
       if (current === generation.current) setBusy(false);
     }
@@ -75,7 +76,13 @@ export function LarkMaterialLookup({goalId, agents}: Readonly<{goalId: string; a
       </div>
       <div className="personal-capability-actions"><button type="submit" disabled={busy || !message.trim()}>{zh ? "查询" : "Look up"}</button></div>
     <div role="status">{busy && (zh ? "查询中…" : "Looking up…")}
-      {error && (zh ? "查询失败。请核对消息 ID、收件箱绑定和路由后重试。" : "Lookup failed. Check the message ID, inbox binding and route, then retry.")}
+      {error === "extension_doctor_not_ready" ? <p>
+        {zh ? "飞书扩展需要重新检查。在此目标的运行环境中执行 " : "Recheck the Lark extension in this goal’s runtime. Run "}
+        <code>loopx extension doctor loopx-lark --execute</code>
+        {zh ? "，然后重试。若使用自定义运行目录，请在 loopx 后加上相同的 --runtime-root 参数。" : ", then retry. For a custom runtime, include the same --runtime-root option after loopx."}
+      </p> : error === "inbox_unavailable" ? (zh ? "所选收件箱不可用。请检查其绑定和扩展启用状态。" : "The selected inbox is unavailable. Check its binding and whether the extension is enabled.")
+        : error === "invalid_inbox_lookup" ? (zh ? "请核对消息 ID 和信源路由后重试。" : "Check the message ID and source route, then retry.")
+        : error && (zh ? "暂时无法查询，请重试。" : "Lookup unavailable. Please retry.")}
       {result && (result.status === "committed" ? <p>{outcomes[result.receipt.effect_kind][zh ? 0 : 1]} <code>{result.receipt.effect_ref}</code></p>
         : statuses[result.status][zh ? 0 : 1])}
     </div>
