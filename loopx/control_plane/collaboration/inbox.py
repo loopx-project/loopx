@@ -352,14 +352,9 @@ def acknowledge(
     request_revision_digest: str | None = None,
 ) -> dict:
     if scope is None and registry is not None:
-        from .goal_instance_scope import collaboration_goal_scope
+        from .goal_instance_scope import retry_mailbox_operation
 
-        with collaboration_goal_scope(
-            registry,
-            goal_id=goal_id,
-            agents=(agent_id,),
-            caller_goal_ref=caller_goal_ref,
-        ) as goal_scope:
+        def acknowledge_in_scope(goal_scope: CollaborationGoalScope) -> dict:
             return acknowledge(
                 runtime_root,
                 goal_id,
@@ -371,6 +366,11 @@ def acknowledge(
                 request_revision=request_revision,
                 request_revision_digest=request_revision_digest,
             )
+
+        return retry_mailbox_operation(
+            acknowledge_in_scope, registry, goal_id=goal_id, agents=(agent_id,),
+            caller_goal_ref=caller_goal_ref,
+        )
     if not BARE_SHA256_PATTERN.fullmatch(request_id):
         raise ValueError("invalid context request id")
     target = _record_identity(goal_id, agent_id, scope)

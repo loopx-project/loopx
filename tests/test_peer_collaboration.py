@@ -1479,9 +1479,9 @@ def test_peer_publish_confirms_commit_without_reopening_busy_database(scenario, 
         assert blocker.execute("SELECT count(*) FROM requests").fetchone() == (2,)
 
 
-@pytest.mark.parametrize("action", ["report", "acknowledge-return"])
+@pytest.mark.parametrize("action", ["acknowledge", "report", "acknowledge-return"])
 @pytest.mark.parametrize("during_backoff", ["release", "read_busy", "rebind", "revoke_agent", "keep_busy"])
-def test_peer_result_cli_releases_fences_and_preserves_identity_on_busy(
+def test_peer_receipt_cli_releases_fences_and_preserves_identity_on_busy(
     scenario, monkeypatch, capsys, action, during_backoff,
 ):
     import sqlite3
@@ -1502,9 +1502,12 @@ def test_peer_result_cli_releases_fences_and_preserves_identity_on_busy(
     document["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
     registry.write_text(json.dumps(document), encoding="utf-8")
     request_id = request(root, registry, "delivery", "builder", "reviewer", "retry-return", brief)["request_id"]
-    acknowledge(root, "delivery", "reviewer", request_id, "adopt", "Review the input", registry=registry)
-    if action == "report":
-        agent = "reviewer"
+    agent = "reviewer"
+    if action != "acknowledge":
+        acknowledge(root, "delivery", agent, request_id, "adopt", "Review the input", registry=registry)
+    if action == "acknowledge":
+        options = ["--decision", "adopt", "--reason", "Review the input"]
+    elif action == "report":
         options = ["--reply-text", "Independent review complete"]
     else:
         agent = "builder"
@@ -1523,7 +1526,8 @@ def test_peer_result_cli_releases_fences_and_preserves_identity_on_busy(
     delays = []
     failure = during_backoff in {"rebind", "revoke_agent", "keep_busy"}
     with closing(sqlite3.connect(database)) as blocker:
-        blocker.execute("BEGIN EXCLUSIVE" if during_backoff == "read_busy" else "BEGIN IMMEDIATE")
+        blocks_reads = action == "acknowledge" or during_backoff == "read_busy"
+        blocker.execute("BEGIN EXCLUSIVE" if blocks_reads else "BEGIN IMMEDIATE")
 
         def release_between_attempts(delay):
             delays.append(delay)
@@ -1551,17 +1555,27 @@ def test_peer_result_cli_releases_fences_and_preserves_identity_on_busy(
             assert "SQLITE_BUSY" in outcome["error"]
             blocker.rollback()
         assert len(delays) == (4 if during_backoff == "keep_busy" else 1)
+        if action == "acknowledge":
+            receipt_path = _root(root) / "decisions" / (request_id + ".json")
+            assert receipt_path.exists() is not failure
+            if not failure:
+                receipt = receipt_path.read_bytes()
+                assert json.loads(receipt)["decision"] == "adopt"
         if not failure:
             assert main(command) == 0
             repeated = json.loads(capsys.readouterr().out)
-            if action == "report":
+            if action == "acknowledge":
+                assert repeated == outcome and receipt_path.read_bytes() == receipt
+            elif action == "report":
                 assert repeated == outcome and repeated["request_id"] == request_id
             else:
                 assert repeated["replay"] is True
         result_keys = blocker.execute(
             "SELECT result_key, consumed IS NOT NULL FROM results WHERE request_id=?", (request_id,),
         ).fetchall()
-        if action == "report":
+        if action == "acknowledge":
+            assert not result_keys
+        elif action == "report":
             assert result_keys == ([] if failure else [("conclusion", False)])
         else:
             assert result_keys == [("conclusion", not failure)]
