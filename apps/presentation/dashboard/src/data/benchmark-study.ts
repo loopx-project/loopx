@@ -220,7 +220,12 @@ export function selectBenchmarkStudyRun(
 }
 
 export function parseBenchmarkStudyDashboard(value: unknown): BenchmarkStudyDashboard {
-  return benchmarkStudyDashboardSchema.parse(value);
+  const packet = benchmarkStudyDashboardSchema.parse(value);
+  const rolesByArmId = new Map(packet.arms.map((arm) => [arm.arm_id, arm.arm_role]));
+  if (packet.runs.some((run) => rolesByArmId.get(run.arm_id) !== run.arm_role)) {
+    throw new Error("Run roles do not match the declared study arms.");
+  }
+  return packet;
 }
 
 export function resolveBenchmarkStudyDashboardUrl(value: string, baseUrl: string): string {

@@ -284,7 +284,7 @@ def record_codex_input_source(
 
 @contextmanager
 def capture_codex_input_source(project: Path, text: str | Callable[[], str | None], goal_id: str,
-                               session_ids: list[str]) -> Iterator[None]:
+                               session_ids: list[str], *, resume_session_id: str | None = None) -> Iterator[None]:
     trace_value = os.environ.get("CODEX_ROLLOUT_TRACE_ROOT")
     try:
         root = (project / Path(trace_value).expanduser()).resolve() if trace_value else None
@@ -292,7 +292,8 @@ def capture_codex_input_source(project: Path, text: str | Callable[[], str | Non
     except (OSError, ValueError, RuntimeError):
         root, prior = None, set()
     yield
-    if root is not None and len(session_ids) == 1:
+    if (root is not None and len(session_ids) == 1
+            and (resume_session_id is None or session_ids[0] == resume_session_id)):
         try:
             delivered_text = text() if callable(text) else text
             if delivered_text is not None:

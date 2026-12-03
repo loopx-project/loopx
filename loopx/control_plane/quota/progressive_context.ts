@@ -1238,6 +1238,7 @@ export function scopedReplanYardstickReversal(decision: JsonObject) {
   const fields = ["todo_id", "source_finding_id", "comparison_candidate_ref", "proxy_order_reversed", "proxy_comparison_scope",
     "fidelity_status", "paired_candidates"].filter(field =>
     ["string", "boolean", "number"].includes(typeof cue[field]));
+  if (question && typeof cue.node_id === "string") fields.push("node_id");
   if (question && typeof cue.method_id === "string") fields.push("method_id", "acceptance_ref");
   if (Array.isArray(cue.comparison_finding_ids) && cue.comparison_finding_ids.length > 0
       && cue.comparison_finding_ids.length <= 4 && cue.comparison_finding_ids.every(id => typeof id === "string")) {

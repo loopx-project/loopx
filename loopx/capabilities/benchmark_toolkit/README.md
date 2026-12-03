@@ -1563,6 +1563,11 @@ A simple baseline/treatment study normally declares one two-level factor. A
 factorized study declares each factor independently and assigns every arm to one
 level of every factor.
 
+The study manifest fixes each arm's role. Uploads validate that binding when
+the manifest or run is registered, and dashboard readback applies the same check.
+Correct a conflicting historical run with a superseding upload for its original
+run identity, using the role supported by its execution evidence.
+
 Validate the public-safe manifest before producing upload records:
 
 ```bash

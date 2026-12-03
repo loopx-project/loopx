@@ -1011,6 +1011,22 @@ full encoding and its delta encoding separately so transport reuse cannot hide
 a semantic regression. Controller/executor separation is a later independent
 comparison and cannot explain away a C1 regression.
 
+The [shared mechanism RFC checkpoint](mechanism-convergence-and-learning-loop-v0.md#9-composition-validation-and-acceptance)
+records the installed File and SQLite checks for saved and new Turn readback
+across removal and reinstallation of the matching Research wheel.
+
+Local File and SQLite checks cover Worker adoption, independent validation and
+return to the original conversation after settlement recovery. The candidate
+resumes the original validated Turn once its Todo completion is durable, with
+one Host invocation. Exact-source checks can prepare and replay the original
+request under `source_session_v1`. Native launch is refused on that profile.
+Router qualification still requires first-party Host activation and proof that
+direct and relayed delivery adopt the same revision once during active work,
+with return to the original audience after restart.
+[Worker recovery](https://github.com/loopx-project/loopx/pull/9970) ·
+[Exact-source check](../../../tests/control_plane/test_delegation_request_subject.py#L107) ·
+[Host activation](https://github.com/loopx-project/loopx/issues/5206)
+
 ### Default adoption and retirement qualification
 
 The [context-delivery guide](../../guides/context-delivery.md#qualify-default-adoption-and-retirement)
@@ -1059,6 +1075,23 @@ Exercise the supported managed and attached App heartbeat journeys separately;
 an unsupported host stays explicit. Qualify installed behavior separately from
 packaged fixtures. Preserve the original-quota single-session gate, then measure
 the added interaction and presentation costs in the optional two-session arm.
+
+The source-built Workbench Goal launch and join paths were exercised against
+SQLite and Codex app-server 0.172.0 with scripted loopback inference. Two Goal
+conversations had distinct native IDs and histories. One answered while the
+other ran a native command. Workbench interrupted only the latter and recovered
+both IDs and their histories after a daemon restart. Joining with a higher
+permission was refused. This covers the conversation transport. Same-Turn role
+admission, generation fencing and artifact acceptance remain under C3/C4.
+
+At cold start, Workbench persists a new native Goal conversation's title
+before recording its native ID. When the provider exited before the first native
+Turn, the original path retained an ID that had no native rollout. The repaired
+path restarted the daemon, reopened that ID and returned the first result once.
+Providers without the naming RPC keep their historical startup behavior.
+On resume, a missing or different native ID stops startup before the next
+native request. A later retry can reopen the recorded ID.
+[Codex adapter](../../../apps/workbench/packages/daemon/src/adapters/codex.ts)
 
 ### C1 baseline boundary and reuse inventory
 

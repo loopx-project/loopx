@@ -168,7 +168,7 @@ flowchart TD
 | 一次方法判断的输入 | `explore/turn_context.py`、`work_items/replan_context.ts`、`yardstick_decision.ts` 及 capability hooks 交付同源、当时可见的证据。 | 重复读取/范围解释归同一 typed owner；没有各自产生竞争 next action 的能力链，也不把 Decision Context 变成总入口。 |
 | 预期、执行与下一决定 | `stride_policy.ts`、`explore/result_writeback.py`、`explore_execution_observation.ts`、`projectWorkYardstickCue`、`decisionFollowthrough`。 | 真实 caller 可追踪预期、实际方法、结果与下一工作；修复缺失 producer/consumer 后删除被替代的摘要重建或平行判断，不只增加字段。 |
 | 跨任务知识与校准 | Reward Memory 的 `experience_quality.py`、`turn_hooks.py`、`application.py`、`memory_utility.py`；预测评价沿原研究实验与 Target/Stride 归属。 | 经验引用、预测校准、策略收益分别有消费者和证据；按需补关联，不把 recall、utility reducer 或 Core 变成新策略调度器。 |
-| 产品回读 | 既有 Goal 工作区、工作详情、研究历史及 CLI。 | 可沿原记录看清当时依据、预期、反馈、下一实际工作及未知；改变交互时验证 App/CLI 和受支持 Lark。 |
+| 产品回读 | 既有 Goal 工作区、工作详情、研究历史及 CLI。 | 可沿原记录看清当时依据、预期、反馈、下一实际工作及未知。按第 9 节的产品和适配器范围验收变更的交互。 |
 
 允许为这个终态重塑内部 API，并同步迁移真实调用方；不为保留旧代码而永久加 adapter。独立演进的规则仍分别负责。临时共存必须写明调用方、退出条件和恢复用途；完成时修改共同规则只有一个 owner。复用 §4.3 中 #8516 各替代项的范围和归属。
 
@@ -253,6 +253,18 @@ File 和 SQLite 的回归覆盖结算后双向切换、原生命周期回执重�
 | 关闭、故障、旧宿主与恢复 | 原合法工作和义务保持，无新增必需字段或评估调用；回放不重写旧预测、不双写/双扣；旧 context-applied 的方法采用仍未知。 |
 | 效用与过程发布 | 预测校准、经验采用、同预算策略收益分别报告；成功不自动等于 helpful，Skill 的验证/发布/安装/激活分别读回。 |
 
+Core 和 Research 2.4.1 的实装组合在 File、SQLite 上均通过共用回归。卸载后，历史
+Turn 的原命令与新 Turn 捕获的命令均可分页读取同一 Goal 已确认和已反驳的证据。
+过时游标要求从首页重读，只有 Research 提供的写入被拒绝。重装同版后恢复汇总和
+记录命令。原捕获、注册表和结果日志逐字节一致，扣额为零。此结果覆盖本地安装和
+补读边界。[实装回归](../../../tests/test_core_research_distribution.py#L628)
+
+C1 本地组合还在 File 和 SQLite 上用固定回环响应执行了原生 Codex CLI。首个 Turn 在
+两只 wheel 均已安装时结算。卸载 Research 后，新准入的 Turn 复用同一对 Controller 和
+Worker 会话并独立结算。两份执行捕获都能分页读到同一组四条证据，旧游标在修订变化后被
+拒绝。重装同版恢复了汇总和记录模板。补读和重装共新增零次模型请求、零次扣额，两份捕获、
+Goal 注册表和 Explore 结果日志逐字节保留。
+
 App 通过本机全局注册表打开原托管会话时，原生命令按注册信息解析 Goal 的来源注册表和
 runtime。Todo 选择、租约准备、声明的验证和结算均使用该来源。重放返回原 Turn，来源缺失
 时会在登记新 Turn 前拒绝。[App 托管会话回归](../../../tests/test_native_steward_turn_host.py)
@@ -285,11 +297,13 @@ override 继续优先。[链接收尾回归](../../../tests/test_quota_bound_wai
 
 App 和 Lark 返回原生报告或定时任务结果前，共用 Core 现有的 Turn 回执校验。成果回执须匹配原 Goal、Agent、Todo 和 Turn 的结算身份，涵盖同一份冻结报告从已保存候选稿恢复的路径。恢复若无需启动 Host 即可补齐剩余效果，从原 Turn 日志核对完整写回与扣额。App 日历的首次回复保留在原 Turn，待 Core 回执通过校验且唯一的原结果事件与回复一致后发布。回执暂时读不到时，日历配置仍可读。证明恢复后，由原 Turn 归档回复，沿用已经执行的 Host 结果。Chat 响应丢失后，Lark 可以从原事件读回已提交结果。发布仍校验冻结正文和原受众。
 
-实现先在隔离 File/SQLite 真实入口验收，涉及其他 backend 时执行其原必需资格。产品回读覆盖当前依据、原预期、负反馈、下一工作及未知，通过 App/CLI 和受影响 Lark 验证；语义测试不证明收益。
+实现通过隔离的 File/SQLite 真实入口验收，涉及其他 backend 时执行其原必需资格。App 和 CLI 的产品回读覆盖当前依据、原预期、负反馈、下一工作及未知。本 RFC 的飞书验收止于本地适配器。File 和 SQLite 用例覆盖原回执校验、Chat 响应丢失和从原结果事件恢复。真实飞书投递和服务端恢复尚未验证。[本地飞书回归](../../../tests/test_lark_steward_reports.py#L107)
 
 效果验证复用[既有 pilot 与决策片段验收](long-horizon-harness-benchmark-research-program-v0.zh-CN.md#action-value-episode)，冻结 task/model、预算/起点、可见信息、时间窗、分组与分析。分别改变执行拓扑、反馈指导或学习策略；保留强续跑对照、失败和完整成本。预测校准、同 checkpoint 接续差异、冻结后新任务收益分别判断；一题成功、token 下降或回执增长均不能替代它们。下文记录选定工程任务的本机从头配对结果。
 
 ### 工程工作流的本地配对验收
+
+本 RFC 用下文的本地配对对照验收工程工作流。EdgeBench 单独评估更广的 Host 和工作负载。配对实测、失败组和缺失成本一并记录。判断相对收益仍需同条件下的验收结果和完整成本。
 
 通过现有 LoopX Turn 入口，在隔离的本地后端使用原生 Codex CLI。对照当前方法策略
 和同一入口加入预算化方法规划的方案。两组从相同的冻结输入开始，启动前固定产品与

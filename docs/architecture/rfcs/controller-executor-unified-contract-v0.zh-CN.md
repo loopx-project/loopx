@@ -810,6 +810,18 @@ C1 的主要对照是**同一单会话产品路径中的原 quota packet 与融�
 传输复用掩盖语义退步。Controller/executor 分离是之后独立的对照，不能用来解释或
 抵消 C1 回归。
 
+[机制 RFC 的共用验收记录](mechanism-convergence-and-learning-loop-v0.zh-CN.md#9-组合验证与验收)
+记录了 File、SQLite 上的实装检查，覆盖卸载和重装同版 Research wheel 前后的新旧
+Turn 补读。
+
+File、SQLite 的本地检查覆盖 Worker 采用请求、独立校验和恢复结算后回到原会话。
+候选实现等 Todo 完成持久化后续接原校验通过的 Turn，Host 调用一次。精确来源检查
+可在 `source_session_v1` 下准备和重放原请求，该 profile 拒绝原生启动。Router 仍需
+第一方 Host 激活，并验证执行期间直接投递和转发只采用同一修订一次，重启后回到原受众。
+[Worker 恢复](https://github.com/loopx-project/loopx/pull/9970) ·
+[精确来源检查](../../../tests/control_plane/test_delegation_request_subject.py#L107) ·
+[Host 激活](https://github.com/loopx-project/loopx/issues/5206)
+
 ### 默认采用与退役资格
 
 [上下文交付指南](../../guides/context-delivery.zh-CN.md#默认化与退役的验收) 把此比较落实为
@@ -847,6 +859,18 @@ capture 拒绝/恢复及一次结算。本负载来源保真改善，冷态和�
 受支持的 managed 与 attached App heartbeat 旅程分别验证，不支持的 host 明示；
 安装行为与打包 fixture 分开验收。保留原 quota 单会话门，随后在可选双会话组中测量
 新增交互和展现成本。
+
+在源码构建的 Workbench 上，通过现有 Goal 发起与加入入口，用 SQLite、Codex
+app-server 0.172.0 和本地固定模型响应验证。两条 Goal 对话各有独立的原生 ID 和历史。
+一条运行原生命令时，另一条正常回复。Workbench 只中断前者，daemon 重启后两条对话都
+恢复了原 ID 和历史。加入时提升权限也被拒绝。这组用例覆盖对话传输，同一 Turn 内的角色
+准入、世代防护和产物验收仍归 C3/C4。
+
+冷启动时，Workbench 在记录原生 ID 前持久化新 Goal 对话的标题。
+在首次原生 Turn 派发之前退出 provider，原路径会留下找不到原生会话的 ID。修复后重启
+daemon 能重接原 ID，并返回一次首轮结果。缺少命名 RPC 的 provider 沿用原启动行为。
+恢复时原生 ID 缺失或不匹配，会在下一条原生请求前停止启动。随后可重试打开原 ID。
+[Codex 适配器](../../../apps/workbench/packages/daemon/src/adapters/codex.ts)
 
 ### C1 基线边界与复用盘点
 

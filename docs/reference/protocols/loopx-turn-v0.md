@@ -544,6 +544,14 @@ according to local Codex policy so a later adapter turn can resume it. A compact
 the transaction must show zero state writes and zero quota spend; select a
 compatible model or update Codex before retrying.
 
+Multiple distinct `thread.started` session IDs make a Codex CLI invocation
+ambiguous in both Agent and Todo scopes. LoopX rejects its result before
+persisting a session binding or settling the Turn. Repeated observations of
+the same ID are accepted.
+
+Agent 和 Todo 作用域的 Codex CLI 调用如果通过 `thread.started` 报告多个不同的原生
+会话 ID，LoopX 会在保存会话绑定或结算 Turn 前拒绝该结果。重复报告同一个 ID 可以正常处理。
+
 For a coding collaboration, the validator may run focused tests and inspect the
 expected git diff. For operations, it may read back the declared resource
 state. For data work, it may check a schema and bounded quality assertions. For
@@ -678,6 +686,28 @@ Boolean values mean checkpointed execution or no recorded attempt; `null` means
 unknown. A saved Host attempt precedes launch confirmation; a `prepared` writeback
 or spend is not a commit receipt. Inconsistent/foreign identity or phase lineage
 supplies only unknown effect facts. A scheduler phase does not imply host acknowledgement.
+
+`host_attempt_usage` reports the numbered Host attempts with observed token
+counts. The Codex CLI path requires an explicit model and one complete Turn with
+valid counters. Input includes cached input. A fresh session uses its completion
+event and the configured model label.
+For a resumed CLI session, LoopX resolves the indexed rollout from its selected
+native home and checks the newly appended records for exactly one completed
+native Turn and the original prompt. Its unique native requests must reconcile
+with the recorded Turn counters and the completion event's cumulative thread
+total. Attempts lacking this evidence remain `unobserved_attempts`. The journal
+stores compact counts with the existing attempt identity. A saved attempt can
+precede launch. Older journals may omit this section. The inspection records
+neither USD nor an extra Goal ledger entry. Replaying a saved result leaves the
+original observations intact.
+
+`host_attempt_usage` 按实际记录的 Host 尝试编号回读 token 用量。原生 Codex CLI
+在显式配置模型且返回一轮完整、计数有效的结束事件时可归因。
+输入 token 包含缓存命中部分。恢复会话时，从已绑定的原生索引定位文件，核对本次追加
+记录中唯一完成的宿主回合与实际输入，并以逐请求用量复核该回合计数和结束事件里的会话
+累计值。来源无法核验时计入 `unobserved_attempts`。日志沿用原有尝试标识来记录计数。预留尝试可能还未启动，
+旧日志可能没有此字段。检查回执只读，不估算美元费用、不追加 Goal 用量账本，
+回放保留原有观测。
 
 The inspector and journal writer share the original TS prepared-intent contract:
 one supported step, object shape, `prepared` status, exact settlement effect ref,

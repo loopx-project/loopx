@@ -37,6 +37,11 @@ from .runtime_observation import (
 )
 from .study_effort import aggregate_selected_effort as _effort_aggregate
 from .study_effort import aggregate_terminal_effort
+from .study_upload_validation import (
+    validate_case_insight_attachment,
+    validate_study_arm_role,
+    validate_upload_attachments,
+)
 
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
@@ -654,42 +659,6 @@ def _same_board_row(left: PayloadView, right: PayloadView) -> bool:
     ) == benchmark_experiment_board_row_key(right)
 
 
-def _validate_case_insight_attachment(
-    envelope: PayloadView, active_envelopes: Iterable[PayloadView]
-) -> None:
-    if envelope["record_kind"] != "case_insight_projection":
-        return
-    insight = _as_map(envelope["payload"])
-    board_rows = [
-        _as_map(candidate["payload"])
-        for candidate in active_envelopes
-        if candidate["record_kind"] == "experiment_board_row"
-        and experiment_run_key(_as_map(candidate["payload"]))
-        == experiment_run_key(insight)
-    ]
-    if len(board_rows) != 1:
-        raise ValueError(
-            "case-insight upload requires one active exact-run board record"
-        )
-    run = board_rows[0]
-    if not benchmark_run_status_is_terminal(run["status"]):
-        raise ValueError("case-insight upload requires a terminal run")
-    if run["status"] != insight["outcome_status"]:
-        raise ValueError("case insight outcome does not match its terminal run")
-    if _as_map(run.get("insight")).get("status") != "complete":
-        raise ValueError(
-            "case-insight upload requires complete post-run analysis status"
-        )
-
-
-def _validate_case_insight_attachments(
-    records: Iterable[PayloadView],
-) -> None:
-    active_envelopes = _active_envelopes(records)
-    for envelope in active_envelopes:
-        _validate_case_insight_attachment(envelope, active_envelopes)
-
-
 def _validate_supersession(
     envelope: PayloadView, records: Sequence[PayloadView]
 ) -> None:
@@ -763,7 +732,8 @@ def _validate_supersession(
             raise ValueError("changed board-row upload requires explicit supersession")
         if related and supersedes not in {item["record_id"] for item in related}:
             raise ValueError("board-row upload must supersede its current run record")
-    _validate_case_insight_attachments([*records, {"envelope": envelope}])
+    active_envelopes = _active_envelopes([*records, {"envelope": envelope}])
+    validate_upload_attachments(envelope, active_envelopes)
 
 
 def _receipt(
@@ -1052,8 +1022,10 @@ def build_benchmark_study_dashboard(
         if metric["role"] == "primary"
     )
     for row in board_rows:
-        if row["case_id"] not in declared_cases or row["arm_id"] not in arms_by_id:
+        arm_id = str(row["arm_id"])
+        if row["case_id"] not in declared_cases or arm_id not in arms_by_id:
             raise ValueError("board row is outside manifest coverage")
+        validate_study_arm_role(row, arms_by_id[arm_id])
         if row["primary_metric"] != primary_metric:
             raise ValueError("board row primary metric does not match manifest")
         row_metrics = _as_map(row["metrics"])
@@ -1086,7 +1058,7 @@ def build_benchmark_study_dashboard(
         insight = _as_map(insight_envelope["payload"])
         if insight["case_id"] not in declared_cases:
             raise ValueError("case insight is outside manifest coverage")
-        _validate_case_insight_attachment(insight_envelope, envelopes)
+        validate_case_insight_attachment(insight_envelope, envelopes)
     runtime_observations = [
         _as_map(envelope["payload"])
         for envelope in envelopes

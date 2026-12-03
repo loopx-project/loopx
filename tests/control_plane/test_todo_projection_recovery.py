@@ -1,6 +1,8 @@
 """Recover the display through the public CLI without repairing authority."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import hashlib
 import os
@@ -75,18 +77,42 @@ def _read(runtime):
     return read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a")
 
 
-def _cli(registry: Path, *options: str):
-    result = subprocess.run(
-        [sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--format", "json",
-         "todo", *options],
-        capture_output=True, text=True, timeout=60, check=False,
-    )
-    return result.returncode, json.loads(result.stdout) if result.stdout else result.stderr
+def _invoke_loopx_entrypoint(argv: list[str]) -> tuple[int, str, str]:
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buffer, stderr_buffer = io.StringIO(), io.StringIO()
+    with redirect_stdout(stdout_buffer), redirect_stderr(stderr_buffer):
+        try:
+            raw_code: object = entrypoint_main(argv)
+        except SystemExit as exc:
+            raw_code = exc.code
+    if raw_code is None:
+        returncode = 0
+    elif isinstance(raw_code, int):
+        returncode = raw_code
+    else:
+        if raw_code:
+            stderr_buffer.write(f"{raw_code}\n")
+        returncode = 1
+    return returncode, stdout_buffer.getvalue(), stderr_buffer.getvalue()
 
 
-def _run(registry: Path, revision: str, *options: str):
+def _cli(registry: Path, *options: str, via_subprocess: bool = False):
+    argv = ["--registry", str(registry), "--format", "json", "todo", *options]
+    if via_subprocess:
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *argv],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        returncode, stdout, stderr = result.returncode, result.stdout, result.stderr
+    else:
+        returncode, stdout, stderr = _invoke_loopx_entrypoint(argv)
+    return returncode, json.loads(stdout) if stdout else stderr
+
+
+def _run(registry: Path, revision: str, *options: str, via_subprocess: bool = False):
     return _cli(registry, "project-markdown", "--goal-id", "goal-a",
-                "--provider-revision", revision, *options)
+                "--provider-revision", revision, *options, via_subprocess=via_subprocess)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -101,7 +127,7 @@ def test_long_committed_todo_rebuilds_from_the_fresh_head_without_a_second_creat
         "add", "--goal-id", "goal-a", "--role", "agent", "--claimed-by", "agent-a",
         "--text", text, "--operation-id", "long-text-create",
     )
-    code, committed = _cli(registry, *create)
+    code, committed = _cli(registry, *create, via_subprocess=True)
     assert code == 0 and committed["status"] == "applied", committed.get("error")
     assert committed["projection_delivery"] == "delivered", committed
     before = _read(runtime)
@@ -116,7 +142,7 @@ def test_long_committed_todo_rebuilds_from_the_fresh_head_without_a_second_creat
     # A stale compatibility view must be repaired from the canonical head,
     # not by editing the accepted Todo or repeating its committed mutation.
     state.write_text("# Goal\n\nKeep this narrative.\n\n## Agent Todo\n\n- [ ] stale view\n")
-    code, delivered = _run(registry, before["provider_revision"], "--execute")
+    code, delivered = _run(registry, before["provider_revision"], "--execute", via_subprocess=True)
     assert code == 0 and delivered["status"] == "delivered", delivered
     rendered = state.read_text()
     assert displayed in rendered and "Keep this narrative." in rendered
@@ -130,7 +156,7 @@ def test_long_committed_todo_rebuilds_from_the_fresh_head_without_a_second_creat
     assert code == 0 and replay["status"] == "current", replay
     assert state.read_text() == rendered and _read(runtime) == before
 
-    code, listed = _cli(registry, "list", "--goal-id", "goal-a", "--todo-id", record["todo_id"])
+    code, listed = _cli(registry, "list", "--goal-id", "goal-a", "--todo-id", record["todo_id"], via_subprocess=True)
     # Exact cold reads preserve the current request; attention views remain bounded.
     summary_text = normalize_todo_text(text)
     assert code == 0 and listed["todo"]["text"] == text, listed
@@ -461,7 +487,7 @@ def test_objective_display_never_changes_canonical_authority(canonical_display, 
         objective=objective, updated_at="2026-09-15T00:00:00Z",
         goal_doc=None, execution_profile=None,
     ))
-    code, delivered = _run(registry, before["provider_revision"], "--execute")
+    code, delivered = _run(registry, before["provider_revision"], "--execute", via_subprocess=True)
     assert code == 0 and delivered["status"] == "delivered", delivered
     assert active_state_section_text(state.read_text(), "Objective") == " ".join(objective.split())
     assert _read(runtime) == before

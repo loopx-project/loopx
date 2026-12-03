@@ -67,6 +67,26 @@ def test_source_only_lookup_refuses_bad_source_without_a_legacy_fallback(
         request["turn_envelope"])["todo_id"] == lineage["todo_id"]
 
 
+def test_legacy_ordinary_dsh_lookup_preserves_the_selected_file(complete_host_request, tmp_path):
+    from loopx.hosts.capabilities import DEFAULT_NATIVE_SESSION_FILE
+    from loopx.hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
+
+    request, contract = complete_host_request
+    lineage = turn_host_lineage(request)
+    codex_sessions._store_codex_cli_session(
+        tmp_path, lineage=lineage, host="dsh", session_id="ordinary-session",
+        session_profile_digest="a" * 64, session_file=DSH_SDK_SESSION_FILE,
+    )
+    lookup = codex_sessions.codex_cli_session_binding
+    expected = {"schema_version": "loopx_turn_session_binding_v0", **lineage}
+    assert lookup(tmp_path, work_contract=contract, host="dsh", ordinary_dsh=True) == expected
+    assert lookup(tmp_path, work_contract=contract, host="dsh", session_file=DSH_SDK_SESSION_FILE) == expected
+    assert lookup(tmp_path, work_contract=contract, host="dsh") is None
+    with pytest.raises(ValueError, match="conflicts with the selected native session file"):
+        lookup(tmp_path, work_contract=contract, host="dsh", ordinary_dsh=True,
+               session_file=DEFAULT_NATIVE_SESSION_FILE)
+
+
 @pytest.mark.parametrize("adapter", [None, {}, False, "wrong-goal"])
 def test_explicit_adapter_still_has_to_match_the_complete_source(complete_host_request, tmp_path, adapter):
     request, contract = complete_host_request

@@ -54,6 +54,11 @@ function parseUnexpectedComparison(value: unknown) {
   try { parseBenchmarkStudyDashboard(value); return true; } catch { return false; }
 }
 
+const mismatchedRole = structuredClone(fixture);
+const mismatchedRun = mismatchedRole.runs[0]!;
+mismatchedRun.arm_role = mismatchedRun.arm_role === "baseline" ? "treatment" : "baseline";
+if (parseUnexpectedComparison(mismatchedRole)) throw new Error("run role conflicts with its declared arm");
+
 const resolved = resolveBenchmarkStudyDashboardUrl("/study.json", "http://127.0.0.1:5173/benchmarks/study");
 if (resolved !== "http://127.0.0.1:5173/study.json") throw new Error("local readback URL drifted");
 const packaged = resolveBenchmarkStudyDashboardUrl("/chat/benchmark-study.example.json", "http://127.0.0.1:5173/chat/benchmarks/study");

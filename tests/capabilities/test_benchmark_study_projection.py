@@ -1535,3 +1535,80 @@ def test_shipped_dashboard_example_agrees_across_views() -> None:
                 name = run["redacted_insight"]["failure_class"]
                 failure_classes[name] = failure_classes.get(name, 0) + 1
         assert arm["failure_class_counts"] == failure_classes
+
+
+@pytest.mark.parametrize("manifest_first", [True, False], ids=["manifest-first", "run-first"])
+def test_upload_rejects_conflicting_study_arm_role(tmp_path, manifest_first):
+    manifest = _envelope(_manifest(), record_kind="study_manifest", key="manifest")
+    wrong = _row(arm_id="loopx_plain", arm_role="baseline", feature=9, reward=1)
+    run = _envelope(wrong, record_kind="experiment_board_row", key="wrong-run")
+    first, conflict = (manifest, run) if manifest_first else (run, manifest)
+    store = tmp_path / "uploads.jsonl"
+    simulate_benchmark_upload(store, first, execute=True)
+    original = store.read_bytes()
+
+    for execute in (False, True):
+        with pytest.raises(ValueError, match="arm role does not match manifest"):
+            simulate_benchmark_upload(store, conflict, execute=execute)
+        assert store.read_bytes() == original
+
+    envelope_path = tmp_path / "conflict.json"
+    envelope_path.write_text(json.dumps(conflict), encoding="utf-8")
+    result = run_source_cli(
+        ["benchmark", "upload-local", "--envelope-json", str(envelope_path),
+         "--store", str(store), "--format", "json"],
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "arm role does not match manifest" in result.stderr
+    assert store.read_bytes() == original
+
+
+def test_dashboard_rejects_swapped_study_roles_and_reads_corrected_runs(tmp_path):
+    manifest = _manifest()
+    manifest["case_set"]["case_ids"] = ["case-1"]
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    store = tmp_path / "uploads.jsonl"
+
+    # Board records can be captured before the optional study manifest.
+    swapped = [
+        _row(arm_id="goal_plain", arm_role="treatment", feature=1, reward=0,
+             anchor="loopx_plain-case-1"),
+        _row(arm_id="loopx_plain", arm_role="baseline", feature=9, reward=1),
+    ]
+    for row in swapped:
+        envelope = _envelope(row, record_kind="experiment_board_row", key=row["run_id"])
+        simulate_benchmark_upload(store, envelope, execute=True)
+    original = store.read_bytes()
+    result = run_source_cli(
+        ["benchmark", "study-dashboard", "--manifest-json", str(manifest_path),
+         "--store", str(store), "--format", "json"],
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "arm role does not match manifest" in result.stderr
+    assert store.read_bytes() == original
+
+    corrected = [
+        _row(arm_id="goal_plain", arm_role="baseline", feature=1, reward=0),
+        _treatment_row(arm_id="loopx_plain", feature=9, reward=1, anchor="goal_plain-case-1"),
+    ]
+    for row, prior in zip(corrected, read_benchmark_local_upload_records(store), strict=True):
+        correction = _envelope(
+            row, record_kind="experiment_board_row", key=f'{row["run_id"]}-corrected',
+            supersedes=prior["envelope"]["record_id"],
+        )
+        simulate_benchmark_upload(store, correction, execute=True)
+    simulate_benchmark_upload(
+        store, _envelope(manifest, record_kind="study_manifest", key="manifest"), execute=True,
+    )
+
+    packet = _read_study_dashboard(manifest_path, store)
+    assert packet["status"] == "complete"
+    assert packet["campaign"]["matched_pair_countable_count"] == 1
+    assert list(packet["contrasts"]) == ["loopx_plain"]
+    transitions = packet["contrasts"]["loopx_plain"]["binary_metric_transitions"]["reward"]
+    assert transitions == {"0_to_1": 1, "1_to_0": 0, "same": 0}
+    assert len(packet["runs"]) == 2
+    assert all(row["effort"]["token_count"] == 40000 for row in packet["runs"])
