@@ -16,6 +16,14 @@ from .catalog_entry import (
 AGENT_TURN_SITUATION_SCHEMA_VERSION = "agent_turn_situation_v0"
 AGENT_TURN_RECALL_CONTEXT_SCHEMA_VERSION = "agent_turn_recall_context_v0"
 MAX_RECENT_OUTCOMES = 3
+MAX_FRESHNESS_ITEMS = 3
+_FRESHNESS_ITEM_FIELDS = (
+    "decision_kind",
+    "freshness_state",
+    "decision_at",
+    "age_days",
+    "newer_event_count_7d",
+)
 
 
 def _compact(value: object, *, limit: int) -> str | None:
@@ -86,6 +94,45 @@ def _selected_todo(quota_decision: Mapping[str, Any]) -> dict[str, Any]:
     return compact
 
 
+def _freshness_detail(quota_decision: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Carry the stale-decision detail into the agent's turn situation.
+
+    `conflict_state` collapses the whole freshness warning into one boolean, so
+    an agent that is blocked from recall cannot tell which decision went stale,
+    how old it is, or what to rebase. A human reading `loopx status` sees those
+    items; the agent driving the turn needs the same facts to act on the block.
+    Only the bounded, public-safe projection is forwarded.
+    """
+    warning = _mapping(quota_decision.get("decision_freshness_warning"))
+    if not warning:
+        return None
+    raw_items = warning.get("items")
+    items: list[dict[str, Any]] = []
+    if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)):
+        for raw_item in raw_items:
+            item = _mapping(raw_item)
+            if not item:
+                continue
+            compact: dict[str, Any] = {}
+            for field in _FRESHNESS_ITEM_FIELDS:
+                if item.get(field) is not None:
+                    compact[field] = item[field]
+            reason = _compact(item.get("reason"), limit=320)
+            if reason:
+                compact["reason"] = reason
+            if compact:
+                items.append(compact)
+            if len(items) >= MAX_FRESHNESS_ITEMS:
+                break
+    detail: dict[str, Any] = {
+        "rebase_required_count": warning.get("rebase_required_count"),
+        "window_days": warning.get("window_days"),
+        "message": _compact(warning.get("message"), limit=320),
+        "items": items,
+    }
+    return detail
+
+
 def build_agent_turn_situation(
     quota_decision: Mapping[str, Any],
     *,
@@ -129,6 +176,9 @@ def build_agent_turn_situation(
         "status_health_ok": status_health_ok,
         "user_prompt_included": False,
     }
+    freshness_detail = _freshness_detail(quota_decision)
+    if freshness_detail is not None:
+        situation["freshness_detail"] = freshness_detail
     if user_ref:
         situation["user_ref"] = str(user_ref).strip()
     if session_ref:

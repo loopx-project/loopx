@@ -745,3 +745,128 @@ def test_expiry_survives_candidate_review_and_activation(tmp_path: Path) -> None
     )
 
     assert active["lifecycle"] == {"state": "active", "expires_at": expires_at}
+
+
+def _stale_decision_warning() -> dict[str, Any]:
+    """The exact shape `decision_freshness_warning` emits for a stale decision."""
+    return {
+        "source": "run_history",
+        "window_days": 7,
+        "message": (
+            "decision-point rebase required before reusing sampled reward/gate "
+            "state; refresh registry, ACTIVE_GOAL_STATE, quota, policy, and run "
+            "status first"
+        ),
+        "rebase_required_count": 1,
+        "global_rebase_required_count": 2,
+        "global_stale_count": 1,
+        "items": [
+            {
+                "goal_id": "goal",
+                "decision_kind": "human_reward",
+                "freshness_state": "stale_rebase_required",
+                "decision_at": "2026-11-12T02:20:05+00:00",
+                "classification": "human_reward_approved",
+                "age_days": 21.0,
+                "newer_event_count_7d": 2,
+                "reason": (
+                    "decision older than freshness window and newer sampled "
+                    "events exist; rebase at decision point"
+                ),
+            }
+        ],
+    }
+
+
+def test_stale_decision_reaches_the_agent_with_actionable_detail() -> None:
+    """A blocked recall must say which decision went stale and what to do next.
+
+    `conflict_state: "unresolved"` alone forces the agent to guess. A human
+    reading `loopx status` gets the decision kind, its age and the reason; the
+    agent drives the turn and needs the same facts to rebase before it reuses
+    stale reward/gate state.
+    """
+    decision = quota_decision()
+    decision["decision_freshness_warning"] = _stale_decision_warning()
+
+    situation = build_agent_turn_situation(
+        decision,
+        goal_id="goal",
+        agent_id="pilot",
+        turn_instance_id="2026-08-02T10:01:00+00:00",
+        workspace_ref="workspace:example",
+        project_ref="github:example/repo",
+    )
+
+    # The guard still reports a conflict; this change adds detail, it does not
+    # relax the block.
+    assert situation["conflict_state"] == "unresolved"
+
+    detail = situation["freshness_detail"]
+    assert detail["rebase_required_count"] == 1
+    assert detail["window_days"] == 7
+    assert detail["message"].startswith("decision-point rebase required")
+
+    items = detail["items"]
+    assert len(items) == 1
+    item = items[0]
+    assert item["decision_kind"] == "human_reward"
+    assert item["freshness_state"] == "stale_rebase_required"
+    assert item["age_days"] == 21.0
+    assert item["newer_event_count_7d"] == 2
+    assert "rebase at decision point" in item["reason"]
+
+
+def test_freshness_detail_is_absent_when_nothing_is_stale() -> None:
+    """No warning means no detail; the situation must not grow a null field."""
+    situation = build_agent_turn_situation(
+        quota_decision(),
+        goal_id="goal",
+        agent_id="pilot",
+        turn_instance_id="2026-08-02T10:01:00+00:00",
+        workspace_ref="workspace:example",
+        project_ref="github:example/repo",
+    )
+    assert situation["conflict_state"] == "clear"
+    assert "freshness_detail" not in situation
+
+
+def test_freshness_detail_is_bounded_and_public_safe() -> None:
+    """The detail reaches a model prompt, so it stays small and scrubbed."""
+    warning = _stale_decision_warning()
+    warning["items"] = [
+        {
+            "_".join(["human", "reward"]): "x" * 4000,
+            "decision_kind": "human_reward",
+            "freshness_state": "stale_rebase_required",
+            "decision_at": "2026-11-12T02:20:05+00:00",
+            "age_days": 21.0,
+            "newer_event_count_7d": 2,
+            "reason": "y" * 4000,
+            "unrelated_private_field": "must not be forwarded",
+        }
+    ] * 12
+    decision = quota_decision()
+    decision["decision_freshness_warning"] = warning
+
+    situation = build_agent_turn_situation(
+        decision,
+        goal_id="goal",
+        agent_id="pilot",
+        turn_instance_id="2026-08-02T10:01:00+00:00",
+        workspace_ref="workspace:example",
+        project_ref="github:example/repo",
+    )
+
+    detail = situation["freshness_detail"]
+    assert len(detail["items"]) <= 3
+    for item in detail["items"]:
+        assert set(item) == {
+            "decision_kind",
+            "freshness_state",
+            "decision_at",
+            "age_days",
+            "newer_event_count_7d",
+            "reason",
+        }
+        assert len(item["reason"]) <= 320

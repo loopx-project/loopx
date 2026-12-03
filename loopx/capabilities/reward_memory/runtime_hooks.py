@@ -214,9 +214,17 @@ def run_reward_memory_automatic_recall_hook(
     status = str(application["status"])
     if last_session.public_packet.get("status") == "provider_unavailable":
         status = "provider_unavailable"
+    # A blocked recall must name the cause, not just the status: the caller
+    # passes the freshness warning in, so echo back why the guard fired.
+    guard_reasons = [
+        str(reason)
+        for reason in (last_session.public_packet.get("reason_codes") or [])
+        if isinstance(reason, str)
+    ]
     return base | {
         "status": status,
         "output": application["output"],
+        "guard_reason_codes": guard_reasons,
         "application": {
             key: value for key, value in application.items() if key != "output"
         },
