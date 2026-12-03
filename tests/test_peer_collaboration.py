@@ -1278,6 +1278,46 @@ def test_provisioned_mailbox_directory_cannot_be_replaced(scenario):
     assert [item["request_id"] for item in cli(root, registry, "reviewer", "read")["items"]] == [rid]
 
 
+@pytest.mark.parametrize("reader", ["turn_start", "storage"])
+def test_read_only_peer_mailbox_recovers_an_interrupted_writer(scenario, reader):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration import peer_mailbox
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "interrupted-writer", brief)["request_id"]
+    owner = _root(root)
+    database = owner / peer_mailbox.DATABASE
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript("""
+            CREATE TABLE crash_pages (body BLOB);
+            WITH RECURSIVE pages(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM pages WHERE i < 120)
+              INSERT INTO crash_pages SELECT zeroblob(12000) FROM pages;
+        """)
+    writer = subprocess.run([sys.executable, "-I", "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.executescript("PRAGMA cache_size=6; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;")
+db.execute("UPDATE requests SET body='{}'")
+db.execute("UPDATE crash_pages SET body=randomblob(12000)")
+os._exit(17)
+""", str(database)], capture_output=True, text=True, timeout=15)
+    assert writer.returncode == 17, writer.stderr
+
+    entry = next((owner / "entries").glob(f"*/{rid}.json"))
+    journal = database.with_name(database.name + "-journal")
+    assert journal.is_file()
+    if reader == "turn_start":
+        hook = turn_start_hook(root, registry, "delivery", "reviewer")
+        assert hook.producer()["agent_read_required"]
+        assert hook.context_reader()["unfinished_delegations"]["incoming_count"] == 1
+        assert not journal.exists()
+    restored = peer_mailbox.receiver_entry(entry)
+    assert restored and restored["request_id"] == rid and restored["brief"] == brief
+    assert not journal.exists()
+
+
 def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario):
     from loopx.control_plane.collaboration.inbox import acknowledge
     from loopx.control_plane.collaboration.peers import return_result

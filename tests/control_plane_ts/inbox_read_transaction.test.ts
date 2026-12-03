@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
+import {spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
 import test from "node:test";
-import {mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync} from "node:fs";
+import {existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {DatabaseSync} from "node:sqlite";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {readCollaborationInbox} from "../../loopx/control_plane/collaboration/inbox_read.ts";
-import {updatePeerReceiver, withPeerMailbox} from "../../loopx/control_plane/collaboration/inbox_sqlite_reader.ts";
+import {peerMessage, updatePeerReceiver, withPeerMailbox} from "../../loopx/control_plane/collaboration/inbox_sqlite_reader.ts";
 
 const ref = {goal_id: "research", goal_instance_id: "ginst_" + "a".repeat(32)};
 // Addresses captured from the shipped Python storage codec, including its spaces.
@@ -106,6 +107,44 @@ test("a provisioned Inbox fails when its whole SQLite directory is missing", asy
     });
   }
   assert.deepEqual(readdirSync(f.base).sort(), ["entries", "peer-mailbox-v1.initialized"]);
+});
+
+test("a read-only Inbox restores the committed view after a writer exits with a hot journal", async t => {
+  const f = fixture(t), original = f.publish(1);
+  const mailbox = join(f.base, "peer-mailbox-v1");
+  mkdirSync(mailbox);
+  const filename = join(mailbox, "messages.sqlite3");
+  const seed = new DatabaseSync(filename);
+  try {
+    seed.exec(`CREATE TABLE requests (request_id TEXT, receiver_scope TEXT, body TEXT,
+                                   receiver_override TEXT, delivered_at TEXT);
+      CREATE TABLE crash_pages (body BLOB);
+      WITH RECURSIVE pages(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM pages WHERE i < 120)
+        INSERT INTO crash_pages SELECT zeroblob(12000) FROM pages;`);
+    seed.prepare("INSERT INTO requests VALUES (?, ?, ?, NULL, NULL)").run(
+      original.request_id, targets.exact, JSON.stringify(original));
+  } finally { seed.close(); }
+
+  const writer = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+    import {DatabaseSync} from "node:sqlite";
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec("PRAGMA cache_size=6; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;");
+    db.exec("UPDATE requests SET body='{}'; UPDATE crash_pages SET body=randomblob(12000);");
+    process.exit(17);
+  `, filename], {encoding: "utf8", timeout: 15_000});
+  assert.equal(writer.status, 17, writer.stderr);
+  const ordinaryReader = new DatabaseSync(filename, {readOnly: true});
+  try {
+    assert.throws(() => ordinaryReader.prepare("PRAGMA user_version").get(), {errcode: 776});
+  } finally { ordinaryReader.close(); }
+
+  const entry = join(f.folder, original.request_id + ".json");
+  const restored = await withPeerMailbox(f.base, false, async () => {
+    assert.throws(() => updatePeerReceiver(entry, {}), /readonly/);
+    return peerMessage(entry);
+  });
+  assert.deepEqual(restored, original);
+  assert.equal(existsSync(filename + "-journal"), false);
 });
 
 test("an inaccessible SQLite journal reports storage recovery for the existing mailbox", async t => {

@@ -101,6 +101,15 @@ def _read(root: Path, query: str, args: tuple):
     if path is None:
         return []
     with _connection(path) as db:
+        try:
+            return db.execute(query, args).fetchall()
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_READONLY_ROLLBACK:
+                raise
+            # Only SQLite's rollback uses the writable connection. Keep the
+            # original query read-only and repeat it once after recovery.
+            with _connection(path, write=True) as recovery:
+                recovery.execute("PRAGMA user_version").fetchone()
         return db.execute(query, args).fetchall()
 
 

@@ -59,6 +59,7 @@ An adopted request keeps its original receiver and linked Todo after the Todo ch
 | The provider explicitly rejects the original call before any external write | Permit a new send attempt for the same delivery and original route after rechecking scope and authority. Confirm a single delivered result. |
 | The SQLite database file disappears while its mailbox directory remains | Inbox reports that it cannot open the database and creates no replacement. Restore the database and resume the same request and result identities. |
 | The whole mailbox directory disappears after SQLite publication | The runtime retains a sibling initialization marker. Inbox, publication and cold conversion require recovery of the existing mailbox before proceeding. After restoration, retry using the same identities. |
+| A writer exits after spilling uncommitted changes to the database | The next read lets SQLite roll back the interrupted transaction on the existing database. The Inbox reads the previous committed state and retains the original identities. |
 | Contend for a write lock, fill the disk, damage a receipt or revoke the original route | Bound the wait or return an explicit failure. No false success, silently empty inbox or retargeting. Use the same key to recover the local transaction or verify an in-flight attempt after storage recovers. |
 
 Inbox opens the existing SQLite database even when recording a read receipt. Peer publication initializes a new mailbox. Restore the original database before retrying an unreadable mailbox.
