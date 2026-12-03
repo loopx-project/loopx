@@ -177,7 +177,7 @@ def test_acp_adapter_oar_backed_streaming_and_close(tmp_path: Path) -> None:
         client.close_transport()
 
 
-def test_dsh_turn_host_adapter_runs_real_oar_session_end_to_end(tmp_path: Path) -> None:
+def test_dsh_turn_host_adapter_runs_real_oar_session_end_to_end(tmp_path: Path, monkeypatch) -> None:
     client = _scripted_client(tmp_path)
     answer = json.dumps(
         {
@@ -211,6 +211,16 @@ def test_dsh_turn_host_adapter_runs_real_oar_session_end_to_end(tmp_path: Path) 
             return built
 
         turn_host_adapter.build_oar_dsh_session_params = _scripted_params  # type: ignore[assignment]
+        opened_ids = []
+        open_session = client.open_session
+
+        def record_open(params):
+            opened = open_session(params)
+            opened_ids.append(opened["native_session_id"])
+            return opened
+
+        monkeypatch.setattr(client, "open_session", record_open)
+        stored_ids = []
         outcome = turn_host_adapter.run_dsh_turn(
             prompt="Analyze state and emit JSON.",
             session_id="dsh-e2e-session",
@@ -224,7 +234,10 @@ def test_dsh_turn_host_adapter_runs_real_oar_session_end_to_end(tmp_path: Path) 
             runtime_bin=None,
             request_timeout_seconds=30.0,
             oar_client=client,
+            store_created_session=stored_ids.append,
         )
+        assert stored_ids == opened_ids
+        assert stored_ids[0] != "dsh-e2e-session"
         assert outcome["final_response"] == answer
         assert outcome["finish_reason"] == "stop"
         assert turn_host_adapter.terminal_error_reason(outcome) is None
@@ -262,3 +275,25 @@ def test_doctor_oar_runtime_readiness_and_markdown_rendering() -> None:
     )
     assert "- oar_runtime: `ready=True`" in markdown
     assert f"version=`{readiness['oar_version']}`" in markdown
+
+
+@pytest.mark.parametrize(
+    ("returned_id", "resume", "reason"),
+    [(None, False, "dsh_session_identity_missing"), ("different", True, "dsh_session_restore_failed")],
+)
+def test_bound_dsh_turn_rejects_unusable_open_before_prompt(tmp_path, returned_id, resume, reason):
+    from unittest.mock import Mock
+
+    client = Mock(spec=OarSessionClient)
+    client.open_session.return_value = {"session_key": "opened", "native_session_id": returned_id}
+    stored = []
+    with pytest.raises(host_failure.BuiltInHostError, match=reason):
+        turn_host_adapter.run_dsh_turn(
+            prompt="Continue", session_id="selected", workspace=tmp_path, session_root=tmp_path,
+            provider="deepseek-official", model="fixture-model", reasoning_effort="high",
+            max_tokens=2048, cordis=None, runtime_bin=None, request_timeout_seconds=5,
+            resume_existing=resume, store_created_session=stored.append, oar_client=client,
+        )
+    client.prompt.assert_not_called()
+    client.close_session.assert_called_once_with("opened")
+    assert stored == []

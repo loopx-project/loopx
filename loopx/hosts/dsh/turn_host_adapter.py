@@ -242,7 +242,7 @@ def run_dsh_turn(
     request_timeout_seconds: float | None,
     env: Mapping[str, str] | None = None,
     resume_existing: bool = False,
-    store_created_session: Callable[[], None] | None = None,
+    store_created_session: Callable[[str], None] | None = None,
     before_prompt: Callable[[], None] | None = None,
     oar_client: OarSessionClient | None = None,
 ) -> dict[str, Any]:
@@ -274,8 +274,12 @@ def run_dsh_turn(
             ) from exc
         raise
     session_key = str(opened["session_key"])
-    native_session_id = str(opened.get("native_session_id") or session_id)
+    native_session_id = opened.get("native_session_id")
     try:
+        if not isinstance(native_session_id, str) or not native_session_id.strip():
+            if resume_existing or store_created_session is not None:
+                raise BuiltInHostError("dsh_session_identity_missing", failure_kind="contract_rejected")
+            native_session_id = session_id
         if resume_existing and native_session_id != session_id:
             raise BuiltInHostError("dsh_session_restore_failed", failure_kind="contract_rejected")
         if before_prompt is not None:
@@ -296,7 +300,7 @@ def run_dsh_turn(
         _oar_prompt_result_to_outcome(prompt_result, session_id=native_session_id)
     )
     if store_created_session is not None and terminal_error_reason(outcome) is None:
-        store_created_session()
+        store_created_session(native_session_id)
     return outcome
 
 
@@ -371,8 +375,8 @@ class DshHostConfig:
 
 @dataclass(frozen=True)
 class DshSession:
-    resume_existing: bool = False
-    store_created: Callable[[], None] | None = None
+    resume_session_id: str | None = None
+    store_created: Callable[[str], None] | None = None
 
 
 DshSessionPreparer = Callable[
@@ -462,7 +466,9 @@ def _execute_turn_host_request(
             if prepare_session is not None:
                 session = prepare_session(request, work_identity, runner_arguments)
                 if session is not None:
-                    runner_arguments["resume_existing"] = session.resume_existing
+                    if session.resume_session_id is not None:
+                        runner_arguments["session_id"] = session.resume_session_id
+                        runner_arguments["resume_existing"] = True
                     runner_arguments["store_created_session"] = session.store_created
             if before_prompt is not None:
                 runner_arguments["before_prompt"] = before_prompt

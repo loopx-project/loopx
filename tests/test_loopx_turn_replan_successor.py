@@ -2898,7 +2898,7 @@ def test_builtin_dsh_todoless_autonomous_replan_session_selection_and_restrictio
     agent_req = {"work_contract": {}, "session": {"action": "start_new", "context_policy": {"mode": "resume", "binding_scope": "agent"}}}
     created = turn_dsh_host._prepare_dsh_session(runtime, None, agent_req, dsh_identity, dsh_profile)
     assert created is not None and created.store_created is not None
-    created.store_created()
+    created.store_created("native-assigned-session")
     agent_req["session"]["action"] = "resume"
     restored = turn_dsh_host._prepare_dsh_session(runtime, None, agent_req, dsh_identity, dsh_profile)
-    assert restored is not None and restored.resume_existing is True
+    assert restored is not None and restored.resume_session_id == "native-assigned-session"
