@@ -62,9 +62,14 @@ def _non_negative_integer(value: Any, label: str, *, optional: bool) -> int | No
 
 
 def route_terminal_call(command: str, call: Mapping[str, Any]) -> dict[str, Any]:
+    from ..runtime.runtime_projection_route import resolve_goal_command_source
+
     registry_path = Path(call["registry_path"])
     goal_id = str(call["goal_id"])
-    runtime_root = effective_runtime_root(registry_path, call.get("runtime_root_arg"))
+    registry_path, runtime_root_arg = resolve_goal_command_source(
+        registry_path, call.get("runtime_root_arg"), goal_id,
+    )
+    runtime_root = effective_runtime_root(registry_path, runtime_root_arg)
     if command == "archive":
         role = str(call["role"])
         max_active_done = _non_negative_integer(
