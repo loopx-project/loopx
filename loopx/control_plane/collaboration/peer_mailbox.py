@@ -223,9 +223,9 @@ def read_message(path: Path) -> dict | None:
             return receiver_decision(path)
         return None
     lane = path.parent.parent.name
-    if lane == "entries" and re.fullmatch(r"[0-9a-f]{64}", path.stem):
+    if lane == "entries" and BARE_SHA256_PATTERN.fullmatch(path.stem):
         return receiver_entry(path)
-    if lane == "peer-operations" and re.fullmatch(r"[0-9a-f]{64}", path.stem):
+    if lane == "peer-operations" and BARE_SHA256_PATTERN.fullmatch(path.stem):
         return operation(path)
     if lane == "replies":
         if re.fullmatch(r"conclusion(?:-[0-9]{8})?", path.stem):
@@ -245,7 +245,10 @@ def addresses(root: Path, request_id: str | None):
     query = "SELECT receiver_scope, request_id FROM requests"
     rows = _read(root, query + " WHERE request_id=?", (request_id,)) if request_id else _read(root, query, ())
     for receiver, rid in rows:
-        if not all(isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) for key in (receiver, rid)):
+        if not all(
+            isinstance(key, str) and BARE_SHA256_PATTERN.fullmatch(key)
+            for key in (receiver, rid)
+        ):
             raise ValueError("invalid peer mailbox address")
         yield receiver, rid
 

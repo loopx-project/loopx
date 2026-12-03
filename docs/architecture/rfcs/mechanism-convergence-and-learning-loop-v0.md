@@ -258,6 +258,24 @@ Qualify real cross-owner behavior while retaining individual specifications. Fir
 | Off, failure, older Hosts and recovery | Preserve lawful work and obligations without new mandatory fields/evaluation calls. Replay neither rewrites old forecasts nor double-writes/spends; old context-applied retains unknown method adoption. |
 | Utility and procedural publication | Report forecast calibration, experience adoption and matched-budget policy benefit separately. Success is not automatically helpful; Skill qualification/publication/installation/activation each has readback. |
 
+The installed Core and Research 2.4.1 composition passed the shared regression
+on File and SQLite. After removal, the saved Turn command and a newly captured
+command paged the same Goal's confirmed and refuted evidence. A stale cursor
+required a restart at the first page, and a companion-only write was refused.
+Matching reinstallation restored the summary and recording commands. The
+original capture, registry and result log remained byte-identical, with zero
+quota debit. This qualifies the local installation and readback boundary.
+[Installed regression](../../../tests/test_core_research_distribution.py#L628)
+
+A local C1 composition also ran the native Codex CLI with fixed loopback
+responses on File and SQLite. The first Turn settled with both wheels
+installed. After Research removal, a newly admitted Turn reused the same
+Controller and Worker sessions and settled independently. Both saved execution
+captures paged the same four findings, and the old cursor refused the new
+revision. Matching reinstallation restored the summary and recording template.
+Readback and reinstallation added zero model requests or debits and preserved
+both captures, the Goal registry and the Explore result log byte for byte.
+
 For an original managed App Session opened through a local global registry, the
 native command transport resolves the registered Goal to its source registry and
 runtime. Todo selection, lease preparation, declared validation and settlement

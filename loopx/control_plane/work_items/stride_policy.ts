@@ -467,7 +467,13 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
             "Changing action or resolving the question requires that evidence. ") +
         "Set resolution only when answered. Reuse shared facts and citations.",
     }} : {}),
-    ...(basis?.yardstick_enabled === true ? {meta_goal_measurement: "For a measured question, optionally declare meta_goal.measurement_basis with the authoritative Yardstick profile, an optional shared acceptance_ref and optional verification {evaluation_ref, threshold}. For a pass condition, use the independent evaluator and original inclusive bound. Link the Yardstick target and settled verification to the question_ref or shared acceptance_ref."} : {}),
+    ...(basis?.availability === "available" && basis.graph_enabled === true ? {
+      meta_goal_measurement: "Optional measured Todo question: meta_goal.measurement_basis.authoritative " +
+        "{metric, unit, higher_is_better, input_revision, comparison_scope, evaluation_ref}. " +
+        "For a pass, add verification {evaluation_ref, threshold} with the independent evaluator and inclusive bound. " +
+        "In settled Explore work, cite the exact candidate result and either question_ref or shared acceptance_ref." +
+        (basis.yardstick_enabled === true ? " Use the same reference for Yardstick target.acceptance_ref." : ""),
+    } : {}),
     previous_decision_ref: previous,
     ...(follow ? {decision_followthrough: follow} : {}),
     previous_review_options: {adoption: decisionSchema.adoption_options, information_gain: decisionSchema.information_options, goal_gain: decisionSchema.gain_options},

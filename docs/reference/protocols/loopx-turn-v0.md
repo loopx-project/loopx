@@ -544,6 +544,14 @@ according to local Codex policy so a later adapter turn can resume it. A compact
 the transaction must show zero state writes and zero quota spend; select a
 compatible model or update Codex before retrying.
 
+Multiple distinct `thread.started` session IDs make a Codex CLI invocation
+ambiguous in both Agent and Todo scopes. LoopX rejects its result before
+persisting a session binding or settling the Turn. Repeated observations of
+the same ID are accepted.
+
+Agent 和 Todo 作用域的 Codex CLI 调用如果通过 `thread.started` 报告多个不同的原生
+会话 ID，LoopX 会在保存会话绑定或结算 Turn 前拒绝该结果。重复报告同一个 ID 可以正常处理。
+
 For a coding collaboration, the validator may run focused tests and inspect the
 expected git diff. For operations, it may read back the declared resource
 state. For data work, it may check a schema and bounded quality assertions. For
