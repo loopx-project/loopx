@@ -37,6 +37,17 @@ def codex_usage_counts(value: object) -> dict[str, int] | None:
     return counts if counts.get("cache_tokens", 0) <= counts["input_tokens"] else None
 
 
+def codex_app_thread_usage(params: object) -> dict[str, int] | None:
+    """Use the app-server's thread total to check the native requests."""
+    usage = params.get("tokenUsage") if isinstance(params, Mapping) else None
+    total = usage.get("total") if isinstance(usage, Mapping) else None
+    if not isinstance(total, Mapping):
+        return None
+    return codex_usage_counts({"input_tokens": total.get("inputTokens"),
+                               "cached_input_tokens": total.get("cachedInputTokens"),
+                               "output_tokens": total.get("outputTokens")})
+
+
 def _file_anchor(stream: BinaryIO, opening_bytes: int) -> tuple[str, str]:
     stream.seek(0)
     header = stream.readline(min(opening_bytes, MAX_REQUEST_BYTES) + 1)
@@ -102,9 +113,11 @@ class CodexResumeUsageCapture:
     prefix_digest: str
 
     @classmethod
-    def before_launch(cls, project: Path, session_id: str) -> CodexResumeUsageCapture | None:
+    def before_launch(
+        cls, project: Path, session_id: str, *, home: Path | None = None,
+    ) -> CodexResumeUsageCapture | None:
         try:
-            home = _native_home(project)
+            home = _native_home(project) if home is None else home.resolve()
             path = indexed_active_codex_rollout(home, session_id)
             if path is None:
                 return None
@@ -135,20 +148,25 @@ class CodexResumeUsageCapture:
 
     def read_attempt(
         self, prompt: str, terminal: Mapping[str, int], *, model: str | None = None,
+        expected_turn_id: str | None = None,
     ) -> dict[str, Any] | None:
         try:
-            return _attempt_usage(self._read_append(), self.session_id, prompt, terminal, model=model)
+            return _attempt_usage(self._read_append(), self.session_id, prompt, terminal,
+                                  model=model, expected_turn_id=expected_turn_id)
         except (OSError, ValueError, RuntimeError):
             return None
 
 
 def _attempt_usage(
     raw: bytes, session: str, prompt: str, terminal: Mapping[str, int], *, model: str | None = None,
+    expected_turn_id: str | None = None,
 ) -> dict[str, Any] | None:
     turn = _one_completed_turn(raw, prompt, model)
     if turn is None or "cache_tokens" not in terminal:
         return None
     turn_id, root_id, observed_model, requests = turn
+    if expected_turn_id is not None and turn_id != expected_turn_id:
+        return None
     counters = _reconcile_requests(
         requests, session=session, turn_id=turn_id, root_id=root_id,
         terminal={key: terminal[key] for key in _COUNTER_FIELDS},

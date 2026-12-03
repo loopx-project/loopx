@@ -603,7 +603,7 @@ def test_report_quota_failure_continues_once_after_native_no_effects_and_availab
     install_model(steward, tmp_path, sid)
     calls = []
 
-    def exhausted(adapter, _prompt, event_sink):
+    def exhausted(adapter, _prompt, event_sink, **_usage):
         calls.append(adapter.upstream_thread_id)
         event_sink("turn.started", {"upstream_turn_id": "quota-refused-native-turn"})
         raise CodexChatAgentError("The provider allowance was exhausted.")
@@ -729,7 +729,7 @@ def test_report_quota_context_history_does_not_admit_foreign_or_effectful_failur
     store, runtime, _, _, binding, capture, _ = steward
     calls = []
 
-    def exhausted(adapter, _prompt, event_sink):
+    def exhausted(adapter, _prompt, event_sink, **_usage):
         calls.append(adapter.upstream_thread_id)
         event_sink("turn.started", {"upstream_turn_id": "quota-refused-native-turn"})
         raise CodexChatAgentError("The provider allowance was exhausted.")
@@ -786,7 +786,7 @@ def test_report_quota_observation_keeps_publication_available_and_rechecks_origi
     store, runtime, _, transport, binding, capture, _ = steward
     install_model(steward, tmp_path, sid)
 
-    def exhausted(_adapter, _prompt, event_sink):
+    def exhausted(_adapter, _prompt, event_sink, **_usage):
         event_sink("turn.started", {"upstream_turn_id": "quota-refused-native-turn"})
         raise CodexChatAgentError("The provider allowance was exhausted.")
 
