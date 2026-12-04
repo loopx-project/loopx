@@ -339,10 +339,11 @@ def _publish_peer_request(
             peer_mailbox.publish(operation_path, plan["operation"], path.parent.name, expected_entry)
         if not path.exists():
             _write_file(path, expected_entry)
+            # The SQLite receiver row was verified before commit.
+            if _read_file(path) != expected_entry:
+                raise ValueError("peer request readback failed")
         elif plan["replayed"] and not legacy_operation:
             _project_peer_entry(path, expected_entry)
-        if _read(path) != expected_entry:
-            raise ValueError("peer request readback failed")
     return {
         "ok": True,
         "request_id": request_id,
