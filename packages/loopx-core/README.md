@@ -187,6 +187,11 @@ installation by switching back to its environment; preserve task state and
 reconcile the original attempt before changing an execution owner. There is no
 new default, migration, automatic upgrade, PyPI publication or platform release.
 
+Use `loopx update check` and `loopx update plan` to read the active Python
+installation owner. To try a newer split release, install its matching package
+set in a separate environment and run `loopx doctor --installation-only --deep`
+from that environment before switching the executable.
+
 This is the first independently installable core-artifact slice of R1/M3 in the
 [small-kernel RFC](../../docs/architecture/rfcs/monorepo-distribution-split-v0.md).
 It still retains other built-in capability implementations, policy helpers and several

@@ -25,7 +25,10 @@ from .codex import (
     DEFAULT_REPLAN_AFTER_TURNS,
     Execution,
     aggregate_control_telemetry,
+    LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
     normalize_claim_ttl_seconds,
+    read_wake_receipts,
+    wake_directories,
 )
 from .layout import _ROOT, _SRC, _CONTROL, _CODEX_HOME, _REGISTRY, _LOOPX_RUNTIME
 from .scheduler import phase_work_reserve
@@ -91,6 +94,7 @@ class BenchmarkCodex(CodexOffline):
         official_stop_hook=False,
         official_stop_hook_mode=None,
         claim_ttl_seconds=None,
+        semantic_unit_fold_json=None,
         **kwargs,
     ):
         if "research_loop" in kwargs:
@@ -119,6 +123,7 @@ class BenchmarkCodex(CodexOffline):
             complete_turn=complete_turn,
             official_stop_hook=official_stop_hook,
             official_stop_hook_mode=official_stop_hook_mode,
+            semantic_unit_fold_json=semantic_unit_fold_json,
         )
         if type(provider_request_admission) is not bool:
             raise ValueError("provider_request_admission must be a boolean opt-in")
@@ -347,9 +352,23 @@ class BenchmarkCodex(CodexOffline):
             timeout_sec=180,
         )
         actual_commit = await self._stage_source(environment, loopx_src)
-        await stage_portable_python(environment, _PYTHON)
+        self._tiktoken_cache_dir = await stage_portable_python(
+            environment, _PYTHON, include_tiktoken_cache=self.execution.uses_loopx
+        )
         if self.execution.uses_loopx:
             await environment.upload_dir(node_root, _NODE)
+        owner = shlex.quote(str(environment.default_user or "root"))
+        owned_dirs = " ".join(
+            path
+            for path in (
+                _SRC,
+                _LOOPX_RUNTIME,
+                _CONTROL,
+                _PROFILE,
+                None if self.defer_codex_home else _CODEX_HOME,
+            )
+            if path
+        )
         await self.exec_as_root(
             environment,
             command=(
@@ -359,7 +378,9 @@ class BenchmarkCodex(CodexOffline):
                 f"-name '*.dist-info' \\) -exec rm -rf {{}} +; "
                 # The formal source installer builds generated frontend assets
                 # as the environment user; the archive is extracted by root.
-                f"chown -R {shlex.quote(str(environment.default_user or 'root'))} {_SRC}; "
+                # Runtime, control, profile, and Codex home dirs must also stay
+                # owned by the environment user so atomic 0o700 writes succeed.
+                f"chown -R {owner} {owned_dirs}; "
                 f"chmod -R a+rX {_SRC} {_PYTHON} {_NODE}; "
                 f"chmod -R a+rwX {_PROFILE} {_CONTROL} {'' if self.defer_codex_home else _CODEX_HOME} {_WAKE_LOG_DIR}"
             ),
@@ -683,6 +704,8 @@ class BenchmarkCodex(CodexOffline):
         env = self._profile_env()
         if not self.execution.uses_loopx:
             env["PATH"] = self._task_path
+        if self.execution.semantic_unit_fold_json is None:
+            env.pop(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV, None)
         env.update(
             {
                 "PYTHONPATH": _SRC,
@@ -721,6 +744,8 @@ class BenchmarkCodex(CodexOffline):
                    if self.execution.timeout_seconds is not None else {}),
                 **({"LOOPX_BENCHMARK_CLAIM_TTL_SECONDS": str(self.claim_ttl_seconds)}
                    if self.claim_ttl_seconds is not None else {}),
+                **({LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV: self.execution.semantic_unit_fold_json}
+                   if self.execution.semantic_unit_fold_json is not None else {}),
                 "CODEX_BIN": "/usr/local/bin/codex",
                 "MODEL_NAME": (self.model_name or "").split("/", 1)[-1],
                 "REASONING_EFFORT": str(
@@ -732,6 +757,11 @@ class BenchmarkCodex(CodexOffline):
                 "LOOPX_WEB_SEARCH": self._web_search,
                 "LOOPX_MODEL_CATALOG": (
                     MODEL_CATALOG_REMOTE if self._model_catalog_staged else ""
+                ),
+                **(
+                    {"TIKTOKEN_CACHE_DIR": str(self._tiktoken_cache_dir)}
+                    if getattr(self, "_tiktoken_cache_dir", None)
+                    else {}
                 ),
             }
         )
@@ -815,39 +845,13 @@ class BenchmarkCodex(CodexOffline):
         return trajectories
 
     def _wake_dirs(self) -> set[Path]:
-        wakes_dir = self.logs_dir / "wakes"
-        if wakes_dir.is_symlink() or not wakes_dir.is_dir():
-            return set()
-        return {
-            path.resolve()
-            for path in wakes_dir.iterdir()
-            if not path.is_symlink() and path.is_dir()
-        }
+        return wake_directories(self.logs_dir / "wakes")
 
     def _read_wake_receipts(
         self, *, exclude: Iterable[Path] = ()
     ) -> tuple[list[dict[str, Any]], int]:
         """Collect current-phase wake receipt dicts alongside missing/corrupt wake count."""
-        seen = set(exclude)
-        receipts: list[dict[str, Any]] = []
-        missing_count = 0
-        for wake_dir in sorted(self._wake_dirs()):
-            if wake_dir in seen:
-                continue
-            path = wake_dir / "receipt.json"
-            if path.is_symlink() or not path.is_file():
-                missing_count += 1
-                continue
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                missing_count += 1
-                continue
-            if not isinstance(payload, dict):
-                missing_count += 1
-                continue
-            receipts.append(payload)
-        return receipts, missing_count
+        return read_wake_receipts(self.logs_dir / "wakes", exclude=exclude)
 
     def _populate_context(
         self, context: AgentContext, before: dict | None = None

@@ -24,7 +24,7 @@ from .activation_qualification import (
 from .doctor import collect_doctor
 from .control_plane.content_digest import ENVELOPED_SHA256_PATTERN
 from .install_contract import NO_CLONE_INSTALL_URL
-from .python_install_owner import interpreter_invocation
+from .python_install_owner import SPLIT_UPDATE_GUIDANCE, interpreter_invocation
 from .release_manifest import RUNTIME_IDENTITY_SCHEMA_VERSION, release_runtime_identity
 from .runtime_activation import restart_services_for_runtime_activation
 from .self_update_download import run_archive_installer
@@ -419,6 +419,11 @@ def _install_lifecycle(doctor_payload: dict[str, Any]) -> dict[str, Any]:
         if isinstance(doctor_payload.get("install_freshness"), dict)
         else {}
     )
+    distribution = (
+        package.get("python_distribution")
+        if isinstance(package.get("python_distribution"), dict)
+        else {}
+    )
     install_kind = package.get("install_kind")
     if not isinstance(install_kind, str) or not install_kind:
         if freshness.get("install_kind") == "python_distribution":
@@ -430,6 +435,7 @@ def _install_lifecycle(doctor_payload: dict[str, Any]) -> dict[str, Any]:
 
     installer = None
     installer_environment = None
+    split_install = False
     if install_kind == "release_snapshot":
         owner = "loopx_release_snapshot"
         apply_supported = os.name != "nt"
@@ -447,11 +453,6 @@ def _install_lifecycle(doctor_payload: dict[str, Any]) -> dict[str, Any]:
             "python_distribution_installer_environment"
         )
         if not isinstance(installer, str) or not installer:
-            distribution = (
-                package.get("python_distribution")
-                if isinstance(package.get("python_distribution"), dict)
-                else {}
-            )
             installer = distribution.get("installer")
             installer_environment = distribution.get("installer_environment")
         apply_supported = installer in {"pip", "pipx"}
@@ -473,6 +474,12 @@ def _install_lifecycle(doctor_payload: dict[str, Any]) -> dict[str, Any]:
             )
         )
         owner_command = freshness.get("upgrade_command")
+        if distribution.get("distribution_name") == "loopx-core":
+            split_install = True
+            apply_supported = False
+            execution_driver = None
+            reason = SPLIT_UPDATE_GUIDANCE
+            owner_command = None
     else:
         owner = "source_checkout"
         apply_supported = False
@@ -485,6 +492,7 @@ def _install_lifecycle(doctor_payload: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "install_kind": install_kind,
+        **({"distribution_name": "loopx-core"} if split_install else {}),
         "owner": owner,
         "loopx_apply_supported": apply_supported,
         "execution_driver": execution_driver,
@@ -717,6 +725,7 @@ def build_update_plan(
         else {}
     )
     lifecycle = _install_lifecycle(doctor)
+    split_install = lifecycle.get("distribution_name") == "loopx-core"
     source = _source_config(repo=repo, ref=ref, archive_url=archive_url,
         installed=install_freshness if lifecycle["owner"] == "loopx_release_snapshot" else None,
         build_from_source=build_from_source)
@@ -806,7 +815,9 @@ def build_update_plan(
         if lifecycle["execution_driver"] in {"python_pip", "python_pipx"}
         else _rollback_plan(doctor)
     )
-    if execute and not apply_supported:
+    if split_install:
+        recommended_action = lifecycle["reason"]
+    elif execute and not apply_supported:
         recommended_action = (
             f"use the active {lifecycle['owner']} upgrade path:\n{owner_upgrade_command}"
             if owner_upgrade_command
@@ -905,8 +916,8 @@ def build_update_plan(
         else None
     )
     commands = {
-        "check": _update_action_command(UpdateAction.CHECK, source),
-        "plan": _update_action_command(UpdateAction.PLAN, source),
+        "check": "loopx update check" if split_install else _update_action_command(UpdateAction.CHECK, source),
+        "plan": "loopx update plan" if split_install else _update_action_command(UpdateAction.PLAN, source),
         "apply": apply_command,
         "owner_upgrade": owner_upgrade_command,
     }
@@ -946,7 +957,7 @@ def build_update_plan(
         "install_lifecycle": lifecycle,
         "commands": commands,
         "next_action": next_action,
-        "source": source,
+        "source": {"distribution": lifecycle["distribution_name"]} if split_install else source,
         "source_version_check": source_version_check,
         "source_commit_check": source_commit_check,
         "runtime_activation_qualification": runtime_activation,
@@ -983,7 +994,7 @@ def build_update_plan(
             if execute and not apply_supported
             else None,
             "install_command": install_command,
-            "post_update_validation": "loopx doctor",
+            "post_update_validation": "loopx doctor --installation-only --deep" if split_install else "loopx doctor",
             "mutates_loopx_runtime_state": False,
             "mutates_release_install": execute and apply_supported,
             "backup": backup,
@@ -1849,6 +1860,12 @@ def render_update_plan_markdown(payload: dict[str, Any]) -> str:
         if isinstance(payload.get("next_action"), dict)
         else {}
     )
+    lifecycle = payload.get("install_lifecycle") if isinstance(payload.get("install_lifecycle"), dict) else {}
+    source_label = (
+        f"`{lifecycle['distribution_name']}` via `{lifecycle.get('package_manager')}`"
+        if lifecycle.get("distribution_name") == "loopx-core"
+        else f"`{source.get('repo')}` @ `{source.get('ref')}`"
+    )
     notice = (
         "> **No update was applied.** This is a read-only check/plan."
         if not payload.get("execute_requested")
@@ -1903,7 +1920,7 @@ def render_update_plan_markdown(payload: dict[str, Any]) -> str:
             f"- Changes applied: `{payload.get('changes_applied')}`",
             f"- Mode: `{plan.get('action')}`",
             f"- Dry run: `{payload.get('dry_run')}`",
-            f"- Source: `{source.get('repo')}` @ `{source.get('ref')}`",
+            f"- Source: {source_label}",
             f"- Source version check: `{source_version_check.get('status')}`",
             f"- Source version: `{source_version_check.get('version')}`",
             f"- Source version tag: `{source_version_check.get('version_tag')}`",

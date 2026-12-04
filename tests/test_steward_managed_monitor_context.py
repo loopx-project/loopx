@@ -101,7 +101,7 @@ def _patch_prepare_turn_context(monkeypatch, *, todos: list[dict[str, Any]], hea
     import loopx.capabilities.native_chat.steward_managed_mode as managed_mod
     import loopx.capabilities.native_chat.steward_monitor as monitor_mod
     import loopx.capabilities.steward_memory.runtime as memory_rt
-    import loopx.chat_manager_context as ctx_mod
+    import loopx.chat.manager_context as ctx_mod
 
     monkeypatch.setattr(
         ctx_mod,

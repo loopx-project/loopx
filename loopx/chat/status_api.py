@@ -9,12 +9,17 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from ..capabilities.native_chat.project_context import goal_runtime_root_override
 from ..chat import redact_local_paths
 from .goal_subagent_api import goal_subagent_configuration_enabled
 from .workspace_directory import workspace_goal_directory
 from ..codex_app_thread_activity import (
     codex_delivery_expectations,
     codex_thread_observers,
+)
+from ..hosts.agy.thread_activity import (
+    antigravity_delivery_expectations,
+    antigravity_thread_observers,
 )
 from ..control_plane.agents.host_thread_activity import (
     attach_host_delivery_windows,
@@ -47,9 +52,17 @@ from ..registry import registry_goals, resolve_state_file
 from ..state_projection import build_active_state_structured_projection
 from ..status import collect_status
 from ..status_server import (
+    DEFAULT_CONFIGURE_GOAL_APPLY_PATH,
+    DEFAULT_CONFIGURE_GOAL_DRY_RUN_PATH,
     DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH,
     DEFAULT_EXTENSION_PROJECTION_PATH,
-    ExtensionPresentationRequestMixin,
+    DEFAULT_PERIODIC_REPORT_INDEX_PATH,
+    DEFAULT_PERIODIC_REPORT_PROJECTION_PATH,
+    DEFAULT_REVIEW_MATERIAL_PATH,
+    DEFAULT_REWARD_APPEND_PATH,
+    DEFAULT_REWARD_DRY_RUN_PATH,
+    DEFAULT_SSH_HOSTS_PATH,
+    StatusSurfaceRequestMixin,
     parse_goal_activation_filter,
 )
 from ..control_plane.todos.list_readback import list_goal_todos
@@ -59,14 +72,10 @@ def goal_read_runtime_root(server: Any, *, registry: dict[str, Any] | None = Non
     """Keep registry source routing; Chat storage is only an unbound fallback."""
     if registry is None:
         registry = _discovery_registry(server.registry_path)
-    if registry.get("common_runtime_root") or registry.get("registry_role") == "global-local":
-        # Passing the coordinator's resolved root as an explicit override
-        # suppresses the collector's per-Goal source_registry routing. A
-        # global directory may contain Goals owned by different runtimes.
-        return None
     controller = getattr(server, "runtime_controller", None)
     root = getattr(controller, "coordination_runtime_root", None)
-    return str(root) if root is not None else server.runtime_root_override
+    fallback = root if root is not None else getattr(server, "runtime_root_override", None)
+    return goal_runtime_root_override(registry, fallback)
 
 
 def _goal_task_map(server: Any, goal_id: str) -> dict[str, Any] | None:
@@ -168,7 +177,7 @@ def _status_access_denied(error: BaseException) -> bool:
     return False
 
 
-class ChatStatusRequestMixin(ExtensionPresentationRequestMixin):
+class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
     """Serve the full dashboard status contract through the Chat origin."""
 
     server: Any
@@ -289,22 +298,48 @@ class ChatStatusRequestMixin(ExtensionPresentationRequestMixin):
                     "registry_revision"
                 ]
             if not delivery_review:
+                reward_write_enabled = bool(getattr(self.server, "reward_write_enabled", False))
+                control_plane_write_enabled = bool(getattr(self.server, "control_plane_write_enabled", False))
                 projection["local_dashboard_api"] = {
                     **(projection.get("local_dashboard_api") or {}),
                     "source": "chat",
                     "status_url": "/status.json",
+                    "review_material_url": DEFAULT_REVIEW_MATERIAL_PATH,
                     "presentation_surfaces_url": DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH,
                     "presentation_detail_url": DEFAULT_EXTENSION_PROJECTION_PATH,
+                    "periodic_report_index_url": DEFAULT_PERIODIC_REPORT_INDEX_PATH,
+                    "periodic_report_detail_url": DEFAULT_PERIODIC_REPORT_PROJECTION_PATH,
+                    "ssh_hosts_url": DEFAULT_SSH_HOSTS_PATH,
+                    "reward_dry_run_url": DEFAULT_REWARD_DRY_RUN_PATH,
+                    "reward_append_url": DEFAULT_REWARD_APPEND_PATH if reward_write_enabled else None,
+                    "reward_write_enabled": reward_write_enabled,
+                    "configure_goal_dry_run_url": DEFAULT_CONFIGURE_GOAL_DRY_RUN_PATH,
+                    "configure_goal_apply_url": DEFAULT_CONFIGURE_GOAL_APPLY_PATH if control_plane_write_enabled else None,
+                    "control_plane_write_enabled": control_plane_write_enabled,
                 }
                 if linked is None:
+                    from collections.abc import Mapping
+
+                    codex_obs = codex_thread_observers(
+                        cache_root=self.server.runtime_root
+                        / "observation-cache"
+                        / "codex-activity",
+                    )
+                    combined_observers = (
+                        {**antigravity_thread_observers(), **dict(codex_obs)}
+                        if isinstance(codex_obs, Mapping)
+                        else codex_obs
+                    )
                     attach_host_thread_activity(
-                        projection, observers=codex_thread_observers(
-                            cache_root=self.server.runtime_root / "observation-cache" / "codex-activity",
-                        )
+                        projection,
+                        observers=combined_observers,
                     )
                     attach_host_delivery_windows(
                         projection,
-                        expectations=codex_delivery_expectations,
+                        expectations=lambda scopes: {
+                            **antigravity_delivery_expectations(scopes),
+                            **codex_delivery_expectations(scopes),
+                        },
                     )
             if delivery_review:
                 if projection.get("ok") is not True:

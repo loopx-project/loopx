@@ -219,6 +219,17 @@ def test_strict_rollout_read_still_reports_the_original_line(
         list(iter_rollout_events(log, strict=True))
 
 
+def _quota_run_event(*, run_id, recorded_at):
+    return build_rollout_event(
+        goal_id="goal-a",
+        event_kind="quota_should_run",
+        agent_id="agent-a",
+        run_id=run_id,
+        status="run",
+        recorded_at=recorded_at,
+    )
+
+
 @pytest.mark.parametrize("idempotent", [False, True])
 @pytest.mark.parametrize(
     "torn_record",
@@ -234,27 +245,13 @@ def test_append_starts_a_new_row_after_a_torn_final_record(
     torn_record: bytes,
 ) -> None:
     log_path = tmp_path / "rollout-event-log.jsonl"
-    existing = build_rollout_event(
-        goal_id="goal-a",
-        event_kind="quota_should_run",
-        agent_id="agent-a",
-        run_id="turn-before",
-        status="run",
-        recorded_at="2026-09-22T00:00:00Z",
-    )
+    existing = _quota_run_event(run_id="turn-before", recorded_at="2026-09-22T00:00:00Z")
     log_path.write_bytes(
         json.dumps(existing, sort_keys=True).encode("utf-8")
         + b"\n"
         + torn_record
     )
-    event = build_rollout_event(
-        goal_id="goal-a",
-        event_kind="quota_should_run",
-        agent_id="agent-a",
-        run_id="turn-a",
-        status="run",
-        recorded_at="2026-09-23T00:00:00Z",
-    )
+    event = _quota_run_event(run_id="turn-a", recorded_at="2026-09-23T00:00:00Z")
 
     if idempotent:
         written, appended = append_rollout_event_once(
@@ -277,14 +274,7 @@ def test_unterminated_json_row_is_not_an_existing_record(
 ) -> None:
     """A row missing its committing newline is not a deduplication record."""
     log_path = tmp_path / "rollout-event-log.jsonl"
-    event = build_rollout_event(
-        goal_id="goal-a",
-        event_kind="quota_should_run",
-        agent_id="agent-a",
-        run_id="turn-a",
-        status="run",
-        recorded_at="2026-09-23T00:00:00Z",
-    )
+    event = _quota_run_event(run_id="turn-a", recorded_at="2026-09-23T00:00:00Z")
     encoded = json.dumps(event, sort_keys=True, ensure_ascii=False).encode("utf-8")
     log_path.write_bytes(encoded)
     # The diagnostic reader still sees the decodable tail row.
@@ -357,14 +347,7 @@ def test_append_replays_an_event_before_a_mid_utf8_torn_record(
     idempotent: bool,
 ) -> None:
     log_path = tmp_path / "rollout-event-log.jsonl"
-    event = build_rollout_event(
-        goal_id="goal-a",
-        event_kind="quota_should_run",
-        agent_id="agent-a",
-        run_id="turn-a",
-        status="run",
-        recorded_at="2026-09-23T00:00:00Z",
-    )
+    event = _quota_run_event(run_id="turn-a", recorded_at="2026-09-23T00:00:00Z")
     torn_record = b'{"summary":"' + "雪".encode()[:2]
     original = (
         json.dumps(event, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -435,3 +418,168 @@ def test_append_once_isolates_legacy_and_goal_ref_rows(tmp_path: Path) -> None:
         log_path, build_rollout_event(**base, goal_ref=ref_b, recorded_at="2026-09-23T00:00:05Z"), identity_fields=identity,
     )
     assert appended_b_again is False and replayed_b == instance_b
+
+
+def test_iter_reverse_rollout_events_by_kind_chunk_skipping_preserves_boundaries_and_escapes(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    log_path = tmp_path / "events.jsonl"
+    padding = "x" * 95
+    rows = [
+        {
+            "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+            "event_kind": "pr_review_ack",
+            "id": "first-plain",
+            "pad": padding,
+        },
+        {
+            "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+            "event_kind": "quota_should_run",
+            "id": "noise-1",
+            "pad": padding * 3,
+        },
+        {
+            "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+            "event_kind": "pr_review_ack",
+            "id": "mid-plain",
+            "pad": "p" * 41,
+        },
+        {
+            "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+            "event_kind": "quota_spend",
+            "id": "noise-2",
+            "pad": padding * 3,
+        },
+        {
+            "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+            "event_kind": "pr_review_ack",
+            "id": "tail-escaped",
+            "pad": "y" * 29,
+        },
+    ]
+    escaped_line = (
+        json.dumps(rows[4], sort_keys=True)
+        .replace('"pr_review_ack"', '"\\u0070r_review_ack"')
+        .encode("utf-8")
+    )
+    payload = (
+        json.dumps(rows[0], sort_keys=True).encode("utf-8") + b"\n"
+        + json.dumps(rows[1], sort_keys=True).encode("utf-8") + b"\n"
+        + b"\xff\n\n"
+        + json.dumps(rows[2], sort_keys=True).encode("utf-8") + b"\n"
+        + json.dumps(rows[3], sort_keys=True).encode("utf-8") + b"\n"
+        + escaped_line
+    )
+    log_path.write_bytes(payload)
+
+    expected = [
+        {"schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION, "event_kind": "pr_review_ack", "id": "tail-escaped", "pad": "y" * 29},
+        rows[2],
+        rows[0],
+    ]
+    for size in (1, 17, 64, 128, 256, 1024 * 1024):
+        got = list(
+            rollout_event_log.iter_reverse_rollout_events_by_kind(
+                log_path,
+                event_kind="pr_review_ack",
+                chunk_size=size,
+            )
+        )
+        assert got == expected
+
+    original_open = Path.open
+
+    class NonseekableRead(io.BytesIO):
+        def seekable(self):
+            return False
+
+    def opened(path, mode="r", *args, **kwargs):
+        return NonseekableRead(payload) if path == log_path else original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", opened)
+    assert (
+        list(
+            rollout_event_log.iter_reverse_rollout_events_by_kind(
+                log_path,
+                event_kind="pr_review_ack",
+                chunk_size=64,
+            )
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize("bad_chunk_size", [0, -1, -64, False, True])
+def test_reverse_rollout_scan_rejects_nonpositive_or_bool_chunk_size_immediately(
+    tmp_path: Path,
+    bad_chunk_size: int,
+) -> None:
+    log_path = tmp_path / "events.jsonl"
+    row = {
+        "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+        "event_kind": "pr_review_ack",
+        "id": "only-row",
+    }
+    log_path.write_bytes(json.dumps(row, sort_keys=True).encode("utf-8") + b"\n")
+
+    with pytest.raises(ValueError, match="chunk_size must be a positive integer"):
+        rollout_event_log.iter_reverse_rollout_events_by_kind(
+            log_path,
+            event_kind="pr_review_ack",
+            chunk_size=bad_chunk_size,
+        )
+
+    with log_path.open("rb") as handle:
+        with pytest.raises(ValueError, match="chunk_size must be a positive integer"):
+            rollout_event_log._iter_reverse_rollout_candidate_lines(
+                handle,
+                b"pr_review_ack",
+                chunk_size=bad_chunk_size,
+            )
+
+
+def test_iter_reverse_rollout_events_by_kind_matches_line_by_line_reverse_for_small_and_large_chunks(
+    tmp_path: Path,
+) -> None:
+    log_path = tmp_path / "utf8-events.jsonl"
+    rows = [
+        {
+            "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+            "event_kind": "pr_review_ack",
+            "summary": "中文摘要-1",
+            "id": "r1",
+        },
+        {
+            "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+            "event_kind": "quota_spend",
+            "summary": "忽略行-" + ("雪" * 12),
+            "id": "r2",
+        },
+        {
+            "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+            "event_kind": "pr_review_ack",
+            "summary": "多字节边界-雪花",
+            "id": "r3",
+        },
+    ]
+    log_path.write_bytes(
+        b"\n".join(json.dumps(row, ensure_ascii=False, sort_keys=True).encode("utf-8") for row in rows)
+        + b"\n"
+    )
+    baseline = [
+        event
+        for event in reversed(list(iter_rollout_events(log_path)))
+        if event.get("event_kind") == "pr_review_ack"
+    ]
+    for size in (1, 17, 1024 * 1024):
+        assert (
+            list(
+                rollout_event_log.iter_reverse_rollout_events_by_kind(
+                    log_path,
+                    event_kind="pr_review_ack",
+                    chunk_size=size,
+                )
+            )
+            == baseline
+        )

@@ -119,6 +119,8 @@ def main(argv=None):
     parser.add_argument("--worker", choices=PROFILES, required=True)
     parser.add_argument("--validation-command-json", type=json.loads,
                         help="For turn-resume, trusted guest argv that independently checks the work postcondition")
+    parser.add_argument("--semantic-unit-fold-json", default=None,
+                        help="For turn-resume, opt-in Todo semantic-unit fold configuration JSON object")
     parser.add_argument("--feedback", choices=FEEDBACK_MODES, default="native",
                         help="New-run default: native public feedback; blind/best-only are explicit controls")
     parser.add_argument("--managed-run-json", type=Path,
@@ -207,6 +209,7 @@ def main(argv=None):
             args.worker, task_entry=args.task_entry,
             context_delivery=args.context_delivery, validation_command=args.validation_command_json,
             native_child_limit=args.native_child_limit,
+            semantic_unit_fold_json=args.semantic_unit_fold_json,
         )
     except ValueError as error:
         parser.error(str(error))
@@ -451,6 +454,7 @@ def main(argv=None):
                          task_objective=task_objective,
                          task_entry=args.task_entry,
                          validation_command=execution.validation_command,
+                         semantic_unit_fold_json=execution.semantic_unit_fold_json,
                          context_delivery=args.context_delivery,
                          **({"execution_observation": args.execution_observation}
                             if args.execution_observation is not None else {}),
@@ -525,6 +529,7 @@ def main(argv=None):
         "run_id": args.run_id, "task": args.task, "worker": args.worker,
         "task_entry": agent.task_entry,
         **execution.validation_receipt(),
+        **execution.semantic_unit_fold_receipt(),
         **({"planning_timeout_seconds": None}
            if agent.task_entry == "loopx-planned" else {}),
         "model": args.model, "effort": args.effort, "timeout_seconds": args.timeout,

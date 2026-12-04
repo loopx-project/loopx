@@ -26,6 +26,11 @@ process observation has attempt 1. The supervisor owns the durable attempt count
 for its configuration. Keep provider prose, tool output and credentials out of
 the failure record. A matching attempt ID is required to adopt a session or
 qualify a retry. An absent or mismatched ID leaves the original attempt pending.
+When recovery includes a handoff, a successful receipt also echoes the original
+`recovery_handoff_sha256`. Missing or mismatched confirmation holds the original attempt.
+If the runtime fails to start, reports a typed request error, or returns no
+usable observation, the worker holds the original attempt and reports the
+replan outcome as unknown for recovery.
 Invalid or truncated output, process timeout, a changed session and unrecognized
 failures also remain unknown.
 
@@ -86,6 +91,14 @@ settlement identity, including after a saved recovery marker survives restart.
 A changed admission or local marker alone cannot supply that proof. Missing,
 conflicting or unreadable proof retains the hold; session, backoff, retry limits
 and Core Stop still apply. Recovery never repeats the original refresh or spend.
+
+For ordinary wakes, keep the same state-file path when switching between a
+project registry and its registered global link. The worker checks that both
+routes resolve to the same Goal source and runtime before associating the
+original attempt with current admission. An unknown result or an unverifiable
+link keeps the attempt held. Once the original settlement is verified, the
+worker can follow newly admitted work. Core Stop ends the worker. For a guarded
+Host retry, use the original configured invocation.
 
 Inspect the existing state file, the original wake's `receipt.json`, and the
 content-free `host_failure_hold` / `host_failure_backoff` liveness output. Use

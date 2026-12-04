@@ -254,6 +254,27 @@ def _block_effect_runtime_startup(
     monkeypatch.setattr(effect_program, "effect_runtime_result", unavailable)
 
 
+def _start_guided_goal(project):
+    return cli_main(
+        [
+            "--format",
+            "json",
+            "start-goal",
+            "--guided",
+            "--project",
+            str(project),
+            "--goal-id",
+            GOAL_ID,
+            "--agent-id",
+            AGENT_ID,
+            "--host-surface",
+            "shell",
+            "--goal-text",
+            GOAL_TEXT,
+        ]
+    )
+
+
 @pytest.mark.parametrize(
     (
         "diagnostic_code",
@@ -290,24 +311,7 @@ def test_cli_reports_effect_runtime_startup_failure_without_traceback(
 
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        exit_code = cli_main(
-            [
-                "--format",
-                "json",
-                "start-goal",
-                "--guided",
-                "--project",
-                str(project),
-                "--goal-id",
-                GOAL_ID,
-                "--agent-id",
-                AGENT_ID,
-                "--host-surface",
-                "shell",
-                "--goal-text",
-                GOAL_TEXT,
-            ]
-        )
+        exit_code = _start_guided_goal(project)
 
     raw_output = output.getvalue()
     payload = json.loads(raw_output)
@@ -466,24 +470,7 @@ def test_guided_cli_keeps_actionable_invalid_idle_timeout_remediation(
 
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        exit_code = cli_main(
-            [
-                "--format",
-                "json",
-                "start-goal",
-                "--guided",
-                "--project",
-                str(project),
-                "--goal-id",
-                GOAL_ID,
-                "--agent-id",
-                AGENT_ID,
-                "--host-surface",
-                "shell",
-                "--goal-text",
-                GOAL_TEXT,
-            ]
-        )
+        exit_code = _start_guided_goal(project)
 
     payload = json.loads(output.getvalue())
     assert exit_code == 1
@@ -525,24 +512,7 @@ def test_invalid_idle_timeout_remediation_reuses_typed_runtime_message(
 
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        exit_code = cli_main(
-            [
-                "--format",
-                "json",
-                "start-goal",
-                "--guided",
-                "--project",
-                str(project),
-                "--goal-id",
-                GOAL_ID,
-                "--agent-id",
-                AGENT_ID,
-                "--host-surface",
-                "shell",
-                "--goal-text",
-                GOAL_TEXT,
-            ]
-        )
+        exit_code = _start_guided_goal(project)
 
     payload = json.loads(output.getvalue())
     assert exit_code == 1
@@ -1113,6 +1083,19 @@ def test_projection_preserves_agent_identity_gate_actions(tmp_path: Path) -> Non
     assert _host_shadow_document(compact) == _host_shadow_document(detailed)
 
 
+def _start_network_goal(project, *, agent_id, thread_id, host_surface, goal_text):
+    return build_start_goal_guided_packet(
+        project=project,
+        goal_id=GOAL_ID,
+        agent_id=agent_id,
+        thread_id=thread_id,
+        cli_bin="loopx",
+        host_surface=host_surface,
+        goal_text=goal_text,
+        available_capabilities=["network"],
+    )
+
+
 def test_start_goal_reuses_bound_thread_agent_and_scopes_commands(tmp_path: Path) -> None:
     project = _write_connected_project(tmp_path)
     registry_path = project / ".loopx" / "registry.json"
@@ -1123,15 +1106,12 @@ def test_start_goal_reuses_bound_thread_agent_and_scopes_commands(tmp_path: Path
     ]
     registry_path.write_text(json.dumps(registry, indent=2) + "\n", encoding="utf-8")
 
-    payload = build_start_goal_guided_packet(
-        project=project,
-        goal_id=GOAL_ID,
+    payload = _start_network_goal(
+        project,
         agent_id=None,
         thread_id="thread-a",
-        cli_bin="loopx",
         host_surface="codex-app",
         goal_text=GOAL_TEXT,
-        available_capabilities=["network"],
     )
 
     assert payload["agent_id"] == AGENT_ID
@@ -1146,31 +1126,32 @@ def test_start_goal_reuses_bound_thread_agent_and_scopes_commands(tmp_path: Path
     }
     assert f"--claimed-by {AGENT_ID}" in payload["guided_transaction"]["ordered_steps"][3]["command_template"]
 
-    explicit_override = build_start_goal_guided_packet(
-        project=project,
-        goal_id=GOAL_ID,
+    explicit_override = _start_network_goal(
+        project,
         agent_id="codex-guided-peer",
         thread_id="thread-a",
-        cli_bin="loopx",
         host_surface="codex-app",
         goal_text=GOAL_TEXT,
-        available_capabilities=["network"],
     )
     assert explicit_override["agent_id"] == "codex-guided-peer"
     assert explicit_override["command_pack"]["commands"]["goal_start_bind_thread"] is None
 
 
+@pytest.mark.parametrize(
+    ("surface", "thread_id"),
+    [("codex-app", "thread-ambient"), ("codex-app-ssh", "thread-ssh-ambient")],
+)
 def test_cli_codex_app_reuses_ambient_thread_binding(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, surface: str, thread_id: str
 ) -> None:
     project = _write_connected_project(tmp_path)
     registry_path = project / ".loopx" / "registry.json"
     registry = json.loads(registry_path.read_text(encoding="utf-8"))
     registry["goals"][0]["coordination"]["thread_agent_bindings"] = [
-        {"thread_id": "thread-ambient", "host_surface": "codex-app", "agent_id": AGENT_ID}
+        {"thread_id": thread_id, "host_surface": surface, "agent_id": AGENT_ID}
     ]
     registry_path.write_text(json.dumps(registry, indent=2) + "\n", encoding="utf-8")
-    monkeypatch.setenv("CODEX_THREAD_ID", "thread-ambient")
+    monkeypatch.setenv("CODEX_THREAD_ID", thread_id)
 
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
@@ -1185,7 +1166,7 @@ def test_cli_codex_app_reuses_ambient_thread_binding(
                 "--goal-id",
                 GOAL_ID,
                 "--host-surface",
-                "codex-app",
+                surface,
                 "--goal-text",
                 GOAL_TEXT,
             ]
@@ -1193,7 +1174,7 @@ def test_cli_codex_app_reuses_ambient_thread_binding(
 
     assert exit_code == 0
     payload = json.loads(output.getvalue())
-    assert payload["thread_id"] == "thread-ambient"
+    assert payload["thread_id"] == thread_id
     assert payload["agent_id"] == AGENT_ID
     assert payload["thread_agent_binding"]["status"] == "bound"
     assert payload["guided_transaction"].get("blocked_by") is None
@@ -1334,15 +1315,12 @@ def test_start_goal_binds_selected_lane_before_todo_writeback(
         json.dumps(global_payload, indent=2) + "\n",
         encoding="utf-8",
     )
-    first = build_start_goal_guided_packet(
-        project=project,
-        goal_id=GOAL_ID,
+    first = _start_network_goal(
+        project,
         agent_id=AGENT_ID,
         thread_id="thread-first-selection",
-        cli_bin="loopx",
         host_surface="codex-app",
         goal_text=GOAL_TEXT,
-        available_capabilities=["network"],
     )
 
     ordered_steps = first["guided_transaction"]["ordered_steps"]
@@ -1367,15 +1345,12 @@ def test_start_goal_binds_selected_lane_before_todo_writeback(
         exit_code = cli_main(bind_argv[1:])
     assert exit_code == 0, output.getvalue()
 
-    second = build_start_goal_guided_packet(
-        project=project,
-        goal_id=GOAL_ID,
+    second = _start_network_goal(
+        project,
         agent_id=None,
         thread_id="thread-first-selection",
-        cli_bin="loopx",
         host_surface="codex-app",
         goal_text="continue the same task",
-        available_capabilities=["network"],
     )
     assert second["agent_id"] == AGENT_ID
     assert second["thread_agent_binding"]["status"] == "bound"
@@ -1410,15 +1385,12 @@ def test_fresh_agent_registration_preserves_guided_runtime_root(
         encoding="utf-8",
     )
 
-    payload = build_start_goal_guided_packet(
-        project=project,
-        goal_id=GOAL_ID,
+    payload = _start_network_goal(
+        project,
         agent_id="fresh-agent",
         thread_id="thread-fresh-agent",
-        cli_bin="loopx",
         host_surface="codex-app",
         goal_text=GOAL_TEXT,
-        available_capabilities=["network"],
     )
 
     gate = payload["guided_transaction"]["identity_selection_gate"]
@@ -1582,15 +1554,12 @@ def test_dsh_native_start_goal_binds_the_exact_same_session_lane(
 ) -> None:
     project = _write_connected_project(tmp_path)
 
-    payload = build_start_goal_guided_packet(
-        project=project,
-        goal_id=GOAL_ID,
+    payload = _start_network_goal(
+        project,
         agent_id=AGENT_ID,
         thread_id="dsh-session-fixture",
-        cli_bin="loopx",
         host_surface="deepseek-harness-native",
         goal_text=GOAL_TEXT,
-        available_capabilities=["network"],
     )
 
     assert payload["thread_id"] == "dsh-session-fixture"
@@ -1615,15 +1584,12 @@ def test_start_goal_with_unbound_thread_defaults_to_fresh_agent_registration(
     registry["goals"][0]["coordination"]["registered_agents"].append("codex-guided-peer")
     registry_path.write_text(json.dumps(registry, indent=2) + "\n", encoding="utf-8")
 
-    payload = build_start_goal_guided_packet(
-        project=project,
-        goal_id=GOAL_ID,
+    payload = _start_network_goal(
+        project,
         agent_id=None,
         thread_id="thread-new",
-        cli_bin="loopx",
         host_surface="codex-app",
         goal_text=GOAL_TEXT,
-        available_capabilities=["network"],
     )
 
     gate = payload["guided_transaction"]["identity_selection_gate"]
@@ -1642,15 +1608,12 @@ def test_start_goal_unbound_thread_defaults_to_fresh_for_single_registered_agent
 ) -> None:
     project = _write_connected_project(tmp_path)
 
-    payload = build_start_goal_guided_packet(
-        project=project,
-        goal_id=GOAL_ID,
+    payload = _start_network_goal(
+        project,
         agent_id=None,
         thread_id="thread-unbound",
-        cli_bin="loopx",
         host_surface="codex-app",
         goal_text=GOAL_TEXT,
-        available_capabilities=["network"],
     )
 
     assert payload["agent_id"] is None
@@ -1667,15 +1630,12 @@ def test_start_goal_unbound_thread_preserves_explicit_existing_agent(
 ) -> None:
     project = _write_connected_project(tmp_path)
 
-    payload = build_start_goal_guided_packet(
-        project=project,
-        goal_id=GOAL_ID,
+    payload = _start_network_goal(
+        project,
         agent_id=AGENT_ID,
         thread_id="thread-explicit-existing",
-        cli_bin="loopx",
         host_surface="codex-app",
         goal_text=GOAL_TEXT,
-        available_capabilities=["network"],
     )
 
     assert payload["agent_id"] == AGENT_ID
@@ -1705,11 +1665,15 @@ def test_start_goal_without_thread_id_requires_explicit_lane_selection(tmp_path:
     assert gate["choices"][0]["requires_explicit_takeover_intent"] is True
 
 
+@pytest.mark.parametrize(
+    ("surface", "thread_id"),
+    [("codex-app", "thread-new-session"), ("codex-app-ssh", "thread-ssh-new")],
+)
 def test_cli_codex_app_unbound_ambient_thread_defaults_to_fresh_agent(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, surface: str, thread_id: str
 ) -> None:
     project = _write_connected_project(tmp_path)
-    monkeypatch.setenv("CODEX_THREAD_ID", "thread-new-session")
+    monkeypatch.setenv("CODEX_THREAD_ID", thread_id)
 
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
@@ -1724,7 +1688,7 @@ def test_cli_codex_app_unbound_ambient_thread_defaults_to_fresh_agent(
                 "--goal-id",
                 GOAL_ID,
                 "--host-surface",
-                "codex-app",
+                surface,
                 "--goal-text",
                 GOAL_TEXT,
             ]
@@ -1732,56 +1696,13 @@ def test_cli_codex_app_unbound_ambient_thread_defaults_to_fresh_agent(
 
     assert exit_code == 0
     payload = json.loads(output.getvalue())
-    assert payload["thread_id"] == "thread-new-session"
+    assert payload["thread_id"] == thread_id
     assert payload["agent_id"] is None
     gate = payload["guided_transaction"]["identity_selection_gate"]
     assert gate["state"] == "fresh_agent_registration_required"
     assert gate["default_action"] == "register_fresh_agent"
     assert gate["fresh_agent_registration"]["recommended"] is True
     assert gate["choices"][0]["agent_id"] == AGENT_ID
-
-
-def test_cli_codex_app_ssh_reuses_ambient_thread_binding(
-    tmp_path: Path, monkeypatch
-) -> None:
-    project = _write_connected_project(tmp_path)
-    registry_path = project / ".loopx" / "registry.json"
-    registry = json.loads(registry_path.read_text(encoding="utf-8"))
-    registry["goals"][0]["coordination"]["thread_agent_bindings"] = [
-        {
-            "thread_id": "thread-ssh-ambient",
-            "host_surface": "codex-app-ssh",
-            "agent_id": AGENT_ID,
-        }
-    ]
-    registry_path.write_text(json.dumps(registry, indent=2) + "\n", encoding="utf-8")
-    monkeypatch.setenv("CODEX_THREAD_ID", "thread-ssh-ambient")
-
-    output = io.StringIO()
-    with contextlib.redirect_stdout(output):
-        exit_code = cli_main(
-            [
-                "--format",
-                "json",
-                "start-goal",
-                "--guided",
-                "--project",
-                str(project),
-                "--goal-id",
-                GOAL_ID,
-                "--host-surface",
-                "codex-app-ssh",
-                "--goal-text",
-                GOAL_TEXT,
-            ]
-        )
-
-    assert exit_code == 0
-    payload = json.loads(output.getvalue())
-    assert payload["thread_id"] == "thread-ssh-ambient"
-    assert payload["agent_id"] == AGENT_ID
-    assert payload["thread_agent_binding"]["status"] == "bound"
-    assert payload["guided_transaction"].get("blocked_by") is None
 
 
 def test_cli_codex_app_fails_closed_when_codex_thread_runs_over_ssh(
@@ -1822,42 +1743,6 @@ def test_cli_codex_app_fails_closed_when_codex_thread_runs_over_ssh(
     assert "--thin" in thin_prompt_command
     assert "--runtime-profile codex_app_ssh_goal" in thin_prompt_command
     assert "--codex-app" not in thin_prompt_command
-
-
-def test_cli_codex_app_ssh_unbound_ambient_thread_defaults_to_fresh_agent(
-    tmp_path: Path, monkeypatch
-) -> None:
-    project = _write_connected_project(tmp_path)
-    monkeypatch.setenv("CODEX_THREAD_ID", "thread-ssh-new")
-
-    output = io.StringIO()
-    with contextlib.redirect_stdout(output):
-        exit_code = cli_main(
-            [
-                "--format",
-                "json",
-                "start-goal",
-                "--guided",
-                "--project",
-                str(project),
-                "--goal-id",
-                GOAL_ID,
-                "--host-surface",
-                "codex-app-ssh",
-                "--goal-text",
-                GOAL_TEXT,
-            ]
-        )
-
-    assert exit_code == 0
-    payload = json.loads(output.getvalue())
-    assert payload["thread_id"] == "thread-ssh-new"
-    assert payload["agent_id"] is None
-    gate = payload["guided_transaction"]["identity_selection_gate"]
-    assert gate["state"] == "fresh_agent_registration_required"
-    assert gate["default_action"] == "register_fresh_agent"
-    assert gate["fresh_agent_registration"]["recommended"] is True
-    assert gate["choices"][0]["agent_id"] == AGENT_ID
 
 
 def test_start_goal_non_codex_surface_with_registered_agents_requires_lane_selection(

@@ -83,7 +83,6 @@ def test_production_cli_archive_parity(provider, tmp_path):
     import sys
 
     from loopx.control_plane.testing.canary_harness import (
-        import_fixture_authority,
         project_state_path,
         write_fixture_registry,
     )
@@ -122,7 +121,20 @@ def test_production_cli_archive_parity(provider, tmp_path):
         "  <!-- loopx:todo todo_id=todo_gate status=open task_class=user_gate "
         "blocks_agent=beta unblocks_todo_id=todo_review -->\n"
     )
-    import_fixture_authority(registry, "sample", provider=provider)
+    # Seed the historical format through the archived writer. Both readers
+    # then see the same physical authority, including its field manifest.
+    environment = {**os.environ, "HOME": str(home)}
+    seed_archive = """
+from pathlib import Path
+import sys
+from loopx.control_plane.testing.canary_harness import import_fixture_authority
+import_fixture_authority(Path(sys.argv[1]), "sample", provider=sys.argv[2])
+"""
+    subprocess.run(
+        [sys.executable, "-c", seed_archive, str(registry), provider],
+        cwd=base, env={**environment, "PYTHONPATH": str(base)},
+        capture_output=True, check=True, timeout=60,
+    )
     # Freeze only the clock, before importing the real public CLI. Both copies
     # read the same physical files, preserving source versions and their hashes.
     launcher = """
@@ -144,7 +156,7 @@ raise SystemExit(main())
                 result = subprocess.run(
                     [sys.executable, "-c", launcher, str(tree), "--registry", str(registry),
                      "--runtime-root", str(runtime_root), "--format", output_format, command],
-                    cwd=tree, env={**os.environ, "HOME": str(home)}, capture_output=True,
+                    cwd=tree, env=environment, capture_output=True,
                     timeout=60,
                 )
                 assert result.returncode == 0, result.stdout + result.stderr

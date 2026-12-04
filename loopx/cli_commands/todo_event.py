@@ -191,7 +191,7 @@ def append_todo_rollout_event(
         and getattr(args, "no_follow_up", False)
     )
     if (
-        args.todo_command == "receipt"
+        args.todo_command in {"receipt", "result-read"}
         or not payload.get("ok")
         or payload.get("dry_run")
         or (payload.get("idempotent_replay") and not turn_instance_id)
