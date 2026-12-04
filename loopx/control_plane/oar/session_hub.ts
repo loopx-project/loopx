@@ -932,6 +932,7 @@ async function buildScriptedRuntimeForTest(
 
 export class OarSessionHub {
   private readonly sessions = new Map<string, ManagedSessionEntry>();
+  private readonly pendingSessionKeys = new Set<string>();
   private readonly resolveRuntime: RuntimeResolver;
   private readonly maxBufferedRecords: number;
   private readonly startedAtMs = Date.now();
@@ -1060,13 +1061,12 @@ export class OarSessionHub {
     if (!sessionKey) {
       throw new EffectRuntimeRequestError("sessionKey must be non-empty", "invalid_request");
     }
-    if (this.sessions.has(sessionKey)) {
+    if (this.sessions.has(sessionKey) || this.pendingSessionKeys.has(sessionKey)) {
       throw new EffectRuntimeRequestError(
         `OAR session '${sessionKey}' is already open`,
         "oar_session_exists",
       );
     }
-
     if (
       params.maxTokens !== undefined &&
       (!Number.isSafeInteger(params.maxTokens) || params.maxTokens <= 0)
@@ -1077,51 +1077,48 @@ export class OarSessionHub {
       );
     }
 
-    const isScripted =
-      params.runtimeId === "scripted" &&
-      process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME === "1";
-
-    let runtime: Runtime;
-    let installation: Awaited<ReturnType<typeof resolveRuntimeInstallation>>;
-    try {
-      runtime = isScripted
-        ? await buildScriptedRuntimeForTest(params.scriptedTurns)
-        : await this.resolveRuntime(params.runtimeId);
-      installation = await resolveRuntimeInstallation(runtime, params.executablePath);
-    } catch (error) {
-      throw normalizeOarError(error);
-    }
-
-    if (installation.kind !== "available") {
-      throw new EffectRuntimeRequestError(
-        `OAR runtime '${runtime.id}' is not available (${installation.kind})`,
-        "oar_runtime_unavailable",
-      );
-    }
+    this.pendingSessionKeys.add(sessionKey);
 
     let mcpBridge: LoopxControlPlaneMcpBridge | null = null;
-    let mcpAttached = false;
-    const mcpServers: McpServer[] = [...(params.mcpServers ?? [])];
-    const callbackHostTools = (params.callbackTools ?? []).map((spec) =>
-      createLoopbackCallbackTool(spec),
-    );
-
-    if (params.attachControlPlaneMcp === true || callbackHostTools.length > 0) {
-      if (isScripted || canAttachHttpMcp(runtime, installation)) {
-        mcpBridge = new LoopxControlPlaneMcpBridge({ extraTools: callbackHostTools });
-        const served = await mcpBridge.start();
-        mcpServers.push(served.server);
-        mcpAttached = true;
-      } else if (callbackHostTools.length > 0) {
-        throw new EffectRuntimeRequestError(
-          `OAR runtime '${runtime.id}' cannot attach HTTP MCP callback tools`,
-          "oar_mcp_unavailable",
-        );
-      }
-    }
-
+    let openedSession: Session | null = null;
     let dshBudgetOverlay: DshMaxTokensOverlay | null = null;
     try {
+      const isScripted =
+        params.runtimeId === "scripted" &&
+        process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME === "1";
+
+      const runtime = isScripted
+        ? await buildScriptedRuntimeForTest(params.scriptedTurns)
+        : await this.resolveRuntime(params.runtimeId);
+      const installation = await resolveRuntimeInstallation(runtime, params.executablePath);
+
+      if (installation.kind !== "available") {
+        throw new EffectRuntimeRequestError(
+          `OAR runtime '${runtime.id}' is not available (${installation.kind})`,
+          "oar_runtime_unavailable",
+        );
+      }
+
+      let mcpAttached = false;
+      const mcpServers: McpServer[] = [...(params.mcpServers ?? [])];
+      const callbackHostTools = (params.callbackTools ?? []).map((spec) =>
+        createLoopbackCallbackTool(spec),
+      );
+
+      if (params.attachControlPlaneMcp === true || callbackHostTools.length > 0) {
+        if (isScripted || canAttachHttpMcp(runtime, installation)) {
+          mcpBridge = new LoopxControlPlaneMcpBridge({ extraTools: callbackHostTools });
+          const served = await mcpBridge.start();
+          mcpServers.push(served.server);
+          mcpAttached = true;
+        } else if (callbackHostTools.length > 0) {
+          throw new EffectRuntimeRequestError(
+            `OAR runtime '${runtime.id}' cannot attach HTTP MCP callback tools`,
+            "oar_mcp_unavailable",
+          );
+        }
+      }
+
       const built = buildLoopxSessionOptions(
         runtime,
         {
@@ -1167,12 +1164,12 @@ export class OarSessionHub {
       }
 
       const session = await runtime.session(effectiveInstallation, built.sessionOptions);
+      openedSession = session;
       if (dshBudgetOverlay !== null) {
         const applied =
           existsSync(dshBudgetOverlay.appliedPath) &&
           readFileSync(dshBudgetOverlay.appliedPath, "utf8").trim() === String(params.maxTokens);
         if (!applied) {
-          await session.dispose().catch(() => {});
           throw new EffectRuntimeRequestError(
             "DSH runtime did not apply the requested per-request maxTokens limit",
             "oar_dsh_output_token_limit_unsupported",
@@ -1187,7 +1184,6 @@ export class OarSessionHub {
           effort: session.effort().value,
         }));
       }
-
       const records: RawEvent[] = [];
       const entry: ManagedSessionEntry = {
         sessionKey,
@@ -1225,6 +1221,7 @@ export class OarSessionHub {
       );
       (entry as { unsubscribe: () => void }).unsubscribe = unsub;
       this.sessions.set(sessionKey, entry);
+      openedSession = null;
 
       const snapshotRecords =
         typeof session.records === "function" ? session.records() : entry.records;
@@ -1249,11 +1246,16 @@ export class OarSessionHub {
           : {}),
       };
     } catch (error) {
+      if (openedSession) {
+        await openedSession.dispose().catch(() => {});
+      }
       dshBudgetOverlay?.cleanup();
       if (mcpBridge) {
-        await mcpBridge.close();
+        await mcpBridge.close().catch(() => {});
       }
       throw normalizeOarError(error);
+    } finally {
+      this.pendingSessionKeys.delete(sessionKey);
     }
   }
 
