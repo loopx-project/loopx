@@ -17,9 +17,20 @@ if (staged && root !== realpathSync(expected)) {
   throw new Error('staged package manifest resolved outside the archive')
 }
 
-const entries = ['', '/init-command', '/driver', '/observer', '/client', '/cordis.patch.yml']
-const files = entries.map(suffix => owner.resolve(packageName + suffix))
-const ts = staged ? createRequire(import.meta.url)('typescript') : undefined
+// Rollback archives can omit an export declaration as well as its file.
+const sourceManifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+const sourceRequire = createRequire(import.meta.url)
+const requiredEntries = new Set(Object.keys(sourceManifest.exports))
+// These independently loaded tools first shipped in beta.7. Older compatible
+// releases still need to resolve every export they actually advertise.
+if (sourceRequire('semver').lt(version, '0.1.1-beta.7')) {
+  requiredEntries.delete('./native-operation')
+  requiredEntries.delete('./native-operation-context')
+}
+const entries = new Set([...requiredEntries, ...Object.keys(manifest.exports)])
+const files = [...entries].map(entry =>
+  owner.resolve(entry === '.' ? packageName : packageName + entry.slice(1)))
+const ts = staged ? sourceRequire('typescript') : undefined
 const checked = new Set()
 for (const file of files) {
   const path = realpathSync(file)

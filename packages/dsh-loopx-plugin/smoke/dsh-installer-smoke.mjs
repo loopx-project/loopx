@@ -155,25 +155,47 @@ try {
     const beforeManifest = await readFile(profileManifestFile)
     const driverChunk = (await readdir(join(expected, 'lib'))).find(name => /^driver-.*\.js$/u.test(name))
     assert(driverChunk, 'expected a shared Driver chunk in this build')
-    for (const missing of ['driver.js', driverChunk]) {
+    const archiveManifest = join(expected, 'package.json')
+    const originalManifest = await readFile(archiveManifest, 'utf8')
+    const nativeOperation = 'native-operation.js'
+    for (const { missing, omitDeclaration } of [
+      { missing: 'driver.js' }, { missing: driverChunk },
+      { missing: nativeOperation }, { missing: 'native-operation-context.js' },
+      { missing: nativeOperation, omitDeclaration: true },
+    ]) {
       const file = join(expected, 'lib', missing)
       const bytes = await readFile(file)
       await rm(file)
+      if (omitDeclaration) {
+        const partial = JSON.parse(originalManifest)
+        delete partial.exports['./native-operation']
+        await writeFile(archiveManifest, JSON.stringify(partial))
+      }
       const incomplete = join(temp, 'incomplete.tgz')
       expectSuccess(run('tar', ['-czf', relative(temp, incomplete), '-C', extracted, 'package']))
       await writeFile(file, bytes)
+      if (omitDeclaration) await writeFile(archiveManifest, originalManifest)
       const incompleteDigest = createHash('sha256').update(await readFile(incomplete)).digest('hex')
       const result = run('bash', [join(packageRoot, 'install.sh'), '--archive', incomplete, '--sha256', incompleteDigest])
       assert.ifError(result.error)
       assert.notEqual(result.status, 0)
-      assert(result.stderr.includes(missing), result.stderr)
+      assert(result.stderr.includes(omitDeclaration ? './native-operation' : missing), result.stderr)
       assert.deepEqual(await readFile(profileManifestFile), beforeManifest)
       assert.deepEqual(await readFile(profileLock), beforeLock)
       assert.deepEqual(await readFile(installedDriver), expectedDriver)
       await assert.rejects(stat(join(archiveRoot, incompleteDigest)), { code: 'ENOENT' })
       expectSuccess(runDsh(['plugin', '--profile', 'web', 'exec', 'node', '-p',
-        'require.resolve("dsh-loopx-plugin/driver")']))
+        'for (const entry of ["driver", "native-operation", "native-operation-context"]) require.resolve("dsh-loopx-plugin/" + entry)']))
     }
+
+    // beta.6 predates both tools. Its valid public surface can still be restored.
+    const legacy = JSON.parse(originalManifest)
+    legacy.version = '0.1.1-beta.6'
+    delete legacy.exports['./native-operation']
+    delete legacy.exports['./native-operation-context']
+    await writeFile(archiveManifest, JSON.stringify(legacy))
+    expectSuccess(run('node', [verifier, legacy.version, expected, '--staged']))
+    await writeFile(archiveManifest, originalManifest)
 
     expectSuccess(run('bash', [...rollback, digest]))
     await rm(backup)
