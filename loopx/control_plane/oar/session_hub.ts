@@ -46,6 +46,7 @@ import type {
 } from "@botiverse/oar";
 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
+import { requireNonEmptyString } from "../runtime_decode.ts";
 import {
   createLoopbackCallbackTool,
   LoopxControlPlaneMcpBridge,
@@ -325,6 +326,300 @@ export type StreamEventSink = (event: Record<string, unknown>) => void;
 
 const DEFAULT_MAX_BUFFERED_RECORDS = 4_096;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VALID_PERMISSION_MODES = new Set<string>([
+  "read_only",
+  "workspace_write",
+  "inherit",
+  "unrestricted_explicit",
+]);
+const VALID_TOOL_SCOPES = new Set<string>(["read_only", "disabled", "default"]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function optionalStringField(raw: Record<string, unknown>, snake: string, camel?: string): string | undefined {
+  const value = raw[snake] !== undefined ? raw[snake] : (camel ? raw[camel] : undefined);
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new EffectRuntimeRequestError(`${snake} must be a string`, "invalid_request");
+  }
+  return value;
+}
+
+function optionalBooleanField(raw: Record<string, unknown>, snake: string, camel?: string): boolean | undefined {
+  const value = raw[snake] !== undefined ? raw[snake] : (camel ? raw[camel] : undefined);
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "boolean") {
+    throw new EffectRuntimeRequestError(`${snake} must be a boolean`, "invalid_request");
+  }
+  return value;
+}
+
+function optionalNumberField(raw: Record<string, unknown>, snake: string, camel?: string): number | undefined {
+  const value = raw[snake] !== undefined ? raw[snake] : (camel ? raw[camel] : undefined);
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new EffectRuntimeRequestError(`${snake} must be a finite number`, "invalid_request");
+  }
+  return value;
+}
+
+function optionalStringArrayField(
+  raw: Record<string, unknown>,
+  snake: string,
+  camel?: string,
+): readonly string[] | undefined {
+  const value = raw[snake] !== undefined ? raw[snake] : (camel ? raw[camel] : undefined);
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+    throw new EffectRuntimeRequestError(`${snake} must be an array of strings`, "invalid_request");
+  }
+  return value as readonly string[];
+}
+
+export function decodeOpenSessionParams(raw: Record<string, unknown>): OpenOarSessionParams {
+  const runtimeId = requireNonEmptyString(
+    raw.runtime_id !== undefined ? raw.runtime_id : raw.runtimeId,
+    "runtime_id",
+  );
+  const cwd = requireNonEmptyString(raw.cwd, "cwd");
+  const sessionKey = optionalStringField(raw, "session_key", "sessionKey");
+  const rawPermissionMode = optionalStringField(raw, "permission_mode", "permissionMode");
+  if (rawPermissionMode !== undefined && !VALID_PERMISSION_MODES.has(rawPermissionMode)) {
+    throw new EffectRuntimeRequestError(
+      `Unsupported permission_mode '${rawPermissionMode}'`,
+      "invalid_request",
+    );
+  }
+  const rawUserQuestions = optionalStringField(raw, "user_questions", "userQuestions");
+  if (rawUserQuestions !== undefined && rawUserQuestions !== "host") {
+    throw new EffectRuntimeRequestError(
+      `Unsupported user_questions mode '${rawUserQuestions}'`,
+      "invalid_request",
+    );
+  }
+  const rawOutputSchema = raw.output_schema !== undefined ? raw.output_schema : raw.outputSchema;
+  if (rawOutputSchema !== undefined && rawOutputSchema !== null && !isPlainRecord(rawOutputSchema)) {
+    throw new EffectRuntimeRequestError("output_schema must be an object", "invalid_request");
+  }
+  const rawEnv = raw.env;
+  let env: Record<string, string | null> | undefined;
+  if (rawEnv !== undefined && rawEnv !== null) {
+    if (!isPlainRecord(rawEnv)) {
+      throw new EffectRuntimeRequestError("env must be an object", "invalid_request");
+    }
+    env = {};
+    for (const [k, v] of Object.entries(rawEnv)) {
+      if (v !== null && typeof v !== "string") {
+        throw new EffectRuntimeRequestError(`env.${k} must be a string or null`, "invalid_request");
+      }
+      env[k] = v;
+    }
+  }
+  const rawMcpServers = raw.mcp_servers !== undefined ? raw.mcp_servers : raw.mcpServers;
+  if (rawMcpServers !== undefined && rawMcpServers !== null && !Array.isArray(rawMcpServers)) {
+    throw new EffectRuntimeRequestError("mcp_servers must be an array", "invalid_request");
+  }
+  const rawFork = raw.fork;
+  if (rawFork !== undefined && rawFork !== null && !isPlainRecord(rawFork)) {
+    throw new EffectRuntimeRequestError("fork must be an object", "invalid_request");
+  }
+  const rawToolScope = optionalStringField(raw, "tool_scope", "toolScope");
+  if (rawToolScope !== undefined && !VALID_TOOL_SCOPES.has(rawToolScope)) {
+    throw new EffectRuntimeRequestError(
+      `Unsupported tool_scope '${rawToolScope}'`,
+      "invalid_request",
+    );
+  }
+  const rawSessionLogUpload = optionalStringField(raw, "session_log_upload", "sessionLogUpload");
+  if (rawSessionLogUpload !== undefined && rawSessionLogUpload !== "off") {
+    throw new EffectRuntimeRequestError(
+      `Unsupported session_log_upload '${rawSessionLogUpload}'`,
+      "invalid_request",
+    );
+  }
+  const rawNativeMemoryDefault = optionalStringField(raw, "native_memory_default", "nativeMemoryDefault");
+  if (rawNativeMemoryDefault !== undefined && rawNativeMemoryDefault !== "off") {
+    throw new EffectRuntimeRequestError(
+      `Unsupported native_memory_default '${rawNativeMemoryDefault}'`,
+      "invalid_request",
+    );
+  }
+  const rawCallbackTools = raw.callback_tools !== undefined ? raw.callback_tools : raw.callbackTools;
+  if (rawCallbackTools !== undefined && rawCallbackTools !== null && !Array.isArray(rawCallbackTools)) {
+    throw new EffectRuntimeRequestError("callback_tools must be an array", "invalid_request");
+  }
+  const rawScriptedTurns = raw.scripted_turns !== undefined ? raw.scripted_turns : raw.scriptedTurns;
+  if (rawScriptedTurns !== undefined && rawScriptedTurns !== null && !Array.isArray(rawScriptedTurns)) {
+    throw new EffectRuntimeRequestError("scripted_turns must be an array", "invalid_request");
+  }
+
+  return {
+    ...(sessionKey !== undefined ? { sessionKey } : {}),
+    runtimeId,
+    cwd,
+    ...(rawPermissionMode !== undefined ? { permissionMode: rawPermissionMode as LoopxPermissionMode } : {}),
+    ...(optionalStringField(raw, "provider") !== undefined ? { provider: optionalStringField(raw, "provider") } : {}),
+    ...(optionalStringField(raw, "model") !== undefined ? { model: optionalStringField(raw, "model") } : {}),
+    ...(optionalStringField(raw, "effort") !== undefined ? { effort: optionalStringField(raw, "effort") } : {}),
+    ...(optionalNumberField(raw, "max_tokens", "maxTokens") !== undefined
+      ? { maxTokens: optionalNumberField(raw, "max_tokens", "maxTokens") }
+      : {}),
+    ...(optionalStringField(raw, "service_tier", "serviceTier") !== undefined
+      ? { serviceTier: optionalStringField(raw, "service_tier", "serviceTier") }
+      : {}),
+    ...(optionalStringField(raw, "resume") !== undefined ? { resume: optionalStringField(raw, "resume") } : {}),
+    ...(rawFork ? { fork: rawFork as unknown as SessionFork } : {}),
+    ...(optionalStringField(raw, "name") !== undefined ? { name: optionalStringField(raw, "name") } : {}),
+    ...(optionalStringField(raw, "system_prompt", "systemPrompt") !== undefined
+      ? { systemPrompt: optionalStringField(raw, "system_prompt", "systemPrompt") }
+      : {}),
+    ...(optionalStringField(raw, "append_system_prompt", "appendSystemPrompt") !== undefined
+      ? { appendSystemPrompt: optionalStringField(raw, "append_system_prompt", "appendSystemPrompt") }
+      : {}),
+    ...(rawOutputSchema ? { outputSchema: rawOutputSchema } : {}),
+    ...(optionalStringArrayField(raw, "additional_directories", "additionalDirectories") !== undefined
+      ? { additionalDirectories: optionalStringArrayField(raw, "additional_directories", "additionalDirectories") }
+      : {}),
+    ...(optionalStringArrayField(raw, "disallowed_tools", "disallowedTools") !== undefined
+      ? { disallowedTools: optionalStringArrayField(raw, "disallowed_tools", "disallowedTools") }
+      : {}),
+    ...(rawToolScope !== undefined
+      ? { toolScope: rawToolScope as "read_only" | "disabled" | "default" }
+      : {}),
+    ...(optionalStringField(raw, "write_directory", "writeDirectory") !== undefined
+      ? { writeDirectory: optionalStringField(raw, "write_directory", "writeDirectory") }
+      : {}),
+    ...(optionalStringField(raw, "executable_path", "executablePath") !== undefined
+      ? { executablePath: optionalStringField(raw, "executable_path", "executablePath") }
+      : {}),
+    ...(env !== undefined ? { env } : {}),
+    ...(optionalStringArrayField(raw, "launch_args", "launchArgs") !== undefined
+      ? { launchArgs: optionalStringArrayField(raw, "launch_args", "launchArgs") }
+      : {}),
+    ...(Array.isArray(rawMcpServers) ? { mcpServers: rawMcpServers as readonly McpServer[] } : {}),
+    ...(optionalBooleanField(raw, "attach_control_plane_mcp", "attachControlPlaneMcp") !== undefined
+      ? { attachControlPlaneMcp: optionalBooleanField(raw, "attach_control_plane_mcp", "attachControlPlaneMcp") }
+      : {}),
+    ...(Array.isArray(rawCallbackTools)
+      ? { callbackTools: rawCallbackTools as readonly LoopbackCallbackToolConfig[] }
+      : {}),
+    ...(optionalNumberField(raw, "retained_bytes", "retainedBytes") !== undefined
+      ? { retainedBytes: optionalNumberField(raw, "retained_bytes", "retainedBytes") }
+      : {}),
+    ...(optionalBooleanField(raw, "goals") !== undefined ? { goals: optionalBooleanField(raw, "goals") } : {}),
+    ...(rawUserQuestions === "host" ? { userQuestions: "host" as const } : {}),
+    ...(optionalBooleanField(raw, "end_turn_processes_on_abort", "endTurnProcessesOnAbort") !== undefined
+      ? { endTurnProcessesOnAbort: optionalBooleanField(raw, "end_turn_processes_on_abort", "endTurnProcessesOnAbort") }
+      : {}),
+    ...(rawSessionLogUpload === "off" ? { sessionLogUpload: "off" as const } : {}),
+    ...(rawNativeMemoryDefault === "off" ? { nativeMemoryDefault: "off" as const } : {}),
+    ...(Array.isArray(rawScriptedTurns)
+      ? { scriptedTurns: rawScriptedTurns as OpenOarSessionParams["scriptedTurns"] }
+      : {}),
+  };
+}
+
+function decodeTurnGrantInput(raw: unknown): TurnCapabilityGrantInput {
+  if (!isPlainRecord(raw)) {
+    throw new EffectRuntimeRequestError("grant must be an object", "invalid_request");
+  }
+  const goalId = requireNonEmptyString(raw.goal_id !== undefined ? raw.goal_id : raw.goalId, "grant.goal_id");
+  const turnId = requireNonEmptyString(raw.turn_id !== undefined ? raw.turn_id : raw.turnId, "grant.turn_id");
+  const actorId = requireNonEmptyString(raw.actor_id !== undefined ? raw.actor_id : raw.actorId, "grant.actor_id");
+  const allowWrite = optionalBooleanField(raw, "allow_write", "allowWrite");
+  if (allowWrite === undefined) {
+    throw new EffectRuntimeRequestError("grant.allow_write must be a boolean", "invalid_request");
+  }
+  const goalInstanceId = optionalStringField(raw, "goal_instance_id", "goalInstanceId");
+  const leaseEpoch = optionalNumberField(raw, "lease_epoch", "leaseEpoch");
+  const sqliteAuthorityDir = optionalStringField(raw, "sqlite_authority_dir", "sqliteAuthorityDir");
+  return {
+    goalId,
+    ...(goalInstanceId !== undefined ? { goalInstanceId } : {}),
+    turnId,
+    actorId,
+    ...(leaseEpoch !== undefined ? { leaseEpoch } : {}),
+    allowWrite,
+    ...(sqliteAuthorityDir !== undefined ? { sqliteAuthorityDir } : {}),
+  };
+}
+
+export function decodeSendPromptParams(raw: Record<string, unknown>): SendPromptParams {
+  const sessionKey = requireNonEmptyString(
+    raw.session_key !== undefined ? raw.session_key : raw.sessionKey,
+    "session_key",
+  );
+  const input = requireNonEmptyString(raw.input, "input");
+  const inputId = optionalStringField(raw, "input_id", "inputId");
+  const timeoutMs = optionalNumberField(raw, "timeout_ms", "timeoutMs");
+  if (timeoutMs !== undefined && timeoutMs <= 0) {
+    throw new EffectRuntimeRequestError("timeout_ms must be a positive number", "invalid_request");
+  }
+  const grant = raw.grant !== undefined && raw.grant !== null ? decodeTurnGrantInput(raw.grant) : undefined;
+  return {
+    sessionKey,
+    input,
+    ...(inputId !== undefined ? { inputId } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(grant !== undefined ? { grant } : {}),
+  };
+}
+
+export function decodeAnswerQuestionParams(raw: Record<string, unknown>): AnswerQuestionParams {
+  const sessionKey = requireNonEmptyString(
+    raw.session_key !== undefined ? raw.session_key : raw.sessionKey,
+    "session_key",
+  );
+  const requestId = requireNonEmptyString(
+    raw.request_id !== undefined ? raw.request_id : raw.requestId,
+    "request_id",
+  );
+  const rawAnswer = raw.answer;
+  if (!isPlainRecord(rawAnswer)) {
+    throw new EffectRuntimeRequestError("answer must be an object", "invalid_request");
+  }
+  const kind = rawAnswer.kind;
+  if (kind === "declined") {
+    const reason = optionalStringField(rawAnswer, "reason");
+    return {
+      sessionKey,
+      requestId,
+      answer: { kind: "declined", ...(reason !== undefined ? { reason } : {}) },
+    };
+  }
+  if (kind === "answered") {
+    const rawAnswers = rawAnswer.answers;
+    if (!isPlainRecord(rawAnswers)) {
+      throw new EffectRuntimeRequestError("answer.answers must be an object", "invalid_request");
+    }
+    const answers: Record<string, { readonly selected?: readonly string[]; readonly text?: string }> = {};
+    for (const [questionId, value] of Object.entries(rawAnswers)) {
+      if (!isPlainRecord(value)) {
+        throw new EffectRuntimeRequestError(
+          `answer.answers.${questionId} must be an object`,
+          "invalid_request",
+        );
+      }
+      const selected = optionalStringArrayField(value, "selected");
+      const text = optionalStringField(value, "text");
+      answers[questionId] = {
+        ...(selected !== undefined ? { selected } : {}),
+        ...(text !== undefined ? { text } : {}),
+      };
+    }
+    return {
+      sessionKey,
+      requestId,
+      answer: { kind: "answered", answers },
+    };
+  }
+  throw new EffectRuntimeRequestError(
+    "answer.kind must be 'answered' or 'declined'",
+    "invalid_request",
+  );
+}
 
 /**
  * OAR requires every `inputId` to be a valid UUID. Pass valid UUIDs through
@@ -817,10 +1112,13 @@ export class OarSessionHub {
     onEvent?: StreamEventSink,
   ): Promise<Record<string, unknown>> {
     const entry = this.requireEntry(params.sessionKey);
+    if (entry.activeTurnAbort !== null) {
+      throw new EffectRuntimeRequestError(
+        `OAR session '${entry.sessionKey}' already has an active prompt in flight`,
+        "oar_session_busy",
+      );
+    }
     entry.lastActivityMs = Date.now();
-    const grant = params.grant && entry.mcpBridge
-      ? entry.mcpBridge.issueTurnGrant(params.grant)
-      : null;
     const turnAbort = new AbortController();
     entry.activeTurnAbort = turnAbort;
     const normalizedInputId = normalizeOarInputId(params.inputId);
@@ -841,7 +1139,11 @@ export class OarSessionHub {
         )
       : null;
     const startRecordIndex = entry.records.length;
+    let grant: ReturnType<LoopxControlPlaneMcpBridge["issueTurnGrant"]> | null = null;
     try {
+      grant = params.grant && entry.mcpBridge
+        ? entry.mcpBridge.issueTurnGrant(params.grant)
+        : null;
       const run = await promptAndWait(entry.session, params.input, {
         ...(normalizedInputId !== undefined ? { inputId: normalizedInputId } : {}),
         ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
@@ -861,11 +1163,11 @@ export class OarSessionHub {
       throw normalizeOarError(error);
     } finally {
       unsubscribeEvents?.();
+      if (grant && entry.mcpBridge) {
+        entry.mcpBridge.revokeGrantIfMatching(grant.grantId, "turn_completed");
+      }
       if (entry.activeTurnAbort === turnAbort) {
         entry.activeTurnAbort = null;
-      }
-      if (grant && entry.mcpBridge) {
-        entry.mcpBridge.revokeActiveGrant("turn_completed");
       }
       entry.lastActivityMs = Date.now();
     }

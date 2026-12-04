@@ -170,7 +170,7 @@ def _project_turn_start_required_reads(
 ) -> Mapping[str, object] | None:
     """Order evidence after selection and retain its source dispatch."""
 
-    if context_projector is not None:
+    if context_projector is not None and payload.get("status") != "goal_not_found":
         dispatch = context_projector(payload, dispatch)
     if dispatch:
         payload["turn_start_capability_hook_dispatch"] = {

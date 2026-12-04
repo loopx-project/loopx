@@ -49,28 +49,10 @@ from ...control_plane.turn_driver.host_candidate import (
 )
 from ...control_plane.turn_driver.host_failure import BuiltInHostError
 from ...entrypoint import pin_utf8_stdio
-from ..capabilities import HostHarnessCapabilities, _register_builtin_host_capabilities
+from ..dsh_capabilities import DSH_HOST_CAPABILITIES as DSH_HOST_CAPABILITIES
 from ..oar_client import OarHostError, OarSessionClient, default_oar_client
 from .host_failure_map import classify_dsh_failure, classify_dsh_terminal_reason
 from .turn_session import DshSession as DshSession, DshSessionPreparer
-
-DSH_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabilities(
-    HostHarnessCapabilities(
-        host_id="dsh",
-        integration_tier="in_tree_codesigned",
-        adapter_module="loopx.hosts.dsh",
-        supported_capabilities=(),
-        hook_events=(),
-        requires_utf8_stdio=True,
-        native_goal_primitive=False,
-        native_scheduler_primitive=False,
-        description=(
-            "DeepSeek Harness in-tree Turn adapter with typed failure mapping and "
-            "per-request max_tokens output limit only (no native input/context budget "
-            "management)."
-        ),
-    )
-)
 
 DEFAULT_MODEL = MANAGED_MODEL_DEFAULT
 DEFAULT_PROVIDER = MANAGED_PROVIDER_DEFAULT
@@ -469,6 +451,10 @@ def _execute_turn_host_request(
             }
             if prepare_session is not None:
                 session = prepare_session(request, work_identity, runner_arguments)
+                if session is None and _mapping(request.get("session")).get("action") == "start_new":
+                    # The SDK allocates a fresh ID for every unbound launch, including retries.
+                    # A failed prompt may already have created native session history.
+                    runner_arguments["session_id"] = None
                 if session is not None:
                     runner_arguments.update(session.runner_options())
             if before_prompt is not None:
@@ -533,16 +519,24 @@ def run_dsh_host(
     detail_read_instruction = None
     with ExitStack() as cleanup:
         if config.decision_capture_dir is not None:
-            from .context_pages import DSH_CAPTURE_READ_INSTRUCTION, dsh_context_pages
+            from .context_pages import (
+                DSH_CAPTURE_READ_INSTRUCTION,
+                DSH_CAPTURE_RECOVERY_INSTRUCTION,
+                dsh_context_pages,
+            )
 
-            native_read = cleanup.enter_context(
+            delivery = cleanup.enter_context(
                 dsh_context_pages(request, capture_dir=config.decision_capture_dir)
             )
-            if native_read is not None:
+            if delivery is not None:
+                reader, native_read = delivery
                 model_input = authority["_model_input"]
-                detail = {**model_input["detail_ref"], "dsh_read": native_read}
+                detail = {**model_input["detail_ref"], "full_decision": reader}
+                detail_read_instruction = DSH_CAPTURE_RECOVERY_INSTRUCTION
+                if native_read is not None:
+                    detail["dsh_read"] = native_read
+                    detail_read_instruction += DSH_CAPTURE_READ_INSTRUCTION
                 authority = {**authority, "_model_input": {**model_input, "detail_ref": detail}}
-                detail_read_instruction = DSH_CAPTURE_READ_INSTRUCTION
         return _execute_turn_host_request(
             request,
             authority,

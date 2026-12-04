@@ -7,13 +7,20 @@ from contextlib import AbstractContextManager
 import hashlib
 import json
 from pathlib import Path
-import re
 from typing import Literal, NoReturn, Protocol, overload
 
 from ...chat_store import ChatSessionStore, _atomic_write_json
-from ...control_plane.effect_runtime import effect_runtime_result
 from ...control_plane.runtime.time import timestamp_age_at_least
 from ...control_plane.turn_driver.transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION
+from .steward_monitor_scope import (
+    _MONITOR_TARGET_KEY_RE as _MONITOR_TARGET_KEY_RE,
+    normalize_steward_monitor_scope as normalize_steward_monitor_scope,
+    read_steward_monitor_scope as read_steward_monitor_scope,
+    steward_monitor_scope_lock as steward_monitor_scope_lock,
+    steward_monitor_scope_path as steward_monitor_scope_path,
+    write_steward_monitor_scope as write_steward_monitor_scope,
+    write_steward_monitor_scope_if as write_steward_monitor_scope_if,
+)
 
 TARGET = "steward-portfolio-watch"
 FOLLOWUP_TARGET_PREFIX = "steward-monitor-followup:"
@@ -22,7 +29,6 @@ STEWARD_BACKGROUND_CHANNEL_PREFIX = "manager.external.steward.background."
 ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS = 60
 ADVANCEMENT_ADMISSION_RETRY_SUFFIX = ".admission-retry"
 ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX = ".precommit-retry"
-_MONITOR_TARGET_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$")
 
 
 class StewardTodoRecord(dict[str, object]):
@@ -650,24 +656,6 @@ def steward_monitor_snapshot_path(
     )
 
 
-def steward_monitor_scope_path(
-    runtime_root: Path, goal_id: str, target_key: str
-) -> Path:
-    safe_goal = str(goal_id or "").strip()
-    safe_key = str(target_key or "").strip()
-    if not safe_goal or "/" in safe_goal or "\\" in safe_goal or ".." in safe_goal:
-        raise ValueError("invalid monitor scope goal_id")
-    if not _MONITOR_TARGET_KEY_RE.fullmatch(safe_key):
-        raise ValueError("invalid monitor scope target_key")
-    return (
-        Path(runtime_root).expanduser().resolve()
-        / "steward-monitors"
-        / safe_goal
-        / "scopes"
-        / f"{safe_key}.json"
-    )
-
-
 def steward_monitor_delivery_dir(runtime_root: Path, goal_id: str) -> Path:
     safe_goal = str(goal_id or "").strip()
     if not safe_goal or "/" in safe_goal or "\\" in safe_goal or ".." in safe_goal:
@@ -678,49 +666,6 @@ def steward_monitor_delivery_dir(runtime_root: Path, goal_id: str) -> Path:
         / safe_goal
         / "deliveries"
     )
-
-
-def normalize_steward_monitor_scope(
-    signal_scope: Mapping[str, object] | None,
-) -> dict[str, object] | None:
-    if signal_scope is None:
-        return None
-    normalized = effect_runtime_result(
-        "collaboration.steward.monitor.signal_scope.normalize",
-        {"signal_scope": {str(k): v for k, v in signal_scope.items()}},
-    ).get("signal_scope")
-    if not isinstance(normalized, Mapping):
-        return None
-    return {str(k): v for k, v in normalized.items()}
-
-
-def write_steward_monitor_scope(
-    runtime_root: Path,
-    goal_id: str,
-    target_key: str,
-    signal_scope: Mapping[str, object],
-) -> dict[str, object]:
-    normalized = normalize_steward_monitor_scope(signal_scope)
-    if normalized is None:
-        raise ValueError("signal_scope cannot be empty")
-    path = steward_monitor_scope_path(runtime_root, goal_id, target_key)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_json(path, normalized)
-    return normalized
-
-
-def read_steward_monitor_scope(
-    runtime_root: Path, goal_id: str, target_key: str
-) -> dict[str, object] | None:
-    if not target_key or not _MONITOR_TARGET_KEY_RE.fullmatch(str(target_key)):
-        return None
-    path = steward_monitor_scope_path(runtime_root, goal_id, target_key)
-    if not path.is_file():
-        return None
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, Mapping):
-        raise ValueError("invalid persisted steward monitor scope")
-    return normalize_steward_monitor_scope(raw)
 
 
 _GOVERNANCE_TASK_CONTEXT_KEYS = frozenset({

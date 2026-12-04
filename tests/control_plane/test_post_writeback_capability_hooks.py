@@ -1426,6 +1426,19 @@ def test_todo_complete_survives_unreadable_periodic_report_machine_store(
     assert payload["completed"] is True
 
 
+def _project_written_report(tmp_path, runtime_root, registry_path):
+    return build_periodic_report_post_writeback_projection(
+        payload={
+            "state": {"path": str(tmp_path / "goal.md")},
+            "json_path": str(_projection_run_path(runtime_root)),
+        },
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id="goal-1",
+        agent_id="agent-1",
+    )
+
+
 def test_periodic_report_projection_reduces_durable_successor_transition(
     tmp_path,
 ) -> None:
@@ -1446,16 +1459,7 @@ def test_periodic_report_projection_reduces_durable_successor_transition(
         ],
     )
 
-    projection = build_periodic_report_post_writeback_projection(
-        payload={
-            "state": {"path": str(tmp_path / "goal.md")},
-            "json_path": str(_projection_run_path(runtime_root)),
-        },
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id="goal-1",
-        agent_id="agent-1",
-    )
+    projection = _project_written_report(tmp_path, runtime_root, registry_path)
 
     receipt = projection["stage_completion"]
     assert receipt["transition"] == "successor_frontier_settled"
@@ -2661,16 +2665,7 @@ def test_periodic_report_projection_carries_peer_lane_progress(
         ],
     )
 
-    projection = build_periodic_report_post_writeback_projection(
-        payload={
-            "state": {"path": str(tmp_path / "goal.md")},
-            "json_path": str(_projection_run_path(runtime_root)),
-        },
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id="goal-1",
-        agent_id="agent-1",
-    )
+    projection = _project_written_report(tmp_path, runtime_root, registry_path)
 
     items = projection["project_progress"]["items"]
     assert [(item["content_kind"], item["title"]) for item in items] == [
@@ -2706,16 +2701,7 @@ def test_periodic_report_projection_drops_facts_a_peer_already_delivered(
     )
 
     def projection() -> dict[str, object]:
-        return build_periodic_report_post_writeback_projection(
-            payload={
-                "state": {"path": str(tmp_path / "goal.md")},
-                "json_path": str(_projection_run_path(runtime_root)),
-            },
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            goal_id="goal-1",
-            agent_id="agent-1",
-        )
+        return _project_written_report(tmp_path, runtime_root, registry_path)
 
     first = projection()
     facts = first["project_progress"]["items"]

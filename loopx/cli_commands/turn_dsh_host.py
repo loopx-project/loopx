@@ -3,13 +3,13 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping
 import hashlib
-from importlib.metadata import version as version
 import json
 import os
 from pathlib import Path
 from typing import Any
 
 from ..hosts.dsh.turn_host_adapter import DshHostConfig, DshSession, run_dsh_host
+from ..hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from ..control_plane.turn_driver.codex_sessions import (
     _lineage,
@@ -20,6 +20,7 @@ from ..control_plane.turn_driver.codex_sessions import (
 from ..control_plane.turn_driver.execution_profile import managed_execution_profile
 from ..control_plane.turn_driver.host_binding import dsh_operation_module_path, dsh_output_token_budget
 from ..control_plane.turn_driver.host_failure import BuiltInHostError
+from ..control_plane.effect_program import SettlementBindingKind
 from ..hosts.dsh.turn_host_adapter import resolve_dsh_home
 from ..control_plane.operator_credential import (
     OPERATOR_CREDENTIAL_ENV_VARS,
@@ -57,6 +58,8 @@ def _prepare_dsh_session(
     request: Mapping[str, Any],
     identity: Mapping[str, Any],
     arguments: Mapping[str, Any],
+    *,
+    on_session_stored: Callable[[dict[str, Any]], None] | None = None,
 ) -> DshSession | None:
     plan = request.get("session") or {}
     action = plan.get("action")
@@ -91,7 +94,7 @@ def _prepare_dsh_session(
         def selected_binding() -> dict[str, Any] | None:
             return select_codex_cli_session(
                 runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
-                goal_admission=goal_admission, ordinary_dsh=True,
+                goal_admission=goal_admission, session_file=DSH_SDK_SESSION_FILE,
             )
 
         original = selected_binding()
@@ -99,6 +102,7 @@ def _prepare_dsh_session(
             if profile_digest is None:
                 return None
             raise BuiltInHostError("dsh_session_binding_missing", failure_kind="contract_rejected")
+        native_id = original["session_id"]
         if (original["session_profile_digest"] != profile_digest
                 or original.get("goal_ref") != request.get("goal_ref")):
             raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
@@ -107,26 +111,33 @@ def _prepare_dsh_session(
             if selected_binding() != original:
                 raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
 
-        return DshSession(session_id=original["session_id"], confirm_resume=confirm_resume)
+        return DshSession(session_id=native_id, confirm_resume=confirm_resume)
 
-    binding_path = _session_path(runtime_root, lineage, session_scope=session_scope, ordinary_dsh=True)
+    binding_path = _session_path(
+        runtime_root, lineage, session_scope=session_scope, session_file=DSH_SDK_SESSION_FILE,
+    )
     if binding_path.exists() or binding_path.is_symlink():
         raise BuiltInHostError("dsh_session_binding_conflict", failure_kind="contract_rejected")
 
     def store_created(native_id: str) -> None:
+        written_doc: dict[str, Any] | None = None
+
         def store() -> None:
-            _store_codex_cli_session(
+            nonlocal written_doc
+            written_doc = _store_codex_cli_session(
                 runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
                 session_id=native_id, goal_ref=request.get("goal_ref"),
-                session_profile_digest=profile_digest, ordinary_dsh=True, require_absent=True,
+                session_profile_digest=profile_digest, session_file=DSH_SDK_SESSION_FILE, require_absent=True,
             )
 
         if goal_admission is None:
             store()
         else:
             goal_admission.accept_result(store)
+        if written_doc is not None and on_session_stored is not None:
+            on_session_stored(written_doc)
 
-    return DshSession(store_created=store_created)
+    return DshSession(session_id=None, store_created=store_created)
 
 
 def build_dsh_host_runner(
@@ -137,8 +148,19 @@ def build_dsh_host_runner(
     runtime_root: Path,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     before_prompt: Callable[[], None] | None = None,
+    on_session_stored: Callable[[dict[str, Any]], None] | None = None,
 ) -> DshHostRunner:
     """Bind CLI-owned DSH options to the in-process Turn host adapter."""
+    resume_turn_key = getattr(args, "resume_turn_key", None)
+    if getattr(args, "execute", False) and resume_turn_key and not args.dsh_runner:
+        from ..control_plane.turn_driver.journal_store import turn_journal_path
+        from ..hosts.dsh.context_pages import reclaim_abandoned_context_pages
+
+        # Recover old SDK page copies even when paging is off and the
+        # driver can replay the Turn without invoking the host.
+        journal = turn_journal_path(runtime_root, goal_id=args.goal_id, turn_key=resume_turn_key)
+        reclaim_abandoned_context_pages(journal.parent / "decisions")
+
     # The Turn planner and this host launch receive the same already-resolved
     # environment. Forward only the operator provider pair: unrelated service
     # variables are not part of the child host's credential contract.
@@ -177,6 +199,7 @@ def build_dsh_host_runner(
             config=config,
             prepare_session=lambda req, identity, arguments: _prepare_dsh_session(
                 runtime_root, goal_admission, req, identity, arguments,
+                on_session_stored=on_session_stored,
             ),
             before_prompt=before_prompt,
         )
@@ -240,3 +263,14 @@ def build_dsh_operation_host_runner(
         return run_dsh_operation_host(request, **options)
 
     return run
+
+
+def native_dispatch_operation(args: argparse.Namespace, binding_kind: SettlementBindingKind) -> str | None:
+    """Select the SDK launch guard that also binds the pre-prompt receipt."""
+    if (
+        getattr(args, "dsh_operation_module", None)
+        or getattr(args, "dsh_runner", None)
+        or binding_kind not in (SettlementBindingKind.TODO, SettlementBindingKind.AUTONOMOUS_REPLAN)
+    ):
+        return None
+    return "dsh_turn_launch"

@@ -105,35 +105,23 @@ def test_history_todo_filter_avoids_prefix_collisions() -> None:
     ]
 
 
+def _completed_evidence_read(*, event_id, recorded_at):
+    return {
+        "event_kind": "evidence_log_read",
+        "status": "completed",
+        "goal_id": "public-goal",
+        "agent_id": "codex-agent",
+        "event_id": event_id,
+        "recorded_at": recorded_at,
+        "details": {"command": "loopx evidence-log"},
+    }
+
+
 def test_chronology_normalizes_offsets_for_receipts_ledger_and_frontier() -> None:
     receipt_events = [
-        {
-            "event_kind": "evidence_log_read",
-            "status": "completed",
-            "goal_id": "public-goal",
-            "agent_id": "codex-agent",
-            "event_id": "read-early",
-            "recorded_at": "2026-08-18T10:00:00+08:00",
-            "details": {"command": "loopx evidence-log"},
-        },
-        {
-            "event_kind": "evidence_log_read",
-            "status": "completed",
-            "goal_id": "public-goal",
-            "agent_id": "codex-agent",
-            "event_id": "read-late",
-            "recorded_at": "2026-08-18T03:00:00Z",
-            "details": {"command": "loopx evidence-log"},
-        },
-        {
-            "event_kind": "evidence_log_read",
-            "status": "completed",
-            "goal_id": "public-goal",
-            "agent_id": "codex-agent",
-            "event_id": "read-overflow",
-            "recorded_at": "9999-12-31T23:59:59-23:59",
-            "details": {"command": "loopx evidence-log"},
-        },
+        _completed_evidence_read(event_id="read-early", recorded_at="2026-08-18T10:00:00+08:00"),
+        _completed_evidence_read(event_id="read-late", recorded_at="2026-08-18T03:00:00Z"),
+        _completed_evidence_read(event_id="read-overflow", recorded_at="9999-12-31T23:59:59-23:59"),
     ]
     receipts = project_evidence_log_read_receipts(receipt_events)
     assert [row["event_id"] for row in receipts] == [

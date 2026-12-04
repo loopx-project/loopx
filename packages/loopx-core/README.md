@@ -67,7 +67,7 @@ Python 3.11+ is required. Import and help work before Node is installed.
 A fresh `status` read and governed tasks use the TypeScript runtime. The first
 task checks the caller's Node before creating Goal state, including when the
 Effect daemon is already running. If it reports `node_unavailable`, install or
-activate Node.js 22.22.3+ on PATH, run `loopx doctor --deep`, and repeat the
+activate Node.js 24.21.0+ on PATH, run `loopx doctor --deep`, and repeat the
 same start command.
 Execution also requires the existing SQLite reliability checks and the selected
 host's prerequisites.
@@ -186,6 +186,11 @@ ordinary distribution. Do not co-install or overlay them. Return to the ordinary
 installation by switching back to its environment; preserve task state and
 reconcile the original attempt before changing an execution owner. There is no
 new default, migration, automatic upgrade, PyPI publication or platform release.
+
+Use `loopx update check` and `loopx update plan` to read the active Python
+installation owner. To try a newer split release, install its matching package
+set in a separate environment and run `loopx doctor --installation-only --deep`
+from that environment before switching the executable.
 
 This is the first independently installable core-artifact slice of R1/M3 in the
 [small-kernel RFC](../../docs/architecture/rfcs/monorepo-distribution-split-v0.md).

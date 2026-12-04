@@ -150,6 +150,18 @@ export function turnScopedCliSettlementPlan(params: JsonObject): SettlementPlan 
     throw new Error("settlement plan GoalRef is invalid or does not match identity");
   }
   const inFlight = params.delivery_boundary === "in_flight_continuation";
+  const auxiliaryPollCommitted = params.auxiliary_monitor_poll_committed === undefined ? false
+    : requireBoolean(params.auxiliary_monitor_poll_committed, "auxiliary_monitor_poll_committed");
+  const monitorGuidance = auxiliaryPollCommitted
+    ? "The auxiliary Monitor poll is committed. Settle the original advancement under this identity. " +
+      "The observation requires neither refresh nor spend."
+    : "For an admitted open continuous Monitor whose observation is unavailable, " +
+      "use this original identity for typed blocked outcome_gap; it settles without " +
+      "poll or spend and preserves observation clocks/hash/generation. " +
+      "A successful check whose condition is unmet (including an absent watched file) is " +
+      "an unchanged observation, not unavailable: record quota monitor-poll with its actual " +
+      "result digest; it advances next_due_at from cadence without refresh or spend. " +
+      "An already committed Monitor poll needs neither refresh nor spend.";
   const autonomousReplan = (params.autonomous_replan === undefined ? false
     : requireBoolean(params.autonomous_replan, "autonomous_replan")) || identity.binding_kind === "autonomous_replan";
   const todoSemanticWriteback = identity.binding_kind === "todo" && !autonomousReplan
@@ -202,14 +214,7 @@ export function turnScopedCliSettlementPlan(params: JsonObject): SettlementPlan 
         "not this Turn's progress; use them to advance the task first. " +
         (!inFlight && identity.binding_kind === "todo" ? VISION_MATERIAL_CLOSEOUT_HINT + " " : "") +
         "Route elimination needs evidence; failure alone is not progress. outcome_gap requires " +
-        "semantic_closeout plus blocked + blocker/evidence IDs and continuation checks. " +
-        "For an admitted open continuous Monitor whose observation is unavailable, " +
-        "use this original identity for typed blocked outcome_gap; it settles without " +
-        "poll or spend and preserves observation clocks/hash/generation. " +
-        "A successful check whose condition is unmet (including an absent watched file) is " +
-        "an unchanged observation, not unavailable: record quota monitor-poll with its actual " +
-        "result digest; it advances next_due_at from cadence without refresh or spend. " +
-        "An already committed Monitor poll needs neither refresh nor spend." + inputHint,
+        "semantic_closeout plus blocked + blocker/evidence IDs and continuation checks. " + monitorGuidance + inputHint,
       idempotency_key_ref: "$.identity.effect_id", expected_receipt: "durable_writeback_receipt",
       command_template: writeback,
       ...(todoSemanticWriteback !== null ? {semantic_closeout_command_template: todoSemanticWriteback} : {}),

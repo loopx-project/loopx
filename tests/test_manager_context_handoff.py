@@ -730,7 +730,7 @@ def test_hook_keeps_decided_requests_open_until_receiver_returns_conclusion(
 def test_actual_manager_turn_delivers_and_reports_host_receipt(fixture, monkeypatch):
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
-    import loopx.chat_manager_context as manager_context
+    import loopx.chat.manager_context as manager_context
 
     root, registry, _session, turn, request = fixture
     original_registry = registry.read_bytes()

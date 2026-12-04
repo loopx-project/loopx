@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import signal
 import sqlite3
+from contextlib import contextmanager
 import hashlib
 import platform
 import subprocess
@@ -28,6 +29,9 @@ from tests.control_plane.turn_interruption_oracle import (
     REQUIREMENT,
     assert_export,
     assert_host_stopped,
+    assert_turn_observations,
+    jsonl_rows,
+    settlement_observations,
     spend_records,
 )
 from loopx.control_plane.quota.turn_envelope import (
@@ -40,10 +44,33 @@ from loopx.control_plane.coordination.runtime_shadow import (
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 
 ROOT = Path(__file__).resolve().parents[2]
-BOUNDARIES = (
-    "intent", "tool", "result", "writeback", "spend", "receipt", "revoked",
-    "retired_receipt",
-)
+# At each physical cut: writeback runs, debit runs, writeback receipts, debit receipts.
+CUTS = {
+    "intent": (0, 0, 0, 0),
+    "tool": (0, 0, 0, 0),
+    "result": (0, 0, 0, 0),
+    "writeback_before_effect": (0, 0, 0, 0),
+    "writeback_run_only": (1, 0, 0, 0),
+    "writeback": (1, 0, 1, 0),
+    "spend_before_effect": (1, 0, 1, 0),
+    "spend_run_only": (1, 1, 1, 0),
+    "spend": (1, 1, 1, 1),
+    "receipt": (1, 1, 1, 1),
+}
+RESTORE_AT = {
+    "revoked": "result",
+    "retired_receipt": "receipt",
+    "writeback_receipt_only": "writeback",
+    "spend_receipt_only": "spend",
+    "writeback_wrong_turn": "writeback",
+    "spend_wrong_turn": "spend",
+    "writeback_wrong_turn_no_receipt": "writeback_run_only",
+    "spend_wrong_turn_no_receipt": "spend_run_only",
+    "writeback_wrong_ref_no_receipt": "writeback_run_only",
+    "writeback_wrong_work_item_no_receipt": "writeback_run_only",
+    "spend_wrong_ref_no_receipt": "spend_run_only",
+}
+BOUNDARIES = (*CUTS, *RESTORE_AT)
 
 # Independent downstream: append EVERY received operation, deliberately no dedup.
 SERVICE = """import json,os,sqlite3,sys
@@ -59,31 +86,6 @@ for line in stream:
  Path(request['ack']).touch()
 """
 
-# Pauses the real CLI at an exact journal boundary. No production decision is replaced.
-DRIVER = """import os,signal,sys
-from pathlib import Path
-from loopx.control_plane.turn_driver import executor
-from loopx.cli import main
-original=executor._write_journal
-boundary=os.environ.get('FAULT_BOUNDARY','')
-root=Path(os.environ['FAULT_ROOT'])
-def checkpoint(path,journal,**kwargs):
- phases=journal.get('completed_phases',[])
- before=((boundary=='writeback' and phases==['host_execute','typed_result','validation','durable_writeback'])
-   or (boundary=='spend' and phases==['host_execute','typed_result','validation','durable_writeback','quota_spend']))
- if not before: original(path,journal,**kwargs)
- match=(before or (boundary=='intent' and journal.get('host_attempt_count')==1 and not phases)
-   or (boundary=='result' and phases==['host_execute','typed_result'])
-   or (boundary=='receipt' and journal.get('status')=='committed'))
- if match:
-  (root/'paused').write_text(boundary)
-  os.kill(os.getpid(),signal.SIGSTOP)
- if before: original(path,journal,**kwargs)
-executor._write_journal=checkpoint
-raise SystemExit(main(sys.argv[1:]))
-"""
-
-
 def wait_for(path: Path, process: subprocess.Popen, seconds: float = 30) -> None:
     deadline = time.monotonic() + seconds
     while not path.exists():
@@ -92,6 +94,52 @@ def wait_for(path: Path, process: subprocess.Popen, seconds: float = 30) -> None
         )
         assert time.monotonic() < deadline, f"no {path.name} within {seconds}s"
         time.sleep(0.02)
+
+
+@contextmanager
+def partial_business_record(runtime: Path, goal: str, step: str, boundary: str):
+    """Keep the original receipt while a business record is missing or names another Turn."""
+    index = runtime / "goals" / goal / "runs" / "index.jsonl"
+    original = index.read_bytes()
+    rows = jsonl_rows(index)
+    missing, = [row for row in rows if (row["classification"] == "quota_slot_spent") == (step == "spend")]
+    if "_wrong_" in boundary:
+        partial = json.loads(original.splitlines()[rows.index(missing)])
+        if "_wrong_ref" in boundary:
+            suffix = "quota_spend" if step == "spend" else "durable_writeback"
+            partial["effect_ref"] = "synthetic-other#" + suffix
+        elif "_wrong_work_item" in boundary:
+            partial["delivery_outcome"] = "outcome_gap"
+            partial["progress_observation"] = {
+                "schema_version": "typed_progress_observation_v0",
+                "result_class": "blocked",
+                "work_item_id": "synthetic-other",
+                "blocker_id": "synthetic-blocker",
+                "evidence_ids": ["synthetic-evidence"],
+            }
+        elif step == "writeback":
+            partial["settlement_identity"]["turn_instance_id"] = "synthetic-other"
+        else:
+            partial["turn_instance_id"] = "synthetic-other"
+        visible = [partial if row is missing else row for row in rows]
+    else:
+        visible = [row for row in rows if row is not missing]
+    artifacts = []
+    for field in ("json_path", "markdown_path"):
+        path = Path(missing[field])
+        assert path.parent == index.parent
+        saved = path.with_suffix(path.suffix + ".detached")
+        path.rename(saved)
+        artifacts.append((path, saved))
+    index.write_text("".join(json.dumps(row) + "\n" for row in visible))
+    try:
+        yield
+        assert jsonl_rows(index) == visible
+        assert all(not path.exists() for path, _ in artifacts)
+    finally:
+        for path, saved in artifacts:
+            saved.rename(path)
+        index.write_bytes(original)
 
 
 def fixture_module():
@@ -142,6 +190,8 @@ def setup_export(tmp_path, monkeypatch, provider, fifo):
     executable = f._write_fake_codex(tmp_path)
     injected = """
 import os,signal,subprocess
+with pathlib.Path('host-launches.jsonl').open('a') as launches:
+ launches.write(json.dumps({'pid':os.getpid(),'turn_key':re.search(r'"turn_key":"([^"]+)"',prompt).group(1)})+'\\n')
 pathlib.Path('host.pid').write_text(str(os.getpid()))
 pathlib.Path('received.txt').write_text(prompt)
 pathlib.Path('requirements-read.txt').write_text(pathlib.Path('docs/requirements.txt').read_text())
@@ -200,15 +250,12 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
         f, runtime, workspace, registry, base = setup_export(
             tmp_path, monkeypatch, provider, fifo
         )
-        driver = tmp_path / "driver.py"
-        driver.write_text(DRIVER)
+        driver = Path(__file__).with_name("turn_interruption_driver.py")
         environment = {
             **os.environ,
             "PYTHONPATH": str(ROOT),
             "FAULT_ROOT": str(tmp_path),
-            "FAULT_BOUNDARY": {
-                "revoked": "result", "retired_receipt": "receipt",
-            }.get(boundary, boundary),
+            "FAULT_BOUNDARY": RESTORE_AT.get(boundary, boundary),
             "LOOPX_USAGE_PING": "0",
         }
         output = tmp_path / "first.stdout"
@@ -248,6 +295,14 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             running.kill()
             running.wait(timeout=10)
             assert running.returncode == -signal.SIGKILL
+        def observe():
+            return settlement_observations(tmp_path, runtime, workspace, f.GOAL_ID)
+
+        at_cut = observe()
+        step = "spend" if boundary.startswith("spend") else "writeback"
+        writebacks, debits, wb_receipts, debit_receipts = CUTS[environment["FAULT_BOUNDARY"]]
+        assert_turn_observations(at_cut, plan, host=int(boundary != "intent"),
+            writebacks=writebacks, debits=debits, writeback_receipts=wb_receipts, debit_receipts=debit_receipts)
         if boundary in {"revoked", "retired_receipt"}:
             current = json.loads(registry.read_text())
             current["goals"][0]["status"] = "retired"
@@ -283,6 +338,20 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             assert "--host must match the journaled LoopX Turn plan" in refusal["error"]
             assert journals[0].read_bytes() == journal_bytes
             assert not spend_records(runtime, f.GOAL_ID)
+        held = None
+        if boundary.endswith("_receipt_only") or "_wrong_" in boundary:
+            with partial_business_record(runtime, f.GOAL_ID, step, boundary):
+                partial = observe()
+                refusal = subprocess.run([sys.executable, str(driver), *resume], cwd=ROOT,
+                    env=clean_env, capture_output=True, text=True, timeout=60)
+                held = json.loads(refusal.stdout)
+                (tmp_path / "partial-observation.json").write_text(json.dumps({
+                    "boundary": boundary, "provider": provider, "before_resume": partial, "after_resume": observe(),
+                    "exit_code": refusal.returncode, "response": held,
+                }))
+                assert refusal.returncode != 0, held
+                assert held["settlement_result"]["failure"]["kind"] == "effect_outcome_unknown", held
+                assert observe() == partial
         restarted = subprocess.run(
             [sys.executable, str(driver), *resume],
             cwd=ROOT,
@@ -333,6 +402,14 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             assert repeated.returncode == 0, repeated.stdout + repeated.stderr
             assert not any(json.loads(repeated.stdout)["effects"].values())
             assert len(spend_records(runtime, f.GOAL_ID)) == 1
+        final_observation = observe()
+        settled = int(boundary not in {"intent", "tool", "revoked"})
+        assert_turn_observations(final_observation, plan, host=int(boundary != "intent"),
+            writebacks=settled, debits=settled, writeback_receipts=settled, debit_receipts=settled)
+        if boundary.endswith("_run_only"):
+            event_kind = "refresh_state" if step == "writeback" else "quota_spend"
+            repaired, = [r for r in final_observation["receipts"] if r["event_kind"] == event_kind]
+            assert repaired["status"] == "receipt_repaired"
         assert_host_stopped(workspace)
         assert capture_path.read_bytes() == capture
         assert_export(workspace, downstream, 0 if boundary == "intent" else 1)
@@ -354,6 +431,9 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                         "boundary": boundary,
                         "signal": "SIGKILL",
                         "before": before,
+                        "at_cut": at_cut,
+                        "receipt_only_hold": held,
+                        "final_observation": final_observation,
                         "recovery": payload,
                         "downstream_calls": len(downstream_rows),
                         "downstream_records": downstream_rows,
@@ -411,6 +491,12 @@ def test_normal_export_control_uses_the_same_requirements_and_result(
         payload = json.loads(normal.stdout)
         assert normal.returncode == 0 and payload["status"] == "committed", payload
         assert len(spend_records(runtime, f.GOAL_ID)) == 1
+        journal, = [p for p in (runtime / "goals" / f.GOAL_ID / "turns").glob("*.json")
+                    if not p.name.endswith(".lock.holder.json")]
+        final_observation = settlement_observations(tmp_path, runtime, workspace, f.GOAL_ID)
+        assert_turn_observations(final_observation, json.loads(journal.read_text())["plan"], host=1,
+                                 writebacks=1, debits=1, writeback_receipts=1, debit_receipts=1,
+                                 instrumented=False)
         assert_export(workspace, downstream, 1)
         assert_host_stopped(workspace)
         with sqlite3.connect(downstream) as database:
@@ -426,6 +512,7 @@ def test_normal_export_control_uses_the_same_requirements_and_result(
                     "provider": provider,
                     "boundary": "normal",
                     "signal": None,
+                    "final_observation": final_observation,
                     "recovery": payload,
                     "downstream_calls": len(operations),
                     "downstream_records": operations,

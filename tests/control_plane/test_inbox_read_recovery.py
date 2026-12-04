@@ -211,3 +211,53 @@ def test_operation_source_appearing_after_committed_read_is_observed_on_next_rea
     with pytest.raises(ValueError):
         read_inbox(tmp_path, registry, "research", "worker")
     assert {p: p.read_bytes() for p in reads} == reads
+
+
+def test_inbox_pending_and_record_result_share_request_scope(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration import goal_instance_scope, inbox, operation_handoff
+
+    pending_revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def fake_tx(_root, _query, **_kwargs):
+        pending_revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"result": {"items": []}, "cursor_scope": "c1"}
+
+    def fake_handoffs(*_args, **_kwargs):
+        pending_revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"items": [], "pending_count": 0, "overflow": False, "next_cursor": None}
+
+    monkeypatch.setattr(inbox, "read_inbox_transaction", fake_tx)
+    monkeypatch.setattr(operation_handoff, "pending_operation_handoffs", fake_handoffs)
+    assert inbox.pending(tmp_path, "research", "worker") == {"items": []}
+    assert len(pending_revisions) == 2 and pending_revisions[0] is not None
+    assert len(set(pending_revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    result_revisions: list[str | None] = []
+    request_id = "a" * 64
+    row = {"request_id": request_id, "goal_id": "research", "agent_id": "worker"}
+
+    def fake_lifecycle(*_args, **_kwargs):
+        result_revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+
+    def fake_effect(method, _payload):
+        assert method == "collaboration.result.plan_publication"
+        result_revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"result_key": "conclusion", "replay": True}
+
+    monkeypatch.setattr(goal_instance_scope, "decide_collaboration_lifecycle", fake_lifecycle)
+    monkeypatch.setattr(inbox, "_request_lock", lambda *_a, **_kw: nullcontext())
+    monkeypatch.setattr(inbox, "_entry", lambda *_a, **_kw: row)
+    monkeypatch.setattr(inbox, "_receipt", lambda *_a, **_kw: ({"decision": "adopt"}, None))
+    monkeypatch.setattr(inbox, "result_paths", lambda _folder: [])
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", fake_effect)
+
+    out = inbox.record_result(tmp_path, row, "conclusion", "done", scope=SimpleNamespace())
+    assert out["ok"] is True
+    assert len(result_revisions) == 2 and result_revisions[0] is not None
+    assert len(set(result_revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

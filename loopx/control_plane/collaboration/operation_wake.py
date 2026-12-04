@@ -106,7 +106,7 @@ def _original_operation_turn(
     if not plan["launch_new_turn"]:
         return {**result, "state": "existing_turn"}
     try:
-        subprocess.Popen([*_pinned_module_command("loopx.cli"),
+        subprocess.Popen([*_pinned_module_command("loopx.entrypoint"),
             "--registry", configuration["registry_path"], "--runtime-root", str(runtime_root),
             "--format", "json", *arguments], cwd=workspace,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -214,7 +214,7 @@ def dispatch_confirmed_operation_wake(
                 proposal, action="wake",
                 binding_current=managed_operation_binding_current(runtime_root, parameters),
                 launch_context={"host": host,
-                                "operation_tools": bool(turn_host_arg_option(argv, "--dsh-operation-module")) if dsh else "--codex-operation-tools" in argv,
+                                "operation_tools": bool(turn_host_arg_option(argv, "--dsh-operation-module", strip=False)) if dsh else "--codex-operation-tools" in argv,
                                 "iteration_context": turn_host_arg_option(argv, "--iteration-context")},
                 executor_route={"goal_id": service.goal_id, "agent_id": binding["agent_id"],
                                 "todo_id": binding["todo_id"], "host_surface": "loopx-managed-dsh" if dsh else "loopx-managed-codex",

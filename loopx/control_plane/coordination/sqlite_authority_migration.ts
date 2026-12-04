@@ -32,6 +32,7 @@ import {
   sqliteAuthorityStoreSchemaDdl,
 } from "./sqlite_authority_store.ts";
 import {sqliteAuthorityRuntime} from "./sqlite_runtime.ts";
+import {closeSqliteAuthorityHandles} from "./sqlite_authority_pool.ts";
 
 export const SQLITE_AUTHORITY_STORE_V1_SCHEMA = "loopx_sqlite_authority_store_v0";
 const IDENTITY = /^sqlite:[0-9a-f]{32}$/;
@@ -98,6 +99,7 @@ export function migrateSqliteAuthorityStoreV1ToV2(
     return {...base, status: "planned", database_path: path, identity: inspection.value.identity,
       commits: inspection.value.commits, database_bytes_before: before};
   }
+  closeSqliteAuthorityHandles(path);
   return executeSqliteAuthorityMigration(path, goalId, inspection.value, before, options.expectedSequenceDigest);
 }
 

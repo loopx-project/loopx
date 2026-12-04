@@ -17,6 +17,8 @@ host loops that can wake an agent, ask LoopX whether work is allowed, write back
 validated state, and expose enough liveness for users and maintainers to reason
 about the work.
 
+See the [external dispatch recovery design](session-runtime-control-plane-adapter.md#recovering-an-external-dispatch-gh-c35-design) for the evidence a connector needs after losing a prompt reply.
+
 ## Connector Fields
 
 | Field | Meaning |

@@ -373,7 +373,7 @@ def test_steward_recovers_pre_execution_authorization_scope_failure(
     steward, monkeypatch, fault  # noqa: F811
 ):
     """A Steward turn rejected before model execution due to transient scope churn replays once stable."""
-    import loopx.chat_manager_context as manager_context
+    import loopx.chat.manager_context as manager_context
 
     store, runtime, provider, transport, _, _, _ = steward
     profile = "steward-app"

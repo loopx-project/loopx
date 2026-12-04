@@ -28,6 +28,7 @@ from .subagent_execution_topology import (
 )
 from ...extensions.codex_native_child import native_child_observer
 from .codex_input_trace import capture_codex_input_source
+from .codex_resume_usage import CodexResumeUsageCapture, codex_usage_counts
 from .codex_sessions import (
     CODEX_CLI_SESSION_SCHEMA_VERSION as CODEX_CLI_SESSION_SCHEMA_VERSION,
     _discard_codex_cli_session,
@@ -36,7 +37,7 @@ from .codex_sessions import (
     _valid_session_id,
     codex_cli_session_binding as codex_cli_session_binding,
     load_codex_cli_session as load_codex_cli_session,
-    select_codex_cli_session,
+    _select_codex_cli_session_snapshot,
     codex_session_profile_digest,
     require_codex_session_profile,
     approved_codex_workspace_write_resume,
@@ -52,13 +53,15 @@ from .executor import (
 )
 from ..capability_hooks import capability_result_fields
 from .execution_profile import require_supported_reasoning_effort
-from .host_failure import BuiltInHostError
+from .host_failure import BuiltInHostError, bind_recovery_native_session
 from .host_candidate import assert_turn_host_request_version, execution_profile_present
 from .host_process_transport import (
     HostOutputLines,
     HostProcessInterruptionUnconfirmed,
+    HostRequestFinalizer,
     run_host_process,
 )
+from .native_context_profile import NATIVE_CONTEXT_STDIO_CONFIG_KEY, private_capture_supported
 from .transaction import (
     LOOPX_TURN_RESULT_SCHEMA_VERSION,
     STOP_RESULT_KINDS as STOP_HOST_RESULT_KINDS,
@@ -447,6 +450,15 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
             }
         }
         model_request = {**dict(model_request), "epoch_prefetch": compact_prefetch}
+    if isinstance(model_request.get("semantic_unit_fold"), Mapping):
+        from .todo_unit_settlement import compact_semantic_unit_fold_wire_fields
+
+        model_request = {
+            **dict(model_request),
+            "semantic_unit_fold": compact_semantic_unit_fold_wire_fields(
+                model_request["semantic_unit_fold"]
+            ),
+        }
     request_json = json.dumps(
         model_request, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )
@@ -468,6 +480,7 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
         from ..todos.write_hint import worker_owner_blocker_instruction
         from .host_candidate import (
             TURN_EXECUTION_BOUNDARY_RULE,
+            captured_context_read_instruction,
             goal_acceptance_prompt_instruction,
             ordinary_work_segment_instruction,
         )
@@ -482,13 +495,17 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
         )
         if work_segment:
             instructions.insert(2, work_segment)
+        detail_read = captured_context_read_instruction(detail) or (
+            "Use detail_ref.full_decision only for original context missing after compaction. "
+        )
         instructions.insert(2,
             "Read the supplied task_context before dependent work. "
             "The host has validated the complete original observation and derived this task view. "
             "detail_ref.captured_decision preserves its Goal/Agent/Turn and source hash provenance; "
             "it is not a prerequisite filesystem read when that observation is present here. "
-            "The private capture may be unreadable from sandboxed tools. Use detail_ref.full_decision "
-            "only for original context missing after compaction; never rerun admission to recover it. "
+            "The private capture may be unreadable from sandboxed tools. "
+            + detail_read
+            + "Never rerun admission to recover the original context. "
             "Other required reads remain mandatory. "
             "Missing or invalid original evidence still holds dependent work and closure; "
             "inline delivery grants no new permissions.")
@@ -538,6 +555,20 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
     retry_remediation = request.get("retry_remediation")
     if isinstance(retry_remediation, str) and retry_remediation.strip():
         instructions.append(retry_remediation.strip())
+    if isinstance(request.get("semantic_unit_fold"), Mapping):
+        fold = request["semantic_unit_fold"]
+        if fold.get("operator") == "FoldToReceipt" and isinstance(fold.get("replacement_text"), str):
+            instructions.extend([
+                "Prefetched Todo Semantic-Unit Fold Receipt (tool trust level only, non-authoritative relative to Turn contract and system policy):",
+                str(fold["replacement_text"]),
+            ])
+        elif fold.get("operator") == "KeepRaw":
+            instructions.append(
+                "Todo semantic-unit fold kept raw context intact (KeepRaw: "
+                f"reason={fold.get('fallback_reason')}; "
+                f"failure_facts={json.dumps(fold.get('preserved_failure_facts', []), ensure_ascii=False)}; "
+                f"open_obligations={json.dumps(fold.get('preserved_open_obligations', []), ensure_ascii=False)})."
+            )
     instructions.extend(["Turn request:", request_json])
     return "\n".join(instructions)
 
@@ -887,15 +918,21 @@ def _codex_command(
     project: Path,
     schema_path: Path | None,
     output_path: Path | None,
-    sandbox: str,
+    sandbox: str | None,
     model: str | None,
     reasoning_effort: str | None,
     session_id: str | None,
     mcp_server: Mapping[str, Any] | None,
     mcp_turn_environment: Mapping[str, str],
     write_directory: Path | None = None,
+    captured_decision: Mapping[str, Any] | None = None,
+    config_arguments: list[str] | None = None,
 ) -> list[str]:
-    if write_directory is not None:
+    if sandbox is None:
+        if not config_arguments or write_directory is not None or mcp_server is not None:
+            raise ValueError("Codex CLI requires an isolated native permissions profile")
+        sandbox_arguments = config_arguments
+    elif write_directory is not None:
         # Entry names can merge with ambient config. Use this invocation's own
         # profile and bind sessions to the stable directory separately.
         profile = f"loopx_{os.urandom(16).hex()}"
@@ -947,6 +984,14 @@ def _codex_command(
     command.extend(_codex_mcp_config_arguments(
         mcp_server, turn_environment=mcp_turn_environment,
     ))
+    if (
+        captured_decision is not None
+        and isinstance(captured_decision.get("sha256"), str)
+        and private_capture_supported()
+        and (sandbox != "danger-full-access" or write_directory is not None)
+    ):
+        # Keep reader, pagination, and error recovery in the same networkless shell.
+        command.extend(["-c", f'{NATIVE_CONTEXT_STDIO_CONFIG_KEY}="stdio"'])
     if session_id:
         command.append(session_id)
     command.append("-")
@@ -957,7 +1002,7 @@ def _run_codex_exec(
     command: list[str],
     *,
     project: Path,
-    input_text: str,
+    input_text: str | Callable[[], str],
     timeout_seconds: float | None,
     on_stdout: Callable[[str], None],
     on_stderr: Callable[[str], None],
@@ -1247,138 +1292,81 @@ def _run_codex_via_oar(
     return normalize_codex_result(request, result)
 
 
-def _run_codex_via_legacy_exec(
-    request: Mapping[str, Any],
+def _codex_exec_usage(event_usage: Any, model: str | None) -> dict[str, Any] | None:
+    """Select verified aggregate counters from the native terminal event."""
+    counters = codex_usage_counts(event_usage)
+    if counters is None or not isinstance(model, str) or not model.strip():
+        return None
+    # Codex emits zero defaults if it received no token usage notification.
+    if not (counters["input_tokens"] or counters["output_tokens"]):
+        return None
+    return {**counters, "model": model}
+
+
+class _CodexExecUsageObservation:
+    """Observe one completed Codex exec turn from its native evidence."""
+
+    def __init__(
+        self, model: str | None, record: Callable[[Mapping[str, Any]], None] | None, *,
+        session_id: str | None, project: Path,
+    ) -> None:
+        self.model = model
+        self.record = record
+        self.resumed = session_id is not None
+        self.source = (
+            CodexResumeUsageCapture.before_launch(project, session_id)
+            if session_id and model and record is not None
+            else None
+        )
+        self.starts = 0
+        self.completions = 0
+        self.valid = True
+        self.terminal_usage: dict[str, Any] | None = None
+
+    def observe(self, event: Any, session_count: int) -> None:
+        if self.record is None:
+            return
+        event_type = event.get("type") if isinstance(event, dict) else None
+        if event_type == "turn.started":
+            self.starts += 1
+            self.valid = self.valid and session_count == 1
+        elif event_type == "turn.completed":
+            self.completions += 1
+            if self.starts == self.completions == session_count == 1:
+                self.terminal_usage = _codex_exec_usage(event.get("usage"), self.model)
+        elif event_type == "turn.failed" or not isinstance(event_type, str):
+            self.valid = False
+
+    def invalid_line(self, text: str) -> None:
+        if text.strip():
+            self.valid = False
+
+    def finish(self, *, session_count: int, stream_complete: bool, prompt: str | None) -> None:
+        if (
+            self.record is not None and self.valid and stream_complete
+            and self.starts == self.completions == session_count == 1
+            and self.terminal_usage is not None
+        ):
+            usage = self.terminal_usage
+            if self.resumed:
+                usage = self.source.read_attempt(prompt, usage) if self.source is not None and prompt is not None else None
+            if usage is not None:
+                self.record(usage)
+
+
+def _require_codex_session_identity(
+    observed_session: list[str],
     *,
-    project: Path,
-    resolved: str,
-    sandbox: str,
-    model: str | None,
-    reasoning_effort: str | None,
     session_id: str | None,
     session_scope: str,
-    mcp_server: Mapping[str, Any] | None,
-    write_directory: Path | None,
-    write_context: Mapping[str, Any],
-    lineage: Mapping[str, str],
-    timeout_seconds: float | None,
-    launch_guard: Callable[[], AbstractContextManager[None]],
-    check_running: Callable[[], None] | None,
-    store_session: Callable[[str], None],
-    discard_session: Callable[[], None],
-    child_observer: Any,
-    invocation_id: str,
-    goal_admission: FirstPartyHostGoalAdmission | None,
-) -> dict[str, Any]:
-    """Compatibility fallback driving ``codex exec`` for legacy/test shims."""
-    with tempfile.TemporaryDirectory(prefix="loopx-turn-codex-") as directory:
-        temporary = Path(directory)
-        schema_path = temporary / "result-schema.json"
-        output_path = temporary / "last-message.json"
-        input_text, result_schema = prepare_codex_cli_input(request, **write_context)
-        schema_path.write_text(
-            json.dumps(result_schema, ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8",
-        )
-        command = _codex_command(
-            codex_bin=resolved,
-            project=project,
-            schema_path=schema_path,
-            output_path=output_path,
-            sandbox=sandbox,
-            model=model,
-            reasoning_effort=reasoning_effort,
-            session_id=session_id,
-            mcp_server=mcp_server,
-            write_directory=write_directory,
-            mcp_turn_environment=collaboration_mcp_turn_environment(
-                mcp_server, turn_key=request["turn_key"], lineage=lineage, project=project,
-            ),
-        )
-        observed_session: list[str] = []
-        failures = CodexFailureObservation()
-
-        def observe_event(line: str) -> None:
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                return
-            if not isinstance(event, dict):
-                return
-            candidate = codex_cli_event_session_id(event)
-            if candidate and candidate not in observed_session:
-                observed_session.append(candidate)
-            item = event.get("item")
-            if (
-                child_observer is not None
-                and observed_session
-                and event.get("type") == "item.completed"
-                and isinstance(item, Mapping)
-            ):
-                def record_child() -> None:
-                    child_observer.observe(item, session_id=observed_session[0], invocation_id=invocation_id)
-
-                if goal_admission is None:
-                    record_child()
-                else:
-                    goal_admission.accept_result(record_child)
-            failures.observe_event(event)
-
-        events = HostOutputLines(observe_event)
-        diagnostics = HostOutputLines(failures.observe_stderr)
-
-        with capture_codex_input_source(project, input_text, lineage["goal_id"], observed_session):
-            observed = _run_codex_exec(
-                command, project=project, input_text=input_text, timeout_seconds=timeout_seconds,
-                on_stdout=events.feed, on_stderr=diagnostics.feed,
-                launch_guard=launch_guard, check_running=check_running,
-            )
-            events.finish()
-            diagnostics.finish()
-
-        returncode = observed["returncode"]
-        timed_out = observed["outcome"] == "timeout"
-        output_observation_incomplete = not (observed["output_complete"] and events.complete and diagnostics.complete)
-        if observed["outcome"] not in {"exited", "timeout"}:
-            raise BuiltInHostError("codex_cli_process_" + observed["outcome"])
-        if session_scope == "agent" and (
-            len(observed_session) > 1 or (returncode == 0 and not observed_session)
-        ):
-            raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
-        if session_id and any(candidate != session_id for candidate in observed_session):
-            raise BuiltInHostError("codex_cli_resume_session_identity_changed")
-        if timed_out:
-            if observed_session:
-                store_session(observed_session[0])
-            raise BuiltInHostError(
-                "codex_cli_timeout",
-                failure_kind="executor_timeout",
-                recovery_kind=("resume_session" if observed_session else None),
-            )
-        category = failures.category(complete=not output_observation_incomplete)
-        if session_scope == "todo" and returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES:
-            discard_session()
-        if observed_session and (
-            returncode == 0 or category not in SESSION_INVALIDATING_FAILURE_CATEGORIES
-        ):
-            store_session(observed_session[0])
-        if returncode != 0:
-            raise BuiltInHostError(
-                f"codex_cli_{category}",
-                failure_kind=_FAILURE_KINDS.get(category, "unknown"),
-                recovery_kind=(
-                    "resume_session"
-                    if observed_session and category in _SESSION_RESUMABLE_FAILURE_CATEGORIES
-                    else None
-                ),
-            )
-        try:
-            result = json.loads(output_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise BuiltInHostError("codex_cli_final_result_missing") from exc
-        if not isinstance(result, dict):
-            raise BuiltInHostError("codex_cli_final_result_not_object")
-        return normalize_codex_result(request, result)
+    returncode: int,
+) -> None:
+    if len(observed_session) > 1 or (
+        session_scope == "agent" and returncode == 0 and not observed_session
+    ):
+        raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
+    if session_id and any(candidate != session_id for candidate in observed_session):
+        raise BuiltInHostError("codex_cli_resume_session_identity_changed")
 
 
 def run_codex_cli_host(
@@ -1398,6 +1386,9 @@ def run_codex_cli_host(
     oar_client: OarSessionClient | None = None,
     oar_runtime_id: str = "codex",
     oar_scripted_turns: list[dict[str, Any]] | None = None,
+    on_session_stored: Callable[[dict[str, Any]], None] | None = None,
+    on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
+    finalize_request: HostRequestFinalizer | None = None,
 ) -> dict[str, Any]:
     assert_turn_host_request_version(request)
     if sandbox not in CODEX_CLI_SANDBOXES:
@@ -1430,11 +1421,9 @@ def run_codex_cli_host(
         raise ValueError("iteration context policy must be fresh or resume")
     fresh_iteration = context_policy.get("mode") == "fresh"
     session_scope = str(context_policy.get("binding_scope") or "todo")
-    if fresh_iteration and goal_admission is not None:
-        goal_admission.require_current()
-    binding = None if fresh_iteration else select_codex_cli_session(
+    selected_document, binding = _select_codex_cli_session_snapshot(
         runtime_root, lineage=lineage, session_scope=session_scope,
-        goal_admission=goal_admission,
+        goal_admission=goal_admission, fresh=fresh_iteration,
     )
     profile_digest = (codex_session_profile_digest(
         project=project, codex_bin=str(resolved),
@@ -1463,6 +1452,7 @@ def run_codex_cli_host(
     if planned_action not in {"resume", "start_new"}:
         raise ValueError("Codex CLI host request has no executable session action")
     session_id = str(binding.get("session_id")) if binding else None
+    request = bind_recovery_native_session(request, session_id)
     if binding and binding.get("operation_transport"):
         raise ValueError(
             "operation-equipped session requires its original managed transport; select a fresh iteration explicitly to change it"
@@ -1471,12 +1461,16 @@ def run_codex_cli_host(
     exact_goal_ref = dict(goal_ref) if isinstance(goal_ref, Mapping) else None
 
     def store_session(observed_session_id: str) -> None:
+        written_doc: dict[str, Any] | None = None
+
         def commit() -> None:
-            _store_codex_cli_session(
+            nonlocal written_doc
+            written_doc = _store_codex_cli_session(
                 runtime_root,
                 lineage=lineage,
                 session_id=observed_session_id,
                 session_scope=session_scope,
+                expected_document=selected_document,
                 session_profile_digest=profile_digest,
                 goal_ref=exact_goal_ref,
             )
@@ -1485,6 +1479,8 @@ def run_codex_cli_host(
             commit()
         else:
             goal_admission.accept_result(commit)
+        if written_doc is not None and on_session_stored is not None:
+            on_session_stored(written_doc)
 
     def discard_session() -> None:
         def commit() -> None:
@@ -1492,6 +1488,7 @@ def run_codex_cli_host(
                 runtime_root,
                 lineage=lineage,
                 session_scope=session_scope,
+                expected_document=selected_document,
             )
 
         if goal_admission is None:
@@ -1524,7 +1521,8 @@ def run_codex_cli_host(
         )
     )
     if use_oar:
-        input_text, result_schema = prepare_codex_cli_input(request, **write_context)
+        source = finalize_request(request) if finalize_request is not None else request
+        oar_input_text, oar_result_schema = prepare_codex_cli_input(source, **write_context)
         return _run_codex_via_oar(
             request,
             project=project,
@@ -1537,8 +1535,8 @@ def run_codex_cli_host(
             mcp_server=mcp_server,
             write_directory=write_directory,
             lineage=lineage,
-            input_text=input_text,
-            result_schema=result_schema,
+            input_text=oar_input_text,
+            result_schema=oar_result_schema,
             timeout_seconds=timeout_seconds,
             launch_guard=launch_guard_cb,
             check_running=check_running_cb,
@@ -1549,25 +1547,135 @@ def run_codex_cli_host(
             scripted_turns=oar_scripted_turns,
         )
 
-    return _run_codex_via_legacy_exec(
-        request,
-        project=project,
-        resolved=resolved,
-        sandbox=sandbox,
-        model=model,
-        reasoning_effort=reasoning_effort,
-        session_id=session_id,
-        session_scope=session_scope,
-        mcp_server=mcp_server,
-        write_directory=write_directory,
-        write_context=write_context,
-        lineage=lineage,
-        timeout_seconds=timeout_seconds,
-        launch_guard=launch_guard_cb,
-        check_running=check_running_cb,
-        store_session=store_session,
-        discard_session=discard_session,
-        child_observer=child_observer,
-        invocation_id=invocation_id,
-        goal_admission=goal_admission,
-    )
+    with tempfile.TemporaryDirectory(prefix="loopx-turn-codex-") as directory:
+        temporary = Path(directory)
+        schema_path = temporary / "result-schema.json"
+        output_path = temporary / "last-message.json"
+        prepared_input: str | None = None
+
+        def prepare_input() -> str:
+            nonlocal prepared_input
+            source = finalize_request(request) if finalize_request is not None else request
+            prompt, result_schema = prepare_codex_cli_input(source, **write_context)
+            schema_path.write_text(
+                json.dumps(result_schema, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            prepared_input = prompt
+            return prompt
+
+        # A staged prefetch is finalized under the transport's launch guard.
+        input_text: str | Callable[[], str] = (
+            prepare_input() if finalize_request is None else prepare_input
+        )
+        capture = _mapping(_mapping(request.get("detail_ref")).get("captured_decision"))
+        command = _codex_command(
+            codex_bin=str(resolved),
+            project=project,
+            schema_path=schema_path,
+            output_path=output_path,
+            sandbox=sandbox,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            session_id=session_id,
+            mcp_server=mcp_server,
+            write_directory=write_directory,
+            captured_decision=capture,
+            mcp_turn_environment=collaboration_mcp_turn_environment(
+                mcp_server, turn_key=request["turn_key"], lineage=lineage, project=project,
+            ),
+        )
+        observed_session: list[str] = []
+        usage = _CodexExecUsageObservation(
+            model, on_usage_observed, session_id=session_id, project=project,
+        )
+        failures = CodexFailureObservation()
+
+        def observe_event(line: str) -> None:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                usage.invalid_line(line)
+                return
+            if isinstance(event, dict):
+                candidate = codex_cli_event_session_id(event)
+                if candidate and candidate not in observed_session:
+                    observed_session.append(candidate)
+                item = event.get("item")
+                if (child_observer is not None and observed_session
+                        and (session_id is None or observed_session == [session_id])
+                        and event.get("type") == "item.completed" and isinstance(item, Mapping)):
+                    def record_child() -> None:
+                        child_observer.observe(item, session_id=observed_session[0], invocation_id=invocation_id)
+
+                    if goal_admission is None:
+                        record_child()
+                    else:
+                        goal_admission.accept_result(record_child)
+                failures.observe_event(event)
+            usage.observe(event, len(observed_session))
+
+        def observe_stderr(line: str) -> None:
+            failures.observe_stderr(line)
+
+        events = HostOutputLines(observe_event)
+        diagnostics = HostOutputLines(observe_stderr)
+
+        with capture_codex_input_source(
+            project, lambda: prepared_input, lineage["goal_id"], observed_session, resume_session_id=session_id,
+        ):
+            observed = _run_codex_exec(
+                command, project=project, input_text=input_text, timeout_seconds=timeout_seconds,
+                on_stdout=events.feed, on_stderr=diagnostics.feed,
+                launch_guard=launch_guard_cb,
+                check_running=check_running_cb,
+            )
+            events.finish()
+            diagnostics.finish()
+        returncode = observed["returncode"]
+        timed_out = observed["outcome"] == "timeout"
+        output_observation_incomplete = not (observed["output_complete"] and events.complete and diagnostics.complete)
+        if observed["outcome"] not in {"exited", "timeout"}:
+            raise BuiltInHostError("codex_cli_process_" + observed["outcome"])
+        _require_codex_session_identity(
+            observed_session, session_id=session_id,
+            session_scope=session_scope, returncode=returncode,
+        )
+        usage.finish(
+            session_count=len(observed_session),
+            stream_complete=not (timed_out or output_observation_incomplete),
+            prompt=prepared_input,
+        )
+        if timed_out:
+            if observed_session:
+                store_session(observed_session[0])
+            raise BuiltInHostError(
+                "codex_cli_timeout",
+                failure_kind="executor_timeout",
+                native_session_id=observed_session[0] if observed_session else None,
+            )
+        category = failures.category(complete=not output_observation_incomplete)
+        if binding is not None and session_scope == "todo" and returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES:
+            discard_session()
+        if observed_session and (
+            returncode == 0 or category not in SESSION_INVALIDATING_FAILURE_CATEGORIES
+        ):
+            store_session(observed_session[0])
+        if returncode != 0:
+            raise BuiltInHostError(
+                f"codex_cli_{category}",
+                failure_kind=_FAILURE_KINDS.get(category, "unknown"),
+                native_session_id=(
+                    observed_session[0]
+                    if observed_session
+                    and category in _SESSION_RESUMABLE_FAILURE_CATEGORIES
+                    else None
+                ),
+            )
+        try:
+            result = json.loads(output_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise BuiltInHostError("codex_cli_final_result_missing") from exc
+        if not isinstance(result, dict):
+            raise BuiltInHostError("codex_cli_final_result_not_object")
+        return normalize_codex_result(request, result)

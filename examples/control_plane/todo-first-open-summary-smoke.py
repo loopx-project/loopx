@@ -137,6 +137,35 @@ def parse_multiline_deep_open_todo() -> dict:
     return group
 
 
+def _eligible_quota():
+    return {
+        "compute": 1.0,
+        "slot_minutes": 1,
+        "allowed_slots": 1440,
+        "spent_slots": 0,
+        "state": "eligible",
+        "reason": "eligible fixture",
+    }
+
+
+def _registered_peer_goal():
+    return {
+        "goals": [
+            {
+                "id": GOAL_ID,
+                "registry_member": True,
+                "status": "active",
+                "coordination": {
+                    "agent_model": "peer_v1",
+                    "registered_agents": ["codex-main-control", "codex-side-bypass"],
+                },
+                "quota": {"compute": 1.0, "window_hours": 24},
+                "latest_runs": [],
+            }
+        ]
+    }
+
+
 def build_blocked_priority_fallback_status_payload() -> dict:
     agent_todos = compact_todo_group(
         [
@@ -175,48 +204,20 @@ def build_blocked_priority_fallback_status_payload() -> dict:
         "severity": "action",
         "source": "latest_run",
         "recommended_action": "Use the first executable fallback only after surfacing the blocked core todo.",
-        "quota": {
-            "compute": 1.0,
-            "slot_minutes": 1,
-            "allowed_slots": 1440,
-            "spent_slots": 0,
-            "state": "eligible",
-            "reason": "eligible fixture",
-        },
+        "quota": _eligible_quota(),
         "project_asset": {
             "owner": "codex",
             "next_action": "Use the first executable fallback only after surfacing the blocked core todo.",
             "stop_condition": "stop on fixture boundary",
             "agent_todos": asset_summary,
-            "quota": {
-                "compute": 1.0,
-                "slot_minutes": 1,
-                "allowed_slots": 1440,
-                "spent_slots": 0,
-                "state": "eligible",
-                "reason": "eligible fixture",
-            },
+            "quota": _eligible_quota(),
         },
         "agent_todos": agent_todos,
     }
     return {
         "ok": True,
         "attention_queue": {"items": [attention_item]},
-        "run_history": {
-            "goals": [
-                {
-                    "id": GOAL_ID,
-                    "registry_member": True,
-                    "status": "active",
-                    "coordination": {
-                        "agent_model": "peer_v1",
-                        "registered_agents": ["codex-main-control", "codex-side-bypass"],
-                    },
-                    "quota": {"compute": 1.0, "window_hours": 24},
-                    "latest_runs": [],
-                }
-            ]
-        },
+        "run_history": _registered_peer_goal(),
     }
 
 
@@ -320,48 +321,20 @@ def assert_claimed_frontstage_lanes_visible() -> None:
             "agent_model": "peer_v1",
             "registered_agents": ["codex-main-control", "codex-side-bypass"],
         },
-        "quota": {
-            "compute": 1.0,
-            "slot_minutes": 1,
-            "allowed_slots": 1440,
-            "spent_slots": 0,
-            "state": "eligible",
-            "reason": "eligible fixture",
-        },
+        "quota": _eligible_quota(),
         "project_asset": {
             "owner": "codex",
             "next_action": "Use priority candidates for scheduling but keep claimed frontstage work visible.",
             "stop_condition": "stop on fixture boundary",
             "agent_todos": asset_summary,
-            "quota": {
-                "compute": 1.0,
-                "slot_minutes": 1,
-                "allowed_slots": 1440,
-                "spent_slots": 0,
-                "state": "eligible",
-                "reason": "eligible fixture",
-            },
+            "quota": _eligible_quota(),
         },
         "agent_todos": agent_todos,
     }
     status_payload = {
         "ok": True,
         "attention_queue": {"items": [attention_item]},
-        "run_history": {
-            "goals": [
-                {
-                    "id": GOAL_ID,
-                    "registry_member": True,
-                    "status": "active",
-                    "coordination": {
-                        "agent_model": "peer_v1",
-                        "registered_agents": ["codex-main-control", "codex-side-bypass"],
-                    },
-                    "quota": {"compute": 1.0, "window_hours": 24},
-                    "latest_runs": [],
-                }
-            ]
-        },
+        "run_history": _registered_peer_goal(),
     }
     decision = build_quota_should_run(
         status_payload, goal_id=GOAL_ID, agent_id="codex-side-bypass",
@@ -383,6 +356,16 @@ def assert_claimed_frontstage_lanes_visible() -> None:
     assert decision["agent_identity"]["agent_id"] == "codex-side-bypass", decision
 
 
+def _claimed_frontstage_todo(*, index, text, task_class):
+    return {
+        "index": index,
+        "done": False,
+        "text": text,
+        "task_class": task_class,
+        "claimed_by": "codex-side-bypass",
+    }
+
+
 def assert_project_asset_claimed_counts_use_lane_fallback() -> None:
     todos = {
         "schema_version": "todo_summary_v0",
@@ -400,38 +383,30 @@ def assert_project_asset_claimed_counts_use_lane_fallback() -> None:
             for index in range(1, 4)
         ],
         "claimed_open_items": [
-            {
-                "index": 40,
-                "done": False,
-                "text": FRONTSTAGE_CLAIMED_TODO,
-                "task_class": "advancement_task",
-                "claimed_by": "codex-side-bypass",
-            },
-            {
-                "index": 41,
-                "done": False,
-                "text": FRONTSTAGE_MONITOR_TODO,
-                "task_class": "continuous_monitor",
-                "claimed_by": "codex-side-bypass",
-            },
+            _claimed_frontstage_todo(
+                index=40,
+                text=FRONTSTAGE_CLAIMED_TODO,
+                task_class="advancement_task",
+            ),
+            _claimed_frontstage_todo(
+                index=41,
+                text=FRONTSTAGE_MONITOR_TODO,
+                task_class="continuous_monitor",
+            ),
         ],
         "claimed_advancement_open_items": [
-            {
-                "index": 40,
-                "done": False,
-                "text": FRONTSTAGE_CLAIMED_TODO,
-                "task_class": "advancement_task",
-                "claimed_by": "codex-side-bypass",
-            },
+            _claimed_frontstage_todo(
+                index=40,
+                text=FRONTSTAGE_CLAIMED_TODO,
+                task_class="advancement_task",
+            ),
         ],
         "claimed_monitor_open_items": [
-            {
-                "index": 41,
-                "done": False,
-                "text": FRONTSTAGE_MONITOR_TODO,
-                "task_class": "continuous_monitor",
-                "claimed_by": "codex-side-bypass",
-            },
+            _claimed_frontstage_todo(
+                index=41,
+                text=FRONTSTAGE_MONITOR_TODO,
+                task_class="continuous_monitor",
+            ),
         ],
     }
     asset_summary = project_asset_todo_summary(todos, role="agent")
@@ -496,14 +471,7 @@ def assert_claimed_markdown_todos_survive_visibility_lanes() -> None:
                         "agent_model": "peer_v1",
                         "registered_agents": ["codex-main-control", "codex-side-bypass"],
                     },
-                    "quota": {
-                        "compute": 1.0,
-                        "slot_minutes": 1,
-                        "allowed_slots": 1440,
-                        "spent_slots": 0,
-                        "state": "eligible",
-                        "reason": "eligible fixture",
-                    },
+                    "quota": _eligible_quota(),
                     "project_asset": {
                         "owner": "codex",
                         "next_action": "Keep claimed markdown todos visible outside scheduler top-N.",
@@ -514,21 +482,7 @@ def assert_claimed_markdown_todos_survive_visibility_lanes() -> None:
                 }
             ]
         },
-        "run_history": {
-            "goals": [
-                {
-                    "id": GOAL_ID,
-                    "registry_member": True,
-                    "status": "active",
-                    "coordination": {
-                        "agent_model": "peer_v1",
-                        "registered_agents": ["codex-main-control", "codex-side-bypass"],
-                    },
-                    "quota": {"compute": 1.0, "window_hours": 24},
-                    "latest_runs": [],
-                }
-            ]
-        },
+        "run_history": _registered_peer_goal(),
     }
     decision = build_quota_should_run(
         status_payload,
@@ -606,14 +560,7 @@ def assert_claimed_advancement_lanes_preserve_claimants() -> None:
                         "agent_model": "peer_v1",
                         "registered_agents": ["codex-main-control", "codex-side-bypass"],
                     },
-                    "quota": {
-                        "compute": 1.0,
-                        "slot_minutes": 1,
-                        "allowed_slots": 1440,
-                        "spent_slots": 0,
-                        "state": "eligible",
-                        "reason": "eligible fixture",
-                    },
+                    "quota": _eligible_quota(),
                     "project_asset": {
                         "owner": "codex",
                         "next_action": "Use claimed advancement lanes without losing side agents.",
@@ -624,21 +571,7 @@ def assert_claimed_advancement_lanes_preserve_claimants() -> None:
                 }
             ]
         },
-        "run_history": {
-            "goals": [
-                {
-                    "id": GOAL_ID,
-                    "registry_member": True,
-                    "status": "active",
-                    "coordination": {
-                        "agent_model": "peer_v1",
-                        "registered_agents": ["codex-main-control", "codex-side-bypass"],
-                    },
-                    "quota": {"compute": 1.0, "window_hours": 24},
-                    "latest_runs": [],
-                }
-            ]
-        },
+        "run_history": _registered_peer_goal(),
     }
     primary_decision = build_quota_should_run(
         status_payload,
@@ -742,27 +675,13 @@ def main() -> int:
         "severity": "action",
         "source": "latest_run",
         "recommended_action": "Use the first open agent todo as the next bounded step.",
-        "quota": {
-            "compute": 1.0,
-            "slot_minutes": 1,
-            "allowed_slots": 1440,
-            "spent_slots": 0,
-            "state": "eligible",
-            "reason": "eligible fixture",
-        },
+        "quota": _eligible_quota(),
         "project_asset": {
             "owner": "codex",
             "next_action": "Use the first open agent todo as the next bounded step.",
             "stop_condition": "stop on fixture boundary",
             "agent_todos": asset_summary,
-            "quota": {
-                "compute": 1.0,
-                "slot_minutes": 1,
-                "allowed_slots": 1440,
-                "spent_slots": 0,
-                "state": "eligible",
-                "reason": "eligible fixture",
-            },
+            "quota": _eligible_quota(),
         },
         "agent_todos": agent_todos,
     }

@@ -104,6 +104,14 @@ def test_ranked_state_repair_derives_only_structural_summary_fields() -> None:
         )
 
 
+def _workspace_grant(*, project_ref):
+    return {
+        "project_ref": project_ref,
+        "source_profile_ref": "profile:local",
+        "workspace_grant_ref": "grant:workspace",
+    }
+
+
 def test_ranked_state_repair_binds_the_complete_material_owner() -> None:
     entries = [entry(1, "entry:1", "material:1")]
     goal_plan = build_material_ranked_state_repair_plan(
@@ -130,11 +138,7 @@ def test_ranked_state_repair_binds_the_complete_material_owner() -> None:
         )
     with pytest.raises(ValueError, match="plan material owner does not match"):
         build_material_ranked_state_repair_apply_receipt(
-            project_scope={
-                "project_ref": "project:materials",
-                "source_profile_ref": "profile:local",
-                "workspace_grant_ref": "grant:workspace",
-            },
+            project_scope=_workspace_grant(project_ref="project:materials"),
             receipt_id="receipt:goal-to-project",
             plan=goal_plan,
             observed_at=OBSERVED_AT,
@@ -147,11 +151,7 @@ def test_ranked_state_repair_binds_the_complete_material_owner() -> None:
         )
 
     project_plan = build_material_ranked_state_repair_plan(
-        project_scope={
-            "project_ref": "project:materials",
-            "source_profile_ref": "profile:local",
-            "workspace_grant_ref": "grant:workspace",
-        },
+        project_scope=_workspace_grant(project_ref="project:materials"),
         plan_id="plan:repair-project",
         source_revision="revision:51",
         observed_at=OBSERVED_AT,
@@ -160,11 +160,7 @@ def test_ranked_state_repair_binds_the_complete_material_owner() -> None:
         top_window_size=1,
     )
     receipt = build_material_ranked_state_repair_apply_receipt(
-        project_scope={
-            "project_ref": "project:materials",
-            "source_profile_ref": "profile:local",
-            "workspace_grant_ref": "grant:workspace",
-        },
+        project_scope=_workspace_grant(project_ref="project:materials"),
         receipt_id="receipt:same-project",
         plan=project_plan,
         observed_at=OBSERVED_AT,
@@ -179,11 +175,7 @@ def test_ranked_state_repair_binds_the_complete_material_owner() -> None:
 
     with pytest.raises(ValueError, match="plan material owner does not match"):
         build_material_ranked_state_repair_apply_receipt(
-            project_scope={
-                "project_ref": "project:other",
-                "source_profile_ref": "profile:local",
-                "workspace_grant_ref": "grant:workspace",
-            },
+            project_scope=_workspace_grant(project_ref="project:other"),
             receipt_id="receipt:other-project",
             plan=project_plan,
             observed_at=OBSERVED_AT,
@@ -316,11 +308,7 @@ def test_archive_ranking_receipt_binds_lifecycle_owner() -> None:
         )
     with pytest.raises(ValueError, match="lifecycle_receipt material owner"):
         build_material_lifecycle_ranking_apply_receipt(
-            project_scope={
-                "project_ref": "project:materials",
-                "source_profile_ref": "profile:local",
-                "workspace_grant_ref": "grant:workspace",
-            },
+            project_scope=_workspace_grant(project_ref="project:materials"),
             receipt_id="receipt:goal-to-project",
             lifecycle_receipt=lifecycle,
             observed_at=OBSERVED_AT,

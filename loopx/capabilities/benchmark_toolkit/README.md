@@ -1563,6 +1563,11 @@ A simple baseline/treatment study normally declares one two-level factor. A
 factorized study declares each factor independently and assigns every arm to one
 level of every factor.
 
+The study manifest fixes each arm's role. Uploads validate that binding when
+the manifest or run is registered, and dashboard readback applies the same check.
+Correct a conflicting historical run with a superseding upload for its original
+run identity, using the role supported by its execution evidence.
+
 Validate the public-safe manifest before producing upload records:
 
 ```bash
@@ -1665,6 +1670,12 @@ campaign, arm, case, and run projections with explicit denominators and provisio
 coverage, while delegating scores and matched comparisons to the experiment board.
 For a qualified Goal/LoopX four-arm study, pass the compact four-arm contract to
 reuse the existing factorial reducer.
+
+Arm `effort` summarizes selected score-countable runs. Arm `terminal_effort`
+sums reported duration, tokens, and estimated USD across closed runs, including
+failed and cancelled attempts. Each field's `measured_run_count` is relative to
+the arm's `terminal_run_count`. The observed sum covers measured runs only. It
+is null when no run reported the field or the sum exceeds the numeric range.
 
 ```bash
 loopx benchmark study-dashboard \

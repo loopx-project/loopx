@@ -338,6 +338,19 @@ def test_private_host_provider_drives_generic_scan_exact_read_and_checkpoint(
     assert str(authority) not in json.dumps(packet, sort_keys=True)
 
 
+def _assemble_decision_evidence(profile, cursors):
+    return assemble_profile_decision_evidence(
+        goal_id="example-decision-goal",
+        agent_id="example-agent",
+        profile_path=profile,
+        decision_id="decision:adoption",
+        observed_at=OBSERVED_AT,
+        before=BEFORE,
+        cursor_path=cursors,
+        rebase=semantic_rebase,
+    )
+
+
 def test_private_host_provider_can_commit_cursor_after_validated_writeback(
     tmp_path: Path,
 ) -> None:
@@ -399,16 +412,7 @@ def test_cursor_commit_finds_validated_writeback_before_long_log_tail(
     profile = write_profile(tmp_path / "profile.json", authority)
     cursors = tmp_path / "cursors.json"
     event_log = tmp_path / "rollout-events.jsonl"
-    _activation, assembly = assemble_profile_decision_evidence(
-        goal_id="example-decision-goal",
-        agent_id="example-agent",
-        profile_path=profile,
-        decision_id="decision:adoption",
-        observed_at=OBSERVED_AT,
-        before=BEFORE,
-        cursor_path=cursors,
-        rebase=semantic_rebase,
-    )
+    _activation, assembly = _assemble_decision_evidence(profile, cursors)
     assert assembly is not None
     proposal, outcome = decision_chain(assembly)
     writeback = append_decision_writeback(event_log, assembly, proposal, outcome)
@@ -1058,16 +1062,7 @@ def test_cursor_commit_requires_exact_read_lifecycle_writeback(
     profile = write_profile(tmp_path / "profile.json", authority)
     cursors = tmp_path / "cursors.json"
     event_log = tmp_path / "rollout-events.jsonl"
-    _activation, assembly = assemble_profile_decision_evidence(
-        goal_id="example-decision-goal",
-        agent_id="example-agent",
-        profile_path=profile,
-        decision_id="decision:adoption",
-        observed_at=OBSERVED_AT,
-        before=BEFORE,
-        cursor_path=cursors,
-        rebase=semantic_rebase,
-    )
+    _activation, assembly = _assemble_decision_evidence(profile, cursors)
     assert assembly is not None
     proposal, outcome = decision_chain(assembly)
 
@@ -1095,16 +1090,7 @@ def test_thin_host_callsite_commits_cursor_after_lifecycle_writeback(
     profile = write_profile(tmp_path / "profile.json", authority)
     cursors = tmp_path / "cursors.json"
     event_log = tmp_path / "rollout-events.jsonl"
-    _activation, assembly = assemble_profile_decision_evidence(
-        goal_id="example-decision-goal",
-        agent_id="example-agent",
-        profile_path=profile,
-        decision_id="decision:adoption",
-        observed_at=OBSERVED_AT,
-        before=BEFORE,
-        cursor_path=cursors,
-        rebase=semantic_rebase,
-    )
+    _activation, assembly = _assemble_decision_evidence(profile, cursors)
     assert assembly is not None
     proposal, outcome = decision_chain(assembly)
     event = append_decision_writeback(event_log, assembly, proposal, outcome)
@@ -1164,16 +1150,7 @@ def test_cursor_commit_rejects_concurrent_cursor_change(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     event_log = tmp_path / "rollout-events.jsonl"
-    _activation, assembly = assemble_profile_decision_evidence(
-        goal_id="example-decision-goal",
-        agent_id="example-agent",
-        profile_path=profile,
-        decision_id="decision:adoption",
-        observed_at=OBSERVED_AT,
-        before=BEFORE,
-        cursor_path=cursors,
-        rebase=semantic_rebase,
-    )
+    _activation, assembly = _assemble_decision_evidence(profile, cursors)
     assert assembly is not None
     proposal, outcome = decision_chain(assembly)
     event = append_decision_writeback(event_log, assembly, proposal, outcome)
@@ -1202,16 +1179,7 @@ def test_cursor_commit_rejects_profile_change_after_assembly(tmp_path: Path) -> 
     profile = write_profile(tmp_path / "profile.json", authority)
     cursors = tmp_path / "cursors.json"
     event_log = tmp_path / "rollout-events.jsonl"
-    _activation, assembly = assemble_profile_decision_evidence(
-        goal_id="example-decision-goal",
-        agent_id="example-agent",
-        profile_path=profile,
-        decision_id="decision:adoption",
-        observed_at=OBSERVED_AT,
-        before=BEFORE,
-        cursor_path=cursors,
-        rebase=semantic_rebase,
-    )
+    _activation, assembly = _assemble_decision_evidence(profile, cursors)
     assert assembly is not None
     proposal, outcome = decision_chain(assembly)
     event = append_decision_writeback(event_log, assembly, proposal, outcome)
@@ -1243,16 +1211,7 @@ def test_cursor_commit_rejects_writeback_without_full_packet_chain(
     profile = write_profile(tmp_path / "profile.json", authority)
     cursors = tmp_path / "cursors.json"
     event_log = tmp_path / "rollout-events.jsonl"
-    _activation, assembly = assemble_profile_decision_evidence(
-        goal_id="example-decision-goal",
-        agent_id="example-agent",
-        profile_path=profile,
-        decision_id="decision:adoption",
-        observed_at=OBSERVED_AT,
-        before=BEFORE,
-        cursor_path=cursors,
-        rebase=semantic_rebase,
-    )
+    _activation, assembly = _assemble_decision_evidence(profile, cursors)
     assert assembly is not None
     proposal, outcome = decision_chain(assembly)
     packet = assembly.public_packet()
@@ -1296,16 +1255,7 @@ def test_review_settlement_commits_consumed_cursor_without_future_outcome(
     cursors = tmp_path / "cursors.json"
     pending = tmp_path / "pending.json"
     event_log = tmp_path / "rollout-events.jsonl"
-    _activation, assembly = assemble_profile_decision_evidence(
-        goal_id="example-decision-goal",
-        agent_id="example-agent",
-        profile_path=profile,
-        decision_id="decision:adoption",
-        observed_at=OBSERVED_AT,
-        before=BEFORE,
-        cursor_path=cursors,
-        rebase=semantic_rebase,
-    )
+    _activation, assembly = _assemble_decision_evidence(profile, cursors)
     assert assembly is not None
     proposal, _legacy_outcome = decision_chain(assembly)
     write_private_pending_decision_settlement(pending, assembly)
@@ -1346,16 +1296,7 @@ def test_review_settlement_finds_gate_event_before_long_log_tail(
     profile = write_profile(tmp_path / "profile.json", authority)
     cursors = tmp_path / "cursors.json"
     event_log = tmp_path / "rollout-events.jsonl"
-    _activation, assembly = assemble_profile_decision_evidence(
-        goal_id="example-decision-goal",
-        agent_id="example-agent",
-        profile_path=profile,
-        decision_id="decision:adoption",
-        observed_at=OBSERVED_AT,
-        before=BEFORE,
-        cursor_path=cursors,
-        rebase=semantic_rebase,
-    )
+    _activation, assembly = _assemble_decision_evidence(profile, cursors)
     assert assembly is not None
     proposal, _legacy_outcome = decision_chain(assembly)
     gate_event = append_review_gate_event(event_log, proposal, "approve")
@@ -1438,16 +1379,7 @@ def test_review_settlement_rejects_gate_bound_to_another_proposal(
     profile = write_profile(tmp_path / "profile.json", authority)
     cursors = tmp_path / "cursors.json"
     event_log = tmp_path / "rollout-events.jsonl"
-    _activation, assembly = assemble_profile_decision_evidence(
-        goal_id="example-decision-goal",
-        agent_id="example-agent",
-        profile_path=profile,
-        decision_id="decision:adoption",
-        observed_at=OBSERVED_AT,
-        before=BEFORE,
-        cursor_path=cursors,
-        rebase=semantic_rebase,
-    )
+    _activation, assembly = _assemble_decision_evidence(profile, cursors)
     assert assembly is not None
     proposal, _legacy_outcome = decision_chain(assembly)
     wrong = dict(proposal)

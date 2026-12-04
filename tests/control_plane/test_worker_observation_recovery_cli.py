@@ -40,11 +40,13 @@ def _worker_fixture(tmp_path, monkeypatch, provider):
     return runtime, registry, count, host
 
 
-def _run_worker(runtime, registry, count, host, agent):
+def _run_worker(runtime, registry, count, host, agent, *, state_file=None):
     return subprocess.run([
         sys.executable, str(REPO / "scripts/external_scheduler_worker.py"),
         "--cli-bin", str(Path(sys.executable).parent / "loopx"),
-        "--registry", str(registry), "--runtime-root", str(runtime),
+        "--registry", str(registry),
+        *(["--runtime-root", str(runtime)] if runtime is not None else []),
+        *(["--state-file", str(state_file)] if state_file is not None else []),
         "--goal-id", GOAL, "--agent-id", agent, "--once",
         "--quota-timeout-seconds", "90", "--wake-timeout-seconds", "15",
         "--wake-cmd", shlex.join([sys.executable, str(host), str(count)]),
@@ -274,6 +276,54 @@ def test_canonical_quota_identity_survives_worker_main_and_alias_restart(tmp_pat
     observations = json.loads(receipt.read_text())["worker_observations"]
     assert list(observations) == [AGENT]
     assert observations[AGENT]["status"] == "replan_outcome_unknown"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("start_linked", [False, True])
+def test_worker_keeps_original_attempt_across_linked_registry(tmp_path, monkeypatch, provider, start_linked):
+    from loopx.global_registry import sync_project_registry_to_global
+
+    runtime, registry, count, host = _worker_fixture(tmp_path, monkeypatch, provider)
+    projected = sync_project_registry_to_global(registry_path=registry,
+        runtime_root_override=str(tmp_path / "shared-runtime"), goal_id=GOAL)
+    assert projected["ok"], projected
+    linked = Path(projected["global_registry"])
+    state = tmp_path / "original-worker.json"
+    first_registry, second_registry = (linked, registry) if start_linked else (registry, linked)
+    first = _run_worker(None, first_registry, count, host, AGENT, state_file=state)
+    assert first.returncode == 1, first.stdout + first.stderr
+    original, = json.loads(state.read_text())["replan_attempts"]
+    assert original["status"] == "unknown" and original["runtime_root"] == str(runtime)
+    resumed = _run_worker(None, second_registry, count, host, AGENT, state_file=state)
+    assert resumed.returncode == 2 and "status=replan_outcome_unknown" in resumed.stdout, resumed.stdout + resumed.stderr
+    assert json.loads(state.read_text())["replan_attempts"] == [original]
+    assert count.read_text() == "1"
+
+    if start_linked:
+        alias = linked.read_bytes()
+        retargeted = tmp_path / "other-registry.json"
+        # A different registry for the same runtime cannot verify the route.
+        retargeted.write_bytes(registry.read_bytes())
+        before = state.read_bytes()
+        for source in (tmp_path / "unavailable-registry.json", retargeted):
+            projection = json.loads(alias)
+            projection["goals"][0]["source_registry"] = str(source)
+            linked.write_text(json.dumps(projection))
+            held = _run_worker(None, registry, count, host, AGENT, state_file=state)
+            assert held.returncode == 2 and "preserve the original attempt" in held.stdout, held.stdout + held.stderr
+            assert state.read_bytes() == before and count.read_text() == "1"
+        linked.write_bytes(alias)
+
+        stopped = subprocess.run([
+            str(Path(sys.executable).parent / "loopx"), "--registry", str(registry),
+            "--format", "json", "goal-lifecycle", "--goal-id", GOAL, "--operation", "stop",
+            "--actor-kind", "owner", "--reason", "Fixture owner stopped the source Goal.", "--execute",
+        ], cwd=host.parent / "project", text=True, capture_output=True, timeout=60)
+        assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+        through_link = _run_worker(None, linked, count, host, AGENT, state_file=state)
+        assert through_link.returncode == 0 and "status=terminal" in through_link.stdout, through_link.stdout + through_link.stderr
+        assert json.loads(state.read_text())["replan_attempts"] == [original]
+        assert count.read_text() == "1"
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

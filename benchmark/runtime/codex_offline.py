@@ -7,6 +7,12 @@ from pathlib import Path
 from harbor.agents.installed.codex import Codex
 from harbor.environments.base import BaseEnvironment
 
+from loopx.control_plane.turn_driver.epoch_prefetch import (
+    DEFAULT_TOKENIZER_ENCODING,
+    is_valid_tiktoken_cache_dir,
+    tiktoken_cache_filename,
+)
+
 _DEFAULT_OFFLINE_DIR = str(
     Path(__file__).resolve().parents[1] / "swe-marathon" / "codex"
 )
@@ -26,10 +32,182 @@ _RETRY_FLAGS = (
 )
 
 
-async def stage_portable_python(environment: BaseEnvironment, destination: str) -> None:
-    """Stage the configured runner interpreter without using the task PATH."""
+def portable_python_has_tiktoken(portable_python: Path) -> bool:
+    """Return True if the staged portable Python distribution includes tiktoken."""
+    lib_dir = portable_python / "lib"
+    if not lib_dir.is_dir():
+        return False
+    return any(lib_dir.glob("python*/site-packages/tiktoken/__init__.py"))
+
+
+def resolve_tiktoken_cache_dir(
+    portable_python: Path | None = None,
+    *,
+    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
+) -> Path | None:
+    """Locate an offline tiktoken BPE cache dir with hash-verified `encoding_name`."""
+    tiktoken_cache_filename(encoding_name)
+    candidates: list[Path] = []
+    if portable_python is not None:
+        candidates.extend(
+            [
+                portable_python / "tiktoken-cache",
+                portable_python / "share" / "tiktoken-cache",
+            ]
+        )
+    for env_key in ("LOOPX_TIKTOKEN_CACHE_DIR", "TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR"):
+        raw = os.environ.get(env_key)
+        if raw:
+            candidates.append(Path(raw))
+    candidates.append(Path("/tmp/data-gym-cache"))
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+            if is_valid_tiktoken_cache_dir(resolved, encoding_name=encoding_name):
+                return resolved
+        except OSError:
+            continue
+    return None
+
+
+def verify_portable_python_tokenizer(
+    portable_python: Path,
+    *,
+    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
+) -> Path:
+    """Ensure offline portable Python has both `tiktoken` and cached `encoding_name`."""
+    resolved = portable_python.resolve()
+    if not portable_python_has_tiktoken(resolved):
+        raise RuntimeError(
+            f"Portable Python at {resolved} lacks tiktoken; install tiktoken into its "
+            "site-packages for offline token metering."
+        )
+    cache_dir = resolve_tiktoken_cache_dir(resolved, encoding_name=encoding_name)
+    if cache_dir is None:
+        raise RuntimeError(
+            f"Offline tiktoken cache for {encoding_name} is missing under {resolved}/tiktoken-cache "
+            "or TIKTOKEN_CACHE_DIR / LOOPX_TIKTOKEN_CACHE_DIR."
+        )
+    return cache_dir
+
+
+def _is_archive_self_contained_cache(
+    source: Path,
+    cache_rel: Path,
+    encoding_name: str,
+) -> bool:
+    """Return True if `source / cache_rel` and its BPE file have zero symlinks."""
+    cur = source
+    for part in cache_rel.parts:
+        cur = cur / part
+        if cur.is_symlink() or not cur.is_dir():
+            return False
+    target_file = cur / tiktoken_cache_filename(encoding_name)
+    if target_file.is_symlink() or not target_file.is_file():
+        return False
+    return is_valid_tiktoken_cache_dir(cur, encoding_name=encoding_name)
+
+
+def _is_clean_target_rel(source: Path, rel: Path, target_name: str) -> bool:
+    """Return True if every step of `rel` and `<rel>/<target_name>` avoids files/symlinks."""
+    cur = source
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+        if cur.exists() and not cur.is_dir():
+            return False
+    target = cur / target_name
+    return not target.is_symlink() and not target.exists()
+
+
+def _clean_cache_candidates(source: Path, target_name: str):
+    """Yield non-symlink, non-file-occupied relative dirs under `source` in priority order."""
+    candidates = [
+        Path("tiktoken-cache"),
+        Path("share") / "tiktoken-cache",
+        Path(".loopx-tiktoken-cache"),
+        *(Path(f".loopx-tiktoken-cache-{idx}") for idx in range(1, 32)),
+    ]
+    for candidate in candidates:
+        if _is_clean_target_rel(source, candidate, target_name):
+            yield candidate
+
+
+async def _exec_as_installer(environment: BaseEnvironment, command: str):
+    """Run an installer-level command with `user='root'` when supported by the environment."""
+    try:
+        return await environment.exec(command, user="root")
+    except TypeError:
+        return await environment.exec(command)
+
+
+async def stage_portable_python(
+    environment: BaseEnvironment,
+    destination: str,
+    *,
+    include_tiktoken_cache: bool = False,
+    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
+) -> str | None:
+    """Stage the configured runner interpreter without using the task PATH.
+
+    When `include_tiktoken_cache` is True, verifies `tiktoken` availability plus a
+    hash-verified BPE cache for `encoding_name`, transfers a dereferenced regular file
+    into a conflict-free directory when the archive is not already self-contained,
+    normalizes `a+rX` permissions as the installer before checking readability as the
+    default worker user, and returns the verified remote cache path (or None).
+    """
     source = Path(os.environ["LOOPX_PORTABLE_PYTHON"]).resolve()
     await environment.upload_dir(source, destination)
+    if not include_tiktoken_cache:
+        return None
+    try:
+        cache_dir = verify_portable_python_tokenizer(source, encoding_name=encoding_name)
+    except RuntimeError:
+        return None
+
+    target_name = tiktoken_cache_filename(encoding_name)
+    remote_cache_dir: str | None = None
+    for self_contained_rel in (Path("tiktoken-cache"), Path("share") / "tiktoken-cache"):
+        if _is_archive_self_contained_cache(source, self_contained_rel, encoding_name):
+            remote_cache_dir = f"{destination}/{self_contained_rel.as_posix()}"
+            break
+
+    if remote_cache_dir is None:
+        resolved_source_file = (cache_dir / target_name).resolve()
+        if resolved_source_file.is_symlink() or not resolved_source_file.is_file():
+            return None
+        for clean_rel in _clean_cache_candidates(source, target_name):
+            candidate_dir = f"{destination}/{clean_rel.as_posix()}"
+            mkdir_res = await _exec_as_installer(
+                environment, f"mkdir -p {shlex.quote(candidate_dir)}"
+            )
+            if getattr(mkdir_res, "return_code", 0) == 0:
+                remote_cache_dir = candidate_dir
+                break
+        if remote_cache_dir is None:
+            return None
+        await environment.upload_file(resolved_source_file, f"{remote_cache_dir}/{target_name}")
+
+    remote_target = f"{remote_cache_dir}/{target_name}"
+    chmod_res = await _exec_as_installer(
+        environment,
+        f"chmod -R a+rX {shlex.quote(destination)} && chmod a+r {shlex.quote(remote_target)}",
+    )
+    if getattr(chmod_res, "return_code", 0) != 0:
+        return None
+
+    check_res = await environment.exec(
+        f"test -d {shlex.quote(remote_cache_dir)} "
+        f"&& test -x {shlex.quote(remote_cache_dir)} "
+        f"&& test -f {shlex.quote(remote_target)} "
+        f"&& test -r {shlex.quote(remote_target)} "
+        f"&& test -s {shlex.quote(remote_target)} "
+        f"&& cat {shlex.quote(remote_target)} >/dev/null"
+    )
+    if getattr(check_res, "return_code", 0) != 0:
+        return None
+    return remote_cache_dir
 
 
 class CodexOffline(Codex):

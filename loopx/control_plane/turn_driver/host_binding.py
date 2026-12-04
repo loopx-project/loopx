@@ -34,6 +34,7 @@ import argparse
 import importlib.util
 from pathlib import Path
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, Callable
 
 from ..operator_credential import (
@@ -199,7 +200,7 @@ def dsh_output_token_budget(max_tokens: int | None = None, *, operation: bool = 
 def _with_operation_transport(
     binding: dict[str, Any],
     *,
-    enabled: bool,
+    codex_operation_tools: bool,
     host: str,
     sandbox: str,
     model: str | None,
@@ -209,16 +210,22 @@ def _with_operation_transport(
     dsh_module_valid: bool = True,
     dsh_runner_configured: bool = False,
 ) -> dict[str, Any]:
-    if enabled:
+    if codex_operation_tools or dsh_operation_module_configured:
         from ..effect_runtime import effect_runtime_result
 
         observed = effect_runtime_result(
             "operation.managed_transport.project",
-            {"host": host, "sandbox": sandbox,
-             "dsh_operation_module_configured": dsh_operation_module_configured,
-             "dsh_oar_tools": dsh_oar_tools, "dsh_module_valid": dsh_module_valid,
-             "dsh_runner_configured": dsh_runner_configured,
-             "model": model, "reasoning_effort": reasoning_effort},
+            {
+                "host": host,
+                "sandbox": sandbox,
+                "codex_operation_tools": codex_operation_tools,
+                "dsh_operation_module_configured": dsh_operation_module_configured,
+                "dsh_oar_tools": dsh_oar_tools,
+                "dsh_module_valid": dsh_module_valid,
+                "dsh_runner_configured": dsh_runner_configured,
+                "model": model,
+                "reasoning_effort": reasoning_effort,
+            },
         )
         binding["operation_transport"] = observed["transport"]
         if observed["reason"]:
@@ -326,7 +333,7 @@ def managed_executor_binding(
             },
         }
         return _with_operation_transport(
-            binding, enabled=codex_operation_tools or dsh_operation_module_configured, host=host,
+            binding, codex_operation_tools=codex_operation_tools, host=host,
             sandbox=codex_sandbox, model=profile["model"], reasoning_effort=profile["reasoning_effort"],
             dsh_operation_module_configured=dsh_operation_module_configured,
             dsh_oar_tools=dsh_oar_tools, dsh_module_valid=dsh_module_valid,
@@ -357,10 +364,11 @@ def managed_executor_binding(
         "runtime_probe": None,
     }
     return _with_operation_transport(
-        binding, enabled=codex_operation_tools or dsh_operation_module_configured, host=host,
+        binding, codex_operation_tools=codex_operation_tools, host=host,
         sandbox=codex_sandbox, model=model, reasoning_effort=reasoning_effort,
         dsh_operation_module_configured=dsh_operation_module_configured,
         dsh_oar_tools=dsh_oar_tools, dsh_module_valid=dsh_module_valid,
+        dsh_runner_configured=dsh_runner_configured,
     )
 
 

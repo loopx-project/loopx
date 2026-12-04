@@ -615,6 +615,15 @@ def _summary_totals(runtime_root: Path) -> dict[str, Any]:
     return summary["totals"]
 
 
+def _refresh_session_usage(registry_path, runtime_root, project, rollout):
+    return _refresh(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        project=project,
+        usage_codex_session=rollout,
+    )
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_refresh_state_codex_session_produces_non_zero_usage_summary(
     tmp_path: Path, provider: str,
@@ -622,12 +631,7 @@ def test_refresh_state_codex_session_produces_non_zero_usage_summary(
     registry_path, project, runtime_root = _goal_fixture(tmp_path, provider=provider)
     rollout = _fixture_rollout(tmp_path)
 
-    payload = _refresh(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        project=project,
-        usage_codex_session=rollout,
-    )
+    payload = _refresh_session_usage(registry_path, runtime_root, project, rollout)
     assert payload["ok"] is True
     assert payload["usage"]["schema_version"] == "run_usage_v0"
 
@@ -696,12 +700,7 @@ def test_refresh_state_replaying_same_snapshot_does_not_double_count(
     rollout = _fixture_rollout(tmp_path)
 
     for _ in range(2):
-        payload = _refresh(
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            project=project,
-            usage_codex_session=rollout,
-        )
+        payload = _refresh_session_usage(registry_path, runtime_root, project, rollout)
         assert payload["ok"] is True
 
     runs = _index_runs(runtime_root)
@@ -725,21 +724,11 @@ def test_refresh_state_replays_snapshot_after_model_context_change(
 ) -> None:
     registry_path, project, runtime_root = _goal_fixture(tmp_path)
     rollout = _fixture_rollout(tmp_path)
-    _refresh(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        project=project,
-        usage_codex_session=rollout,
-    )
+    _refresh_session_usage(registry_path, runtime_root, project, rollout)
     with rollout.open("a", encoding="utf-8") as handle:
         handle.write(_rollout_model_context("gpt-fixture-2") + "\n")
 
-    payload = _refresh(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        project=project,
-        usage_codex_session=rollout,
-    )
+    payload = _refresh_session_usage(registry_path, runtime_root, project, rollout)
 
     assert payload["usage"]["model"] == MODEL
     runs = _index_runs(runtime_root)
@@ -757,12 +746,7 @@ def test_refresh_state_replays_snapshot_after_model_context_change(
             )
             + "\n"
         )
-    payload = _refresh(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        project=project,
-        usage_codex_session=rollout,
-    )
+    payload = _refresh_session_usage(registry_path, runtime_root, project, rollout)
 
     assert payload["usage"]["model"] == "gpt-fixture-2"
     runs = _index_runs(runtime_root)
@@ -773,12 +757,7 @@ def test_refresh_state_replays_snapshot_after_model_context_change(
     assert increment["cache_tokens"] == 150
     assert increment["model"] == "gpt-fixture-2"
 
-    payload = _refresh(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        project=project,
-        usage_codex_session=rollout,
-    )
+    payload = _refresh_session_usage(registry_path, runtime_root, project, rollout)
 
     assert payload["usage"]["model"] == "gpt-fixture-2"
     runs = _index_runs(runtime_root)
@@ -792,12 +771,7 @@ def test_refresh_state_replays_snapshot_after_model_context_change(
 def test_refresh_state_books_only_the_cumulative_increment(tmp_path: Path) -> None:
     registry_path, project, runtime_root = _goal_fixture(tmp_path)
     rollout = _fixture_rollout(tmp_path)
-    _refresh(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        project=project,
-        usage_codex_session=rollout,
-    )
+    _refresh_session_usage(registry_path, runtime_root, project, rollout)
 
     with rollout.open("a", encoding="utf-8") as handle:
         handle.write(
@@ -809,12 +783,7 @@ def test_refresh_state_books_only_the_cumulative_increment(tmp_path: Path) -> No
             )
             + "\n"
         )
-    _refresh(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        project=project,
-        usage_codex_session=rollout,
-    )
+    _refresh_session_usage(registry_path, runtime_root, project, rollout)
 
     runs = _index_runs(runtime_root)
     increment = runs[1]["usage"]
@@ -860,12 +829,7 @@ def test_refresh_state_interleaved_sessions_do_not_double_count(
     )
 
     for rollout in (rollout_a, rollout_b):
-        _refresh(
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            project=project,
-            usage_codex_session=rollout,
-        )
+        _refresh_session_usage(registry_path, runtime_root, project, rollout)
     with rollout_a.open("a", encoding="utf-8") as handle:
         handle.write(
             _rollout_event(
@@ -907,12 +871,7 @@ def test_refresh_state_concurrent_same_session_bookings_do_not_double_count(
     def _book() -> None:
         try:
             barrier.wait(timeout=10)
-            _refresh(
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                project=project,
-                usage_codex_session=rollout,
-            )
+            _refresh_session_usage(registry_path, runtime_root, project, rollout)
         except Exception as exc:  # noqa: BLE001 - surfaced via assertion below
             errors.append(exc)
 

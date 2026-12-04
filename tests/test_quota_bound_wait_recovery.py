@@ -15,7 +15,7 @@ from control_plane.canonical_authority_fixture import (
     isolate_sqlite_runtime,
 )
 from control_plane.codex_checkpoint_fixture import read_cli_policy_payload
-from loopx.cli import main as cli_main
+from loopx.entrypoint import main as cli_main
 from control_plane.test_quota_settlement_cli import (
     AGENT_ID,
     ALTERNATIVE_TODO_ID,
@@ -31,40 +31,58 @@ from control_plane.test_quota_settlement_cli import (
 from loopx.control_plane.coordination.runtime_shadow import (
     build_todo_runtime_shadow_projection,
 )
+from loopx.control_plane.quota.heartbeat_receipt import find_heartbeat_receipt
 from loopx.control_plane.quota.turn_envelope import COMPLETE_TURN_HOST_REQUEST_SCHEMA
+from loopx.paths import global_registry_path
 
 MONITOR_ID = "todo_causal_monitor"
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("kind", ["monitor_changed", "todo_done"])
+@pytest.mark.parametrize(("kind", "linked"), [
+    ("monitor_changed", False),
+    ("todo_done", False),
+    ("monitor_changed", True),
+])
 def test_bound_wait_recovers_original_turn_before_selecting_successor(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     provider: str,
     kind: str,
+    linked: bool,
 ) -> None:
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
+    source_options = ("--registry", str(registry), "--runtime-root", str(runtime))
+    shared_runtime = tmp_path / "shared-runtime"
+    global_registry = global_registry_path(shared_runtime)
+    linked_options = ("--registry", str(global_registry))
+    if linked:
+        source = json.loads(registry.read_text())
+        shared_runtime.mkdir()
+        global_registry.write_text(json.dumps({
+            **source,
+            "registry_role": "global-local",
+            "common_runtime_root": str(shared_runtime),
+            "goals": [{**row, "source_registry": str(registry)} for row in source["goals"]],
+        }))
+        monkeypatch.setenv("LOOPX_RUNTIME_ROOT", str(shared_runtime))
 
-    def cli(*args: str, cwd: Path = project) -> tuple[int, dict]:
+    def cli(
+        *args: str, cwd: Path = project, registry_options: tuple[str, ...] | None = None,
+    ) -> tuple[int, dict]:
         # Exercise the production CLI parser/dispatch with real TS processes
         # and provider files, without paying Python cold-start on every read.
         with monkeypatch.context() as context:
             context.chdir(cwd)
-            rc = cli_main(
-                [
-                    "--registry",
-                    str(registry),
-                    "--runtime-root",
-                    str(runtime),
-                    "--format",
-                    "json",
-                    *args,
-                ]
-            )
+            if registry_options is None:
+                registry_options = (
+                    linked_options if linked and args[0] in {"quota", "turn", "refresh-state"}
+                    else source_options
+                )
+            rc = cli_main([*registry_options, "--format", "json", *args])
             return rc, read_cli_policy_payload(capsys.readouterr().out, returncode=rc)
 
     state = _configure_completion_validation_todo(project)
@@ -269,11 +287,43 @@ def test_bound_wait_recovers_original_turn_before_selecting_successor(
     ) + (
         "--delivery-workspace-path",
         str(workspace),
-        "--no-global-sync",
         "--suppress-external-sinks",
     )
+    if linked:
+        parked_registry = registry.with_suffix(".parked")
+        registry.rename(parked_registry)
+        try:
+            rc, refused = cli(*refresh_args)
+            assert rc == 1 and refused["appended"] is False, refused
+            assert "source_registry" in refused["error"]
+            assert refused["external_sink_delivery_authorized"] is False
+        finally:
+            parked_registry.rename(registry)
+        rc, overridden = cli(
+            *refresh_args,
+            registry_options=(*linked_options, "--runtime-root", str(shared_runtime)),
+        )
+        assert rc == 1 and overridden["appended"] is False, overridden
+        assert overridden["runtime_root"] == str(shared_runtime)
+        assert work_identity() == original_todos
+        assert _classification_count(runtime, "blocked_attempt") == 0
+    else:
+        refresh_args += ("--no-global-sync",)
     rc, refresh = cli(*refresh_args, cwd=project)
     assert rc == 0, json.dumps(refresh, indent=2)
+    if linked:
+        assert refresh["global_sync"]["ok"]
+        projection = refresh["shared_runtime_projection"]
+        assert projection["ok"] and projection["shared_runtime_root"] == str(shared_runtime)
+        projected_record_path = Path(projection["json_path"])
+        assert projected_record_path.is_relative_to(shared_runtime)
+        projected_record = json.loads(projected_record_path.read_text())
+        assert projected_record["goal_id"] == GOAL_ID
+        assert projected_record["classification"] == "blocked_attempt"
+        assert find_heartbeat_receipt(
+            shared_runtime, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=turn_id,
+        ) is None
+        assert _spend_run_count(shared_runtime) == 0
     assert refresh["blocked_retry"]["schema_version"] == "quota_blocked_causal_wait_v0"
     assert refresh["settlement_progress"]["state"] == "settled"
     assert (
@@ -284,7 +334,10 @@ def test_bound_wait_recovers_original_turn_before_selecting_successor(
         "validation",
         "durable_writeback",
     ]
-    rc, replay = cli(*refresh_args, cwd=project)
+    # The emitted command still carries explicit source options for an older
+    # caller. It must replay the same closeout after the linked invocation.
+    advertised_options = tuple(command_args[1:command_args.index("refresh-state")])
+    rc, replay = cli(*refresh_args, cwd=project, registry_options=advertised_options)
     assert rc == 0 and replay["idempotent_replay"] is True, replay
     assert replay["blocked_retry"] == refresh["blocked_retry"]
     assert refresh["classification"] == "blocked_attempt"
