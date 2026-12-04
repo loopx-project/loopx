@@ -722,7 +722,7 @@
 .original-messages strong { font-size: 12px; color: var(--muted); }
 .original-messages p { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 
-/* Sidebar conversation-kind filter (全部 / 主对话 / 普通) */
+/* Sidebar conversation-kind filter (全部 / loop / 普通) */
 .sidebar-kind-filter {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -873,8 +873,8 @@
   color: var(--warn, #b45309);
 }
 .main-dock-capsule.active .main-dock-count.is-attention {
-  background: var(--warn, #b45309);
-  color: #fff;
+  background: var(--warn);
+  color: var(--surface);
 }
 .main-dock-count.is-live {
   background: var(--loopx-blue-soft);
@@ -936,8 +936,8 @@
   background: var(--muted);
 }
 .loop-supervise-dot.is-active { background: var(--loopx-blue); }
-.loop-supervise-dot.is-waiting { background: var(--warn, #b45309); }
-.loop-supervise-dot.is-partial { background: #d97706; }
+.loop-supervise-dot.is-waiting { background: var(--warn); }
+.loop-supervise-dot.is-partial { background: var(--warn); opacity: 0.78; }
 .loop-supervise-dot.is-off { opacity: 0.45; }
 
 .loop-supervise-actions {
@@ -1057,11 +1057,11 @@
   line-height: 1.45;
 }
 .loop-supervise-receipt.is-waiting {
-  border-color: color-mix(in srgb, var(--warn, #b45309) 45%, var(--border));
-  background: color-mix(in srgb, var(--warn, #b45309) 10%, var(--surface));
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface));
 }
 .loop-supervise-receipt.is-warn {
-  border-color: color-mix(in srgb, #d97706 40%, var(--border));
+  border-color: color-mix(in srgb, var(--warn) 40%, var(--border));
 }
 .loop-supervise-receipt-source {
   padding: 1px 6px;
@@ -1116,10 +1116,10 @@
   background: var(--surface-2, var(--active));
 }
 .loop-inline-task-card.is-waiting {
-  border-color: color-mix(in srgb, var(--loopx-blue) 40%, var(--border));
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--border));
 }
 .loop-inline-task-card.is-error {
-  border-color: rgba(192, 57, 43, 0.35);
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
 }
 .loop-inline-task-branch {
   flex: none;
@@ -1201,16 +1201,22 @@
   width: 14px;
   height: 14px;
   border-radius: 999px;
-  background: rgba(192, 57, 43, 0.14);
-  color: #b42318;
+  background: var(--danger-bg);
+  color: var(--danger);
   font-size: 10px;
   font-weight: 700;
   flex: none;
 }
-.loop-inline-task-status.is-waiting { color: var(--loopx-blue); }
-.loop-inline-task-status.is-running { color: #d97706; }
+.loop-inline-task-status.is-waiting { color: var(--warn); }
+.loop-inline-task-status.is-waiting .loop-inline-task-dot {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent);
+}
+.loop-inline-task-status.is-running { color: var(--positive); }
+.loop-inline-task-status.is-running .loop-inline-task-dot {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--positive) 22%, transparent);
+}
 .loop-inline-task-status.is-reviewing { color: var(--loopx-blue); }
-.loop-inline-task-status.is-error { color: #b42318; }
+.loop-inline-task-status.is-error { color: var(--danger); }
 .loop-inline-task-status.is-done { color: var(--text); }
 .loop-inline-task-status.is-muted { color: var(--muted); }
 .loop-inline-task-detail {
@@ -1295,7 +1301,7 @@
 
 .main-dock-empty { margin: 4px 0; font-size: 12.5px; color: var(--muted); }
 .main-dock-note { margin: 0 0 8px; padding: 6px 10px; border-radius: 8px; background: var(--surface-2, var(--active)); color: var(--text); font-size: 12.5px; }
-.main-dock-error { margin: 6px 0 0; padding: 6px 10px; border-radius: 8px; background: rgba(192, 57, 43, 0.1); color: var(--text); font-size: 12.5px; }
+.main-dock-error { margin: 6px 0 0; padding: 6px 10px; border-radius: 8px; background: var(--danger-bg); color: var(--danger); font-size: 12.5px; }
 
 .main-dock-card-list { display: grid; gap: 8px; }
 .main-dock-card {
@@ -1417,20 +1423,20 @@
   color: var(--muted);
 }
 .main-dock-pill.is-waiting {
-  background: color-mix(in srgb, var(--warn, #b45309) 14%, transparent);
-  color: var(--warn, #b45309);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--warn);
 }
 .main-dock-pill.is-running {
-  background: var(--loopx-blue-soft);
-  color: var(--loopx-blue);
+  background: var(--positive-bg);
+  color: var(--positive);
 }
 .main-dock-pill.is-done {
   background: var(--surface-2, var(--active));
   color: var(--text);
 }
 .main-dock-pill.is-error {
-  background: rgba(192, 57, 43, 0.12);
-  color: #b42318;
+  background: var(--danger-bg);
+  color: var(--danger);
 }
 .main-dock-task-summary {
   margin: 0;

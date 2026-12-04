@@ -511,14 +511,65 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
   assert.ok(!bodyText.includes('</loochat-loopx>'), 'visible conversation must not contain raw </loochat-loopx> protocol tags');
   assert.ok(!bodyText.includes('goal_not_found'), 'visible Goal card must not show goal_not_found when Core status is available');
 
-  // Close open trays to capture clean populated desktop state (light & dark).
+  // Close open trays to capture clean populated desktop state (light & dark) and assert exact computed semantic colors.
   await page.getByTestId('loop-supervise-toggle').click();
   await page.getByTestId('main-dock-tray-approvals').waitFor({ timeout: 5_000 });
   await page.locator('.main-dock-close').click();
   await banner.waitFor({ timeout: 5_000 });
+  const lightColors = await page.evaluate(() => {
+    const probe = (expr) => {
+      const el = document.createElement('span');
+      el.style.color = expr;
+      document.body.appendChild(el);
+      const val = getComputedStyle(el).color;
+      el.remove();
+      return val;
+    };
+    return {
+      warnToken: probe('var(--warn)'),
+      surfaceToken: probe('var(--surface)'),
+      superviseWaitingDot: getComputedStyle(document.querySelector('.loop-supervise-dot.is-waiting')).backgroundColor,
+      inlineWaitingText: getComputedStyle(document.querySelector('.loop-inline-task-status.is-waiting')).color,
+      dockAlertDot: getComputedStyle(document.querySelector('.main-dock-alert-dot')).backgroundColor,
+      inlineCardBg: getComputedStyle(document.querySelector('.loop-inline-task-card')).backgroundColor,
+    };
+  });
+  assert.equal(lightColors.superviseWaitingDot, lightColors.warnToken, 'top bar waiting dot must resolve to --warn');
+  assert.equal(lightColors.inlineWaitingText, lightColors.superviseWaitingDot, 'inline waiting status must match top bar --warn');
+  assert.equal(lightColors.dockAlertDot, lightColors.superviseWaitingDot, 'dock alert dot must match top bar --warn');
+  assert.equal(lightColors.inlineCardBg, lightColors.surfaceToken, 'light inline card must resolve to --surface');
   await snap('01-desktop-light-loop-a-supervise-cards');
   await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
   await page.waitForTimeout(100);
+  const darkColors = await page.evaluate(() => {
+    const probe = (expr) => {
+      const el = document.createElement('span');
+      el.style.color = expr;
+      document.body.appendChild(el);
+      const val = getComputedStyle(el).color;
+      el.remove();
+      return val;
+    };
+    return {
+      warnToken: probe('var(--warn)'),
+      surfaceToken: probe('var(--surface)'),
+      dangerToken: probe('var(--danger)'),
+      positiveToken: probe('var(--positive)'),
+      loopxBlueToken: probe('var(--loopx-blue)'),
+      superviseWaitingDot: getComputedStyle(document.querySelector('.loop-supervise-dot.is-waiting')).backgroundColor,
+      inlineWaitingText: getComputedStyle(document.querySelector('.loop-inline-task-status.is-waiting')).color,
+      dockAlertDot: getComputedStyle(document.querySelector('.main-dock-alert-dot')).backgroundColor,
+      inlineCardBg: getComputedStyle(document.querySelector('.loop-inline-task-card')).backgroundColor,
+    };
+  });
+  assert.equal(darkColors.superviseWaitingDot, darkColors.warnToken, 'dark top bar waiting dot must resolve to dark --warn');
+  assert.equal(darkColors.inlineWaitingText, darkColors.superviseWaitingDot, 'dark inline waiting must match dark --warn');
+  assert.equal(darkColors.dockAlertDot, darkColors.superviseWaitingDot, 'dark dock alert dot must match dark --warn');
+  assert.equal(darkColors.inlineCardBg, darkColors.surfaceToken, 'dark inline card must resolve to dark --surface (zero white flash)');
+  assert.notEqual(darkColors.inlineCardBg, lightColors.inlineCardBg, 'dark inline card surface must differ from light surface');
+  assert.equal(darkColors.dangerToken, 'rgb(249, 112, 102)');
+  assert.equal(darkColors.positiveToken, 'rgb(63, 154, 114)');
+  assert.equal(darkColors.loopxBlueToken, 'rgb(123, 151, 242)');
   await snap('02-desktop-dark-loop-a-supervise-cards');
   await page.evaluate(() => document.documentElement.removeAttribute('data-theme'));
 
@@ -651,6 +702,12 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
   assert.ok(!visibleCardsText.includes('merged="yes|no|n/a"'), `closeout template leaked into inline cards: ${visibleCardsText}`);
   assert.ok(!visibleCardsText.includes('dispatched:task_'), `raw dispatch UUID leaked into inline cards: ${visibleCardsText}`);
   assert.ok((await page.getByTestId('loop-supervise-scope-summary').innerText()).includes('1 / 1'));
+  const activeColors = await page.evaluate(() => ({
+    superviseActiveDot: getComputedStyle(document.querySelector('.loop-supervise-dot.is-active')).backgroundColor,
+    superviseActiveBtnText: getComputedStyle(document.querySelector('[data-testid="loop-supervise-active-btn"]')).color,
+  }));
+  assert.equal(activeColors.superviseActiveDot, 'rgb(47, 91, 211)');
+  assert.equal(activeColors.superviseActiveBtnText, 'rgb(47, 91, 211)');
   await snap('03-desktop-light-loop-a-supervision-active');
 
   // Revoke Loop A grants via explicit 「撤销本 loop 授权」 and confirm Loop A grants clear while global switch stays unchanged.
@@ -739,6 +796,9 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
         uiTickRequests,
         loopAEventsCount: loopAEvents.length,
         loopBEventsCount: loopBEvents.length,
+        lightColors,
+        darkColors,
+        activeColors,
       },
     }),
   );
