@@ -7,6 +7,7 @@ from ..agent_registry import registered_agent_ids_for_goal
 from ..control_plane.collaboration.inbox import acknowledge
 from ..control_plane.projects.registry_codec import load_project_registry
 from ..control_plane.collaboration.peers import InboxReadResponseAmbiguous
+from ..file_lock import lock_timeout_error_fields
 from ..presentation.answer_instruction import collaboration_answer_instruction
 
 
@@ -593,7 +594,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
             **exc.details,
         }
     except (OSError, ValueError) as exc:
-        result = {"ok": False, "error": str(exc)}
+        result = {"ok": False, "error": str(exc), **lock_timeout_error_fields(exc)}
     fmt = getattr(args, "subcommand_format", None) or getattr(args, "format", None)
     if args.manager_inbox_action == "read" and fmt == "markdown" and result["ok"]:
         body, ok = _read_markdown(result, runtime_root=runtime_root)
