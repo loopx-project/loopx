@@ -122,6 +122,515 @@
 .goal-task-details dd { margin: 0; overflow-wrap: anywhere; }
 .goal-task-empty, .goal-task-more { margin: 4px 4px; color: var(--muted); font-size: 13px; }
 
+/* Steward S1 unified entry: calm Calli/Alma 2-row composer, @ session popover, and frameless local rows. */
+.steward-composer .composer-anchor { position: relative; }
+.steward-composer .composer-box { border-radius: 22px; }
+.steward-mention-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+.steward-mention-btn:hover:not(:disabled),
+.steward-mention-btn[aria-expanded='true'] {
+  background: var(--hover, rgba(31, 30, 28, 0.06));
+  color: var(--text);
+}
+.steward-mention-btn:disabled { opacity: 0.45; cursor: default; }
+.steward-mention-at { font-weight: 600; font-size: 13px; line-height: 1; }
+
+.steward-mention-popover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  max-height: min(320px, 50vh);
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  border-radius: 14px;
+  z-index: 30;
+  overflow: hidden;
+}
+.steward-mention-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 9px 7px;
+  margin-bottom: 3px;
+  border-bottom: 1px solid var(--border);
+}
+.steward-mention-caption {
+  flex: none;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.steward-mention-filter,
+.steward-mention-filter:focus,
+.steward-mention-filter:focus-visible {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  box-shadow: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+}
+.steward-mention-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.steward-mention-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.steward-mention-row:hover,
+.steward-mention-row.active {
+  background: var(--hover, rgba(31, 30, 28, 0.06));
+}
+.steward-mention-row-top,
+.steward-local-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.steward-mention-title,
+.steward-local-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 500;
+}
+.steward-mention-sub,
+.steward-local-sub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.steward-mention-empty {
+  margin: 0;
+  padding: 12px 10px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.steward-mention-notice {
+  margin: 4px 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warn, #d97706) 10%, transparent);
+  color: var(--warn, #b45309);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.steward-phase-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-2, rgba(31, 30, 28, 0.06));
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+.steward-phase-tag.is-needs_user,
+.steward-phase-tag.is-blocked {
+  background: color-mix(in srgb, var(--warn, #b76e18) 14%, transparent);
+  color: var(--text);
+}
+.steward-phase-tag.is-running {
+  background: var(--loopx-blue-soft);
+  color: var(--loopx-blue);
+}
+
+.steward-local-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.steward-local-row:hover {
+  background: var(--hover, rgba(31, 30, 28, 0.06));
+}
+.steward-scan-gap {
+  padding-top: 6px;
+  font-size: 12px;
+}
+
+.steward-external-turns {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+}
+.steward-external-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px 12px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* Slice 2: single-pane inline cards, status dock pills & folded background rounds */
+.steward-inline-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 12px 0 4px;
+}
+.steward-card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  background: var(--surface, #fff);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.steward-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+}
+.steward-card-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+.steward-card-badge.is-warn {
+  background: color-mix(in srgb, var(--warn, #b76e18) 14%, transparent);
+  color: var(--warn, #b76e18);
+}
+.steward-card-badge.is-ok {
+  background: color-mix(in srgb, #1f8a52 14%, transparent);
+  color: #1f8a52;
+}
+.steward-card-chip {
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--surface-2, rgba(31, 30, 28, 0.06));
+  color: var(--muted);
+}
+.steward-card-source {
+  color: var(--muted);
+}
+.steward-card-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.steward-card-body,
+.steward-card-meta {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.steward-card-list {
+  margin: 2px 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.steward-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+.steward-card-btn {
+  padding: 5px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.steward-card-btn.is-primary {
+  background: var(--loopx-blue, #2563eb);
+  border-color: var(--loopx-blue, #2563eb);
+  color: #fff;
+}
+.steward-card-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.steward-card-link {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.steward-card-err {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger, #c43b3b);
+}
+.steward-card-inline-reply {
+  display: flex;
+  gap: 6px;
+  flex: 1 1 200px;
+}
+.steward-card-inline-reply input {
+  flex: 1;
+  min-width: 120px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+}
+.steward-dock-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+}
+.steward-dock-dot.is-working {
+  background: var(--loopx-blue, #2563eb);
+}
+.steward-dock-dot.is-neutral {
+  background: var(--muted, #888);
+}
+.steward-tray-with-action {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.steward-tray-stop {
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.steward-bg-fold {
+  margin: 4px 0;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  padding: 6px 10px;
+  background: var(--surface-2, rgba(31, 30, 28, 0.03));
+}
+.steward-bg-fold-summary {
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+.steward-bg-fold-body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Foundation V1 P0-3 & P0-4: 15-kind CoreActionProposalCard, unified ledger filters & S4 Goal promotion */
+.steward-card.is-stale,
+.steward-card.is-gated {
+  border-color: color-mix(in srgb, var(--warn, #b76e18) 45%, var(--border));
+}
+.steward-card-gate-notice {
+  margin: 2px 0;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warn, #d97706) 10%, transparent);
+  color: var(--text);
+  font-size: 12px;
+}
+.steward-local-row.is-static {
+  cursor: default;
+}
+.steward-card-badge.is-accent {
+  background: var(--loopx-blue-soft);
+  color: var(--loopx-blue);
+}
+.steward-card-badge.is-info {
+  background: var(--surface-2, rgba(31, 30, 28, 0.08));
+  color: var(--text);
+}
+.steward-card-badge.is-danger {
+  background: color-mix(in srgb, #c43b3b 14%, transparent);
+  color: #b42318;
+}
+.steward-card-chip.is-link {
+  border: 0;
+  cursor: pointer;
+  font: inherit;
+}
+.steward-action-params {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 3px 10px;
+  margin: 2px 0;
+  font-size: 12px;
+}
+.steward-action-param {
+  display: contents;
+}
+.steward-action-param dt {
+  color: var(--muted);
+}
+.steward-action-param dd {
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.steward-card-stale-notice {
+  margin: 2px 0;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warn, #d97706) 12%, transparent);
+  color: var(--warn, #b45309);
+  font-size: 12px;
+}
+
+.steward-tier-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.steward-tier-filters.is-compact {
+  padding: 6px 8px 4px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+.steward-tier-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.steward-tier-filter.is-active,
+.steward-tier-filter[aria-pressed='true'] {
+  background: var(--active, rgba(31, 30, 28, 0.08));
+  border-color: transparent;
+  color: var(--text);
+  font-weight: 600;
+}
+.steward-tier-filter-count {
+  font-size: 11px;
+  opacity: 0.78;
+}
+.steward-tier-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.steward-tier-badge.is-goal {
+  background: var(--loopx-blue-soft);
+  color: var(--loopx-blue);
+}
+.steward-tier-badge.is-supervised {
+  background: color-mix(in srgb, var(--warn, #b76e18) 14%, transparent);
+  color: var(--warn, #b76e18);
+}
+.steward-tier-badge.is-observed {
+  background: var(--surface-2, rgba(31, 30, 28, 0.06));
+  color: var(--muted);
+}
+.steward-source-gap {
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+.steward-supervised-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 6px;
+}
+.steward-supervised-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+}
+.steward-promote-panel {
+  margin: 4px 8px 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2, rgba(31, 30, 28, 0.03));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.steward-promote-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.steward-promote-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
 /* Goal tasks toolbar, creation form, inline actions, history search, inspector and delivery work map. */
 .goal-tasks-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-bottom: 12px; }
 .goal-tasks-view-toggle { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); }
@@ -205,3 +714,10 @@
 .goal-task-gate { display: grid; gap: 4px; padding: 8px 10px; border: 1px solid var(--loopx-blue); border-radius: 8px; background: var(--loopx-blue-soft); color: var(--text); font-size: 12.5px; }
 .goal-task-gate p { margin: 0; }
 .goal-task-gate-next { color: var(--muted); font-size: 12px; }
+
+.original-selection { display: flex; align-items: center; gap: 8px; }
+.original-selection small { color: var(--muted); overflow-wrap: anywhere; }
+.original-messages { list-style: none; padding: 0; margin: 0; }
+.original-messages li { border-block-end: 1px solid var(--border); padding-block: 8px; }
+.original-messages strong { font-size: 12px; color: var(--muted); }
+.original-messages p { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }

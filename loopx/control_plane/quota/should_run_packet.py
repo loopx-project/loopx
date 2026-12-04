@@ -1264,6 +1264,9 @@ def _resolve_quota_should_run_route(
                         "no quota spend while explicit peer coordination is blocked"
                     ),
                 }
+    selected_recommended_action, route_hint_override = run_decision.final_route_guidance(
+        effective_action, reason, selected_recommended_action
+    )
     state_action_projection_warning = build_state_action_projection_warning(
         item,
         agent_todo_summary=prepared.agent_todo_summary,
@@ -1296,10 +1299,7 @@ def _resolve_quota_should_run_route(
         latest_run_recommended_action=latest_run_recommended_action_text,
         selected_recommended_action=selected_recommended_action,
     )
-    goal_route_hint = apply_task_route_hint_override(
-        goal_route_hint,
-        run_decision.goal_route_hint_override,
-    )
+    goal_route_hint = apply_task_route_hint_override(goal_route_hint, route_hint_override)
     payload_work_lane_contract = _payload_work_lane_contract(
         prepared.work_lane_contract,
         effective_action=effective_action,

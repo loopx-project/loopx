@@ -10,7 +10,9 @@ import re
 import sqlite3
 import tempfile
 from contextlib import closing, contextmanager
+from os import fsencode
 from pathlib import Path
+from urllib.parse import quote_from_bytes
 
 from ..content_digest import BARE_SHA256_PATTERN
 from ..runtime.document_io import fsync_state_directory
@@ -73,8 +75,11 @@ def _database(root: Path, *, create: bool = False) -> Path | None:
 @contextmanager
 def _connection(path: Path, *, write: bool = False):
     mode = "rw" if write else "ro"
+    # Encode the native filename as the URI path. On Windows, as_uri() treats
+    # the extended-length prefix as a host, which SQLite rejects.
+    filename = quote_from_bytes(fsencode(path.absolute()), safe="")
     try:
-        with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode={mode}", uri=True)) as db, db:
+        with closing(sqlite3.connect(f"file:{filename}?mode={mode}", uri=True)) as db, db:
             if write:
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA synchronous=FULL")
@@ -119,6 +124,18 @@ def read_message(path: Path) -> dict | None:
     if lane == "replies" and re.fullmatch(r"conclusion(?:-[0-9]{8})?", path.stem):
         return result(path)
     return None
+
+
+def route_for_request(request: dict) -> dict:
+    return {**{key: request[key] for key in _QUERIES["routeFields"] if key in request},
+            "kind": "peer", "channel_id": "peer"}
+
+
+def return_route(path: Path) -> dict | None:
+    if not re.fullmatch(r"[0-9a-f]{64}", path.stem):
+        return None
+    rows = _read(path.parents[1], _QUERIES["requestById"], (path.stem,))
+    return route_for_request(_decode(rows[0][0])) if rows else None
 
 
 def operation(path: Path) -> dict | None:

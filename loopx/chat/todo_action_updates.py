@@ -102,6 +102,56 @@ def _dispatch_todo_update_mutation(
     )
 
 
+def _archive_todo_update(
+    source: ChatTodoSource,
+    parameters: Mapping[str, object],
+    *,
+    goal_id: str,
+    dry_run: bool,
+    basis: Mapping[str, object] | None,
+    operation_id: str | None,
+) -> dict[str, object]:
+    todo_id = str(parameters["todo_id"])
+    todo_role = as_optional_str(parameters.get("role"))
+    if todo_role is None:
+        listed = list_goal_todos(
+            **source.writer_scope(), goal_id=goal_id, role="agent", todo_id=todo_id,
+        )
+        if listed.get("todo") is None and not listed.get("ambiguous"):
+            listed = list_goal_todos(
+                **source.writer_scope(), goal_id=goal_id, role="user", todo_id=todo_id,
+            )
+        item = listed.get("todo")
+        if item is None:
+            raise ValueError("The Task is no longer available in this Goal.")
+        todo_role = str(item.get("role") or "agent")
+    archive_op, archive_rev, archive_sha = parse_reviewed_update_options(basis, operation_id)
+    try:
+        archived = archive_completed_todos(
+            registry_path=source.registry_path,
+            runtime_root_arg=str(source.runtime_root),
+            routing_registry_witness=source.routing_registry_witness,
+            goal_id=goal_id,
+            role=todo_role,
+            todo_id=todo_id,
+            max_active_done=0,
+            operation_id=archive_op,
+            expected_provider_revision=archive_rev,
+            expected_registry_sha256=archive_sha,
+            dry_run=dry_run,
+        )
+    except LocalCoordinationAuthorityUnavailable as exc:
+        if exc.code in {"todo_not_found", "todo_not_completed", "standing_decision_retained"}:
+            raise ValueError(str(exc)) from exc
+        raise
+    return {
+        **archived,
+        "ok": bool(archived.get("ok", True)),
+        "todo_id": todo_id,
+        "changed": bool(archived.get("moved_count", 0) > 0),
+    }
+
+
 def run_todo_update(
     host: ChatTodoActionHost,
     parameters: Mapping[str, object],
@@ -137,45 +187,14 @@ def run_todo_update(
     agent_id = as_optional_str(parameters.get("agent_id"))
     note = as_optional_str(parameters.get("note"))
     if operation == "archive":
-        todo_id = str(parameters["todo_id"])
-        todo_role = as_optional_str(parameters.get("role"))
-        if todo_role is None:
-            listed = list_goal_todos(
-                **source.writer_scope(), goal_id=goal_id, role="agent", todo_id=todo_id,
-            )
-            if listed.get("todo") is None and not listed.get("ambiguous"):
-                listed = list_goal_todos(
-                    **source.writer_scope(), goal_id=goal_id, role="user", todo_id=todo_id,
-                )
-            item = listed.get("todo")
-            if item is None:
-                raise ValueError("The Task is no longer available in this Goal.")
-            todo_role = str(item.get("role") or "agent")
-        archive_op, archive_rev, archive_sha = parse_reviewed_update_options(basis, operation_id)
-        try:
-            archived = archive_completed_todos(
-                registry_path=source.registry_path,
-                runtime_root_arg=str(source.runtime_root),
-                routing_registry_witness=source.routing_registry_witness,
-                goal_id=goal_id,
-                role=todo_role,
-                todo_id=todo_id,
-                max_active_done=0,
-                operation_id=archive_op,
-                expected_provider_revision=archive_rev,
-                expected_registry_sha256=archive_sha,
-                dry_run=dry_run,
-            )
-        except LocalCoordinationAuthorityUnavailable as exc:
-            if exc.code in {"todo_not_found", "todo_not_completed", "standing_decision_retained"}:
-                raise ValueError(str(exc)) from exc
-            raise
-        return {
-            **archived,
-            "ok": bool(archived.get("ok", True)),
-            "todo_id": todo_id,
-            "changed": bool(archived.get("moved_count", 0) > 0),
-        }
+        return _archive_todo_update(
+            source,
+            parameters,
+            goal_id=goal_id,
+            dry_run=dry_run,
+            basis=basis,
+            operation_id=operation_id,
+        )
     if operation == "complete" and (
         basis is None or basis.get("schema_version") == CANONICAL_TERMINAL_BASIS_SCHEMA_VERSION
     ):
@@ -322,6 +341,60 @@ def _reviewed_edit_outcome(action_kind: str, operation: str, *, changed: bool) -
     return "todo_updated" if changed else "todo_unchanged"
 
 
+def _finalize_reviewed_edit(
+    host: TodoActionServiceSelf,
+    proposal_id: str,
+    proposal: Mapping[str, object],
+    parameters: Mapping[str, object],
+    *,
+    action_kind: str,
+    operation_id: str,
+    todo_id: str,
+    original: Mapping[str, object],
+    result: Mapping[str, object],
+) -> dict[str, object]:
+    signal_scope_status = result.get("signal_scope_status")
+    if signal_scope_status == "unverified":
+        failed = host.store.mark_failed(
+            proposal_id,
+            error_code="monitor_signal_scope_unverified",
+            message=(
+                "The monitor edit was committed, but its signal scope could not be verified. "
+                "Retry this proposal to apply or read back the current signal scope."
+            ),
+            details={
+                "operation_id": operation_id,
+                "todo_id": todo_id,
+                "canonical_committed": True,
+                "signal_scope_status": "unverified",
+            },
+        )
+        return {"proposal": failed, "turn": None}
+    operation = str(parameters.get("operation", "edit"))
+    receipt: dict[str, object] = {
+        "receipt_id": _canonical_digest({"proposal_id": proposal_id, "todo_id": todo_id})[:32],
+        "outcome": _reviewed_edit_outcome(action_kind, operation, changed=bool(original.get("changed"))),
+        "projection_verified": True,
+        "projection_delivery": result["projection_delivery"],
+        "operation_id": operation_id,
+        "canonical_status": result.get("provider_status", result.get("status")),
+        "resource_ids": {"goal_id": str(parameters["goal_id"]), "todo_id": todo_id},
+    }
+    if isinstance(signal_scope_status, str) and signal_scope_status:
+        receipt["signal_scope_status"] = signal_scope_status
+        current_signal_scope = result.get("current_signal_scope")
+        if isinstance(current_signal_scope, Mapping):
+            receipt["current_signal_scope"] = dict(current_signal_scope)
+    if action_kind == "gate.resolve":
+        receipt.update(decision_readback(result))
+    stored = host.store.apply(
+        proposal_id,
+        current_state_fingerprint=str(proposal["expected_state_fingerprint"]),
+        receipt=receipt,
+    )
+    return {"proposal": stored, "turn": None}
+
+
 def apply_reviewed_todo_edit(
     host: TodoActionServiceSelf,
     proposal_id: str,
@@ -385,24 +458,17 @@ def apply_reviewed_todo_edit(
             details={"operation_id": operation_id, "canonical_committed": True},
         )
         return {"proposal": failed, "turn": None}
-    operation = str(parameters.get("operation", "edit"))
-    receipt: dict[str, object] = {
-        "receipt_id": _canonical_digest({"proposal_id": proposal_id, "todo_id": todo_id})[:32],
-        "outcome": _reviewed_edit_outcome(action_kind, operation, changed=bool(original.get("changed"))),
-        "projection_verified": True,
-        "projection_delivery": result["projection_delivery"],
-        "operation_id": operation_id,
-        "canonical_status": result.get("provider_status", result.get("status")),
-        "resource_ids": {"goal_id": str(parameters["goal_id"]), "todo_id": todo_id},
-    }
-    if action_kind == "gate.resolve":
-        receipt.update(decision_readback(result))
-    stored = host.store.apply(
+    return _finalize_reviewed_edit(
+        host,
         proposal_id,
-        current_state_fingerprint=str(proposal["expected_state_fingerprint"]),
-        receipt=receipt,
+        proposal,
+        parameters,
+        action_kind=action_kind,
+        operation_id=operation_id,
+        todo_id=todo_id,
+        original=original,
+        result=result,
     )
-    return {"proposal": stored, "turn": None}
 
 
 def apply_todo_update(
