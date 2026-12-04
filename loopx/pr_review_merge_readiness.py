@@ -7,15 +7,84 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .capabilities.pr_review_queue import build_merge_readiness
-from .pr_review import (
-    _as_dict,
-    _as_list,
-    _normalize_pr,
-    _now_iso,
-    _parse_timestamp,
-    _run_gh_json,
-)
+from .capabilities.pr_review_queue.check_attempts import superseded_cancelled_github_urls
+from .capabilities.pr_review_queue.github_source import run_gh_json as _run_gh_json
+from .capabilities.pr_review_queue.merge_readiness import build_merge_readiness
+from .presentation.markdown import as_dict as _as_dict
+from .presentation.markdown import as_list as _as_list
+from .pr_review import _normalize_pr, _now_iso, _parse_timestamp
+
+
+_GITHUB_CHECK_SUITE_QUERY = """
+query($owner:String!,$name:String!,$number:Int!) {
+  repository(owner:$owner,name:$name) {
+    pullRequest(number:$number) {
+      headRef {
+        target {
+          ... on Commit {
+            oid
+            checkSuites(first:100) {
+              pageInfo { hasNextPage }
+              nodes {
+                databaseId status conclusion app { slug }
+                workflowRun { createdAt event workflow { databaseId } }
+              }
+            }
+            statusCheckRollup {
+              contexts(first:100) {
+                pageInfo { hasNextPage }
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    name detailsUrl status conclusion checkSuite { databaseId }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+""".strip()
+
+
+def _reconcile_cancelled_check_suites(
+    pull_request: dict[str, Any], *, repo: str, number: int, cwd: Path | None
+) -> None:
+    checks = [
+        item for item in _as_list(pull_request.get("statusCheckRollup"))
+        if isinstance(item, Mapping)
+    ]
+    if not any(
+        item.get("__typename") == "CheckRun"
+        and item.get("conclusion") == "CANCELLED"
+        and item.get("detailsUrl")
+        for item in checks
+    ):
+        return
+    owner, separator, name = repo.partition("/")
+    head_oid = pull_request.get("headRefOid")
+    if not separator or not owner or not name or not head_oid:
+        return
+    try:
+        response = _run_gh_json(
+            ["api", "graphql", "-f", f"query={_GITHUB_CHECK_SUITE_QUERY}",
+             "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={number}"],
+            cwd=cwd,
+        )
+    except Exception:
+        return  # Keep the original cancellations when suite provenance is unavailable.
+    if _as_dict(response).get("errors"):
+        return
+    for field in ("data", "repository", "pullRequest", "headRef", "target"):
+        response = _as_dict(response).get(field)
+    commit = _as_dict(response)
+    if commit.get("oid") == head_oid:
+        urls = superseded_cancelled_github_urls(checks, commit)
+        if urls:
+            pull_request["superseded_cancelled_check_urls"] = sorted(urls)
 
 
 def fetch_github_pull_request(
@@ -39,6 +108,8 @@ def fetch_github_pull_request(
     )
     if not isinstance(payload, dict) or payload.get("number") != number:
         raise RuntimeError("GitHub returned an invalid pull-request readback")
+    if wait_for_ci:
+        _reconcile_cancelled_check_suites(payload, repo=repo, number=number, cwd=cwd)
     return payload
 
 
