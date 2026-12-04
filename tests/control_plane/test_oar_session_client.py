@@ -434,3 +434,22 @@ def test_oar_shutdown_signal_aborts_active_prompt_before_draining_requests(
                 pass
         worker.join(timeout=3)
         client.close_transport()
+
+
+def test_packaged_dependencies_own_fingerprint_without_scanning_types(tmp_path, monkeypatch):
+    root = tmp_path / "installed"
+    embedded = root / "loopx/control_plane/oar"
+    package = embedded / "node_modules/@botiverse/oar"
+    package.mkdir(parents=True)
+    (embedded / "session_host_server.ts").write_text("export {};\n")
+    manifest = embedded / "npm-runtime-manifest.json"
+    manifest.write_text('{"inputs":{"package-lock.json":"original"}}')
+    metadata = package / "package.json"
+    metadata.write_text('{"version":"0.142.0"}')
+    monkeypatch.setattr(oar_client, "_repo_root", lambda: root)
+    assert oar_client.oar_package_manifest_path() == metadata
+    original = oar_client._source_fingerprint()
+    (package / "index.d.ts").write_text("export declare const ignored: string;\n")
+    assert oar_client._source_fingerprint() == original
+    manifest.write_text('{"inputs":{"package-lock.json":"updated"}}')
+    assert oar_client._source_fingerprint() != original
