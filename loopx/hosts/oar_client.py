@@ -599,7 +599,7 @@ class OarSessionClient:
         return self._call_control("oar.sync_goal", params)
 
     def close_session(self, session_key: str) -> dict[str, object]:
-        return self.call("oar.close_session", {"session_key": session_key})
+        return self._call_control("oar.close_session", {"session_key": session_key})
 
     def shutdown(self) -> dict[str, object]:
         return self.call("oar.shutdown")

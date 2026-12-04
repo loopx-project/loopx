@@ -81,10 +81,13 @@ def test_oar_session_client_roundtrip_health_probe_and_shutdown(tmp_path: Path) 
         client.close_transport()
 
 
-def test_oar_client_live_control_operations_do_not_block_behind_inflight_prompt(tmp_path: Path) -> None:
-    """abort / steer_or_queue / answer_question must arrive while prompt() is blocked."""
+@pytest.mark.parametrize("control_method", ["abort", "close_session"])
+def test_oar_client_live_control_operations_do_not_block_behind_inflight_prompt(
+    tmp_path: Path, control_method: str,
+) -> None:
+    """A live control request must reach the daemon before the prompt returns."""
     received_order: list[str] = []
-    abort_seen = threading.Event()
+    control_seen = threading.Event()
     prompt_started = threading.Event()
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server_sock.bind(("127.0.0.1", 0))
@@ -110,10 +113,11 @@ def test_oar_client_live_control_operations_do_not_block_behind_inflight_prompt(
                     received_order.append(method)
                     if method == "oar.prompt":
                         prompt_started.set()
-                        abort_seen.wait(timeout=5.0)
-                        resp = {"ok": True, "request_id": req["request_id"], "result": {"kind": "interrupted"}}
-                    elif method == "oar.abort":
-                        abort_seen.set()
+                        interrupted = control_seen.wait(timeout=2.0)
+                        resp = {"ok": True, "request_id": req["request_id"],
+                                "result": {"kind": "interrupted" if interrupted else "ended"}}
+                    elif method == f"oar.{control_method}":
+                        control_seen.set()
                         resp = {"ok": True, "request_id": req["request_id"], "result": {"outcome": {"kind": "accepted"}}}
                     else:
                         resp = {"ok": True, "request_id": req["request_id"], "result": {"ok": True}}
@@ -150,12 +154,12 @@ def test_oar_client_live_control_operations_do_not_block_behind_inflight_prompt(
         t = threading.Thread(target=run_prompt)
         t.start()
         assert prompt_started.wait(timeout=3.0)
-        aborted = client.abort("s1")
-        assert aborted["outcome"] == {"kind": "accepted"}
+        controlled = getattr(client, control_method)("s1")
+        assert controlled["outcome"] == {"kind": "accepted"}
         t.join(timeout=3.0)
         assert not t.is_alive()
         assert prompt_result["kind"] == "interrupted"
-        assert received_order[:2] == ["oar.prompt", "oar.abort"]
+        assert received_order[:2] == ["oar.prompt", f"oar.{control_method}"]
     finally:
         stop_event.set()
         client.close_transport()
