@@ -10,7 +10,8 @@ import {decodeOutcomeRecords, encodeOutcomeRecords, OUTCOME_RECORDS_SCHEMA} from
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {goalAcceptanceTodoDigest} from "./acceptance_work_basis.ts";
 import {projectRelations, todoRef} from "../work_items/planning_relations.ts";
-import {normalizeTodoResumeWhen, TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION} from "../todos/resume_condition.ts";
+import {evaluateTodoResumeConditions, normalizeTodoResumeWhen, todoResumeDependencyId,
+  TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION, TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION} from "../todos/resume_condition.ts";
 import {appendTodoExploreReferences} from "../todos/work_requirements.ts";
 
 export const GOAL_OUTCOMES_SCHEMA = "loopx_goal_outcomes_v0";
@@ -120,6 +121,9 @@ function reviewItems(value: unknown, max = 32, storage?: "legacy" | "records"): 
   });
   unique(items.map(row => row.id), "review items"); return items;
 }
+function isAdvancementClass(taskClass: unknown): boolean {
+  return taskClass == null || taskClass === "advancement_task";
+}
 function reviewBasis(outcome: Outcome, work: ReadonlyMap<string, JsonObject>): string {
   return canonicalAuthoritySha256({objective: outcome.objective, requirements: outcome.requirements,
     work: outcome.todo_ids.map(key => ({todo_id: key, digest: work.has(key) ? goalAcceptanceTodoDigest(work.get(key)!) : null}))});
@@ -215,7 +219,7 @@ export function refineGoalOutcome(head: JsonObject, goalId: string, goalRef: Wir
   const links = list(patch.todo_ids === undefined ? [] : patch.todo_ids, "outcome work", 64).map(v => id(v, "Todo id")); unique(links, "outcome work");
   for (const key of links) {
     const todo = todos.get(key);
-    requireValue(todo && todo.role === "agent" && (todo.task_class == null || todo.task_class === "advancement_task"), "outcomes link existing Agent advancement Todos only");
+    requireValue(todo && todo.role === "agent" && isAdvancementClass(todo.task_class), "outcomes link existing Agent advancement Todos only");
     requireValue(actor === null || !todo.claimed_by || todo.claimed_by === actor, "an Agent cannot attach another Agent's claimed work");
   }
   const reqs = new Map((old?.requirements ?? []).map(row => [row.id, row]));
@@ -349,6 +353,61 @@ export function goalOutcomeCheckBasis(head: JsonObject, goalId: string, outcomeI
   return {outcome_id: outcome.id, objective: outcome.objective, requirements: outcome.requirements, todo_ids: outcome.todo_ids};
 }
 
+/** Only Todo-backed conditions can be observed from this authority snapshot. */
+function waitingForTodoDependency(todo: JsonObject, work: ReadonlyMap<string, JsonObject>): boolean {
+  const dependencyId = todoResumeDependencyId(todo.resume_when);
+  if (!dependencyId) return false;
+  const target = work.get(dependencyId);
+  const result = evaluateTodoResumeConditions({schema_version: TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION,
+    items: [todo], source_items: target ? [target] : [], kinds: ["todo_done", "monitor_changed"]});
+  const [row] = result.conditions as {condition: JsonObject}[];
+  return row.condition.satisfied !== true;
+}
+
+function waitingWithoutSuccessor(todo: JsonObject, work: ReadonlyMap<string, JsonObject>,
+  waiting: (row: JsonObject) => boolean): boolean {
+  if (todo.status !== "open" || !isAdvancementClass(todo.task_class) || !waiting(todo)) return false;
+  const successors = Array.isArray(todo.successor_todo_ids) ? todo.successor_todo_ids : [];
+  return !successors.some(id => {
+    const next = work.get(id);
+    return next && next !== todo && next.role === "agent" && next.status === "open" && isAdvancementClass(next.task_class)
+      && !waiting(next);
+  });
+}
+
+// Only waiting work binds its evidence and reason to the scope ACK. Evidence
+// is opaque here; the review decides whether the new information changes work.
+function waitEvidence(todo: JsonObject): JsonObject {
+  return todo.evidence || todo.reason
+    ? {wait_evidence_digest: canonicalAuthoritySha256({evidence: todo.evidence ?? null, reason: todo.reason ?? null})}
+    : {};
+}
+
+/** Join rollout-backed PR readiness only after the full Agent Todo read. The
+ * authority snapshot alone has no merge evidence. A view filter must never
+ * hide an eligible successor and manufacture a coverage gap. */
+export function observeOutcomePrWaits(acceptance: JsonObject, items: JsonObject[]): JsonObject {
+  const declaration = acceptance.outcome_requirements as JsonObject | undefined;
+  if (declaration?.current_lifetime !== true) return acceptance;
+  const pending = new Set(items.filter(todo => todo.archive_state !== "archive" && todo.resume_ready === false &&
+    (todo.resume_condition as JsonObject | undefined)?.kind === "pr_merged").map(todo => todo.todo_id));
+  if (!pending.size) return acceptance;
+  const byId = new Map(items.filter(todo => todo.archive_state !== "archive").map(todo => [String(todo.todo_id), todo]));
+  const waiting = (row: JsonObject) => row.resume_ready === false || (row.goal_acceptance_guard as JsonObject | undefined)?.allowed === false;
+  let changed = false;
+  const outcomes = (declaration.outcomes as JsonObject[]).map(outcome => ({...outcome,
+    work: (outcome.work as JsonObject[]).map(row => {
+      const todo = byId.get(String(row.todo_id));
+      if (!todo || row.waiting_without_successor || todo.resume_ready !== false) return row;
+      const conditionalSuccessor = todoResumeDependencyId(todo.resume_when) && Array.isArray(todo.successor_todo_ids)
+        && todo.successor_todo_ids.some(id => pending.has(id));
+      if ((!pending.has(todo.todo_id) && !conditionalSuccessor) || !waitingWithoutSuccessor(todo, byId, waiting)) return row;
+      changed = true;
+      return {...row, waiting_without_successor: true, ...waitEvidence(todo)};
+    })}));
+  return changed ? {...acceptance, outcome_requirements: observeOutcomeRequirements({...declaration, outcomes}, acceptance)} : acceptance;
+}
+
 /** Only the existing acceptance projection supplies check results. A matched
  * description alone is not evidence; work coverage and freshness also matter. */
 export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance: JsonObject, registeredAgents?: unknown): JsonObject | null {
@@ -361,6 +420,7 @@ export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance
   const roster = current && Array.isArray(registeredAgents) && registeredAgents.every(agent => typeof agent === "string")
     ? new Set(registeredAgents) : null;
   const work = indexCoordinationProjectionTodos(head, goalId).todos;
+  const waiting = (row: JsonObject) => waitingForTodoDependency(row, work);
   return observeOutcomeRequirements({schema_version: GOAL_OUTCOMES_SCHEMA, revision: state.revision, current_lifetime: current,
     ...(roster && state.outcomes.some(outcome => !roster.has(outcome.owner_agent_id)) ? {handoff_receivers: [...roster]} : {}),
     outcomes: state.outcomes.map(o => {
@@ -378,7 +438,16 @@ export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance
         completions: o.todo_ids.map(key => ({todo_id: key, ...Object.fromEntries(
           ["completion_turn_key", "completion_receipt_id", "completion_validation_sha256", "completion_result"]
             .filter(field => work.get(key)?.[field] !== undefined).map(field => [field, work.get(key)![field]]))}))}),
-      work: o.todo_ids.map(key => ({todo_id: key, status: work.get(key)?.status ?? "missing"}))}; }),
+      work: o.todo_ids.map(key => {
+        const todo = work.get(key);
+        const awaiting = todo && waitingWithoutSuccessor(todo, work, waiting);
+        // Keep the ordinary work shape and its revision-bound acknowledgement stable.
+        return {todo_id: key, status: todo?.status ?? "missing",
+          ...(todo && !isAdvancementClass(todo.task_class) ? {task_class: todo.task_class} : {}),
+          ...(awaiting ? {waiting_without_successor: true} : {}),
+          ...(todo && isAdvancementClass(todo.task_class) && (awaiting || todo.status === "blocked" || todo.status === "deferred")
+            ? waitEvidence(todo) : {})};
+      })}; }),
     execution_authority_granted: false, goal_completion_assessed: false}, acceptance);
 }
 
@@ -511,7 +580,7 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
   const criteriaForOutcome = (outcomeId: string): JsonObject[] =>
     acceptance.outcome_id === outcomeId || (acceptance.outcome_id === undefined && !goalScope)
       ? allCriteria : [];
-  const outcomes = (declaration.outcomes as (Outcome & {basis_digest?: string; review_basis_current: boolean; work: {todo_id: string; status: string}[]})[]).map(o => ({...o,
+  const outcomes = (declaration.outcomes as (Outcome & {basis_digest?: string; review_basis_current: boolean; work: {todo_id: string; status: string; task_class?: string; waiting_without_successor?: boolean}[]})[]).map(o => ({...o,
     requirements: o.requirements.map(r => {
       const criteria = criteriaForOutcome(o.id);
       const criterion = criteria.find(c => c.id === r.id && c.description === r.description);
@@ -532,7 +601,11 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
   }));
   const uncovered = current ? outcomes.flatMap(outcome => {
     const unmet = outcome.requirements.filter(r => !r.planning_satisfied).map(r => r.id);
-    if (!unmet.length || outcome.work.some(w => !["done", "missing"].includes(String(w.status)))) return [];
+    const remaining = outcome.work.filter(w => isAdvancementClass(w.task_class) && w.status !== "done" && w.status !== "missing");
+    if (!unmet.length || remaining.some(w => w.status !== "blocked" && w.status !== "deferred" && !w.waiting_without_successor)) return [];
+    // A whole-outcome link does not establish that every unmet requirement
+    // shares a Todo's wait. The existing revision-bound ACK records that review.
+    const waitingOnLinkedWork = remaining.length > 0;
     const criteria = criteriaForOutcome(outcome.id)
       .filter(criterion => outcome.requirements.some(requirement => requirement.id === criterion.id));
     const receipt = acceptance.verification as JsonObject | null | undefined;
@@ -546,7 +619,7 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
             .map(result => ({...result, ...(result.oracle_evidence ? {oracle_evidence: Object.fromEntries(
               Object.entries(result.oracle_evidence as JsonObject).filter(([key]) => key !== "checked_at"))} : {})}))} : null,
         observations: oracleObservations.filter(row => criteria.some(c => c.id === row.criterion_id))} : null};
-    return [{outcome, unmet, basis}];
+    return [{outcome, unmet, basis, waitingOnLinkedWork}];
   }) : [];
   // One scoped source checkpoint covers the complete uncovered set, including
   // outcomes beyond the three detailed replan triggers. This remains an ACK
@@ -555,9 +628,11 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
     canonicalAuthoritySha256(uncovered.filter(row => row.outcome.owner_agent_id === agent)
       .sort((left, right) => left.outcome.id < right.outcome.id ? -1 : left.outcome.id > right.outcome.id ? 1 : 0)
       .map(row => row.basis))]));
-  const gaps = uncovered.map(({outcome, unmet}) => ({kind: "goal_outcome_uncovered", source: "goal_acceptance_contract", agent_id: outcome.owner_agent_id,
+  const gaps = uncovered.map(({outcome, unmet, waitingOnLinkedWork}) => ({kind: "goal_outcome_uncovered", source: "goal_acceptance_contract", agent_id: outcome.owner_agent_id,
       outcome_id: outcome.id, requirement_ids: unmet, frontier_revision: revisions.get(outcome.owner_agent_id)!,
-      replan_trigger_summary: `Outcome ${outcome.id} still has unmet requirements without active linked work.`,
+      replan_trigger_summary: waitingOnLinkedWork
+        ? `All remaining advancement work linked to outcome ${outcome.id} is waiting. Check which unmet requirements can proceed independently and record the scope of any necessary wait.`
+        : `Outcome ${outcome.id} still has unmet requirements without active linked work.`,
       acceptance_summary: outcome.objective, vision_todo_ids: [],
       resolution_hint: "Read goal-acceptance inspect; preserve its original objective and cumulative requirements. " +
         "Link concrete existing or successor work with goal-acceptance refine, or record the actual acceptance/owner blocker. " +
