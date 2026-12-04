@@ -413,7 +413,7 @@ export const ANTIGRAVITY_APP_HOST_CAPABILITIES: HostHarnessCapabilities =
     host_id: "antigravity-app",
     integration_tier: "orchestrated_app",
     adapter_module: "loopx.hosts.agy",
-    supported_capabilities: ["session_identity_binding"],
+    supported_capabilities: ["local_file_pointer_read", "session_identity_binding", "delta_captured_file"],
     hook_events: ["Stop"],
     requires_utf8_stdio: true,
     native_goal_primitive: true,

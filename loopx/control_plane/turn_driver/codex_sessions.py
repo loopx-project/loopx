@@ -13,7 +13,11 @@ from typing import Any, cast
 
 from ...boundary_authority import normalize_checkpointed_boundary_authority_entries
 from ...file_lock import exclusive_file_lock
-from ...hosts.capabilities import NativeSessionFile
+from ...hosts.capabilities import (
+    DEFAULT_NATIVE_SESSION_FILE,
+    NativeSessionFile,
+    builtin_native_session_file,
+)
 from ..runtime.private_permissions import protect_private_path
 from ...runtime import validate_goal_id_path_segment
 from ..content_digest import BARE_SHA256_PATTERN
@@ -23,6 +27,7 @@ from ..projects.registry_codec import (
 )
 from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from .driver import session_identity_fields, turn_host_lineage
+from .session_recovery import native_session_digest
 
 CODEX_CLI_SESSION_SCHEMA_VERSION = "loopx_codex_cli_session_v1"
 MANAGED_CLI_SESSION_SCHEMA_VERSION = "loopx_managed_cli_session_v1"
@@ -30,9 +35,6 @@ SESSION_ID_MAX_CHARS = 256
 _UNCHECKED_SESSION_DOCUMENT = object()
 _ABSENT_WORK_CONTRACT = object()
 _ABSENT_EXECUTOR_ADAPTER = object()
-
-
-DEFAULT_NATIVE_SESSION_FILE = NativeSessionFile(".json")
 
 
 def _host_session_schema(host: str) -> str:
@@ -188,6 +190,8 @@ def codex_cli_session_binding(
     session_scope: str = "todo",
     host: str = "codex-cli",
     ordinary_dsh: bool = False,
+    session_file: NativeSessionFile | None = None,
+    include_native_session_digest: bool = False,
 ) -> dict[str, str] | None:
     """Read the original native session from one complete source.
 
@@ -208,24 +212,26 @@ def codex_cli_session_binding(
         if work_contract is not _ABSENT_WORK_CONTRACT:
             request["work_contract"] = work_contract
         lineage = _lineage(request, session_scope=session_scope)
-    session_file = DEFAULT_NATIVE_SESSION_FILE
     if ordinary_dsh:
-        from ...hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
-
-        session_file = DSH_SDK_SESSION_FILE
+        # Compatibility for Python callers predating the adapter-selected file.
+        legacy_file = builtin_native_session_file("dsh")
+        if session_file is not None and session_file != legacy_file:
+            raise ValueError("ordinary_dsh conflicts with the selected native session file")
+        session_file = legacy_file
     session = select_codex_cli_session(
         runtime_root,
         lineage=lineage,
         session_scope=session_scope,
         goal_admission=goal_admission,
         host=host,
-        session_file=session_file,
+        session_file=session_file or DEFAULT_NATIVE_SESSION_FILE,
     )
     if session is None:
         return None
     return {
         "schema_version": "loopx_turn_session_binding_v0",
         **lineage,
+        **({"native_session_sha256": native_session_digest(session["session_id"])} if include_native_session_digest else {}),
     }
 
 
@@ -238,6 +244,7 @@ def _store_codex_cli_session(
     session_id: str,
     goal_ref: Mapping[str, Any] | None = None,
     session_profile_digest: str | None = None,
+    operation_transport: str | None = None,
     operation_profile_digest: str | None = None,
     operation_model: str | None = None,
     operation_reasoning_effort: str | None = None,
@@ -311,6 +318,7 @@ def _store_codex_cli_session(
             session_profile_digest=session_profile_digest,
             session_id=session_id,
             goal_ref=goal_ref,
+            operation_transport=operation_transport,
             operation_profile_digest=operation_profile_digest,
             operation_model=operation_model,
             operation_reasoning_effort=operation_reasoning_effort,
@@ -349,6 +357,7 @@ def restore_codex_cli_session_if_current(
             session_id=valid_prior["session_id"],
             goal_ref=valid_prior.get("goal_ref"),
             session_profile_digest=valid_prior.get("session_profile_digest"),
+            operation_transport=valid_prior.get("operation_transport"),
             operation_profile_digest=valid_prior.get("operation_profile_digest"),
             operation_model=valid_prior.get("operation_model"),
             operation_reasoning_effort=valid_prior.get("operation_reasoning_effort"),
@@ -380,6 +389,7 @@ class ManagedOperationSession:
     binding: dict[str, Any] | None
     original: dict[str, Any] | None
     goal_ref: Mapping[str, Any] | None
+    transport: str
     profile_digest: str
     model: str
     reasoning_effort: str
@@ -389,7 +399,8 @@ class ManagedOperationSession:
         def commit() -> None:
             values: dict[str, Any] = dict(
                 lineage=self.lineage, host=self.host, session_id=session_id,
-                goal_ref=self.goal_ref, operation_profile_digest=self.profile_digest,
+                goal_ref=self.goal_ref, operation_transport=self.transport,
+                operation_profile_digest=self.profile_digest,
                 operation_model=self.model, operation_reasoning_effort=self.reasoning_effort,
             )
             if self.host == "dsh":
@@ -412,9 +423,7 @@ def select_managed_operation_session(
     goal_admission: FirstPartyHostGoalAdmission | None = None,
 ) -> ManagedOperationSession:
     _host_session_schema(host)
-    # Read Codex's selected document once, through admission when present. The
-    # same snapshot is normalized for legacy loading and compared at commit.
-    # DSH retains its pre-selection snapshot to preserve its initialization fence.
+    # Compare the document selected for initialization when committing its result.
     if host == "codex-cli":
         if goal_admission is None:
             original = _read_codex_cli_session_document(runtime_root, lineage=lineage)
@@ -426,8 +435,7 @@ def select_managed_operation_session(
             )
             binding = dict(original) if original is not None else None
     else:
-        original = _read_codex_cli_session_document(runtime_root, lineage=lineage)
-        binding = select_codex_cli_session(
+        original, binding = _select_codex_cli_session_snapshot(
             runtime_root, lineage=lineage, host=host, goal_admission=goal_admission,
         )
     session_plan = request.get("session") or {}
@@ -449,7 +457,7 @@ def select_managed_operation_session(
         )
     return ManagedOperationSession(
         runtime_root, dict(lineage), host, binding, original, request.get("goal_ref"),
-        profile_digest, model, reasoning_effort, goal_admission,
+        transport, profile_digest, model, reasoning_effort, goal_admission,
     )
 
 
@@ -488,6 +496,7 @@ def _write_codex_cli_session(
     session_id: str,
     goal_ref: Mapping[str, Any] | None = None,
     session_profile_digest: str | None = None,
+    operation_transport: str | None = None,
     operation_profile_digest: str | None = None,
     operation_model: str | None = None,
     operation_reasoning_effort: str | None = None,
@@ -539,7 +548,8 @@ def _write_codex_cli_session(
             if checkpoint_model_transition is not None:
                 payload["checkpoint_model_transition"] = dict(checkpoint_model_transition)
             if operation_profile_digest is not None:
-                payload["operation_transport"] = (
+                # Historical direct writers supplied only a native operation profile.
+                payload["operation_transport"] = operation_transport if operation_transport is not None else (
                     "dsh-native-operation-tools-v0" if host == "dsh"
                     else "app-server-operation-tools-v0"
                 )

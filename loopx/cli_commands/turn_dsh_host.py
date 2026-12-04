@@ -5,7 +5,11 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from ..hosts.dsh.session_profile import dsh_session_profile_digest
+from ..hosts.dsh.session_profile import (
+    dsh_session_id_matches_lineage,
+    dsh_session_profile_digest,
+    new_dsh_session_id,
+)
 from ..hosts.dsh.turn_host_adapter import DshHostConfig, DshSession, run_dsh_host
 from ..hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
@@ -18,6 +22,7 @@ from ..control_plane.turn_driver.codex_sessions import (
 from ..control_plane.turn_driver.execution_profile import managed_execution_profile
 from ..control_plane.turn_driver.host_binding import dsh_output_token_budget
 from ..control_plane.turn_driver.host_failure import BuiltInHostError
+from ..control_plane.effect_program import SettlementBindingKind
 from ..hosts.dsh.turn_host_adapter import resolve_dsh_home
 from ..control_plane.operator_credential import (
     OPERATOR_CREDENTIAL_ENV_VARS,
@@ -70,20 +75,30 @@ def _prepare_dsh_session(
         session_scope=session_scope,
         checked_lineage={key: str(identity.get(key) or "") for key in ("goal_id", "agent_id", "todo_id")},
     )
-    native_id = arguments["session_id"]
+    lineage_id = arguments["session_id"]
     if action == "resume":
-        original = select_codex_cli_session(
-            runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
-            goal_admission=goal_admission, session_file=DSH_SDK_SESSION_FILE,
-        )
+        def selected_binding() -> dict[str, Any] | None:
+            return select_codex_cli_session(
+                runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
+                goal_admission=goal_admission, session_file=DSH_SDK_SESSION_FILE,
+            )
+
+        original = selected_binding()
         if original is None:
             if profile_digest is None:
                 return None
             raise BuiltInHostError("dsh_session_binding_missing", failure_kind="contract_rejected")
+        native_id = original["session_id"]
         if (original["session_profile_digest"] != profile_digest
-                or original.get("session_id") != native_id or original.get("goal_ref") != request.get("goal_ref")):
+                or not dsh_session_id_matches_lineage(native_id, lineage_id)
+                or original.get("goal_ref") != request.get("goal_ref")):
             raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
-        return DshSession(resume_existing=True)
+
+        def confirm_resume() -> None:
+            if selected_binding() != original:
+                raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
+
+        return DshSession(session_id=native_id, confirm_resume=confirm_resume)
 
     binding_path = _session_path(
         runtime_root, lineage, session_scope=session_scope, session_file=DSH_SDK_SESSION_FILE,
@@ -91,14 +106,19 @@ def _prepare_dsh_session(
     if binding_path.exists() or binding_path.is_symlink():
         raise BuiltInHostError("dsh_session_binding_conflict", failure_kind="contract_rejected")
 
-    def store_created() -> None:
+    # A failed first prompt can leave an SDK session without a LoopX binding.
+    native_id = new_dsh_session_id(lineage_id)
+
+    def store_created(observed_id: str) -> None:
+        if observed_id != native_id:
+            raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
         written_doc: dict[str, Any] | None = None
 
         def store() -> None:
             nonlocal written_doc
             written_doc = _store_codex_cli_session(
                 runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
-                session_id=native_id, goal_ref=request.get("goal_ref"),
+                session_id=observed_id, goal_ref=request.get("goal_ref"),
                 session_profile_digest=profile_digest, session_file=DSH_SDK_SESSION_FILE, require_absent=True,
             )
 
@@ -109,7 +129,7 @@ def _prepare_dsh_session(
         if written_doc is not None and on_session_stored is not None:
             on_session_stored(written_doc)
 
-    return DshSession(store_created=store_created)
+    return DshSession(session_id=native_id, store_created=store_created)
 
 
 def build_dsh_host_runner(
@@ -235,3 +255,14 @@ def build_dsh_operation_host_runner(
         return run_dsh_operation_host(request, **options)
 
     return run
+
+
+def native_dispatch_operation(args: argparse.Namespace, binding_kind: SettlementBindingKind) -> str | None:
+    """Select the SDK launch guard that also binds the pre-prompt receipt."""
+    if (
+        getattr(args, "dsh_operation_module", None)
+        or getattr(args, "dsh_runner", None)
+        or binding_kind not in (SettlementBindingKind.TODO, SettlementBindingKind.AUTONOMOUS_REPLAN)
+    ):
+        return None
+    return "dsh_turn_launch"

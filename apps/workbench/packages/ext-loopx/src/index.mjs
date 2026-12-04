@@ -1,5 +1,6 @@
 import { createInterface } from 'node:readline';
 import { projectStatus } from './projection.mjs';
+import { isSupportedVersion } from './version.mjs';
 
 let nextId = 0;
 const pending = new Map();
@@ -11,7 +12,8 @@ function command(command, bindingId) {
 async function detect() {
   const result = await command('version');
   const version = result.stdout.trim().match(/^loopx (\S+)$/)?.[1];
-  return { ok: result.code === 0 && version === '1.4.2', version, ...(version === '1.4.2' ? {} : { missing: 'unverified_version' }) };
+  const ok = result.code === 0 && isSupportedVersion(version);
+  return { ok, version, ...(ok ? {} : { missing: 'unverified_version' }) };
 }
 async function handle(method, params) {
   if (method === 'extension.detect') return detect();

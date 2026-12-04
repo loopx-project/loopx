@@ -1,27 +1,81 @@
 """Saved quota presentation never reevaluates the Goal or renews authority."""
+from contextlib import redirect_stdout
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import shlex
 import sys
+from typing import Any
 
 import pytest
 
-from tests.control_plane.test_quota_settlement_cli import _run_cli
+from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.test_quota_settlement_cli import _run_cli as _run_cli_subprocess
 from tests.control_plane.codex_checkpoint_fixture import reference_metadata_oracle as machine_reference_oracle
+from tests.managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite/Effect runtime across this module and tear it down cleanly."""
+    runtime_tmp = tmp_path_factory.mktemp("saved-context-project-runtime")
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(runtime_tmp, mp)
+    try:
+        yield
+    finally:
+        captured = capture_disposable_effect_runtimes(runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(runtime_tmp, captured)
+
+
+def _run_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path | None = None,
+    raw_guard: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    from loopx.cli import main as cli_main
+
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    argv = [
+        "--registry",
+        str(registry_path),
+        "--runtime-root",
+        str(runtime),
+        "--format",
+        "json",
+        *args,
+    ]
+    buffer = io.StringIO()
+    target_cwd = _REPO_ROOT if cwd is None else cwd
+    previous_cwd = Path.cwd()
+    os.chdir(target_cwd)
+    try:
+        with redirect_stdout(buffer):
+            rc = cli_main(argv)
+    finally:
+        os.chdir(previous_cwd)
+    return rc, json.loads(buffer.getvalue())
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_stateless_saved_work_keeps_the_captured_preparation_and_readback(tmp_path, monkeypatch, provider):
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, _heartbeat_receipt_count, _initialize_fixture_authority,
         _spend_run_count, _write_fixture,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
@@ -129,14 +183,12 @@ def test_saved_projection_checks_original_before_any_publication(tmp_path, failu
 @pytest.mark.parametrize("route", ["stateless", "native", "delta-only", "raw", "pre-session"])
 def test_saved_complete_quota_projection_rejects_invalid_source_without_legacy_fallback(
         tmp_path, monkeypatch, provider, route):
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, _heartbeat_receipt_count,
         _initialize_fixture_authority, _spend_run_count, _write_fixture,
     )
     from loopx.control_plane.turn_driver.codex_context import codex_context_hook
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
     binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--turn-instance-id", TURN_ID]
@@ -471,7 +523,7 @@ def test_saved_projection_wire_failure_keeps_committed_current_recovery(tmp_path
     else:
         assert "content" not in result and result["recovery"]["sha256"] == recovered_digest
         argv = shlex.split(wire["command"])
-        code, page = _run_cli(tmp_path / "absent.json", tmp_path / "absent-runtime",
+        code, page = _run_cli_subprocess(tmp_path / "absent.json", tmp_path / "absent-runtime",
             *argv[argv.index("quota"):], cwd=tmp_path)
         assert code == 0 and page["offset"] == 0 and json.loads(page["content"]) == original
     recovered = Path(recovered_path).read_bytes()
@@ -623,7 +675,7 @@ def test_preflight_instruction_pins_projection_and_diagnostic_receipt(tmp_path):
 def test_checkpoint_preflight_selection_inherits_native_transport(tmp_path, monkeypatch, provider, enabled, compacted, placement):
     """The saved guard is presented after SessionStart, then really bound once."""
     from benchmark.runtime.checkpoint import capture_before_replan
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos
+    from canonical_authority_fixture import initialize_canonical_authority, read_fixture_todos
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.turn_driver.codex_context import codex_context_hook
     from tests.control_plane.test_quota_settlement_cli import (
@@ -634,7 +686,6 @@ def test_checkpoint_preflight_selection_inherits_native_transport(tmp_path, monk
     import subprocess
 
     tmp_path = tmp_path.resolve()
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path / "authority")
     _configure_selectable_alternative(project)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
@@ -801,7 +852,7 @@ def test_checkpoint_preflight_selection_inherits_native_transport(tmp_path, monk
 @pytest.mark.skipif(not os.environ.get("LOOPX_NATIVE_CHECKPOINT_BIN"), reason="Explicit native Codex; loopback inference only")
 @pytest.mark.parametrize("host", ["app_server", "benchmark", "benchmark_progressive", "app_machine", "app_code_mode", "app_code_mode_async", "app_progressive", "app_progressive_large", "app_program_route", "app_code_mode_program_route"])
 def test_native_saved_preflight_uses_lifecycle_without_guard_replay(tmp_path, monkeypatch, host):
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos
+    from canonical_authority_fixture import initialize_canonical_authority, read_fixture_todos
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.quota.turn_envelope import (
         COMPLETE_TURN_DECISION_VERSION, compose_turn_decision, prepare_context_delivery, restore_context_delivery,
@@ -819,7 +870,6 @@ def test_native_saved_preflight_uses_lifecycle_without_guard_replay(tmp_path, mo
         _write_fixture, _spend_run_count, _heartbeat_receipt_count,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     benchmark = host in ("benchmark", "benchmark_progressive")
     progressive = host in ("app_progressive", "benchmark_progressive", "app_progressive_large")
     large_capture = host == "app_progressive_large"
@@ -1770,7 +1820,7 @@ def test_saved_page_continues_and_replays_after_compaction_without_republication
         "--goal-id", "g", "--agent-id", "a", "--turn-instance-id", "t", "--codex-app",
         "--context-delivery", "on", "--codex-context-dir", str(context), "--max-page-output-bytes", "6400"]
     def cli(*args):
-        return _run_cli(registry, runtime, *args, cwd=tmp_path)
+        return _run_cli_subprocess(registry, runtime, *args, cwd=tmp_path)
     initial_files = set(context.rglob("*"))
     for invalid in (["--initial-read", "--select", "/instructions"], ["--offset", "1", "--select", "/instructions"],
                     ["--context-delivery", "off", "--initial-read"], ["--goal-id", "foreign", "--initial-read"],
