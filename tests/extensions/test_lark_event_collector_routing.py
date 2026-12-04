@@ -1068,3 +1068,85 @@ def test_read_material_disposition_obeys_explicit_source_and_ambiguous_identity(
     ingest_routed_lark_event_inbox(project=project, config_path=config, events=[{**event, "chat_id": beta}], execute=True)
     assert lookup()["status"] == "ambiguous_route"
     assert lookup("requirements-alpha")["status"] != "ambiguous_route"
+
+
+def test_read_material_disposition_preserves_unavailable_status_across_paused_routes(tmp_path: Path) -> None:
+    from loopx.extensions.lark.routed_inbox import (
+        read_routed_material_review,
+        settle_routed_lark_event_inbox_material_review,
+    )
+
+    project, config, alpha, _beta = _two_route_config(tmp_path)
+    route_paths = [
+        project / ".loopx/config/lark/requirements-alpha.json",
+        project / ".loopx/config/lark/requirements-beta.json",
+    ]
+    for path in route_paths:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["material_review"] = {"enabled": True}
+        path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+
+    ingest_routed_lark_event_inbox(
+        project=project,
+        config_path=config,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "message_id": "om_paused_hist",
+                "content": "Material: historical doc",
+                "chat_id": alpha,
+                "sender_type": "user",
+            }
+        ],
+        execute=True,
+    )
+    settle_routed_lark_event_inbox_material_review(
+        project=project,
+        config_path=config,
+        message_id="om_paused_hist",
+        no_follow_up_reason="Recorded before pause.",
+        execute=True,
+    )
+
+    def lookup(message_id: str = "om_paused_hist", route_key: str | None = None) -> dict[str, Any]:
+        return read_routed_material_review(
+            project=project, config_path=config, message_id=message_id, route_key=route_key
+        )
+
+    committed = lookup()
+    assert committed["ok"] is True
+    assert committed["status"] == "committed"
+    assert lookup(route_key="requirements-alpha") == committed
+    assert lookup("om_truly_missing")["status"] == "not_captured"
+
+    inbox_root = project / ".loopx/inbox"
+    saved_configs = [(path, path.read_text(encoding="utf-8")) for path in [config, *route_paths]]
+    for path, raw in saved_configs:
+        payload = json.loads(raw)
+        payload["enabled"] = False
+        path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+
+    before_bytes = {p: p.read_bytes() for p in inbox_root.rglob("*") if p.is_file()}
+    auto_paused = lookup()
+    explicit_paused = lookup(route_key="requirements-alpha")
+    after_bytes = {p: p.read_bytes() for p in inbox_root.rglob("*") if p.is_file()}
+    assert before_bytes == after_bytes
+    assert auto_paused == {
+        "ok": False,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "inbox_unavailable",
+        "write_performed": False,
+    }
+    assert explicit_paused == auto_paused
+
+    for path, raw in saved_configs:
+        path.write_text(raw, encoding="utf-8")
+
+    assert lookup() == committed
+    assert lookup(route_key="requirements-alpha") == committed
+    assert lookup("om_truly_missing") == {
+        "ok": True,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "not_captured",
+        "write_performed": False,
+    }

@@ -259,11 +259,14 @@ def resolve_routed_lark_inbox_config(
     return matches[0]
 
 
-def _message_inbox_configs(project: str | Path, config_path: str | Path, message_id: str) -> list[str]:
+def _scan_routed_inbox_matches(
+    project: str | Path, config_path: str | Path, message_id: str
+) -> tuple[list[str], int]:
     if lark_inbox_config_kind(project=project, config_path=config_path) == "inbox":
-        return [str(config_path)]
+        return [str(config_path)], 1
     _, routes = _collector_routes(project=project, config_path=config_path)
     matches: list[str] = []
+    available = 0
     for route in routes:
         inbox_path = route["inbox"].get("inbox_path")
         if inbox_path is None:
@@ -271,8 +274,14 @@ def _message_inbox_configs(project: str | Path, config_path: str | Path, message
             # never contain the requested message and must fail closed cleanly
             # instead of raising on a None path.
             continue
+        available += 1
         if (inbox_path / f"{message_id}.json").is_file():
             matches.append(str(route["event_inbox_config_ref"]))
+    return matches, available
+
+
+def _message_inbox_configs(project: str | Path, config_path: str | Path, message_id: str) -> list[str]:
+    matches, _ = _scan_routed_inbox_matches(project, config_path, message_id)
     return matches
 
 
@@ -282,10 +291,15 @@ def read_routed_material_review(*, project: str | Path, config_path: str | Path,
     if not MESSAGE_ID_PATTERN.fullmatch(message):
         raise ValueError("material review requires a valid Lark message id")
     if route_key is None:
-        matches = _message_inbox_configs(project, config_path, message)
+        matches, available = _scan_routed_inbox_matches(project, config_path, message)
         if len(matches) != 1:
-            return {"ok": not matches, "schema_version": "lark_material_review_readback_v0",
-                    "status": "ambiguous_route" if matches else "not_captured", "write_performed": False}
+            status = (
+                "ambiguous_route" if matches
+                else "inbox_unavailable" if available == 0
+                else "not_captured"
+            )
+            return {"ok": status == "not_captured", "schema_version": "lark_material_review_readback_v0",
+                    "status": status, "write_performed": False}
         selected = matches[0]
     else:
         selected = resolve_routed_lark_inbox_route(project=project, config_path=config_path, route_key=route_key)
