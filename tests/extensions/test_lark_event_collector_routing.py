@@ -1150,3 +1150,33 @@ def test_read_material_disposition_preserves_unavailable_status_across_paused_ro
         "status": "not_captured",
         "write_performed": False,
     }
+
+
+def test_read_material_disposition_raises_config_unavailable_when_bound_config_missing(
+    tmp_path: Path,
+) -> None:
+    from loopx.extensions.lark.routed_inbox import (
+        LarkInboxConfigUnavailableError,
+        read_routed_material_review,
+    )
+
+    project, config, _alpha, _beta = _two_route_config(tmp_path)
+    missing_route = project / ".loopx/config/lark/requirements-alpha.json"
+    saved = missing_route.read_text(encoding="utf-8")
+    missing_route.unlink()
+    with pytest.raises(LarkInboxConfigUnavailableError):
+        read_routed_material_review(
+            project=project, config_path=config, message_id="om_valid_id"
+        )
+    missing_route.write_text(saved, encoding="utf-8")
+    assert (
+        read_routed_material_review(
+            project=project, config_path=config, message_id="om_valid_id"
+        )["status"]
+        == "not_captured"
+    )
+    with pytest.raises(ValueError) as exc_info:
+        read_routed_material_review(
+            project=project, config_path=config, message_id="../bad id!"
+        )
+    assert type(exc_info.value) is ValueError

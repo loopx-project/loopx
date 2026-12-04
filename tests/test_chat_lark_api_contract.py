@@ -384,6 +384,100 @@ def test_material_lookup_recommends_doctor_only_for_a_bound_inbox(tmp_path, monk
     assert checked == [("loopx-lark", runtime.default_extension_state_file(override), ("lark.inbox.read",))]
 
 
+def test_material_lookup_reports_unavailable_when_bound_config_missing_and_recovers_on_restore(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from loopx.extensions import runtime
+
+    registry = tmp_path / "registry.json"
+    config_file = tmp_path / ".loopx/config/lark/inbox.json"
+    config_payload = json.dumps(
+        {
+            "schema_version": "lark_event_inbox_config_v0",
+            "enabled": True,
+            "inbox_dir": ".loopx/inbox/lark",
+            "capture_scope": "configured_chat_all",
+            "material_review": {"enabled": True},
+        },
+        sort_keys=True,
+    )
+    goal = {
+        "control_plane": {
+            "lark_event_inboxes": {
+                "reviewer": {
+                    "enabled": True,
+                    "config_path": ".loopx/config/lark/inbox.json",
+                }
+            }
+        }
+    }
+    route = {"source_registry": str(registry), "source_runtime_root": str(tmp_path)}
+    monkeypatch.setattr(
+        "loopx.control_plane.runtime.goal_project_route.resolve_goal_project_route",
+        lambda **kwargs: (goal, tmp_path, route),
+    )
+    monkeypatch.setattr(runtime, "resolve_extension_activation", lambda *args, **kwargs: None)
+
+    responses: list[tuple[int, str, Any]] = []
+    request_body: dict[str, str] = {
+        "goal_id": "research",
+        "agent_id": "reviewer",
+        "message_id": "om_valid_missing_cfg",
+    }
+
+    class Handler(LarkChatRequestMixin):
+        server = SimpleNamespace(
+            server_address=("127.0.0.1", 0),
+            registry_path=registry,
+            runtime_root_override=None,
+        )
+
+        def _read_json(self) -> dict[str, str]:
+            return request_body
+
+        def _send_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
+            responses.append((status, str(payload.get("status") or ""), payload))
+
+        def _send_error(self, message: str, *, status: int, error_code: str) -> None:
+            responses.append((status, error_code, message))
+
+    handler = Handler()
+    # 1. Missing bound config with a valid message_id -> 409 inbox_unavailable (zero mutations).
+    handler._lark_material_read()
+    assert not config_file.exists()
+    # 2. Invalid message_id still returns 400 invalid_inbox_lookup even when config is missing.
+    request_body = {
+        "goal_id": "research",
+        "agent_id": "reviewer",
+        "message_id": "../bad id!",
+    }
+    handler._lark_material_read()
+    # 3. Restoring the exact config makes the same valid request return 200 not_captured.
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    config_file.write_text(config_payload, encoding="utf-8")
+    request_body = {
+        "goal_id": "research",
+        "agent_id": "reviewer",
+        "message_id": "om_valid_missing_cfg",
+    }
+    handler._lark_material_read()
+    # 4. Unknown explicit route_key against restored config still returns 400 invalid_inbox_lookup.
+    request_body = {
+        "goal_id": "research",
+        "agent_id": "reviewer",
+        "message_id": "om_valid_missing_cfg",
+        "route_key": "unknown-route",
+    }
+    handler._lark_material_read()
+
+    assert [(s, code) for s, code, _ in responses] == [
+        (409, "inbox_unavailable"),
+        (400, "invalid_inbox_lookup"),
+        (200, "not_captured"),
+        (400, "invalid_inbox_lookup"),
+    ]
+
+
 def test_lark_apps_reports_safe_missing_cli_diagnostic() -> None:
     responses: list[dict[str, Any]] = []
 

@@ -516,7 +516,10 @@ class LarkChatRequestMixin:
             LARK_INBOX_READ_PERMISSION,
             goal_inbox_config,
         )
-        from ..extensions.lark.routed_inbox import read_routed_material_review
+        from ..extensions.lark.routed_inbox import (
+            LarkInboxConfigUnavailableError,
+            read_routed_material_review,
+        )
         from ..extensions.runtime import (
             ExtensionDoctorNotReadyError,
             default_extension_state_file,
@@ -564,7 +567,10 @@ class LarkChatRequestMixin:
                 project=project, config_path=config, message_id=body["message_id"],
                 route_key=body.get("route_key"),
             )
-        except (ValueError, OSError):
+        except (LarkInboxConfigUnavailableError, OSError):
+            self._send_error("The selected inbox is unavailable.", status=409, error_code="inbox_unavailable")
+            return
+        except ValueError:
             self._send_error("Check the message ID and configured route.", status=400, error_code="invalid_inbox_lookup")
             return
         self._send_json(result)

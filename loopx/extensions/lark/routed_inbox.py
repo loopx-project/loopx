@@ -24,6 +24,10 @@ from .event_inbox import (
 )
 
 
+class LarkInboxConfigUnavailableError(ValueError):
+    """Raised when a bound Lark inbox or collector configuration is missing or unreadable."""
+
+
 def lark_inbox_config_kind(*, project: str | Path, config_path: str | Path) -> str:
     """Classify one local-private inbox or routed collector config."""
 
@@ -34,28 +38,34 @@ def lark_inbox_config_kind(*, project: str | Path, config_path: str | Path) -> s
         path.relative_to(root)
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, json.JSONDecodeError) as exc:
-        raise ValueError(
+        raise LarkInboxConfigUnavailableError(
             "Lark inbox config must be readable inside the project"
         ) from exc
     schema_version = (
         str(payload.get("schema_version") or "") if isinstance(payload, Mapping) else ""
     )
-    if schema_version == INBOX_SCHEMA_VERSION:
-        load_lark_event_inbox_config(project=root, config_path=path)
-        return "inbox"
-    if schema_version in COLLECTOR_SCHEMA_VERSIONS:
-        load_lark_event_collector_config(project=root, config_path=path)
-        return "collector"
-    raise ValueError("Lark inbox config schema is unsupported")
+    try:
+        if schema_version == INBOX_SCHEMA_VERSION:
+            load_lark_event_inbox_config(project=root, config_path=path)
+            return "inbox"
+        if schema_version in COLLECTOR_SCHEMA_VERSIONS:
+            load_lark_event_collector_config(project=root, config_path=path)
+            return "collector"
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise LarkInboxConfigUnavailableError(str(exc)) from exc
+    raise LarkInboxConfigUnavailableError("Lark inbox config schema is unsupported")
 
 
 def _collector_routes(
     *, project: str | Path, config_path: str | Path
 ) -> tuple[Path, list[dict[str, Any]]]:
-    config = load_lark_event_collector_config(
-        project=project,
-        config_path=config_path,
-    )
+    try:
+        config = load_lark_event_collector_config(
+            project=project,
+            config_path=config_path,
+        )
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise LarkInboxConfigUnavailableError(str(exc)) from exc
     return Path(config["project"]), list(config["routes"])
 
 
@@ -303,7 +313,10 @@ def read_routed_material_review(*, project: str | Path, config_path: str | Path,
         selected = matches[0]
     else:
         selected = resolve_routed_lark_inbox_route(project=project, config_path=config_path, route_key=route_key)
-    config = load_lark_event_inbox_config(project=project, config_path=selected)
+    try:
+        config = load_lark_event_inbox_config(project=project, config_path=selected)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise LarkInboxConfigUnavailableError(str(exc)) from exc
     return read_material_review(config, message)
 
 
