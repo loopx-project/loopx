@@ -8,6 +8,7 @@
  * of duplicating host-specific state machines per CLI.
  */
 import { execFile as execFileCallback } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { promises as fs, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -30,6 +31,15 @@ export const DEFAULT_TURN_TIMEOUT_MS = 120 * 60 * 1000;
 export const DEFAULT_MAX_TURNS = 10_000;
 export const DEFAULT_MAX_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
 export const LEASE_STALE_MS = 5 * 60 * 1000;
+export const DEFAULT_LEASE_HEARTBEAT_MS = 60 * 1000;
+export const DEFAULT_MAX_DISPATCH_REJECTIONS = 3;
+
+export class GoalWorkerLeaseLostError extends Error {
+  constructor(message = "goal worker lease ownership lost") {
+    super(message);
+    this.name = "GoalWorkerLeaseLostError";
+  }
+}
 
 export interface GoalQuotaDecision {
   readonly ok?: boolean;
@@ -67,6 +77,13 @@ export interface GoalQuotaDecision {
   };
 }
 
+export interface GoalWorkerInFlightDispatch {
+  readonly inputId: string;
+  readonly isInitialTask: boolean;
+  readonly sessionId: string;
+  readonly dispatchedAt: number;
+}
+
 export interface GoalWorkerState {
   schemaVersion: string;
   goalId: string;
@@ -80,6 +97,8 @@ export interface GoalWorkerState {
   turns: number;
   initialTaskDelivered: boolean;
   pendingTaskBody: string | null;
+  inFlightDispatch?: GoalWorkerInFlightDispatch | null;
+  dispatchRejectionCount?: number;
   schedulerToken: string;
   unchangedPolls: number;
   probeRetryCount: number;
@@ -90,6 +109,7 @@ export interface GoalWorkerState {
 
 export interface GoalWorkerLock {
   readonly pid: number;
+  readonly ownerId?: string;
   readonly acquiredAt: number;
   readonly heartbeatAt: number;
 }
@@ -104,9 +124,9 @@ export interface GoalWaitPlan {
 export interface GoalWorkerStateStore {
   read(goalId: string): Promise<GoalWorkerState | null>;
   write(goalId: string, state: GoalWorkerState): Promise<void>;
-  acquireLease(goalId: string): Promise<{ acquired: boolean; existing?: GoalWorkerLock }>;
-  refreshLease(goalId: string): Promise<void>;
-  releaseLease(goalId: string): Promise<void>;
+  acquireLease(goalId: string, ownerId?: string): Promise<{ acquired: boolean; existing?: GoalWorkerLock }>;
+  refreshLease(goalId: string, ownerId?: string): Promise<void>;
+  releaseLease(goalId: string, ownerId?: string): Promise<void>;
 }
 
 export type GoalQuotaProbe = (
@@ -130,6 +150,8 @@ export interface RunOarGoalWorkerOptions {
   readonly maxTurns?: number;
   readonly maxDurationMs?: number;
   readonly turnTimeoutMs?: number;
+  readonly leaseHeartbeatIntervalMs?: number;
+  readonly maxDispatchRejections?: number;
   readonly maxCycles?: number;
   readonly forceResume?: boolean;
   readonly stateDir?: string;
@@ -319,7 +341,7 @@ export function buildGoalQuotaArgs(
 
 async function writeAtomicPrivateJson(target: string, payload: unknown): Promise<void> {
   await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-  const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
   await fs.writeFile(temp, `${JSON.stringify(payload, null, 2)}\n`, {
     encoding: "utf8",
     mode: 0o600,
@@ -355,12 +377,19 @@ export function createGoalWorkerStateStore(options: {
     async write(goalId: string, state: GoalWorkerState): Promise<void> {
       await writeAtomicPrivateJson(statePath(goalId), { ...state, updatedAt: now() });
     },
-    async acquireLease(goalId: string): Promise<{ acquired: boolean; existing?: GoalWorkerLock }> {
+    async acquireLease(
+      goalId: string,
+      ownerId?: string,
+    ): Promise<{ acquired: boolean; existing?: GoalWorkerLock }> {
       const target = lockPath(goalId);
       try {
         const raw = await fs.readFile(target, "utf8");
         const existing = JSON.parse(raw) as GoalWorkerLock;
-        if (existing.pid !== process.pid && leaseIsLive(existing, { staleMs, now })) {
+        const ownedByOther =
+          existing.ownerId !== undefined && ownerId !== undefined
+            ? existing.ownerId !== ownerId
+            : existing.pid !== process.pid;
+        if (ownedByOther && leaseIsLive(existing, { staleMs, now })) {
           return { acquired: false, existing };
         }
       } catch (error) {
@@ -369,17 +398,61 @@ export function createGoalWorkerStateStore(options: {
         }
       }
       const ts = now();
-      await writeAtomicPrivateJson(target, { pid: process.pid, acquiredAt: ts, heartbeatAt: ts });
+      await writeAtomicPrivateJson(target, {
+        pid: process.pid,
+        ...(ownerId !== undefined ? { ownerId } : {}),
+        acquiredAt: ts,
+        heartbeatAt: ts,
+      });
       return { acquired: true };
     },
-    async refreshLease(goalId: string): Promise<void> {
+    async refreshLease(goalId: string, ownerId?: string): Promise<void> {
       const target = lockPath(goalId);
-      const ts = now();
-      await writeAtomicPrivateJson(target, { pid: process.pid, acquiredAt: ts, heartbeatAt: ts });
-    },
-    async releaseLease(goalId: string): Promise<void> {
+      let existing: GoalWorkerLock;
       try {
-        await fs.unlink(lockPath(goalId));
+        const raw = await fs.readFile(target, "utf8");
+        existing = JSON.parse(raw) as GoalWorkerLock;
+      } catch (error) {
+        throw new GoalWorkerLeaseLostError(
+          `goal worker lease lock is missing or unreadable: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      const ownedByOther =
+        existing.ownerId !== undefined && ownerId !== undefined
+          ? existing.ownerId !== ownerId
+          : existing.pid !== process.pid;
+      if (ownedByOther) {
+        throw new GoalWorkerLeaseLostError(
+          `goal worker lease taken over by pid ${String(existing.pid)}`,
+        );
+      }
+      const ts = now();
+      await writeAtomicPrivateJson(target, {
+        pid: process.pid,
+        ...(ownerId !== undefined
+          ? { ownerId }
+          : existing.ownerId !== undefined
+            ? { ownerId: existing.ownerId }
+            : {}),
+        acquiredAt: existing.acquiredAt || ts,
+        heartbeatAt: ts,
+      });
+    },
+    async releaseLease(goalId: string, ownerId?: string): Promise<void> {
+      const target = lockPath(goalId);
+      try {
+        if (ownerId !== undefined) {
+          const raw = await fs.readFile(target, "utf8");
+          const existing = JSON.parse(raw) as GoalWorkerLock;
+          const ownedByOther =
+            existing.ownerId !== undefined
+              ? existing.ownerId !== ownerId
+              : existing.pid !== process.pid;
+          if (ownedByOther) {
+            return;
+          }
+        }
+        await fs.unlink(target);
       } catch (error) {
         if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
       }
@@ -416,6 +489,78 @@ export function createGoalQuotaProbe(options: {
   };
 }
 
+type InFlightReconciliation = "completed" | "not_executed" | "uncertain";
+
+function reconcileInFlightDispatchFromRecords(
+  hub: OarSessionHub,
+  sessionKey: string,
+  inFlight: GoalWorkerInFlightDispatch,
+): InFlightReconciliation {
+  if (typeof hub.readRecords !== "function") {
+    return "uncertain";
+  }
+  let snapshot: Record<string, unknown>;
+  try {
+    snapshot = hub.readRecords({
+      sessionKey,
+      afterSeq: -1,
+      limit: 2_000,
+      includeConversation: true,
+    });
+  } catch {
+    return "uncertain";
+  }
+  const records = Array.isArray(snapshot.records)
+    ? (snapshot.records as Record<string, unknown>[])
+    : [];
+  const matchingRequestIds = new Set<string>();
+  let sawMatchingRequest = false;
+  let sawCompletedTurnAfterRequest = false;
+  for (const record of records) {
+    const kind = record.kind;
+    const body =
+      record.body && typeof record.body === "object"
+        ? (record.body as Record<string, unknown>)
+        : null;
+    if (!body) continue;
+    if (kind === "request" && body.inputId === inFlight.inputId) {
+      sawMatchingRequest = true;
+      if (typeof record.id === "string") {
+        matchingRequestIds.add(record.id);
+      }
+      continue;
+    }
+    if (
+      kind === "response" &&
+      typeof record.requestId === "string" &&
+      matchingRequestIds.has(record.requestId) &&
+      body.kind === "rejected"
+    ) {
+      return "not_executed";
+    }
+    if (kind === "frame" && Array.isArray(body.events)) {
+      for (const ev of body.events as Record<string, unknown>[]) {
+        if (ev?.kind === "user_message" && ev.inputId === inFlight.inputId) {
+          sawMatchingRequest = true;
+        }
+        if (sawMatchingRequest && ev?.kind === "turn_ended") {
+          const outcome =
+            ev.outcome && typeof ev.outcome === "object"
+              ? (ev.outcome as Record<string, unknown>)
+              : null;
+          if (!outcome || outcome.kind === "completed") {
+            sawCompletedTurnAfterRequest = true;
+          }
+        }
+      }
+    }
+  }
+  if (sawCompletedTurnAfterRequest) {
+    return "completed";
+  }
+  return "uncertain";
+}
+
 export async function runOarGoalWorker(
   options: RunOarGoalWorkerOptions,
 ): Promise<RunOarGoalWorkerResult> {
@@ -434,10 +579,19 @@ export async function runOarGoalWorker(
   const maxTurns = options.maxTurns ?? DEFAULT_MAX_TURNS;
   const maxDurationMs = options.maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
   const turnTimeoutMs = options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
+  const leaseHeartbeatMs = Math.max(
+    10,
+    options.leaseHeartbeatIntervalMs ?? DEFAULT_LEASE_HEARTBEAT_MS,
+  );
+  const maxDispatchRejections = Math.max(
+    1,
+    options.maxDispatchRejections ?? DEFAULT_MAX_DISPATCH_REJECTIONS,
+  );
   const ownsHub = !options.hub;
   const hub = options.hub ?? new OarSessionHub();
+  const ownerId = `${process.pid}:${randomUUID()}`;
 
-  const lease = await store.acquireLease(options.goalId);
+  const lease = await store.acquireLease(options.goalId, ownerId);
   if (!lease.acquired) {
     return {
       kind: "lease_held",
@@ -452,6 +606,74 @@ export async function runOarGoalWorker(
 
   let openSessionKey: string | null = null;
   let lastText: string | null = null;
+  let leaseLost = false;
+  let leaseLostReason: string | null = null;
+  let resolveLeaseLost!: () => void;
+  const leaseLostPromise = new Promise<void>((resolve) => {
+    resolveLeaseLost = resolve;
+  });
+  let activeRefreshPromise: Promise<boolean> | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+  const markLeaseLost = (error: unknown): void => {
+    if (leaseLost) return;
+    leaseLost = true;
+    leaseLostReason = error instanceof Error ? error.message : String(error);
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    resolveLeaseLost();
+    if (openSessionKey !== null && typeof hub.abortTurn === "function") {
+      void hub.abortTurn(openSessionKey).catch(() => {});
+    }
+  };
+
+  const refreshLeaseChecked = (): Promise<boolean> => {
+    if (leaseLost) return Promise.resolve(false);
+    if (activeRefreshPromise !== null) return activeRefreshPromise;
+    activeRefreshPromise = (async () => {
+      try {
+        await store.refreshLease(options.goalId, ownerId);
+        return !leaseLost;
+      } catch (error) {
+        markLeaseLost(error);
+        return false;
+      } finally {
+        activeRefreshPromise = null;
+      }
+    })();
+    return activeRefreshPromise;
+  };
+
+  heartbeatTimer = setInterval(() => {
+    if (leaseLost || activeRefreshPromise !== null) return;
+    void refreshLeaseChecked();
+  }, leaseHeartbeatMs);
+  heartbeatTimer.unref?.();
+
+  const sleepWithLeaseWatch = async (ms: number): Promise<boolean> => {
+    if (leaseLost) return false;
+    await Promise.race([sleepImpl(ms), leaseLostPromise]);
+    return !leaseLost;
+  };
+
+  const leaseLostResult = (state: GoalWorkerState): RunOarGoalWorkerResult => {
+    options.onNotice?.({
+      kind: "lease_lost",
+      message: `LoopX stopped this goal worker because lease ownership was lost (${leaseLostReason ?? "lease_lost"}).`,
+    });
+    return {
+      kind: "lease_held",
+      runtimeId: resolvedRuntime,
+      goalId: state.goalId,
+      sessionId: state.nativeSessionId,
+      turns: state.turns,
+      reason: "worker_lease_lost",
+      lastText,
+    };
+  };
+
   try {
     const existing = await store.read(options.goalId);
     const state: GoalWorkerState = existing
@@ -469,6 +691,11 @@ export async function runOarGoalWorker(
           pendingTaskBody: existing.initialTaskDelivered
             ? null
             : (existing.pendingTaskBody ?? options.taskBody ?? null),
+          inFlightDispatch:
+            options.forceResume && existing.pausedReason === "inflight_dispatch_reconciliation_required"
+              ? null
+              : (existing.inFlightDispatch ?? null),
+          dispatchRejectionCount: existing.dispatchRejectionCount ?? 0,
           paused: options.forceResume ? false : existing.paused,
           pausedReason: options.forceResume ? null : existing.pausedReason,
         }
@@ -485,6 +712,8 @@ export async function runOarGoalWorker(
           turns: 0,
           initialTaskDelivered: false,
           pendingTaskBody: options.taskBody ?? null,
+          inFlightDispatch: null,
+          dispatchRejectionCount: 0,
           schedulerToken: "",
           unchangedPolls: 0,
           probeRetryCount: 0,
@@ -505,10 +734,16 @@ export async function runOarGoalWorker(
       };
     }
 
+    if (!(await refreshLeaseChecked())) {
+      return leaseLostResult(state);
+    }
     await store.write(state.goalId, state);
 
     let cycles = 0;
     while (true) {
+      if (leaseLost) {
+        return leaseLostResult(state);
+      }
       if (options.maxCycles !== undefined && cycles >= options.maxCycles) {
         return {
           kind: "cycle_limit",
@@ -521,7 +756,9 @@ export async function runOarGoalWorker(
         };
       }
       cycles += 1;
-      await store.refreshLease(state.goalId);
+      if (!(await refreshLeaseChecked())) {
+        return leaseLostResult(state);
+      }
 
       if (state.turns >= maxTurns) {
         state.paused = true;
@@ -566,12 +803,17 @@ export async function runOarGoalWorker(
         decision = await quotaProbe(state, { directory: state.directory });
         state.probeRetryCount = 0;
       } catch {
+        if (leaseLost) return leaseLostResult(state);
         const retry = computeGoalRetryPlan(state);
         state.probeRetryCount = retry.probeRetryCount;
         await store.write(state.goalId, state);
-        await sleepImpl(retry.minutes * 60_000);
+        if (!(await sleepWithLeaseWatch(retry.minutes * 60_000))) {
+          return leaseLostResult(state);
+        }
         continue;
       }
+
+      if (leaseLost) return leaseLostResult(state);
 
       if (isGoalTerminalNoFollowup(decision)) {
         state.paused = true;
@@ -605,23 +847,193 @@ export async function runOarGoalWorker(
             ...(options.scriptedTurns ? { scriptedTurns: options.scriptedTurns } : {}),
           });
           openSessionKey = String(opened.session_key);
-          state.nativeSessionId = String(opened.native_session_id ?? state.nativeSessionId ?? "");
+          const openedNativeId = String(opened.native_session_id ?? state.nativeSessionId ?? "").trim();
+          state.nativeSessionId = openedNativeId || null;
+          if (leaseLost) return leaseLostResult(state);
+          // Persist native session identity BEFORE any prompt dispatch so crash or
+          // transport loss resumes the original thread rather than opening a second one.
+          await store.write(state.goalId, state);
         }
 
-        const promptText =
-          !state.initialTaskDelivered && state.pendingTaskBody
-            ? state.pendingTaskBody
-            : continuationPrompt(state.directory);
+        if (state.inFlightDispatch) {
+          const reconciled = reconcileInFlightDispatchFromRecords(
+            hub,
+            openSessionKey,
+            state.inFlightDispatch,
+          );
+          if (reconciled === "completed") {
+            state.turns += 1;
+            if (state.inFlightDispatch.isInitialTask) {
+              state.initialTaskDelivered = true;
+              state.pendingTaskBody = null;
+            }
+            state.inFlightDispatch = null;
+            state.dispatchRejectionCount = 0;
+            state.unchangedPolls = 0;
+            state.schedulerToken = "";
+            await store.write(state.goalId, state);
+            options.onNotice?.({
+              kind: "dispatch_reconciled",
+              message: "Reconciled previously in-flight goal turn from resumed native session records.",
+            });
+            continue;
+          }
+          if (reconciled === "not_executed") {
+            state.inFlightDispatch = null;
+            await store.write(state.goalId, state);
+          } else {
+            state.paused = true;
+            state.pausedReason = "inflight_dispatch_reconciliation_required";
+            await store.write(state.goalId, state);
+            options.onNotice?.({
+              kind: "paused",
+              message:
+                "Paused goal worker because a previously dispatched turn has uncertain execution state; inspect native session before resuming.",
+            });
+            return {
+              kind: "paused",
+              runtimeId: resolvedRuntime,
+              goalId: state.goalId,
+              sessionId: state.nativeSessionId,
+              turns: state.turns,
+              reason: state.pausedReason,
+              lastText,
+            };
+          }
+        }
 
-        const runResult = await hub.sendPrompt({
+        const isInitialTask = !state.initialTaskDelivered && Boolean(state.pendingTaskBody);
+        const promptText = isInitialTask
+          ? state.pendingTaskBody!
+          : continuationPrompt(state.directory);
+        const inputId = randomUUID();
+
+        if (!(await refreshLeaseChecked())) {
+          return leaseLostResult(state);
+        }
+        state.inFlightDispatch = {
+          inputId,
+          isInitialTask,
+          sessionId: state.nativeSessionId ?? openSessionKey,
+          dispatchedAt: now(),
+        };
+        await store.write(state.goalId, state);
+
+        const promptPromise = hub.sendPrompt({
           sessionKey: openSessionKey,
           input: promptText,
+          inputId,
           timeoutMs: turnTimeoutMs,
         });
+        const settled = await Promise.race([
+          promptPromise.then((runResult) => ({ kind: "settled" as const, runResult })),
+          leaseLostPromise.then(() => ({ kind: "lease_lost" as const })),
+        ]);
+        if (settled.kind === "lease_lost" || leaseLost) {
+          void promptPromise.catch(() => {});
+          return leaseLostResult(state);
+        }
+        const runResult = settled.runResult;
+        const resultKind = String(runResult.kind ?? "ended");
+        const rawOutcome =
+          runResult.outcome && typeof runResult.outcome === "object"
+            ? (runResult.outcome as Record<string, unknown>)
+            : null;
+        const outcomeKind = String(rawOutcome?.kind ?? "");
+
+        if (resultKind === "rejected") {
+          const rejectionCode = String(runResult.code ?? "rejected");
+          const rejectionReason = String(runResult.reason ?? "prompt rejected");
+          state.inFlightDispatch = null;
+          state.dispatchRejectionCount = (state.dispatchRejectionCount ?? 0) + 1;
+          options.onNotice?.({
+            kind: "dispatch_rejected",
+            message: `OAR host rejected goal turn (${rejectionCode}): ${rejectionReason}`,
+          });
+          if (rejectionCode === "exited" || rejectionCode === "disposed") {
+            await hub.closeSession(openSessionKey).catch(() => {});
+            openSessionKey = null;
+          }
+          if (
+            rejectionCode === "unsupported" ||
+            state.dispatchRejectionCount >= maxDispatchRejections
+          ) {
+            state.paused = true;
+            state.pausedReason = `prompt_rejected:${rejectionCode}`;
+            await store.write(state.goalId, state);
+            return {
+              kind: "error",
+              runtimeId: resolvedRuntime,
+              goalId: state.goalId,
+              sessionId: state.nativeSessionId,
+              turns: state.turns,
+              reason: state.pausedReason,
+              lastText,
+            };
+          }
+          const retry = computeGoalRetryPlan(state);
+          state.probeRetryCount = retry.probeRetryCount;
+          await store.write(state.goalId, state);
+          if (!(await sleepWithLeaseWatch(retry.minutes * 60_000))) {
+            return leaseLostResult(state);
+          }
+          continue;
+        }
+
+        if (resultKind === "handled") {
+          state.inFlightDispatch = null;
+          const retry = computeGoalRetryPlan(state);
+          state.probeRetryCount = retry.probeRetryCount;
+          await store.write(state.goalId, state);
+          if (!(await sleepWithLeaseWatch(retry.minutes * 60_000))) {
+            return leaseLostResult(state);
+          }
+          continue;
+        }
+
+        if (resultKind === "interrupted" || outcomeKind === "failed" || outcomeKind === "aborted") {
+          const failureClass = String(rawOutcome?.failure ?? resultKind);
+          const failureReason = String(rawOutcome?.reason ?? failureClass);
+          state.inFlightDispatch = null;
+          state.dispatchRejectionCount = (state.dispatchRejectionCount ?? 0) + 1;
+          options.onNotice?.({
+            kind: "turn_failed",
+            message: `Goal turn did not complete (${failureClass}): ${failureReason}`,
+          });
+          if (failureClass === "runtime_exited") {
+            await hub.closeSession(openSessionKey).catch(() => {});
+            openSessionKey = null;
+          }
+          if (state.dispatchRejectionCount >= maxDispatchRejections) {
+            state.paused = true;
+            state.pausedReason = `turn_failed:${failureClass}`;
+            await store.write(state.goalId, state);
+            return {
+              kind: "error",
+              runtimeId: resolvedRuntime,
+              goalId: state.goalId,
+              sessionId: state.nativeSessionId,
+              turns: state.turns,
+              reason: state.pausedReason,
+              lastText,
+            };
+          }
+          const retry = computeGoalRetryPlan(state);
+          state.probeRetryCount = retry.probeRetryCount;
+          await store.write(state.goalId, state);
+          if (!(await sleepWithLeaseWatch(retry.minutes * 60_000))) {
+            return leaseLostResult(state);
+          }
+          continue;
+        }
+
         lastText = typeof runResult.text === "string" ? runResult.text : lastText;
         state.turns += 1;
         state.initialTaskDelivered = true;
         state.pendingTaskBody = null;
+        state.inFlightDispatch = null;
+        state.dispatchRejectionCount = 0;
+        state.probeRetryCount = 0;
         state.unchangedPolls = 0;
         state.schedulerToken = "";
         await store.write(state.goalId, state);
@@ -651,16 +1063,24 @@ export async function runOarGoalWorker(
       state.schedulerToken = wait.schedulerToken ?? "";
       state.unchangedPolls = wait.unchangedPolls ?? state.unchangedPolls + 1;
       await store.write(state.goalId, state);
-      await sleepImpl((wait.minutes ?? DEFAULT_RETRY_MINUTES) * 60_000);
+      if (!(await sleepWithLeaseWatch((wait.minutes ?? DEFAULT_RETRY_MINUTES) * 60_000))) {
+        return leaseLostResult(state);
+      }
     }
   } finally {
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
     if (openSessionKey !== null) {
       await hub.closeSession(openSessionKey).catch(() => {});
     }
     if (ownsHub) {
       await hub.disposeAll().catch(() => {});
     }
-    await store.releaseLease(options.goalId).catch(() => {});
+    if (!leaseLost) {
+      await store.releaseLease(options.goalId, ownerId).catch(() => {});
+    }
   }
 }
 

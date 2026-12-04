@@ -160,6 +160,10 @@ async function handleMethod(
         ...(typeof (params.input_id ?? params.inputId) === "string"
           ? { inputId: String(params.input_id ?? params.inputId) }
           : {}),
+        ...(typeof (params.expected_turn_id ?? params.expectedTurnId) === "string"
+          ? { expectedTurnId: String(params.expected_turn_id ?? params.expectedTurnId) }
+          : {}),
+        ...((params.require_steer ?? params.requireSteer) === true ? { requireSteer: true } : {}),
       });
     case "oar.withdraw":
       return hub.withdraw(

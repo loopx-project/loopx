@@ -37,6 +37,7 @@ import type {
   ControlOutcome,
   DeliverOptions,
   Event,
+  InputImage,
   McpServer,
   RawEvent,
   Session,
@@ -117,6 +118,8 @@ export interface OpenOarSessionParams {
     readonly failure?: string;
     readonly exitCode?: number;
     readonly delayMs?: number;
+    readonly chunkDelayMs?: number;
+    readonly echoAttachments?: boolean;
   }[];
 }
 
@@ -124,6 +127,8 @@ export interface SendPromptParams {
   readonly sessionKey: string;
   readonly input: string;
   readonly inputId?: string;
+  readonly turnId?: string;
+  readonly images?: readonly InputImage[];
   readonly timeoutMs?: number;
   readonly grant?: TurnCapabilityGrantInput;
 }
@@ -140,6 +145,8 @@ export interface SteerOrQueueParams {
   readonly sessionKey: string;
   readonly input: string;
   readonly inputId?: string;
+  readonly expectedTurnId?: string;
+  readonly requireSteer?: boolean;
 }
 
 export interface ReadRecordsParams {
@@ -184,6 +191,7 @@ interface ManagedSessionEntry {
   readonly openedAtMs: number;
   lastActivityMs: number;
   activeTurnAbort: AbortController | null;
+  activeTurnId: string | null;
   readonly expectedMaxTokens?: number;
   readonly cleanupOverlay?: (() => void) | null;
 }
@@ -554,15 +562,37 @@ export function decodeSendPromptParams(raw: Record<string, unknown>): SendPrompt
   );
   const input = requireNonEmptyString(raw.input, "input");
   const inputId = optionalStringField(raw, "input_id", "inputId");
+  const turnId = optionalStringField(raw, "turn_id", "turnId");
   const timeoutMs = optionalNumberField(raw, "timeout_ms", "timeoutMs");
   if (timeoutMs !== undefined && timeoutMs <= 0) {
     throw new EffectRuntimeRequestError("timeout_ms must be a positive number", "invalid_request");
+  }
+  let images: InputImage[] | undefined;
+  const rawImages = raw.images;
+  if (rawImages !== undefined && rawImages !== null) {
+    if (!Array.isArray(rawImages)) {
+      throw new EffectRuntimeRequestError("images must be an array", "invalid_request");
+    }
+    images = [];
+    for (const item of rawImages) {
+      if (!isPlainRecord(item)) {
+        throw new EffectRuntimeRequestError("each image must be an object", "invalid_request");
+      }
+      const imgPath = requireNonEmptyString(item.path, "images[].path");
+      const mediaType = optionalStringField(item, "media_type", "mediaType");
+      images.push({
+        path: imgPath,
+        ...(mediaType !== undefined ? { mediaType } : {}),
+      });
+    }
   }
   const grant = raw.grant !== undefined && raw.grant !== null ? decodeTurnGrantInput(raw.grant) : undefined;
   return {
     sessionKey,
     input,
     ...(inputId !== undefined ? { inputId } : {}),
+    ...(turnId !== undefined ? { turnId } : {}),
+    ...(images !== undefined && images.length > 0 ? { images } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(grant !== undefined ? { grant } : {}),
   };
@@ -860,9 +890,32 @@ async function buildScriptedRuntimeForTest(
         }
       }
       if (Array.isArray(item.chunks) && item.chunks.length > 0) {
+        const chunkDelayMs = typeof item.chunkDelayMs === "number" && item.chunkDelayMs > 0 ? item.chunkDelayMs : 0;
         for (const chunk of item.chunks) {
+          if (chunkDelayMs > 0) {
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, chunkDelayMs);
+              turn.signal.addEventListener("abort", () => {
+                clearTimeout(timer);
+                resolve();
+              }, { once: true });
+            });
+            if (turn.signal.aborted) return;
+          }
           turn.say(chunk);
         }
+      } else if (item.echoAttachments === true) {
+        const imageSummary = turn.images.map((img) => ({
+          exists: existsSync(img.path),
+          size: existsSync(img.path) ? readFileSync(img.path).length : 0,
+          mediaType: img.mediaType ?? null,
+        }));
+        turn.say(
+          JSON.stringify({
+            inputBase64: Buffer.from(turn.input, "utf8").toString("base64"),
+            images: imageSummary,
+          }),
+        );
       } else if (typeof item.text === "string" && item.text.length > 0) {
         turn.say(item.text);
       }
@@ -1151,6 +1204,7 @@ export class OarSessionHub {
         openedAtMs: Date.now(),
         lastActivityMs: Date.now(),
         activeTurnAbort: null,
+        activeTurnId: null,
         expectedMaxTokens: !isScripted && runtime.id === "dsh" ? params.maxTokens : undefined,
         cleanupOverlay: dshBudgetOverlay?.cleanup ?? null,
       };
@@ -1216,7 +1270,9 @@ export class OarSessionHub {
     }
     entry.lastActivityMs = Date.now();
     const turnAbort = new AbortController();
+    const turnId = (params.turnId ?? `oar-turn-${randomUUID().replaceAll("-", "").slice(0, 12)}`).trim();
     entry.activeTurnAbort = turnAbort;
+    entry.activeTurnId = turnId;
     const normalizedInputId = normalizeOarInputId(params.inputId);
     const startSeq = entry.records.length > 0 ? entry.records[entry.records.length - 1]!.seq : -1;
     const nativeChildItems: Record<string, unknown>[] = [];
@@ -1258,6 +1314,7 @@ export class OarSessionHub {
         : null;
       const run = await promptAndWait(entry.session, params.input, {
         ...(normalizedInputId !== undefined ? { inputId: normalizedInputId } : {}),
+        ...(params.images !== undefined && params.images.length > 0 ? { images: params.images } : {}),
         ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
         signal: turnAbort.signal,
       });
@@ -1268,6 +1325,7 @@ export class OarSessionHub {
         schema_version: "loopx_oar_prompt_result_v0",
         session_key: entry.sessionKey,
         native_session_id: entry.session.id,
+        turn_id: turnId,
         grant_id: grant?.grantId ?? null,
         native_child_items: nativeChildItems,
         ...serializePromptRun(run, entry.session),
@@ -1282,6 +1340,7 @@ export class OarSessionHub {
       }
       if (entry.activeTurnAbort === turnAbort) {
         entry.activeTurnAbort = null;
+        entry.activeTurnId = null;
       }
       entry.lastActivityMs = Date.now();
     }
@@ -1318,7 +1377,46 @@ export class OarSessionHub {
     const entry = this.requireEntry(params.sessionKey);
     entry.lastActivityMs = Date.now();
     const normalizedInputId = normalizeOarInputId(params.inputId);
+    const activeTurnId = entry.activeTurnId;
+    if (params.expectedTurnId !== undefined) {
+      if (activeTurnId === null || activeTurnId !== params.expectedTurnId) {
+        throw new EffectRuntimeRequestError(
+          `Expected active turn '${params.expectedTurnId}' does not match current turn '${activeTurnId ?? "none"}'`,
+          "oar_turn_mismatch",
+        );
+      }
+    }
     try {
+      if (params.requireSteer === true) {
+        if (typeof entry.session.steer !== "function") {
+          throw new EffectRuntimeRequestError(
+            `Session '${entry.sessionKey}' does not support live steering`,
+            "oar_steer_unavailable",
+          );
+        }
+        const outcome = await entry.session.steer(
+          params.input,
+          normalizedInputId !== undefined ? { inputId: normalizedInputId } : undefined,
+        );
+        if (outcome.kind !== "accepted") {
+          throw new EffectRuntimeRequestError(
+            `Live steering rejected: ${"reason" in outcome && typeof outcome.reason === "string" ? outcome.reason : outcome.kind}`,
+            "oar_steer_not_accepted",
+          );
+        }
+        if (params.expectedTurnId !== undefined && entry.activeTurnId !== params.expectedTurnId) {
+          throw new EffectRuntimeRequestError(
+            `Active turn changed while steering '${params.expectedTurnId}'`,
+            "oar_turn_mismatch",
+          );
+        }
+        return {
+          schema_version: "loopx_oar_steer_result_v0",
+          session_key: entry.sessionKey,
+          turn_id: activeTurnId,
+          result: { landed: "steered", result: outcome },
+        };
+      }
       const result = await entry.session.steerOrQueue(
         params.input,
         normalizedInputId !== undefined ? { inputId: normalizedInputId } : undefined,
@@ -1326,6 +1424,7 @@ export class OarSessionHub {
       return {
         schema_version: "loopx_oar_steer_result_v0",
         session_key: entry.sessionKey,
+        turn_id: activeTurnId,
         result,
       };
     } catch (error) {

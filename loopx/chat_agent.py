@@ -456,6 +456,11 @@ def materialize_codex_thread(
     write_guard: Callable[[], AbstractContextManager[None]] | None = None,
 ) -> None:
     """Persist an empty native thread without sending a model Turn."""
+    if getattr(session, "_oar_session_key", None) is not None:
+        if write_guard is not None:
+            with write_guard():
+                pass
+        return
     session._request(
         "thread/name/set", {"threadId": session.thread_id, "name": name},
         **({"write_guard": write_guard} if write_guard is not None else {}),
@@ -558,6 +563,8 @@ class CodexChatAgentSession:
         account_consumer: str = "worker",
         worker_identity: CodexWorkerIdentity | None = None,
         _compatibility_catalog_path: Path | None = None,
+        has_history_import: bool = False,
+        thread_name: str | None = None,
         oar_client: Any = None,
         oar_runtime_id: str = "codex",
         oar_scripted_turns: list[dict[str, Any]] | None = None,
@@ -658,6 +665,7 @@ class CodexChatAgentSession:
             account_runtime_root=account_runtime_root,
             host_config=account_base_config,
             execution_mode=execution_mode,
+            has_history_import=has_history_import,
             oar_client=oar_client,
         ):
             return start_oar_codex_chat_session(
@@ -672,6 +680,7 @@ class CodexChatAgentSession:
                 resume_thread_id=resume_thread_id,
                 model=model,
                 reasoning_effort=reasoning_effort,
+                thread_name=thread_name,
                 response_timeout_sec=response_timeout_sec,
                 idle_timeout_sec=idle_timeout_sec,
                 hard_timeout_sec=hard_timeout_sec,
@@ -1348,6 +1357,8 @@ class CodexChatAgentSession:
                 user_message,
                 expected_turn_id=expected_turn_id,
                 client_message_id=client_message_id,
+                error_cls=CodexChatAgentError,
+                gate_fn=_host_tool_gate,
             )
 
         text = str(user_message or "").strip()
@@ -1612,6 +1623,7 @@ class CodexChatAgentSession:
             return send_oar_codex_chat_turn(
                 self,
                 user_message,
+                attachments=attachments,
                 on_event=on_event,
                 output_schema=output_schema,
                 project_collaboration=project_collaboration,

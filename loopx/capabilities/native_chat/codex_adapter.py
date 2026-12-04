@@ -482,6 +482,17 @@ def _history_batches(items: list[JsonDict]) -> list[list[JsonDict]]:
 def _restore_native_history(session: CodexChatAgentSession, history_items: list[JsonDict], *,
                             hard_timeout_sec: float | None, history_check: Callable[[], None] | None,
                             always_check_history: bool) -> None:
+    if getattr(session, "_oar_session_key", None) is not None:
+        if history_items:
+            raise CodexChatAgentError(
+                "OAR Codex sessions do not support direct native history item injection.",
+                error_code="unsupported_configuration",
+                gate=None,
+            )
+        materialize_codex_thread(session, name="LoopX Chat")
+        if history_check is not None and always_check_history:
+            history_check()
+        return
     materialize_codex_thread(session, name="LoopX Chat")
     batches = _history_batches(history_items)
     restore_deadline = time.monotonic() + hard_timeout_sec if hard_timeout_sec is not None else None
@@ -1035,6 +1046,8 @@ class CodexAppServerAdapter:
         dynamic_tools: list[JsonDict] | None = None, account_runtime_root: Path | None = None,
         account_consumer: str = "worker", history_check: Callable[[], None] | None = None,
         working_continuation: NativeWorkingContinuation | None = None,
+        oar_client: object = None, oar_runtime_id: str = "codex",
+        oar_scripted_turns: list[JsonDict] | None = None,
     ) -> CodexAppServerAdapter:
         if working_continuation is not None:
             if resume_thread_id or history is not None or history_check is None:
@@ -1068,6 +1081,11 @@ class CodexAppServerAdapter:
                     expected_native_provider=working_continuation.provider if working_continuation is not None else None,
                     fork_thread_id=(working_continuation.thread_id
                                     if working_continuation is not None and working_continuation.suffix else None),
+                    has_history_import=bool(history_items),
+                    thread_name="LoopX Chat" if not resume_thread_id else None,
+                    oar_client=oar_client,
+                    oar_runtime_id=oar_runtime_id,
+                    oar_scripted_turns=oar_scripted_turns,
                 )
                 if not resume_thread_id:
                     try:
@@ -1187,7 +1205,7 @@ class CodexAppServerAdapter:
             self.session.close()
 
     def healthcheck(self) -> bool:
-        if self.session._oar_session_key is not None:
+        if getattr(self.session, "_oar_session_key", None) is not None:
             return True
         return self.session.process is not None and self.session.process.poll() is None
 

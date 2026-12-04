@@ -568,13 +568,18 @@ class OarSessionClient:
         *,
         on_event: StreamEventCallback | None = None,
         timeout: float | None = None,
+        idle_timeout: float | None = None,
         launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> dict[str, object]:
         """Run ``oar.prompt_stream`` on a dedicated connection so concurrent ``abort``
         calls on the shared Keep-Alive transport never block behind an active turn.
+
+        When ``idle_timeout`` is supplied, it is enforced against the timestamp of
+        the most recent streamed event (inactivity timeout) independently of the
+        absolute ``timeout`` limit.
         """
-        req_timeout = self._timeout if timeout is None else timeout
-        endpoint, sock = self._open_dedicated_socket(req_timeout)
+        connect_timeout = self._timeout if timeout is None else max(1.0, timeout)
+        endpoint, sock = self._open_dedicated_socket(connect_timeout)
         buf = bytearray()
         payload = {
             "request_id": uuid.uuid4().hex,
@@ -584,13 +589,50 @@ class OarSessionClient:
             "keep_alive": False,
         }
         wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        session_key = str(params.get("sessionKey") or params.get("session_key") or "")
         try:
             with launch_guard() if launch_guard is not None else nullcontext():
                 sock.sendall(wire)
+            now = time.monotonic()
+            hard_deadline = (
+                (now + timeout)
+                if timeout is not None
+                else (now + self._timeout if idle_timeout is None else None)
+            )
+            idle_deadline = (now + idle_timeout) if idle_timeout is not None else None
             while True:
                 nl = buf.find(b"\n")
                 while nl < 0:
-                    chunk = sock.recv(65536)
+                    now = time.monotonic()
+                    if hard_deadline is not None and now >= hard_deadline:
+                        if session_key:
+                            try:
+                                self.abort(session_key)
+                            except Exception:
+                                pass
+                        raise OarHostError(
+                            "oar_prompt_timeout",
+                            "OAR prompt timed out waiting for turn completion",
+                            failure_kind="executor_timeout",
+                        )
+                    if idle_deadline is not None and now >= idle_deadline:
+                        if session_key:
+                            try:
+                                self.abort(session_key)
+                            except Exception:
+                                pass
+                        raise OarHostError(
+                            "oar_idle_timeout",
+                            "OAR prompt stopped producing activity",
+                            failure_kind="executor_timeout",
+                        )
+                    deadlines = [d for d in (hard_deadline, idle_deadline) if d is not None]
+                    remaining = (min(deadlines) - now) if deadlines else 0.25
+                    sock.settimeout(max(0.01, min(0.25, remaining)))
+                    try:
+                        chunk = sock.recv(65536)
+                    except TimeoutError:
+                        continue
                     if not chunk:
                         raise OarHostError(
                             "oar_stream_closed",
@@ -611,6 +653,8 @@ class OarSessionClient:
                 if not isinstance(decoded, dict):
                     raise OarHostError("invalid_response", "OAR Session Host returned non-object frame")
                 if decoded.get("stream") is True:
+                    if idle_timeout is not None:
+                        idle_deadline = time.monotonic() + idle_timeout
                     event = decoded.get("event")
                     if on_event is not None and isinstance(event, dict):
                         on_event(event)
@@ -702,10 +746,16 @@ class OarSessionClient:
         text: str,
         *,
         input_id: str | None = None,
+        expected_turn_id: str | None = None,
+        require_steer: bool = False,
     ) -> dict[str, object]:
         params: dict[str, object] = {"session_key": session_key, "input": text}
         if input_id is not None:
             params["input_id"] = input_id
+        if expected_turn_id is not None:
+            params["expected_turn_id"] = expected_turn_id
+        if require_steer:
+            params["require_steer"] = True
         return self._call_control("oar.steer_or_queue", params)
 
     def withdraw(self, session_key: str, input_id: str) -> dict[str, object]:

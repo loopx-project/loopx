@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -675,4 +675,98 @@ test("OarSessionHub.openSession surfaces real ACP config_options and confirmed m
   } finally {
     await hub.disposeAll();
   }
+});
+
+test("OarSessionHub tracks active turnId, forwards images, and enforces expectedTurnId + requireSteer", async t => {
+  const dir = await tempDir(t, "oar-steer-images-");
+  const imgPath = path.join(dir, "sample.png");
+  await writeFile(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+  let releaseTurn!: () => void;
+  const turnGate = new Promise<void>((resolve) => {
+    releaseTurn = resolve;
+  });
+  let notifyTurnStarted!: () => void;
+  const turnStarted = new Promise<void>((resolve) => {
+    notifyTurnStarted = resolve;
+  });
+  let receivedImages: readonly { path: string; mediaType?: string }[] = [];
+
+  const runtime = scriptedRuntime({
+    id: "scripted-steer",
+    turn: async (turn) => {
+      receivedImages = turn.images;
+      notifyTurnStarted();
+      await turnGate;
+      turn.say(`steered:${turn.steered.join(",")}`);
+    },
+  });
+
+  const hub = new OarSessionHub({
+    runtimeResolver: async () => runtime,
+  });
+  t.after(() => hub.disposeAll());
+
+  await hub.openSession({
+    sessionKey: "sess-steer",
+    runtimeId: "scripted-steer",
+    cwd: dir,
+    permissionMode: "read_only",
+  });
+
+  const decodedPrompt = decodeSendPromptParams({
+    session_key: "sess-steer",
+    input: "inspect image",
+    turn_id: "turn-alpha",
+    images: [{ path: imgPath, media_type: "image/png" }],
+  });
+  assert.equal(decodedPrompt.turnId, "turn-alpha");
+  assert.deepEqual(decodedPrompt.images, [{ path: imgPath, mediaType: "image/png" }]);
+
+  const turnPromise = hub.sendPrompt(decodedPrompt);
+  await turnStarted;
+
+  await assert.rejects(
+    () =>
+      hub.steerOrQueue({
+        sessionKey: "sess-steer",
+        input: "stale steer",
+        expectedTurnId: "turn-wrong",
+        requireSteer: true,
+      }),
+    (err: unknown) => {
+      assert.equal((err as { code?: string }).code, "oar_turn_mismatch");
+      return true;
+    },
+  );
+
+  const steered = await hub.steerOrQueue({
+    sessionKey: "sess-steer",
+    input: "stay focused",
+    expectedTurnId: "turn-alpha",
+    requireSteer: true,
+  });
+  assert.equal(steered.turn_id, "turn-alpha");
+  assert.equal((steered.result as { landed: string }).landed, "steered");
+
+  releaseTurn();
+  const completed = await turnPromise;
+  assert.equal(completed.turn_id, "turn-alpha");
+  assert.equal(completed.text, "steered:stay focused");
+  assert.deepEqual(receivedImages, [{ path: imgPath, mediaType: "image/png" }]);
+
+  // After turn completion, expectedTurnId must reject because no turn is active.
+  await assert.rejects(
+    () =>
+      hub.steerOrQueue({
+        sessionKey: "sess-steer",
+        input: "late steer",
+        expectedTurnId: "turn-alpha",
+        requireSteer: true,
+      }),
+    (err: unknown) => {
+      assert.equal((err as { code?: string }).code, "oar_turn_mismatch");
+      return true;
+    },
+  );
 });

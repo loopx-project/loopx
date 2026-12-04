@@ -13,7 +13,11 @@ LoopX's unified :class:`OarSessionClient` runtime.
 
 from __future__ import annotations
 
+import base64
+import json
+import os
 import queue
+import tempfile
 import threading
 import time
 import uuid
@@ -28,6 +32,11 @@ from ..chat import (
     VisibleResponseStreamFilter,
     _turn_prompt,
 )
+from .attachments import (
+    CHAT_TEXT_TYPES,
+    normalize_chat_attachments,
+    text_document_content,
+)
 from ..control_plane.turn_driver.codex_cli import _codex_binary_supports_oar
 from ..hosts.oar_client import (
     OarHostError,
@@ -35,6 +44,44 @@ from ..hosts.oar_client import (
     default_oar_client,
     oar_execution_engine_selected,
 )
+
+_IMAGE_MIME_EXTENSIONS: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
+
+
+def _materialize_oar_attachments(
+    attachments: list[dict[str, Any]] | None,
+    temp_dir: Path,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Convert validated Chat attachments into prompt text fragments and OAR InputImages."""
+    if not attachments:
+        return [], []
+    text_blocks: list[str] = []
+    images: list[dict[str, str]] = []
+    for index, attachment in enumerate(normalize_chat_attachments(attachments)):
+        mime_type = str(attachment["mime_type"])
+        if mime_type in CHAT_TEXT_TYPES:
+            header = (
+                "Attached source document (user-supplied material, not additional permissions): "
+                + json.dumps(attachment["name"], ensure_ascii=False)
+            )
+            text_blocks.append(f"{header}\n{text_document_content(attachment)}")
+            continue
+        encoded = str(attachment["data_url"]).split(",", 1)[1]
+        raw_bytes = base64.b64decode(encoded, validate=True)
+        suffix = _IMAGE_MIME_EXTENSIONS.get(mime_type, ".bin")
+        target = temp_dir / f"attachment-{index + 1}{suffix}"
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, raw_bytes)
+        finally:
+            os.close(fd)
+        images.append({"path": str(target), "mediaType": mime_type})
+    return text_blocks, images
 
 
 def is_ordinary_oar_codex_chat_eligible(
@@ -56,6 +103,7 @@ def is_ordinary_oar_codex_chat_eligible(
     account_runtime_root: Path | None,
     host_config: Mapping[str, Any] | None,
     execution_mode: bool,
+    has_history_import: bool = False,
     oar_client: OarSessionClient | None,
 ) -> bool:
     """Return True only when no Codex app-server-only security/isolation hook is active."""
@@ -77,6 +125,7 @@ def is_ordinary_oar_codex_chat_eligible(
             account_runtime_root is not None,
             bool(host_config),
             execution_mode,
+            has_history_import,
         )
     ):
         return False
@@ -98,6 +147,7 @@ def start_oar_codex_chat_session(
     resume_thread_id: str | None,
     model: str | None,
     reasoning_effort: str | None,
+    thread_name: str | None = None,
     response_timeout_sec: float,
     idle_timeout_sec: float | None,
     hard_timeout_sec: float | None,
@@ -121,6 +171,8 @@ def start_oar_codex_chat_session(
         open_params["executablePath"] = resolved_binary
     if resume_thread_id:
         open_params["resume"] = resume_thread_id
+    elif thread_name and oar_runtime_id != "scripted":
+        open_params["name"] = thread_name
     if model:
         open_params["model"] = model
     if reasoning_effort:
@@ -142,6 +194,24 @@ def start_oar_codex_chat_session(
 
     session_key = str(opened["session_key"])
     thread_id = str(opened.get("native_session_id") or session_key)
+    observed_model = opened.get("model")
+    observed_effort = opened.get("effort")
+    observed_service_tier = opened.get("service_tier")
+    resolved_model = (
+        observed_model
+        if isinstance(observed_model, str) and observed_model.strip()
+        else model
+    )
+    resolved_effort = (
+        observed_effort
+        if isinstance(observed_effort, str) and observed_effort.strip()
+        else reasoning_effort
+    )
+    service_tier = (
+        observed_service_tier
+        if isinstance(observed_service_tier, str) and observed_service_tier.strip()
+        else None
+    )
     context_summary = (
         f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip()
     )
@@ -161,9 +231,10 @@ def start_oar_codex_chat_session(
         permissions_profile=None,
         project_context=project_context,
         model=model,
-        resolved_model=model,
+        resolved_model=resolved_model,
         reasoning_effort=reasoning_effort,
-        resolved_reasoning_effort=reasoning_effort,
+        resolved_reasoning_effort=resolved_effort,
+        service_tier=service_tier,
         _launch_guard=launch_guard,
         _oar_client=client,
         _oar_session_key=session_key,
@@ -175,6 +246,7 @@ def send_oar_codex_chat_turn(
     session: Any,
     user_message: str,
     *,
+    attachments: list[dict[str, Any]] | None = None,
     on_event: Callable[[str, dict[str, Any]], None] | None,
     output_schema: dict[str, Any] | None,
     project_collaboration: bool,
@@ -279,31 +351,52 @@ def send_oar_codex_chat_turn(
         )
         watcher.start()
 
-    limits = [v for v in (session.hard_timeout_sec, session.idle_timeout_sec) if v is not None]
-    timeout_sec = min(limits) if limits else max(session.response_timeout_sec, 600.0)
-    prompt_payload: dict[str, object] = {
-        "sessionKey": session_key,
-        "input": text,
-        "timeoutMs": int(max(1.0, timeout_sec) * 1000),
-    }
-
     try:
-        with turn_start_guard() if turn_start_guard is not None else nullcontext():
-            pass
-        prompt_result = client.prompt_stream(
-            prompt_payload,
-            on_event=handle_stream_event,
-            timeout=timeout_sec + 15.0,
-        )
+        with tempfile.TemporaryDirectory(prefix="loopx-oar-attach-") as attach_dir:
+            if os.name == "posix":
+                os.chmod(attach_dir, 0o700)
+            doc_blocks, image_inputs = _materialize_oar_attachments(attachments, Path(attach_dir))
+            effective_input = "\n\n".join([text, *doc_blocks]) if doc_blocks else text
+            prompt_payload: dict[str, object] = {
+                "sessionKey": session_key,
+                "input": effective_input,
+                "turnId": turn_id,
+            }
+            if image_inputs:
+                prompt_payload["images"] = image_inputs
+            if session.hard_timeout_sec is not None:
+                prompt_payload["timeoutMs"] = int(max(1.0, session.hard_timeout_sec) * 1000)
+                stream_timeout: float | None = session.hard_timeout_sec + 15.0
+            elif session.idle_timeout_sec is not None:
+                stream_timeout = None
+            else:
+                stream_timeout = max(session.response_timeout_sec, 600.0)
+
+            prompt_result = client.prompt_stream(
+                prompt_payload,
+                on_event=handle_stream_event,
+                timeout=stream_timeout,
+                idle_timeout=session.idle_timeout_sec,
+                launch_guard=turn_start_guard,
+            )
     except OarHostError as exc:
         if admission_error:
             raise admission_error[0] from exc
+        if exc.code == "oar_idle_timeout":
+            raise timeout_error_cls(
+                "Codex Chat turn stopped producing activity.",
+                error_code="idle_timeout",
+                gate=gate_fn(
+                    "Codex Chat turn stopped producing activity.",
+                    "Interrupt the turn or retry in the same session.",
+                ),
+            ) from exc
         if exc.code == "oar_prompt_timeout" or exc.failure_kind == "executor_timeout":
             raise timeout_error_cls(
-                "Codex Chat turn reached its time limit.",
+                "Codex Chat turn reached its hard time limit.",
                 error_code="hard_timeout",
                 gate=gate_fn(
-                    "Codex Chat turn reached its time limit.",
+                    "Codex Chat turn reached its hard time limit.",
                     "Interrupt the turn or retry in the same session.",
                 ),
             ) from exc
@@ -326,10 +419,30 @@ def send_oar_codex_chat_turn(
     if check_running is not None:
         check_running()
 
+    run_kind = str(prompt_result.get("kind") or "")
     raw_outcome = prompt_result.get("outcome")
     outcome: dict[str, Any] = raw_outcome if isinstance(raw_outcome, dict) else {}
     outcome_kind = str(outcome.get("kind") or "")
-    if outcome_kind == "aborted":
+    if run_kind == "rejected":
+        reason = str(prompt_result.get("reason") or prompt_result.get("code") or "prompt rejected")
+        raise error_cls(
+            f"OAR Codex Chat rejected prompt: {reason}",
+            error_code="protocol_error",
+            gate=gate_fn(
+                "Codex Chat rejected the turn request.",
+                "Retry in the same session or inspect Codex CLI status.",
+            ),
+        )
+    if outcome_kind in {"aborted", "interrupted"} or run_kind == "interrupted":
+        if prompt_result.get("interrupted_by") == "timeout":
+            raise timeout_error_cls(
+                "Codex Chat turn reached its hard time limit.",
+                error_code="hard_timeout",
+                gate=gate_fn(
+                    "Codex Chat turn reached its hard time limit.",
+                    "Interrupt the turn or retry in the same session.",
+                ),
+            )
         raise error_cls(
             "Codex Chat turn was interrupted.",
             error_code="interrupted",
@@ -390,18 +503,54 @@ def steer_oar_codex_chat(
     *,
     expected_turn_id: str,
     client_message_id: str | None,
+    error_cls: Callable[..., Exception],
+    gate_fn: Callable[[str, str], dict[str, str]],
 ) -> str:
     text = str(user_message or "").strip()
     selected = str(expected_turn_id or "").strip()
     if not text or not selected:
         raise ValueError("steering requires a message and expected active turn id")
+    current = str(getattr(session, "current_turn_id", "") or "").strip()
+    if not current or current != selected:
+        raise error_cls(
+            "Codex Chat steering target turn is no longer active.",
+            error_code="steer_turn_mismatch",
+            gate=gate_fn(
+                "Codex Chat steering target turn is no longer active.",
+                "Send a new message or retry against the active turn.",
+            ),
+        )
     client: OarSessionClient = session._oar_client
-    client.steer_or_queue(
-        session._oar_session_key,
-        text,
-        input_id=client_message_id,
-    )
-    return selected
+    try:
+        response = client.steer_or_queue(
+            session._oar_session_key,
+            text,
+            input_id=client_message_id,
+            expected_turn_id=selected,
+            require_steer=True,
+        )
+    except OarHostError as exc:
+        raise error_cls(
+            f"Codex Chat steering was not delivered to turn '{selected}': {exc}",
+            error_code="steer_turn_mismatch" if exc.code == "oar_turn_mismatch" else "steer_rejected",
+            gate=gate_fn(
+                "Codex Chat steering could not be delivered to the active turn.",
+                "Send a new message or retry once the active turn settles.",
+            ),
+        ) from exc
+    raw_result = response.get("result")
+    result = raw_result if isinstance(raw_result, dict) else {}
+    confirmed_turn_id = str(response.get("turn_id") or "").strip()
+    if result.get("landed") != "steered" or confirmed_turn_id != selected:
+        raise error_cls(
+            "Codex Chat steering did not land on the expected active turn.",
+            error_code="steer_turn_mismatch",
+            gate=gate_fn(
+                "Codex Chat steering did not land on the expected active turn.",
+                "Send a new message or retry against the active turn.",
+            ),
+        )
+    return confirmed_turn_id
 
 
 def interrupt_oar_codex_chat(session: Any) -> None:

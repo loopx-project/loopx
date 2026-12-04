@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import base64
+from contextlib import contextmanager
 import json
+import os
+import sys
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,8 +18,13 @@ import pytest
 from loopx.capabilities.multi_subagent.native_child_receipts import (
     load_native_child_activity,
 )
+from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 from loopx.chat.oar_codex_chat import is_ordinary_oar_codex_chat_eligible
-from loopx.chat_agent import CodexChatAgentError, CodexChatAgentSession
+from loopx.chat_agent import (
+    CodexChatAgentError,
+    CodexChatAgentSession,
+    CodexChatTimeoutError,
+)
 from loopx.cli_commands.opencode2_goal_worker import (
     handle_opencode2_goal_worker_command,
     register_opencode2_goal_worker_command,
@@ -246,6 +256,7 @@ def test_opencode2_goal_worker_cli_routes_oar_engine_while_keeping_api_default(
         ("account_runtime_root", Path("/tmp/accounts")),
         ("host_config", {"features": {"apps": False}}),
         ("execution_mode", True),
+        ("has_history_import", True),
     ],
 )
 def test_codex_chat_oar_eligibility_fails_closed_for_every_isolation_flag(
@@ -270,6 +281,7 @@ def test_codex_chat_oar_eligibility_fails_closed_for_every_isolation_flag(
         "account_runtime_root": None,
         "host_config": None,
         "execution_mode": False,
+        "has_history_import": False,
         "oar_client": object(),
     }
     assert is_ordinary_oar_codex_chat_eligible(**base) is True  # type: ignore[arg-type]
@@ -350,5 +362,330 @@ def test_codex_chat_agent_session_ordinary_oar_streaming_steer_interrupt_and_clo
     finally:
         session.close()
         assert client.list_sessions()["active_sessions"] == 0
+        client.shutdown()
+        client.close_transport()
+
+
+def _write_fake_direct_codex_app_server(tmp_path: Path, log_path: Path) -> Path:
+    script = tmp_path / "fake-codex-app-server.py"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"LOG = {str(log_path)!r}\n"
+        "for raw in sys.stdin:\n"
+        "    line = raw.strip()\n"
+        "    if not line:\n"
+        "        continue\n"
+        "    msg = json.loads(line)\n"
+        "    method = msg.get('method')\n"
+        "    with open(LOG, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps({'method': method, 'params': msg.get('params')}) + '\\n')\n"
+        "    req_id = msg.get('id')\n"
+        "    if req_id is None:\n"
+        "        continue\n"
+        "    if method == 'initialize':\n"
+        "        result = {'userAgent': 'fake-codex/0.120.0'}\n"
+        "    elif method == 'thread/start':\n"
+        "        result = {'thread': {'id': 'direct-thread-1'}, 'model': 'gpt-5.4', 'reasoningEffort': 'medium'}\n"
+        "    elif method in {'thread/name/set', 'thread/inject_items'}:\n"
+        "        result = {}\n"
+        "    else:\n"
+        "        result = {}\n"
+        "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': req_id, 'result': result}) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    os.chmod(script, 0o755)
+    return script
+
+
+def test_codex_app_server_adapter_start_oar_empty_history_and_direct_fallback_for_history_import(
+    tmp_path: Path,
+) -> None:
+    client = _scripted_client(tmp_path)
+    try:
+        # 1) Fresh session with empty history starts cleanly over OAR without crashing
+        # in _restore_native_history / materialize_codex_thread.
+        adapter = CodexAppServerAdapter.start(
+            codex_bin="codex",
+            work_dir=tmp_path,
+            goal_id="goal-adapter-oar",
+            objective="Fresh ordinary session via adapter",
+            history=[],
+            oar_client=client,
+            oar_runtime_id="scripted",
+            oar_scripted_turns=[{"text": "Adapter OAR reply."}],
+        )
+        try:
+            assert adapter.session._oar_session_key is not None
+            assert adapter.session.process is None
+            assert adapter.healthcheck() is True
+            events: list[tuple[str, dict[str, object]]] = []
+            reply = adapter.start_turn(
+                "Ping via adapter.",
+                lambda kind, payload: events.append((kind, payload)),
+            )
+            assert reply["message"] == "Adapter OAR reply."
+        finally:
+            adapter.close_session()
+
+        # 2) Resumed session also starts cleanly over OAR and preserves thread_id.
+        resumed = CodexAppServerAdapter.start(
+            codex_bin="codex",
+            work_dir=tmp_path,
+            goal_id="goal-adapter-resume",
+            objective="Resumed ordinary session via adapter",
+            resume_thread_id="resumed-thread-99",
+            oar_client=client,
+            oar_runtime_id="scripted",
+            oar_scripted_turns=[{"text": "Resumed reply."}],
+        )
+        try:
+            assert resumed.session._oar_session_key is not None
+            assert resumed.upstream_thread_id == "resumed-thread-99"
+        finally:
+            resumed.close_session()
+
+        # 3) Non-empty imported history falls back cleanly to direct codex app-server
+        # so thread/inject_items succeeds instead of crashing with process=None.
+        rpc_log = tmp_path / "direct_rpc.jsonl"
+        fake_codex = _write_fake_direct_codex_app_server(tmp_path, rpc_log)
+        imported = CodexAppServerAdapter.start(
+            codex_bin=str(fake_codex),
+            work_dir=tmp_path,
+            goal_id="goal-adapter-history",
+            objective="Session with imported history",
+            history=[
+                {"role": "user", "content": "Earlier user prompt"},
+                {"role": "assistant", "content": "Earlier assistant reply"},
+            ],
+            oar_client=client,
+            oar_runtime_id="scripted",
+        )
+        try:
+            assert imported.session._oar_session_key is None
+            assert imported.session.process is not None
+            assert imported.upstream_thread_id == "direct-thread-1"
+        finally:
+            imported.close_session()
+
+        recorded = [
+            json.loads(line)
+            for line in rpc_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        methods = [row["method"] for row in recorded]
+        assert "thread/name/set" in methods
+        assert "thread/inject_items" in methods
+        injected = next(row for row in recorded if row["method"] == "thread/inject_items")
+        assert len(injected["params"]["items"]) == 2
+    finally:
+        client.shutdown()
+        client.close_transport()
+
+
+def test_codex_chat_oar_forwards_text_and_image_attachments(tmp_path: Path) -> None:
+    client = _scripted_client(tmp_path)
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+    )
+    txt_bytes = b"important attachment body\nline two"
+    attachments = [
+        {
+            "name": "notes.txt",
+            "mime_type": "text/plain",
+            "size": len(txt_bytes),
+            "data_url": f"data:text/plain;base64,{base64.b64encode(txt_bytes).decode('ascii')}",
+        },
+        {
+            "name": "pixel.png",
+            "mime_type": "image/png",
+            "size": len(png_bytes),
+            "data_url": f"data:image/png;base64,{base64.b64encode(png_bytes).decode('ascii')}",
+        },
+    ]
+
+    adapter = CodexAppServerAdapter.start(
+        codex_bin="codex",
+        work_dir=tmp_path,
+        goal_id="goal-chat-attach",
+        objective="Forward attachments over OAR",
+        oar_client=client,
+        oar_runtime_id="scripted",
+        oar_scripted_turns=[{"echoAttachments": True}],
+    )
+    try:
+        events: list[tuple[str, dict[str, object]]] = []
+        reply = adapter.start_turn_with_attachments(
+            "Inspect both attachments.",
+            lambda kind, payload: events.append((kind, payload)),
+            attachments,
+        )
+        echoed = json.loads(str(reply["message"]))
+        decoded_input = base64.b64decode(echoed["inputBase64"]).decode("utf-8")
+        assert "notes.txt" in decoded_input
+        assert "important attachment body" in decoded_input
+        assert echoed["images"] == [
+            {"exists": True, "size": len(png_bytes), "mediaType": "image/png"}
+        ]
+    finally:
+        adapter.close_session()
+        client.shutdown()
+        client.close_transport()
+
+
+def test_codex_chat_oar_inactivity_timeout_resets_on_stream_events_and_aborts_on_silence(
+    tmp_path: Path,
+) -> None:
+    client = _scripted_client(tmp_path)
+    session = CodexChatAgentSession.start(
+        codex_bin="codex",
+        work_dir=tmp_path,
+        goal_id="goal-chat-idle-timeout",
+        objective="Verify inactivity timeout semantics",
+        idle_timeout_sec=0.35,
+        hard_timeout_sec=5.0,
+        oar_client=client,
+        oar_runtime_id="scripted",
+        oar_scripted_turns=[
+            # Total duration ~480ms exceeds idle_timeout_sec (350ms), but each
+            # chunk arrives every 120ms so inactivity deadline keeps resetting.
+            {"chunks": ["one ", "two ", "three ", "four"], "chunkDelayMs": 120},
+            # Silent turn stays quiet longer than idle_timeout_sec and must abort.
+            {"delayMs": 3_000, "text": "too late"},
+        ],
+    )
+    try:
+        reply = session.send("Stream slowly.")
+        assert reply["message"] == "one two three four"
+
+        started = time.monotonic()
+        with pytest.raises(CodexChatTimeoutError) as exc_info:
+            session.send("Go silent.")
+        elapsed = time.monotonic() - started
+        assert exc_info.value.error_code == "idle_timeout"
+        assert elapsed < 2.0
+    finally:
+        session.close()
+        client.shutdown()
+        client.close_transport()
+
+
+def test_codex_chat_oar_holds_turn_start_guard_across_prompt_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _scripted_client(tmp_path)
+    guard_active = False
+    guard_state_at_send: list[bool] = []
+    orig_open_dedicated = client._open_dedicated_socket
+
+    class _SpySocket:
+        def __init__(self, inner: object) -> None:
+            self._inner = inner
+
+        def sendall(self, data: bytes) -> None:
+            guard_state_at_send.append(guard_active)
+            return self._inner.sendall(data)  # type: ignore[attr-defined]
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+    def _wrapped_open_dedicated(timeout: float) -> tuple[object, object]:
+        endpoint, sock = orig_open_dedicated(timeout)
+        return endpoint, _SpySocket(sock)
+
+    monkeypatch.setattr(client, "_open_dedicated_socket", _wrapped_open_dedicated)
+
+    @contextmanager
+    def _turn_fence() -> Iterator[None]:
+        nonlocal guard_active
+        guard_active = True
+        try:
+            yield
+        finally:
+            guard_active = False
+
+    session = CodexChatAgentSession.start(
+        codex_bin="codex",
+        work_dir=tmp_path,
+        goal_id="goal-chat-fence",
+        objective="Verify turn launch fence held during dispatch",
+        oar_client=client,
+        oar_runtime_id="scripted",
+        oar_scripted_turns=[{"text": "Fenced reply."}],
+    )
+    try:
+        reply = session.send("Run fenced turn.", turn_start_guard=_turn_fence)
+        assert reply["message"] == "Fenced reply."
+        assert guard_state_at_send == [True]
+        assert guard_active is False
+    finally:
+        session.close()
+        client.shutdown()
+        client.close_transport()
+
+
+def test_codex_chat_oar_steer_enforces_expected_turn_id_and_rejects_stale_targets(
+    tmp_path: Path,
+) -> None:
+    client = _scripted_client(tmp_path)
+    session = CodexChatAgentSession.start(
+        codex_bin="codex",
+        work_dir=tmp_path,
+        goal_id="goal-chat-steer",
+        objective="Verify expected turn identity on steering",
+        oar_client=client,
+        oar_runtime_id="scripted",
+        oar_scripted_turns=[{"delayMs": 4_000, "text": "Delayed turn."}],
+    )
+    try:
+        caught: list[BaseException] = []
+
+        def _run_turn() -> None:
+            try:
+                session.send("Start long turn.")
+            except BaseException as exc:  # pragma: no cover - captured for assertion
+                caught.append(exc)
+
+        worker = threading.Thread(target=_run_turn)
+        worker.start()
+        deadline = time.monotonic() + 3.0
+        while not session.current_turn_id and time.monotonic() < deadline:
+            time.sleep(0.02)
+        active_turn_id = session.current_turn_id
+        assert active_turn_id
+        # Give OAR host a brief moment to register the in-flight prompt.
+        time.sleep(0.15)
+
+        # Wrong turn ID fails closed with steer_turn_mismatch.
+        with pytest.raises(CodexChatAgentError) as mismatch_exc:
+            session.steer("wrong target", expected_turn_id="oar-turn-stale-999")
+        assert mismatch_exc.value.error_code == "steer_turn_mismatch"
+
+        # Matching active turn ID succeeds and returns exact confirmed turn_id.
+        confirmed = session.steer("focus on edge cases", expected_turn_id=active_turn_id)
+        assert confirmed == active_turn_id
+
+        session.interrupt()
+        worker.join(timeout=10.0)
+        assert not worker.is_alive()
+        assert caught and isinstance(caught[0], CodexChatAgentError)
+
+        # Once the turn finishes, steering with the old turn ID must fail closed
+        # both locally and even if local current_turn_id were stale vs hub state.
+        with pytest.raises(CodexChatAgentError) as finished_exc:
+            session.steer("too late", expected_turn_id=active_turn_id)
+        assert finished_exc.value.error_code == "steer_turn_mismatch"
+
+        session.current_turn_id = active_turn_id
+        try:
+            with pytest.raises(CodexChatAgentError) as hub_mismatch_exc:
+                session.steer("stale vs hub", expected_turn_id=active_turn_id)
+            assert hub_mismatch_exc.value.error_code == "steer_turn_mismatch"
+        finally:
+            session.current_turn_id = ""
+    finally:
+        session.close()
         client.shutdown()
         client.close_transport()

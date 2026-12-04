@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 
 import {
   buildGoalQuotaArgs,
   computeGoalWaitPlan,
   createGoalWorkerStateStore,
+  GoalWorkerLeaseLostError,
   isGoalTerminalNoFollowup,
   parseOarGoalWorkerArgs,
   runOarGoalWorker,
@@ -15,6 +17,8 @@ import {
   SOURCE_COMPLETENESS_SCHEMA_VERSION,
   TERMINAL_STATE_SCHEMA_VERSION,
   type GoalQuotaDecision,
+  type GoalWorkerLock,
+  type GoalWorkerStateStore,
 } from "../../loopx/control_plane/oar/goal_worker.ts";
 import { OarSessionHub } from "../../loopx/control_plane/oar/session_hub.ts";
 
@@ -225,6 +229,405 @@ test("runOarGoalWorker retains unstarted taskBody across pause and enforces turn
       process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME = prevAllow;
     }
     await hub.disposeAll();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("runOarGoalWorker preserves initial taskBody when sendPrompt is rejected and delivers it after recovery", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-goal-worker-reject-"));
+  const stateDir = path.join(dir, "state");
+  const sleeps: number[] = [];
+  const notices: string[] = [];
+  const sentInputs: string[] = [];
+  let rejectPrompts = true;
+
+  const mockHub = {
+    async openSession() {
+      return { session_key: "sk-reject", native_session_id: "native-reject-1" };
+    },
+    async sendPrompt(params: { input: string }) {
+      sentInputs.push(params.input);
+      if (rejectPrompts) {
+        return { kind: "rejected", code: "busy", reason: "runtime busy" };
+      }
+      return { kind: "ended", outcome: { kind: "completed" }, text: "Delivered cleanly" };
+    },
+    readRecords() {
+      return { records: [] };
+    },
+    async abortTurn() {
+      return { outcome: { kind: "accepted" } };
+    },
+    async closeSession() {
+      return { closed: true };
+    },
+    async disposeAll() {
+      return 0;
+    },
+  } as unknown as OarSessionHub;
+
+  try {
+    const failed = await runOarGoalWorker({
+      hub: mockHub,
+      runtimeId: "scripted",
+      goalId: "goal-reject-preserve",
+      directory: dir,
+      taskBody: "Initial private task body",
+      stateDir,
+      maxDispatchRejections: 2,
+      quotaProbe: async () => runNowDecision(),
+      sleepImpl: async (ms) => {
+        sleeps.push(ms);
+      },
+      onNotice: (notice) => notices.push(notice.kind),
+    });
+
+    assert.equal(failed.kind, "error");
+    assert.equal(failed.reason, "prompt_rejected:busy");
+    assert.equal(failed.turns, 0);
+    assert.deepEqual(sentInputs, ["Initial private task body", "Initial private task body"]);
+    assert.deepEqual(notices, ["dispatch_rejected", "dispatch_rejected"]);
+    assert.equal(sleeps.length, 1);
+
+    const store = createGoalWorkerStateStore({ root: stateDir });
+    const mid = await store.read("goal-reject-preserve");
+    assert.ok(mid);
+    assert.equal(mid.turns, 0);
+    assert.equal(mid.initialTaskDelivered, false);
+    assert.equal(mid.pendingTaskBody, "Initial private task body");
+    assert.equal(mid.inFlightDispatch, null);
+    assert.equal(mid.paused, true);
+    assert.equal(mid.pausedReason, "prompt_rejected:busy");
+
+    rejectPrompts = false;
+    sentInputs.length = 0;
+    const recovered = await runOarGoalWorker({
+      hub: mockHub,
+      runtimeId: "scripted",
+      goalId: "goal-reject-preserve",
+      directory: dir,
+      stateDir,
+      forceResume: true,
+      maxTurns: 1,
+      quotaProbe: async () => runNowDecision(),
+      sleepImpl: async () => {},
+    });
+    assert.equal(recovered.kind, "budget_exhausted");
+    assert.equal(recovered.turns, 1);
+    assert.equal(recovered.lastText, "Delivered cleanly");
+    assert.deepEqual(sentInputs, ["Initial private task body"]);
+
+    const after = await store.read("goal-reject-preserve");
+    assert.equal(after?.initialTaskDelivered, true);
+    assert.equal(after?.pendingTaskBody, null);
+    assert.equal(after?.turns, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("runOarGoalWorker persists native session and inFlightDispatch before waiting and reconciles on restart", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-goal-worker-reconcile-"));
+  const stateDir = path.join(dir, "state");
+  const store = createGoalWorkerStateStore({ root: stateDir });
+
+  try {
+    // Case A: transport crash leaves uncertain execution -> restart resumes native session and pauses fail-closed.
+    const openCallsA: Record<string, unknown>[] = [];
+    let sendCallsA = 0;
+    const crashingHubA = {
+      async openSession(params: Record<string, unknown>) {
+        openCallsA.push(params);
+        return { session_key: "sk-a", native_session_id: "native-sess-a" };
+      },
+      async sendPrompt() {
+        sendCallsA += 1;
+        throw new Error("transport lost mid-turn");
+      },
+      readRecords() {
+        return { records: [] };
+      },
+      async abortTurn() {
+        return { outcome: { kind: "accepted" } };
+      },
+      async closeSession() {
+        return { closed: true };
+      },
+      async disposeAll() {
+        return 0;
+      },
+    } as unknown as OarSessionHub;
+
+    await assert.rejects(
+      () =>
+        runOarGoalWorker({
+          hub: crashingHubA,
+          runtimeId: "scripted",
+          goalId: "goal-reconcile-uncertain",
+          directory: dir,
+          taskBody: "Do not double submit",
+          stateDir,
+          quotaProbe: async () => runNowDecision(),
+          sleepImpl: async () => {},
+        }),
+      /transport lost mid-turn/,
+    );
+
+    const savedAfterCrashA = await store.read("goal-reconcile-uncertain");
+    assert.ok(savedAfterCrashA);
+    assert.equal(savedAfterCrashA.nativeSessionId, "native-sess-a");
+    assert.ok(savedAfterCrashA.inFlightDispatch);
+    assert.equal(savedAfterCrashA.inFlightDispatch.isInitialTask, true);
+    assert.equal(savedAfterCrashA.turns, 0);
+    assert.equal(savedAfterCrashA.initialTaskDelivered, false);
+
+    sendCallsA = 0;
+    const pausedRestart = await runOarGoalWorker({
+      hub: crashingHubA,
+      runtimeId: "scripted",
+      goalId: "goal-reconcile-uncertain",
+      directory: dir,
+      stateDir,
+      quotaProbe: async () => runNowDecision(),
+      sleepImpl: async () => {},
+    });
+    assert.equal(pausedRestart.kind, "paused");
+    assert.equal(pausedRestart.reason, "inflight_dispatch_reconciliation_required");
+    assert.equal(pausedRestart.turns, 0);
+    assert.equal(sendCallsA, 0, "restart must not blindly resubmit uncertain in-flight prompt");
+    assert.equal(openCallsA[1]?.resume, "native-sess-a");
+
+    // Case B: resumed session records prove the in-flight inputId completed -> reconcile without resubmitting.
+    let capturedInputId = "";
+    const openCallsB: Record<string, unknown>[] = [];
+    let sendCallsB = 0;
+    let shouldCrashB = true;
+    const hubB = {
+      async openSession(params: Record<string, unknown>) {
+        openCallsB.push(params);
+        return { session_key: "sk-b", native_session_id: "native-sess-b" };
+      },
+      async sendPrompt(params: { inputId?: string }) {
+        sendCallsB += 1;
+        capturedInputId = String(params.inputId ?? "");
+        if (shouldCrashB) {
+          throw new Error("socket closed after server accepted");
+        }
+        return { kind: "ended", outcome: { kind: "completed" }, text: "unexpected" };
+      },
+      readRecords() {
+        return {
+          records: [
+            { seq: 1, kind: "request", id: "req-1", body: { inputId: capturedInputId } },
+            {
+              seq: 2,
+              kind: "frame",
+              body: { events: [{ kind: "turn_ended", outcome: { kind: "completed" } }] },
+            },
+          ],
+        };
+      },
+      async abortTurn() {
+        return { outcome: { kind: "accepted" } };
+      },
+      async closeSession() {
+        return { closed: true };
+      },
+      async disposeAll() {
+        return 0;
+      },
+    } as unknown as OarSessionHub;
+
+    await assert.rejects(
+      () =>
+        runOarGoalWorker({
+          hub: hubB,
+          runtimeId: "scripted",
+          goalId: "goal-reconcile-completed",
+          directory: dir,
+          taskBody: "Initial task executed before crash",
+          stateDir,
+          quotaProbe: async () => runNowDecision(),
+          sleepImpl: async () => {},
+        }),
+      /socket closed after server accepted/,
+    );
+    assert.ok(capturedInputId);
+
+    shouldCrashB = false;
+    sendCallsB = 0;
+    const decisionsB = [runNowDecision(), terminalDecision()];
+    let idxB = 0;
+    const noticesB: string[] = [];
+    const reconciled = await runOarGoalWorker({
+      hub: hubB,
+      runtimeId: "scripted",
+      goalId: "goal-reconcile-completed",
+      directory: dir,
+      stateDir,
+      quotaProbe: async () => decisionsB[Math.min(idxB++, decisionsB.length - 1)]!,
+      sleepImpl: async () => {},
+      onNotice: (notice) => noticesB.push(notice.kind),
+    });
+
+    assert.equal(reconciled.kind, "completed");
+    assert.equal(reconciled.turns, 1);
+    assert.equal(sendCallsB, 0, "completed in-flight turn must not be re-dispatched");
+    assert.equal(openCallsB[1]?.resume, "native-sess-b");
+    assert.ok(noticesB.includes("dispatch_reconciled"));
+
+    const finalB = await store.read("goal-reconcile-completed");
+    assert.equal(finalB?.turns, 1);
+    assert.equal(finalB?.initialTaskDelivered, true);
+    assert.equal(finalB?.pendingTaskBody, null);
+    assert.equal(finalB?.inFlightDispatch, null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("runOarGoalWorker refreshes lease during prompts and waits and aborts immediately when lease is lost", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-goal-worker-lease-"));
+  const stateDir = path.join(dir, "state");
+
+  try {
+    // Part 1: Heartbeat advances continuously during both a long prompt and a wait sleep.
+    const baseStore = createGoalWorkerStateStore({ root: stateDir });
+    let phase: "idle" | "prompt" | "sleep" = "idle";
+    let refreshesDuringPrompt = 0;
+    let refreshesDuringSleep = 0;
+    const instrumentedStore: GoalWorkerStateStore = {
+      read: (id) => baseStore.read(id),
+      write: (id, state) => baseStore.write(id, state),
+      acquireLease: (id, ownerId) => baseStore.acquireLease(id, ownerId),
+      releaseLease: (id, ownerId) => baseStore.releaseLease(id, ownerId),
+      refreshLease: async (id, ownerId) => {
+        if (phase === "prompt") refreshesDuringPrompt += 1;
+        if (phase === "sleep") refreshesDuringSleep += 1;
+        await baseStore.refreshLease(id, ownerId);
+      },
+    };
+
+    const decisions = [runNowDecision(), waitDecision("lease-wait", 4), terminalDecision()];
+    let idx = 0;
+    const longPromptHub = {
+      async openSession() {
+        return { session_key: "sk-hb", native_session_id: "native-hb" };
+      },
+      async sendPrompt() {
+        phase = "prompt";
+        await sleep(110);
+        phase = "idle";
+        return { kind: "ended", outcome: { kind: "completed" }, text: "ok" };
+      },
+      readRecords() {
+        return { records: [] };
+      },
+      async abortTurn() {
+        return { outcome: { kind: "accepted" } };
+      },
+      async closeSession() {
+        return { closed: true };
+      },
+      async disposeAll() {
+        return 0;
+      },
+    } as unknown as OarSessionHub;
+
+    const completed = await runOarGoalWorker({
+      hub: longPromptHub,
+      runtimeId: "scripted",
+      goalId: "goal-heartbeat-alive",
+      directory: dir,
+      taskBody: "Keep heartbeat fresh",
+      stateDir,
+      stateStore: instrumentedStore,
+      leaseHeartbeatIntervalMs: 20,
+      quotaProbe: async () => decisions[Math.min(idx++, decisions.length - 1)]!,
+      sleepImpl: async () => {
+        phase = "sleep";
+        await sleep(110);
+        phase = "idle";
+      },
+    });
+    assert.equal(completed.kind, "completed");
+    assert.ok(refreshesDuringPrompt >= 2, `expected >=2 prompt heartbeats, got ${refreshesDuringPrompt}`);
+    assert.ok(refreshesDuringSleep >= 2, `expected >=2 sleep heartbeats, got ${refreshesDuringSleep}`);
+
+    // Part 2: Another worker steals the lock mid-prompt -> abort active turn, stop promptly,
+    // and never delete the new owner's lock or commit stale state.
+    const lockPath = path.join(stateDir, "goal-heartbeat-stolen.lock.json");
+    let abortCalled = 0;
+    let releasePrompt!: () => void;
+    const promptBlocked = new Promise<void>((resolve) => {
+      releasePrompt = resolve;
+    });
+
+    const stealHub = {
+      async openSession() {
+        return { session_key: "sk-steal", native_session_id: "native-steal" };
+      },
+      async sendPrompt() {
+        setTimeout(() => {
+          const takeoverLock: GoalWorkerLock = {
+            pid: process.pid,
+            ownerId: "new-owner-worker",
+            acquiredAt: Date.now(),
+            heartbeatAt: Date.now(),
+          };
+          void writeFile(lockPath, JSON.stringify(takeoverLock), "utf8");
+        }, 45);
+        await promptBlocked;
+        return { kind: "ended", outcome: { kind: "completed" }, text: "too late" };
+      },
+      readRecords() {
+        return { records: [] };
+      },
+      async abortTurn() {
+        abortCalled += 1;
+        releasePrompt();
+        return { outcome: { kind: "accepted" } };
+      },
+      async closeSession() {
+        return { closed: true };
+      },
+      async disposeAll() {
+        return 0;
+      },
+    } as unknown as OarSessionHub;
+
+    const startedAt = Date.now();
+    const notices: string[] = [];
+    const lost = await runOarGoalWorker({
+      hub: stealHub,
+      runtimeId: "scripted",
+      goalId: "goal-heartbeat-stolen",
+      directory: dir,
+      taskBody: "Abort on takeover",
+      stateDir,
+      leaseHeartbeatIntervalMs: 20,
+      quotaProbe: async () => runNowDecision(),
+      sleepImpl: async () => {},
+      onNotice: (notice) => notices.push(notice.kind),
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(lost.kind, "lease_held");
+    assert.equal(lost.reason, "worker_lease_lost");
+    assert.equal(lost.turns, 0);
+    assert.ok(abortCalled >= 1, "active prompt must be aborted immediately on lease loss");
+    assert.ok(elapsedMs < 2_000, `expected prompt stop on lease loss, took ${elapsedMs}ms`);
+    assert.ok(notices.includes("lease_lost"));
+
+    const lockAfter = JSON.parse(await readFile(lockPath, "utf8")) as GoalWorkerLock;
+    assert.equal(lockAfter.ownerId, "new-owner-worker", "lost worker must not delete takeover lock");
+
+    // Verify refreshLease directly throws GoalWorkerLeaseLostError for wrong owner.
+    await assert.rejects(
+      () => baseStore.refreshLease("goal-heartbeat-stolen", "old-owner-worker"),
+      GoalWorkerLeaseLostError,
+    );
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
