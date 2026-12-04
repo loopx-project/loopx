@@ -11,6 +11,16 @@ import {
 } from "./progressive_context.ts";
 import type { LoopXTurnRouteValue } from "../turn_driver/turn_contract_generated.ts";
 import {turnSessionPlan} from "../turn_driver/session_binding.ts";
+import {
+  buildSettlementFoldEvalRequest,
+  decodeSemanticUnitFoldOption,
+  planNextTurnSemanticUnitFoldProjection,
+  resolveSemanticUnitTurnScope,
+  semanticUnitCoveredDigestsOp,
+  semanticUnitPartitionExploratoryOp,
+  semanticUnitPrefixDigestOp,
+  semanticUnitWireStripOp,
+} from "../turn_driver/semantic_unit_fold_settlement.ts";
 import { EffectiveAction, type QuotaEffectiveActionValue } from "./effective_action.generated.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {
@@ -27,6 +37,11 @@ import {
   planStageThenSwapPrefetch,
   recordSemanticUnitAnchor,
 } from "./stage_then_swap.ts";
+import {
+  adjudicateContextStrategyAdoption,
+  parseContextStrategyProposal,
+  resolveHostContextStrategyExecution,
+} from "./context_strategy_decision.ts";
 import {
   contextProjectionChanges, contextSourceIdentity, omitEmptyTaskTodoLanes, projectQuotaDiagnostics,
   referenceQuotaSummaryLanes, resolveQuotaSummaryLanes,
@@ -1027,11 +1042,11 @@ function admittedDriverLineage(work: JsonObject, decision: JsonObject | null,
 }
 
 export function completePlanningFacts(request: JsonObject): JsonObject {
-  // An explicitly supplied old carrier retains its consistency proof. New
-  // producers start from the complete source and never construct that view.
-  const checked = Object.hasOwn(request, "envelope") ? completeHostSource(request) : null;
-  const decision = checked?.decision ?? requireCompleteTurnDecision(request.payload, request.source_number_tokens);
-  const work = {goal_id: decision.goal_id ?? null, ...(checked?.projection ?? turnActionProjection(decision))};
+  if (Object.hasOwn(request, "envelope")) {
+    throw new EffectRuntimeRequestError("complete planning requires one source without an executor adapter");
+  }
+  const decision = requireCompleteTurnDecision(request.payload, request.source_number_tokens);
+  const work = {goal_id: decision.goal_id ?? null, ...turnActionProjection(decision)};
   const lineage = admittedDriverLineage(work, decision, true);
   let scopedIdentity: JsonObject | null = null, identityError: string | null = null;
   if (lineage.route === "replan_required" || lineage.route === "ready_for_host" && !lineage.todo_id) {
@@ -1963,8 +1978,19 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
   if (operation === "stage_then_swap_prompt_gate") return evaluateEpochPrefetchPromptGate(request);
   if (operation === "semantic_unit_anchor_record") return recordSemanticUnitAnchor(request);
   if (operation === "semantic_unit_fold_swap") return buildSemanticUnitFoldSwap(request);
+  if (operation === "semantic_unit_fold_decode_option") return decodeSemanticUnitFoldOption(request);
+  if (operation === "semantic_unit_fold_plan_projection") return planNextTurnSemanticUnitFoldProjection(request);
+  if (operation === "semantic_unit_fold_resolve_scope") return resolveSemanticUnitTurnScope(request);
+  if (operation === "semantic_unit_fold_build_settlement") return buildSettlementFoldEvalRequest(request);
+  if (operation === "semantic_unit_fold_prefix_digest") return semanticUnitPrefixDigestOp(request);
+  if (operation === "semantic_unit_fold_partition_exploratory") return semanticUnitPartitionExploratoryOp(request);
+  if (operation === "semantic_unit_fold_wire_strip") return semanticUnitWireStripOp(request);
+  if (operation === "semantic_unit_fold_covered_digests") return semanticUnitCoveredDigestsOp(request);
   if (operation === "quiet_turn_evaluate") return evaluateQuietTurn(request);
   if (operation === "quiet_turn_state_digest") return computeQuietTurnStateDigest(request);
+  if (operation === "context_strategy_parse_proposal") return parseContextStrategyProposal(request);
+  if (operation === "context_strategy_host_execution") return resolveHostContextStrategyExecution(request);
+  if (operation === "context_strategy_adjudicate") return adjudicateContextStrategyAdoption(request);
   if (operation === "context_recovery") return restoreContextDelivery(request, LEGACY_QUOTA_CONTEXT_FIELDS);
   if (operation === "bind_capture") return bindTurnDecisionCapture(request);
   if (operation === "scoped_settlement_identity") return {identity: turnEnvelopeScopedSettlementIdentity(

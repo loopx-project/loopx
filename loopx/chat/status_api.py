@@ -17,6 +17,10 @@ from ..codex_app_thread_activity import (
     codex_delivery_expectations,
     codex_thread_observers,
 )
+from ..hosts.agy.thread_activity import (
+    antigravity_delivery_expectations,
+    antigravity_thread_observers,
+)
 from ..control_plane.agents.host_thread_activity import (
     attach_host_delivery_windows,
     attach_host_thread_activity,
@@ -48,9 +52,17 @@ from ..registry import registry_goals, resolve_state_file
 from ..state_projection import build_active_state_structured_projection
 from ..status import collect_status
 from ..status_server import (
+    DEFAULT_CONFIGURE_GOAL_APPLY_PATH,
+    DEFAULT_CONFIGURE_GOAL_DRY_RUN_PATH,
     DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH,
     DEFAULT_EXTENSION_PROJECTION_PATH,
-    ExtensionPresentationRequestMixin,
+    DEFAULT_PERIODIC_REPORT_INDEX_PATH,
+    DEFAULT_PERIODIC_REPORT_PROJECTION_PATH,
+    DEFAULT_REVIEW_MATERIAL_PATH,
+    DEFAULT_REWARD_APPEND_PATH,
+    DEFAULT_REWARD_DRY_RUN_PATH,
+    DEFAULT_SSH_HOSTS_PATH,
+    StatusSurfaceRequestMixin,
     parse_goal_activation_filter,
 )
 from ..control_plane.todos.list_readback import list_goal_todos
@@ -165,7 +177,7 @@ def _status_access_denied(error: BaseException) -> bool:
     return False
 
 
-class ChatStatusRequestMixin(ExtensionPresentationRequestMixin):
+class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
     """Serve the full dashboard status contract through the Chat origin."""
 
     server: Any
@@ -175,6 +187,47 @@ class ChatStatusRequestMixin(ExtensionPresentationRequestMixin):
 
     def _send_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
         raise NotImplementedError
+
+    def _agent_decision(self) -> None:
+        """Read one registered local lane through the scheduler's effect-free preview."""
+        from ..agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
+        from ..control_plane.quota.effective_action import EffectiveAction
+        from ..capabilities.native_chat.steward_commands import native_command
+
+        if not self._require_loopback_origin():
+            return
+        query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+        if set(query) != {"goal_id", "agent_id"} or any(len(v) != 1 or not v[0] for v in query.values()):
+            self._send_error("Select one Goal and one registered Agent.", status=400)
+            return
+        goal_id, agent_id = query["goal_id"][0], query["agent_id"][0]
+        if self.server.selected_goal_id and self.server.selected_goal_id != goal_id:
+            self._send_error("Goal is outside this workspace.", status=404)
+            return
+        try:
+            registry_path = self.server.registry_path
+            goal = load_goal_from_registry(registry_path, goal_id)
+            if agent_id not in registered_agent_ids_for_goal(goal):
+                self._send_error("This Agent is unavailable in the selected Goal.", status=404)
+                return
+            decision = native_command(self.server.runtime_controller, [
+                "quota", "should-run", "--dry-run", "--scheduler-observation",
+                f"--goal-id={goal_id}", f"--agent-id={agent_id}",
+            ])
+            if (decision.get("goal_id") != goal_id or (decision.get("agent_identity") or {}).get("agent_id") != agent_id
+                    or not decision.get("effective_action") or load_goal_from_registry(registry_path, goal_id) != goal):
+                self._send_error("The decision no longer matches the selected Agent.", status=409)
+                return
+            # An unbound recommendation can describe earlier Goal work, even on a terminal lane.
+            selected = decision.get("selected_todo") or {}
+            describe_work = bool(selected.get("todo_id")) or decision["effective_action"] == EffectiveAction.OPERATOR_GATE_NOTIFY.value
+            self._send_json({
+                "goal_id": goal_id, "agent_id": agent_id, "effective_action": decision["effective_action"],
+                "description": public_safe_compact_text(
+                    decision.get("recommended_action") if describe_work else decision.get("reason"), limit=320),
+            })
+        except (OSError, RuntimeError, ValueError):
+            self._send_error("The selected Agent's next action is temporarily unavailable.", status=503)
 
     def _delivery_review(self) -> None:
         with effect_runtime_request_scope():
@@ -286,22 +339,48 @@ class ChatStatusRequestMixin(ExtensionPresentationRequestMixin):
                     "registry_revision"
                 ]
             if not delivery_review:
+                reward_write_enabled = bool(getattr(self.server, "reward_write_enabled", False))
+                control_plane_write_enabled = bool(getattr(self.server, "control_plane_write_enabled", False))
                 projection["local_dashboard_api"] = {
                     **(projection.get("local_dashboard_api") or {}),
                     "source": "chat",
                     "status_url": "/status.json",
+                    "review_material_url": DEFAULT_REVIEW_MATERIAL_PATH,
                     "presentation_surfaces_url": DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH,
                     "presentation_detail_url": DEFAULT_EXTENSION_PROJECTION_PATH,
+                    "periodic_report_index_url": DEFAULT_PERIODIC_REPORT_INDEX_PATH,
+                    "periodic_report_detail_url": DEFAULT_PERIODIC_REPORT_PROJECTION_PATH,
+                    "ssh_hosts_url": DEFAULT_SSH_HOSTS_PATH,
+                    "reward_dry_run_url": DEFAULT_REWARD_DRY_RUN_PATH,
+                    "reward_append_url": DEFAULT_REWARD_APPEND_PATH if reward_write_enabled else None,
+                    "reward_write_enabled": reward_write_enabled,
+                    "configure_goal_dry_run_url": DEFAULT_CONFIGURE_GOAL_DRY_RUN_PATH,
+                    "configure_goal_apply_url": DEFAULT_CONFIGURE_GOAL_APPLY_PATH if control_plane_write_enabled else None,
+                    "control_plane_write_enabled": control_plane_write_enabled,
                 }
                 if linked is None:
+                    from collections.abc import Mapping
+
+                    codex_obs = codex_thread_observers(
+                        cache_root=self.server.runtime_root
+                        / "observation-cache"
+                        / "codex-activity",
+                    )
+                    combined_observers = (
+                        {**antigravity_thread_observers(), **dict(codex_obs)}
+                        if isinstance(codex_obs, Mapping)
+                        else codex_obs
+                    )
                     attach_host_thread_activity(
-                        projection, observers=codex_thread_observers(
-                            cache_root=self.server.runtime_root / "observation-cache" / "codex-activity",
-                        )
+                        projection,
+                        observers=combined_observers,
                     )
                     attach_host_delivery_windows(
                         projection,
-                        expectations=codex_delivery_expectations,
+                        expectations=lambda scopes: {
+                            **antigravity_delivery_expectations(scopes),
+                            **codex_delivery_expectations(scopes),
+                        },
                     )
             if delivery_review:
                 if projection.get("ok") is not True:

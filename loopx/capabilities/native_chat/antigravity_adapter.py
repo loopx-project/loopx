@@ -34,6 +34,8 @@ from .antigravity_cascade import (
     ANTIGRAVITY_IDLE_TIMEOUT_SEC,
     ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD,
     ANTIGRAVITY_MAX_CASCADE_STEPS,
+    ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES,
+    ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT,
     _MISSING_STEPS,
     _check_hard_timeout,
     _check_positive_timeout,
@@ -75,11 +77,13 @@ __all__ = [
     "ANTIGRAVITY_IDLE_TIMEOUT_SEC",
     "ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD",
     "ANTIGRAVITY_MAX_CASCADE_STEPS",
+    "ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES",
     "ANTIGRAVITY_MODEL_OPTIONS",
     "ANTIGRAVITY_MODEL_PLACEHOLDERS",
     "ANTIGRAVITY_ROLLOVER_MAX_ITEM_CHARS",
     "ANTIGRAVITY_ROLLOVER_MAX_MESSAGES",
     "ANTIGRAVITY_ROLLOVER_MAX_TOTAL_CHARS",
+    "ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT",
     "AntigravityActivity",
     "AntigravityAdapter",
     "discover_antigravity_language_server",
@@ -595,16 +599,13 @@ class AntigravityAdapter:
         last_summary_key: tuple[object, ...] | None = None
         last_steps_poll_at = last_progress_at
         poll_count = 0
-        deadline = (
-            last_progress_at + self.hard_timeout_sec
-            if self.hard_timeout_sec is not None
-            else None
-        )
+        deadline = last_progress_at + self.hard_timeout_sec if self.hard_timeout_sec is not None else None
         previous_progress: list[tuple[object, ...]] | None = None
         saw_running_or_new_step = False
         observed_native_errors: set[int] = set()
         incomplete_running_polls = 0
         observation_limit = 10.0
+        retry_state: dict[str, int | None] = {"count": 0, "last_error_idx": None, "await_total": None, "idle_polls": 0}
 
         def timeout(kind: str) -> None:
             limit = (
@@ -728,6 +729,10 @@ class AntigravityAdapter:
                     continue
             status = str(traj.get("status") or "")
             total_steps = _as_int(traj.get("numTotalSteps"))
+            if _obs._awaiting_transient_continuation(
+                retry_state, status=status, total_steps=total_steps, final_read_deadline=final_read_deadline,
+            ):
+                continue
             if status == "CASCADE_RUN_STATUS_RUNNING" or total_steps > start_step_index:
                 saw_running_or_new_step = True
 
@@ -807,18 +812,24 @@ class AntigravityAdapter:
                 (effective_idle_timeout is not None and now - last_progress_at >= effective_idle_timeout)
                 or (idle_status_since is not None and now - idle_status_since >= idle_grace)
             )
-            if (
-                saw_running_or_new_step
-                and status == "CASCADE_RUN_STATUS_IDLE"
-                and observed_total == total_steps
-            ):
+            if saw_running_or_new_step and status == "CASCADE_RUN_STATUS_IDLE" and observed_total == total_steps:
+                if _obs._try_continue_transient_step_error(
+                    current_steps, cascade_id=target_cascade_id, total_steps=total_steps,
+                    full_prompt=full_prompt, read_only_review=self._read_only_review, raw_prompt=raw_prompt,
+                    idle_expired=idle_expired, deadline=deadline, retry_state=retry_state,
+                    send_lock=self._send_lock, post_fn=self._post,
+                    cascade_config_fn=self._build_cascade_config, wait_fn=self._interrupted.wait,
+                    check_interrupted_fn=self._check_interrupted, monotonic_fn=lambda: time.monotonic(),
+                    timeout_fn=timeout, event_sink=event_sink,
+                ):
+                    stream_filter, latest_response_text = VisibleResponseStreamFilter(), ""
+                    if not emitted_visible_delta:
+                        emitted_text_by_step.clear()
+                    idle_status_since, last_summary_key, last_progress_at = None, None, time.monotonic()
+                    continue
                 if _cascade._verify_idle_terminal(
-                    current_steps,
-                    full_prompt=full_prompt,
-                    read_only_review=self._read_only_review,
-                    idle_expired=idle_expired,
-                    timeout_fn=timeout,
-                    on_retire_active_turn=self._retire_active_turn,
+                    current_steps, full_prompt=full_prompt, read_only_review=self._read_only_review,
+                    idle_expired=idle_expired, timeout_fn=timeout, on_retire_active_turn=self._retire_active_turn,
                 ):
                     break
             elif idle_expired:

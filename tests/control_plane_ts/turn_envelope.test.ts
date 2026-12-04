@@ -557,12 +557,17 @@ test("a blocked prior replan keeps its settlement readback without binding the n
   const plan = (payload: JsonObject) => evaluateTurnEnvelope({
     operation: "planning_facts", payload, turn_instance_id: "fresh-turn",
   });
-  const facts = plan(compose());
+  const contract = compose();
+  const facts = plan(contract);
   assert.equal(facts.route, "blocked");
   assert.equal(facts.scoped_settlement_identity, null);
   assert.equal(facts.scoped_identity_error, null);
   assert.deepEqual(((facts.work as JsonObject).writeback as JsonObject).settlement_plan, settlement);
 
+  assert.throws(() => evaluateTurnEnvelope({
+    operation: "planning_facts", payload: contract, turn_instance_id: "fresh-turn",
+    envelope: buildTurnEnvelope({payload: contract, scheduler_execution_args: ""}),
+  }), /requires one source without an executor adapter/);
   agent.delivery_allowed = true;
   assert.throws(() => plan(compose()), /settlement identity does not match/);
 });

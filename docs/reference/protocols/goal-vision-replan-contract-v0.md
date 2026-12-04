@@ -799,13 +799,15 @@ newer questions fill the other slots.
 
 When the continuation omits `evidence_refs`, it reuses up to three distinct
 citations from the same writeback's `path_delta` and `previous_review`, in that
-order. Each must resolve to subsequent settled work on the same Todo and Agent
-within the current Goal lifetime. A typed progress citation can resolve to the
-exact settlement reference for the same observation. Explicit `evidence_refs`
-select different evidence under the same scope checks. Changing the action or
-recording a `resolution` requires qualified evidence. Omitting the whole
-`meta_goal` preserves the last question. A resolution ends the question and a
-later review can start another on the same Todo.
+order. Each must resolve to settled work on the same Todo and Agent within the
+current Goal lifetime. A typed progress citation can resolve to the exact
+settlement reference for the same observation. Explicit `evidence_refs` select
+different evidence under the same scope checks. An action change while the
+question remains open and a textual resolution require settled work since the
+last decision. A measured resolution can also cite a current passing
+verification from earlier in the same question. Omitting the whole `meta_goal`
+preserves the last question. A resolution ends the question and a later review
+can start another on the same Todo.
 
 The preview and both citation forms use the same settlement readback for the
 exact work record. A pending writeback stays readable in history. It qualifies
@@ -828,6 +830,61 @@ optional and can explain a ranking disagreement.
 精确组合归组候选数值，保留各自的证据引用。省略的测量组合和单独记录的发现
 仍可通过 Explore 和精确历史引用读取。调整路线前按原验收条件核对数值。
 Yardstick 可选，用于提示排序分歧。
+
+A question with a quantitative acceptance criterion can declare
+`meta_goal.measurement_basis.authoritative` using the six dimensions above.
+A bound review delivers a Yardstick reversal alongside the question only when
+all six match and its target cites the opening decision's `question_ref` or
+the same explicitly declared `measurement_basis.acceptance_ref`. The opening
+reference survives intermediate reviews. An ordinary Turn on that Todo uses
+the same question and profile when selecting a Yardstick cue for its opening.
+Other cues remain available in Explore.
+When Explore is available, the Stride writeback contract supplies the
+`meta_goal_measurement` fields for opening a measured question. The same form
+works with Yardstick off. Enable Yardstick when a proxy could change candidate
+selection.
+
+For a question that requires a passing candidate, also declare
+`measurement_basis.verification` with the evaluator's `evaluation_ref` and
+inclusive numeric `threshold`. Cite the question or shared acceptance ref and
+the result in the settled Explore attachment's `evidence_refs`. Its execution
+observation binds the result to the candidate digest. Its measurement names that
+candidate, result, evaluator and original comparison conditions. Reviews and Todo
+details return the measured value and the executed method. Ordinary work receives
+the newest settled verification since the question opened in
+`work_context.stride_meta_goal.latest_verification`, including a failing retest.
+The Todo detail shows the same result even after a review that carries the question
+forward without citing it. Its evidence reference opens the exact work record.
+This read works with Yardstick off. Within the six-row preview, the review
+keeps the newest applicable verification since the question opened and, when
+available, the most recent candidate verification that still meets the
+threshold. The remaining slots show settled work since the last decision.
+To resolve the question, cite a candidate's latest settled verification under
+the original criterion that meets the threshold. A later settled verification
+of that candidate under the same criterion supersedes its earlier result across
+reviews. When every candidate fails, keep the question open. A question about
+*whether* any candidate qualifies may use a textual criterion that allows a
+negative conclusion.
+
+有量化验收条件的问题可在 `meta_goal.measurement_basis.authoritative` 声明上述六项。
+已绑定复盘只在六项均吻合且 Yardstick 目标引用原问题的 `question_ref` 或双方明确声明的
+`measurement_basis.acceptance_ref` 时，把排序分歧与问题一并交付。中途复盘沿用首次
+提问的引用。这个 Todo 的普通执行轮也按同一问题和测量条件选取首读的 Yardstick 提示。
+其他提示仍可从 Explore 读取。Explore 可用时，Stride 写回契约通过
+`meta_goal_measurement` 提供首次提出量化问题所需的字段。关闭 Yardstick 时也可采用这套字段。
+代理指标可能改变候选选择时，可在 Goal 设置中开启 Yardstick。
+
+如果收口条件要求至少一个候选达标，再用 `measurement_basis.verification` 声明验证评估器的
+`evaluation_ref` 和含边界的数值 `threshold`。后续已结算 Explore 写回的 `evidence_refs`
+同时引用原问题或共享验收来源以及结果。执行记录把结果绑定到候选摘要，测量记录使用同一候选、
+结果、验证评估器和原工况。复盘和 Todo 详情可回读实测值和实际方法。普通工作轮通过
+`work_context.stride_meta_goal.latest_verification` 收到本次提问以来最近一次已结算核验，
+包括失败的复测。中间复盘沿用问题但未再次引用核验时，Todo 详情仍显示同一结果，
+可用证据引用回读原工作记录。关闭 Yardstick 时同样交付。六条预览中保留本次提问以来最近
+一次适用核验，以及仍然达标的候选中最近的一次核验。其余位置展示上次决定后的已结算工作。
+收口须引用某个候选在原验收条件下最近一次已结算的达标核验。该候选在同一验收条件下
+后来结算的复测可跨复盘替代旧结果。所有候选都未达标时，问题保持未决。若问题允许以
+“没有候选达标”作结，可使用文字验收条件。
 
 Keep new questions brief. Put actions and probes in their existing Stride
 fields and give each axis its own decision-relevant reason. Use a citation
@@ -857,11 +914,11 @@ Execution, Goal acceptance and gain follow their existing evidence contracts.
 问题占用，复盘仍会提供该 Todo 的原决策精确引用。
 
 续写省略 `evidence_refs` 时，按顺序从本次写回的 `path_delta` 和 `previous_review`
-复用至多三条不同引用。证据须来自当前 Goal 生命周期内同一 Agent、同一 Todo 的
-后续已结算工作。类型化进展引用可解析为同一观测的精确结算引用。需要选择其他证据时，
-可显式填写 `evidence_refs`，沿用相同范围校验。改变动作或写入 `resolution` 时须有
-合格证据。省略整个 `meta_goal` 会沿用上次问题。收口后可在后续复盘中为同一 Todo
-提出新问题。
+复用至多三条不同引用。证据须来自当前 Goal 生命周期内同一 Agent、同一 Todo 的已结算工作。
+类型化进展引用可解析为同一观测的精确结算引用。需要选择其他证据时，可显式填写
+`evidence_refs`，沿用相同范围校验。保持问题未决而改变动作，或按文字条件收口，须引用
+上次决定后的已结算工作。量化收口也可引用同一问题中较早且仍然达标的核验结果。省略整个
+`meta_goal` 会沿用上次问题。收口后可在后续复盘中为同一 Todo 提出新问题。
 
 预览、显式引用和简写引用共用同一条工作记录的结算回读。待结算写回仍可从历史查看。
 扣额回执提交或结算归属方确认类型化免扣额收尾后，才可作为后续证据引用。已接受的写回

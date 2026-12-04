@@ -1,12 +1,17 @@
 """Semantic delegation, two review rounds and recovery over the real CLI/store."""
 
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+
+from loopx.cli import main as cli_main
 
 from loopx.capabilities.manager_context import (
     POLICY_SCHEMA,
@@ -103,32 +108,52 @@ def scenario(tmp_path):
     return tmp_path, registry, brief, store, session, turn, receipt["request_id"]
 
 
-def cli(root, registry, agent, action, *args, ok=True):
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "loopx.cli",
-            "--runtime-root",
-            str(root),
-            "--registry",
-            str(registry),
-            "manager-inbox",
-            action,
-            "--goal-id",
-            "delivery",
-            "--agent-id",
-            agent,
-            *args,
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=30,
-        cwd=registry.parent,
-    )
-    result = json.loads(proc.stdout)
-    assert proc.returncode == (0 if ok else 1), (proc.stdout, proc.stderr)
+def cli(root, registry, agent, action, *args, ok=True, via_subprocess=False):
+    argv = [
+        "--runtime-root",
+        str(root),
+        "--registry",
+        str(registry),
+        "manager-inbox",
+        action,
+        "--goal-id",
+        "delivery",
+        "--agent-id",
+        agent,
+        *(str(arg) for arg in args),
+    ]
+    if via_subprocess:
+        proc = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *argv],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            cwd=registry.parent,
+        )
+        result = json.loads(proc.stdout)
+        assert proc.returncode == (0 if ok else 1), (proc.stdout, proc.stderr)
+        return result
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    prev_cwd = os.getcwd()
+    try:
+        os.chdir(registry.parent)
+        with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            try:
+                code = cli_main(argv)
+            except SystemExit as exc:
+                if exc.code is None:
+                    code = 0
+                elif isinstance(exc.code, int):
+                    code = exc.code
+                else:
+                    stderr_buf.write(str(exc.code))
+                    code = 1
+    finally:
+        os.chdir(prev_cwd)
+    result = json.loads(stdout_buf.getvalue())
+    assert code == (0 if ok else 1), (stdout_buf.getvalue(), stderr_buf.getvalue())
     return result
 
 
@@ -140,15 +165,27 @@ def test_peer_cli_preserves_unicode_request_and_reply(scenario):
     path.write_text(json.dumps({**brief, "purpose": purpose}, ensure_ascii=False), encoding="utf-8")
     request_id = cli(root, registry, "builder", "request", "--peer-agent-id", "reviewer",
                      "--operation-id", "unicode-review", "--brief-file", str(path),
-                     "--parent-request-id", parent)["request_id"]
-    received = next(item for item in cli(root, registry, "reviewer", "read")["items"]
+                     "--parent-request-id", parent, via_subprocess=True)["request_id"]
+    received = next(item for item in cli(root, registry, "reviewer", "read", via_subprocess=True)["items"]
                     if item["request_id"] == request_id)
     assert received["brief"]["purpose"] == purpose
     cli(root, registry, "reviewer", "acknowledge", "--request-id", request_id,
         "--decision", "adopt", "--reason", "按原约束进行独立复核。")
-    cli(root, registry, "reviewer", "report", "--request-id", request_id, "--reply-text", reply)
-    returned = cli(root, registry, "builder", "read", "--turn-instance-id", "turn-unicode")["peer_returns"]["items"][0]
-    assert returned["text"] == reply and returned["parent_request_id"] == parent
+    cli(root, registry, "reviewer", "report", "--request-id", request_id, "--reply-text", reply, via_subprocess=True)
+    returned = cli(
+        root,
+        registry,
+        "builder",
+        "read",
+        "--turn-instance-id",
+        "turn-unicode",
+        via_subprocess=True,
+    )["peer_returns"]["items"][0]
+    assert (
+        returned["request_id"] == request_id
+        and returned["text"] == reply
+        and returned["parent_request_id"] == parent
+    )
     assert "acknowledge_command" not in returned
     delivery = _root(root) / "replies" / request_id / "conclusion.delivery.json"
     transport_receipt = json.loads(delivery.read_text())
@@ -435,7 +472,7 @@ def test_peer_request_recovers_original_guidance_after_upgrade(scenario, monkeyp
     def send(value=brief):
         return request(root, registry, "delivery", "builder", "reviewer", "review-upgrade", value)
 
-    original_write = peers._write
+    original_write = peers._write_file
 
     def stop_before_entry(path, value):
         if path.parent.parent.name == "entries":
@@ -445,15 +482,20 @@ def test_peer_request_recovers_original_guidance_after_upgrade(scenario, monkeyp
     with monkeypatch.context() as old_version:
         old_version.setattr(peers, "PEER_INSTRUCTION", "Earlier receiver guidance.")
         if interrupted:
-            old_version.setattr(peers, "_write", stop_before_entry)
+            old_version.setattr(peers, "_write_file", stop_before_entry)
             with pytest.raises(OSError, match="publication interrupted"):
                 send()
         else:
             first = send()
     before = {p.relative_to(_root(root)): p.read_bytes() for p in _root(root).rglob("*.json")}
 
+    if interrupted:
+        # A fresh receiver sees the committed inbox even before the writer
+        # reconstructs its compatibility projection.
+        offered = cli(root, registry, "reviewer", "read")["items"]
+        assert any(item["instruction"] == "Earlier receiver guidance." for item in offered)
     recovered = send()
-    assert recovered["replayed"] is (not interrupted)
+    assert recovered["replayed"]
     rid = recovered["request_id"]
     entry = next(_root(root).glob("entries/*/" + rid + ".json"))
     stored_entry = json.loads(entry.read_text())
@@ -480,25 +522,77 @@ def test_peer_request_recovers_original_guidance_after_upgrade(scenario, monkeyp
     assert {p.relative_to(_root(root)): p.read_bytes() for p in _root(root).rglob("*.json")} == settled
 
 
-def test_peer_request_requires_return_route_readback_before_publication(scenario, monkeypatch):
-    from loopx.control_plane.collaboration import peers
+def test_peer_request_rollback_leaves_no_route_or_receiver_entry(scenario, monkeypatch):
+    from contextlib import contextmanager
+    from loopx.control_plane.collaboration import peer_mailbox
 
     root, registry, brief, *_ = scenario
-    original_read = peers._read
+    owner = _root(root)
+    existing_routes = set((owner / "roundtrips").glob("*.json"))
+    connect = peer_mailbox._connection
 
-    def unreadable_route(path):
-        if path.parent.name == "roundtrips":
-            raise OSError("return readback unavailable")
-        return original_read(path)
+    @contextmanager
+    def interrupt_before_commit(*args, **kwargs):
+        with connect(*args, **kwargs) as database:
+            yield database
+            if kwargs.get("write"):
+                raise OSError("publication interrupted before commit")
 
     with monkeypatch.context() as failed:
-        failed.setattr(peers, "_read", unreadable_route)
-        with pytest.raises(OSError, match="return readback unavailable"):
+        failed.setattr(peer_mailbox, "_connection", interrupt_before_commit)
+        with pytest.raises(OSError, match="publication interrupted before commit"):
             request(root, registry, "delivery", "builder", "reviewer", "route-retry", brief)
     assert pending(root, "delivery", "reviewer")["items"] == []
+    assert set((owner / "roundtrips").glob("*.json")) == existing_routes
+
     recovered = request(root, registry, "delivery", "builder", "reviewer", "route-retry", brief)
+    rid = recovered["request_id"]
     assert recovered["replayed"] is False
-    assert [item["request_id"] for item in pending(root, "delivery", "reviewer")["items"]] == [recovered["request_id"]]
+    assert not (owner / "roundtrips" / (rid + ".json")).exists()
+    assert [item["request_id"] for item in cli(root, registry, "reviewer", "read")["items"]] == [rid]
+    cli(root, registry, "reviewer", "acknowledge", "--request-id", rid,
+        "--decision", "adopt", "--reason", "Review the request")
+    cli(root, registry, "reviewer", "report", "--request-id", rid, "--reply-text", "Review complete")
+    assert [item["request_id"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == [rid]
+
+    copied_route = owner / "roundtrips" / (rid + ".json")
+    canonical = peer_mailbox.return_route(copied_route)
+    copied_route.write_text(json.dumps({**canonical, "source_agent_id": "analyst"}))
+    with pytest.raises(ValueError, match="peer return route identity conflict"):
+        returns(root, "delivery", "builder")
+    with pytest.raises(ValueError, match="peer return route identity conflict"):
+        consume_return(root, "delivery", "builder", rid, turn_instance_id="turn-route", disposition="accepted")
+    copied_route.unlink()
+    assert [item["request_id"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == [rid]
+
+
+@pytest.mark.parametrize("changed_fields", [
+    {"kind": "unknown"},
+    {"channel_id": "unknown"},
+    {"recipient": None},
+])
+def test_peer_report_rejects_incompatible_legacy_route(scenario, changed_fields):
+    from loopx.control_plane.collaboration import peer_mailbox
+
+    root, registry, brief, *_ = scenario
+    published = request(root, registry, "delivery", "builder", "reviewer", "route-shape", brief)
+    rid = published["request_id"]
+    cli(root, registry, "reviewer", "acknowledge", "--request-id", rid,
+        "--decision", "adopt", "--reason", "Review the request")
+    owner = _root(root)
+    path = owner / "roundtrips" / (rid + ".json")
+    canonical = peer_mailbox.return_route(path)
+    assert canonical is not None
+    path.write_text(json.dumps({**canonical, **changed_fields}))
+    failed = cli(root, registry, "reviewer", "report", "--request-id", rid,
+        "--reply-text", "Review complete", ok=False)
+    assert "peer return route identity conflict" in failed["error"]
+    assert peer_mailbox.result_keys(owner / "replies" / rid) == []
+
+    path.unlink()
+    result = cli(root, registry, "reviewer", "report", "--request-id", rid, "--reply-text", "Review complete")
+    assert result["status"] == "queued_for_requester"
+    assert [item["request_id"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == [rid]
 
 
 def test_operation_replay_conflicts_and_independent_requests(scenario):
@@ -512,6 +606,8 @@ def test_operation_replay_conflicts_and_independent_requests(scenario):
     with ThreadPoolExecutor(max_workers=4) as pool:
         receipts = list(pool.map(lambda _: send(), range(4)))
     assert sum(not row["replayed"] for row in receipts) == 1
+    # Ordinary SQLite sends must not add names to the legacy return-discovery directory.
+    assert not list((_root(root) / "peer-operations").glob("*/*"))
     with pytest.raises(ValueError, match="identity conflict"):
         request(
             root, registry, "delivery", "builder", "analyst", "review-1", brief, parent
@@ -839,13 +935,18 @@ def test_consumption_rejects_corrupt_reply_and_receipt(scenario):
     turn = "turn-peer-identity"
     read_inbox(root, registry, "delivery", "builder", turn_instance_id=turn)
     folder = _root(root) / "replies" / rid
-    reply = folder / "conclusion.json"
-    original = reply.read_text()
-    reply.write_text(json.dumps({**json.loads(original), "source_id": "other"}))
+    import sqlite3
+    from contextlib import closing
+    database = _root(root) / "peer-mailbox-v1/messages.sqlite3"
+    with closing(sqlite3.connect(database)) as db, db:
+        original, = db.execute("SELECT body FROM results WHERE request_id=?", (rid,)).fetchone()
+        db.execute("UPDATE results SET body=? WHERE request_id=?",
+                   (json.dumps({**json.loads(original), "source_id": "other"}), rid))
     with pytest.raises(ValueError, match="identity conflict"):
         consume_return(root, "delivery", "builder", rid,
             turn_instance_id=turn, disposition="accepted")
-    reply.write_text(original)
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("UPDATE results SET body=? WHERE request_id=?", (original, rid))
     consume_return(root, "delivery", "builder", rid,
         turn_instance_id=turn, disposition="accepted")
     consumed = folder / "conclusion.consumed.json"
@@ -1194,3 +1295,186 @@ def test_default_local_forwarding_keeps_revocations_after_original_delivery(exte
     _write(policy_path, policy)
     with pytest.raises(ValueError, match="reviewer is not authorized"):
         request(root, registry, "delivery", "analyst", "reviewer", "blocked-hop", brief, first["request_id"])
+
+
+def test_peer_result_outbox_and_inbox_share_one_message_after_lost_ack(scenario, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from loopx.control_plane.collaboration import peer_mailbox, peers
+    from loopx.control_plane.collaboration.inbox import acknowledge
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "inspect", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Inspect the artifact")
+    for _ in range(2):
+        peers.return_result(root, "delivery", "reviewer", rid, "Inspected", registry=registry)
+    database = _root(root) / peer_mailbox.DATABASE
+    with closing(sqlite3.connect(database)) as db:
+        rows = db.execute("""
+            SELECT r.sender_scope, r.receiver_scope, m.sender_scope, m.recipient_scope, m.body
+            FROM requests r JOIN results m USING(request_id) WHERE r.request_id=?
+        """, (rid,)).fetchall()
+    assert len(rows) == 1
+    sender, receiver, result_sender, result_recipient, body = rows[0]
+    assert sender != receiver and (result_sender, result_recipient) == (receiver, sender)
+    assert json.loads(body)["text"] == "Inspected"
+
+    offered = read_inbox(root, registry, "delivery", "builder", turn_instance_id="turn-one")
+    assert [item["request_id"] for item in offered["peer_returns"]["items"]] == [rid]
+    receipt = _root(root) / "replies" / rid / "conclusion.consumed.json"
+    write = peers._write
+
+    def lose_projection(path, value):
+        if path == receipt:
+            raise OSError("projection interrupted")
+        write(path, value)
+
+    def accept():
+        return consume_return(root, "delivery", "builder", rid, turn_instance_id="turn-one", disposition="accepted")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(peers, "_write", lose_projection)
+        with pytest.raises(OSError, match="projection interrupted"):
+            accept()
+    assert not receipt.exists()
+    assert not cli(root, registry, "builder", "read").get("peer_returns", {}).get("items")
+    assert accept()["replay"] and receipt.exists()
+
+
+def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario):
+    from loopx.control_plane.collaboration.inbox import acknowledge
+    from loopx.control_plane.collaboration.peers import return_result
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "inspect", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Inspect the artifact")
+    return_result(root, "delivery", "reviewer", rid, "First result", registry=registry)
+    return_result(root, "delivery", "reviewer", rid, "Updated result", update_id="revision", registry=registry)
+    read_inbox(root, registry, "delivery", "builder", turn_instance_id="first-turn")
+    consume_return(root, "delivery", "builder", rid, turn_instance_id="first-turn", disposition="accepted")
+    owner = _root(root)
+    route_projection = owner / "roundtrips" / (rid + ".json")
+    assert not route_projection.exists()
+    route_projection.write_text(json.dumps({"request_id": rid, "agent_id": "analyst"}))
+    blocked = owner.with_name("conflicting-file-export")
+    with pytest.raises(ValueError, match="conflicting file"):
+        convert(owner, blocked, "file")
+    assert not blocked.exists()
+    route_projection.unlink()
+    original = owner.with_name("original")
+    owner.rename(original)
+    assert convert(original, owner, "file") == (1, 2)
+    assert not (owner / DATABASE).exists()
+    assert json.loads(route_projection.read_text())["source_agent_id"] == "builder"
+    assert [item["text"] for item in returns(root, "delivery", "builder")["items"]] == ["Updated result"]
+    legacy = owner.with_name("legacy")
+    owner.rename(legacy)
+    operation = next((legacy / "peer-operations").glob("*/*.json"))
+    lock = operation.with_suffix(".lock.lock")
+    lock.touch()
+    other = operation.with_name("unrelated.lock.lock")
+    other.touch()
+    assert convert(legacy, owner, "sqlite") == (1, 2)
+    assert lock.exists() and not (owner / lock.relative_to(legacy)).exists()
+    assert (owner / other.relative_to(legacy)).exists()
+    assert (owner / DATABASE).is_file()
+    assert [item["text"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == ["Updated result"]
+    route = legacy / "roundtrips" / (rid + ".json")
+    copied = owner.with_name("sqlite-copy")
+    assert convert(owner, copied, "sqlite") == (0, 0)
+    assert (copied / DATABASE).read_bytes() == (owner / DATABASE).read_bytes()
+    assert (copied / route.relative_to(legacy)).read_bytes() == route.read_bytes()
+    route.write_text("{}")
+    blocked = owner.with_name("blocked")
+    with pytest.raises(ValueError, match="return route"):
+        convert(legacy, blocked, "sqlite")
+    assert not blocked.exists() and route.read_text() == "{}"
+
+
+@pytest.mark.parametrize("foreign_recipient", [False, True])
+def test_cold_sqlite_import_rejects_stranded_peer_return_route(scenario, foreign_recipient):
+    from loopx.control_plane.collaboration.inbox import acknowledge
+    from loopx.control_plane.collaboration.peers import return_result
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "keep-result", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Verify the original artifact")
+    return_result(root, "delivery", "reviewer", rid, "Preserve this finding", registry=registry)
+    request(root, registry, "delivery", "builder", "reviewer", "independent-request", brief)
+
+    source, output = root / "cold-file", root / "converted"
+    assert convert(_root(root), source, "file") == (2, 1)
+    route = source / "roundtrips" / (rid + ".json")
+    route_body = json.loads(route.read_text())
+    source_id = route_body["source_id"]
+    if foreign_recipient:
+        route.write_text(json.dumps({**route_body, "recipient": {"session_id": "unrelated"}}))
+    next((source / "peer-operations").glob(f"*/{source_id.removeprefix('peer:')}.json")).unlink()
+    next((source / "entries").glob(f"*/{rid}.json")).unlink()
+    reply = source / "replies" / rid / "conclusion.json"
+    before = {path: path.read_bytes() for path in source.rglob("*.json")}
+
+    with pytest.raises(ValueError, match="peer return route has no matching sender operation"):
+        convert(source, output, "sqlite")
+
+    assert not output.exists()
+    assert {path: path.read_bytes() for path in source.rglob("*.json")} == before
+    assert route in before and reply in before
+
+
+def test_peer_request_and_read_inbox_share_effect_runtime_request_scope_and_unwind(
+    scenario, monkeypatch,
+):
+    from loopx.control_plane import effect_runtime
+
+    root, registry, brief, _store, _session, _turn, parent = scenario
+
+    fingerprint_calls = 0
+    original_fp = effect_runtime._runtime_fingerprint
+
+    def counting_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return original_fp()
+
+    rpc_calls = 0
+    original_req = effect_runtime.effect_runtime_request
+
+    def counting_req(method: str, params: dict, **kwargs):
+        nonlocal rpc_calls
+        rpc_calls += 1
+        return original_req(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counting_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", counting_req)
+
+    sent = request(
+        root, registry, "delivery", "builder", "reviewer", "scoped-peer-hop", brief, parent,
+    )
+    assert sent["ok"] is True
+    assert rpc_calls >= 2
+    assert fingerprint_calls == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    fingerprint_calls = 0
+    rpc_calls = 0
+    inbox = read_inbox(root, registry, "delivery", "reviewer", turn_instance_id="turn-scoped-read")
+    assert len(inbox["items"]) >= 1
+    assert rpc_calls >= 2
+    assert fingerprint_calls == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def failing_req(*_args, **_kwargs):
+        raise RuntimeError("synthetic peer failure")
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", failing_req)
+    with pytest.raises(RuntimeError, match="synthetic peer failure"):
+        request(root, registry, "delivery", "builder", "reviewer", "failing-hop", brief, parent)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    with pytest.raises(RuntimeError, match="synthetic peer failure"):
+        read_inbox(root, registry, "delivery", "reviewer", turn_instance_id="turn-scoped-fail")
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
