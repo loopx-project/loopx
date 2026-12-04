@@ -28,6 +28,50 @@ async function expandActivity(record) {
   if (await group.count() && !await group.evaluate(node => node.open)) await group.locator(':scope > summary').click();
 }
 
+async function verifyReportFeedback(page) {
+  const row = {todo_id: 'todo_review_example', title: 'Release review', status: 'open', bundle_sha256: 'a'.repeat(64),
+    created_by: 'worker', bound_agent: 'worker', created_at: null, updated_at: null, completed_at: null, superseded_by: null};
+  const todo = {...row, role: 'user', task_class: 'user_action', action_kind: 'review_periodic_report',
+    capability_binding_ref: `periodic-report-review:r${row.bundle_sha256}`, done: false, text: row.title};
+  await page.route('**/api/chat/report-reviews**', route => {
+    assert.equal(route.request().method(), 'GET');
+    const detail = new URL(route.request().url()).pathname.endsWith('/' + row.todo_id);
+    return route.fulfill({json: detail ? {ok: true, goal_id: 'product-release', review: row, todo,
+      source_session_id: null, generation_id: 'review-edition', document: {title: row.title, generated_at: '2026-01-01T00:00:00Z'},
+      artifacts: [{renderer_id: 'markdown_v0', content: row.title, content_digest: row.bundle_sha256}]}
+      : {ok: true, available: true, items: [row], total: 1, next_cursor: null}});
+  });
+  const nav = page.getByRole('navigation', {name: 'Goal 视图'});
+  await nav.getByRole('button', {name: '成果', exact: true}).click();
+  const reader = page.getByRole('region', {name: '审阅材料'});
+  await reader.getByRole('button', {name: /Release review/}).click();
+  await reader.getByRole('button', {name: '提出反馈'}).press('Enter');
+  const owner = page.getByRole('region', {name: 'Agent 工作会话'});
+  const chooser = owner.getByRole('combobox', {name: '工作会话', exact: true});
+  await chooser.waitFor();
+  assert.equal(await chooser.inputValue(), '');
+  assert.equal(new URL(page.url()).searchParams.get('workSession'), null);
+  assert.equal(await owner.getByRole('textbox').count(), 0);
+  const options = chooser.locator('option:not([disabled])');
+  assert.equal(await options.count(), 1, 'Even the only available binding needs an explicit choice');
+  const binding = await options.first().getAttribute('value');
+  await page.evaluate(key => sessionStorage.setItem(key, 'Existing draft'), `loopx-attached-input:product-release:${binding}:draft`);
+  await chooser.selectOption(binding);
+  const draft = owner.getByRole('textbox');
+  await page.waitForFunction(id => document.querySelector('.attached-composer-input textarea')?.value.includes(id), row.todo_id);
+  assert.match(await draft.inputValue(), /^Existing draft\n/);
+  assert.equal((await draft.inputValue()).split(row.todo_id).length, 2);
+  assert.equal(new URL(page.url()).searchParams.get('workSession'), binding);
+  assert.equal((await (await page.request.get(new URL('/fixture/inputs',page.url()).href)).json()).count, 0);
+  await draft.fill('');
+  await nav.getByRole('button', {name: '成果', exact: true}).click();
+  await reader.getByRole('button', {name: '提出反馈'}).click();
+  await chooser.waitFor();
+  assert.equal(await chooser.inputValue(), '', 'A remembered choice cannot authorize the next feedback draft');
+  await page.evaluate(() => sessionStorage.removeItem('loopx-attached-selection:product-release:worker'));
+  await owner.getByRole('button', {name: '返回概览'}).click();
+}
+
 async function runConversation(browser, uncertain) {
   const fixturePath = resolve(repoRoot, 'examples/personal-workspace-browser/codex_attached_fixture.py');
   const python = testPythonCommand(`import runpy, sys\nsys.argv = [${JSON.stringify(fixturePath)}, ${JSON.stringify(uncertain ? '--uncertain' : '--confirmed')}]\nrunpy.run_path(${JSON.stringify(fixturePath)}, run_name="__main__")`, {repoRoot});
@@ -64,6 +108,7 @@ async function runConversation(browser, uncertain) {
     const {page} = context;
     await page.locator('.personal-goal-link').filter({hasText:'Product Release'}).click();
     if (!uncertain) {
+      await verifyReportFeedback(page);
       await page.getByRole('navigation',{name:'Goal 视图'}).getByRole('button',{name:'概览',exact:true}).click();
       // Start with the owner of the work in view. Never choose another bound
       // Agent merely because the requested owner has no native conversation.
