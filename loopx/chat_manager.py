@@ -1328,6 +1328,9 @@ MANAGED_FOLLOWTHROUGH_CURRENT_MARKER = MANAGED_FOLLOWTHROUGH_MARKER_V1
 
 _MANAGER_WORKSPACE_COMPANION_INSTRUCTIONS = (
     "\n## Workspace companion specifications\n\n"
+    "- Read `.agents/skills/loopx-manager/SKILL.md` in this workspace when preparing a multi-lane team plan preview "
+    "(`steward_team_plan_preview`), resolving peer directories or peer routes (`agent-directory` / `resolve-peer-route`), "
+    "or prioritizing multiple PRs.\n"
     "- When the user asks for a report (such as “汇报” or a date-, project-, or decision-scoped variant), "
     "read and execute `REPORTING.md` in this workspace within existing source and action authority; "
     "it defines a one-time report and installs no schedule.\n"
@@ -1337,6 +1340,25 @@ _MANAGER_WORKSPACE_COMPANION_INSTRUCTIONS = (
     "links (never bare `#123` identifiers), and split multi-PR lists across bounded `periodic-report` `details` "
     "entries rather than stripping URLs.\n"
 )
+
+
+def has_managed_manager_workspace(work_dir: Path) -> bool:
+    """Return True iff `work_dir` carries LoopX-managed manager AGENTS.md and SKILL.md."""
+    try:
+        agents_path = work_dir / "AGENTS.md"
+        skill_path = work_dir / ".agents/skills/loopx-manager/SKILL.md"
+        if (
+            agents_path.is_symlink()
+            or skill_path.is_symlink()
+            or not agents_path.is_file()
+            or not skill_path.is_file()
+        ):
+            return False
+        with agents_path.open(encoding="utf-8") as handle:
+            header = handle.readline()
+        return header == "# LoopX managed manager instructions\n"
+    except OSError:
+        return False
 
 
 def manager_skill_text() -> str:
