@@ -382,7 +382,16 @@ export function strideReviewMismatch(decision: JsonObject, context: JsonObject, 
   }
   const basis = context.explore_basis as JsonObject | undefined;
   const explore = decision.explore_review as JsonObject | undefined;
-  if (!basis) return explore ? "Explore review requires a delivered scoped basis." : null;
+  if (!basis) {
+    if (!explore) return null;
+    const emptyRefs = Array.isArray(explore.considered_refs) && explore.considered_refs.length === 0;
+    const noPages = !Array.isArray(explore.result_pages) || explore.result_pages.length === 0;
+    return explore.revision === null
+      && (explore.disposition === "no_applicable_evidence" || explore.disposition === "unavailable")
+      && emptyRefs && noPages && explore.selected_candidate == null
+      ? null
+      : "Explore review requires a delivered scoped basis.";
+  }
   if (!explore || explore.revision !== basis.revision) return "Explore review requires the delivered evidence revision.";
   const considered = explore.considered_refs as string[];
   if (basis.availability === "unavailable") {

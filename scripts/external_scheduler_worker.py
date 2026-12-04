@@ -26,6 +26,7 @@ from hashlib import sha256
 import json
 import math
 import os
+import re
 import shlex
 import signal
 import sys
@@ -60,6 +61,8 @@ SCHEDULER_DETAIL_KEY = "local_scheduler"
 LOCAL_SCHEDULER_STOP_DIRECTIVE = "stop"
 PROCESS_OUTPUT_LIMIT_BYTES = 1_000_000
 HOST_LOCK_OPERATION = "external_worker_host"
+MAX_REPLAN_VALIDATION_RETRIES = 2
+_ENVELOPED_TURN_KEY_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 @dataclass(frozen=True)
@@ -251,6 +254,17 @@ def _load_state(path: Path | None, *, strict: bool = False) -> dict[str, Any]:
             raise ValueError("worker replan attempt is missing its original obligation")
         if attempt.get("settlement_identity") is not None:
             _attempt_settlement_identity(attempt)
+        if "validation_retries" in attempt:
+            retries = attempt["validation_retries"]
+            if type(retries) is not int or retries < 0 or retries > MAX_REPLAN_VALIDATION_RETRIES:
+                raise ValueError("worker replan validation retry count is invalid")
+        for key_field in ("turn_key", "resume_turn_key"):
+            if attempt.get(key_field) is not None:
+                key_value = attempt[key_field]
+                if not isinstance(key_value, str) or not _ENVELOPED_TURN_KEY_RE.fullmatch(key_value):
+                    raise ValueError("worker replan Turn key is invalid")
+        if "pending_turn_file" in attempt and not isinstance(attempt["pending_turn_file"], bool):
+            raise ValueError("worker replan pending_turn_file flag is invalid")
     return raw
 
 
@@ -422,14 +436,136 @@ def _host_retry_replan(state: dict[str, Any], payload: dict[str, Any],
     current = _replan_attempt(payload, args)
     if not obligation or current is None or current["obligation_id"] != obligation:
         return None
-    pending = [attempt for attempt in state.get("replan_attempts", [])
-               if attempt["status"] in {"started", "unknown"}
-               and _same_replan_scope(attempt, current)]
+    pending: list[dict[str, Any]] = [
+        attempt for attempt in state.get("replan_attempts", [])
+        if isinstance(attempt, dict)
+        and attempt["status"] in {"started", "unknown"}
+        and _same_replan_scope(attempt, current)
+    ]
     if (len(pending) != 1 or pending[0]["status"] != "unknown"
             or pending[0]["obligation_id"] != obligation
             or _attempt_scope(pending[0]) != _attempt_scope(current)):
         return None
     return pending[0]
+
+
+def _uncommitted_replan_validation_turn(
+    result: CappedProcessResult, attempt: dict[str, Any],
+) -> tuple[str, bool] | None:
+    """Qualify a pre-writeback Turn validation failure that journaled its resume key."""
+    if result.failure_kind is not None or result.returncode != 1:
+        return None
+    try:
+        payload = json.loads(result.stdout)
+    except (UnicodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("mode") == "turn":
+        if (payload.get("timed_out") is not False
+                or payload.get("pending_turn_retired_reason")
+                or payload.get("frozen_postcondition_paused")
+                or not isinstance(payload.get("turn_execution"), dict)):
+            return None
+        turn_exec = payload["turn_execution"]
+        uses_pending_file = True
+    elif payload.get("schema_version") == "loopx_turn_execution_v0":
+        turn_exec = payload
+        uses_pending_file = False
+    else:
+        return None
+    effects = _mapping(turn_exec.get("effects"))
+    spend_count = turn_exec.get("quota_slot_spend_count")
+    resume_key = turn_exec.get("resume_turn_key")
+    if (turn_exec.get("schema_version") != "loopx_turn_execution_v0"
+            or turn_exec.get("ok") is not False
+            or turn_exec.get("status") != "failed"
+            or turn_exec.get("result_kind") != "validation_failed"
+            or turn_exec.get("validation_stage") not in {"host_result_contract", "task_postcondition"}
+            or type(spend_count) is not int or spend_count != 0
+            or effects.get("state_written") is not False
+            or effects.get("quota_spent") is not False
+            or effects.get("scheduler_acknowledged") is not False
+            or not isinstance(resume_key, str)
+            or not _ENVELOPED_TURN_KEY_RE.fullmatch(resume_key)):
+        return None
+    if attempt.get("turn_key") is not None and resume_key != attempt["turn_key"]:
+        return None
+    receipt = _mapping(turn_exec.get("receipt"))
+    lineage = _mapping(receipt.get("lineage"))
+    if (receipt.get("ok") is not True
+            or receipt.get("schema_version") != "loopx_turn_receipt_validation_v0"
+            or receipt.get("turn_key") != resume_key
+            or receipt.get("status") != "failed"
+            or receipt.get("result_kind") != "validation_failed"
+            or receipt.get("failed_phase") != "validation"
+            or dict(_mapping(receipt.get("commit_eligibility"))) != {
+                "writeback": False, "quota_spend": False, "scheduler_ack": False,
+            }
+            or lineage.get("goal_id") != attempt["goal_id"]
+            or normalize_todo_claimed_by(str(lineage.get("agent_id") or "")) != attempt["agent_id"]
+            or str(lineage.get("todo_id") or "") != ""
+            or lineage.get("replan_obligation_id") != attempt["obligation_id"]):
+        return None
+    return resume_key, uses_pending_file
+
+
+def _turn_validation_retry_replan(
+    state: dict[str, Any], payload: dict[str, Any], args: argparse.Namespace,
+) -> dict[str, Any] | None:
+    """Admit a bounded Turn-journal retry for an uncommitted replan validation failure."""
+    from loopx.control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
+
+    current = _replan_attempt(payload, args)
+    if current is None:
+        return None
+    pending: list[dict[str, Any]] = [
+        attempt for attempt in state.get("replan_attempts", [])
+        if isinstance(attempt, dict)
+        and attempt["status"] in {"started", "unknown"}
+        and _same_replan_scope(attempt, current)
+    ]
+    if (len(pending) != 1 or pending[0]["status"] != "unknown"
+            or pending[0]["obligation_id"] != current["obligation_id"]
+            or _attempt_scope(pending[0]) != _attempt_scope(current)):
+        return None
+    candidate = pending[0]
+    resume_key = candidate.get("resume_turn_key")
+    retries = candidate.get("validation_retries")
+    if (not isinstance(resume_key, str) or not _ENVELOPED_TURN_KEY_RE.fullmatch(resume_key)
+            or candidate.get("turn_key") != resume_key
+            or type(retries) is not int or retries < 1 or retries > MAX_REPLAN_VALIDATION_RETRIES):
+        return None
+    runtime_root = Path(candidate["runtime_root"])
+    try:
+        if candidate.get("pending_turn_file") is True:
+            pending_turn = json.loads((runtime_root / "benchmark-pending-turn.json").read_text(encoding="utf-8"))
+            if not isinstance(pending_turn, dict) or pending_turn.get("resume_turn_key") != resume_key:
+                return None
+        journal = load_turn_journal(
+            turn_journal_path(runtime_root, goal_id=candidate["goal_id"], turn_key=resume_key)
+        )
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+    if not isinstance(journal, dict):
+        return None
+    receipt = _mapping(journal.get("receipt"))
+    lineage = _mapping(receipt.get("lineage"))
+    if (journal.get("status") != "failed"
+            or journal.get("result_kind") != "validation_failed"
+            or journal.get("completed_phases") != ["host_execute", "typed_result"]
+            or receipt.get("turn_key") != resume_key
+            or receipt.get("status") != "failed"
+            or receipt.get("failed_phase") != "validation"
+            or dict(_mapping(receipt.get("commit_eligibility"))) != {
+                "writeback": False, "quota_spend": False, "scheduler_ack": False,
+            }
+            or lineage.get("goal_id") != candidate["goal_id"]
+            or normalize_todo_claimed_by(str(lineage.get("agent_id") or "")) != candidate["agent_id"]
+            or str(lineage.get("todo_id") or "") != ""
+            or lineage.get("replan_obligation_id") != candidate["obligation_id"]):
+        return None
+    return candidate
 
 
 def _read_resolved_replan_attempts(
@@ -965,7 +1101,13 @@ def _run_worker_locked(
                     resolved_replans = _read_resolved_replan_attempts(state, payload, args, prior)
                     if resolved_replans:
                         _save_state(state_path, state)
-                    retry_replan = _host_retry_replan(state, payload, args, prior) if host_guard and prior else None
+                    retry_replan = (
+                        _host_retry_replan(state, payload, args, prior)
+                        if host_guard and prior
+                        else _turn_validation_retry_replan(state, payload, args)
+                        if not host_guard
+                        else None
+                    )
                     if prior.get("replan_obligation_id") and retry_replan is None:
                         scope_now = _admission_scope(payload, args)
                         bound = [attempt for attempt in state.get("replan_attempts", [])
@@ -995,6 +1137,7 @@ def _run_worker_locked(
                                  "goal_complete=false new_wake=false")
                             return 0
                         attempt["status"] = "started"
+                        attempt.pop("resume_turn_key", None)
                         if retry_replan is None:
                             attempt.update(_worker_goal_observation_digests(args))
                             attempts.append(attempt)
@@ -1053,11 +1196,31 @@ def _run_worker_locked(
                     if attempt is not None:
                         # The transport observation follows the guarded Host check.
                         # Acknowledgement and spend still belong to original settlement.
-                        attempt.update(status="returned" if expected_stop or not wake_failed else "unknown",
-                                       wake_rc=wake_rc, failure_kind=wake_failure_kind)
-                        _save_state(state_path, state)
-                        if attempt["status"] == "unknown":
-                            _observe_worker_replan(payload, args, attempt, "replan_outcome_unknown")
+                        resumable = (
+                            _uncommitted_replan_validation_turn(wake_result, attempt)
+                            if not host_guard and not expected_stop and wake_failed
+                            else None
+                        )
+                        prior_retries = int(attempt.get("validation_retries") or 0)
+                        if resumable is not None and prior_retries < MAX_REPLAN_VALIDATION_RETRIES:
+                            resume_key, uses_pending_file = resumable
+                            attempt.update(
+                                status="unknown",
+                                wake_rc=wake_rc,
+                                failure_kind=wake_failure_kind,
+                                turn_key=resume_key,
+                                resume_turn_key=resume_key,
+                                validation_retries=prior_retries + 1,
+                                pending_turn_file=uses_pending_file,
+                            )
+                            _save_state(state_path, state)
+                        else:
+                            attempt.pop("resume_turn_key", None)
+                            attempt.update(status="returned" if expected_stop or not wake_failed else "unknown",
+                                           wake_rc=wake_rc, failure_kind=wake_failure_kind)
+                            _save_state(state_path, state)
+                            if attempt["status"] == "unknown":
+                                _observe_worker_replan(payload, args, attempt, "replan_outcome_unknown")
                     if observation_unavailable:
                         # Keep the original started Host and its pending witness for reconciliation.
                         _log("status=host_failure_hold kind=unknown reason=host_observation_unavailable "
