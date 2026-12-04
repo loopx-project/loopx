@@ -1933,13 +1933,16 @@ def test_release_launchers_use_lightweight_entrypoint() -> None:
 
 
 def test_console_entrypoint_selects_only_receipt_bound_native_scheduler_followup(
-    monkeypatch,
+    monkeypatch, tmp_path,
 ) -> None:
+    import sysconfig
+
     from loopx import entrypoint
 
-    monkeypatch.setattr(
-        shutil, "which", lambda value: "/fixture/node" if value == "node" else None
-    )
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    monkeypatch.setattr(sysconfig, "get_path", lambda key: {"scripts": str(tmp_path)}[key])
+    node = tmp_path / ("node.exe" if sys.platform == "win32" else "node")
+    node.touch(mode=0o755)
     args = [
         "--format",
         "json",
@@ -1962,7 +1965,7 @@ def test_console_entrypoint_selects_only_receipt_bound_native_scheduler_followup
 
     assert native is not None
     assert native[:3] == [
-        "/fixture/node",
+        str(node),
         "--no-warnings",
         "--experimental-strip-types",
     ]
@@ -2159,7 +2162,10 @@ def test_history_reader_retains_required_native_runtime_failure(tmp_path):
 	assert selected.returncode == full.returncode == 1
 	assert selected.stdout == full.stdout
 	assert selected.stderr == full.stderr == ""
-	assert json.loads(selected.stdout)["error"] == "LoopX Effect runtime requires Node.js 22.22.3 or newer on PATH"
+	assert json.loads(selected.stdout)["error"] == (
+		"LoopX Effect runtime requires Node.js 22.22.3 or newer on PATH "
+		"or in the current Python environment's scripts directory"
+	)
 
 
 @pytest.mark.parametrize("case", ["current", "other-agent", "stale", "no-node"])
