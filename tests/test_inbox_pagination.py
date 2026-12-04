@@ -1,9 +1,11 @@
 """Receiver recovery through real CLI processes and identity-bound MCP stdio."""
 
 import asyncio
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+import sqlite3
 import subprocess
 import sys
 
@@ -11,10 +13,12 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from loopx.control_plane.collaboration.inbox import acknowledge
+from loopx.control_plane.collaboration.inbox import _root, acknowledge
+from loopx.control_plane.collaboration.peer_mailbox import DATABASE
 from loopx.control_plane.collaboration.peers import read_inbox, request
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
 from loopx.control_plane.goals.activation import GoalActivationState, build_goal_activation
+from scripts.convert_peer_mailbox import convert
 
 
 @pytest.fixture
@@ -44,6 +48,68 @@ def inbox(tmp_path):
         )
 
     return tmp_path, registry, seed, brief
+
+
+@pytest.fixture(params=["sqlite", "legacy-file"])
+def pagination_inbox(inbox, request):
+    root, registry, seed_sqlite, brief = inbox
+
+    def seed(count):
+        expected = seed_sqlite(count)
+        if request.param == "legacy-file":
+            owner = _root(root)
+            snapshot = owner.rename(owner.with_name("sqlite-snapshot"))
+            assert convert(snapshot, owner, "file") == (count, 0)
+            assert not (owner / DATABASE).exists()
+        return expected
+
+    return root, registry, seed, brief
+
+
+def entry_path(root, request_id):
+    return next((_root(root) / "entries").glob(f"*/{request_id}.json"))
+
+
+@contextmanager
+def without_pending_entry(root, request_id):
+    """Hide one delivered fixture entry from both Inbox stores until it arrives."""
+    path = entry_path(root, request_id)
+    projection = path.read_bytes()
+    database = _root(root) / DATABASE
+    row = None
+    if database.is_file():
+        with closing(sqlite3.connect(database)) as db, db:
+            row = db.execute("""
+                SELECT request_id, sender_scope, operation, receiver_scope, delivered_at, receiver_override, body
+                FROM requests WHERE request_id=? AND receiver_scope=?
+            """, (request_id, path.parent.name)).fetchone()
+            assert row is not None
+            assert db.execute("DELETE FROM requests WHERE request_id=?", (request_id,)).rowcount == 1
+    path.unlink()
+    try:
+        yield
+    finally:
+        if row is not None:
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute("""
+                    INSERT INTO requests
+                        (request_id, sender_scope, operation, receiver_scope, delivered_at, receiver_override, body)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, row)
+        path.write_bytes(projection)
+
+
+def corrupt_pending_entry(root, path, body):
+    database = _root(root) / DATABASE
+    if database.is_file():
+        # Preserve the valid compatibility projection so a fallback would
+        # incorrectly pass the read and fail the CLI assertion.
+        with closing(sqlite3.connect(database)) as db, db:
+            assert db.execute("""
+                UPDATE requests SET receiver_override=? WHERE request_id=? AND receiver_scope=?
+            """, (body, path.stem, path.parent.name)).rowcount == 1
+    else:
+        path.write_text(body, encoding="utf-8")
 
 
 def cli(root, registry, action="read", *args, agent="receiver", goal="delivery", ok=True):
@@ -122,10 +188,9 @@ def test_cli_recovers_later_context_without_concluding_deferred_requests(inbox):
     assert chosen not in ids(cli(root, registry, "read", "--cursor", first["next_cursor"]))
 
     # Neither a removed anchor nor completed earlier rows shifts the continuation.
-    anchor = next((root / ".local/manager-context/entries").glob(f"*/{expected[19]}.json"))
-    anchor.unlink()
-    cli(root, registry, "report", "--request-id", expected[0], "--reply-text", "Still blocked.")
-    resumed = cli(root, registry, "read", "--cursor", first["next_cursor"])
+    with without_pending_entry(root, expected[19]):
+        cli(root, registry, "report", "--request-id", expected[0], "--reply-text", "Still blocked.")
+        resumed = cli(root, registry, "read", "--cursor", first["next_cursor"])
     assert ids(resumed) == expected[21:41]
 
 
@@ -180,25 +245,21 @@ def test_cli_rejects_wrong_scope_and_malformed_cursors_before_receipts(inbox):
     assert read_ids(root) == set(expected[:20])
 
 
-def test_new_arrivals_before_cursor_are_found_by_fresh_scan(inbox):
-    root, registry, seed, _ = inbox
+def test_new_arrivals_before_cursor_are_found_by_fresh_scan(pagination_inbox):
+    root, registry, seed, _ = pagination_inbox
     expected = seed(45)
-    entry = next((root / ".local/manager-context/entries").glob(f"*/{expected[0]}.json"))
-    original = entry.read_bytes()
-    entry.unlink()
-    first = cli(root, registry)
-    assert ids(first) == expected[1:21]
-    entry.write_bytes(original)
+    with without_pending_entry(root, expected[0]):
+        first = cli(root, registry)
+        assert ids(first) == expected[1:21]
     second = cli(root, registry, "read", "--cursor", first["next_cursor"])
     assert ids(second) == expected[21:41]
     assert expected[0] in ids(cli(root, registry))
 
 
-def test_receipt_batch_lookahead_cannot_make_a_later_page_block_the_current_page(inbox):
-    root, registry, seed, _ = inbox
+def test_receipt_batch_lookahead_cannot_make_a_later_page_block_the_current_page(pagination_inbox):
+    root, registry, seed, _ = pagination_inbox
     expected = seed(45)
-    entry = next((root / ".local/manager-context/entries").glob(f"*/{expected[25]}.json"))
-    entry.write_text("{damaged")
+    corrupt_pending_entry(root, entry_path(root, expected[25]), "{damaged")
     first = cli(root, registry)
     assert ids(first) == expected[:20] and first["has_more"]
     assert not cli(root, registry, "read", "--cursor", first["next_cursor"], ok=False)["ok"]
@@ -206,10 +267,10 @@ def test_receipt_batch_lookahead_cannot_make_a_later_page_block_the_current_page
 
 
 @pytest.mark.parametrize("damage", ["directory", "identity", "schema"])
-def test_unreadable_or_conflicting_entries_fail_without_read_receipts(inbox, damage):
-    root, registry, seed, _ = inbox
+def test_unreadable_or_conflicting_entries_fail_without_read_receipts(pagination_inbox, damage):
+    root, registry, seed, _ = pagination_inbox
     expected = seed(1)
-    entry = next((root / ".local/manager-context/entries").glob(f"*/{expected[0]}.json"))
+    entry = entry_path(root, expected[0])
     if damage == "directory":
         folder = entry.parent
         entry.unlink()
@@ -218,7 +279,7 @@ def test_unreadable_or_conflicting_entries_fail_without_read_receipts(inbox, dam
     else:
         row = json.loads(entry.read_text())
         row["request_id" if damage == "identity" else "schema_version"] = "invalid"
-        entry.write_text(json.dumps(row))
+        corrupt_pending_entry(root, entry, json.dumps(row))
     assert not cli(root, registry, ok=False)["ok"]
     assert read_ids(root) == set()
 
