@@ -670,7 +670,6 @@ def test_ordinary_oar_dsh_cli_enforces_or_refuses_max_tokens_without_python_sdk(
     thread.start()
 
     enforcing_dsh = _write_fake_oar_dsh_binary(root / "fake-dsh-enforcing")
-    ignoring_dsh = _write_fake_oar_dsh_binary(root / "fake-dsh-ignoring", ignore_extra_patches=True)
 
     config = json.loads(runner.config.read_text())
     binding = config["bindings"][0]
@@ -743,4 +742,435 @@ def test_ordinary_oar_dsh_cli_enforces_or_refuses_max_tokens_without_python_sdk(
             client.shutdown()
         except Exception:
             pass
+        client.close_transport()
+
+
+def test_acp_oar_confirmed_model_settings_and_discovery(tmp_path: Path) -> None:
+    from loopx.capabilities.native_chat.model_settings import observed_model_settings
+
+    fake_kimi = tmp_path / "kimi"
+    fake_kimi.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_kimi.chmod(0o755)
+
+    class FakeOarClient:
+        def __init__(self, response: dict[str, object] | Exception) -> None:
+            self.response = response
+            self.opened_params: list[dict[str, object]] = []
+            self.closed: list[str] = []
+
+        def open_session(self, params: dict[str, object], *, timeout: float | None = None) -> dict[str, object]:
+            del timeout
+            self.opened_params.append(dict(params))
+            if isinstance(self.response, Exception):
+                raise self.response
+            return dict(self.response)
+
+        def close_session(self, session_key: str) -> dict[str, object]:
+            self.closed.append(session_key)
+            return {"closed": True}
+
+    config_options = [
+        {
+            "id": "model",
+            "name": "Model",
+            "type": "select",
+            "category": "model",
+            "currentValue": "kimi-k2.5",
+            "options": [
+                {"value": "kimi-k2", "name": "Kimi K2"},
+                {"value": "kimi-k2.5", "name": "Kimi K2.5"},
+            ],
+        },
+        {
+            "id": "thinking",
+            "name": "Thinking",
+            "type": "select",
+            "category": "thought_level",
+            "currentValue": "high",
+            "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "high", "name": "High"},
+            ],
+        },
+    ]
+
+    # 1. Supported model + reasoning effort confirmed from real OAR session readback.
+    ok_client = FakeOarClient({
+        "session_key": "oar-acp-1",
+        "native_session_id": "native-acp-1",
+        "model": "kimi-k2.5",
+        "effort": "high",
+        "config_options": config_options,
+    })
+    adapter = chat_acp.ACPStdioAdapter.start(
+        command=(str(fake_kimi), "acp"),
+        work_dir=tmp_path,
+        config_values={"model": "kimi-k2.5", "reasoning_effort": "high"},
+        oar_client=ok_client,  # type: ignore[arg-type]
+    )
+    assert adapter.current_model_id == "kimi-k2.5"
+    assert adapter.model_settings == {"agent_reasoning_effort": "high"}
+    assert observed_model_settings(adapter, "high", "kimi-k2.5") == {"agent_reasoning_effort": "high"}
+    discovered_models = adapter.model_options()
+    assert discovered_models is not None
+    assert [opt["value"] for opt in discovered_models["options"]] == ["kimi-k2", "kimi-k2.5"]
+    discovered_reasoning = adapter.reasoning_options()
+    assert discovered_reasoning is not None
+    assert [opt["value"] for opt in discovered_reasoning["options"]] == ["low", "high"]
+    adapter.close_session()
+    assert ok_client.closed == ["oar-acp-1"]
+
+    # 2. Missing readback must never be fabricated from requested config_values.
+    missing_client = FakeOarClient({
+        "session_key": "oar-acp-2",
+        "native_session_id": "native-acp-2",
+        "model": None,
+        "effort": None,
+    })
+    missing_adapter = chat_acp.ACPStdioAdapter.start(
+        command=(str(fake_kimi), "acp"),
+        work_dir=tmp_path,
+        config_values={"model": "kimi-k2.5", "reasoning_effort": "high"},
+        oar_client=missing_client,  # type: ignore[arg-type]
+    )
+    assert missing_adapter.current_model_id is None
+    assert missing_adapter.model_settings == {"agent_reasoning_effort": None}
+    with pytest.raises(CodexChatAgentError) as missing_exc:
+        observed_model_settings(missing_adapter, "high", "kimi-k2.5")
+    assert missing_exc.value.error_code == "unsupported_configuration"
+    missing_adapter.close_session()
+
+    # 3. Mismatched model or effort readback must be rejected by observed_model_settings.
+    mismatch_model_client = FakeOarClient({
+        "session_key": "oar-acp-3",
+        "native_session_id": "native-acp-3",
+        "model": "kimi-k2",
+        "effort": "high",
+    })
+    mismatch_model_adapter = chat_acp.ACPStdioAdapter.start(
+        command=(str(fake_kimi), "acp"),
+        work_dir=tmp_path,
+        config_values={"model": "kimi-k2.5", "reasoning_effort": "high"},
+        oar_client=mismatch_model_client,  # type: ignore[arg-type]
+    )
+    assert mismatch_model_adapter.current_model_id == "kimi-k2"
+    with pytest.raises(CodexChatAgentError) as mismatch_m_exc:
+        observed_model_settings(mismatch_model_adapter, "high", "kimi-k2.5")
+    assert mismatch_m_exc.value.error_code == "unsupported_configuration"
+    mismatch_model_adapter.close_session()
+
+    mismatch_effort_client = FakeOarClient({
+        "session_key": "oar-acp-4",
+        "native_session_id": "native-acp-4",
+        "model": "kimi-k2.5",
+        "effort": "low",
+    })
+    mismatch_effort_adapter = chat_acp.ACPStdioAdapter.start(
+        command=(str(fake_kimi), "acp"),
+        work_dir=tmp_path,
+        config_values={"model": "kimi-k2.5", "reasoning_effort": "high"},
+        oar_client=mismatch_effort_client,  # type: ignore[arg-type]
+    )
+    assert mismatch_effort_adapter.model_settings == {"agent_reasoning_effort": "low"}
+    with pytest.raises(CodexChatAgentError) as mismatch_e_exc:
+        observed_model_settings(mismatch_effort_adapter, "high", "kimi-k2.5")
+    assert mismatch_e_exc.value.error_code == "unsupported_configuration"
+    mismatch_effort_adapter.close_session()
+
+    # 4. OAR ModelConfirmationError maps directly to unsupported_configuration.
+    refused_client = FakeOarClient(
+        OarHostError("oar_model_confirmation_failed", "model was not confirmed")
+    )
+    with pytest.raises(CodexChatAgentError) as refused_exc:
+        chat_acp.ACPStdioAdapter.start(
+            command=(str(fake_kimi), "acp"),
+            work_dir=tmp_path,
+            config_values={"model": "kimi-k2.5", "reasoning_effort": "high"},
+            oar_client=refused_client,  # type: ignore[arg-type]
+        )
+    assert refused_exc.value.error_code == "unsupported_configuration"
+
+
+def test_acp_oar_failed_outcome_never_publishes_partial_text_as_final(tmp_path: Path) -> None:
+    client = _scripted_client(tmp_path)
+    opened = client.open_session(
+        {
+            "runtimeId": "scripted",
+            "cwd": str(tmp_path),
+            "permissionMode": "read_only",
+            "scriptedTurns": [
+                {"chunks": ["Partial ", "answer."]},
+                {"chunks": ["Partial ", "answer."], "failure": "simulated upstream failure"},
+            ],
+        }
+    )
+    adapter = chat_acp.ACPStdioAdapter(
+        process=None,
+        messages=queue.Queue(),
+        session_id=str(opened["native_session_id"]),
+        work_dir=tmp_path,
+        agent_work_dir=tmp_path,
+        agent_capabilities={"loadSession": True, "oar_runtime_id": "scripted"},
+        _oar_client=client,
+        _oar_session_key=str(opened["session_key"]),
+        _oar_runtime_id="scripted",
+    )
+    completed_events: list[tuple[str, dict[str, object]]] = []
+    failed_events: list[tuple[str, dict[str, object]]] = []
+    try:
+        # Completed turn with identical text publishes answer.final exactly once.
+        reply = adapter.start_turn(
+            "Completed turn",
+            lambda kind, payload: completed_events.append((kind, payload)),
+        )
+        assert reply["message"] == "Partial answer."
+        assert sum(1 for kind, _ in completed_events if kind == "answer.final") == 1
+
+        # Failed turn with identical partial text must raise and NEVER publish answer.final.
+        with pytest.raises(CodexChatAgentError):
+            adapter.start_turn(
+                "Failed turn",
+                lambda kind, payload: failed_events.append((kind, payload)),
+            )
+        assert not any(kind == "answer.final" for kind, _ in failed_events)
+    finally:
+        adapter.close_session()
+        client.shutdown()
+        client.close_transport()
+
+    # Verify structured rate_limited (recoverable) vs runtime_exited (unhealthy) classification.
+    class StructuredOutcomeClient:
+        def __init__(self, outcome: dict[str, object], loopx_failure: dict[str, object]) -> None:
+            self._outcome = outcome
+            self._loopx_failure = loopx_failure
+
+        def prompt_stream(self, params, *, on_event=None, timeout=None):
+            del params, timeout
+            if on_event is not None:
+                on_event({"kind": "text_delta", "text": "Partial answer."})
+            return {
+                "kind": "ended",
+                "text": "Partial answer.",
+                "outcome": self._outcome,
+                "loopx_failure": self._loopx_failure,
+            }
+
+    rl_adapter = chat_acp.ACPStdioAdapter(
+        process=None,
+        messages=queue.Queue(),
+        session_id="acp-rl",
+        work_dir=tmp_path,
+        agent_work_dir=tmp_path,
+        agent_capabilities={"loadSession": True, "oar_runtime_id": "kimi"},
+        _oar_client=StructuredOutcomeClient(  # type: ignore[arg-type]
+            {"kind": "failed", "failure": "rate_limited", "reason": "429 too many requests"},
+            {"failure_class": "rate_limited", "failure_kind": "rate_limited", "retryable": True, "session_invalidated": False},
+        ),
+        _oar_session_key="sess-rl",
+        _oar_runtime_id="kimi",
+    )
+    rl_events: list[str] = []
+    with pytest.raises(CodexChatAgentError) as rl_exc:
+        rl_adapter.start_turn("retryable", lambda kind, _p: rl_events.append(kind))
+    assert rl_exc.value.error_code == "rate_limited"
+    assert rl_adapter.healthcheck() is True
+    assert "answer.final" not in rl_events
+
+    exit_adapter = chat_acp.ACPStdioAdapter(
+        process=None,
+        messages=queue.Queue(),
+        session_id="acp-exit",
+        work_dir=tmp_path,
+        agent_work_dir=tmp_path,
+        agent_capabilities={"loadSession": True, "oar_runtime_id": "kimi"},
+        _oar_client=StructuredOutcomeClient(  # type: ignore[arg-type]
+            {"kind": "failed", "failure": "runtime_exited", "reason": "process died"},
+            {"failure_class": "runtime_exited", "failure_kind": "transport_lost", "retryable": False, "session_invalidated": False},
+        ),
+        _oar_session_key="sess-exit",
+        _oar_runtime_id="kimi",
+    )
+    exit_events: list[str] = []
+    with pytest.raises(CodexChatAgentError) as exit_exc:
+        exit_adapter.start_turn("crash", lambda kind, _p: exit_events.append(kind))
+    assert exit_exc.value.error_code == "transport_disconnected"
+    assert exit_adapter.healthcheck() is False
+    assert "answer.final" not in exit_events
+
+
+def test_dsh_chat_oar_tracks_active_slot_and_suppresses_interrupted_partial_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chat_dsh, "SEGMENT_HANDOFF_GRACE_SEC", 0.05)
+    started = threading.Event()
+    release = threading.Event()
+    aborted_keys: list[str] = []
+    stream_calls: list[dict[str, object]] = []
+
+    class BlockingOarClient:
+        def open_session(self, params: dict[str, object]) -> dict[str, object]:
+            del params
+            return {"session_key": "dsh-oar-slot-1", "native_session_id": "dsh-native-slot-1"}
+
+        def prompt_stream(self, params: dict[str, object], *, on_event=None, timeout=None) -> dict[str, object]:
+            del timeout
+            stream_calls.append(dict(params))
+            started.set()
+            release.wait(5.0)
+            if on_event is not None:
+                on_event({"kind": "text_delta", "text": "abandoned partial text"})
+            return {
+                "kind": "ended",
+                "text": "abandoned partial text",
+                "outcome": {"kind": "completed"},
+            }
+
+        def abort(self, session_key: str) -> dict[str, object]:
+            aborted_keys.append(session_key)
+            release.set()
+            return {"outcome": {"kind": "accepted"}}
+
+        def close_session(self, session_key: str) -> dict[str, object]:
+            del session_key
+            return {"closed": True}
+
+    adapter = chat_dsh.DshChatAdapter(
+        work_dir=tmp_path,
+        session_id="dsh-slot-test",
+        objective="Steward DSH slot test",
+        provider="deepseek-official",
+        model="deepseek-reasoner",
+        reasoning_effort="high",
+        oar_client=BlockingOarClient(),  # type: ignore[arg-type]
+    )
+    events: list[tuple[str, dict[str, object]]] = []
+    finished: list[dict[str, object]] = []
+    worker = threading.Thread(
+        target=lambda: finished.append(
+            adapter.start_turn("first question", lambda kind, payload: events.append((kind, payload)))
+        )
+    )
+    worker.start()
+    try:
+        assert started.wait(5.0)
+        # 1. Overlapping start while OAR turn is in flight must be rejected.
+        with pytest.raises(CodexChatAgentError) as overlap_exc:
+            adapter.start_turn("second question", lambda *_args: None)
+        assert overlap_exc.value.error_code == chat_dsh.MANAGED_HOST_CHAT_SEGMENT_IN_FLIGHT
+        assert len(stream_calls) == 1
+
+        # 2. Interrupt marks the active OAR slot interrupted and suppresses history/answer.final.
+        adapter.interrupt_turn()
+    finally:
+        release.set()
+        worker.join(5.0)
+
+    assert not worker.is_alive()
+    assert aborted_keys == ["dsh-oar-slot-1"]
+    assert finished and finished[0]["message"] == "abandoned partial text"
+    assert not any(kind in {"answer.delta", "answer.final"} for kind, _ in events)
+    assert adapter.history == []
+
+
+def test_oar_operation_host_enforces_goal_admission_and_aborts_when_goal_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from examples import operation_action_fixtures as fixtures
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
+    from loopx.control_plane.turn_driver import oar_operation_host
+    from tests.control_plane.test_operation_requests import _managed_operation_turn_request
+
+    monkeypatch.setattr(oar_operation_host, "_RUNNING_GOAL_CHECK_SECONDS", 0.05)
+    service, store = fixtures.service(tmp_path)
+    runtime_root = store.root.parent.parent
+    client = _scripted_client(tmp_path)
+
+    class SpyAdmission:
+        def __init__(self, *, reject_after_checks: int | None = None, reject_final: bool = False) -> None:
+            self.launch_ops: list[str] = []
+            self.running_checks = 0
+            self.reject_after_checks = reject_after_checks
+            self.reject_final = reject_final
+            self.enabled = False
+            self.registry_path = service.registry_path
+
+        @contextmanager
+        def launch_lifetime(self, *, operation: str):
+            self.launch_ops.append(operation)
+            yield
+
+        def select_state(self, *, read_state, goal_ref_of=None, initialize_state=None):
+            del goal_ref_of, initialize_state
+            return read_state()
+
+        @contextmanager
+        def current_lifetime(self, *, operation: str):
+            del operation
+            yield
+
+        def accept_result(self, commit_result):
+            return commit_result()
+
+        def require_running(self, *, operation: str) -> None:
+            del operation
+            self.running_checks += 1
+            if self.reject_after_checks is not None and self.running_checks >= self.reject_after_checks:
+                raise FirstPartyHostRuntimeRejected("goal_paused")
+            if self.reject_final:
+                raise FirstPartyHostRuntimeRejected("goal_stopped")
+
+    try:
+        # 1. Mid-turn Goal pause aborts the in-flight OAR prompt promptly and rejects returning a result.
+        mid_turn_admission = SpyAdmission(reject_after_checks=2)
+        started_at = time.monotonic()
+        with pytest.raises(FirstPartyHostRuntimeRejected, match="goal_paused"):
+            oar_operation_host.run_oar_operation_host(
+                _managed_operation_turn_request(),
+                host="codex-cli",
+                runtime_id="scripted",
+                runtime_root=runtime_root,
+                registry_path=service.registry_path,
+                project=tmp_path,
+                provider="codex",
+                model="gpt-5.4",
+                reasoning_effort="high",
+                timeout_seconds=15.0,
+                goal_admission=mid_turn_admission,  # type: ignore[arg-type]
+                oar_client=client,
+                scripted_turns=[{"delayMs": 5_000, "text": json.dumps({"result_kind": "wait", "summary": "too late"})}],
+            )
+        elapsed = time.monotonic() - started_at
+        assert elapsed < 3.5, f"expected prompt abort well before 5s delay, took {elapsed:.2f}s"
+        assert mid_turn_admission.launch_ops == [
+            "codex-cli_operation_process_launch",
+            "codex-cli_operation_turn_start",
+        ]
+        assert mid_turn_admission.running_checks >= 2
+
+        # 2. Final require_running check rejects returning a result even if prompt completed quickly.
+        final_admission = SpyAdmission(reject_final=True)
+        req2 = _managed_operation_turn_request()
+        req2["session"]["action"] = "start_new"
+        req2["session"]["context_policy"] = {"mode": "fresh"}
+        req2["turn_key"] = "sha256:" + "c" * 64
+        with pytest.raises(FirstPartyHostRuntimeRejected, match="goal_stopped"):
+            oar_operation_host.run_oar_operation_host(
+                req2,
+                host="codex-cli",
+                runtime_id="scripted",
+                runtime_root=runtime_root,
+                registry_path=service.registry_path,
+                project=tmp_path,
+                provider="codex",
+                model="gpt-5.4",
+                reasoning_effort="high",
+                timeout_seconds=15.0,
+                goal_admission=final_admission,  # type: ignore[arg-type]
+                oar_client=client,
+                scripted_turns=[{"text": json.dumps({"result_kind": "wait", "summary": "stale result"})}],
+            )
+        assert final_admission.running_checks >= 1
+    finally:
+        client.shutdown()
         client.close_transport()

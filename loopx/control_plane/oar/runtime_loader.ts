@@ -99,6 +99,29 @@ export const OAR_RUNTIME_BIN_ENV: Readonly<Partial<Record<OarBuiltinRuntimeId, s
 };
 
 const runtimeCache = new Map<OarBuiltinRuntimeId, Promise<Runtime>>();
+const installationQueues = new Map<string, Promise<void>>();
+
+async function serializeRuntimeInstallation<T>(
+  lockKey: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = installationQueues.get(lockKey) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => gate);
+  installationQueues.set(lockKey, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (installationQueues.get(lockKey) === tail) {
+      installationQueues.delete(lockKey);
+    }
+  }
+}
 
 export function resolveOarRuntimeId(raw: string): OarBuiltinRuntimeId | null {
   const normalized = raw.trim().toLowerCase();
@@ -227,30 +250,35 @@ export function loadedOarRuntimeIds(): readonly OarBuiltinRuntimeId[] {
 /**
  * Resolve an OAR runtime installation, optionally honoring a caller-specified
  * explicit executable path via that runtime's `OAR_*_BIN` environment hook.
+ *
+ * All installation probes for a given runtime (both override and default
+ * lookups) are serialized per runtime env key so concurrent callers never
+ * observe or corrupt each other's temporary `process.env[OAR_*_BIN]` state.
  */
 export async function resolveRuntimeInstallation(
   runtime: Runtime,
   executablePath?: string,
 ): Promise<Awaited<ReturnType<NonNullable<Runtime["installation"]>>>> {
-  if (!runtime.installation) {
+  const probe = runtime.installation;
+  if (!probe) {
     return { kind: "available", via: "bundled" } as AvailableInstallation;
   }
   const trimmed = executablePath?.trim();
-  if (!trimmed) {
-    return runtime.installation();
-  }
   const envVar = OAR_RUNTIME_BIN_ENV[runtime.id as OarBuiltinRuntimeId];
-  if (!envVar) {
-    return runtime.installation();
-  }
-  const previous = process.env[envVar];
-  process.env[envVar] = trimmed;
-  try {
-    return await runtime.installation();
-  } finally {
-    if (previous === undefined) delete process.env[envVar];
-    else process.env[envVar] = previous;
-  }
+  const lockKey = envVar ?? runtime.id;
+  return serializeRuntimeInstallation(lockKey, async () => {
+    if (!trimmed || !envVar) {
+      return await probe();
+    }
+    const previous = process.env[envVar];
+    process.env[envVar] = trimmed;
+    try {
+      return await probe();
+    } finally {
+      if (previous === undefined) delete process.env[envVar];
+      else process.env[envVar] = previous;
+    }
+  });
 }
 
 export interface LoopxOarRuntimeCapabilityProjection {

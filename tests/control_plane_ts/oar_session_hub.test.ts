@@ -22,6 +22,7 @@ import {
   loadOarRuntime,
   resolveOarRuntimeFromCommand,
   resolveOarRuntimeId,
+  resolveRuntimeInstallation,
 } from "../../loopx/control_plane/oar/runtime_loader.ts";
 import {
   OarSessionHub,
@@ -537,4 +538,141 @@ test("OAR RPC decoders translate snake_case payloads and validate answer_questio
     () => decodeAnswerQuestionParams({ session_key: "sess-snake", request_id: "q-3", answer: { kind: "bad" } }),
     /answer\.kind/,
   );
+});
+
+test("resolveRuntimeInstallation serializes concurrent executable overrides and default probes", async () => {
+  const previous = process.env.OAR_CODEX_BIN;
+  process.env.OAR_CODEX_BIN = "/orig/codex";
+  let activeProbes = 0;
+  let maxConcurrent = 0;
+  const observedEnv: (string | undefined)[] = [];
+
+  const mockRuntime = {
+    id: "codex",
+    execution: "process",
+    installation: async () => {
+      activeProbes += 1;
+      maxConcurrent = Math.max(maxConcurrent, activeProbes);
+      const beforeSleep = process.env.OAR_CODEX_BIN;
+      await sleep(30);
+      const afterSleep = process.env.OAR_CODEX_BIN;
+      assert.equal(beforeSleep, afterSleep, "env var changed mid-probe");
+      observedEnv.push(afterSleep);
+      activeProbes -= 1;
+      return {
+        kind: "available" as const,
+        via: "executable" as const,
+        command: afterSleep ?? "/default/codex",
+        version: "0.120.0",
+      };
+    },
+  } as unknown as Parameters<typeof resolveRuntimeInstallation>[0];
+
+  try {
+    const [resA, resDefault, resB] = await Promise.all([
+      resolveRuntimeInstallation(mockRuntime, "/override/codex-a"),
+      resolveRuntimeInstallation(mockRuntime),
+      resolveRuntimeInstallation(mockRuntime, "/override/codex-b"),
+    ]);
+
+    assert.equal(maxConcurrent, 1, "probes for the same runtime must be serialized");
+    assert.equal(resA.kind === "available" && resA.via === "executable" ? resA.command : null, "/override/codex-a");
+    assert.equal(resDefault.kind === "available" && resDefault.via === "executable" ? resDefault.command : null, "/orig/codex");
+    assert.equal(resB.kind === "available" && resB.via === "executable" ? resB.command : null, "/override/codex-b");
+    assert.deepEqual(observedEnv, ["/override/codex-a", "/orig/codex", "/override/codex-b"]);
+    assert.equal(process.env.OAR_CODEX_BIN, "/orig/codex");
+  } finally {
+    if (previous === undefined) delete process.env.OAR_CODEX_BIN;
+    else process.env.OAR_CODEX_BIN = previous;
+  }
+});
+
+test("OarSessionHub.openSession surfaces real ACP config_options and confirmed model/effort", async () => {
+  const fakeConfigOptions = [
+    {
+      id: "model",
+      name: "Model",
+      type: "select",
+      category: "model",
+      currentValue: "kimi-k2.5",
+      options: [
+        { value: "kimi-k2", name: "Kimi K2" },
+        { value: "kimi-k2.5", name: "Kimi K2.5" },
+      ],
+    },
+    {
+      id: "thinking",
+      name: "Thinking",
+      type: "select",
+      category: "thought_level",
+      currentValue: "high",
+      options: [
+        { value: "low", name: "Low" },
+        { value: "high", name: "High" },
+      ],
+    },
+  ];
+  const fakeRecords = [
+    {
+      seq: 0,
+      kind: "frame",
+      body: {
+        type: "initialize",
+        native: { agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } },
+      },
+    },
+    {
+      seq: 1,
+      kind: "frame",
+      body: {
+        type: "session/new",
+        native: { sessionId: "acp-native-1", configOptions: fakeConfigOptions },
+      },
+    },
+  ];
+  const fakeSession = {
+    id: "acp-native-1",
+    placement: { kind: "isolated" },
+    capabilities: { queue: { durable: false }, attribution: "opaque" },
+    model: () => ({ seq: 1, value: "kimi-k2.5" }),
+    effort: () => ({ seq: 1, value: "high" }),
+    serviceTier: () => ({ seq: 1, value: null }),
+    status: () => ({ seq: 1, value: { kind: "idle" } }),
+    usage: () => ({ seq: 1, value: { total: null } }),
+    contextUsage: () => ({ seq: 1, value: null }),
+    graph: () => ({ root: "acp-native-1", nodes: [] }),
+    records: () => fakeRecords,
+    rawEvents: () => () => {},
+    dispose: async () => {},
+  };
+  const fakeRuntime = {
+    id: "kimi",
+    execution: "process",
+    installation: async () => ({
+      kind: "available",
+      via: "executable",
+      command: "/fake/kimi",
+      version: "2.6.0",
+    }),
+    session: async () => fakeSession,
+  };
+  const hub = new OarSessionHub({
+    runtimeResolver: async () => fakeRuntime as never,
+  });
+  try {
+    const opened = await hub.openSession({
+      sessionKey: "acp-config-test",
+      runtimeId: "kimi",
+      cwd: "/tmp",
+      permissionMode: "read_only",
+      model: "kimi-k2.5",
+      effort: "high",
+    });
+    assert.equal(opened.model, "kimi-k2.5");
+    assert.equal(opened.effort, "high");
+    assert.deepEqual(opened.config_options, fakeConfigOptions);
+    assert.deepEqual(opened.agent_capabilities, { loadSession: true, sessionCapabilities: { resume: {} } });
+  } finally {
+    await hub.disposeAll();
+  }
 });

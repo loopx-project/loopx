@@ -35,7 +35,7 @@ from ..control_plane.operator_provider import (
 DshHostRunner = Callable[[Mapping[str, Any]], dict[str, Any]]
 
 
-def _dsh_session_profile(arguments: Mapping[str, Any]) -> str | None:
+def dsh_session_profile_digest(arguments: Mapping[str, Any]) -> str | None:
     cordis = arguments.get("cordis")
     patch = Path(cordis).expanduser().resolve() if cordis is not None else None
     profile = {
@@ -50,6 +50,9 @@ def _dsh_session_profile(arguments: Mapping[str, Any]) -> str | None:
         "cordis_digest": hashlib.sha256(patch.read_bytes()).hexdigest() if patch is not None else None,
     }
     return hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
+
+
+_dsh_session_profile = dsh_session_profile_digest
 
 
 def _prepare_dsh_session(
@@ -82,7 +85,7 @@ def _prepare_dsh_session(
     ):
         return None
 
-    profile_digest = _dsh_session_profile(arguments)
+    profile_digest = dsh_session_profile_digest(arguments)
     if action == "start_new" and profile_digest is None:
         return None
     lineage = _lineage(

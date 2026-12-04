@@ -645,6 +645,34 @@ function failureAdviceSummary(outcome: TurnOutcome): unknown {
   return null;
 }
 
+function extractAcpHandshakeMetadata(records: readonly RawEvent[]): {
+  readonly configOptions: readonly unknown[] | null;
+  readonly models: Readonly<Record<string, unknown>> | null;
+  readonly agentCapabilities: Readonly<Record<string, unknown>> | null;
+} {
+  let configOptions: readonly unknown[] | null = null;
+  let models: Readonly<Record<string, unknown>> | null = null;
+  let agentCapabilities: Readonly<Record<string, unknown>> | null = null;
+  for (const record of records) {
+    const body = (record as unknown as { readonly body?: unknown }).body;
+    if (!isPlainRecord(body)) continue;
+    const native = body.native;
+    if (!isPlainRecord(native)) continue;
+    if (body.type === "initialize" && isPlainRecord(native.agentCapabilities)) {
+      agentCapabilities = native.agentCapabilities;
+    }
+    if (Array.isArray(native.configOptions)) {
+      configOptions = native.configOptions;
+    } else if (isPlainRecord(native.update) && Array.isArray(native.update.configOptions)) {
+      configOptions = native.update.configOptions;
+    }
+    if (isPlainRecord(native.models)) {
+      models = native.models;
+    }
+  }
+  return { configOptions, models, agentCapabilities };
+}
+
 function serializePromptRun(run: PromptRun, session: Session): Record<string, unknown> {
   const usage = session.usage();
   const status = session.status();
@@ -1088,6 +1116,10 @@ export class OarSessionHub {
       (entry as { unsubscribe: () => void }).unsubscribe = unsub;
       this.sessions.set(sessionKey, entry);
 
+      const snapshotRecords =
+        typeof session.records === "function" ? session.records() : entry.records;
+      const acpMeta = extractAcpHandshakeMetadata(snapshotRecords);
+
       return {
         schema_version: "loopx_oar_session_opened_v0",
         session_key: sessionKey,
@@ -1097,6 +1129,14 @@ export class OarSessionHub {
         capabilities: session.capabilities,
         mcp_attached: mcpAttached,
         security_boundary: built.securityBoundary,
+        model: session.model().value,
+        effort: session.effort().value,
+        service_tier: session.serviceTier().value,
+        ...(acpMeta.configOptions !== null ? { config_options: acpMeta.configOptions } : {}),
+        ...(acpMeta.models !== null ? { models: acpMeta.models } : {}),
+        ...(acpMeta.agentCapabilities !== null
+          ? { agent_capabilities: acpMeta.agentCapabilities }
+          : {}),
       };
     } catch (error) {
       dshBudgetOverlay?.cleanup();

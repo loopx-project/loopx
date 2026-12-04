@@ -1909,13 +1909,14 @@ def _write_live_fixture(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch, provider):
+    from types import SimpleNamespace
+
     from loopx.cli_commands import turn_dsh_host
     from loopx.control_plane.turn_driver.codex_sessions import (
         _session_path,
         _store_codex_cli_session,
         load_codex_cli_session,
     )
-    from loopx.control_plane.runtime.document_io import atomic_write_private_json
     from loopx.hosts.dsh import session_profile
 
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
@@ -1964,7 +1965,7 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch,
     assert restored is not None and restored.session_id == "native-assigned-session"
     assert restored.confirm_resume is not None
     restored.confirm_resume()
-    ordinary_path = _session_path(runtime, lineage, ordinary_dsh=True)
+    ordinary_path = _session_path(runtime, lineage, session_file=turn_dsh_host.DSH_SDK_SESSION_FILE)
     ordinary_path.unlink()
     with pytest.raises(turn_dsh_host.BuiltInHostError, match="dsh_session_binding_changed"):
         restored.confirm_resume()
@@ -3436,13 +3437,14 @@ def test_builtin_dsh_session_selection_after_failed_start(tmp_path, monkeypatch,
     session_options = []
 
     def start(**arguments):
-        session_options.append((arguments["session_id"], arguments.get("resume_existing", False)))
+        native_id = arguments["session_id"] or f"oar-dsh-native-{len(session_options) + 1}"
+        session_options.append((arguments["session_id"], native_id, arguments.get("resume_existing", False)))
         if len(session_options) == 1:
             raise BuiltInHostError("fixture_capacity", failure_kind="provider_capacity")
         if confirm := arguments.get("confirm_resume"):
             confirm()
         if store := arguments.get("store_created_session"):
-            store(arguments["session_id"])
+            store(native_id)
         return json.dumps({"result_kind": "iteration_failed", "classification": "fixture_stop",
                            "summary": "Fixture completed its observation.", "next_action": "Await next Turn."})
 
@@ -3464,12 +3466,12 @@ def test_builtin_dsh_session_selection_after_failed_start(tmp_path, monkeypatch,
         assert code == 0 and result["status"] == "stopped", result
         assert not result["effects"]["quota_spent"]
     if profile is None:
-        assert session_options == [(None, False)] * 3
+        assert [(req_id, resume) for req_id, _native, resume in session_options] == [(None, False)] * 3
     else:
         first, retry, successor = session_options
-        assert first[0] and retry[0] and first[0] != retry[0]
-        assert not first[1] and not retry[1]
-        assert successor == (retry[0], True)
+        assert first[1] != retry[1]
+        assert not first[2] and not retry[2]
+        assert (successor[0], successor[2]) == (retry[1], True)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native pages use a verified private POSIX capture")

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 import errno
 import hashlib
@@ -455,6 +456,7 @@ class OarSessionClient:
         *,
         timeout: float | None,
         control_channel: bool,
+        launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> dict[str, object]:
         req_timeout = self._timeout if timeout is None else timeout
         keep_alive = method != "oar.shutdown"
@@ -493,7 +495,8 @@ class OarSessionClient:
             }
             wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
             try:
-                sock.sendall(wire)
+                with launch_guard() if launch_guard is not None else nullcontext():
+                    sock.sendall(wire)
                 line = self._read_line_from(sock, buf)
             except Exception:
                 _close_quietly(sock)
@@ -539,8 +542,15 @@ class OarSessionClient:
         params: dict[str, object] | None = None,
         *,
         timeout: float | None = None,
+        launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> dict[str, object]:
-        return self._exchange(method, params, timeout=timeout, control_channel=False)
+        return self._exchange(
+            method,
+            params,
+            timeout=timeout,
+            control_channel=False,
+            launch_guard=launch_guard,
+        )
 
     def _call_control(
         self,
@@ -558,6 +568,7 @@ class OarSessionClient:
         *,
         on_event: StreamEventCallback | None = None,
         timeout: float | None = None,
+        launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> dict[str, object]:
         """Run ``oar.prompt_stream`` on a dedicated connection so concurrent ``abort``
         calls on the shared Keep-Alive transport never block behind an active turn.
@@ -574,7 +585,8 @@ class OarSessionClient:
         }
         wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
         try:
-            sock.sendall(wire)
+            with launch_guard() if launch_guard is not None else nullcontext():
+                sock.sendall(wire)
             while True:
                 nl = buf.find(b"\n")
                 while nl < 0:
@@ -660,8 +672,14 @@ class OarSessionClient:
     def open_session(self, params: dict[str, object], *, timeout: float | None = 65.0) -> dict[str, object]:
         return self.call("oar.open_session", params, timeout=timeout)
 
-    def prompt(self, params: dict[str, object], *, timeout: float | None = None) -> dict[str, object]:
-        return self.call("oar.prompt", params, timeout=timeout)
+    def prompt(
+        self,
+        params: dict[str, object],
+        *,
+        timeout: float | None = None,
+        launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
+    ) -> dict[str, object]:
+        return self.call("oar.prompt", params, timeout=timeout, launch_guard=launch_guard)
 
     def deliver(
         self,
