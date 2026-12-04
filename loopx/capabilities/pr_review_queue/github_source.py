@@ -414,7 +414,7 @@ def _attach_review_provenance(row: dict[str, Any], details: dict[str, Any], *,
     try:
         reviews = fetch_complete_pr_reviews(repository=repository, number=number,
                                             cwd=cwd, run_gh_json=run_gh_json)
-        normalized = []
+        normalized: list[dict[str, Any]] = []
         for review in reviews:
             user = review.get("user") or {}
             if (not isinstance(user, dict) or not isinstance(user.get("login"), str)
@@ -428,11 +428,13 @@ def _attach_review_provenance(row: dict[str, Any], details: dict[str, Any], *,
                 "submittedAt": review.get("submitted_at"), "commit": {"oid": review.get("commit_id")},
                 "body": review.get("body")})
         head_oid = row.get("headRefOid")
-        commits = details["commits"]
+        commits = details.get("commits")
+        if not isinstance(commits, list):
+            commits = []
         listed_oids = {
             commit["oid"] for commit in commits
             if isinstance(commit, dict) and isinstance(commit.get("oid"), str)
-        } if isinstance(commits, list) else set()
+        }
         # gh can truncate the commit inventory before the PR head. A reassociated
         # independent review still needs the exact head's committed timestamp.
         if listed_oids and head_oid not in listed_oids and any(
