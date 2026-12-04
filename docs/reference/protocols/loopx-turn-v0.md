@@ -758,12 +758,16 @@ or spend is not a commit receipt. Inconsistent/foreign identity or phase lineage
 supplies only unknown effect facts. A scheduler phase does not imply host acknowledgement.
 
 `host_attempt_usage` reports the numbered Host attempts with observed token
-counts. The Codex CLI path requires an explicit model and one complete Turn with
-valid counters. Input includes cached input. A fresh session uses its completion
-event and the configured model label.
+counts. The Codex CLI path requires one complete Turn with valid counters. Input
+includes cached input. With an explicit model, a fresh session uses its completion
+event and the configured model label. With the native default, the indexed exec
+session must match the workspace and actual input. Its single completed Turn must
+identify the model and its unique native requests must account for the full
+completion count.
 For a resumed CLI session, LoopX resolves the indexed rollout from its selected
 native home and checks the newly appended records for exactly one completed
-native Turn and the original prompt. Its unique native requests must reconcile
+native Turn, the original prompt and one consistent model. A configured model
+must match the rollout. Its unique native requests must reconcile
 with the recorded Turn counters and the completion event's cumulative thread
 total. Attempts lacking this evidence remain `unobserved_attempts`. The journal
 stores compact counts with the existing attempt identity. A saved attempt can
@@ -771,13 +775,25 @@ precede launch. Older journals may omit this section. The inspection records
 neither USD nor an extra Goal ledger entry. Replaying a saved result leaves the
 original observations intact.
 
+For an admitted Codex app-server Turn, the same receipt uses the original
+session's pinned store and the `turn/start` acknowledgement. The bound Turn's
+new requests must reconcile with its thread-total notification. The receipt
+records the Turn's request counts and remains available when independent
+validation rejects its result.
+
 `host_attempt_usage` 按实际记录的 Host 尝试编号回读 token 用量。原生 Codex CLI
-在显式配置模型且返回一轮完整、计数有效的结束事件时可归因。
-输入 token 包含缓存命中部分。恢复会话时，从已绑定的原生索引定位文件，核对本次追加
-记录中唯一完成的宿主回合与实际输入，并以逐请求用量复核该回合计数和结束事件里的会话
+需要一轮完整执行和有效计数。输入 token 包含缓存命中部分。新会话显式指定模型时，沿用
+配置的模型和结束事件的计数。由 Codex 选择默认模型时，原生索引中的 exec 会话须与工作
+目录及实际输入一致，唯一完成的回合须记录模型，且逐请求用量须与结束事件计数吻合。
+恢复会话时，从已绑定的原生索引定位文件，核对本次追加记录中唯一完成的宿主回合、
+实际输入和一致的模型。显式配置的模型须与记录一致。以逐请求用量复核回合计数和结束事件里的会话
 累计值。来源无法核验时计入 `unobserved_attempts`。日志沿用原有尝试标识来记录计数。预留尝试可能还未启动，
 旧日志可能没有此字段。检查回执只读，不估算美元费用、不追加 Goal 用量账本，
 回放保留原有观测。
+
+Codex app-server 的已准入回合沿用同一回执。以原会话绑定的存储和 `turn/start`
+返回的回合 ID 为准，核对逐请求记录与该回合的会话累计通知。回执保存本轮请求用量，
+独立验收拒绝结果时仍可回读。
 
 The inspector and journal writer share the original TS prepared-intent contract:
 one supported step, object shape, `prepared` status, exact settlement effect ref,

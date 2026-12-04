@@ -63,7 +63,7 @@ def test_pump_tolerates_report_validator_python_upgrade_and_still_rejects_target
     monkeypatch.setattr(report_host, "datetime", CalendarClock)
     monkeypatch.setattr(cadence_runtime, "datetime", CalendarClock)
 
-    def fail_mid_turn(adapter, _prompt, event_sink):
+    def fail_mid_turn(adapter, _prompt, event_sink, **_usage):
         event_sink("turn.started", {"upstream_turn_id": "mid-turn-failure-1"})
         raise CodexChatAgentError("Synthetic mid-turn upstream failure.")
 
@@ -121,7 +121,7 @@ def test_owner_cancel_retires_mid_turn_failed_report_without_editorial_response_
     monkeypatch.setattr(report_host, "datetime", CalendarClock)
     monkeypatch.setattr(cadence_runtime, "datetime", CalendarClock)
 
-    def mid_turn_failure(adapter, _prompt, event_sink):
+    def mid_turn_failure(adapter, _prompt, event_sink, **_usage):
         event_sink("turn.started", {"upstream_turn_id": "mid-turn-limit-hit"})
         raise CodexChatAgentError("You've hit your usage limit mid-turn.")
 

@@ -6,7 +6,9 @@ import sqlite3
 
 import pytest
 
-from loopx.control_plane.turn_driver.codex_resume_usage import CodexResumeUsageCapture
+from loopx.control_plane.turn_driver.codex_resume_usage import (
+    CodexResumeUsageCapture, codex_app_thread_usage, read_fresh_codex_usage,
+)
 
 
 SESSION = "fixture-thread"
@@ -78,7 +80,7 @@ def test_only_the_bound_appended_attempt_supplies_resumed_usage(tmp_path, indexe
     capture = CodexResumeUsageCapture.before_launch(tmp_path, SESSION)
     assert capture is not None
     rows = _attempt()
-    terminal = {"input_tokens": 1650, "cache_tokens": 540, "output_tokens": 112, "model": "fixture-model"}
+    terminal = {"input_tokens": 1650, "cache_tokens": 540, "output_tokens": 112}
     expected_prompt = PROMPT
     if changed == "other_prompt":
         expected_prompt = "A different admitted work packet."
@@ -106,9 +108,60 @@ def test_only_the_bound_appended_attempt_supplies_resumed_usage(tmp_path, indexe
     records = _encoded(rows)
     with indexed_rollout.open("ab") as stream:
         stream.write(records[:-1] if changed == "partial_record" else records)
-    observed = capture.read_attempt(expected_prompt, terminal)
+    observed = capture.read_attempt(expected_prompt, terminal, model="fixture-model")
     assert observed == ({"input_tokens": 450, "cache_tokens": 240, "output_tokens": 32, "model": "fixture-model"}
                         if changed is None else None)
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_default_model_on_resume_requires_one_consistent_turn_context(tmp_path, indexed_rollout, ambiguous):
+    capture = CodexResumeUsageCapture.before_launch(tmp_path, SESSION)
+    assert capture is not None
+    rows = _attempt()
+    if ambiguous:
+        rows.insert(2, _row("turn_context", {"turn_id": TURN, "model": "unrelated-model"}))
+    with indexed_rollout.open("ab") as stream:
+        stream.write(_encoded(rows))
+    usage = capture.read_attempt(PROMPT, {"input_tokens": 1650, "cache_tokens": 540, "output_tokens": 112})
+    expected = {"input_tokens": 450, "cache_tokens": 240, "output_tokens": 32, "model": "fixture-model"}
+    assert usage == (None if ambiguous else expected)
+
+
+def test_app_thread_total_only_qualifies_the_acknowledged_turn(tmp_path, indexed_rollout):
+    capture = CodexResumeUsageCapture.before_launch(tmp_path, SESSION, home=tmp_path)
+    assert capture is not None
+    with indexed_rollout.open("ab") as stream:
+        stream.write(_encoded(_attempt()))
+    terminal = codex_app_thread_usage({"tokenUsage": {
+        "last": {"inputTokens": 90, "cachedInputTokens": 48, "outputTokens": 6},
+        "total": {"inputTokens": 1650, "cachedInputTokens": 540, "outputTokens": 112},
+    }})
+    assert terminal is not None
+    assert capture.read_attempt(PROMPT, terminal, expected_turn_id="another-acknowledged-turn") is None
+    assert capture.read_attempt(PROMPT, terminal, expected_turn_id=TURN) == {
+        "input_tokens": 450, "cache_tokens": 240, "output_tokens": 32, "model": "fixture-model",
+    }
+
+
+@pytest.mark.parametrize("changed", [None, "foreign_workspace", "foreign_source", "other_prompt", "old_thread_total"])
+def test_default_model_on_fresh_turn_requires_the_exact_indexed_exec(tmp_path, indexed_rollout, changed):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cwd = tmp_path if changed == "foreign_workspace" else workspace
+    source = "app_server" if changed == "foreign_source" else "exec"
+    rows = _attempt()
+    if changed != "old_thread_total":
+        for row in rows:
+            if row["type"] == "token_usage_record":
+                request = row["payload"]
+                request["thread_token_usage"] = request["turn_token_usage"]
+    indexed_rollout.write_bytes(_encoded([_row("session_meta", {"id": SESSION, "cwd": str(cwd), "source": source}), *rows]))
+    prompt = "An unrelated prompt" if changed == "other_prompt" else PROMPT
+    terminal = ({"input_tokens": 1650, "cache_tokens": 540, "output_tokens": 112} if changed == "old_thread_total"
+                else {"input_tokens": 450, "cache_tokens": 240, "output_tokens": 32})
+    usage = read_fresh_codex_usage(workspace, SESSION, prompt, terminal)
+    expected = {"input_tokens": 450, "cache_tokens": 240, "output_tokens": 32, "model": "fixture-model"}
+    assert usage == (expected if changed is None else None)
 
 
 def test_wrong_header_and_archived_source_cannot_supply_an_opening(tmp_path, indexed_rollout):

@@ -1,4 +1,4 @@
-"""Read-only usage evidence for one native Codex exec resume."""
+"""Read-only usage evidence bound to a native Codex exec Turn."""
 
 from __future__ import annotations
 
@@ -37,6 +37,17 @@ def codex_usage_counts(value: object) -> dict[str, int] | None:
     return counts if counts.get("cache_tokens", 0) <= counts["input_tokens"] else None
 
 
+def codex_app_thread_usage(params: object) -> dict[str, int] | None:
+    """Use the app-server's thread total to check the native requests."""
+    usage = params.get("tokenUsage") if isinstance(params, Mapping) else None
+    total = usage.get("total") if isinstance(usage, Mapping) else None
+    if not isinstance(total, Mapping):
+        return None
+    return codex_usage_counts({"input_tokens": total.get("inputTokens"),
+                               "cached_input_tokens": total.get("cachedInputTokens"),
+                               "output_tokens": total.get("outputTokens")})
+
+
 def _file_anchor(stream: BinaryIO, opening_bytes: int) -> tuple[str, str]:
     stream.seek(0)
     header = stream.readline(min(opening_bytes, MAX_REQUEST_BYTES) + 1)
@@ -56,6 +67,42 @@ def _revision(stamp: os.stat_result) -> tuple[int, int, int]:
     return stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns
 
 
+def _native_home(project: Path) -> Path:
+    return (project / Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()).resolve()
+
+
+def read_fresh_codex_usage(
+    project: Path, session_id: str, prompt: str, terminal: Mapping[str, int],
+) -> dict[str, Any] | None:
+    """Recover the model from the just-started session's single verified Turn."""
+    try:
+        path = indexed_active_codex_rollout(_native_home(project), session_id)
+        if path is None:
+            return None
+        with os.fdopen(open_regular_capture(path), "rb") as stream:
+            stamp = os.fstat(stream.fileno())
+            if not 0 < stamp.st_size <= MAX_REQUEST_BYTES:
+                return None
+            header = json.loads(stream.readline(stamp.st_size))
+            meta = header.get("payload") if isinstance(header, dict) else None
+            if (not isinstance(meta, dict) or header.get("type") != "session_meta"
+                    or meta.get("id") != session_id or meta.get("source") != "exec"
+                    or not isinstance(cwd := meta.get("cwd"), str) or Path(cwd).resolve() != project.resolve()):
+                return None
+            remaining = stamp.st_size - stream.tell()
+            raw = stream.read(remaining + 1)
+            latest = path.lstat()
+            if (len(raw) != remaining or (latest.st_dev, latest.st_ino) != (stamp.st_dev, stamp.st_ino)
+                    or _revision(latest) != _revision(stamp)):
+                return None
+        usage = _attempt_usage(raw, session_id, prompt, terminal)
+        if usage is None or any(usage[key] != terminal[key] for key in _COUNTER_FIELDS):
+            return None
+        return usage
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 @dataclass(frozen=True)
 class CodexResumeUsageCapture:
     home: Path
@@ -66,9 +113,11 @@ class CodexResumeUsageCapture:
     prefix_digest: str
 
     @classmethod
-    def before_launch(cls, project: Path, session_id: str) -> CodexResumeUsageCapture | None:
+    def before_launch(
+        cls, project: Path, session_id: str, *, home: Path | None = None,
+    ) -> CodexResumeUsageCapture | None:
         try:
-            home = (project / Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()).resolve()
+            home = _native_home(project) if home is None else home.resolve()
             path = indexed_active_codex_rollout(home, session_id)
             if path is None:
                 return None
@@ -97,19 +146,32 @@ class CodexResumeUsageCapture:
                 raise ValueError("Native rollout advanced during usage readback")
             return raw
 
-    def read_attempt(self, prompt: str, terminal: Mapping[str, Any]) -> dict[str, Any] | None:
+    def read_attempt(
+        self, prompt: str, terminal: Mapping[str, int], *, model: str | None = None,
+        expected_turn_id: str | None = None,
+    ) -> dict[str, Any] | None:
         try:
-            turns = _one_completed_turn(self._read_append(), prompt, terminal["model"])
-            if turns is None or "cache_tokens" not in terminal:
-                return None
-            turn_id, root_id, requests = turns
-            counters = _reconcile_requests(
-                requests, session=self.session_id, turn_id=turn_id, root_id=root_id,
-                terminal={key: terminal[key] for key in _COUNTER_FIELDS},
-            )
-            return {**counters, "model": terminal["model"]} if counters is not None else None
+            return _attempt_usage(self._read_append(), self.session_id, prompt, terminal,
+                                  model=model, expected_turn_id=expected_turn_id)
         except (OSError, ValueError, RuntimeError):
             return None
+
+
+def _attempt_usage(
+    raw: bytes, session: str, prompt: str, terminal: Mapping[str, int], *, model: str | None = None,
+    expected_turn_id: str | None = None,
+) -> dict[str, Any] | None:
+    turn = _one_completed_turn(raw, prompt, model)
+    if turn is None or "cache_tokens" not in terminal:
+        return None
+    turn_id, root_id, observed_model, requests = turn
+    if expected_turn_id is not None and turn_id != expected_turn_id:
+        return None
+    counters = _reconcile_requests(
+        requests, session=session, turn_id=turn_id, root_id=root_id,
+        terminal={key: terminal[key] for key in _COUNTER_FIELDS},
+    )
+    return {**counters, "model": observed_model} if counters is not None else None
 
 
 def _prompt_matches(payload: Mapping[str, Any], prompt: str) -> bool:
@@ -125,12 +187,12 @@ def _prompt_matches(payload: Mapping[str, Any], prompt: str) -> bool:
 
 
 def _one_completed_turn(
-    raw: bytes, prompt: str, model: str,
-) -> tuple[str, str, list[dict[str, Any]]] | None:
+    raw: bytes, prompt: str, model: str | None,
+) -> tuple[str, str, str, list[dict[str, Any]]] | None:
     marks = []
     requests = []
     matching_inputs = 0
-    matched_context = False
+    observed_model: str | None = None
     with BytesIO(raw) as stream:
         for _, row, payload in complete_rollout_records(stream):
             record_type = row.get("type")
@@ -149,10 +211,14 @@ def _one_completed_turn(
             if record_type == "response_item" and _prompt_matches(payload, prompt):
                 matching_inputs += 1
             elif record_type == "turn_context":
-                if payload.get("turn_id") != marks[0].get("turn_id") or payload.get("model") != model:
+                candidate = payload.get("model")
+                if (payload.get("turn_id") != marks[0].get("turn_id")
+                        or not isinstance(candidate, str) or not candidate.strip()
+                        or (model is not None and candidate != model)
+                        or (observed_model is not None and candidate != observed_model)):
                     return None
-                matched_context = True
-    if len(marks) != 2 or matching_inputs != 1 or not matched_context:
+                observed_model = candidate
+    if len(marks) != 2 or matching_inputs != 1 or observed_model is None:
         return None
     start, end = marks
     turn_id, root_id = start.get("turn_id"), start.get("root_turn_id")
@@ -161,7 +227,7 @@ def _one_completed_turn(
             or end.get("turn_id") != turn_id or end.get("root_turn_id") != root_id
             or end.get("error")):
         return None
-    return turn_id, root_id, requests
+    return turn_id, root_id, observed_model, requests
 
 
 def _reconcile_requests(
