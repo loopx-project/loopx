@@ -5,9 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from benchmark.microbench import scenarios as microbench_scenarios
 from benchmark.microbench.metrics import assert_public_safe_payload
 from benchmark.microbench.scenarios import prepare_m2_fixture, run_m2_deterministic_arm
 from benchmark.microbench.tier0 import run_tier0_differential
+from loopx.control_plane.turn_driver import todo_unit_settlement
 
 
 def test_microbench_m2_l0_production_verifier_gate_tier0() -> None:
@@ -62,3 +66,65 @@ def test_microbench_m2_l0_head_arm_paired_counterfactuals_and_anti_whitewashing(
         },
         label="m2_l0_head_arm_payload",
     )
+
+
+@pytest.mark.parametrize(
+    "mutation_kind",
+    [
+        "retain_turn1_raw_with_extra_source_field",
+        "strip_turn2_current_output",
+        "drop_turn1_folded_receipt_marker",
+    ],
+)
+def test_microbench_m2_l0_turn2_readback_rejects_malformed_host_inputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation_kind: str,
+) -> None:
+    """Controlled counterexamples: retained Turn 1 raw text, lost Turn 2 output, or missing receipt revoke coverage."""
+    orig_prepare = todo_unit_settlement.prepare_turn_semantic_unit_context
+
+    def _mutated_prepare(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        meta, req = orig_prepare(*args, **kwargs)
+        if kwargs.get("turn_key") != "tk-m2-prod-2":
+            return meta, req
+        mutated_req = dict(req)
+        exp = [dict(item) if isinstance(item, dict) else item for item in (req.get("exploratory_context") or [])]
+        if mutation_kind == "retain_turn1_raw_with_extra_source_field":
+            orig_input = kwargs.get("request") or {}
+            orig_turn1 = next(
+                item
+                for item in (orig_input.get("exploratory_context") or [])
+                if isinstance(item, dict) and item.get("todo_id") == "todo_m2_prod_1"
+            )
+            exp.append({**orig_turn1, "source": "retained_verbatim_turn1"})
+        elif mutation_kind == "strip_turn2_current_output":
+            exp = [
+                {"todo_id": item["todo_id"]}
+                if isinstance(item, dict) and item.get("todo_id") == "todo_m2_prod_2"
+                else item
+                for item in exp
+            ]
+        elif mutation_kind == "drop_turn1_folded_receipt_marker":
+            exp = [
+                item
+                for item in exp
+                if not (isinstance(item, dict) and item.get("todo_id") == "todo_m2_prod_1")
+            ]
+        mutated_req["exploratory_context"] = exp
+        return meta, mutated_req
+
+    monkeypatch.setattr(todo_unit_settlement, "prepare_turn_semantic_unit_context", _mutated_prepare)
+    monkeypatch.setattr(microbench_scenarios, "prepare_turn_semantic_unit_context", _mutated_prepare, raising=False)
+
+    head = run_m2_deterministic_arm(prepare_m2_fixture(tmp_path / mutation_kind), arm="head")
+    assert head["behavior_constraint"].passed is False
+    assert head["production_settlement_readback_ok"] is False
+    assert head["behavior_constraint"].checks["production_verifier_gate_turn2_readback_folded"] is False
+
+    tier0 = run_tier0_differential(scenarios=("m2_epoch_prefetch_semantic_fold",))
+    assert tier0["passed"] is False
+    m2 = tier0["scenarios"][0]
+    assert m2["source_attribution"]["production_hot_path_covered"] is False
+    assert m2["head"]["behavior_constraint"]["passed"] is False
+    assert m2["head"]["behavior_constraint"]["checks"]["production_verifier_gate_turn2_readback_folded"] is False

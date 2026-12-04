@@ -1156,9 +1156,10 @@ def run_m2_deterministic_arm(
         settlement_lineage={"todo_id": prod_todo_1, "turn_instance_id": "turn-m2-prod-1"},
         options=prod_opts_t1,
     )
+    prod_todo2_item: dict[str, Any] = {"todo_id": prod_todo_2, "step": 0, "output": "fresh todo2 note"}
     prod_t2_raw_items = [
         prod_todo1_item,
-        {"todo_id": prod_todo_2, "step": 0, "output": "fresh todo2 note"},
+        prod_todo2_item,
     ]
     prod_t2_meta, prod_t2_req = prepare_turn_semantic_unit_context(
         plan=prod_plan,
@@ -1262,13 +1263,13 @@ def run_m2_deterministic_arm(
         and prod_settled.get("preserves_prefix_kv") is True
     )
     prod_t2_fold = _mapping(prod_t2_meta.get("semantic_unit_fold")) if isinstance(prod_t2_meta, Mapping) else {}
-    prod_t2_exp = prod_t2_req.get("exploratory_context")
-    prod_turn2_ok = bool(
-        prod_t2_fold.get("operator") == "FoldToReceipt"
-        and prod_t2_fold.get("preserves_prefix_kv") is True
-        and isinstance(prod_t2_exp, list)
-        and prod_todo1_item not in prod_t2_exp
-        and any(isinstance(item, Mapping) and item.get("todo_id") == prod_todo_2 for item in prod_t2_exp)
+    prod_turn2_ok = _verify_m2_prod_turn2_readback(
+        prod_t2_meta=prod_t2_meta,
+        prod_t2_req=prod_t2_req,
+        folded_todo_id=prod_todo_1,
+        folded_raw_text=prod_bloat_suffix,
+        expected_receipt_id="evt_m2_prod_1",
+        expected_turn2_item=prod_todo2_item,
     )
     neg_obs = _mapping(neg_prod_settled.get("obs_next_cmd")) if isinstance(neg_prod_settled, Mapping) else {}
     prod_neg_ok = bool(
@@ -1340,6 +1341,84 @@ def run_m2_deterministic_arm(
         "production_settlement_executed": bool(prod_turn1_ok and prod_neg_ok),
         "production_settlement_readback_ok": bool(prod_turn2_ok and prod_neg_ok),
     }
+
+
+def _verify_m2_prod_turn2_readback(
+    *,
+    prod_t2_meta: Mapping[str, Any] | None,
+    prod_t2_req: Mapping[str, Any] | None,
+    folded_todo_id: str,
+    folded_raw_text: str,
+    expected_receipt_id: str,
+    expected_turn2_item: Mapping[str, Any],
+) -> bool:
+    """Independently verify Turn 2 host input folded Turn 1 raw text, kept Turn 2 content, and preserved receipt identity."""
+    if not isinstance(prod_t2_meta, Mapping) or not isinstance(prod_t2_req, Mapping):
+        return False
+    prod_t2_fold = _mapping(prod_t2_meta.get("semantic_unit_fold"))
+    if prod_t2_fold.get("operator") != "FoldToReceipt" or prod_t2_fold.get("preserves_prefix_kv") is not True:
+        return False
+    req_fold = _mapping(prod_t2_req.get("semantic_unit_fold"))
+    req_receipt_mu = _mapping(req_fold.get("receipt_mu"))
+    if (
+        req_fold.get("operator") != "FoldToReceipt"
+        or req_fold.get("todo_id") != folded_todo_id
+        or req_receipt_mu.get("completion_receipt_id") != expected_receipt_id
+        or not isinstance(req_fold.get("receipt_sha256"), str)
+        or not str(req_fold.get("receipt_sha256")).strip()
+    ):
+        return False
+
+    prod_t2_exp = prod_t2_req.get("exploratory_context")
+    if not isinstance(prod_t2_exp, list):
+        return False
+
+    # Confirm no Turn 1 raw exploration text remains anywhere in exploratory_context
+    # (even if wrapped with extra metadata fields or moved under another key).
+    raw_marker = folded_raw_text.split()[0] if folded_raw_text.split() else folded_raw_text
+    serialized_exp = json.dumps(prod_t2_exp, sort_keys=True, ensure_ascii=False)
+    if folded_raw_text in serialized_exp or (raw_marker and raw_marker in serialized_exp):
+        return False
+
+    # Every entry referencing folded_todo_id must be a valid folded replacement marker without raw output,
+    # and at least one identifiable folded receipt marker must be present.
+    folded_marker_found = False
+    for item in prod_t2_exp:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("todo_id") != folded_todo_id:
+            continue
+        if "output" in item:
+            return False
+        source_ref = _mapping(item.get("source_ref"))
+        if not (
+            item.get("replaced_by_semantic_unit_fold") is True
+            and item.get("completion_receipt_id") == expected_receipt_id
+            and isinstance(source_ref.get("path"), str)
+            and bool(str(source_ref.get("path")).strip())
+            and isinstance(source_ref.get("sha256"), str)
+            and bool(str(source_ref.get("sha256")).strip())
+        ):
+            return False
+        folded_marker_found = True
+    if not folded_marker_found:
+        return False
+
+    # Confirm the current Turn 2 Todo entry retains all required fields and exact content intact.
+    turn2_todo_id = expected_turn2_item["todo_id"]
+    turn2_entries = [
+        item
+        for item in prod_t2_exp
+        if isinstance(item, Mapping)
+        and item.get("todo_id") == turn2_todo_id
+        and item.get("replaced_by_semantic_unit_fold") is not True
+    ]
+    if not turn2_entries:
+        return False
+    return any(
+        all(key in item and item[key] == value for key, value in expected_turn2_item.items())
+        for item in turn2_entries
+    )
 
 
 def _has_todo_unit_settlement() -> bool:
