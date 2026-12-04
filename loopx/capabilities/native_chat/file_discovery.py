@@ -6,6 +6,7 @@ from copy import deepcopy
 from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 from threading import Lock
@@ -181,6 +182,45 @@ def optional_file_fingerprint(path: Path) -> tuple[int, ...] | None:
 _RowDictT = TypeVar("_RowDictT", bound=dict[str, object])
 
 
+def _clone_cached_view(view: _RowDictT) -> _RowDictT:
+    if all(isinstance(value, (str, int, float, bool, type(None))) for value in view.values()):
+        return cast(_RowDictT, dict(view))
+    return deepcopy(view)
+
+
+def iter_directory_entries(
+    directory: Path,
+    *,
+    match: Callable[[str], bool],
+) -> tuple[list[Path], dict[Path, tuple[int, ...]]]:
+    """Enumerate matching directory entries with optional POSIX stat fingerprints."""
+    paths: list[Path] = []
+    fingerprints: dict[Path, tuple[int, ...]] = {}
+    use_fingerprint = sys.platform != "win32"
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not match(entry.name):
+                    continue
+                path = Path(entry.path)
+                paths.append(path)
+                if use_fingerprint:
+                    try:
+                        stat = entry.stat(follow_symlinks=True)
+                    except OSError:
+                        continue
+                    fingerprints[path] = (
+                        stat.st_dev,
+                        stat.st_ino,
+                        stat.st_mtime_ns,
+                        stat.st_ctime_ns,
+                        stat.st_size,
+                    )
+    except (FileNotFoundError, NotADirectoryError):
+        return [], {}
+    return paths, fingerprints
+
+
 class FileChatDiscovery:
     """Keep only caller-selected metadata while the complete file is unchanged.
 
@@ -201,41 +241,56 @@ class FileChatDiscovery:
         read: Callable[[Path], _RowDictT],
         project: Callable[[Path, _RowDictT], _RowDictT | None],
         known_fingerprints: Mapping[Path, tuple[int, ...]] | None = None,
+        copy_cached: bool = True,
     ) -> Iterator[tuple[Path, _RowDictT, tuple[int, ...] | None]]:
         seen: set[Path] = set()
         with self._lock:
-            entries = self._directories.setdefault(directory, {})
-        for path in paths:
-            seen.add(path)
-            before = known_fingerprints.get(path) if known_fingerprints is not None else None
-            if before is None:
-                try:
-                    before = file_change_fingerprint(path)
-                except OSError:
-                    before = None
-            with self._lock:
-                saved = entries.get(path)
+            cached_snapshot = dict(self._directories.setdefault(directory, {}))
+        updates: dict[Path, tuple[tuple[int, ...], dict[str, object]]] = {}
+        removals: set[Path] = set()
+        exhausted = False
+        try:
+            for path in paths:
+                seen.add(path)
+                before = known_fingerprints.get(path) if known_fingerprints is not None else None
+                if before is None:
+                    try:
+                        before = file_change_fingerprint(path)
+                    except OSError:
+                        before = None
+                saved = cached_snapshot.get(path)
                 if before is None or saved is None or saved[0] != before:
-                    entries.pop(path, None)
+                    if saved is not None:
+                        removals.add(path)
                     saved = None
-            if saved is not None:
-                yield path, cast(_RowDictT, deepcopy(saved[1])), before
-                continue
-            # Preserve the owning reader's missing/unreadable/strict behavior.
-            value = read(path)
-            view = project(path, value)
-            if before is not None and view is not None:
-                try:
-                    unchanged = file_change_fingerprint(path) == before
-                except OSError:
-                    unchanged = False
-                if unchanged:
-                    with self._lock:
-                        entries[path] = before, deepcopy(view)
-            yield path, (value if view is None else view), before
-        with self._lock:
-            for path in entries.keys() - seen:
-                del entries[path]
+                if saved is not None:
+                    cached_view = cast(_RowDictT, saved[1])
+                    yield path, (_clone_cached_view(cached_view) if copy_cached else cached_view), before
+                    continue
+                # Preserve the owning reader's missing/unreadable/strict behavior.
+                value = read(path)
+                view = project(path, value)
+                if before is not None and view is not None:
+                    try:
+                        unchanged = file_change_fingerprint(path) == before
+                    except OSError:
+                        unchanged = False
+                    if unchanged:
+                        updates[path] = before, _clone_cached_view(view)
+                        removals.discard(path)
+                yield path, (value if view is None else view), before
+            exhausted = True
+        finally:
+            if removals or updates or exhausted:
+                with self._lock:
+                    entries = self._directories.setdefault(directory, {})
+                    for path in removals:
+                        entries.pop(path, None)
+                    for path, record in updates.items():
+                        entries[path] = record
+                    if exhausted:
+                        for path in entries.keys() - seen:
+                            del entries[path]
 
     def rows(
         self,
@@ -244,8 +299,11 @@ class FileChatDiscovery:
         *,
         read: Callable[[Path], _RowDictT],
         project: Callable[[Path, _RowDictT], _RowDictT | None],
+        copy_cached: bool = True,
     ) -> Iterator[tuple[Path, _RowDictT]]:
-        for path, view, _ in self.rows_with_fingerprints(directory, paths, read=read, project=project):
+        for path, view, _ in self.rows_with_fingerprints(
+            directory, paths, read=read, project=project, copy_cached=copy_cached,
+        ):
             yield path, view
 
 
