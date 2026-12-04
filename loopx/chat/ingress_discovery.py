@@ -12,6 +12,7 @@ from typing import cast
 
 from ..capabilities.native_chat.file_discovery import FileChatDiscovery, iter_directory_entries
 from .ingress_common import (
+    ChatTurnAcceptanceReadError,
     IngressStoreHostProtocol,
     NONTERMINAL_TURN_STATES,
     is_valid_turn_record,
@@ -272,7 +273,9 @@ def admission_turn_rows(
     try:
         yield from host._turn_discovery_rows(session_id, turns_dir, read)
     except OSError as exc:
-        raise ValueError("Existing Chat Turn state could not be verified; retry the same client_turn_id.") from exc
+        raise ChatTurnAcceptanceReadError(
+            "Existing Chat Turn state could not be verified; retry the same client_turn_id."
+        ) from exc
 
 
 def matched_discovered_turn(
@@ -284,14 +287,18 @@ def matched_discovered_turn(
     """Validate and return the complete Turn record matched during discovery."""
     from ..control_plane.collaboration.source_chat_observation import CHAT_TURN_SCHEMA_VERSION
 
-    payload = fresh if fresh is not None else read_chat_json(path)
+    unavailable = "Matched Chat Turn is unavailable; retry the same client_turn_id."
+    try:
+        payload = fresh if fresh is not None else read_strict_turn_state(path, session_id=session_id)
+    except OSError as exc:
+        raise ChatTurnAcceptanceReadError(unavailable) from exc
     if (
         payload.get("schema_version") != CHAT_TURN_SCHEMA_VERSION
         or payload.get("session_id") != session_id
         or payload.get("turn_id") != path.stem
         or payload.get("client_turn_id") != client_id
     ):
-        raise ValueError("Matched Chat Turn is unavailable; retry the same client_turn_id.")
+        raise ChatTurnAcceptanceReadError(unavailable)
     return payload
 
 

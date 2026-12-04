@@ -1141,17 +1141,14 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     plan.turn_id,
                     "settle_managed_chat_turn_acceptance",
                 ) as turn_path:
-                    settled = self.load_turn(session_token, plan.turn_id)
-                    if settled is None:
-                        raise ValueError("chat turn acceptance lost its prepared turn")
+                    settled = self._matched_discovered_turn(session_token, client_id, turn_path, None)
                     settled.pop("_acceptance", None)
                     _atomic_write_json(turn_path, settled, preserve_mode=True)
                 payload = settled
             else:
-                current = self.load_turn(session_token, plan.turn_id)
-                if current is None:
-                    raise ValueError("chat turn acceptance lost its replayed turn")
-                payload = current
+                payload = self._matched_discovered_turn(
+                    session_token, client_id, self._turn_path(session_token, plan.turn_id), None,
+                )
             return AcceptedManagedTurn(
                 turn=payload,
                 created=plan.created,
