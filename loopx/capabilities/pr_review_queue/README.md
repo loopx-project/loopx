@@ -989,9 +989,8 @@ and the immediately-before-merge gate remains mandatory.
 版本漂移会使来源不完整，须重新发现后再选择工作。真实未知状态仍需核验，
 合并前的精确版本检查和独立授权要求保持。
 
-若 GitHub Actions 取消了尚未展开的数字分片任务，且同一仓库和工作流的一次更新跑次
-已成功完成同一任务的每个分片，合入读回将旧占位检查记录为已被替代。证据不完整的
-检查继续参与门禁。
+GitHub 检查汇总缺少可核验的数字矩阵作业定义身份时，旧取消占位和失败分片继续参与合并
+门禁。即使仓库和工作流相同，后续跑次的同名分片全部成功也不足以证明它们可以替代旧检查。
 
 They must not include raw logs, private connector payloads, credentials, local
 absolute paths, private source bodies, or hidden CI artifacts.
