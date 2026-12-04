@@ -47,7 +47,7 @@ import {
   referenceQuotaSummaryLanes, resolveQuotaSummaryLanes,
 } from "./diagnostic_projection.ts";
 import { completeCliSettlementChannel } from "./settlement_plan.ts";
-import { compactRoutineSettlementPlan, scopeTurnGoalAcceptance } from "./turn_envelope_scoping.ts";
+import { compactRoutineSettlementPlan, deferCapturedHostExploreGuidance, scopeTurnGoalAcceptance } from "./turn_envelope_scoping.ts";
 import {
   interpretQuotaShouldRunPacket, assertSupportedQuotaPacket,
   settlementIdentityFromPlan, settlementIdentityPayload, type JsonObject,
@@ -911,7 +911,7 @@ function usesStandardOwnerBlockerGuidance(decision: JsonObject): boolean {
     writeHint.rule === STANDARD_TODO_WRITE_HINT_RULE;
 }
 
-function hostModelContextChanges(decision: JsonObject): JsonObject {
+function hostModelContextChanges(decision: JsonObject, request: JsonObject): JsonObject {
   const context = {...decision};
   // Maintenance warnings are actionable in the operator's quota/status view.
   for (const field of ["schema_version", "contract_binding", "projection_envelope",
@@ -967,8 +967,11 @@ function hostModelContextChanges(decision: JsonObject): JsonObject {
   }
   // The complete source may share task authoring/evidence with its effect
   // owner. Resolve those existing references before omitting that owner.
-  if (Object.hasOwn(agent, "work_context")) interaction.agent_channel = {...agent,
-    work_context: resolveExploreGuidance(decision, object(agent.work_context))};
+  if (Object.hasOwn(agent, "work_context")) {
+    const workContext = deferCapturedHostExploreGuidance(decision, object(agent.work_context),
+      object(request.complete_host_request), request.model_context_reader_argv);
+    interaction.agent_channel = {...agent, work_context: resolveExploreGuidance(decision, workContext)};
+  }
   const packet = object(decision.replan_action_packet);
   if (Object.hasOwn(object(packet.writeback_contract), "vision_authoring_ref"))
     context.replan_action_packet = {...packet, writeback_contract: replanAuthoringContract(decision)};
@@ -1862,7 +1865,7 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
       owner_blocker_guidance: usesStandardOwnerBlockerGuidance(decision),
       ...(request.include_model_context === true
         ? {model_context_schema_version: "loopx_turn_model_context_v0",
-          model_context_changes: hostModelContextChanges(decision)} : {}),
+          model_context_changes: hostModelContextChanges(decision, request)} : {}),
       ...(operation === "host_dispatch_context" ? {work_identity: completeWorkIdentity(decision),
         ...(request.include_session_lineage === true ? {session_lineage: completeSessionLineage(decision)} : {})} : {})};
   }
