@@ -2172,7 +2172,7 @@ boundary, not a substitute for known internal state relationships.
 
 A selected replacement must prove compile-time illegal-state rejection, runtime
 boundary rejection, supported wire compatibility and production caller readback.
-Use the [composition verification contract](composable-state-machines-recovery-verification-v0.md)
+Use the [composition verification contract](verify-tree-v0.md)
 for cross-domain recovery. These are acceptance requirements for future slices,
 not a claim that all existing TypeScript domains already satisfy them.
 

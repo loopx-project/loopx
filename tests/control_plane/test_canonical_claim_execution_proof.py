@@ -1,21 +1,71 @@
 """The public claim command must never grant execution from historical proof."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from loopx.cli import main as loopx_cli_main
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.effect_runtime import close_stale_cleanup_sweeps, restart_effect_runtime
 from loopx.control_plane.todos.markdown import render_todo_markdown
 
 REPO = Path(__file__).resolve().parents[2]
 
 
+def _invoke_loopx_cli(
+    arguments: list[str],
+    *,
+    expected_exit: int = 0,
+    via_subprocess: bool = False,
+) -> dict[str, Any]:
+    if via_subprocess:
+        process = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *arguments],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+        assert process.returncode == expected_exit, process.stdout + process.stderr
+        return json.loads(process.stdout)
+
+    stdout, stderr = io.StringIO(), io.StringIO()
+    previous_cwd = Path.cwd()
+    os.chdir(REPO)
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                exit_code = int(loopx_cli_main(arguments))
+            except SystemExit as exc:
+                exit_code = (
+                    exc.code
+                    if isinstance(exc.code, int)
+                    else (0 if exc.code is None else 1)
+                )
+    finally:
+        os.chdir(previous_cwd)
+    out, err = stdout.getvalue(), stderr.getvalue()
+    assert exit_code == expected_exit, out + err
+    return json.loads(out)
+
+
+def _teardown_sqlite_runtime() -> None:
+    restart_effect_runtime(wait_for_exit=True)
+    close_stale_cleanup_sweeps()
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("retirement", ["release", "transfer"])
 def test_claim_replay_uses_current_execution(tmp_path, monkeypatch, provider, retirement):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     goal, target = "claim-execution", "todo_claim_execution"
     state.write_text("# Claim execution\n\n## Agent Todo\n")
@@ -31,12 +81,12 @@ def test_claim_replay_uses_current_execution(tmp_path, monkeypatch, provider, re
     initialize_canonical_authority(runtime, goal, projection, state_path=state, provider=provider)
     state.unlink()  # Recovery must not rebuild authority from missing Markdown.
 
-    def cli(command, *args, expected_exit=0):
-        process = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--format", "json",
-            *command, "--goal-id", goal, "--todo-id", target, *args], cwd=REPO,
-            capture_output=True, text=True, timeout=90, check=False)
-        assert process.returncode == expected_exit, process.stdout + process.stderr
-        return json.loads(process.stdout)
+    def cli(command, *args, expected_exit=0, via_subprocess=False):
+        return _invoke_loopx_cli(
+            ["--registry", str(registry), "--format", "json", *command, "--goal-id", goal, "--todo-id", target, *args],
+            expected_exit=expected_exit,
+            via_subprocess=via_subprocess,
+        )
 
     request = ["--claimed-by", "agent-a", "--agent-id", "agent-a", "--claim-operation-id", "claim-original",
                "--task-lease-idempotency-key", "execution-a", "--task-lease-expected-version", "0"]
@@ -71,19 +121,20 @@ def test_claim_replay_uses_current_execution(tmp_path, monkeypatch, provider, re
         assert not rejected.get("lease"), "a rejected old execution cannot return an active lease"
         assert cli(["task-lease", "inspect"]) == before
         assert not state.exists(), "rejected recovery cannot revive a legacy writer"
-        readback = cli(["todo", "list"])
+        readback = cli(["todo", "list"], via_subprocess=(provider == "file" and retirement == "release"))
         assert first["source_authority"] == provider + "_v0"
         assert readback["todo"]["claimed_by"] == ("agent-b" if retirement == "transfer" else "agent-a")
         assert not (runtime / "goals" / goal / "task-leases" / f"{target}.json").exists()
     finally:
-        subprocess.run([sys.executable, "-c", "from loopx.control_plane.effect_runtime import effect_runtime_result; effect_runtime_result('runtime.shutdown',{},retry_safe=False)"],
-            cwd=REPO, capture_output=True, text=True, timeout=30, check=True)
+        if provider == "sqlite":
+            _teardown_sqlite_runtime()
 
 
 @pytest.fixture(params=["file", "sqlite"])
 def expired_managed_claim(tmp_path, monkeypatch, request):
     """A real accepted receipt with a past synthetic clock, without waiting."""
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    if request.param == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     goal, target = "expired-claim", "todo_expired_claim"
     state.write_text("# Expired execution\n\n## Agent Todo\n")
@@ -132,19 +183,22 @@ def expired_managed_claim(tmp_path, monkeypatch, request):
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     selected = ["--goal-id", goal, "--todo-id", target]
 
-    def cli(arguments, expected_exit=0, *, use_fixture_route=True):
-        process = subprocess.run([sys.executable, "-m", "loopx.cli", *(prefix if use_fixture_route else []), *arguments], cwd=REPO,
-            capture_output=True, text=True, timeout=90, check=False)
-        assert process.returncode == expected_exit, process.stdout + process.stderr
-        return json.loads(process.stdout)
+    def cli(arguments, expected_exit=0, *, use_fixture_route=True, via_subprocess=False):
+        return _invoke_loopx_cli(
+            [*(prefix if use_fixture_route else []), *arguments],
+            expected_exit=expected_exit,
+            via_subprocess=via_subprocess,
+        )
 
     def snapshot():
         task = cli(["todo", "list", *selected])
         return task["todo"], task["authority_read"]["provider_revision"], cli(["task-lease", "inspect", *selected])
 
-    yield cli, selected, snapshot, author, original
-    subprocess.run([sys.executable, "-c", "from loopx.control_plane.effect_runtime import effect_runtime_result; effect_runtime_result('runtime.shutdown',{},retry_safe=False)"],
-        cwd=REPO, capture_output=True, text=True, timeout=30, check=True)
+    try:
+        yield cli, selected, snapshot, author, original
+    finally:
+        if request.param == "sqlite":
+            _teardown_sqlite_runtime()
 
 
 @pytest.mark.parametrize("command", ["update", "complete"])
@@ -166,7 +220,7 @@ def test_expired_claim_packet_recovers_without_help_or_list(expired_managed_clai
     assert "todo claim" in rendered and f"todo {command}" in rendered
     assert "--claim-operation-id" in rendered and "task-lease" not in rendered
     assert snapshot() == before, "a rejected operation and its recovery preview have no effects"
-    prepared = cli(recovery["claim"]["cli_args"], use_fixture_route=False)
+    prepared = cli(recovery["claim"]["cli_args"], use_fixture_route=False, via_subprocess=True)
     assert prepared["ok"] and prepared["execution_managed"]
     current = snapshot()
     assert current[2]["lease"]["lease_epoch"] > original["lease"]["lease_epoch"]
@@ -275,7 +329,7 @@ def test_expired_claim_with_cas_reconciles_only_selected_todo(
     if intervening_edit == "before-claim":
         author(todo_patch={"text": "Preserve another writer's accepted correction"})
         before = snapshot()
-    prepared = cli(recovery["claim"]["cli_args"], use_fixture_route=False)
+    prepared = cli(recovery["claim"]["cli_args"], use_fixture_route=False, via_subprocess=True)
     assert prepared["ok"] and prepared["todo_changed"] is False
     # Claim only describes its own change, not changes since the old caller read.
     current = cli(recovery["inspect"]["cli_args"], use_fixture_route=False)

@@ -259,10 +259,17 @@ async function scanPredecessorReady(command: ReturnCommand): Promise<boolean> {
   }
 }
 
+function admittedPrivateReadback(command: ReturnCommand, state: JsonObject): boolean {
+  const admission = state.admission as JsonObject | undefined;
+  return command.exact && state.status === "admitted"
+    && (admission?.prior_status === "queued" || admission?.prior_status === "retry_pending");
+}
+
 function privateReadbackCandidate(command: ReturnCommand, state: JsonObject): boolean {
-  return deliveryProfileMatches(command, state)
-    && terminalReturnIdentityConflict(state, String(command.request.request_id), command.key)
-    && state.provider_receipt == null && state.attempt == null && state.reply_verified !== true;
+  return deliveryProfileMatches(command, state) && state.provider_receipt == null
+    && state.attempt == null && state.reply_verified !== true
+    && (admittedPrivateReadback(command, state)
+      || terminalReturnIdentityConflict(state, String(command.request.request_id), command.key));
 }
 
 function readbackPath(command: ReturnCommand): string {
@@ -306,10 +313,11 @@ async function scanReturns(request: JsonObject): Promise<JsonObject> {
     const command = returnCommand({...request, ...address, phase: "prepare", facts: {}});
     try {
       const state = deliveryState(await readReturnRecord(command.path, {}));
-      if (privateReadbackCandidate(command, state)) {
+      const pending = pendingDelivery(command, state);
+      if (!pending && privateReadbackCandidate(command, state)) {
         if (await scanPrivateReadback(command, state)) candidates.push(address);
       } else if (TERMINAL.has(String(state.status))) terminalCandidates.push(address);
-      else if (pendingDelivery(command, state) && await scanPredecessorReady(command)) candidates.push(address);
+      else if (pending && await scanPredecessorReady(command)) candidates.push(address);
     } catch (error) { if (!unavailableRecord(error)) throw error; unavailable += 1; }
   }
   return returnResponse({ candidates, terminal_candidates: terminalCandidates, unavailable_count: unavailable });
@@ -411,6 +419,14 @@ function savedAttempt(attempt: unknown): JsonObject | null {
   catch (error) { if (error instanceof EffectRuntimeRequestError) return null; throw error; }
 }
 
+function returnPublisher(value: unknown): JsonObject | null {
+  if (value == null || typeof value !== "object" || Array.isArray(value)) return null;
+  const { app_id, bot_open_id } = value as JsonObject;
+  if (typeof app_id !== "string" || !/^cli_[A-Za-z0-9_-]+$/.test(app_id)) return null;
+  if (bot_open_id !== undefined && (typeof bot_open_id !== "string" || !/^ou_[A-Za-z0-9_-]+$/.test(bot_open_id))) return null;
+  return { app_id, ...(bot_open_id === undefined ? {} : { bot_open_id }) };
+}
+
 function attemptLocator(attempt: unknown): string | null {
   return savedAttempt(attempt)?.message_ref as string | null ?? null;
 }
@@ -478,8 +494,10 @@ async function reconcilePrivateReturn(command: ReturnCommand, state: JsonObject)
     const session = requireJsonObject(command.facts.session, "original session");
     const turn = requireJsonObject(command.facts.turn, "original Turn");
     const route = requireJsonObject(command.facts.route, "original route");
+    const recoversAdmission = admittedPrivateReadback(command, state);
+    const localKind = sourceChatReturnKind(command, state, reply);
     if (reply.phase !== "conclusion" || route.kind === "peer"
-        || !sourceChatReturnKind(command, state, reply)
+        || (recoversAdmission ? localKind !== "private" : !localKind)
         || session.session_id !== route.session_id || turn.client_turn_id !== route.client_turn_id
         || !isDeepStrictEqual(state.goal_ref, reply.goal_ref)
         || state.result_key !== undefined && state.result_key !== command.key
@@ -497,7 +515,15 @@ async function reconcilePrivateReturn(command: ReturnCommand, state: JsonObject)
     const message = requireJsonObject(command.request.private_readback, "original return readback");
     const proof = observeTerminalReturn(message, messageId, turn.turn_id, state, reply, route, command.exact);
     if (!proof) return returnResponse();
-    await atomicWriteJson(readbackPath(command), proof);
+    if (recoversAdmission) {
+      // The original transcript already committed this exact message and Turn.
+      // Settling its receipt needs neither another append nor a new admission.
+      await writeDeliveryState(command, {status: "delivered", delivered_at: proof.delivered_at,
+        message_id: messageId, goal_ref: reply.goal_ref,
+        ...(reply.result_key === undefined ? {} : {result_key: reply.result_key})});
+    } else {
+      await atomicWriteJson(readbackPath(command), proof);
+    }
     return returnResponse({processed: 1});
   } catch (error) {
     if (!unavailableRecord(error)) throw error;
@@ -550,11 +576,13 @@ async function prepareReturn(command: ReturnCommand, state: JsonObject): Promise
     await writeDeliveryState(command, state);
   }
   const verify = priorStatus === "verification_required" || command.exact && state.attempt != null;
+  const attempt = verify ? savedAttempt(state.attempt) : null;
+  const publisher = attempt?.provider === "lark" ? returnPublisher(state.original_publisher) : null;
   return returnResponse({ action: sourceChatReturn ? "private" : verify ? "verify" : "send",
     text: returnTranscriptText(reply, command.exact), message_id: returnMessageId(String(command.request.request_id), command.key),
     ...((priorStatus === "queued" || priorStatus === "retry_pending") && !command.exact && !sourceChatReturn && state.attempt == null
       ? { check_original_dispatch: true } : {}),
-    attempt: verify ? savedAttempt(state.attempt) : null, attachments: reply.attachments ?? [],
+    attempt, ...(publisher ? { original_publisher: publisher } : {}), attachments: reply.attachments ?? [],
     revision: deliveryRevision(state), token: (state.admission as JsonObject | undefined)?.token ?? null });
 }
 
@@ -647,8 +675,16 @@ async function finishReturn(command: ReturnCommand, state: JsonObject): Promise<
     if (state.attempt != null && !isDeepStrictEqual(normalizeManagerReturnDeliveryAttempt(state.attempt), attempt)) {
       throw new EffectRuntimeRequestError("manager return delivery attempt conflict");
     }
-    const checkpoint = command.exact ? { ...state, attempt }
-      : { status: "verification_required", error: "provider_delivery_unverified", attempt };
+    const priorPublisher = returnPublisher(state.original_publisher);
+    const publisher = command.request.original_publisher === undefined
+      ? priorPublisher : returnPublisher(command.request.original_publisher);
+    if (command.request.original_publisher !== undefined && (!publisher || attempt.provider !== "lark" || !attempt.message_ref
+        || state.attempt != null && !isDeepStrictEqual(priorPublisher, publisher))) {
+      throw new EffectRuntimeRequestError("manager return original publisher conflict");
+    }
+    const checkpoint = { ...(command.exact ? { ...state, attempt }
+      : { status: "verification_required", error: "provider_delivery_unverified", attempt }),
+      ...(publisher ? { original_publisher: publisher } : {}) };
     await writeDeliveryState(command, checkpoint);
     return returnResponse({ revision: deliveryRevision(checkpoint), token: command.request.token });
   }
@@ -669,6 +705,11 @@ async function finishReturn(command: ReturnCommand, state: JsonObject): Promise<
     }
   }
   if (settled.status === "explicit_unverified" && state.attempt != null) settled.attempt = state.attempt;
+  const publisher = returnPublisher(state.original_publisher);
+  if (publisher && savedAttempt(state.attempt)?.provider === "lark") {
+    settled.attempt = state.attempt;
+    settled.original_publisher = publisher;
+  }
   if (command.exact) settled.goal_ref = requireJsonObject(command.facts.entry, "request").goal_ref;
   if (source.reply.result_key !== undefined) settled.result_key = source.reply.result_key;
   if (!isDeepStrictEqual(settled, state)) await writeDeliveryState(command, settled);

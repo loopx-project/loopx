@@ -43,6 +43,7 @@ def test_native_journal_projects_one_host_execution_request(tmp_path, monkeypatc
         "registry": str(tmp_path / "registry.json"),
         "runtime_root": str(tmp_path / "runtime"),
         "should_run": True,
+        "agent_identity": {"runtime_available_capabilities": []},
         "selected_todo": {"todo_id": "todo_fixture", "claimed_by": "agent"},
         "execution_preparation": {
             "schema_version": "execution_preparation_v0",
@@ -68,6 +69,7 @@ def test_native_journal_projects_one_host_execution_request(tmp_path, monkeypatc
         "goal_id": "fixture",
         "agent_id": "agent",
         "todo_id": "todo_fixture",
+        "runtime_available_capabilities": [],
         "claim_workspace": {
             "path": str(tmp_path.resolve()), "device": tmp_path.stat().st_dev, "inode": tmp_path.stat().st_ino,
         },

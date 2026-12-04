@@ -208,7 +208,7 @@ def dispatch_confirmed_operation_wake(
                 proposal, action="wake",
                 binding_current=managed_operation_binding_current(runtime_root, parameters),
                 launch_context={"host": host,
-                                "operation_tools": bool(turn_host_arg_option(argv, "--dsh-operation-module")) if dsh else "--codex-operation-tools" in argv,
+                                "operation_tools": bool(turn_host_arg_option(argv, "--dsh-operation-module", strip=False)) if dsh else "--codex-operation-tools" in argv,
                                 "iteration_context": turn_host_arg_option(argv, "--iteration-context")},
                 executor_route={"goal_id": service.goal_id, "agent_id": binding["agent_id"],
                                 "todo_id": binding["todo_id"], "host_surface": "loopx-managed-dsh" if dsh else "loopx-managed-codex",

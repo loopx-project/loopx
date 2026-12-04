@@ -387,32 +387,30 @@ def _run_inbox_return(
         if delivery_attempt_recorder is not None:
             delivery_attempt_recorder(value)
 
-    attachment_names = tuple(_str_field(attachment, "name") for attachment in attachments)
     reply_placement = "source_thread" if isinstance(destination, Mapping) and destination.get("auto_topic_lane") is True else None
+    managed_group = (steward_context is None and not attachments and bool(route.get("return_message_id"))
+                     and str(route.get("source_id", "")).startswith("lark:"))
+    reply_args = dict(project=project, config_path=config_path, message_id=message_id, text=text,
+        runner=runner or _default_runner, source_membership_verifier=source_verifier,
+        attachment_keys=keys, attachment_names=tuple(_str_field(item, "name") for item in attachments),
+        before_send=before_send, finalize_reactions=not attachments, reply_placement=reply_placement)
     if attempt is not None:
-        result = verify_lark_inbox_reply(
-            project=project, config_path=config_path, message_id=message_id, text=text, attempt=attempt,
-            runner=runner or _default_runner, source_membership_verifier=source_verifier, attachment_keys=keys,
-            attachment_names=attachment_names, finalize_reactions=not attachments, resume_parts=True,
-            before_send=before_send, reply_placement=reply_placement)
+        result = verify_lark_inbox_reply(**reply_args, attempt=attempt, resume_parts=True,
+            original_publisher=_mapping(route.get("original_publisher")) if managed_group else None)
     else:
+        publisher_recorder = getattr(delivery_attempt_recorder, "record_lark_attempt", None) if managed_group else None
+        if managed_group and not callable(publisher_recorder):
+            raise ReturnTransportUnavailable("original Lark publisher recorder unavailable")
         before_dispatch = (partial(dispatch, "lark") if callable(dispatch := getattr(delivery_attempt_recorder, "before_provider_dispatch", None))
                            else getattr(delivery_attempt_recorder, "before_provider_send", None))
-        result = reply_lark_event_inbox(
-            project=project, config_path=config_path, message_id=message_id, text=text, content_format="markdown",
-            execute=True, runner=runner or _default_runner, before_send=before_send,
+        result = reply_lark_event_inbox(**reply_args, content_format="markdown", execute=True, short_message_limit=None,
             delivery_attempt_recorder=record_attempt if attachments else delivery_attempt_recorder,
-            source_membership_verifier=source_verifier, recover_ambiguous_send=True,
-            before_provider_send=before_dispatch,
-            short_message_limit=None, attachment_keys=keys, attachment_names=attachment_names,
-            finalize_reactions=not attachments, reply_placement=reply_placement)
+            publisher_attempt_recorder=publisher_recorder, recover_ambiguous_send=True, before_provider_send=before_dispatch)
     if attachments and result.get("reply_verified") is True:
         # Recorder persists exact message locator before this read; recovery only reads it, never resends.
-        file_text, file_attempt = cast(Callable[..., tuple[str, dict[str, str | None]]], attachment_reply)(
-            project=project, config_path=config_path, attempt=attempt if attempt is not None else observed_attempt, text=text)
-        result.update(cast(Callable[..., Payload], verify_result_files)(
-            profile=sender_profile, message_id=file_attempt["message_ref"], text=file_text,
-            attachments=attachments, keys=keys, runner=runner, private_transport=private_transport))
+        result.update(verify_result_files(project=project, config_path=config_path, profile=sender_profile,
+            attempt=attempt if attempt is not None else observed_attempt, text=text, attachments=attachments,
+            keys=keys, runner=runner, private_transport=private_transport))
         if result.get("reply_verified") is True:
             result.update(_verified_reply_result(
                 project=project, config_path=config_path, message_id=message_id,
