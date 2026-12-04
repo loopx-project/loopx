@@ -64,7 +64,10 @@ def _compact_label(value: Any, *, fallback: str) -> str:
 
 
 def resolve_oar_acp_runtime(command: tuple[str, ...]) -> str | None:
-    if not command:
+    if not command or command[1:] not in {("acp",), ("--acp",)}:
+        # OAR owns protocol launch arguments. Preserve configured extra flags,
+        # wrappers and subcommands through the original stdio command instead
+        # of selecting a different invocation by executable basename alone.
         return None
     base = Path(command[0]).name.lower()
     for suffix in (".exe", ".cmd", ".bat", ".sh"):
@@ -630,8 +633,10 @@ class ACPStdioAdapter:
                 raise self._runtime_error(detail, error_code="protocol_error")
             raise self._runtime_error(detail, error_code="provider_unavailable")
 
-        if run_kind == "interrupted" or outcome.get("kind") == "interrupted":
+        if run_kind == "interrupted" or outcome.get("kind") in {"aborted", "interrupted"}:
             raise self._runtime_error("ACP Agent turn was interrupted.", error_code="interrupted")
+        if run_kind == "handled" or outcome.get("kind") != "completed":
+            raise self._runtime_error("ACP Agent did not complete a model turn.", error_code="protocol_error")
 
     def _start_turn_via_oar(self, message: str, event_sink: EventSink) -> dict[str, Any]:
         assert self._oar_client is not None and self._oar_session_key is not None
@@ -672,17 +677,26 @@ class ACPStdioAdapter:
         }
         if self.hard_timeout_sec is not None:
             prompt_payload["timeoutMs"] = int(max(1.0, self.hard_timeout_sec) * 1000)
+        started_at = time.monotonic()
+        read_timeout = (
+            self.idle_timeout_sec
+            if self.idle_timeout_sec is not None
+            else (self.hard_timeout_sec + 15.0) if self.hard_timeout_sec is not None else 600.0
+        )
         try:
             res = self._oar_client.prompt_stream(
                 prompt_payload,
                 on_event=on_event,
-                timeout=(self.hard_timeout_sec + 15.0) if self.hard_timeout_sec is not None else 600.0,
+                timeout=read_timeout,
             )
         except OarHostError as exc:
             if exc.code == "oar_prompt_timeout" or exc.failure_kind == "executor_timeout":
-                summary = "ACP Chat turn reached its hard time limit."
+                self.interrupt_turn()
+                hard_expired = self.hard_timeout_sec is not None and time.monotonic() - started_at >= self.hard_timeout_sec
+                error_code = "hard_timeout" if hard_expired else "idle_timeout"
+                summary = "ACP Chat turn reached its hard time limit." if hard_expired else "ACP Chat turn stopped producing activity."
                 raise CodexChatTimeoutError(
-                    summary, error_code="hard_timeout",
+                    summary, error_code=error_code,
                     gate=_host_tool_gate(summary, "Interrupt the turn or retry in the same session."),
                 ) from exc
             if exc.code in {"oar_session_not_found", "oar_session_unavailable", "oar_session_archived"} or exc.failure_kind == "transport_lost":
@@ -696,6 +710,12 @@ class ACPStdioAdapter:
         ):
             event_sink("agent.model_config", {"model_id": self.current_model_id, **self.model_settings})
 
+        if res.get("kind") == "interrupted" and res.get("interrupted_by") == "timeout":
+            summary = "ACP Chat turn reached its hard time limit."
+            raise CodexChatTimeoutError(
+                summary, error_code="hard_timeout",
+                gate=_host_tool_gate(summary, "Interrupt the turn or retry in the same session."),
+            )
         self._raise_for_oar_outcome(res)
 
         raw_response = "".join(parts) or str(res.get("text") or "")

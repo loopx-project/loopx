@@ -382,15 +382,15 @@ def run_oar_operation_host(
             watcher.join(timeout=5.0)
             abort_live_turn()
             if stop_unconfirmed:
-                raise stop_unconfirmed[0]
+                raise stop_unconfirmed[0] from stop_unconfirmed[0].__cause__
             raise
         except OarHostError as exc:
             stop_watch.set()
             watcher.join(timeout=5.0)
             if stop_unconfirmed:
-                raise stop_unconfirmed[0]
+                raise stop_unconfirmed[0] from stop_unconfirmed[0].__cause__
             if admission_rejected:
-                raise admission_rejected[0]
+                raise admission_rejected[0] from exc
             raise BuiltInHostError(
                 f"{host}_operation_native_turn_failed",
                 failure_kind=exc.failure_kind or "unknown",
@@ -408,7 +408,7 @@ def run_oar_operation_host(
 
     raw_outcome = prompt_result.get("outcome")
     outcome: dict[str, Any] = raw_outcome if isinstance(raw_outcome, dict) else {}
-    if outcome.get("kind") == "failed":
+    if prompt_result.get("kind") in {"rejected", "handled", "interrupted"} or outcome.get("kind") != "completed":
         raw_failure = prompt_result.get("loopx_failure")
         loopx_failure: dict[str, Any] = raw_failure if isinstance(raw_failure, dict) else {}
         raise BuiltInHostError(

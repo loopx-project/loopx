@@ -20,6 +20,7 @@ from typing import Any, Mapping
 
 from .turn_host_adapter import (
     build_result,
+    build_sdk_config as build_sdk_config,
     normalize_runner_outcome,
     parse_model_json,
     render_prompt,
@@ -37,54 +38,6 @@ from ...control_plane.turn_driver.host_candidate import assert_turn_host_request
 from ...control_plane.turn_driver.host_failure import BuiltInHostError
 
 DSH_OPERATION_TRANSPORT = "dsh-native-operation-tools-v0"
-
-
-def build_sdk_config(
-    *,
-    provider: str,
-    model: str,
-    reasoning_effort: str | None,
-    workspace: Path,
-    dsh_home: Path,
-    max_tokens: int | None,
-    cordis: Path | None,
-    runtime_bin: str | None,
-    request_timeout_seconds: float | None,
-    env: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    """Build kwargs for the current ``DeepSeekHarnessConfig`` surface.
-
-    The current SDK config calls its explicit local runtime root ``dsh_home``;
-    the adapter's legacy ``session_root`` spelling maps to that field. The
-    runtime binary maps to ``dsh_bin`` and a cordis file rides as one
-    ``patches`` entry. ``reasoning_effort`` rides the SDK's own field so the
-    effort the operator configured reaches the provider request instead of
-    staying a LoopX-side note.
-
-    ``env`` carries caller-owned runtime variables, such as the dsh permission
-    mode a Chat channel pins for its own segments. A caller that pins nothing
-    passes ``None`` and the runtime keeps the operator's composed default.
-    """
-
-    config: dict[str, Any] = {
-        "provider": provider,
-        "model": model,
-        "cwd": str(workspace),
-        "dsh_home": str(dsh_home),
-    }
-    if reasoning_effort is not None:
-        config["reasoning_effort"] = reasoning_effort
-    if max_tokens is not None:
-        config["max_tokens"] = max_tokens
-    if cordis is not None:
-        config["patches"] = (str(cordis.expanduser().resolve()),)
-    if runtime_bin is not None:
-        config["dsh_bin"] = runtime_bin
-    if request_timeout_seconds is not None:
-        config["request_timeout_seconds"] = request_timeout_seconds
-    if env:
-        config["env"] = dict(env)
-    return config
 
 
 def _sdk_runtime_pin(runtime_bin: Path | None = None) -> dict[str, Any]:

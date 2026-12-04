@@ -30,6 +30,8 @@ reject.
 
 from __future__ import annotations
 
+from ...hosts.oar_client import oar_execution_engine_selected
+
 import argparse
 import importlib.util
 from collections.abc import Mapping, Sequence
@@ -420,7 +422,7 @@ def managed_executor_binding_from_host_args(
         host,
         environ=environ,
         module_probe=module_probe,
-        ordinary_dsh_uses_oar=True,
+        ordinary_dsh_uses_oar=oar_execution_engine_selected(dict(environ) if environ is not None else None),
         dsh_runner_configured=bool(turn_host_arg_option(host_args, "--dsh-runner", strip=False)),
         provider=(
             turn_host_arg_option(host_args, "--dsh-provider")
