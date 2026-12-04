@@ -611,7 +611,7 @@ DSH 管家 Chat 仍是单段、只读、无跨 turn 宿主会话的 profile；`t
 这个限制不能泛化到所有已有 profile。
 
 显式[Goal Chat LoopX profile](../../reference/goal-chat-continuation.md)已持久记录
-accepted delegation wake intent，经 [`pump_delegation_wakes`](../../../loopx/chat_loopx_mode.py)
+accepted delegation wake intent，经 [`pump_delegation_wakes`](../../../loopx/chat/loopx_mode.py)
 与 typed collaboration owner 接续。它固定原对话，用 intent 派生 Turn identity，
 lead active/paused 时保留 pending，拒绝 stopped/rebound/missing owner；provider
 启动证据仍不同于 worker 启动。沿这条有界路径验证既有[终结/重连矩阵](desktop-execution-frontends-v0.md#delivery-intent-does-not-choose-the-wake-policy)：

@@ -17,6 +17,7 @@ from ..control_plane.goals.acceptance import (
 )
 from ..control_plane.quota.execution_preparation import RefreshTaskLeaseUnavailable
 from ..control_plane.quota.settlement import SettlementIdentity
+from ..control_plane.todos.completion_validation_accountability import AccountableCompletionPending
 from ..control_plane.todos.list_readback import list_goal_todos
 from ..control_plane.todos.mutation_api import (
     add_goal_todo, complete_goal_todo, supersede_goal_todo, update_goal_todo,
@@ -143,7 +144,10 @@ def refresh_turn_candidate(
         return refresh_state_fn(**kwargs)
     try:
         return refresh_state_fn(**kwargs)
-    except RefreshTaskLeaseUnavailable:
+    except (RefreshTaskLeaseUnavailable, AccountableCompletionPending):
+        # The original Turn can resume after its prerequisite is restored.
+        # Keep its saved result and independent validation available to the
+        # Todo completion owner.
         raise
     except (
         ReplanWritebackRejected,

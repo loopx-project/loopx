@@ -712,3 +712,92 @@ def test_interrupted_receiver_projection_exports_and_replays(source_goal, tmp_pa
     with pytest.raises(ValueError, match="conflicting request control"):
         convert(owner, blocked, "file")
     assert not blocked.exists()
+
+
+def test_request_amendment_entrypoints_share_one_effect_runtime_scope(source_goal, monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    f = source_goal
+    rid = _request(f)["request_id"]
+    before = _control(f, rid, "inspect")["view"]
+    fail_rid = _request(f)["request_id"]
+    fail_before = _control(f, fail_rid, "inspect")["view"]
+
+    real_fp = effect_runtime._runtime_fingerprint
+    real_req_fp = effect_runtime._runtime_fingerprint_for_request
+    counts = {"fp": 0, "rpc": 0}
+    fail_on_rpc = None
+
+    def spy_fp():
+        counts["fp"] += 1
+        return real_fp()
+
+    def spy_req_fp():
+        counts["rpc"] += 1
+        if fail_on_rpc is not None and counts["rpc"] == fail_on_rpc:
+            raise RuntimeError("injected rpc failure")
+        return real_req_fp()
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fp)
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint_for_request", spy_req_fp)
+
+    revised = control_request(
+        registry_path=f["registry"], runtime_root=f["runtime"], goal_ref=f["ref"],
+        receiver_agent_id="agent-a", request_id=rid, actor_agent_id="agent-b",
+        operation="revise",
+        parameters={
+            "operation_id": "scope-revise", **_basis(before),
+            "brief": {**BRIEF, "purpose": "Revised scope check"}, "reason": "Scoped check",
+        },
+        execute=True,
+    )
+    assert revised["ok"] is True
+    assert counts["rpc"] >= 2
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    counts["fp"] = 0
+    counts["rpc"] = 0
+    cancelled = control_request(
+        registry_path=f["registry"], runtime_root=f["runtime"], goal_ref=f["ref"],
+        receiver_agent_id="agent-a", request_id=rid, actor_agent_id="agent-b",
+        operation="cancel",
+        parameters={
+            "operation_id": "scope-cancel", **_basis(revised["view"]),
+            "reason": "Scoped cancel check",
+        },
+        execute=True,
+    )
+    assert cancelled["ok"] is True
+    assert counts["rpc"] >= 3
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    counts["fp"] = 0
+    counts["rpc"] = 0
+    recovered = recover_request_amendment(
+        registry_path=f["registry"], runtime_root=f["runtime"], goal_ref=f["ref"],
+        receiver_agent_id="agent-a", request_id=rid, actor_agent_id="agent-b", execute=False,
+    )
+    assert recovered["view"]["request_id"] == rid
+    assert counts["rpc"] >= 1
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    counts["fp"] = 0
+    counts["rpc"] = 0
+    fail_on_rpc = 2
+    with pytest.raises(RuntimeError, match="injected rpc failure"):
+        control_request(
+            registry_path=f["registry"], runtime_root=f["runtime"], goal_ref=f["ref"],
+            receiver_agent_id="agent-a", request_id=fail_rid, actor_agent_id="agent-b",
+            operation="revise",
+            parameters={
+                "operation_id": "scope-fail-revise", **_basis(fail_before),
+                "brief": {**BRIEF, "purpose": "Injected failure check"}, "reason": "Scoped fail",
+            },
+            execute=True,
+        )
+    assert counts["rpc"] == 2
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
