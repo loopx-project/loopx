@@ -15,7 +15,12 @@ import {
   probeOarRuntime,
   resolveOarRuntimeId,
 } from "../../loopx/control_plane/oar/runtime_loader.ts";
-import { OarSessionHub } from "../../loopx/control_plane/oar/session_hub.ts";
+import {
+  OarSessionHub,
+  decodeAnswerQuestionParams,
+  decodeOpenSessionParams,
+  decodeSendPromptParams,
+} from "../../loopx/control_plane/oar/session_hub.ts";
 import {
   DEFAULT_RETAINED_BYTES,
   buildLoopxSessionOptions,
@@ -284,4 +289,142 @@ test("OarSessionHub runs persistent multi-turn scripted session, steering, abort
   assert.equal(closed.closed, true);
   assert.equal(hub.activeSessionCount, 0);
   assert.ok(Array.isArray(loadedOarRuntimeIds()));
+});
+
+test("OarSessionHub rejects overlapping prompts before replacing active turn authorization", async t => {
+  const dir = await tempDir(t, "oar-overlap-");
+  const runtime = scriptedRuntime({
+    id: "scripted-overlap",
+    model: "scripted-v1",
+    turn: async (turn) => {
+      await sleep(120);
+      turn.say(`completed:${turn.input}`);
+    },
+  });
+
+  const hub = new OarSessionHub({
+    runtimeResolver: async () => runtime,
+  });
+  t.after(() => hub.disposeAll());
+
+  await hub.openSession({
+    sessionKey: "sess-overlap",
+    runtimeId: "scripted-overlap",
+    cwd: dir,
+    permissionMode: "workspace_write",
+    attachControlPlaneMcp: true,
+  });
+
+  const firstPromise = hub.sendPrompt({
+    sessionKey: "sess-overlap",
+    input: "first-turn",
+    grant: {
+      goalId: "goal-first",
+      turnId: "turn-first",
+      actorId: "actor-first",
+      allowWrite: true,
+    },
+  });
+
+  await sleep(20);
+
+  // Overlapping second prompt must fail with oar_session_busy WITHOUT revoking
+  // or replacing the first turn's active grant or abort controller.
+  await assert.rejects(
+    () =>
+      hub.sendPrompt({
+        sessionKey: "sess-overlap",
+        input: "second-turn",
+        grant: {
+          goalId: "goal-second",
+          turnId: "turn-second",
+          actorId: "actor-second",
+          allowWrite: false,
+        },
+      }),
+    (err: unknown) => {
+      assert.equal((err as { code?: string }).code, "oar_session_busy");
+      return true;
+    },
+  );
+
+  const firstResult = await firstPromise;
+  assert.equal(firstResult.kind, "ended");
+  assert.equal(firstResult.text, "completed:first-turn");
+});
+
+test("OAR RPC decoders translate snake_case payloads and validate answer_question", () => {
+  const opened = decodeOpenSessionParams({
+    runtime_id: "codex",
+    session_key: "sess-snake",
+    cwd: "/tmp/ws",
+    permission_mode: "read_only",
+    service_tier: "priority",
+    system_prompt: "sys",
+    append_system_prompt: "more",
+    additional_directories: ["/tmp/extra"],
+    disallowed_tools: ["Bash"],
+    launch_args: ["--flag"],
+    attach_control_plane_mcp: true,
+    retained_bytes: 2048,
+    user_questions: "host",
+    end_turn_processes_on_abort: true,
+  });
+  assert.equal(opened.runtimeId, "codex");
+  assert.equal(opened.sessionKey, "sess-snake");
+  assert.equal(opened.permissionMode, "read_only");
+  assert.equal(opened.serviceTier, "priority");
+  assert.equal(opened.systemPrompt, "sys");
+  assert.equal(opened.appendSystemPrompt, "more");
+  assert.deepEqual(opened.additionalDirectories, ["/tmp/extra"]);
+  assert.deepEqual(opened.disallowedTools, ["Bash"]);
+  assert.deepEqual(opened.launchArgs, ["--flag"]);
+  assert.equal(opened.attachControlPlaneMcp, true);
+  assert.equal(opened.retainedBytes, 2048);
+  assert.equal(opened.userQuestions, "host");
+  assert.equal(opened.endTurnProcessesOnAbort, true);
+
+  const prompt = decodeSendPromptParams({
+    session_key: "sess-snake",
+    input: "hello",
+    input_id: "req-1",
+    timeout_ms: 45_000,
+    grant: {
+      goal_id: "goal-1",
+      goal_instance_id: "gi-1",
+      turn_id: "turn-1",
+      actor_id: "agent-1",
+      lease_epoch: 2,
+      allow_write: true,
+      sqlite_authority_dir: "/tmp/auth",
+    },
+  });
+  assert.equal(prompt.sessionKey, "sess-snake");
+  assert.equal(prompt.inputId, "req-1");
+  assert.equal(prompt.timeoutMs, 45_000);
+  assert.equal(prompt.grant?.goalId, "goal-1");
+  assert.equal(prompt.grant?.turnId, "turn-1");
+  assert.equal(prompt.grant?.actorId, "agent-1");
+  assert.equal(prompt.grant?.allowWrite, true);
+
+  const answered = decodeAnswerQuestionParams({
+    session_key: "sess-snake",
+    request_id: "q-1",
+    answer: { kind: "answered", answers: { env: { selected: ["prod"], text: "us-east" } } },
+  });
+  assert.equal(answered.sessionKey, "sess-snake");
+  assert.equal(answered.requestId, "q-1");
+  assert.equal(answered.answer.kind, "answered");
+
+  const declined = decodeAnswerQuestionParams({
+    session_key: "sess-snake",
+    request_id: "q-2",
+    answer: { kind: "declined", reason: "cancelled" },
+  });
+  assert.equal(declined.answer.kind, "declined");
+
+  assert.throws(
+    () => decodeAnswerQuestionParams({ session_key: "sess-snake", request_id: "q-3", answer: { kind: "bad" } }),
+    /answer\.kind/,
+  );
 });

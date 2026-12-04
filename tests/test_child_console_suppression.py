@@ -112,7 +112,7 @@ class Captured:
 def test_node_probe_passes_no_console_creationflags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    captured = Captured(stdout="v22.22.3\n")
+    captured = Captured(stdout="v24.21.0\n")
     monkeypatch.setattr(node_probe_module.shutil, "which", lambda _name: str(tmp_path / "node"))
     monkeypatch.setattr(node_probe_module.subprocess, "run", captured.record)
     assert node_probe_module.probe_node().ready

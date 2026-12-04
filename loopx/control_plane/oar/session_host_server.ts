@@ -16,7 +16,12 @@ import { atomicWriteJson, withFileMutationLock } from "../effect_runtime_io.ts";
 import { retireRuntime } from "../effect_runtime_compile_cache.ts";
 import { isSupportedNodeVersion } from "../runtime/node_version.ts";
 import { requireNonEmptyString } from "../runtime_decode.ts";
-import { OarSessionHub, type OpenOarSessionParams, type SendPromptParams } from "./session_hub.ts";
+import {
+  OarSessionHub,
+  decodeAnswerQuestionParams,
+  decodeOpenSessionParams,
+  decodeSendPromptParams,
+} from "./session_hub.ts";
 
 export const OAR_HOST_INFO_SCHEMA = "loopx_oar_session_host_info_v0";
 const STARTUP_ERROR_SCHEMA = "loopx_oar_session_host_startup_error_v0";
@@ -108,33 +113,41 @@ async function handleMethod(method: string, params: JsonObject): Promise<Record<
         ...(params.include_models === true ? { includeModels: true } : {}),
       });
     case "oar.open_session":
-      return hub.openSession(params as unknown as OpenOarSessionParams);
+      return hub.openSession(decodeOpenSessionParams(params));
     case "oar.prompt":
-      return hub.sendPrompt(params as unknown as SendPromptParams);
+      return hub.sendPrompt(decodeSendPromptParams(params));
     case "oar.steer_or_queue":
       return hub.steerOrQueue({
-        sessionKey: requireNonEmptyString(params.session_key, "session_key"),
+        sessionKey: requireNonEmptyString(params.session_key ?? params.sessionKey, "session_key"),
         input: requireNonEmptyString(params.input, "input"),
-        ...(typeof params.input_id === "string" ? { inputId: params.input_id } : {}),
+        ...(typeof (params.input_id ?? params.inputId) === "string"
+          ? { inputId: String(params.input_id ?? params.inputId) }
+          : {}),
       });
     case "oar.abort":
-      return hub.abortTurn(requireNonEmptyString(params.session_key, "session_key"));
+      return hub.abortTurn(requireNonEmptyString(params.session_key ?? params.sessionKey, "session_key"));
+    case "oar.answer_question":
+      return hub.answerQuestion(decodeAnswerQuestionParams(params));
     case "oar.read_records":
       return hub.readRecords({
-        sessionKey: requireNonEmptyString(params.session_key, "session_key"),
-        ...(typeof params.after_seq === "number" ? { afterSeq: params.after_seq } : {}),
+        sessionKey: requireNonEmptyString(params.session_key ?? params.sessionKey, "session_key"),
+        ...(typeof (params.after_seq ?? params.afterSeq) === "number"
+          ? { afterSeq: Number(params.after_seq ?? params.afterSeq) }
+          : {}),
         ...(typeof params.limit === "number" ? { limit: params.limit } : {}),
-        ...(params.include_view === true ? { includeView: true } : {}),
+        ...((params.include_view ?? params.includeView) === true ? { includeView: true } : {}),
       });
     case "oar.sync_goal":
       return hub.syncGoal({
-        sessionKey: requireNonEmptyString(params.session_key, "session_key"),
+        sessionKey: requireNonEmptyString(params.session_key ?? params.sessionKey, "session_key"),
         objective: requireNonEmptyString(params.objective, "objective"),
         ...(typeof params.status === "string" ? { status: params.status } : {}),
-        ...(typeof params.token_budget === "number" ? { tokenBudget: params.token_budget } : {}),
+        ...(typeof (params.token_budget ?? params.tokenBudget) === "number"
+          ? { tokenBudget: Number(params.token_budget ?? params.tokenBudget) }
+          : {}),
       });
     case "oar.close_session":
-      return hub.closeSession(requireNonEmptyString(params.session_key, "session_key"));
+      return hub.closeSession(requireNonEmptyString(params.session_key ?? params.sessionKey, "session_key"));
     case "oar.shutdown": {
       shutdownRequested = true;
       const disposed = await hub.disposeAll();

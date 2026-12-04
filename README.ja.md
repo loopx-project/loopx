@@ -25,7 +25,7 @@
 ## 1 つのゴールから始める
 
 **1. LoopX を一度インストールします。** Python 3.11 以降と
-Node.js 22.22.3 以降（24 LTS を推奨）が必要です。
+Node.js 24.21.0 以降（24 LTS）が必要です。
 
 ```bash
 python3 -m pip install --upgrade loopx && loopx workflow-skills --install
