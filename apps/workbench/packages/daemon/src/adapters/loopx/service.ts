@@ -10,7 +10,7 @@ import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, LOOPX
 import { goalContextBlock } from './context.js';
 import { applyProposal, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
 import { coreUrl } from './proxy.js';
-import { cliFromEnv, GoalStateCache, GoalStatusUnavailable, readGoalState, type GoalState, type LoopxCli } from './status.js';
+import { cliFromEnv, GoalStateCache, GoalStatusUnavailable, readControllerTurn, readGoalState, submitControllerInput, type GoalState, type LoopxCli } from './status.js';
 import type { LoopxLookup, SessionLoopx } from '../../session-enrich.js';
 
 export interface LoopxDeps {
@@ -44,9 +44,14 @@ const asText = (v: unknown, field: string, max = 4000): string => {
   return v.trim();
 };
 
-async function body(req: IncomingMessage): Promise<any> {
+async function body(req: IncomingMessage, maxBytes = Infinity): Promise<any> {
   const chunks: Buffer[] = [];
-  for await (const c of req) chunks.push(c as Buffer);
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).byteLength;
+    if (size > maxBytes) throw new HttpError(413, 'Request body is too large');
+    chunks.push(chunk as Buffer);
+  }
   if (!chunks.length) return {};
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new HttpError(400, 'invalid JSON body'); }
 }
@@ -873,6 +878,41 @@ export class LoopxService implements LoopxHooks {
     catch (err) { return { binding, state: null, freshness: 'unavailable', observedAt, error: err instanceof Error ? err.message : String(err) }; }
   }
 
+  private async controllerTurn(threadId: string, query: URLSearchParams, input?: { workerSequence: number; operationId: string; text: string }) {
+    if (!this.manager) throw new HttpError(503, 'Original Turn reader is unavailable');
+    const subject = input || query.size > 0 ? {
+      goalId: asText(query.get('goalId'), 'goalId', 200),
+      agentId: asText(query.get('agentId'), 'agentId', 200),
+      turnKey: asText(query.get('turnKey'), 'turnKey', 71),
+    } : undefined;
+    if (subject && !/^sha256:[a-f0-9]{64}$/.test(subject.turnKey)) throw new HttpError(400, 'Invalid Turn key');
+    const thread = this.manager.getThread(threadId);
+    if (!this.cli.registry && !subject) return null;
+    if (!this.cli.registry) throw new HttpError(503, 'Original Turn reader is unavailable');
+    const session = thread.agentSessionId;
+    const binding = this.bindings.get(threadId);
+    if (!session || this.deps.adapters.get(thread.agent)?.id !== 'codex') {
+      if (!subject) return null;
+      throw new HttpError(409, 'Conversation does not match the original Controller');
+    }
+    if ((binding && subject && binding.goalId !== subject.goalId) || !isWithinWorkdirs(thread.cwd, this.deps.dirs.all())) {
+      throw new HttpError(409, 'Conversation does not match the original Controller');
+    }
+    const requested = input && subject
+      ? submitControllerInput(this.cli, subject.goalId, subject.agentId, subject.turnKey, session, input)
+      : readControllerTurn(this.cli, session, subject);
+    const turn = await requested.catch((error: Error) => {
+      throw new HttpError(409, 'Original Controller Turn is unavailable', { code: error.message });
+    });
+    const current = this.manager.getThread(threadId);
+    if (current.agentSessionId !== session || current.cwd !== thread.cwd || this.bindings.get(threadId) !== binding
+        || (binding && turn && 'goalId' in turn && turn.goalId !== binding.goalId)
+        || !isWithinWorkdirs(current.cwd, this.deps.dirs.all())) {
+      throw new HttpError(409, 'Conversation changed during the original Turn read');
+    }
+    return turn;
+  }
+
   async health() {
     const core = await fetch(new URL('/healthz', this.core), { signal: AbortSignal.timeout(3000) }).then((r) => r.ok, () => false);
     return { core: { ok: core, url: this.core.origin } };
@@ -905,6 +945,18 @@ export class LoopxService implements LoopxHooks {
     if (path === '/api/loopx/launch/join' && method === 'POST') { send(res, 200, await this.join(await body(req))); return true; }
     const goal = /^\/api\/loopx\/goal\/([^/]+)$/.exec(path);
     if (goal && method === 'GET') { send(res, 200, await this.goal(decodeURIComponent(goal[1]), url.searchParams.get('refresh') === '1')); return true; }
+    const turn = /^\/api\/loopx\/controller-turn\/([^/]+)$/.exec(path);
+    if (turn && method === 'GET') { send(res, 200, await this.controllerTurn(decodeURIComponent(turn[1]), url.searchParams)); return true; }
+    if (turn && method === 'POST') {
+      const input = await body(req, 32 * 1024);
+      if (!input || typeof input.text !== 'string' || !input.text.trim() || Buffer.byteLength(input.text) > 4096
+          || typeof input.operationId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(input.operationId)
+          || !Number.isSafeInteger(input.workerSequence) || input.workerSequence < 1) {
+        throw new HttpError(400, 'Expected text, operationId and the observed Worker sequence');
+      }
+      send(res, 202, await this.controllerTurn(decodeURIComponent(turn[1]), url.searchParams, input));
+      return true;
+    }
     return false;
   }
 }

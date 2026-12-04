@@ -875,6 +875,53 @@ daemon 能重接原 ID，并返回一次首轮结果。缺少命名 RPC 的 prov
 恢复时原生 ID 缺失或不匹配，会在下一条原生请求前停止启动。随后可重试打开原 ID。
 [Codex 适配器](../../../apps/workbench/packages/daemon/src/adapters/codex.ts)
 
+File 和 SQLite 演练中，将 C1 Controller 会话导入 Workbench 后可读到真实原生历史。
+Workbench 的普通回复会推进该历史。C1 随后拒绝过期前驱，原日志与一次扣额得以保留。
+Workbench 接入受管角色时，操作者输入须通过 C1 的原工作绑定，再推进角色会话。
+
+C1 在每次角色调用启动前写入原日志，在另一角色继续前记录上一次调用的返回。
+执行期间，CLI 查看和监听可读最近一次提交的检查点，展示各角色的调用序号和结果是否
+已观测，省略原生 ID 和输入。Workbench daemon 重启后，可从导入的 Controller 对话
+指向并读取同一个原 Turn。Core 对照同一日志快照校验 Goal 创建身份、Agent、Turn key
+和原生 Controller 会话。读取沿用原尝试和额度状态。
+
+本地双角色预览可显式开启操作者补充。daemon 提交 Worker 调用序号、原
+Controller 绑定和输入操作 ID。Core 持久化保留后，以既有只读工作区权限恢复原
+Controller。同一对话读回可以取到回应。File 和 SQLite 演练均保持原 Worker
+等待，直到操作者读到实质回应。后续 Controller 决策采用补充要求，独立校验器
+验收了改动后的产物。daemon 重启和提交重试沿用原保留记录。
+
+打开已导入的 Workbench 对话时，Core 从观测到的原生 Controller 会话定位 Turn，
+并校验 Goal 创建身份。使用对话原输入框可向这个 Turn 提交补充。对话展示操作者
+的消息、实际回应及 Worker 检查点，原生历史按需展开。重新打开对话可读回同一状态。
+首次读回失败时，输入框保留草稿并提供重试。Core 的命令目录确认缺少 Controller 会话读回时，
+仍可使用普通 Codex 输入框。执行进程丢失时，结果标为待核对。
+对话内「停止 Goal」复用既有操作者生命周期操作，
+确认时绑定原 Turn 读到的 Goal 来源。该操作停止整个 Goal 的推进，并请求中断正在运行的工作。
+对话分别显示停止请求已接受、执行进程退出以及待核对的回应。File 和 SQLite 本地演练安装
+同版 Core 与 Workspace wheel，在两侧模型响应都保持等待时从浏览器操作。取消确认时无状态变更，
+确认后两个原生进程退出。daemon 重启并重开对话后仍可读回停止请求和待核对的原回应，
+恢复零重派、零新增扣额。
+
+同优先级的操作者补充在原 Turn 按接收顺序保留。本地预览允许同时有五条未回应的补充，
+每个 Turn 最多保留二十条用于读回和重试。已接收的操作 ID 重试时沿用原回执。
+Worker 返回记录落盘后，该次调用关闭接收。原 Controller 先处理已接收的补充，
+再评估 Worker 的结果。Stop 可以中断任一角色，无需等待回应。对话分别显示已经派送、
+回应仍待核对的补充和仍在队列中的补充。历史单条记录仍可补读。Router 转达、跨来源
+因果顺序与持续输入的公平性仍待单独验收。
+
+同版 wheel 的 File 和 SQLite Workbench 演练均接收五条补充并明确拒收第六条。
+daemon 重启后重试已接收的操作，返回原回执。Worker 返回时还有三条补充待处理。
+原 Controller 依次回应全部五条，评估时采用修订要求。独立校验通过，原 Turn 结算一次。
+两种后端的满队列 Stop 均中断了两个原生进程。重启后，已派送的一条回应待核对，
+其余四条仍保存在队列中。恢复零重派、零新增扣额。
+
+Controller 回应补充期间，原 Worker 继续由自己的进程监督路径读回。Worker 返回落盘后，
+该次调用关闭接收。同一个 Controller 先完成已接收的回应，再评估 Worker 结果。
+File 和 SQLite 的 Core wheel 实装演练中，首条回应仍等待时就读到了原 Worker 返回。
+该次调用拒收新的补充，已接收的输入重试返回原回执，其余四条先完成回应，再由独立校验器验收，
+原 Turn 只结算一次。
+
 ### C1 基线边界与复用盘点
 
 完整字段、消费者与验证细节见[契约与上下文迁移附录](controller-executor-unified-contract-v0/contract-and-context.zh-CN.md#c1-基线边界与复用盘点)。

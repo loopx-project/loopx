@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -12,6 +12,7 @@ import {
 } from "../../loopx/control_plane/effect_runtime_io.ts";
 import { commitTurnJournal } from "../../loopx/control_plane/turn_driver/turn_journal_effects.ts";
 import { interpretTurnJournal } from "../../loopx/control_plane/turn_driver/turn_journal.ts";
+import { advanceControllerInput, projectControllerInput, queueControllerInput } from "../../loopx/control_plane/turn_driver/controller_input.ts";
 
 const turnKey = `sha256:${"a".repeat(64)}`;
 const todoId = "todo_fixture0001";
@@ -210,6 +211,118 @@ test("native role observations stay distinct and append-only in the original Hos
     await assert.rejects(commitTurnJournal({path, journal: usage({controller: {...counters, output_tokens: 4}})}),
       /Final native role usage and session observations are immutable/);
     await assert.rejects(commitTurnJournal({path, journal: observed}), /Final native role usage and session observations are immutable/);
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
+test("native calls keep the input identity until that role returns", async () => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-journal-native-call-"));
+  const path = join(root, "turn.json");
+  try {
+    const snapshot = journal();
+    (snapshot.plan as Record<string, unknown>).host = {
+      kind: "codex-cli", execution_mode: "isolated-headless", codex_role_preview: "a".repeat(64),
+    };
+    const controller = {sequence: 1, input_sha256: "b".repeat(64), returned: false};
+    const worker = {sequence: 1, input_sha256: "c".repeat(64), returned: false};
+    const returned = {...controller, returned: true};
+    const observation = (native_calls: Record<string, unknown>, sessions: Record<string, string> = {}) => ({
+      ...snapshot, host_attempt_count: 1, codex_role_observation: {attempt: 1, sessions, native_calls},
+    });
+    await assert.rejects(commitTurnJournal({path, journal: observation({controller})}), /new Turn journal/);
+    await commitTurnJournal({path, journal: snapshot});
+    await commitTurnJournal({path, journal: observation({controller})});
+    const confirmed = {controller: "control"};
+    await assert.rejects(commitTurnJournal({path, journal: observation({
+      controller: {...controller, input_sha256: "d".repeat(64)},
+    }, confirmed)}), /cannot replace or skip/);
+    await assert.rejects(commitTurnJournal({path, journal: observation({
+      controller: {...controller, sequence: 2},
+    }, confirmed)}), /codex_role_observation_invalid/);
+    await assert.rejects(commitTurnJournal({path, journal: observation({
+      controller: returned, worker,
+    }, confirmed)}), /previous role's durable return/);
+    await commitTurnJournal({path, journal: observation({controller: returned}, confirmed)});
+    await commitTurnJournal({path, journal: observation({controller: returned, worker}, confirmed)});
+    await assert.rejects(commitTurnJournal({path, journal: observation({
+      controller: returned, worker: {...worker, returned: true},
+    }, confirmed)}), /codex_role_observation_invalid/);
+    const both = {...confirmed, worker: "work"};
+    const workerReturned = {...worker, returned: true};
+    const nextController = {...controller, sequence: 2, input_sha256: "d".repeat(64)};
+    await assert.rejects(commitTurnJournal({path, journal: observation({
+      controller: nextController, worker: workerReturned,
+    }, both)}), /previous role's durable return/);
+    await commitTurnJournal({path, journal: observation({controller: returned, worker: workerReturned}, both)});
+    await commitTurnJournal({path, journal: observation({
+      controller: nextController, worker: workerReturned,
+    }, both)});
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
+test("original Controller inbox preserves legacy, ordering, capacity and exactly-once reservation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-controller-input-"));
+  const path = join(root, "goals", "fixture-goal", "turns", `${turnKey.slice(7)}.json`);
+  try {
+    const plan = journal();
+    (plan.plan as Record<string, unknown>).host = {
+      kind: "codex-cli", execution_mode: "isolated-headless", codex_role_preview: "a".repeat(64),
+      codex_role_native_profile: "b".repeat(64), codex_role_creation_binding: "c".repeat(64), codex_role_operator_input: true,
+    };
+    const controller = {sequence: 1, input_sha256: "d".repeat(64), returned: false};
+    const worker = {sequence: 1, input_sha256: "e".repeat(64), returned: false};
+    const retained = (native_calls: Record<string, unknown>, sessions: Record<string, string>) => ({
+      ...plan, host_attempt_count: 1, codex_role_observation: {attempt: 1, sessions, native_calls},
+    });
+    await commitTurnJournal({path, journal: plan});
+    await commitTurnJournal({path, journal: retained({controller}, {})});
+    const returned = {...controller, returned: true};
+    await commitTurnJournal({path, journal: retained({controller: returned}, {controller: "original"})});
+    await commitTurnJournal({path, journal: retained({controller: returned, worker}, {controller: "original", worker: "worker"})});
+    const submit = {runtime_root: root, turn_key: turnKey, goal_id: "fixture-goal", agent_id: "fixture-agent",
+      controller_session_id: "original", worker_sequence: 1, operation_id: "input-id", text: "Use revision three"};
+    await assert.rejects(queueControllerInput({...submit, worker_sequence: 2}), /Worker call changed/);
+    const receipts = await Promise.all([queueControllerInput(submit), queueControllerInput(submit)]);
+    assert.deepEqual(receipts.map(value => value.replayed).sort(), [false, true]);
+    await assert.rejects(queueControllerInput({...submit, text: "conflicting input"}), /different content/);
+    const inputPath = join(dirname(path), "controller-input", `${turnKey.slice(7)}.json`);
+    const legacy = JSON.stringify({schema_version: "loopx_controller_input_v0", turn_key: turnKey, attempt: 1,
+      worker_sequence: 1, operation_id: "input-id", text: "Use revision three", received_at: "2026-12-03T00:00:00Z"});
+    await writeFile(inputPath, legacy);
+    const execution = {journal_path: path, turn_key: turnKey, worker_sequence: 1};
+    assert.equal((await queueControllerInput(submit)).replayed, true);
+    assert.equal(await readFile(inputPath, "utf8"), legacy);
+    const next = Array.from({length: 4}, (_, index) => ({...submit,
+      operation_id: `question-${index}`, text: `Question ${index}`}));
+    for (const item of next) assert.equal((await queueControllerInput(item)).replayed, false);
+    await assert.rejects(queueControllerInput({...submit, operation_id: "overflow"}), /capacity reached/);
+    assert.equal((await projectControllerInput(execution)).has_capacity, false);
+    assert.equal((await queueControllerInput(next[3])).replayed, true);
+    assert.deepEqual(await advanceControllerInput(execution), {input: {operation_id: "input-id", text: "Use revision three"}});
+    // An unconfirmed native call cannot be sent again or let a later item leapfrog it.
+    assert.deepEqual(await advanceControllerInput(execution), {input: null});
+    await assert.rejects(advanceControllerInput({...execution, operation_id: "other", answer: "wrong"}), /reserved input/);
+    await advanceControllerInput({...execution, operation_id: "input-id", answer: "Revision three is pending"});
+    await advanceControllerInput({...execution, operation_id: "input-id", answer: "Revision three is pending"});
+    await assert.rejects(advanceControllerInput({...execution, operation_id: "input-id", answer: "different"}), /reserved input/);
+    const projected = await projectControllerInput(execution);
+    assert.deepEqual(projected.input, {operation_id: "input-id", worker_sequence: 1, dispatched: true, answer: "Revision three is pending"});
+    assert.equal(projected.has_capacity, true);
+    const inputs = projected.inputs as {operation_id: string; text?: string}[];
+    assert.deepEqual(inputs.map(input => input.operation_id), [submit.operation_id, ...next.map(item => item.operation_id)]);
+    assert.ok(inputs.every(input => input.text === undefined));
+    await commitTurnJournal({path, journal: retained({controller: returned, worker: {...worker, returned: true}},
+      {controller: "original", worker: "worker"})});
+    await assert.rejects(queueControllerInput({...submit, operation_id: "too-late"}), /Worker call changed/);
+    for (const item of next) {
+      assert.deepEqual(await advanceControllerInput(execution), {input: {operation_id: item.operation_id, text: item.text}});
+      await advanceControllerInput({...execution, operation_id: item.operation_id, answer: "Seen"});
+    }
+    assert.deepEqual(await advanceControllerInput(execution), {input: null});
+    assert.equal((await queueControllerInput(submit)).replayed, true);
   } finally {
     await rm(root, {recursive: true, force: true});
   }

@@ -116,6 +116,7 @@ import { useLoopxStatus } from './loopx/use-status';
 import { needsYouGoalIds, sortGoalTree } from './loopx/status';
 import { ActivityPage } from './components/ActivityPage';
 import { LoopxGoalGroup } from './components/LoopxGoalGroup';
+import { ControllerConversation, ControllerTurnNotice, useControllerTurn } from './loopx/controller-turn';
 import { drivenByApp } from './loopx/session';
 import { GoalConfirm, GoalPermissionPicker, LoopxToggle } from './components/LoopxGoal';
 import { SendCancelled } from './drafts';
@@ -961,6 +962,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     return null;
   }, [timeline.items]);
   const selected = threads.find((t) => t.id === selectedId) ?? null;
+  const selectedAdapter = selected ? agents.find(agent => agent.id === selected.agent)?.adapter ?? selected.agent : null;
+  const controller = useControllerTurn(token, !api.demo && !hostId && selectedAdapter === 'codex' ? selected?.id ?? null : null, selected?.agentSessionId);
   const threadPending = !selected && (Boolean(threadLink) || (Boolean(selectedId) && !threadsKnown));
   // Her own conversation is told apart by the hub's answer, never by its agent or title.
   const [routerThreadId, setRouterThreadId] = useState<string | null>(() => (api.demo ? null : cachedRouterThreadId(api.host)));
@@ -3486,25 +3489,25 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           </div>
         ) : (
         <div key="thread" className="scroller" ref={scrollerRef} data-note-target={composerDraftKey} data-note-thread={selectedId ?? undefined} onScroll={onScroll} {...gestureProps}>
-          {selected && <TurnRuler key={selected.id} threadId={selected.id} scrollerRef={scrollerRef} previews={turnPreviewMap} turnIds={rulerTurnIds} onJump={turnId => setJump({ threadId: selected.id, turnId })} />}
-          {selected && eventsLoading && <ConversationSkeleton />}
+          {selected && !controller.turn && !controller.discovering && <TurnRuler key={selected.id} threadId={selected.id} scrollerRef={scrollerRef} previews={turnPreviewMap} turnIds={rulerTurnIds} onJump={turnId => setJump({ threadId: selected.id, turnId })} />}
+          {selected && (controller.discovering || (!controller.turn && eventsLoading)) && <ConversationSkeleton />}
           {showcase && selected && !eventsLoading && !timeline.items.length && showcase.intro(selected.id)}
-          {selected ? (
+          {selected ? !controller.discovering && (!controller.unavailable || controller.turn) && <ControllerConversation key={selected.id} turn={controller.turn}>
             <ThreadView
               key={selected.id}
               historyApi={api ?? undefined}
-              onQuote={(quote, turnId, threadId) => {
+              onQuote={controller.turn ? undefined : (quote, turnId, threadId) => {
                 const id = `note-${Date.now()}`;
                 setNoteSignal({ draftKey: composerDraftKey, note: { id, quote, comment: '', nonce: Date.now(), ...(threadId && threadId !== selectedId ? { source: { threadId, turnId } } : {}) } });
               }}
-              onMessageContext={!demo && !voice.state.active && !writing ? async (text, turnId, threadId) => {
+              onMessageContext={!controller.turn && !demo && !voice.state.active && !writing ? async (text, turnId, threadId) => {
                 const scope = composerScope;
                 const source = await messageSnapshot(text, turnId, threadId);
                 if (composerScopeRef.current !== scope) return;
                 const value = await api.createReference({ kind: 'message', ...source });
                 if (composerScopeRef.current === scope) setMessageReference({ scope, value, nonce: Date.now() });
               } : undefined}
-              onHandToAssistant={!demo ? async (text, turnId, threadId) => setAssistantMessage(await messageSnapshot(text, turnId, threadId)) : undefined}
+              onHandToAssistant={!controller.turn && !demo ? async (text, turnId, threadId) => setAssistantMessage(await messageSnapshot(text, turnId, threadId)) : undefined}
               historyThreadId={selected.id}
               historyTitle={selected.title}
               items={threadItems}
@@ -3534,25 +3537,25 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               // The button appears the moment the log says a turn is over; the thread list hears of it
               // a beat later, so the log's word on whether a turn is running is the one to go by.
               onFork={
-                !selected.archivedAt
+                !controller.turn && !selected.archivedAt
                   ? (turnId) => threadActions.forkAt(
                       { ...selected, status: timeline.running || (!historyReady && selected.status === 'running') ? 'running' : 'idle' },
                       turnId,
                     )
                   : undefined
               }
-              onHandoff={!selected.archivedAt ? () => threadActions.handoff(selected) : undefined}
+              onHandoff={!controller.turn && !selected.archivedAt ? () => threadActions.handoff(selected) : undefined}
               forkAnyTurn={Boolean(activeCaps?.forkAt)}
               revision={historyRevision}
               onEdit={
-                selected.agentSessionId && activeCaps?.editMessage
+                !controller.turn && selected.agentSessionId && activeCaps?.editMessage
                   ? async (turnId, edit) => {
                       stickToBottom.current = true;
                       await api.editTurn(selected.id, turnId, edit);
                     }
                   : undefined
               }
-              takeover={outOfPlan ? {
+              takeover={!controller.turn && outOfPlan ? {
                 label: takeoverLabel,
                 busy: takingOver,
                 go: takeoverChoice ? () => {
@@ -3561,7 +3564,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 } : undefined,
                 choose: () => threadActions.forkSubchat(selected),
               } : null}
-              resume={!api.demo && selected.autoHandover?.resume !== undefined ? {
+              resume={!controller.turn && !api.demo && selected.autoHandover?.resume !== undefined ? {
                 armed: Boolean(selected.autoHandover.resume),
                 resetsAt: selected.autoHandover.resume?.resetsAt ?? null,
                 error: selected.autoHandover.resume?.lastError,
@@ -3576,12 +3579,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 },
               } : null}
             />
-          ) : (
+          </ControllerConversation> : (
             <div className="empty">
               <h2>{draftScratch ? t('app.emptyScratch') : t('app.emptyIn', folderName(draftCwd))}</h2>
             </div>
           )}
-          {selected && <AutoHandoverNotice api={api} thread={selected} agents={agents} onOpenThread={openThreadById} />}
+          {selected && !controller.turn && <AutoHandoverNotice api={api} thread={selected} agents={agents} onOpenThread={openThreadById} />}
         </div>
         )}
 
@@ -3623,20 +3626,29 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           draftKey={composerDraftKey}
           draftGeneration={draftGeneration}
           voiceControls={voice.state.active ? <VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={() => void voice.stop()} /> : undefined}
-          running={voice.state.active ? false : running}
-          disabled={modeBusy}
-          sendDisabled={!selected && ((!draftCwd && !draftScratch) || modelPreferences.status !== 'ready')}
-          placeholder={voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : t('app.placeholder.continue')) : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(draftCwd))}
-          onSend={voice.state.active ? async (text, images, _mentions, videos = []) => {
+          running={voice.state.active || controller.turn ? false : running}
+          disabled={modeBusy || Boolean(controller.turn && !controller.canSend)}
+          sendDisabled={controller.discovering || controller.unavailable || (controller.turn ? !controller.canSend : !selected && ((!draftCwd && !draftScratch) || modelPreferences.status !== 'ready'))}
+          sendLabel={controller.turn ? () => t('loopx.controller.send') : undefined}
+          placeholder={controller.turn ? t(controller.canSend ? 'loopx.controller.placeholder' : 'loopx.controller.readOnly') : voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : t('app.placeholder.continue')) : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(draftCwd))}
+          onSend={controller.turn ? async (text, images, mentions, videos = [], _created, refs) => {
+            try {
+              if (images.length || mentions?.length || videos.length || refs?.length) throw new Error(t('loopx.controller.textOnly'));
+              await controller.send(text);
+            } catch (error) {
+              handleError(error);
+              throw error;
+            }
+          } : voice.state.active ? async (text, images, _mentions, videos = []) => {
             try { await voice.appendText(text, images.map(img => ({ data: img.data, mimeType: img.mimeType })), await Promise.all(videos.map(async video => (await api.uploadVideo(selectedId!, video.file)).id))); }
             catch (error) { handleError(error); throw error; }
           } : send}
-          referenceSource={!demo && !voice.state.active ? { api, cwd: activeCwd, threadId: selected?.id, sourceId: selected?.forkedFrom ?? selected?.handover?.sourceId } : undefined}
+          referenceSource={!controller.turn && !demo && !voice.state.active ? { api, cwd: activeCwd, threadId: selected?.id, sourceId: selected?.forkedFrom ?? selected?.handover?.sourceId } : undefined}
           reference={messageReference?.scope === composerScope ? messageReference : null}
           onReferenceConsumed={id => setMessageReference(current => current?.value.id === id ? null : current)}
-          mentionOptions={collaborationOptions}
+          mentionOptions={controller.turn ? [] : collaborationOptions}
           mentionIcon={collaborationIcon}
-          collaboration={!draftTeam && !selected?.coordination?.team && (activeCaps?.coordination || selected?.coordination) ? collaborationControl : undefined}
+          collaboration={!controller.turn && !draftTeam && !selected?.coordination?.team && (activeCaps?.coordination || selected?.coordination) ? collaborationControl : undefined}
           collaborationActive={Boolean(selected?.coordination || draftCollaboration)}
           mentionExtra={(m) => { const a = agents.find((v) => v.id === m.id) ?? remoteAgents.find((v) => v.id === m.id); return a ? memberModel(a) : null; }}
           onBrowseMentionDir={(m, choose) => {
@@ -3648,17 +3660,17 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           mentionDirectories={coordination?.directories ?? (collaborationDirectories.length ? collaborationDirectories : [activeCwd])}
           onStop={stop}
           header={header}
-          writingMode={draftTeam ? undefined : { active: !!writing, disabled: writingBusy, onChange: active => void changeWriting(active ? 'draft' : null) }}
-          takeover={outOfPlan && !voice.state.active ? { from: agentLabel(selected!.agent), current: selected!.agent, go: (agent, note) => threadActions.forkContinue(selected!, { agent }, note || undefined) } : undefined}
-          banner={<>{selected && !api.demo && drivenByApp(selected.loopxInfo, selected.origin) && <p className="loopx-driven" role="status">{t('loopx.driven')}</p>}{writing && !draftTeam && <WritingBar writing={writing} busy={writingBusy} onStage={stage => void changeWriting(stage)} onEnd={() => void changeWriting(null)}
+          writingMode={draftTeam || controller.turn ? undefined : { active: !!writing, disabled: writingBusy, onChange: active => void changeWriting(active ? 'draft' : null) }}
+          takeover={!controller.turn && outOfPlan && !voice.state.active ? { from: agentLabel(selected!.agent), current: selected!.agent, go: (agent, note) => threadActions.forkContinue(selected!, { agent }, note || undefined) } : undefined}
+          banner={controller.turn || controller.unavailable ? <ControllerTurnNotice token={token} {...controller} /> : <>{selected && !api.demo && drivenByApp(selected.loopxInfo, selected.origin) && <p className="loopx-driven" role="status">{t('loopx.driven')}</p>}{writing && !draftTeam && <WritingBar writing={writing} busy={writingBusy} onStage={stage => void changeWriting(stage)} onEnd={() => void changeWriting(null)}
             onOpen={file => void openFileLink(file).catch(handleError)}
             habits={habitsPath ? { path: habitsPath, ready: habitsReady } : null}
             onCheckHabits={() => void checkWritingHabits()}
             onOpenHabits={path => void openFileLink(path).catch(handleError)} />}</>}
-          planMode={!draftTeam && activeCaps?.workModes?.includes('plan') ? { active: workMode === 'plan', disabled: running || modeBusy, onChange: active => void changeWorkMode(active ? 'plan' : 'execute') } : undefined}
-          left={draftTeam ? undefined : left}
-          right={draftTeam ? undefined : right}
-          composerActions={<>
+          planMode={!controller.turn && !draftTeam && activeCaps?.workModes?.includes('plan') ? { active: workMode === 'plan', disabled: running || modeBusy, onChange: active => void changeWorkMode(active ? 'plan' : 'execute') } : undefined}
+          left={draftTeam || controller.turn ? undefined : left}
+          right={draftTeam || controller.turn ? undefined : right}
+          composerActions={controller.turn ? undefined : <>
             {!selected && !draftTeam && (api.demo || goalCap) && (
               // The demo has no hub to hand a Goal to: the mark stays, so the entry can be found, and says what it needs.
               <LoopxToggle active={draftLoopx} disabledReason={api.demo ? t('demo.needsHub') : goalCap?.available ? undefined : goalCap?.reason} onToggle={() => setDraftLoopx(on => !on)} />
@@ -3676,18 +3688,19 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             </button>
           )}
           </>}
-          commands={commandsByKey[commandsKey] ?? []}
-          goal={activeCaps?.goal}
-          goalState={goalView}
-          actions={hubActions}
+          commands={controller.turn ? [] : commandsByKey[commandsKey] ?? []}
+          goal={controller.turn ? undefined : activeCaps?.goal}
+          goalState={controller.turn ? undefined : goalView}
+          actions={controller.turn ? [] : hubActions}
           hiddenCommands={hiddenCommands}
           onAction={runHubAction}
           uploadsBlocked={!selected && draftTeam ? t('teams.attachments') : undefined}
-          attachBlocked={attachBlocked}
+          attachBlocked={controller.turn ? t('loopx.controller.textOnly') : attachBlocked}
+          attachmentsBlocked={controller.turn ? t('loopx.controller.textOnly') : undefined}
           attachNote={imagesNote(models, model)}
           onError={setError}
-          queued={selected?.queued ?? []}
-          modelQueue={selected?.modelQueue ?? null}
+          queued={controller.turn ? [] : selected?.queued ?? []}
+          modelQueue={controller.turn ? null : selected?.modelQueue ?? null}
           onRemoveQueued={removeQueued}
           onEditQueued={editQueued}
           onSendQueuedNow={sendQueuedNow}

@@ -5,12 +5,14 @@ from __future__ import annotations
 from typing import Any, cast
 
 import json
+import hashlib
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from ...authority import validate_public_safe_text
-from ...file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
+from ...file_lock import exclusive_cross_runtime_file_lock, write_json_atomic
 from ..coordination.shadow_management import (
     runtime_artifact_lock_target,
     shadow_maintenance_lock_target,
@@ -23,6 +25,7 @@ from ..effect_runtime import (
 )
 from ..quota.codex_session_usage import CODEX_USAGE_PROVIDER
 from ..quota.usage_collector import build_compact_usage_row
+from ..runtime.file_paths import open_binary_read_sharing_delete
 from .turn_journal_runtime import (
     write_turn_journal,
 )
@@ -40,15 +43,50 @@ def turn_journal_path(runtime_root: Path, *, goal_id: str, turn_key: str) -> Pat
 
 
 def load_turn_journal(path: Path) -> dict[str, Any] | None:
-    if not path.exists():
+    """Read one published snapshot while allowing the writer to replace it."""
+    try:
+        with open_binary_read_sharing_delete(path) as stream:
+            data = stream.read()
+    except FileNotFoundError:
         return None
-    value = json.loads(path.read_text(encoding="utf-8"))
+    value = json.loads(data.decode("utf-8"))
     if (
         not isinstance(value, dict)
         or value.get("schema_version") != LOOPX_TURN_JOURNAL_SCHEMA_VERSION
     ):
         raise ValueError("LoopX Turn journal has an unsupported schema")
     return value
+
+
+def _controller_turn_locator(runtime_root: Path, session_id: str) -> Path:
+    return runtime_root / "controller-sessions" / f"{hashlib.sha256(session_id.encode()).hexdigest()}.json"
+
+
+def remember_controller_turn(
+    journal_path: Path, session_id: str, *, goal_id: str, agent_id: str, turn_key: str,
+) -> None:
+    """Index only a previously published native Controller observation."""
+    route = _turn_journal_goal_route(journal_path)
+    if route is None or route[1] != goal_id:
+        raise ValueError("Original Controller Turn route is invalid")
+    with turn_runtime_artifact_mutation(journal_path):
+        write_json_atomic(
+            _controller_turn_locator(route[0], session_id),
+            {"goal_id": goal_id, "agent_id": agent_id, "turn_key": turn_key},
+            directory_mode=0o700, fsync_directory=True,
+        )
+
+
+def find_controller_turn(runtime_root: Path, session_id: str) -> dict[str, str] | None:
+    try:
+        with open_binary_read_sharing_delete(_controller_turn_locator(runtime_root, session_id)) as stream:
+            record = json.loads(stream.read(4096).decode("utf-8"))
+    except FileNotFoundError:
+        return None
+    if (not isinstance(record, dict) or set(record) != {"goal_id", "agent_id", "turn_key"}
+            or not all(isinstance(value, str) and value for value in record.values())):
+        raise ValueError("Original Controller Turn locator is invalid")
+    return record
 
 
 def _host_attempt_usage_row(
@@ -143,43 +181,32 @@ def _turn_journal_goal_route(path: Path) -> tuple[Path, str] | None:
     return goals_dir.parent, goal_dir.name
 
 
+@contextmanager
+def turn_runtime_artifact_mutation(path: Path, *, source_admitted: bool = False) -> Iterator[None]:
+    route = _turn_journal_goal_route(path)
+    if route is None:
+        yield
+        return
+    runtime_root, goal_id = route
+    guard = nullcontext() if source_admitted else exclusive_cross_runtime_file_lock(
+        runtime_artifact_lock_target(runtime_root, goal_id), operation="turn_journal_runtime_artifact_guard",
+    )
+    with guard, exclusive_cross_runtime_file_lock(
+        shadow_maintenance_lock_target(runtime_root, goal_id), operation="turn_journal_runtime_artifact_commit",
+    ):
+        yield
+
+
 def write_turn_journal_checkpoint(
-    path: Path,
-    journal: Mapping[str, Any],
-    *,
-    source_admission: Mapping[str, Any] | None = None,
+    path: Path, journal: Mapping[str, Any], *, source_admission: Mapping[str, Any] | None = None,
 ) -> None:
-    def write() -> None:
+    with effect_runtime_request_scope(), turn_runtime_artifact_mutation(path, source_admitted=source_admission is not None):
         write_turn_journal(
             str(path),
             journal,
             expected_effect_id=journal_committed_effect_id(journal),
             source_admission=source_admission,
         )
-
-    with effect_runtime_request_scope():
-        route = _turn_journal_goal_route(path)
-        if route is None:
-            write()
-            return
-        runtime_root, goal_id = route
-
-        def write_under_maintenance() -> None:
-            with exclusive_cross_runtime_file_lock(
-                shadow_maintenance_lock_target(runtime_root, goal_id),
-                operation="turn_journal_runtime_artifact_commit",
-            ):
-                write()
-
-        if source_admission is not None:
-            write_under_maintenance()
-            return
-        with exclusive_cross_runtime_file_lock(
-            runtime_artifact_lock_target(runtime_root, goal_id),
-            operation="turn_journal_runtime_artifact_guard",
-        ):
-            write_under_maintenance()
-
 
 def load_loopx_turn_plan_from_journal(
     runtime_root: Path,
@@ -205,8 +232,7 @@ def _load_loopx_turn_plan_from_journal_in_scope(
     agent_id: str | None = None,
 ) -> dict[str, Any]:
     path = turn_journal_path(runtime_root, goal_id=goal_id, turn_key=turn_key)
-    with exclusive_file_lock(path):
-        journal = load_turn_journal(path)
+    journal = load_turn_journal(path)
     if journal is None:
         raise ValueError("LoopX Turn resume journal does not exist")
     plan = journal.get("plan")

@@ -509,10 +509,18 @@ assert exit_code == 0
 payload = json.loads(output.getvalue())
 assert payload["schema_version"] == "loopx_command_reference_v0"
 assert payload["groups"]
+assert payload["features"]["codex_controller_session_readback"] is True
 """
 	completed = run_isolated_script(script)
 
 	assert completed.returncode == 0, completed.stderr
+
+
+def test_filtered_command_reference_lists_controller_readback_only_with_turn() -> None:
+	from loopx.help_surface import build_command_reference_payload
+
+	payload = build_command_reference_payload(available_commands={"commands"})
+	assert payload["features"]["codex_controller_session_readback"] is False
 
 
 @pytest.mark.parametrize(
