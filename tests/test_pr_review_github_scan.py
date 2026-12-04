@@ -1325,6 +1325,87 @@ def test_merge_readiness_uses_latest_check_attempt_per_workflow_job() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("scenario", "replaced"),
+    [
+        ("successful_replacement", True),
+        ("other_event", False),
+        ("competing_latest_suites", False),
+        ("newer_without_jobs", False),
+        ("incomplete_suites", False),
+        ("changed_head", False),
+        ("partial_graphql_response", False),
+        ("api_unavailable", False),
+    ],
+)
+def test_live_merge_readiness_reconciles_cancelled_workflow_suites(
+    monkeypatch, scenario, replaced
+) -> None:
+    pr = _merge_ready_pr()
+
+    def check(name, job_id, conclusion, started_at):
+        return {
+            "__typename": "CheckRun", "name": name, "workflowName": "Qualification",
+            "detailsUrl": f"https://github.com/owner/repo/actions/runs/5/job/{job_id}",
+            "status": "COMPLETED", "conclusion": conclusion, "startedAt": started_at,
+        }
+
+    old_at = "2026-09-09T11:00:00Z"
+    new_at = "2026-09-09T11:05:00Z"
+    old = check("typescript-core (${{ matrix.shard }}/3)", 71, "CANCELLED", old_at)
+    new = check("typescript-core (1/3)", 82, "SUCCESS", new_at)
+    pr["statusCheckRollup"] = [old, new]
+
+    def suite(suite_id, created_at, conclusion, *, event="pull_request", state="COMPLETED"):
+        return {
+            "databaseId": suite_id, "app": {"slug": "github-actions"},
+            "status": state, "conclusion": conclusion,
+            "workflowRun": {
+                "createdAt": created_at, "event": event, "workflow": {"databaseId": 24},
+            },
+        }
+
+    event = "push" if scenario == "other_event" else "pull_request"
+    suites = [suite(11, old_at, "CANCELLED"), suite(12, new_at, "SUCCESS", event=event)]
+    if scenario == "newer_without_jobs":
+        suites.append(suite(13, "2026-09-09T11:06:00Z", None, state="QUEUED"))
+    if scenario == "competing_latest_suites":
+        suites.append(suite(13, new_at, "FAILURE"))
+    commit = {
+        "oid": HEAD_2 if scenario == "changed_head" else HEAD_1,
+        "checkSuites": {"pageInfo": {"hasNextPage": scenario == "incomplete_suites"}, "nodes": suites},
+        "statusCheckRollup": {
+            "contexts": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                {**old, "checkSuite": {"databaseId": 11}},
+                {**new, "checkSuite": {"databaseId": 12}},
+            ]},
+        },
+    }
+    response = {"data": {"repository": {"pullRequest": {"headRef": {"target": commit}}}}}
+    if scenario == "partial_graphql_response":
+        response["errors"] = [{"message": "Incomplete workflow evidence"}]
+
+    def fake_github(args, cwd=None):
+        if args[:2] == ["pr", "view"]:
+            return pr
+        assert args[:2] == ["api", "graphql"] and "number=4110" in args
+        if scenario == "api_unavailable":
+            raise OSError("GitHub check-suite metadata unavailable")
+        return response
+
+    monkeypatch.setattr(merge_readiness_module, "_run_gh_json", fake_github)
+    received = merge_readiness_module.fetch_github_pull_request(repo="owner/repo", number=4110)
+    readiness = merge_readiness_module.build_pr_merge_readiness_packet(
+        pull_request=received, repository="owner/repo", expected_exact_head=f"4110@{HEAD_1}",
+        reviewer_login="maintainer", review_threads=_complete_review_threads(), source="fixture",
+    )
+
+    assert readiness["ready"] is replaced, readiness
+    assert readiness["checks"]["raw_total"] == 2
+    assert readiness["checks"]["superseded"] == int(replaced)
+    assert readiness["checks"]["failures"] == ([] if replaced else [old["name"]])
+
+
 def test_merge_readiness_keeps_latest_pending_and_ambiguous_attempts() -> None:
     pr = _merge_ready_pr()
     pr["statusCheckRollup"] = [
