@@ -167,10 +167,11 @@ fi
 # DSH resolves local packages by path. Keep identical rebuilds reusable and
 # give changed bytes a new path even when the public package version is fixed.
 digest="$(archive_digest "$pack_dir/$archive_name")"
+tar -xzf - -C "$pack_dir" < "$pack_dir/$archive_name"
+node "$SCRIPT_DIR/scripts/verify-installed.mjs" "$PACKAGE_VERSION" "$pack_dir/package" --staged
 mkdir -p "$output_dir/$digest"
 tarball="$output_dir/$digest/$archive_name"
 mv -f "$pack_dir/$archive_name" "$tarball"
-tar -xzf - -C "$pack_dir" < "$tarball"
 
 # Match the native path pnpm uses to discover the workspace. On Windows a
 # short project path and a long lockfile path produce an oversized store key.

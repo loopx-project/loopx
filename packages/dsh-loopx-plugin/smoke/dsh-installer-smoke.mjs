@@ -149,6 +149,32 @@ try {
     assert.deepEqual(await readFile(profileLock), beforeLock)
     assert.deepEqual(await readFile(installedDriver), expectedDriver)
 
+    // A trusted digest can identify an incomplete build. Both an omitted
+    // export and an omitted chunk must fail before replacing the live Driver.
+    const profileManifestFile = join(profile, 'package.json')
+    const beforeManifest = await readFile(profileManifestFile)
+    const driverChunk = (await readdir(join(expected, 'lib'))).find(name => /^driver-.*\.js$/u.test(name))
+    assert(driverChunk, 'expected a shared Driver chunk in this build')
+    for (const missing of ['driver.js', driverChunk]) {
+      const file = join(expected, 'lib', missing)
+      const bytes = await readFile(file)
+      await rm(file)
+      const incomplete = join(temp, 'incomplete.tgz')
+      expectSuccess(run('tar', ['-czf', relative(temp, incomplete), '-C', extracted, 'package']))
+      await writeFile(file, bytes)
+      const incompleteDigest = createHash('sha256').update(await readFile(incomplete)).digest('hex')
+      const result = run('bash', [join(packageRoot, 'install.sh'), '--archive', incomplete, '--sha256', incompleteDigest])
+      assert.ifError(result.error)
+      assert.notEqual(result.status, 0)
+      assert(result.stderr.includes(missing), result.stderr)
+      assert.deepEqual(await readFile(profileManifestFile), beforeManifest)
+      assert.deepEqual(await readFile(profileLock), beforeLock)
+      assert.deepEqual(await readFile(installedDriver), expectedDriver)
+      await assert.rejects(stat(join(archiveRoot, incompleteDigest)), { code: 'ENOENT' })
+      expectSuccess(runDsh(['plugin', '--profile', 'web', 'exec', 'node', '-p',
+        'require.resolve("dsh-loopx-plugin/driver")']))
+    }
+
     expectSuccess(run('bash', [...rollback, digest]))
     await rm(backup)
     const retained = join(archiveRoot, digest, `${manifest.name}-${manifest.version}.tgz`)

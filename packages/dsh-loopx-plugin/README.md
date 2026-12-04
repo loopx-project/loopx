@@ -820,8 +820,10 @@ To roll back the web profile, keep the current plugin installed and run the
 installer from this source checkout with the retained, compatible package.
 Supply the SHA-256 you recorded when verifying the release asset or retaining
 the build. Set `DSH_BIN` to the host used for this profile. The installer
-checks the digest and package identity, copies the archive into the profile's
-content-addressed store, and checks the installed files after replacement.
+checks the digest, package identity, required plugin entry points and their
+local JavaScript imports before replacing the current plugin. It retains the
+archive in the profile, resolves the installed entry points and compares the
+installed files with the archive.
 The backup can reside outside the profile, including in a deep directory.
 
 ```bash
