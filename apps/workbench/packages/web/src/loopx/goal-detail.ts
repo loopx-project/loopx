@@ -19,7 +19,19 @@ export interface LoopxTodoGroup extends LoopxTodoCounts {
   complete: boolean;
 }
 
+interface HostTurnObservation {
+  observedAt: string;
+  complete: boolean;
+  threads: Array<{
+    agent: string;
+    host: string;
+    state: 'turn_open' | 'idle' | 'archived' | 'unknown';
+    lastEventAt: string | null;
+  }>;
+}
+
 export interface LoopxGoalDetail {
+  hostTurns: HostTurnObservation | null;
   goalId: string;
   title: string;
   activationState: string;
@@ -43,6 +55,23 @@ interface RawGroup {
   items?: RawItem[];
 }
 
+function readHostTurns(history: unknown, goalId: string): HostTurnObservation | null {
+  if (!history || typeof history !== 'object' || !('goals' in history) || !Array.isArray(history.goals)) return null;
+  const goal = history.goals.find(item => item?.id === goalId);
+  const activity = goal?.host_thread_activity;
+  if (activity?.schema_version !== 'loopx_host_thread_activity_v0' || !Array.isArray(activity.threads)
+      || activity.threads.length === 0 || typeof activity.observed_at !== 'string' || !Number.isFinite(Date.parse(activity.observed_at))) return null;
+  const threads: HostTurnObservation['threads'] = [];
+  for (const row of activity.threads) {
+    if (typeof row?.agent_id !== 'string' || !row.agent_id || typeof row.host_surface !== 'string' || !row.host_surface) continue;
+    const state = row.state === 'turn_open' || row.state === 'idle' || row.state === 'archived' ? row.state : 'unknown';
+    threads.push({ agent: row.agent_id, host: row.host_surface, state,
+      lastEventAt: typeof row.last_event_at === 'string' && Number.isFinite(Date.parse(row.last_event_at)) ? row.last_event_at : null });
+  }
+  return { observedAt: activity.observed_at, threads,
+    complete: activity.completeness === 'complete' && threads.length === activity.threads.length && threads.every(row => row.state !== 'unknown') };
+}
+
 /** Parse the scoped attention row; a foreign or missing row is an error, not a guess. */
 export function parseGoalDetail(payload: unknown, goalId: string): LoopxGoalDetail {
   if (typeof payload !== 'object' || payload === null) throw new Error('status is not an object');
@@ -55,6 +84,7 @@ export function parseGoalDetail(payload: unknown, goalId: string): LoopxGoalDeta
   const channel = (row.goal_channel_projection ?? {}) as Record<string, unknown>;
   return {
     goalId,
+    hostTurns: readHostTurns(record.run_history, goalId),
     title: typeof channel.display_name === 'string' && channel.display_name.trim() ? channel.display_name : goalId,
     activationState: typeof row.activation_state === 'string' ? row.activation_state : 'unknown',
     status: typeof row.status === 'string' ? row.status : null,

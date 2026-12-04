@@ -5,21 +5,29 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import threading
 import time
-from typing import Callable, Mapping
+from typing import Callable, Mapping, Sequence
 from urllib.parse import urlsplit
 import uuid
 
 from ...chat import parse_agent_response
 from ...chat_agent import CodexChatAgentError
+from . import antigravity_cascade as _cascade
 from .antigravity_cascade import (
+    ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES,
+    ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT,
     ManagerInputMatcher,
+    _SETTLED_STEP_STATUSES,
     _idle_total,
+    _is_transient_continue_input,
     _native_completion_facts,
+    _native_user_input_text,
     _observed_turn_steps,
     _open_idle_cascade,
     _parse_native_final_response,
     _read_cascade_steps,
+    _split_turn_segments,
     _turn_steps_allow_completion,
     _verify_anchored_user_step,
 )
@@ -27,6 +35,7 @@ from .manager_input import manager_input_matches
 from .antigravity_contracts import (
     AntigravityCompletedResultDict,
     AntigravityInterruptedAnswerDict,
+    AntigravityRpcResponseDict,
     IndexedStep,
     JsonDict,
     JsonMap,
@@ -36,7 +45,9 @@ from .antigravity_contracts import (
 from .antigravity_discovery import (
     ANTIGRAVITY_DEFAULT_MODEL,
     DiscoverFn,
+    EventSink,
     RpcPostFn,
+    _as_int,
     _extract_user_model_quota,
     _is_dict,
     _is_strict_int,
@@ -46,6 +57,43 @@ from .antigravity_discovery import (
     discover_antigravity_language_server,
     resolve_antigravity_model_placeholder,
 )
+
+_TRANSIENT_NETWORK_ERROR_USER_MESSAGES = frozenset({
+    "There was a network issue connecting to the server, please try again.",
+})
+_TRANSIENT_NETWORK_ERROR_MARKERS = (
+    "stream reading error",
+    "unexpected eof",
+    ": eof",
+    "connection reset",
+    "tls handshake timeout",
+    "model api is currently overloaded",
+)
+_NON_TRANSIENT_ERROR_MARKERS = (
+    "quota_exhausted",
+    "insufficient_g1_credits_balance",
+    "individual quota reached",
+    "resource_exhausted",
+    "permission_denied",
+    "unauthenticated",
+    "invalid_argument",
+    "invalid argument",
+)
+_NON_TRANSIENT_GRPC_CODES = frozenset({3, 7, 8, 16})
+_TRANSIENT_HTTP_CODES = frozenset({502, 503, 504})
+
+
+def _turn_opening_inputs(indexed: Sequence[IndexedStep]) -> list[IndexedStep]:
+    return [
+        (i, step)
+        for pos, (i, step) in enumerate(indexed)
+        if step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"
+        and not (
+            pos > 0
+            and _is_transient_continue_input(step)
+            and indexed[pos - 1][1].get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"
+        )
+    ]
 
 
 def observe_interrupted_answer(
@@ -82,12 +130,11 @@ def observe_interrupted_answer(
         indexed, covered = first_read
         if covered != total or not indexed or indexed[0][0] != start:
             return None
-        end = next(
-            (i for i, s in indexed if i > start and s.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"),
-            total,
-        )
-        current = [s for i, s in indexed if start <= i < end]
-        second_read = _read_cascade_steps(read, start=start, total=total) if len(current) <= 128 else None
+        turn_inputs = _turn_opening_inputs(indexed)
+        end = next((i for i, _ in turn_inputs if i > start), total)
+        current_indexed = [(i, s) for i, s in indexed if start <= i < end]
+        current = [s for _, s in current_indexed]
+        second_read = _read_cascade_steps(read, start=start, total=total) if len(current) <= 512 else None
         if (
             second_read is None
             or [s for _, s in second_read[0]] != [s for _, s in indexed]
@@ -97,10 +144,14 @@ def observe_interrupted_answer(
         user, terminal = current[0], current[-1]
         cleared_answer = (
             end < total
+            and sum(step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT" for step in current) == 1
             and terminal.get("type") == "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
             and all(step.get("status") == "CORTEX_STEP_STATUS_CLEARED" for step in current)
         )
-        if not cleared_answer and terminal.get("type") != "CORTEX_STEP_TYPE_ERROR_MESSAGE":
+        if not cleared_answer and (
+            terminal.get("type") != "CORTEX_STEP_TYPE_ERROR_MESSAGE"
+            or terminal.get("status") != "CORTEX_STEP_STATUS_DONE"
+        ):
             return None
         verified = _verify_anchored_user_step(
             user,
@@ -117,77 +168,128 @@ def observe_interrupted_answer(
         if verified is None:
             return None
         execution, created_at, digest = verified
-        expected_status = "CORTEX_STEP_STATUS_CLEARED" if cleared_answer else "CORTEX_STEP_STATUS_DONE"
-        payloads = (
-            {
+        results: list[JsonDict] = []
+        if cleared_answer:
+            cleared_payloads = {
                 "CORTEX_STEP_TYPE_USER_INPUT": "userInput",
                 "CORTEX_STEP_TYPE_PLANNER_RESPONSE": "plannerResponse",
                 "CORTEX_STEP_TYPE_GENERIC": "generic",
                 "CORTEX_STEP_TYPE_CHECKPOINT": "checkpoint",
                 "CORTEX_STEP_TYPE_SYSTEM_MESSAGE": "systemMessage",
             }
-            if cleared_answer
-            else {
-                "CORTEX_STEP_TYPE_USER_INPUT": "userInput",
-                "CORTEX_STEP_TYPE_PLANNER_RESPONSE": "plannerResponse",
-                "CORTEX_STEP_TYPE_RUN_COMMAND": "runCommand",
-                "CORTEX_STEP_TYPE_VIEW_FILE": "viewFile",
-                "CORTEX_STEP_TYPE_ERROR_MESSAGE": "errorMessage",
-            }
-        )
-        results: list[JsonDict] = []
-        for step in current:
-            step_execution = _subdict(step, "metadata").get("executionId")
-            kind = step.get("type")
-            if (
-                step.get("status") != expected_status
-                or step_execution != execution
-                and not (not cleared_answer and step is terminal and step_execution is None)
-                or not isinstance(kind, str)
-            ):
-                return None
-            payload = payloads.get(kind)
-            if payload is None or set(step) - {"type", "status", "metadata", payload}:
-                return None
-            if cleared_answer:
+            for step in current:
+                step_execution = _subdict(step, "metadata").get("executionId")
+                kind = step.get("type")
+                if (
+                    step.get("status") != "CORTEX_STEP_STATUS_CLEARED"
+                    or step_execution != execution
+                    or not isinstance(kind, str)
+                ):
+                    return None
+                payload = cleared_payloads.get(kind)
+                if payload is None or set(step) - {"type", "status", "metadata", payload}:
+                    return None
                 if step is terminal:
                     planner = _subdict(step, "plannerResponse")
                     text = planner.get("modifiedResponse") or planner.get("response")
                     if planner.get("toolCalls") or not isinstance(text, str) or not text.strip():
                         return None
                     results.append({"visible_response": text})
-                continue
-            if kind == "CORTEX_STEP_TYPE_RUN_COMMAND":
-                command = _opt_dict(step["runCommand"])
-                if command.get("blocking") is not True or not _is_strict_int(command.get("exitCode")):
-                    return None
-                results.append({
-                    key: command[key]
-                    for key in ("commandLine", "cwd", "exitCode", "combinedOutput")
-                    if key in command
-                })
-            elif kind == "CORTEX_STEP_TYPE_VIEW_FILE":
-                view = _opt_dict(step["viewFile"])
-                uri, content = view.get("absolutePathUri"), view.get("content")
-                if not isinstance(uri, str) or not isinstance(content, str):
-                    return None
-                parsed = urlsplit(uri)
-                if (
-                    parsed.scheme != "file"
-                    or parsed.netloc
-                    or not parsed.path.startswith("/")
-                    or parsed.query
-                    or parsed.fragment
+        else:
+            segments = _split_turn_segments(current_indexed)
+            if segments is None or not segments:
+                return None
+            payloads = {
+                "CORTEX_STEP_TYPE_USER_INPUT": "userInput",
+                "CORTEX_STEP_TYPE_PLANNER_RESPONSE": "plannerResponse",
+                "CORTEX_STEP_TYPE_RUN_COMMAND": "runCommand",
+                "CORTEX_STEP_TYPE_VIEW_FILE": "viewFile",
+                "CORTEX_STEP_TYPE_ERROR_MESSAGE": "errorMessage",
+                "CORTEX_STEP_TYPE_GENERIC": "generic",
+                "CORTEX_STEP_TYPE_CHECKPOINT": "checkpoint",
+                "CORTEX_STEP_TYPE_SYSTEM_MESSAGE": "systemMessage",
+            }
+            for seg_idx, seg in enumerate(segments):
+                seg_user = seg[0][1]
+                if seg_idx == 0:
+                    seg_exec = execution
+                else:
+                    raw_exec = _subdict(seg_user, "metadata").get("executionId")
+                    if not isinstance(raw_exec, str) or not raw_exec:
+                        return None
+                    seg_exec = raw_exec
+                if seg_user.get("status") != "CORTEX_STEP_STATUS_DONE" or (
+                    set(seg_user) - {"type", "status", "metadata", "userInput"}
                 ):
                     return None
-                results.append({"file_uri": uri, "content": content})
-            elif kind == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
-                planner = _subdict(step, "plannerResponse")
-                if planner.get("response") or planner.get("modifiedResponse"):
-                    return None
-            elif step is not user and step is not terminal:
-                return None
-        if not results or len(json.dumps(results, ensure_ascii=False).encode()) > 256 * 1024:
+                seg_last_error_idx = seg[-1][0]
+                for idx, step in seg:
+                    kind = step.get("type")
+                    if not isinstance(kind, str):
+                        return None
+                    payload = payloads.get(kind)
+                    if payload is None or set(step) - {"type", "status", "metadata", payload, "error"}:
+                        return None
+                    st = step.get("status")
+                    if step is seg_user or step is terminal:
+                        if st != "CORTEX_STEP_STATUS_DONE":
+                            return None
+                    elif st not in _SETTLED_STEP_STATUSES and not (
+                        idx < seg_last_error_idx
+                        and st == "CORTEX_STEP_STATUS_PENDING"
+                        and kind != "CORTEX_STEP_TYPE_USER_INPUT"
+                    ):
+                        return None
+                    step_execution = _subdict(step, "metadata").get("executionId")
+                    allow_none_exec = kind in {
+                        "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+                        "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+                        "CORTEX_STEP_TYPE_CHECKPOINT",
+                    }
+                    if step_execution != seg_exec and not (allow_none_exec and step_execution is None):
+                        return None
+                    if kind == "CORTEX_STEP_TYPE_RUN_COMMAND":
+                        command = _opt_dict(step.get("runCommand") or {})
+                        if (
+                            st not in {"CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR"}
+                            or command.get("blocking") is not True
+                            or not _is_strict_int(command.get("exitCode"))
+                        ):
+                            return None
+                        results.append({
+                            key: command[key]
+                            for key in ("commandLine", "cwd", "exitCode", "combinedOutput")
+                            if key in command
+                        })
+                    elif kind == "CORTEX_STEP_TYPE_VIEW_FILE":
+                        if st not in {"CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR"}:
+                            return None
+                        view = _opt_dict(step.get("viewFile") or {})
+                        uri, content = view.get("absolutePathUri"), view.get("content")
+                        if not isinstance(uri, str) or (
+                            st == "CORTEX_STEP_STATUS_DONE" and not isinstance(content, str)
+                        ):
+                            return None
+                        parsed = urlsplit(uri)
+                        if (
+                            parsed.scheme != "file"
+                            or parsed.netloc
+                            or not parsed.path.startswith("/")
+                            or parsed.query
+                            or parsed.fragment
+                        ):
+                            return None
+                        if isinstance(content, str):
+                            results.append({"file_uri": uri, "content": content})
+                    elif kind == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+                        planner = _subdict(step, "plannerResponse")
+                        if planner.get("response") or planner.get("modifiedResponse"):
+                            return None
+        if (
+            not results
+            or len(results) > 128
+            or len(json.dumps(results, ensure_ascii=False).encode()) > 256 * 1024
+        ):
             return None
         return as_interrupted_answer({
             "thread_id": cascade_id,
@@ -226,6 +328,159 @@ def _account_credit_failure(error: JsonMap) -> bool:
                 and detail.get("domain") in (None, "cloudcode-pa.googleapis.com")):
             return True
     return False
+
+
+def _is_transient_network_step_error(error_message: JsonMap) -> bool:
+    """Return True only for transient upstream stream/network drops, never quota or auth."""
+    if not _is_dict(error_message) or error_message.get("shouldShowUser") is False:
+        return False
+    error = error_message.get("error")
+    if not _is_dict(error) or _account_credit_failure(error):
+        return False
+    code = error.get("errorCode")
+    if _is_strict_int(code) and (400 <= code < 500 or code in _NON_TRANSIENT_GRPC_CODES):
+        return False
+    user_msg = str(error.get("userErrorMessage") or "")
+    model_msg = str(error.get("modelErrorMessage") or "")
+    short_msg = str(error.get("shortError") or "")
+    raw_details = error.get("rpcErrorDetails")
+    detail_text = (
+        "\n".join(item for item in raw_details if isinstance(item, str))
+        if isinstance(raw_details, list)
+        else ""
+    )
+    combined_lower = "\n".join((user_msg, model_msg, short_msg, detail_text)).lower()
+    if any(marker in combined_lower for marker in _NON_TRANSIENT_ERROR_MARKERS):
+        return False
+    if user_msg.strip() in _TRANSIENT_NETWORK_ERROR_USER_MESSAGES:
+        return True
+    if _is_strict_int(code) and code in _TRANSIENT_HTTP_CODES:
+        return True
+    msg_lower = "\n".join((user_msg, model_msg, short_msg)).lower()
+    return any(marker in msg_lower for marker in _TRANSIENT_NETWORK_ERROR_MARKERS)
+
+
+def _awaiting_transient_continuation(
+    retry_state: dict[str, int | None],
+    *,
+    status: str,
+    total_steps: int,
+    final_read_deadline: float | None,
+) -> bool:
+    await_total = retry_state.get("await_total")
+    if await_total is None:
+        return False
+    if status == "CASCADE_RUN_STATUS_RUNNING" or total_steps > await_total:
+        retry_state["await_total"] = None
+        retry_state["idle_polls"] = 0
+        return False
+    if final_read_deadline is not None:
+        retry_state["await_total"] = None
+        return False
+    polls = (retry_state.get("idle_polls") or 0) + 1
+    retry_state["idle_polls"] = polls
+    if polls <= 2:
+        return True
+    retry_state["await_total"] = None
+    return False
+
+
+def _try_continue_transient_step_error(
+    current_steps: Sequence[IndexedStep],
+    *,
+    cascade_id: str,
+    total_steps: int,
+    full_prompt: str,
+    read_only_review: bool,
+    raw_prompt: bool,
+    idle_expired: bool,
+    deadline: float | None,
+    retry_state: dict[str, int | None],
+    send_lock: threading.Lock,
+    post_fn: Callable[..., AntigravityRpcResponseDict],
+    cascade_config_fn: Callable[[], JsonDict],
+    wait_fn: Callable[[float], object],
+    check_interrupted_fn: Callable[[], None],
+    monotonic_fn: Callable[[], float],
+    timeout_fn: Callable[[str], None],
+    event_sink: EventSink | None,
+) -> bool:
+    """Send a bounded same-cascade continuation when IDLE ends on a transient stream drop."""
+    attempts = retry_state.get("count") or 0
+    if (
+        read_only_review
+        or raw_prompt
+        or idle_expired
+        or attempts >= ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES
+        or len(current_steps) < 2
+        or _split_turn_segments(current_steps) is None
+    ):
+        return False
+    first_step = current_steps[0][1]
+    final_idx, final_step = current_steps[-1]
+    if (
+        first_step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
+        or first_step.get("status") != "CORTEX_STEP_STATUS_DONE"
+        or _native_user_input_text(first_step) != full_prompt
+        or final_idx == retry_state.get("last_error_idx")
+        or final_step.get("type") != "CORTEX_STEP_TYPE_ERROR_MESSAGE"
+        or final_step.get("status") != "CORTEX_STEP_STATUS_DONE"
+        or not all(
+            step.get("status") in _SETTLED_STEP_STATUSES
+            or (
+                idx < final_idx
+                and step.get("status") == "CORTEX_STEP_STATUS_PENDING"
+                and step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
+            )
+            for idx, step in current_steps
+        )
+        or not _is_transient_network_step_error(_subdict(final_step, "errorMessage"))
+    ):
+        return False
+    check_interrupted_fn()
+    delay = _cascade.ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC
+    if delay > 0:
+        if deadline is not None:
+            rem = deadline - monotonic_fn()
+            if rem <= 0:
+                timeout_fn("hard")
+            delay = min(delay, rem)
+        wait_fn(delay)
+    check_interrupted_fn()
+    if deadline is not None and monotonic_fn() >= deadline:
+        timeout_fn("hard")
+    with send_lock:
+        check_interrupted_fn()
+        recheck = post_fn("GetCascadeTrajectory", {"cascadeId": cascade_id}, timeout=10.0)
+        if (
+            recheck.get("status") != "CASCADE_RUN_STATUS_IDLE"
+            or _as_int(recheck.get("numTotalSteps")) != total_steps
+        ):
+            return False
+        attempt = attempts + 1
+        retry_state["count"] = attempt
+        retry_state["last_error_idx"] = final_idx
+        retry_state["await_total"] = total_steps
+        retry_state["idle_polls"] = 0
+        if event_sink is not None:
+            event_sink(
+                "agent.phase",
+                {
+                    "method": "native/retry",
+                    "attempt": attempt,
+                    "label": "原生助手网络中断，正在原会话自动续跑",
+                },
+            )
+        post_fn(
+            "SendUserCascadeMessage",
+            {
+                "cascadeId": cascade_id,
+                "items": [{"text": ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT}],
+                "cascadeConfig": cascade_config_fn(),
+            },
+            timeout=15.0,
+        )
+    return True
 
 
 def observe_quota_failure(
@@ -551,7 +806,7 @@ def observe_completed_result(
             indexed, covered = loaded
             if covered != total or _idle_total(read("GetCascadeTrajectory"), cascade_id) != total:
                 return None
-        inputs = [(i, step) for i, step in indexed if step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"]
+        inputs = _turn_opening_inputs(indexed)
         if not inputs:
             return None
         if input_anchor is not None:

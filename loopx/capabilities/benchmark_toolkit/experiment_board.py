@@ -660,8 +660,9 @@ def _build_comparison(
     if anchor is None:
         reasons.append("comparison_anchor_run_missing")
     else:
+        standard_roles = {"control", "treatment"}
         anchor_role = anchor.get("arm_role")
-        if candidate.get("arm_role") in {"control", "treatment"}:
+        if candidate.get("arm_role") in standard_roles:
             if anchor_role != "baseline":
                 reasons.append("standard_arm_anchor_is_not_baseline")
         elif anchor_role not in {"baseline", "control", "treatment"}:
@@ -681,6 +682,8 @@ def _build_comparison(
             reasons.append("comparison_anchor_score_uncountable")
         if not _as_map(candidate.get("countability")).get("score_countable"):
             reasons.append("candidate_score_uncountable")
+        if anchor_role in standard_roles and anchor.get("treatment_fidelity") != "qualified":
+            reasons.append("comparison_anchor_treatment_fidelity_not_qualified")
         if candidate.get("treatment_fidelity") != "qualified":
             reasons.append("candidate_treatment_fidelity_not_qualified")
 

@@ -52,7 +52,7 @@ Use products for independent dimensions and sums for dependent alternatives.
 Within a selected TS domain, decode wire input into a constrained internal value;
 retain runtime source/fence checks because legal shape is not current authority.
 See [typed values](../../architecture/rfcs/typescript-control-plane-migration-v0.md#27-legal-domain-values-and-deterministic-decisions)
-and [composition verification](../../architecture/rfcs/composable-state-machines-recovery-verification-v0.md).
+and [composition verification](../../architecture/rfcs/verify-tree-v0.md).
 
 ## Runtime Decisions, Phases, And Read Conditions
 

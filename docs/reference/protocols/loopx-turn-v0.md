@@ -280,6 +280,8 @@ The reader checks the digest on every read. If the capture is missing or its
 digest differs, restore the original before dependent work. The v1 adapter
 still receives its complete inline `work_contract`, and
 `detail_ref.full_decision` still returns the original JSON for existing readers.
+For a journal-bound `cat` reader, the Windows Host prompt uses a literal
+PowerShell read of that same UTF-8 file.
 
 POSIX 上新建的 generic 与内置 Codex CLI v1 Turn 会在 `detail_ref.captured_decision.sha256` 里
 绑定原始快照的字节摘要。共享模型呈现通过 `detail_ref.context_read` 补读本轮所需
@@ -289,6 +291,8 @@ POSIX 上新建的 generic 与内置 Codex CLI v1 Turn 会在 `detail_ref.captur
 读入口逐页校验摘要。快照丢失或摘要不符时，先恢复原始快照，再推进依赖它的工作。
 v1 适配器继续接收完整的内联 `work_contract`，现有调用方也可通过
 `detail_ref.full_decision` 读取原始 JSON。
+如果日志绑定的是 `cat` 读命令，Windows Host 提示使用按字面路径读取同一
+UTF-8 文件的 PowerShell 命令。
 
 A DeepSeek Harness adapter lives in the `loopx.hosts.dsh` subpackage
 (run with `python -m loopx.hosts.dsh`; the legacy
@@ -1370,6 +1374,19 @@ an explicit replay or failed-Turn recovery. The context policy controls Host
 memory, while the TurnEnvelope and durable LoopX frontier remain the sole
 authority for work selection and continuation.
 
+On Codex exec resume, `--epoch-prefetch-json` can measure an explicit inline
+replacement. The native session still sends its history. A staged prefetch
+candidate backed only by an external capture returns `KeepRaw` with reason
+`host_input_unmeasurable`.
+An explicit `fresh` still starts a clean session, including when prefetch falls
+back. Callers that require prior facts should verify the handoff before
+requesting a fresh session.
+
+中文：Codex exec 续跑时，`--epoch-prefetch-json` 可计量显式替换的内联内容。
+原生会话仍会发送历史，仅有外部快照支撑的预取候选以 `host_input_unmeasurable`
+返回 `KeepRaw`。显式 `fresh` 会开启新会话，预取回退时也一样。依赖上轮
+事实的调用方应先验证交接，再请求新会话。
+
 `run-once --resume-turn-key` loads that original plan before fresh selection or
 Turn-start context, inbox synchronization and recall. It does not mint a new
 TurnEnvelope for recovery. The existing actor/Goal-lifetime checks, typed
@@ -1405,7 +1422,8 @@ retain `KeepRaw`. Before dispatching a staged `EpochReset`, both planning and
 session/rollout provenance—retaining `resume` and omitting the rejected handoff
 if the source moved—and failed-candidate rollback restores the backed-up
 binding under the native session lock only if the persisted binding is still
-that candidate.
+that candidate. The backup belongs to the Turn that staged it and is retired
+after rollback. A later explicit `fresh` Turn owns its observed native binding.
 
 中文：显式启用 `--context-strategy-mode auto`（默认 `off`，且 CLI 或 benchmark worker
 显式传入的 `off` 优先于 Goal 级配置）时，接续／结算回合会在既有宿主返回结构上顺带承载可选的
@@ -1418,6 +1436,7 @@ LoopX 分别记录 Agent 提议、宿主 `HostCapabilities` 物理执行方式�
 token 节省不足时，一律回退 `KeepRaw`。在投递已暂存 `EpochReset` 前，规划与 `run-once` 共用来源
 核验（校验当前作用域、来源摘要及原生会话／rollout 一致性），来源失效时续用原会话并省去已拒交接；新会话
 候选若校验失败，仅在原生会话锁下确认当前绑定仍为本次候选时才恢复备份，保留并发提交的较新绑定。
+备份绑定到暂存它的 Turn，并在回滚后清除。之后显式选择 `fresh` 的 Turn 保留自己观测到的原生绑定。
 
 ## Adapter Requirements
 
