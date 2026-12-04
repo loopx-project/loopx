@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
 
 import {
   buildGoalQuotaArgs,
@@ -512,7 +511,7 @@ test("runOarGoalWorker persists native session and inFlightDispatch before waiti
   }
 });
 
-test("runOarGoalWorker refreshes lease during prompts and waits and aborts immediately when lease is lost", async () => {
+test("runOarGoalWorker refreshes lease during prompts and waits and aborts immediately when lease is lost", { timeout: 10_000 }, async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-goal-worker-lease-"));
   const stateDir = path.join(dir, "state");
 
@@ -528,9 +527,10 @@ test("runOarGoalWorker refreshes lease during prompts and waits and aborts immed
       acquireLease: (id, ownerId) => baseStore.acquireLease(id, ownerId),
       releaseLease: (id, ownerId) => baseStore.releaseLease(id, ownerId),
       refreshLease: async (id, ownerId) => {
-        if (phase === "prompt") refreshesDuringPrompt += 1;
-        if (phase === "sleep") refreshesDuringSleep += 1;
+        const startedDuring = phase;
         await baseStore.refreshLease(id, ownerId);
+        if (startedDuring === "prompt" && phase === "prompt") refreshesDuringPrompt += 1;
+        if (startedDuring === "sleep" && phase === "sleep") refreshesDuringSleep += 1;
       },
     };
 
@@ -542,7 +542,7 @@ test("runOarGoalWorker refreshes lease during prompts and waits and aborts immed
       },
       async sendPrompt() {
         phase = "prompt";
-        await sleep(110);
+        await t.waitFor(() => assert.ok(refreshesDuringPrompt >= 2), { timeout: 5_000 });
         phase = "idle";
         return { kind: "ended", outcome: { kind: "completed" }, text: "ok" };
       },
@@ -572,7 +572,7 @@ test("runOarGoalWorker refreshes lease during prompts and waits and aborts immed
       quotaProbe: async () => decisions[Math.min(idx++, decisions.length - 1)]!,
       sleepImpl: async () => {
         phase = "sleep";
-        await sleep(110);
+        await t.waitFor(() => assert.ok(refreshesDuringSleep >= 2), { timeout: 5_000 });
         phase = "idle";
       },
     });
@@ -589,20 +589,17 @@ test("runOarGoalWorker refreshes lease during prompts and waits and aborts immed
       releasePrompt = resolve;
     });
 
+    // Simulate the successor observing an expired lease. Both owners use the
+    // real store's mutation lock, so an in-flight refresh cannot undo takeover.
+    const originalStore = createGoalWorkerStateStore({ root: stateDir, now: () => 1_000 });
+    const successorStore = createGoalWorkerStateStore({ root: stateDir, now: () => 2_001, staleMs: 1_000 });
     const stealHub = {
       async openSession() {
         return { session_key: "sk-steal", native_session_id: "native-steal" };
       },
       async sendPrompt() {
-        setTimeout(() => {
-          const takeoverLock: GoalWorkerLock = {
-            pid: process.pid,
-            ownerId: "new-owner-worker",
-            acquiredAt: Date.now(),
-            heartbeatAt: Date.now(),
-          };
-          void writeFile(lockPath, JSON.stringify(takeoverLock), "utf8");
-        }, 45);
+        const takeover = await successorStore.acquireLease("goal-heartbeat-stolen", "new-owner-worker");
+        assert.equal(takeover.acquired, true);
         await promptBlocked;
         return { kind: "ended", outcome: { kind: "completed" }, text: "too late" };
       },
@@ -631,6 +628,7 @@ test("runOarGoalWorker refreshes lease during prompts and waits and aborts immed
       directory: dir,
       taskBody: "Abort on takeover",
       stateDir,
+      stateStore: originalStore,
       leaseHeartbeatIntervalMs: 20,
       quotaProbe: async () => runNowDecision(),
       sleepImpl: async () => {},
