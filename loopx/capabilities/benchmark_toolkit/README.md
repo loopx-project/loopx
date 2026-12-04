@@ -1234,9 +1234,12 @@ scopes. Duplicate full identities must be reconciled before board readback.
 Study provenance and case insights bind to this same identity. Dashboard run
 links retain the case; a legacy run-id-only link resolves only when unambiguous.
 Matched comparisons require compatible benchmark, study, case, model, primary
-metric, comparison protocol, score countability, and treatment fidelity. Exact
-protocol revisions remain visible as a warning even when a declared comparison
-protocol says an older credible score remains semantically comparable.
+metric, comparison protocol, score countability, and treatment fidelity. An
+Explore comparison using a control or treatment as its anchor requires qualified
+fidelity on both runs. A pending or failed anchor keeps its observed score and
+leaves the pair ineligible. Exact protocol revisions remain visible as a warning
+even when a declared comparison protocol says an older credible score remains
+semantically comparable.
 
 Metric comparisons preserve the raw `delta` (candidate value minus baseline
 value). When both metrics have positive totals, `delta_rate` determines improvement

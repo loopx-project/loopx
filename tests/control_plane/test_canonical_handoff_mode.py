@@ -461,7 +461,7 @@ def test_research_checkpoint_canonical_context_shares_request_scope(tmp_path: Pa
 
 def test_chat_loopx_mode_snapshot_shares_request_scope(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
-    from loopx.chat_loopx_mode import ChatLoopXMode
+    from loopx.chat.loopx_mode import ChatLoopXMode
     from loopx.control_plane import effect_runtime
 
     revisions: list[str | None] = []

@@ -65,7 +65,7 @@ class QuotaCommandContext:
     heartbeat_turn_id: str | None
 
 
-def _scheduler_execution_context_from_args(
+def scheduler_execution_context_from_args(
     args: argparse.Namespace,
 ) -> Mapping[str, object] | SchedulerExecutionContextResolution | None:
     host_surface = getattr(args, "host_surface", None)
@@ -198,7 +198,7 @@ def validate_quota_command_context_request(
             "turn-scoped quota settlement requires --agent-id"
         )
     scheduler_context = (
-        _scheduler_execution_context_from_args(args)
+        scheduler_execution_context_from_args(args)
         if command in QUOTA_SCHEDULER_COMMANDS
         else None
     )
