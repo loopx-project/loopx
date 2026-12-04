@@ -75,6 +75,7 @@ SUPPORT_CONTROL_COMMANDS = {
     "backup-state",
     "chat",
     "chat-endpoint",
+    "lark-bridge",
     "dashboard",
     "workbench",
     "dsh-launch",
@@ -96,6 +97,8 @@ def register_support_control_commands(
     add_subcommand_format: AddFormat,
 ) -> None:
     from .automation_prompts import register_automation_prompts
+    from .lark_bridge import register_lark_bridge_command
+    register_lark_bridge_command(subparsers, add_subcommand_format)
     register_automation_prompts(subparsers, add_subcommand_format)
     register_backup_state_command(subparsers, add_subcommand_format)
     from .research_checkpoint import register_research_checkpoint
@@ -114,7 +117,11 @@ def register_support_control_commands(
     register_workbench_command(subparsers, add_subcommand_format)
 
     _register_registry_inspection_commands(subparsers)
+    register_serve_status_command(subparsers)
+    register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
 
+
+def register_serve_status_command(subparsers: argparse._SubParsersAction) -> None:
     serve_status_parser = subparsers.add_parser(
         "serve-status", help="Serve live status JSON for the local dashboard."
     )
@@ -164,7 +171,6 @@ def register_support_control_commands(
     serve_status_parser.add_argument(
         "--verbose", action="store_true", help="Print HTTP request logs."
     )
-    register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
 
 
 def _start_failure_markdown(
@@ -214,6 +220,10 @@ def handle_support_control_command(
             registry_path=registry_path,
             print_payload=print_payload,
         )
+
+    if args.command == "lark-bridge":
+        from .lark_bridge import handle_lark_bridge_command
+        return handle_lark_bridge_command(args, print_payload=print_payload, output_format=output_format)
 
     if args.command == "workbench":
         from .workbench import handle_workbench_command

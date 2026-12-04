@@ -47,7 +47,7 @@ def test_live_scope_reads_a_real_provider_absent_from_the_turn_index(tmp_path, m
 
 
 def test_portfolio_pages_current_permitted_inventory_before_collection(tmp_path, monkeypatch):
-    import loopx.chat_manager_context as context
+    import loopx.chat.manager_context as context
     registry = tmp_path / "registry.json"
     ids = [f"goal-{i:03}" for i in range(145)]
     registry.write_text(json.dumps({"goals": [{"id": gid} for gid in ids]}))

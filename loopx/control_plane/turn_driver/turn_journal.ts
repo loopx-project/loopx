@@ -12,6 +12,7 @@ import {
   type EffectTurn,
 } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
+import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import { parseExactGoalRef } from "../goals/goal_instance_identity.ts";
 import { preparedAttemptViolation } from "./turn_journal_attempt_contract.ts";
 import { recordedTurnEffects, type RecordedTurnEffects } from "./turn_journal_effect_readback.ts";
@@ -274,6 +275,35 @@ function stringifyPhase(value: unknown): string {
   return String(value);
 }
 
+function nonEmptyString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function isTodolessAutonomousReplanJournal(journal: JsonObject): boolean {
+  const receipt = asObject(journal.receipt);
+  const lineage = asObject(receipt.lineage);
+  const plan = asObject(journal.plan);
+  const identity = asObject(asObject(asObject(plan.transaction).settlement_plan).identity);
+  const workContract = asObject(plan.work_contract);
+  const route = asObject(plan.route);
+  const envelopeAction = asObject(asObject(plan.turn_envelope).action);
+  if (
+    nonEmptyString(lineage.todo_id) ||
+    nonEmptyString(identity.todo_id) ||
+    Boolean(workContract.selected_todo) ||
+    Boolean(route.selected_todo) ||
+    Boolean(envelopeAction.selected_todo)
+  ) {
+    return false;
+  }
+  const obligation = asObject(workContract.autonomous_replan_obligation);
+  return Boolean(
+    nonEmptyString(lineage.replan_obligation_id) ||
+      (identity.binding_kind === "autonomous_replan" && nonEmptyString(identity.replan_obligation_id)) ||
+      nonEmptyString(obligation.obligation_id),
+  );
+}
+
 function recoveryResumePhase(
   journal: JsonObject,
   completedPhases: string[],
@@ -284,10 +314,13 @@ function recoveryResumePhase(
   const validationStage = typeof journal.validation_stage === "string"
     ? journal.validation_stage
     : "";
+  const taskValidation = asObject(journal.task_validation);
   if (
     journalStatus === "failed" &&
     failedPhase === "validation" &&
-    validationStage !== "task_postcondition"
+    (validationStage !== "task_postcondition" ||
+      (isTodolessAutonomousReplanJournal(journal) &&
+        taskValidation.status === "failed"))
   ) {
     return "host_execute";
   }
@@ -395,6 +428,18 @@ function recoveryDecision(
       resume_from: resumeFrom,
       reinvoke_host: false,
       reason: "failed_retry_not_requested",
+    };
+  }
+
+  if (journalStatus === "failed" && resumeFrom === "host_execute" && journal.host_attempt_count !== 0
+      && Object.hasOwn(asObject(asObject(journal.plan).host), "codex_role_preview")) {
+    return {
+      ...base,
+      action: "blocked",
+      can_continue: false,
+      resume_from: resumeFrom,
+      reinvoke_host: false,
+      reason: "native_role_attempt_reconciliation_required",
     };
   }
 
@@ -538,6 +583,59 @@ function projectRecoveryAudit(value: unknown): TurnRecoveryAudit | null {
   };
 }
 
+function validCodexRoleTokenUsage(value: unknown, sessions: JsonObject): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const fields = ["input_tokens", "output_tokens", "cached_input_tokens",
+    "cache_write_input_tokens", "reasoning_output_tokens"];
+  return Object.entries(value).every(([role, raw]) => {
+    if (!Object.hasOwn(sessions, role)) return false;
+    const tokens = asObject(raw);
+    const inputs = tokens.input_tokens;
+    const outputs = tokens.output_tokens;
+    return typeof inputs === "number" && typeof outputs === "number"
+      && (inputs > 0 || outputs > 0)
+      && Object.entries(tokens).every(([field, count]) => fields.includes(field)
+        && typeof count === "number" && Number.isSafeInteger(count) && count >= 0
+        && (field !== "cached_input_tokens" || count <= inputs));
+  });
+}
+
+function validCodexRoleObservation(journal: JsonObject, plan: JsonObject): boolean {
+  const host = asObject(plan.host);
+  if (!Object.hasOwn(host, "codex_role_preview")) return !Object.hasOwn(journal, "codex_role_observation");
+  if (host.kind !== "codex-cli" || host.execution_mode !== "isolated-headless"
+      || typeof host.codex_role_preview !== "string" || !BARE_SHA256_PATTERN.test(host.codex_role_preview)) return false;
+  const profile = host.codex_role_native_profile;
+  const predecessor = host.codex_role_predecessor;
+  const creation = host.codex_role_creation_binding;
+  if (profile !== undefined && (typeof profile !== "string" || !BARE_SHA256_PATTERN.test(profile))) return false;
+  if (creation !== undefined && (typeof profile !== "string" || typeof creation !== "string"
+      || !BARE_SHA256_PATTERN.test(creation) || plan.goal_ref !== undefined)) return false;
+  if (predecessor !== undefined && (typeof profile !== "string" || typeof predecessor !== "string"
+      || (creation === undefined && plan.goal_ref === undefined)
+      || !ENVELOPED_SHA256_PATTERN.test(predecessor) || predecessor === journal.turn_key)) return false;
+  if (!Object.hasOwn(journal, "codex_role_observation")) return true;
+  const observation = asObject(journal.codex_role_observation);
+  const sessions = asObject(observation.sessions);
+  const keys = Object.keys(sessions);
+  const hasControllerInput = Object.hasOwn(observation, "controller_input_sha256");
+  const hasWorkerInput = Object.hasOwn(observation, "worker_input_sha256");
+  const hasUsage = Object.hasOwn(observation, "token_usage");
+  return Object.keys(observation).length === 2 + Number(hasControllerInput) + Number(hasWorkerInput) + Number(hasUsage)
+    && (!hasUsage || validCodexRoleTokenUsage(observation.token_usage, sessions))
+    && (!hasWorkerInput || (hasControllerInput
+      && typeof observation.worker_input_sha256 === "string" && BARE_SHA256_PATTERN.test(observation.worker_input_sha256)))
+    && (!hasControllerInput || (Object.hasOwn(sessions, "worker")
+      && typeof observation.controller_input_sha256 === "string"
+      && BARE_SHA256_PATTERN.test(observation.controller_input_sha256)))
+    && Number.isSafeInteger(observation.attempt) && observation.attempt === 1
+    && observation.attempt === journal.host_attempt_count
+    && Object.hasOwn(sessions, "controller")
+    && keys.every(role => (role === "controller" || role === "worker")
+      && typeof sessions[role] === "string" && /^[^\x00\r\n]{1,256}$/.test(sessions[role]))
+    && sessions.controller !== sessions.worker;
+}
+
 export function interpretTurnJournalEffect(
   request: TurnJournalInspectionRequest,
 ): TurnJournalEffect {
@@ -638,6 +736,8 @@ export function interpretTurnJournalEffect(
     typeof receipt.failed_phase === "string" ? receipt.failed_phase : null,
   );
   if (statusViolation !== null) violations.push("journal_status_phase_mismatch");
+  const roleObservationValid = validCodexRoleObservation(journal, plan);
+  if (!roleObservationValid) violations.push("codex_role_observation_invalid");
   const tombstoneRetained = ["committed", "stopped", "failed"].includes(
     journalStatus,
   );
@@ -669,7 +769,7 @@ export function interpretTurnJournalEffect(
   });
   if (attemptViolation) violations.push(attemptViolation.code);
   const replayLegal = violations.length === 0;
-  const journalConsistent = lineageConsistent && attemptViolation === null;
+  const journalConsistent = lineageConsistent && roleObservationValid && attemptViolation === null;
   const decision = replayLegal ? "replay_legal" : "replay_blocked";
   const turnRecoveryDecision = recoveryDecision(
     request,

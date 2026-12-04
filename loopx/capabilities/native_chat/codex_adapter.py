@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 from ...chat_agent import (
     CodexChatAgentError, CodexChatAgentSession, CodexChatTimeoutError,
     _event_thread_id, _event_turn_id, _retry_error_details, _routing_discovery_timeout, _terminal_turn_error,
+    materialize_codex_thread,
 )
 from ...chat.codex_goal import CodexGoalDriver
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
@@ -85,6 +86,7 @@ class _HistoryStore(Protocol):
         expected_upstream_thread_id: str | None = None,
         metadata_review: bool = False,
         quota_recovery: bool = False,
+        preparation_recovery_attempt: int | None = None,
         answer_review_admission: bool = False,
         **changes: object,
     ) -> JsonDict: ...
@@ -480,8 +482,7 @@ def _history_batches(items: list[JsonDict]) -> list[list[JsonDict]]:
 def _restore_native_history(session: CodexChatAgentSession, history_items: list[JsonDict], *,
                             hard_timeout_sec: float | None, history_check: Callable[[], None] | None,
                             always_check_history: bool) -> None:
-    # Naming materializes the empty native thread before Core stores its binding.
-    session._request("thread/name/set", {"threadId": session.thread_id, "name": "LoopX Chat"})
+    materialize_codex_thread(session, name="LoopX Chat")
     batches = _history_batches(history_items)
     restore_deadline = time.monotonic() + hard_timeout_sec if hard_timeout_sec is not None else None
 
@@ -1303,14 +1304,26 @@ def start_runtime_adapter(controller: ChatRuntimeController, *, work_dir: Path, 
                           check_preparation: bool = False, managed_read_default: bool = False) -> CodexAppServerAdapter:
     """Build the native adapter from already-authorized runtime arguments."""
     from ...chat import coordination as _coordination
-    from ...chat_loopx_mode import TOOL as COLLABORATION_TOOL
-    from ...chat_manager import MANAGER_AGENT_GOAL_ID
-    from ..manager_context.inspection import CONTEXT_READ_TOOL, READ_TOOL
+    from ...chat.loopx_mode import TOOL as COLLABORATION_TOOL
+    from ...chat_manager import MANAGER_AGENT_GOAL_ID, is_private_global_manager_scope
+    from ..manager_context.inspection import CONTEXT_READ_TOOL, READ_TOOL, STEWARD_LEDGER_TOOLS, STEWARD_WORKBENCH_TOOLS
 
     review_context = metadata_review_context or answer_review_context
     dynamic_tools: list[JsonDict] | None = None
     if answer_review_context or (not execution_mode and not read_only_review and goal_id == MANAGER_AGENT_GOAL_ID):
-        dynamic_tools = [cast(JsonDict, READ_TOOL)]
+        raw_scope = manager_profile.get("conversation_scope") if manager_profile is not None else None
+        private_global_scope = (
+            not answer_review_context
+            and isinstance(raw_scope, Mapping)
+            and is_private_global_manager_scope(raw_scope)
+        )
+        if not private_global_scope or manager_profile is None:
+            workbench_tools: list[JsonDict] = []
+        elif manager_profile.get("runtime_profile") == "trusted_owner":
+            workbench_tools = [cast(JsonDict, t) for t in STEWARD_WORKBENCH_TOOLS]
+        else:
+            workbench_tools = [cast(JsonDict, t) for t in STEWARD_LEDGER_TOOLS]
+        dynamic_tools = [cast(JsonDict, READ_TOOL), *workbench_tools]
     elif not execution_mode and not read_only_review and project_coordination:
         extra = ([cast(JsonDict, COLLABORATION_TOOL)] if loopx_tools
                  else [cast(Callable[[], JsonDict], _coordination.check_preparation_tool)()]

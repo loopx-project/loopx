@@ -619,6 +619,14 @@ def test_blocker_reason_text_does_not_change_wait_eligibility(reason: str | None
     assert wait["selected_todo_id"] == PROJECTED_BLOCKER_ID
 
 
+def _blocker_delta(*, delta_kinds):
+    return {
+        "schema_version": "repair_delta_contract_v0",
+        "delta_present": True,
+        "delta_kinds": delta_kinds,
+    }
+
+
 def test_unbound_legacy_blocker_ack_cannot_clear_vision_replan_obligation() -> None:
     obligation = {
         "schema_version": "autonomous_replan_obligation_v0",
@@ -634,11 +642,7 @@ def test_unbound_legacy_blocker_ack_cannot_clear_vision_replan_obligation() -> N
             "schema_version": "autonomous_replan_ack_v0",
             "recorded": True,
             "source": "fixture",
-            "delta_contract": {
-                "schema_version": "repair_delta_contract_v0",
-                "delta_present": True,
-                "delta_kinds": ["blocker"],
-            },
+            "delta_contract": _blocker_delta(delta_kinds=["blocker"]),
         },
     }
     payload = _current_agent_blocker_status_payload(
@@ -974,11 +978,7 @@ def test_agent_status_keeps_vision_duty_after_legacy_actionable_ack() -> None:
             "recorded": True,
             "source": "fixture",
             "frontier_identity": frontier_identity,
-            "delta_contract": {
-                "schema_version": "repair_delta_contract_v0",
-                "delta_present": True,
-                "delta_kinds": ["runnable_todo_set"],
-            },
+            "delta_contract": _blocker_delta(delta_kinds=["runnable_todo_set"]),
         },
     }
     runs = [*polls, ack, _vision_run()]
@@ -1234,11 +1234,7 @@ def test_wait_only_ack_does_not_clear_repeat_vision_blocked_successor() -> None:
             "recorded": True,
             "source": "fixture",
             "frontier_identity": frontier_identity,
-            "delta_contract": {
-                "schema_version": "repair_delta_contract_v0",
-                "delta_present": True,
-                "delta_kinds": ["watch_lane_continuation"],
-            },
+            "delta_contract": _blocker_delta(delta_kinds=["watch_lane_continuation"]),
         },
     }
 
@@ -1263,11 +1259,7 @@ def test_legacy_runnable_ack_cannot_close_blocked_successor_vision_duty() -> Non
             "recorded": True,
             "source": "fixture",
             "frontier_identity": frontier_identity,
-            "delta_contract": {
-                "schema_version": "repair_delta_contract_v0",
-                "delta_present": True,
-                "delta_kinds": ["runnable_todo_set"],
-            },
+            "delta_contract": _blocker_delta(delta_kinds=["runnable_todo_set"]),
         },
     }
 
@@ -1297,11 +1289,7 @@ def test_wait_only_ack_cannot_close_blocked_successor_replan() -> None:
             "recorded": True,
             "source": "fixture",
             "frontier_identity": frontier_identity,
-            "delta_contract": {
-                "schema_version": "repair_delta_contract_v0",
-                "delta_present": True,
-                "delta_kinds": ["watch_lane_continuation"],
-            },
+            "delta_contract": _blocker_delta(delta_kinds=["watch_lane_continuation"]),
         },
     }
 
@@ -1329,11 +1317,7 @@ def test_wait_ack_cannot_close_newer_same_frontier_stalls() -> None:
             "recorded": True,
             "source": "fixture",
             "frontier_identity": frontier_identity,
-            "delta_contract": {
-                "schema_version": "repair_delta_contract_v0",
-                "delta_present": True,
-                "delta_kinds": ["watch_lane_continuation"],
-            },
+            "delta_contract": _blocker_delta(delta_kinds=["watch_lane_continuation"]),
         },
     }
 
@@ -1370,11 +1354,7 @@ def test_refresh_ack_preserves_the_observed_blocked_successor_identity(
         registry_goal=None,
         agent_id=AGENT_ID,
         autonomous_replan_recorded=True,
-        repair_delta_contract={
-            "schema_version": "repair_delta_contract_v0",
-            "delta_present": True,
-            "delta_kinds": ["watch_lane_continuation"],
-        },
+        repair_delta_contract=_blocker_delta(delta_kinds=["watch_lane_continuation"]),
         autonomous_replan_frontier_identity=frontier_identity,
     )
 
@@ -1673,6 +1653,37 @@ def test_closed_stage_successor_gap_is_not_hidden_by_blocked_successor() -> None
     assert {
         gap["kind"] for gap in frontier["acceptance_gaps"]
     } == {"vision_successor_required"}
+
+
+def test_stage_close_ack_does_not_put_the_next_stage_behind_a_waiting_todo(tmp_path) -> None:
+    run = _vision_run(state="vision_closed", advancement_policy="as_needed")
+    run["autonomous_replan_ack"] = {
+        "schema_version": "autonomous_replan_ack_v0",
+        "agent_id": AGENT_ID,
+        "recorded": True,
+        "generated_at": run["generated_at"],
+        "source": "refresh_state",
+        "delta_contract": _blocker_delta(delta_kinds=["goal_vision_patch"]),
+        "semantic_delta": {
+            "schema_version": "replan_semantic_delta_v0",
+            "accepted": True,
+            "outcomes": ["fresh_vision_path_outcome"],
+            "satisfying_outcomes": ["fresh_vision_path_outcome"],
+            "trigger_kinds": ["vision_acceptance_gap"],
+        },
+    }
+    payload = _status_payload(latest_runs=[run])
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"goals": [{"id": GOAL_ID, "status": "active"}]}))
+    payload["registry"] = str(registry)
+    guard = _quota(payload)
+
+    assert guard["should_run"] is True
+    obligation = guard["autonomous_replan_obligation"]
+    assert obligation["required"] is True
+    assert [trigger["kind"] for trigger in obligation["triggers"]] == [
+        "vision_successor_required"
+    ]
 
 
 def test_standing_monitor_prerequisite_keeps_dedicated_repair_route() -> None:

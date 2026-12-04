@@ -15,6 +15,7 @@ from ...control_plane.collaboration.inbox import (
     _receipt as _receipt,
     record_read as record_read,
     controlled_request_readback,
+    entry_paths,
     read_inbox_transaction,
 )
 from ...control_plane.collaboration.goal_instance_scope import (
@@ -182,11 +183,7 @@ def query(
 
     unreadable = 0
     candidates_by_goal: dict[str, list[tuple[int, dict[str, Any]]]] = {}
-    paths = sorted(
-        (_root(root) / "entries").glob(
-            "*/" + (request_id + ".json" if request_id else "*.json")
-        )
-    )
+    paths = entry_paths(root, request_id)
     for scan_index, path in enumerate(paths[:2000]):
         try:
             row = _read(path)

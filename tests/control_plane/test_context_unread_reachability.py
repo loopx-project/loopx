@@ -50,9 +50,13 @@ def test_unconfirmed_material_reaches_next_turn_work_from_current_capture(
         assert shown[f"/context_details/unread_context_index/{field}"] == first_index[field]
 
     def read_detail(source, pointer):
-        words = ["quota", "context-read", "--capture-file", source["path"],
-            "--capture-sha256", source["sha256"], "--select", pointer,
-            "--page-bytes", "1200", "--max-page-output-bytes", "2600"]
+        if "path" in source:
+            words = ["quota", "context-read", "--capture-file", source["path"],
+                "--capture-sha256", source["sha256"], "--page-bytes", "1200", "--max-page-output-bytes", "2600"]
+        else:
+            argv = shlex.split(source["command"])
+            words = argv[argv.index("quota"):]
+        words.extend(["--select", pointer])
         body, offset = [], 0
         while True:
             code, page = _run_cli(registry, runtime, *words, cwd=tmp_path)
@@ -100,7 +104,7 @@ def test_unconfirmed_material_reaches_next_turn_work_from_current_capture(
             return any(literal_index(child) for child in value.values())
         return isinstance(value, list) and any(literal_index(child) for child in value)
 
-    assert literal_index(warm["changes"]), "Warm discovery must not require an inherited index."
+    assert not literal_index(warm["changes"]), "Unchanged addresses should not resend the full index."
     rows = current["planning_horizon"]["core_goal"]["acceptance_contract"]["outcome_requirements"]["outcomes"]
     position = next(i for i, row in enumerate(rows) if row["id"] == "outcome")
     pointer = (f"/planning_horizon/core_goal/acceptance_contract/outcome_requirements/outcomes/{position}"
@@ -111,9 +115,14 @@ def test_unconfirmed_material_reaches_next_turn_work_from_current_capture(
         in index["pointers"])
     # No previous packet, retained model input or patch chain is available to
     # this no-hook reader. Its actual next artifact must use the recovered tail.
+    warm_navigation = native_context_capture_view(warm, Path(warm["recovery"]["path"]).parent,
+        context_directory=str(tmp_path))
+    assert "--select /context_details/unread_context_index to recovery.command" in warm["instruction"]
     Path(first["recovery"]["path"]).unlink()
     Path(first_details["path"]).unlink()
-    material = read_detail(index["source"], pointer)
+    recovered_index = read_detail(warm_navigation["recovery"], "/context_details/unread_context_index")
+    assert recovered_index == index
+    material = read_detail(recovered_index["source"], pointer)
     artifact = tmp_path / "next-turn-report.txt"
     artifact.write_text(material)
     assert artifact.read_text() == rows[position]["requirements"][0]["agent_review"]["note"]

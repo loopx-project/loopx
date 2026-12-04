@@ -35,6 +35,18 @@ def _exchange(
     return result
 
 
+def _schedule_update(*, expected_revision):
+    return {
+        "goal_id": "goal-one",
+        "agent_id": None,
+        "automation_id": None,
+        "min_interval_minutes": 60,
+        "expected_revision": expected_revision,
+        "owner_reference": "Owner requested hourly automatic runs",
+        "approve_reduction": False,
+    }
+
+
 def test_chat_cadence_preview_apply_inheritance_and_stale_rejection(
     tmp_path: Path,
 ) -> None:
@@ -63,15 +75,7 @@ def test_chat_cadence_preview_apply_inheritance_and_stale_rejection(
             "next_eligible_at_ms": None,
         }
 
-        change = {
-            "goal_id": "goal-one",
-            "agent_id": None,
-            "automation_id": None,
-            "min_interval_minutes": 60,
-            "expected_revision": initial["configuration_revision"],
-            "owner_reference": "Owner requested hourly automatic runs",
-            "approve_reduction": False,
-        }
+        change = _schedule_update(expected_revision=initial["configuration_revision"])
         status, preview = _exchange(port, "POST", f"{path}/preview", change)
         assert status == 200 and preview["written"] is False
         assert preview["min_interval_minutes"] == 60
@@ -236,15 +240,7 @@ def test_chat_cadence_conflict_status_ignores_message_wording(
             port,
             "POST",
             f"{path}/preview",
-            {
-                "goal_id": "goal-one",
-                "agent_id": None,
-                "automation_id": None,
-                "min_interval_minutes": 60,
-                "expected_revision": 0,
-                "owner_reference": "Owner requested hourly automatic runs",
-                "approve_reduction": False,
-            },
+            _schedule_update(expected_revision=0),
         )
     finally:
         server.shutdown()
@@ -292,15 +288,7 @@ def test_invalid_owner_readback_is_never_reported_as_a_client_error(
         }
 
     monkeypatch.setattr(chat_automation_cadence_api, "effect_runtime_result", malformed)
-    change = {
-        "goal_id": "goal-one",
-        "agent_id": None,
-        "automation_id": None,
-        "min_interval_minutes": 60,
-        "expected_revision": 0,
-        "owner_reference": "Owner requested hourly automatic runs",
-        "approve_reduction": False,
-    }
+    change = _schedule_update(expected_revision=0)
     preview_revision = chat_automation_cadence_api._request(
         change,
         execute=False,

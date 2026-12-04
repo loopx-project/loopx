@@ -10,32 +10,32 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .chat_manager import manager_model_config
-from .capabilities.steward_executor import load_effective_steward_executor_defaults
-from .chat.manager_details import read_manager_goal_details
-from .chat.manager_history import read_manager_delivery_history
-from .capabilities.manager_context.inspection import agent_work_summary
-from .capabilities.manager_context.turn_context_cache import (
+from ..chat_manager import manager_model_config
+from ..capabilities.steward_executor import load_effective_steward_executor_defaults
+from .manager_details import read_manager_goal_details
+from .manager_history import read_manager_delivery_history
+from ..capabilities.manager_context.inspection import agent_work_summary
+from ..capabilities.manager_context.turn_context_cache import (
     clear_manager_turn_context_cache as clear_manager_turn_context_cache,
     compute_manager_turn_context_fingerprint,
     get_cached_manager_turn_context,
     is_manager_turn_context_cache_enabled,
     put_cached_manager_turn_context,
 )
-from .history import decode_registry_snapshot
-from .goal_portfolio import (
+from ..history import decode_registry_snapshot
+from ..goal_portfolio import (
     build_goal_portfolio,
     lifecycle_readback_unavailable,
     registry_semantic_revision,
 )
-from .chat import redact_local_paths
-from .control_plane.collaboration import conversation_scope
-from .control_plane.effect_runtime import (
+from . import redact_local_paths
+from ..control_plane.collaboration import conversation_scope
+from ..control_plane.effect_runtime import (
     effect_runtime_request_scope,
     effect_runtime_result,
 )
-from .control_plane.goals.goal_ref_validation import exact_goal_ref
-from .control_plane.projects.registry_codec import SOURCE_SESSION_PROFILE_ID
+from ..control_plane.goals.goal_ref_validation import exact_goal_ref
+from ..control_plane.projects.registry_codec import SOURCE_SESSION_PROFILE_ID
 
 
 # A progress question needs a bounded window, not a single day. One day of
@@ -135,7 +135,7 @@ def _declared_sources(
     """
     local = [{"source_id": "local", "source_host": "local", "status": "available"}]
     try:
-        from .capabilities.manager_context.ssh_evidence import sources
+        from ..capabilities.manager_context.ssh_evidence import sources
 
         declared = sources(runtime_root, channel_id, owner_scope, config_path)
     except (OSError, ValueError, TypeError, RuntimeError, ImportError):
@@ -353,7 +353,7 @@ def _remote_evidence(
 ) -> dict[str, Any]:
     """Read the declared sources inside one Turn budget; never fail the Turn."""
 
-    from .capabilities.manager_context.ssh_evidence import (
+    from ..capabilities.manager_context.ssh_evidence import (
         MANAGER_REMOTE_EVIDENCE_SCHEMA,
         remote_evidence,
     )
@@ -419,7 +419,7 @@ def manager_authorization_scope_id(
         for key in sorted(normalized)
     ]
     if runtime_root is not None and channel_id:
-        from .capabilities.manager_context.ssh_evidence import grants
+        from ..capabilities.manager_context.ssh_evidence import grants
         remote = grants(runtime_root, channel_id)
         if remote:
             encoded_scope.append("ssh_evidence:" + json.dumps(remote, sort_keys=True))
@@ -966,7 +966,7 @@ def _collect_manager_turn_context_in_scope(
             )
         )
 
-    from .capabilities.manager_context.ssh_evidence import grants
+    from ..capabilities.manager_context.ssh_evidence import grants
 
     inline_remote = bool(
         remote_evidence

@@ -216,6 +216,7 @@ def render_diagnosis_markdown(payload: Mapping[str, object]) -> str:
         "This packet is evidence for the user's agent. LoopX is not making the final diagnosis.",
         "",
         f"- ok: `{payload.get('ok')}`",
+        *([f"- error: {markdown_scalar(payload.get('error'))}"] if payload.get("error") else []),
         f"- packet_kind: `{payload.get('packet_kind')}`",
         f"- agent_must_reason: `{payload.get('agent_must_reason')}`",
         f"- registry: `{payload.get('registry')}`",

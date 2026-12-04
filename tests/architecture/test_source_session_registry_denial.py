@@ -30,6 +30,7 @@ DIRECT_LOADER_ALLOWLIST = {
     "loopx/capabilities/manager_context/roundtrip.py",
     "loopx/capabilities/issue_fix/correction_settlement.py",
     "loopx/capabilities/native_chat/project_context.py",
+    "loopx/capabilities/native_chat/steward_commands.py",
     "loopx/claude_goal_mode/scripts/connect.py",
     "loopx/cli_runtime.py",
     "loopx/cli_commands/coordination_shadow.py",
@@ -59,10 +60,11 @@ DIRECT_LOADER_ALLOWLIST = {
 
 
 # Storage-location readers grant no runtime action. Exceptions name the exact
-# functions; another direct loader in either module must still fail.
+# functions; another direct loader in any listed module must still fail.
 METADATA_READER_FUNCTIONS = {
     "loopx/runtime.py": {"_archive_source_goal_refs"},
     "loopx/capabilities/native_chat/project_context.py": {"coordination_runtime_root"},
+    "loopx/capabilities/native_chat/steward_commands.py": {"native_goal_source"},
     "loopx/control_plane/goals/source_session_recreation.py": {"_canonical_runtime_root"},
     "loopx/capabilities/issue_fix/correction_settlement.py": {"_require_origin_registry"},
     "loopx/hosts/managed_service_runtime.py": {"_chat_account_root"},
@@ -220,6 +222,41 @@ def test_generic_registry_decoder_enforces_source_session_denial() -> None:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
     }
     assert "require_runtime_compatible_project_registry" in calls
+
+
+def test_native_steward_route_does_not_admit_lifecycle_only_todo_write(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from loopx.capabilities.native_chat.steward_commands import (
+        NativeStewardCommandError,
+        native_command,
+        native_goal_source,
+    )
+    from loopx.control_plane.projects.registry_codec import (
+        SOURCE_SESSION_PROFILE_ID,
+        source_session_registry_transaction,
+    )
+
+    registry = tmp_path / "registry.json"
+    runtime_root = tmp_path / "runtime"
+    source = {
+        "profile_id": SOURCE_SESSION_PROFILE_ID,
+        "common_runtime_root": str(runtime_root),
+        "goals": [{"id": "fixture"}],
+    }
+    with source_session_registry_transaction(registry, operation="test", create=lambda: source) as transaction:
+        transaction.commit(source)
+    before = registry.read_bytes()
+    # The registry owns the route even when the Steward has its own runtime.
+    controller = SimpleNamespace(registry_path=registry, coordination_runtime_root=tmp_path / "chat")
+    assert native_goal_source(controller, "fixture") == (registry, runtime_root)
+    with pytest.raises(NativeStewardCommandError, match=f"lifecycle-only profile {SOURCE_SESSION_PROFILE_ID}"):
+        native_command(controller, [
+            "todo", "add", "--goal-id", "fixture", "--role", "agent", "--text", "Validate owner routing.",
+            "--operation-id", "fixture-add", "--execute",
+        ])
+    assert registry.read_bytes() == before
+    assert not runtime_root.exists()
 
 
 def test_cold_snapshot_rejects_routed_source_session_registry(tmp_path: Path) -> None:

@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import os
-import shutil
 import sys
 from pathlib import Path
 
 from . import __version__
-from .control_plane.runtime.node_probe import node_typescript_flags
+from .control_plane.runtime.node_probe import node_typescript_flags, resolve_node_executable
 
 
 def pin_utf8_stdio() -> None:
@@ -94,7 +93,7 @@ def _native_scheduler_followup_argv(raw_argv: list[str]) -> list[str] | None:
         return None
     if not _bound_option_present(raw_argv, "--turn-instance-id"):
         return None
-    node = shutil.which("node")
+    node = resolve_node_executable()
     if node is None:
         raise RuntimeError("native scheduler follow-up requires Node.js 22.22.3 or newer")
     entry = (
@@ -150,7 +149,9 @@ def main(argv: list[str] | None = None) -> int:
 				# Windows execv does not propagate the replaced process's status.
 				# Wait for the typed owner so rejected writes remain CLI failures.
 				import subprocess
-				return subprocess.call(native_argv)
+
+				from .extensions.process_runtime import no_console_creationflags
+				return subprocess.call(native_argv, creationflags=no_console_creationflags())
 			os.execv(native_argv[0], native_argv)
 
 	from .cli_runtime import main as runtime_main

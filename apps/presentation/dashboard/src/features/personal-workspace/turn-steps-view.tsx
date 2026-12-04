@@ -57,7 +57,8 @@ function StepRow({ step, zh, live }: { step: TurnStep; zh: boolean; live: boolea
   const detail = publicReasoning ? stepDetail(step) : undefined;
   const verbs = VERBS[zh ? "zh" : "en"];
   const meta = [
-    step.state === "running" ? (live ? (zh ? "进行中" : "Running") : (zh ? "未结束" : "Not finished")) : null,
+    step.state === "running" ? (live ? (zh ? "进行中" : "Running") : (zh ? "结果未确认" : "Outcome unconfirmed")) : null,
+    step.state === "completed" ? (zh ? "已结束" : "Finished") : null,
     step.state === "failed" ? (step.exit_code !== undefined ? (zh ? `失败 · 退出码 ${step.exit_code}` : `Failed · exit ${step.exit_code}`) : (zh ? "失败" : "Failed")) : null,
     step.count && step.count > 1 ? (zh ? `${step.count} 个文件` : `${step.count} files`) : null,
     step.duration_ms !== undefined && (step.kind === "reasoning" || step.duration_ms >= 1000) ? seconds(step.duration_ms, zh) : null,
@@ -70,7 +71,7 @@ function StepRow({ step, zh, live }: { step: TurnStep; zh: boolean; live: boolea
     {publicReasoning && step.title ? <span className={step.kind === "reasoning" ? "personal-turn-step-title" : "personal-turn-step-title is-code"}>{step.title}</span> : null}
     {meta ? <span className="personal-turn-step-meta">{meta}</span> : null}
   </>;
-  return <li className="personal-turn-step" data-kind={step.kind} data-state={step.state}>
+  return <li className="personal-turn-step" data-kind={step.kind} data-state={!live && step.state === "running" ? "unknown" : step.state}>
     {detail
       ? <details><summary>{head}</summary><pre className={step.kind === "reasoning" ? "is-prose" : undefined}>{detail}</pre></details>
       : <div className="personal-turn-step-head">{head}</div>}

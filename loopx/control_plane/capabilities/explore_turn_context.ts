@@ -294,7 +294,7 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
       counts: projection.counts ?? {},
       ...(evaluation ? {
         work_yardstick_capture: {optional: true, field: "work_yardstick_decision", schema_version: evaluation.WORK_YARDSTICK_DECISION_SCHEMA,
-          guidance: "Before a proxy would discard a viable candidate or redirect work, check agreement with the accepted outcome in this scope. When agreement is unknown or the signals disagree, use one bounded accepted-outcome comparison if available within the existing constraints. At a meaningful target, yardstick or method change, optionally record that decision and its counterevidence in the same Todo's Explore result. Cite its prior_finding_id (null initially); omit the attachment when the decision is unchanged. Read the task-scoped Explore context for the template and omitted decisions." + (todoId === null ? "" : " " + exploreInTurnFeedbackGuidance()),
+          guidance: "Before a proxy would discard a viable candidate or redirect work, check agreement with the accepted outcome in this scope. When agreement is unknown or the signals disagree, use one bounded accepted-outcome comparison if available within the existing constraints. At a meaningful target, yardstick or method change, optionally record that decision and its counterevidence in the same Todo's Explore result. Cite its prior_finding_id (null initially); omit the attachment when the decision is unchanged. For a measured Todo question, use its question_ref or shared acceptance_ref as target.acceptance_ref. Cite that ref and the executed candidate's result in the settled verification. Read the task-scoped Explore context for the template and omitted decisions." + (todoId === null ? "" : " " + exploreInTurnFeedbackGuidance()),
           template: {schema_version: evaluation.WORK_YARDSTICK_DECISION_SCHEMA,
             target: {summary: "", scope: "", acceptance_ref: ""},
             authoritative: {metric: "", unit: "", higher_is_better: true, comparison_scope: "", input_revision: "", evaluation_ref: ""},
@@ -312,6 +312,9 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
             : undefined;
           return {source_finding_id: cue.source_finding_id, node_id: cue.node_id,
             todo_id: (cue.binding as JsonObject).todo_id, target: (cue.target as JsonObject).summary,
+            ...((cue.binding as JsonObject).todo_id === params.preferred_yardstick_todo_id ? {
+              acceptance_ref: (cue.target as JsonObject).acceptance_ref, authoritative: cue.authoritative,
+              method_id: (cue.next_action as JsonObject).method_id} : {}),
             cue: (cue.next_action as JsonObject).reason, counterevidence_refs: cue.counterevidence_refs,
             ...(comparison ? {comparison_cue: comparison.guidance,
               comparison_candidate_ref: goalPair?.preferred_candidate_ref,

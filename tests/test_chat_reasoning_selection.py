@@ -1,4 +1,5 @@
 """Advertised reasoning choices reach native Chat without rewriting old work."""
+from contextlib import closing
 import json
 from pathlib import Path
 import subprocess
@@ -169,7 +170,7 @@ def test_registered_acp_discovery_and_selection_share_native_configuration(tmp_p
     endpoints.upsert({"agent_id": "fixture-acp", "display_name": "Fixture ACP", "location": "local",
                       "command": [sys.executable, str(script), str(capture), "apply"]})
     runtime = ChatRuntimeController(store=store, codex_bin="unavailable-fixture-codex", endpoint_registry=endpoints)
-    try:
+    with closing(runtime):
         discovery = runtime.inspect_agent_model_options("fixture-acp", work_dir=tmp_path, agent_model_id="second")
         assert discovery["model"]["selected"] == "second"
         assert discovery["reasoning_effort"]["id"] == "depth"
@@ -181,8 +182,6 @@ def test_registered_acp_discovery_and_selection_share_native_configuration(tmp_p
         assert not store.messages(session["session_id"])
         packets = [json.loads(line) for line in capture.read_text().splitlines()]
         assert not any(row["method"] == "session/prompt" for row in packets)
-    finally:
-        runtime.close()
 
 
 def test_acp_restart_records_provider_restored_settings_instead_of_failing(tmp_path):
@@ -195,7 +194,7 @@ def test_acp_restart_records_provider_restored_settings_instead_of_failing(tmp_p
                       "command": [sys.executable, str(script), str(capture), "apply"]})
     first = ChatRuntimeController(store=store, codex_bin="unavailable-fixture-codex",
                                   endpoint_registry=endpoints)
-    try:
+    with closing(first):
         session, was_resumed = first.open_session(
             goal_id="fixture-restart", agent_id="fixture-acp", work_dir=tmp_path,
             objective="Resume after a Chat restart.", mode="new",
@@ -204,12 +203,10 @@ def test_acp_restart_records_provider_restored_settings_instead_of_failing(tmp_p
         assert session["agent_model_id"] == "second"
         assert session["requested_agent_model_id"] == "second"
         assert session["agent_reasoning_effort"] == "high"
-    finally:
-        first.close()
 
     second = ChatRuntimeController(store=store, codex_bin="unavailable-fixture-codex",
                                    endpoint_registry=endpoints)
-    try:
+    with closing(second):
         restored, was_resumed = second.open_session(
             goal_id="fixture-restart", agent_id="fixture-acp", work_dir=tmp_path,
             objective="Resume after a Chat restart.", mode="resume_latest")
@@ -222,22 +219,18 @@ def test_acp_restart_records_provider_restored_settings_instead_of_failing(tmp_p
         assert restored["requested_agent_model_id"] == "second"
         assert any(json.loads(line)["method"] == "session/load"
                    for line in capture.read_text().splitlines())
-    finally:
-        second.close()
 
 
 def test_codex_catalog_failure_is_retryable_without_inventing_current_model(tmp_path, monkeypatch):
     runtime = ChatRuntimeController(store=ChatSessionStore(tmp_path / "runtime"), codex_bin="fixture")
     monkeypatch.setattr(runtime, "capabilities", lambda: [{"agent_id": "codex", "available": True}])
     monkeypatch.setattr("loopx.chat.providers.codex_model_options", lambda *_args, **_kwargs: None)
-    try:
+    with closing(runtime):
         with pytest.raises(CodexChatAgentError) as error:
             runtime.inspect_agent_model_options("codex", work_dir=tmp_path)
         assert error.value.error_code == "provider_unavailable"
         assert "account" in str(error.value) and "retry" in str(error.value)
         assert not runtime.store.list_sessions()
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("field", ["requested_agent_model_id", "requested_agent_reasoning_effort", "agent_reasoning_effort"])
@@ -265,26 +258,22 @@ def test_unsupported_executor_settings_fail_before_native_start(tmp_path, monkey
     runtime = ChatRuntimeController(store=store, codex_bin="unavailable-fixture-codex")
     monkeypatch.setattr(runtime, "capabilities", lambda: [{"agent_id": "fixture-direct", "adapter_kind": "direct", "available": True}])
     monkeypatch.setattr(runtime, "_start_adapter", lambda **_kwargs: pytest.fail("Unsupported setting must fail before starting a host"))
-    try:
+    with closing(runtime):
         with pytest.raises(CodexChatAgentError) as error:
             runtime.open_session(goal_id="fixture", agent_id="fixture-direct", work_dir=tmp_path,
                                  objective="Inspect.", mode="new", **{field: "high"})
         assert error.value.error_code == "unsupported_configuration"
         assert not store.list_sessions()
-    finally:
-        runtime.close()
 
 
 def test_setting_validation_preserves_the_real_endpoint_readiness_error(tmp_path, monkeypatch):
     runtime = ChatRuntimeController(store=ChatSessionStore(tmp_path / "runtime"), codex_bin="unavailable-fixture-codex")
     monkeypatch.setattr(runtime, "capabilities", lambda: [{"agent_id": "fixture-direct", "adapter_kind": "direct",
                                                          "available": False, "unavailable_reason": "api_key_not_set"}])
-    try:
+    with closing(runtime):
         with pytest.raises(CodexChatAgentError) as error:
             runtime.open_session(goal_id="fixture", agent_id="fixture-direct", work_dir=tmp_path,
                 objective="Inspect.", mode="new", agent_model_id="fixture-model", agent_reasoning_effort="high")
         assert error.value.error_code == "agent_endpoint_unavailable"
         assert "api_key_not_set" in str(error.value)
         assert not runtime.store.list_sessions()
-    finally:
-        runtime.close()

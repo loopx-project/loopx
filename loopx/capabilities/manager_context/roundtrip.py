@@ -43,6 +43,9 @@ from ...presentation.public_safety import scan_public_boundary_text
 from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_request_scope, effect_runtime_result
 
 from ...control_plane.collaboration.inbox import (
+    _read_file,
+    _read_peer_return_route,
+    _registered_chat_route,
     _request_lock,
     iter_result_paths,
     DELIVERY_STATUSES as DELIVERY_STATUSES,
@@ -131,7 +134,10 @@ def register(root, row, session, turn, *, scope=None, source_store=None):
 
 def _route(root, row, *, scope=None):
     path = _root(root) / "roundtrips" / (row["request_id"] + ".json")
-    if not path.exists():
+    try:
+        value = (_read_peer_return_route(path, require_local=True) if row.get("source_kind") == "peer" and "recipient" not in row
+                 else _read(path))
+    except FileNotFoundError:
         if scope is not None and scope.exact:
             raise ValueError("exact context return route unavailable")
         # Legacy opt-in only when the receiver actually publishes a reply. Recover
@@ -164,7 +170,7 @@ def _route(root, row, *, scope=None):
                 "original_route_unavailable", "original Chat return route unavailable or ambiguous"
             )
         register(root, row, *matches[0])
-    value = _read(path)
+        value = _read(path)
     if value.get("kind") == "peer" and (row.get("source_kind") != "peer" or value.get("source_agent_id") != row.get("source_agent_id")):
         raise ReturnResolutionBlocked("original_route_unavailable", "peer return route identity mismatch")
     if any(
@@ -219,8 +225,11 @@ def report(
                 request_revision=request_revision,
                 remaining_work=remaining_work,
             )
-    row = _entry(root, goal_id, agent_id, request_id, scope=scope)
+    original_route = _registered_chat_route(root, request_id)
+    row = _entry(root, goal_id, agent_id, request_id, scope=scope, include_peer=original_route is None)
     route = _route(root, row, scope=scope)
+    if original_route is not None and route != original_route:
+        raise ValueError("context return route changed during publication")
     if route.get("kind") == "peer" and phase != "conclusion":
         raise ValueError("peer replies require a conclusion; report a concrete result or blocker")
     audience_text = text + ("\n" + json.dumps(remaining_work, ensure_ascii=False) if remaining_work is not None else "")
@@ -274,11 +283,11 @@ def _chat_return_files(root, route, path, reply, message, store, registry):
         return []
     with (collaboration_goal_scope(registry, goal_id=route["goal_id"], agents=(),
             caller_goal_ref=route.get("goal_ref")) if route.get("goal_ref") else nullcontext(None)) as scope:
-        row = _entry(root, route["goal_id"], route["agent_id"], route["request_id"], scope=scope)
+        row = _entry(root, route["goal_id"], route["agent_id"], route["request_id"], scope=scope, include_peer=False)
         if any(row.get(key) != route.get(key) for key in ("request_id", "goal_id", "agent_id", "source_id", "goal_ref")):
             return []
         from ...control_plane.collaboration.inbox import inspect_result_identity
-        inspected = inspect_result_identity(reply, row, path)
+        inspected = inspect_result_identity(reply, row, path, include_peer=False)
         if inspected is None:
             return []
         attachments = inspected["value"].get("attachments") or []
@@ -383,7 +392,7 @@ def project_chat_return_deliveries(root, session_id, messages, *, source_store=N
     for path in candidate_paths():
         try:
             route = _read(path)
-            if (route.get("session_id") != session_id
+            if (route.get("kind") == "peer" or route.get("session_id") != session_id
                     or (source_store is not None and not is_source_chat_host(root, route, source_store))):
                 continue
             request_id = str(route.get("request_id") or "")
@@ -405,6 +414,7 @@ def project_chat_return_deliveries(root, session_id, messages, *, source_store=N
                 root, route,
                 include_result_key=lambda key: "handoff." + _hash([request_id, key]) in pending_message_ids,
                 observe_result=observe_result,
+                include_peer=False,
             ):
                 message_id = "handoff." + _hash([request_id, item.get("result_key", item["phase"])])
                 if message_id not in pending_message_ids:
@@ -635,7 +645,10 @@ def _return_source(host, path, frozen_route, original_grant=None):
     root, registry, store, exact = (host[key] for key in ("root", "registry", "store", "exact"))
     with ExitStack() as guards:
         try:
-            reply = _read(path)
+            if frozen_route.get("kind") == "peer":
+                raise ValueError("peer return cannot be admitted by the conversation pump")
+            # Original conversation results and their source entries belong to File.
+            reply = _read_file(path)
             scope = guards.enter_context(collaboration_goal_scope(
                 registry, goal_id=reply["goal_id"],
                 agents=(reply["agent_id"],) if exact else (),
@@ -643,7 +656,7 @@ def _return_source(host, path, frozen_route, original_grant=None):
             ))
             if exact:
                 guards.enter_context(_request_lock(root, reply["request_id"], scope, path.with_suffix(".lock")))
-            row = _entry(root, reply["goal_id"], reply["agent_id"], reply["request_id"], scope=scope)
+            row = _entry(root, reply["goal_id"], reply["agent_id"], reply["request_id"], scope=scope, include_peer=False)
             route = _route(root, row, scope=scope)
             if route != frozen_route:
                 raise ValueError("context return route changed during admission")
@@ -714,7 +727,8 @@ def _return_provider(plan, source, sender, record_attempt):
         verifier = getattr(sender, "verify", None)
         if not callable(verifier):
             return {"kind": "verify_unavailable"}
-        return {"kind": "verified", "verification": verifier(route, session, turn, plan["text"], attempt)}
+        return {"kind": "verified", "verification": verifier(
+            {**route, "original_publisher": plan.get("original_publisher")}, session, turn, plan["text"], attempt)}
     provider = getattr(sender, "send_with_attempt", None)
     if callable(provider):
         sent = provider(route, session, turn, plan["text"], record_attempt)
@@ -736,10 +750,15 @@ def _return_provider(plan, source, sender, record_attempt):
             "idempotency_key": sent.get("idempotency_key")}
 
 
+class _PriorDispatchUnknown(Exception):
+    """The original worker could have sent before it saved a provider locator."""
+
+
 class _ReturnAttemptRecorder:
     """Keep dispatch and locator checkpoints fenced to the same return."""
 
-    def __init__(self, transact, checkpoint, exact):
+    def __init__(self, transact, checkpoint, exact, original_provider):
+        self.original_provider = original_provider
         self.transact = transact
         self.checkpoint = checkpoint
         self.exact = exact
@@ -747,14 +766,35 @@ class _ReturnAttemptRecorder:
     def _save(self, phase, **payload):
         result = self.transact(phase, **payload)
         self.checkpoint.update({key: result[key] for key in ("revision", "token")})
+        return result
 
     def before_provider_send(self):
         # Exact returns already persisted their sending admission at prepare.
         if not self.exact:
             self._save("dispatch")
 
+    def before_provider_dispatch(self, provider):
+        if not self.exact:
+            result = self._save("dispatch", dispatch_provider=provider,
+                                original_dispatch_provider=self.original_provider)
+            if result.get("dispatch_allowed") is not True:
+                raise _PriorDispatchUnknown
+
     def __call__(self, attempt):
         self._save("attempt", attempt=dict(attempt))
+
+    def record_lark_attempt(self, attempt, publisher):
+        self._save("attempt", attempt=dict(attempt), original_publisher=dict(publisher))
+
+
+def _refresh_return_session(store, session_id):
+    # The reply may already be visible while its provider receipt is queued.
+    # Invalidate the session read hint without rewriting history or activity.
+    try:
+        store.update_session(session_id)
+    except (OSError, ValueError):
+        # A presentation hint failure cannot reclassify committed delivery.
+        logging.getLogger(__name__).warning("Manager return session read hint unavailable")
 
 
 def _deliver_return(host, path, sender, frozen_route):
@@ -785,18 +825,31 @@ def _deliver_return(host, path, sender, frozen_route):
         if cancelled():
             return 0
         recovered = transact("settle", private_readback=original)
+        if recovered["processed"]:
+            _refresh_return_session(store, source["route"]["session_id"])
         return recovered["processed"]
 
-    record_attempt = _ReturnAttemptRecorder(transact, checkpoint, host["exact"])
-
     try:
+        provider = None
+        if plan.get("check_original_dispatch"):
+            identify = getattr(sender, "return_dispatch_provider", None)
+            if callable(identify):
+                # Resolve the original provider before writing the transcript.
+                # A transient binding read failure must leave the fresh result
+                # retryable rather than persisting an indistinguishable legacy row.
+                provider = identify(source["route"], source["session"])
         original_message = store.append_message(source["route"]["session_id"], role="agent", text=plan["text"],
-            turn_id=source["turn"]["turn_id"], origin="manager_followup", message_id=plan["message_id"])
+            turn_id=source["turn"]["turn_id"], origin="manager_followup", message_id=plan["message_id"],
+            **({"return_dispatch_provider": provider} if provider else {}))
+        record_attempt = _ReturnAttemptRecorder(transact, checkpoint, host["exact"],
+            original_provider=original_message.get("return_dispatch_provider") if isinstance(original_message, dict) else None)
         if cancelled():
             return 0
         outcome = _return_provider(plan, source, sender, record_attempt)
         if outcome["kind"] == "private" and source["turn"].get("origin") == "native_loopx":
             outcome["original_message"] = original_message
+    except _PriorDispatchUnknown:
+        outcome = {"kind": "locator_unavailable"}
     except ChatMessagePayloadConflictError as exc:
         logging.getLogger(__name__).warning("Manager return payload conflict on %s: %s", plan["message_id"], exc.field)
         outcome = {"kind": "conflict"}
@@ -806,15 +859,7 @@ def _deliver_return(host, path, sender, frozen_route):
         outcome = {"kind": "verification_error" if plan["action"] == "verify" else "error",
                    "blocker": exc.reason if isinstance(exc, ReturnResolutionBlocked) else None}
     settled = transact("settle", outcome=outcome, message_id=plan["message_id"])
-    # The reply may already be visible while its provider receipt is queued.
-    # Invalidate the existing session read hint after settlement so cached
-    # conversations re-read the receipt without rewriting history or activity.
-    try:
-        store.update_session(source["route"]["session_id"])
-    except (OSError, ValueError):
-        # Publication is already committed. A presentation hint failure must
-        # never reclassify delivery or cause the original reply to be resent.
-        logging.getLogger(__name__).warning("Manager return session read hint unavailable")
+    _refresh_return_session(store, source["route"]["session_id"])
     if settled.get("observe_verified"):
         from ...usage_ping import observe_verified_return
         observe_verified_return()
@@ -986,7 +1031,7 @@ def recover_source_chat_provenance(root, registry, store, *, cancelled=lambda: F
                 registry, goal_id=route["goal_id"], agents=(route["agent_id"],),
                 caller_goal_ref=route.get("goal_ref"), require_active=True,
             ) as scope:
-                row = _entry(root, scope.goal_id, route["agent_id"], route["request_id"], scope=scope)
+                row = _entry(root, scope.goal_id, route["agent_id"], route["request_id"], scope=scope, include_peer=False)
                 if any(route.get(key) != row.get(key) for key in
                        ("request_id", "goal_id", "agent_id", "source_id", "goal_ref")):
                     continue

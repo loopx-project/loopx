@@ -1,4 +1,5 @@
 """Exact App grants reuse the original registered host and canonical queue."""
+from contextlib import closing
 import json
 from types import SimpleNamespace
 
@@ -47,7 +48,7 @@ def claim(store, runtime, sid, name="exact-claim"):
 
 def test_private_agent_selection_preserves_original_host_session_and_original_app_result(ordinary):  # noqa: F811
     store, runtime, provider, transport, _, sid, grant = target(ordinary)
-    try:
+    with closing(runtime):
         assert send(provider, transport, "ordinary", "ordinary project text")[0]["status"] == "durably_accepted"
         ordinary_row = next(row for row in transport.core.pending() if row["message"] == "ordinary project text")
         runtime.wait_for_turn(session_id=ordinary_row["session_id"], turn_id=ordinary_row["turn_id"], timeout_sec=10)
@@ -86,8 +87,6 @@ def test_private_agent_selection_preserves_original_host_session_and_original_ap
         assert send(provider, transport, "other-app", f"/agent {grant['target_ref']}", "steward-app")[0]["status"] == "command_rejected"
         denied = next(row for row in transport.core.pending() if row["source"]["sender_ref"] != first["source"]["sender_ref"])
         assert denied["status"] == "rejected"
-    finally:
-        runtime.close()
 
 
 def test_selected_agent_status_freezes_owner_cadence_and_replays_without_reread(  # noqa: F811
@@ -121,7 +120,7 @@ def test_selected_agent_status_freezes_owner_cadence_and_replays_without_reread(
         return actual(method, params, **kwargs)
 
     monkeypatch.setattr(effect_runtime, "effect_runtime_result", observe)
-    try:
+    with closing(runtime):
         send(provider, transport, "select-cadence", f"/agent {grant['target_ref']}")
         transport.reconcile()
         result, event = send(provider, transport, "cadence-status", "/status")
@@ -163,15 +162,13 @@ def test_selected_agent_status_freezes_owner_cadence_and_replays_without_reread(
             "status_snapshot"
         ] == frozen
         assert len(store.list_sessions()) == 1
-    finally:
-        runtime.close()
 
 
 def test_real_owner_interval_eligibility_does_not_override_stronger_status(  # noqa: F811
     ordinary,  # noqa: F811
 ):
     _, runtime, provider, transport, _, _, grant = target(ordinary)
-    try:
+    with closing(runtime):
         configured = effect_runtime_result(
             "quota.automation_cadence.manage",
             {
@@ -216,8 +213,6 @@ def test_real_owner_interval_eligibility_does_not_override_stronger_status(  # n
             assert expected in rendered
             assert "最小间隔条件已满足" in rendered
             assert "当前可启动" not in rendered
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("failure", ["missing_root", "read_failed", "malformed", "mismatch"])
@@ -260,7 +255,7 @@ def test_selected_agent_status_owner_failure_is_unknown_not_ready(  # noqa: F811
     monkeypatch.setattr(effect_runtime, "effect_runtime_result", observe)
     if failure == "missing_root":
         monkeypatch.setattr(runtime, "coordination_runtime_root", None)
-    try:
+    with closing(runtime):
         send(provider, transport, f"status-{failure}", "/status")
         native = next(
             row for row in transport.core.pending() if row["command"] == "status"
@@ -283,8 +278,6 @@ def test_selected_agent_status_owner_failure_is_unknown_not_ready(  # noqa: F811
         assert "不能据此判断可启动" in provider.writes[-1][1]
         assert "当前可启动" not in provider.writes[-1][1]
         assert "private owner path" not in provider.writes[-1][1]
-    finally:
-        runtime.close()
 
 
 def grant_binding(store):
@@ -293,7 +286,7 @@ def grant_binding(store):
 
 def test_revoked_agent_queue_cannot_be_claimed_and_session_audience_cannot_be_reassigned(ordinary):  # noqa: F811
     store, runtime, provider, transport, bid, sid, grant = target(ordinary)
-    try:
+    with closing(runtime):
         send(provider, transport, "select", f"/agent {grant['target_ref']}")
         send(provider, transport, "pending", "pending private message")
         row = next(row for row in transport.core.pending() if row["message"] == "pending private message")
@@ -310,15 +303,13 @@ def test_revoked_agent_queue_cannot_be_claimed_and_session_audience_cannot_be_re
         assert send(provider, transport, "normal", "ordinary chat remains usable")[0]["status"] == "durably_accepted"
         assert not any("pending private message" in text for _, text in provider.writes)
         assert bindings.agent_candidates(other) == []
-    finally:
-        runtime.close()
 
 
 def test_committed_host_claim_replays_after_audience_revocation(ordinary):  # noqa: F811
     """A lost claim response must stay recoverable by the exact owning host."""
 
     store, runtime, provider, transport, bid, sid, grant = target(ordinary)
-    try:
+    with closing(runtime):
         send(provider, transport, "select", f"/agent {grant['target_ref']}")
         send(provider, transport, "ask", "committed private question")
         row = next(row for row in transport.core.pending() if row["message"] == "committed private question")
@@ -352,13 +343,11 @@ def test_committed_host_claim_replays_after_audience_revocation(ordinary):  # no
         assert not claim(store, runtime, sid, "fresh-claim")["claimed"]
         assert store.load_turn(sid, queued["turn_id"])["status"] == "failed"
         assert send(provider, transport, "new-after-revoke", "new private work")[0]["status"] == "command_rejected"
-    finally:
-        runtime.close()
 
 
 def test_prepared_agent_request_recovers_same_turn_after_recipient_switch(ordinary, monkeypatch):  # noqa: F811
     store, runtime, provider, transport, _, sid, grant = target(ordinary)
-    try:
+    with closing(runtime):
         send(provider, transport, "select", f"/agent {grant['target_ref']}")
         import loopx.capabilities.native_chat.external_conversations as external
         actual_write = external._atomic_write_json
@@ -378,8 +367,6 @@ def test_prepared_agent_request_recovers_same_turn_after_recipient_switch(ordina
         assert row["status"] == "accepted" and row["session_id"] == sid
         assert len(store.queued_turns(sid)) == 1 and sid not in runtime.adapters
         assert claim(store, runtime, sid)["turn"]["message"] == row["message"]
-    finally:
-        runtime.close()
 
 
 def test_agent_settings_api_requires_exact_revision_and_registered_workspace(ordinary):  # noqa: F811
@@ -390,7 +377,7 @@ def test_agent_settings_api_requires_exact_revision_and_registered_workspace(ord
         def _private_conversations(self): self.result = {"ok": True}
         def _send_error(self, message, **kwargs): self.result = {"error": message, **kwargs}
     handler = Handler()
-    try:
+    with closing(runtime):
         handler.body = {"binding_id": bid, "revision": -1, "target_ref": grant["target_ref"]}
         handler._private_conversation_agent_target()
         assert handler.result["status"] == 400 and "revision" in handler.result["error"]
@@ -402,13 +389,11 @@ def test_agent_settings_api_requires_exact_revision_and_registered_workspace(ord
         runtime.registry_path.write_text(json.dumps(registry))
         with pytest.raises(ValueError, match="workspace"):
             transport.bindings.change_agent_target(binding_id=bid, expected_revision=transport.bindings.read()["revision"], session_id=sid)
-    finally:
-        runtime.close()
 
 
 def test_same_host_in_another_session_cannot_inherit_a_different_app_audience(ordinary):  # noqa: F811
     store, runtime, _, transport, bid, sid, grant = target(ordinary)
-    try:
+    with closing(runtime):
         registry = json.loads(runtime.registry_path.read_text())
         duplicate = bind_attached_agent_session(store=store, registry=registry, registry_path=runtime.registry_path,
             goal_id=GOAL_ID, agent_id=AGENT_ID, host_surface=HOST_SURFACE, host_session_id=HOST_SESSION_ID,
@@ -428,8 +413,6 @@ def test_same_host_in_another_session_cannot_inherit_a_different_app_audience(or
         registry["goals"][0]["coordination"]["thread_agent_bindings"] = []
         runtime.registry_path.write_text(json.dumps(registry))
         assert not claim(store, runtime, sid)["claimed"]
-    finally:
-        runtime.close()
 
 
 def test_http_agent_configuration_and_revoked_workspace_projection(ordinary):  # noqa: F811
@@ -447,15 +430,13 @@ def test_http_agent_configuration_and_revoked_workspace_projection(ordinary):  #
     path = "/api/chat/lark/private-conversations"
     def request(method, url, body=None, origin=None):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             headers = {"Content-Type": "application/json"}
             if origin:
                 headers["Origin"] = origin
             connection.request(method, url, json.dumps(body) if body else None, headers=headers)
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
     try:
         code, snapshot = request("GET", path)
         assert code == 200
@@ -523,12 +504,10 @@ def test_http_target_identity_probe_does_not_block_disconnect(ordinary, monkeypa
 
     def request(method, url, body):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request(method, url, json.dumps(body), headers={"Content-Type": "application/json"})
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
 
     try:
         with ThreadPoolExecutor(max_workers=2) as workers:

@@ -54,7 +54,9 @@ _RUNTIME_CREDENTIAL_PLACEHOLDER = "runtime-managed-credential"
 
 def profile_execution(profile, *, task_entry=None, context_delivery=None,
                       turn_envelope=False, complete_turn=False,
-                      validation_command=None, native_child_limit=None):
+                      validation_command=None, native_child_limit=None,
+                      semantic_unit_fold_json=None,
+                      context_strategy_mode=None):
     """Resolve the native experiment arm through the shared runtime contract."""
     if profile not in PROFILE_MODES:
         raise ValueError("Unknown benchmark worker profile")
@@ -62,6 +64,8 @@ def profile_execution(profile, *, task_entry=None, context_delivery=None,
         mode=PROFILE_MODES[profile], task_entry=task_entry, context_delivery=context_delivery,
         turn_envelope=turn_envelope, complete_turn=complete_turn, native_child_limit=native_child_limit,
         validation_command=() if validation_command is None else validation_command,
+        semantic_unit_fold_json=semantic_unit_fold_json,
+        context_strategy_mode="off" if context_strategy_mode is None else context_strategy_mode,
     )
 
 
@@ -148,7 +152,9 @@ class SForgeWorker(CodexAgent):
                  checkpoint_request: bytes | None = None,
                  warm_start=None, research_sidecar: bool = False,
                  native_result_scope: dict | None = None, complete_turn: bool = False,
-                 claim_ttl_seconds: int | None = None):
+                 claim_ttl_seconds: int | None = None,
+                 semantic_unit_fold_json: str | None = None,
+                 context_strategy_mode: str | None = None):
         super().__init__(config)
         self.claim_ttl_seconds = normalize_claim_ttl_seconds(claim_ttl_seconds)
         self.execution = profile_execution(
@@ -156,6 +162,8 @@ class SForgeWorker(CodexAgent):
             context_delivery=context_delivery, turn_envelope=turn_envelope,
             complete_turn=complete_turn, validation_command=validation_command,
             native_child_limit=native_child_limit,
+            semantic_unit_fold_json=semantic_unit_fold_json,
+            context_strategy_mode=context_strategy_mode,
         )
         self.context_delivery = self.execution.context_delivery
         self.task_entry = self.execution.task_entry
@@ -452,6 +460,9 @@ class SForgeWorker(CodexAgent):
                     "defer_codex_home": True} if self.warm_start is not None else {}),
                 **({"claim_ttl_seconds": self.claim_ttl_seconds}
                    if self.claim_ttl_seconds is not None else {}),
+                **({"semantic_unit_fold_json": self.execution.semantic_unit_fold_json}
+                   if self.execution.semantic_unit_fold_json is not None else {}),
+                context_strategy_mode=self.execution.context_strategy_mode,
             )
             asyncio.run(self.runtime.install(self.environment))
             if self.feedback == "native" and (self.execution_observation is not None
@@ -534,6 +545,8 @@ class SForgeWorker(CodexAgent):
         (log_dir / "worker-profile.json").write_text(json.dumps({
             "profile": self.profile, "model": self._config.agent_model,
             **self.execution.validation_receipt(),
+            **self.execution.semantic_unit_fold_receipt(),
+            **self.execution.context_strategy_receipt(),
             "task_entry": self.task_entry,
             "reasoning_effort": effort, "timeout_seconds": self.timeout_seconds,
             "loopx_usage_ping_enabled": False,

@@ -173,6 +173,13 @@ def _completion_args(project: Path, runtime: Path, registry: Path) -> tuple[list
     ), workspace
 
 
+def _pending_agent_reports(registry, runtime):
+    return pending_periodic_report_intents(
+        registry_path=registry, runtime_root=runtime,
+        goal_id=GOAL_ID, agent_id=AGENT_ID,
+    )
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("enabled", [False, True], ids=["off", "enabled"])
 def test_canonical_turn_does_not_reclose_superseded_stage_on_replay(
@@ -213,10 +220,7 @@ def test_canonical_turn_does_not_reclose_superseded_stage_on_replay(
         # The accepted closed Vision has been superseded by an ACTIVE successor.
         # Finishing this Todo cannot close that older stage a second time.
         assert terminal["intents"] == []
-        assert pending_periodic_report_intents(
-            registry_path=registry, runtime_root=runtime,
-            goal_id=GOAL_ID, agent_id=AGENT_ID,
-        ) == []
+        assert _pending_agent_reports(registry, runtime) == []
         original_sidecars = {p.name: p.read_bytes() for p in sidecar_dir.glob("*.json")}
         assert len(original_sidecars) == 2
     else:
@@ -277,10 +281,7 @@ def test_terminal_hook_retries_original_source_after_later_canonical_todo(
     assert first["todo_completion"]["continuation"] == "no_followup"
     assert interrupted is True
     assert first["terminal_post_writeback_hooks"]["failures"]
-    assert pending_periodic_report_intents(
-        registry_path=registry, runtime_root=runtime,
-        goal_id=GOAL_ID, agent_id=AGENT_ID,
-    ) == []
+    assert _pending_agent_reports(registry, runtime) == []
     monkeypatch.setattr(
         turn_post_writeback,
         "dispatch_committed_cli_post_writeback_hooks",
@@ -303,10 +304,7 @@ def test_terminal_hook_retries_original_source_after_later_canonical_todo(
     assert terminal["intent_count"] == 0
     assert terminal["failures"] == []
     assert terminal["intents"] == []
-    assert pending_periodic_report_intents(
-        registry_path=registry, runtime_root=runtime,
-        goal_id=GOAL_ID, agent_id=AGENT_ID,
-    ) == []
+    assert _pending_agent_reports(registry, runtime) == []
     assert (workspace / "host-count.txt").read_text() == "1"
     rows = [
         json.loads(line)
@@ -363,10 +361,7 @@ raise SystemExit(0 if pathlib.Path("progress-artifact.txt").read_text() == "vali
     receipt = json.loads(sidecars[0].read_text(encoding="utf-8"))
     assert receipt["status"] == "not_applicable"
     assert receipt["intent"] is None
-    assert pending_periodic_report_intents(
-        registry_path=registry, runtime_root=runtime,
-        goal_id=GOAL_ID, agent_id=AGENT_ID,
-    ) == []
+    assert _pending_agent_reports(registry, runtime) == []
 
     replay = _run_cli([
         *args[:-1], "--resume-turn-key", first["resume_turn_key"], "--execute",
@@ -411,10 +406,7 @@ def test_malformed_optional_todo_source_recovers_on_exact_turn_replay(
         "source_projection_failed"
     )
     assert not first.get("terminal_post_writeback_hooks", {}).get("intents")
-    assert pending_periodic_report_intents(
-        registry_path=registry, runtime_root=runtime,
-        goal_id=GOAL_ID, agent_id=AGENT_ID,
-    ) == []
+    assert _pending_agent_reports(registry, runtime) == []
 
     monkeypatch.setattr(
         turn_post_writeback, "read_heartbeat_settlement", real_readback,
@@ -513,10 +505,7 @@ def test_public_same_turn_closed_current_vision_records_one_pending_stage(
     terminal_intent = terminal["post_writeback_hooks"]["intents"][0]
     assert terminal_intent["idempotency_key"] == intent["idempotency_key"]
     assert terminal_intent["payload"]["stage_completion"] == stage
-    pending = pending_periodic_report_intents(
-        registry_path=registry, runtime_root=runtime,
-        goal_id=GOAL_ID, agent_id=AGENT_ID,
-    )
+    pending = _pending_agent_reports(registry, runtime)
     assert len(pending) == 1
     assert pending[0]["idempotency_key"] == intent["idempotency_key"]
 
@@ -599,10 +588,7 @@ def test_closed_current_vision_hook_recovers_original_source_after_later_todo(
     decision = evaluate_periodic_report_trigger_evaluation_intent(intent)
     assert decision["eligible"] is True
     assert decision["selected_trigger_kind"] == "bounded_segment_milestone"
-    pending = pending_periodic_report_intents(
-        registry_path=registry, runtime_root=runtime,
-        goal_id=GOAL_ID, agent_id=AGENT_ID,
-    )
+    pending = _pending_agent_reports(registry, runtime)
     assert len(pending) == 1
     assert pending[0]["idempotency_key"] == intent["idempotency_key"]
     rows = [

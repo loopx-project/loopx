@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, cast
 
 from .control_plane.operator_credential import (
     env_text,
@@ -16,11 +16,9 @@ from .control_plane.operator_provider import (
     operator_provider_environ,
     operator_provider_host_credential,
 )
-from .control_plane.turn_driver.execution_profile import (
-    REASONING_EFFORTS,
-    managed_execution_profile,
-)
+from .control_plane.turn_driver.execution_profile import managed_execution_profile
 from .control_plane.turn_driver.host_binding import managed_executor_binding
+from .reasoning_effort import REASONING_EFFORTS
 # Every name stays importable from this module, which tests and smokes use.
 from .capabilities.steward_executor.machine_defaults import (  # noqa: F401
     MANAGER_ENDPOINT_INDIVIDUAL,
@@ -72,6 +70,15 @@ _DELEGATE_ORDINARY_WORK_INSTRUCTION = (
 )
 _DURABLE_CHANGE_RECEIPT_INSTRUCTION = (
     "Never claim that a durable change happened until the control plane returns a verified receipt. "
+)
+_GOAL_EVIDENCE_READ_INSTRUCTION = (
+    "Use loopx_manager_read whenever the question requires inspecting Goal, Todo or delivery evidence; "
+)
+_PRIVATE_LOCAL_SESSION_INSTRUCTION = (
+    "for non-Goal local Workbench or CLI sessions and unified open-work questions, also read steward_ledger_read, search via steward_sessions_find, or inspect a session via steward_session_read, and report unavailable source_health coverage honestly rather than treating unread local sessions as absent. "
+)
+_PRIVATE_WORKBENCH_DISPATCH_INSTRUCTION = (
+    "When trusted_owner Workbench dispatch tools are available, delegate ordinary non-Goal coding or research work via steward_task_plan (writable tasks require checkable done_when; set owner_step for money/outward/irreversible gates) or steward_session_handoff, steer running threads with steward_agent_send, steward_agent_interrupt, steward_task_list, steward_plan_approve, or steward_plan_reject, track owner reminders via steward_concern_* and steward_followup_*, and supervise/review completed work or record project pitfalls via steward_supervision_status, steward_task_review, and steward_memory_*. "
 )
 MANAGER_AGENT_OBJECTIVE = (
     "Serve as the user's global LoopX manager, independent of the currently selected Goal or project. Answer the current user message in Chinese unless the user requests another language. "
@@ -130,7 +137,7 @@ MANAGER_AGENT_OBJECTIVE = (
     "Do not instruct the owner to ask another status question to complete the exchange. Query tools are fallback inspection only. "
     "If the target remains missing or ambiguous after contextual discovery, explain the exact gap instead of guessing. Distinguish recipient identity from a missing delivery grant, unavailable host route or unchecked execution readiness; do not ask the owner to reselect an already resolved identity to repair those gaps. "
     "Todos are the worker's internal planning and accounting structure; do not translate delegated intent into a CRUD approval flow. "
-    "Use loopx_manager_read whenever the question requires inspecting Goal, Todo or delivery evidence; "
+    + _GOAL_EVIDENCE_READ_INSTRUCTION +
     "For remote/SSH reports, discover sources and read the chosen source_id's portfolio, Todos and deliveries. Local tasks mentioning SSH are not remote evidence. "
     "Choose and paginate reads autonomously. "
     "Do not inspect arbitrary repositories, modify files, run shell commands, or mutate LoopX state in this Chat Turn. "
@@ -153,12 +160,64 @@ _TRUSTED_OWNER_HOST_INSTRUCTION = (
 )
 
 
-def manager_agent_objective(runtime_profile: str = "restricted") -> str:
-    if runtime_profile == "restricted":
-        return MANAGER_AGENT_OBJECTIVE
-    if runtime_profile != "trusted_owner":
+def manager_conversation_scope(
+    *,
+    channel_id: str | None = MANAGER_CHANNEL_ID,
+    goal_id: str | None = MANAGER_AGENT_GOAL_ID,
+    steward_context: Mapping[str, Any] | None = None,
+    project_context: Mapping[str, Any] | None = None,
+    managed_agent_id: str | None = None,
+    session_mode: str | None = None,
+) -> dict[str, Any]:
+    """Project Core's canonical conversation scope for manager capability gating."""
+    from .control_plane.collaboration import conversation_scope
+
+    session: dict[str, Any] = {
+        "channel_id": channel_id,
+        "goal_id": goal_id,
+    }
+    if steward_context is not None:
+        session["steward_context"] = dict(steward_context)
+    if project_context is not None:
+        session["project_context"] = dict(project_context)
+    if managed_agent_id is not None:
+        session["managed_agent_id"] = managed_agent_id
+    if session_mode is not None:
+        session["session_mode"] = session_mode
+    return conversation_scope(session)
+
+
+def is_private_global_manager_scope(scope: Mapping[str, Any] | None) -> bool:
+    """Return True iff Core's session scope grants owner-private global manager access."""
+    return bool(
+        isinstance(scope, Mapping)
+        and scope.get("kind") == "owner_portfolio"
+        and scope.get("private_conversation") is True
+    )
+
+
+def manager_agent_objective(
+    runtime_profile: str = "restricted",
+    *,
+    private_global_scope: bool = False,
+) -> str:
+    if runtime_profile not in {"restricted", "trusted_owner"}:
         raise ValueError("unknown manager runtime profile")
-    return MANAGER_AGENT_OBJECTIVE.replace(
+    objective = MANAGER_AGENT_OBJECTIVE
+    if private_global_scope:
+        local_instruction = _PRIVATE_LOCAL_SESSION_INSTRUCTION + (
+            _PRIVATE_WORKBENCH_DISPATCH_INSTRUCTION
+            if runtime_profile == "trusted_owner"
+            else ""
+        )
+        objective = objective.replace(
+            _GOAL_EVIDENCE_READ_INSTRUCTION,
+            _GOAL_EVIDENCE_READ_INSTRUCTION + local_instruction,
+            1,
+        )
+    if runtime_profile == "restricted":
+        return objective
+    return objective.replace(
         _RESTRICTED_HOST_INSTRUCTION,
         _TRUSTED_OWNER_HOST_INSTRUCTION + TRUSTED_OWNER_DIRECT_WORK_INSTRUCTION,
     ).replace(
@@ -942,17 +1001,93 @@ def open_manager_session(
             machine_defaults=defaults,
             environ=credential["environ"],
         )
-    return controller.open_session(
-        goal_id=goal_id,
-        agent_id=str(allocation["executor_endpoint"]),
-        work_dir=work_dir,
-        objective=MANAGER_AGENT_OBJECTIVE,
-        mode=mode,
-        channel_id=channel_id,
-        agent_goal_id=MANAGER_AGENT_GOAL_ID,
-        manager_executor_allocation=allocation,
-        agent_model_id=agent_model_id,
-        **({"agent_reasoning_effort": agent_reasoning_effort} if agent_reasoning_effort is not None else {}),
+    return cast(
+        tuple[dict[str, Any], bool],
+        controller.open_session(
+            goal_id=goal_id,
+            agent_id=str(allocation["executor_endpoint"]),
+            work_dir=work_dir,
+            objective=MANAGER_AGENT_OBJECTIVE,
+            mode=mode,
+            channel_id=channel_id,
+            agent_goal_id=MANAGER_AGENT_GOAL_ID,
+            manager_executor_allocation=allocation,
+            agent_model_id=agent_model_id,
+            **({"agent_reasoning_effort": agent_reasoning_effort} if agent_reasoning_effort is not None else {}),
+        ),
+    )
+
+
+def _resolve_antigravity_canonical_model(
+    model_id: Any, reasoning_effort: Any = None,
+) -> str | None:
+    """Resolve an Antigravity alias/model pair to a normalized canonical model id."""
+    from .capabilities.native_chat.antigravity_adapter import (
+        resolve_antigravity_model_placeholder,
+    )
+
+    raw_model = str(model_id or "").strip().lower()
+    if not raw_model:
+        return None
+    try:
+        canonical, _ = resolve_antigravity_model_placeholder(raw_model, reasoning_effort)
+        return canonical
+    except (CodexChatAgentError, ValueError, TypeError):
+        return raw_model
+
+
+def _effective_blocked_primary(
+    primary: str, blocked_primary: Any, *, target_canonical_model: str | None,
+) -> Any:
+    """Discard a stale Antigravity model-specific block once a different target model is configured."""
+    if primary != "antigravity" or not isinstance(blocked_primary, Mapping):
+        return blocked_primary
+    blocked_model = blocked_primary.get("model_id")
+    if isinstance(blocked_model, str) and blocked_model.strip() and target_canonical_model:
+        if _resolve_antigravity_canonical_model(blocked_model) != target_canonical_model:
+            return None
+    return blocked_primary
+
+
+def _observe_antigravity_pool_capacity(
+    *,
+    role: str,
+    current_endpoint: str,
+    native: Mapping[str, Any] | None,
+    clean_environment: Mapping[str, str],
+    defaults: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Observe the configured Antigravity model capacity uniformly across primary and fallback roles."""
+    from .capabilities.native_chat.antigravity_adapter import (
+        ANTIGRAVITY_DEFAULT_MODEL,
+        AntigravityAdapter,
+    )
+
+    target_ag_config = manager_model_config(
+        dict(clean_environment), endpoint="antigravity", machine_defaults=defaults,
+    )
+    target_model = str(target_ag_config["model"])
+    target_effort = target_ag_config["reasoning_effort"]
+    target_canonical = _resolve_antigravity_canonical_model(target_model, target_effort)
+    if (
+        role == "primary"
+        and current_endpoint == "antigravity"
+        and native is not None
+        and target_canonical is not None
+        and _resolve_antigravity_canonical_model(
+            native.get("agent_model_id") or ANTIGRAVITY_DEFAULT_MODEL,
+        )
+        == target_canonical
+    ):
+        capacity = AntigravityAdapter.metadata_review_capacity(
+            cascade_id=str(native.get("upstream_thread_id") or native.get("thread_id")),
+            model_id=target_canonical,
+        )
+        if capacity is not None:
+            return capacity
+    return AntigravityAdapter.endpoint_model_capacity(
+        model_id=target_model,
+        reasoning_effort=target_effort,
     )
 
 
@@ -977,18 +1112,24 @@ def manager_session_quota_route(controller: Any, session: Mapping[str, Any]) -> 
     native = session if session.get("agent_id") == "antigravity" else next((row for row in
         reversed(session.get("upstream_context_history") or []) if row.get("agent_id") == "antigravity"), None)
     try:
-        from .capabilities.native_chat.antigravity_adapter import (
-            ANTIGRAVITY_DEFAULT_MODEL,
-            AntigravityAdapter,
-        )
         from loopx_codex_provider_routing.native import NativeAccounts
         environment = dict(operator_credential_resolution(controller)["environ"])
         clean_environment = {key: value for key, value in environment.items()
             if key not in (MANAGER_MODEL_ENV_VAR, MANAGER_REASONING_EFFORT_ENV_VAR)}
+        target_ag_config = manager_model_config(
+            clean_environment, endpoint="antigravity", machine_defaults=defaults,
+        )
+        blocked_primary = _effective_blocked_primary(
+            primary,
+            session.get("manager_quota_block"),
+            target_canonical_model=_resolve_antigravity_canonical_model(
+                target_ag_config["model"], target_ag_config["reasoning_effort"],
+            ),
+        )
         accounts = NativeAccounts(controller.coordination_runtime_root)
         route_inputs = dict(codex_home=controller.codex_home, primary=primary,
             pool=_manager_eligible_endpoints(defaults), current=str(session["agent_id"]),
-            blocked_primary=session.get("manager_quota_block"))
+            blocked_primary=blocked_primary)
         if callable(getattr(accounts, "model_transport", None)):
             route_inputs["model"] = manager_model_resolution(clean_environment, endpoint="codex", machine_defaults=defaults)[0]
         capacity = None
@@ -996,22 +1137,20 @@ def manager_session_quota_route(controller: Any, session: Mapping[str, Any]) -> 
             # Explicit API primary does not depend on an unrelated subscription
             # transport being up. The same owner holds when that role is absent.
             route = accounts.steward_route(**route_inputs, primary_capacity=None)
-            if route.get("endpoint") is None and native:
-                capacity = AntigravityAdapter.metadata_review_capacity(
-                    cascade_id=str(native.get("upstream_thread_id") or native.get("thread_id")),
-                    model_id=str(native.get("agent_model_id") or ANTIGRAVITY_DEFAULT_MODEL))
-                route = accounts.steward_route(**route_inputs, primary_capacity=capacity)
         else:
             route = accounts.steward_route(**route_inputs, primary_capacity=None, fallback_capacity=None)
-            if route.get("endpoint") is None:
-                target_ag_config = manager_model_config(
-                    clean_environment, endpoint="antigravity", machine_defaults=defaults,
-                )
-                capacity = AntigravityAdapter.endpoint_model_capacity(
-                    model_id=target_ag_config["model"],
-                    reasoning_effort=target_ag_config["reasoning_effort"],
-                )
-                if capacity is not None:
+        if route.get("endpoint") is None:
+            capacity = _observe_antigravity_pool_capacity(
+                role="primary" if primary == "antigravity" else "fallback",
+                current_endpoint=str(session["agent_id"]),
+                native=native,
+                clean_environment=clean_environment,
+                defaults=defaults,
+            )
+            if capacity is not None:
+                if primary == "antigravity":
+                    route = accounts.steward_route(**route_inputs, primary_capacity=capacity)
+                else:
                     route = accounts.steward_route(
                         **route_inputs, primary_capacity=None, fallback_capacity=capacity,
                     )
@@ -1273,7 +1412,7 @@ def manager_model_config(
         endpoint=endpoint,
         machine_defaults=machine_defaults,
     )
-    effort = _machine_default_endpoint_text(
+    effort: str | None = _machine_default_endpoint_text(
         machine_defaults, endpoint, "reasoning_effort"
     )
     if not effort:
@@ -1294,6 +1433,8 @@ def manager_workspace(
     channel: str = "manager",
     *,
     runtime_profile: str = "restricted",
+    steward_context: Mapping[str, Any] | None = None,
+    private_global_scope: bool | None = None,
 ) -> Path:
     # The executor must not inherit one project's local instructions or cwd.
     key = hashlib.sha256(channel.encode()).hexdigest()[:24]
@@ -1319,9 +1460,16 @@ def manager_workspace(
         manager_followthrough_text(),
         markers=MANAGED_FOLLOWTHROUGH_MARKERS,
     )
+    resolved_private_global = (
+        private_global_scope
+        if private_global_scope is not None
+        else is_private_global_manager_scope(
+            manager_conversation_scope(channel_id=channel, steward_context=steward_context)
+        )
+    )
     instructions = (
         "# LoopX managed manager instructions\n\n"
-        + manager_agent_objective(runtime_profile)
+        + manager_agent_objective(runtime_profile, private_global_scope=resolved_private_global)
         + "\n"
         + _MANAGER_WORKSPACE_COMPANION_INSTRUCTIONS
     )

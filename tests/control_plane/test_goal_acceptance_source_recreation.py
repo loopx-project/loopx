@@ -191,6 +191,15 @@ def test_python_acceptance_routing_uses_registered_goal_instance(
     assert applied["goal_acceptance_contract"]["lifecycle_state"] == "active"
 
 
+def _promote_with_legacy_acceptance(tmp_path, registry_path, provider):
+    return _promote(
+        tmp_path=tmp_path,
+        registry_path=registry_path,
+        provider=provider,
+        legacy_acceptance=True,
+    )
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_promoted_source_recreation_fences_old_acceptance(
     tmp_path: Path,
@@ -201,12 +210,7 @@ def test_promoted_source_recreation_fences_old_acceptance(
         isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry_path = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry_path)
-    runtime_root = _promote(
-        tmp_path=tmp_path,
-        registry_path=registry_path,
-        provider=provider,
-        legacy_acceptance=True,
-    )
+    runtime_root = _promote_with_legacy_acceptance(tmp_path, registry_path, provider)
     request = RecreateGoalRequest(
         registry_path=registry_path,
         goal_id=GOAL_ID,
@@ -237,12 +241,7 @@ def test_recreation_retry_repairs_acceptance_after_source_publication(
         isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry_path = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry_path)
-    runtime_root = _promote(
-        tmp_path=tmp_path,
-        registry_path=registry_path,
-        provider=provider,
-        legacy_acceptance=True,
-    )
+    runtime_root = _promote_with_legacy_acceptance(tmp_path, registry_path, provider)
     request = RecreateGoalRequest(
         registry_path=registry_path,
         goal_id=GOAL_ID,
@@ -332,12 +331,7 @@ def test_historical_recreation_migrates_legacy_acceptance_to_retired_instance(
     )
     recreated = recreate_goal_instance(request)
     goal_ref = recreated["goal_ref"]
-    runtime_root = _promote(
-        tmp_path=tmp_path,
-        registry_path=registry_path,
-        provider=provider,
-        legacy_acceptance=True,
-    )
+    runtime_root = _promote_with_legacy_acceptance(tmp_path, registry_path, provider)
 
     replayed = recreate_goal_instance(request)
     current = _inspect(runtime_root, goal_ref)
@@ -361,12 +355,7 @@ def test_historical_replay_does_not_replace_a_later_acceptance_successor(
         isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry_path = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry_path)
-    runtime_root = _promote(
-        tmp_path=tmp_path,
-        registry_path=registry_path,
-        provider=provider,
-        legacy_acceptance=True,
-    )
+    runtime_root = _promote_with_legacy_acceptance(tmp_path, registry_path, provider)
     first_request = RecreateGoalRequest(
         registry_path=registry_path,
         goal_id=GOAL_ID,
@@ -413,12 +402,7 @@ def test_recreate_goal_instance_shares_effect_runtime_request_scope_and_unwind(
         isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry_path = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry_path)
-    _promote(
-        tmp_path=tmp_path,
-        registry_path=registry_path,
-        provider=provider,
-        legacy_acceptance=True,
-    )
+    _promote_with_legacy_acceptance(tmp_path, registry_path, provider)
 
     fingerprint_calls = 0
     original_fp = effect_runtime._runtime_fingerprint

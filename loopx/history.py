@@ -117,12 +117,22 @@ def _normalized_activation(state: GoalActivationState | str | None) -> str | Non
 
 
 def _goal_index_paths(
-    registry_path: Path, runtime_root_override: str | None, goal_id: str | None,
+    registry_path: Path,
+    runtime_root_override: str | None,
+    goal_id: str | None,
+    *,
+    registry: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, object], Path, list[tuple[str, Path]]]:
-    registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(registry, runtime_root_override, registry_path=registry_path)
-    goal_ids = discover_goal_ids(runtime_root, registry, goal_id)
-    return registry, runtime_root, [
+    loaded_registry = (
+        load_registry(registry_path)
+        if registry is None
+        else (registry if isinstance(registry, dict) else dict(registry))
+    )
+    runtime_root = resolve_runtime_root(
+        loaded_registry, runtime_root_override, registry_path=registry_path
+    )
+    goal_ids = discover_goal_ids(runtime_root, loaded_registry, goal_id)
+    return loaded_registry, runtime_root, [
         (gid, runtime_root / "goals" / gid / "runs" / "index.jsonl") for gid in goal_ids
     ]
 
@@ -918,9 +928,10 @@ def inspect_index_duplicates(
     runtime_root_override: str | None,
     goal_id: str | None,
     limit: int,
+    registry: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     _registry, runtime_root, goal_indexes = _goal_index_paths(
-        registry_path, runtime_root_override, goal_id
+        registry_path, runtime_root_override, goal_id, registry=registry
     )
     artifact_root = registry_project_root(registry_path)
     groups: list[dict[str, object]] = []
@@ -994,9 +1005,10 @@ def repair_index_duplicates(
     goal_id: str | None,
     limit: int,
     execute: bool,
+    registry: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     _registry, runtime_root, goal_indexes = _goal_index_paths(
-        registry_path, runtime_root_override, goal_id
+        registry_path, runtime_root_override, goal_id, registry=registry
     )
     raw_index_records = 0
     removed_row_count = 0
@@ -1072,9 +1084,10 @@ def rebuild_index_artifact_collisions(
     limit: int,
     reviewed_plan: Mapping[str, object] | None,
     execute: bool,
+    registry: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     _registry, runtime_root, goal_indexes = _goal_index_paths(
-        registry_path, runtime_root_override, goal_id
+        registry_path, runtime_root_override, goal_id, registry=registry
     )
     all_groups: list[dict[str, object]] = []
     for current_goal_id, index_path in goal_indexes:

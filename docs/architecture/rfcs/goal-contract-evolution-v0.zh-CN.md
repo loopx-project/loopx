@@ -39,7 +39,7 @@
 | [验收事务](../../../loopx/control_plane/goals/acceptance_authority.ts) | CAS、精确操作重放、canonical 读回 | 细化将 `goal_outcomes` 写入完整 Goal 投影，回执也保留验收投影。只缩小 prompt 不会消除存储／回执增长。 |
 | [当前目标](../../../loopx/control_plane/goals/goal_objective.ts) | 有序修订、owner 应用、逐 Agent 采用、新执行门禁 | 修改目标正文，明确不修改验收／权限；历史本身有 64 次修订、256 KiB 上限。 |
 | [受治理修订](shared-goal-alignment-and-governed-amendment-v0.md#93-bounded-local-implementation-and-operation) | 显式本机 profile 可按预先约定的策略提交工作，保留根承诺 | 有界实现不等于任意要求替代，也不是通用演化引擎。 |
-| [原生对话](../../../loopx/chat_loopx_mode.py)、[replan](../../../loopx/control_plane/work_items/replan_semantics.ts) | `refine_outcome`、目标准备／采用和语义规划指引 | 普通纠正主要引导到只增细化；目标提案主要针对明确用户方向使当前目标失真的情况。 |
+| [原生对话](../../../loopx/chat/loopx_mode.py)、[replan](../../../loopx/control_plane/work_items/replan_semantics.ts) | `refine_outcome`、目标准备／采用和语义规划指引 | 普通纠正主要引导到只增细化；目标提案主要针对明确用户方向使当前目标失真的情况。 |
 | [Goal UI](../../../apps/presentation/dashboard/src/features/personal-workspace/goal-outcome-requirements.tsx) | 查看要求／证据／来源，补充要求，保留待确认写入 | 首屏仅显示三项时也加载完整集合；没有要求修订／撤回路径。 |
 
 容量拒绝符合当前契约。把新请求只写入 Vision 没有修复它：Vision 管执行路线，
