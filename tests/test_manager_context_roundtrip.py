@@ -1286,18 +1286,25 @@ def test_return_scan_keeps_sqlite_peer_results_with_the_requester(flow):
     inbox.record_result(root, peer_entry, "decision", "Review is underway")
     peers.return_result(root, "research", "worker", peer_id, "Review complete", registry=registry)
 
-    folder = _root(root) / "replies"
+    owner = _root(root)
+    folder = owner / "replies"
+    peer_route = owner / "roundtrips" / f"{peer_id}.json"
+    assert not peer_route.exists()
     assert (folder / peer_id / "decision.json").is_file()
     assert list(inbox.iter_result_paths(folder)) == [folder / rid / "conclusion.json"]
+    legacy_route = peer_mailbox.return_route(peer_route)
+    assert legacy_route is not None
 
     route_less = folder / ("f" * 64) / "conclusion.json"
     _write(route_less, {"text": "Peer compatibility history without a File route"})
-    assert not (_root(root) / "roundtrips" / f"{route_less.parent.name}.json").exists()
-    database = _root(root) / peer_mailbox.DATABASE
+    assert not (owner / "roundtrips" / f"{route_less.parent.name}.json").exists()
+    database = owner / peer_mailbox.DATABASE
     with closing(sqlite3.connect(database)) as writer, writer:
         writer.execute("BEGIN EXCLUSIVE")
-        # A legacy peer route remains a candidate and must fail host ownership.
-        # The route-less sidecar is omitted even during the SQLite lock.
+        assert list(inbox.iter_result_paths(folder)) == [folder / rid / "conclusion.json"]
+
+        # A matching legacy route remains a discovery candidate during a lock.
+        _write(peer_route, legacy_route)
         assert set(inbox.iter_result_paths(folder)) == {
             folder / rid / "conclusion.json", folder / peer_id / "decision.json",
         }
