@@ -1004,6 +1004,8 @@ def test_a_stop_written_before_the_effects_linearizes_against_them(service, monk
     from loopx.control_plane.collaboration.inbox import _write as write_inbox
 
     root, runner = service
+    # Drive this worker below so the stop is written before it can execute.
+    monkeypatch.setattr(runner, "_spawn", lambda _: None)
     runner.start("analysis", "analysis-race", brief())
     path = runner.path("analysis-race")
     row = _read(path)
@@ -1024,7 +1026,7 @@ def test_a_stop_written_before_the_effects_linearizes_against_them(service, monk
     assert not (root / "runtime" / "replies" / "analysis-race" / "conclusion.json").exists()
     assert not (root / "host-started").exists()
     receipt = runner.stop("analysis-race", execute=True)
-    assert receipt["phase"] == "settled" and receipt["status"] == "stopped"
+    assert receipt["phase"] == "settled" and receipt["status"] == "stopped", receipt
 
 
 def held_lease(monkeypatch, row, key):
