@@ -1073,19 +1073,31 @@ test('Workbench admits ordinary sends while keeping original C1 Controller sends
   const dirs = new Workdirs([workdir], join(fixture, 'workdirs.json'));
   const m = new ThreadManager(localStore, adapters, dirs, new AttachmentStore(fixture));
   // The ordinary entrypoint has to distinguish the native session even without a running Core.
-  m.loopx = new LoopxService({ dataDir: fixture, adapters, dirs, cli: { command: [], registry: join(fixture, 'unavailable.json') } });
-  const srv = createHttpServer({ manager: m, token: TOKEN, webDir: null, version: 'test' });
+  const loopx = new LoopxService({
+    dataDir: fixture, adapters, dirs,
+    cli: { command: [join(fixture, 'missing-loopx')], registry: join(fixture, 'unavailable.json') },
+  });
+  loopx.attach(m);
+  m.loopx = loopx;
+  const srv = createHttpServer({ manager: m, loopx, token: TOKEN, webDir: null, version: 'test' });
   await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
   const endpoint = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
   const send = (id: string, queue: boolean) => fetch(`${endpoint}/api/threads/${id}/turns`, {
     method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
     body: JSON.stringify({ text: 'Fixture follow-up', queue }),
   });
+  const readController = (id: string) => fetch(`${endpoint}/api/loopx/controller-turn/${id}`, { headers: auth });
   const starts = () => readFileSync(transportLog, 'utf8').trim().split('\n')
     .map(line => JSON.parse(line)).filter(call => call.method === 'turn/start');
   try {
     const controller = await m.importSession({ agent: 'codex', sessionId: 'hist-controller' });
     const ordinary = await m.importSession({ agent: 'codex', sessionId: 'hist-ordinary' });
+    const ordinaryRead = await readController(ordinary.id);
+    assert.equal(ordinaryRead.status, 200);
+    assert.equal(await ordinaryRead.json(), null);
+    const unavailable = await readController(controller.id);
+    assert.equal(unavailable.status, 409);
+    assert.equal((await unavailable.json()).code, 'original_turn_unavailable');
     const originalEvents = m.listEventsSince(controller.id, 0);
     for (const queue of [false, true]) {
       const rejected = await send(controller.id, queue);

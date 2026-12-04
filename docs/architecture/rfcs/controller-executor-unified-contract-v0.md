@@ -1128,10 +1128,10 @@ observed native Controller session and verifies the original Goal creation.
 The native profile supplies the session locator. For a bound Controller,
 Workbench follows the registered Goal source to read the original Turn and
 receipts. A missing source keeps that Controller in recovery and offers retry.
-Unrelated sources do not affect ordinary Codex conversations.
-The ordinary daemon send path checks the native profile's Controller locator
-before queueing or launching a Turn. A known Controller takes input through its
-original C1 Turn even while its Goal source is unavailable.
+Workbench checks the native profile's Controller locator before automatic
+readback and before queueing or launching an ordinary Turn. A conversation
+without a locator can open and send while Core is unavailable. A known
+Controller waits for Core to recover if its original Turn cannot be read.
 The conversation composer sends the follow-up to that Turn, then displays
 the owner's message, actual reply and Worker checkpoint. Native history
 is available in a disclosure. Reopening the conversation recovers the same
@@ -1139,9 +1139,7 @@ readback. The composer saves the draft with the original Turn, Worker sequence
 and input operation ID before sending. On reload, a matching Core receipt
 clears that draft. An undelivered draft can be retried with the same operation
 ID while its original Turn and Worker call can still accept input. If the first
-read is unavailable, the composer retains the draft and offers retry. When
-Core's command catalog confirms it lacks Controller
-session readback, the ordinary Codex composer remains available. An observed
+read is unavailable, the composer retains the draft and offers retry. An observed
 executor loss leaves the outcome unconfirmed and closes intake for new inputs.
 Core can still return an accepted input's receipt for the same operation ID
 and content. The conversation's

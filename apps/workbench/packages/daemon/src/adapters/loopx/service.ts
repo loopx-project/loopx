@@ -884,17 +884,22 @@ export class LoopxService implements LoopxHooks {
   async requireOrdinaryTurn(thread: Pick<ThreadView, 'agent' | 'agentSessionId' | 'cwd'>): Promise<void> {
     const adapter = this.deps.adapters.get(thread.agent);
     if (adapter?.id !== 'codex' || !thread.agentSessionId) return;
-    const location = await adapter.sessionLocation?.(null, thread.cwd);
-    if (!location) return;
-    // A locator is enough to fence ordinary dispatch. Core validates the original journal for C1 input.
-    const key = createHash('sha256').update(thread.agentSessionId).digest('hex');
+    const configDir = (await adapter.sessionLocation?.(null, thread.cwd))?.configDir;
+    if (configDir && await this.hasControllerLocator(configDir, thread.agentSessionId)) {
+      throw new HttpError(409, 'Send input through the original Controller Turn', { code: 'controller_input_required' });
+    }
+  }
+
+  private async hasControllerLocator(configDir: string, sessionId: string): Promise<boolean> {
+    // The locator distinguishes ordinary conversations. Core validates the original journal for C1 input.
+    const key = createHash('sha256').update(sessionId).digest('hex');
     try {
-      await lstat(join(location.configDir, 'loopx', 'controller-sessions', `${key}.json`));
+      await lstat(join(configDir, 'loopx', 'controller-sessions', `${key}.json`));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
       throw new HttpError(503, 'Original Controller session could not be checked', { code: 'controller_input_unavailable' });
     }
-    throw new HttpError(409, 'Send input through the original Controller Turn', { code: 'controller_input_required' });
+    return true;
   }
 
   private async controllerTurn(threadId: string, query: URLSearchParams, input?: { workerSequence: number; operationId: string; text: string }) {
@@ -906,8 +911,6 @@ export class LoopxService implements LoopxHooks {
     } : undefined;
     if (subject && !/^sha256:[a-f0-9]{64}$/.test(subject.turnKey)) throw new HttpError(400, 'Invalid Turn key');
     const thread = this.manager.getThread(threadId);
-    if (!this.cli.registry && !subject) return null;
-    if (!this.cli.registry) throw new HttpError(503, 'Original Turn reader is unavailable');
     const session = thread.agentSessionId;
     const binding = this.bindings.get(threadId);
     const adapter = this.deps.adapters.get(thread.agent);
@@ -915,15 +918,25 @@ export class LoopxService implements LoopxHooks {
       if (!subject) return null;
       throw new HttpError(409, 'Conversation does not match the original Controller');
     }
+    const configDir = input ? undefined : (await adapter.sessionLocation?.(null, thread.cwd))?.configDir;
+    const located = !subject && configDir ? await this.hasControllerLocator(configDir, session) : undefined;
+    if (located === false) return null;
+    if (!this.cli.registry) {
+      if (!subject && !located) return null;
+      throw new HttpError(503, 'Original Turn reader is unavailable');
+    }
     if ((binding && subject && binding.goalId !== subject.goalId) || !isWithinWorkdirs(thread.cwd, this.deps.dirs.all())) {
       throw new HttpError(409, 'Conversation does not match the original Controller');
     }
     const requested = input && subject
       ? submitControllerInput(this.cli, subject.goalId, subject.agentId, subject.turnKey, session, input)
-      : readControllerTurn(this.cli, session, subject, (await adapter.sessionLocation?.(null, thread.cwd))?.configDir);
+      : readControllerTurn(this.cli, session, subject, configDir);
     const turn = await requested.catch((error: Error) => {
       throw new HttpError(409, 'Original Controller Turn is unavailable', { code: error.message });
     });
+    if (located && !turn) {
+      throw new HttpError(409, 'Original Controller Turn is unavailable', { code: 'original_turn_unavailable' });
+    }
     const current = this.manager.getThread(threadId);
     if (current.agentSessionId !== session || current.cwd !== thread.cwd || this.bindings.get(threadId) !== binding
         || (binding && turn && 'goalId' in turn && turn.goalId !== binding.goalId)
