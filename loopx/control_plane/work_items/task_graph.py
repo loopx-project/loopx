@@ -4,7 +4,11 @@ import json
 from typing import Any, Callable
 
 from ..runtime.time import now_utc_iso
-from ..effect_runtime import MAX_REQUEST_BYTES, effect_runtime_result
+from ..effect_runtime import (
+    MAX_REQUEST_BYTES,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..coordination.coordination_state_contract import TODO_CANONICAL_READ_RECORD_FIELDS
 from ..todos.summary_item import TODO_PLANNING_SOURCE_KEYS
 
@@ -183,9 +187,10 @@ def build_task_graph_projection(
     use_snapshot = (
         len(json.dumps(request, separators=(",", ":")).encode()) > MAX_REQUEST_BYTES - 4096
     )
-    result = effect_runtime_result(
-        "work_item.task_graph.status", request, large_local_snapshot=use_snapshot
-    )
+    with effect_runtime_request_scope():
+        result = effect_runtime_result(
+            "work_item.task_graph.status", request, large_local_snapshot=use_snapshot
+        )
     if (
         not isinstance(result, dict)
         or result.get("schema_version") != "status_task_graph_result_v0"
@@ -245,11 +250,12 @@ def build_goal_task_map(
     use_snapshot = (
         len(json.dumps(request, separators=(",", ":")).encode()) > MAX_REQUEST_BYTES - 4096
     )
-    result = effect_runtime_result(
-        "work_item.task_graph.goal_topology",
-        request,
-        large_local_snapshot=use_snapshot,
-    )
+    with effect_runtime_request_scope():
+        result = effect_runtime_result(
+            "work_item.task_graph.goal_topology",
+            request,
+            large_local_snapshot=use_snapshot,
+        )
     if not isinstance(result, dict) or result.get("schema_version") != "goal_task_map_result_v0":
         raise RuntimeError("TypeScript goal task map shape mismatch")
     return result["projection"]

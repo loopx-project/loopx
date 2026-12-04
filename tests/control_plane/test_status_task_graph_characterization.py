@@ -166,3 +166,31 @@ def test_large_status_note_uses_the_existing_snapshot_transport(monkeypatch):
     output = status.build_task_graph_projection(**arguments)
     assert output["nodes"]
     assert calls == [("work_item.task_graph.status", True)]
+
+
+def test_task_graph_pins_request_runtime_revision(monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    revisions = []
+    original = task_graph.effect_runtime_result
+
+    def spy_effect_runtime_result(method, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(method, payload, **kwargs)
+
+    monkeypatch.setattr(task_graph, "effect_runtime_result", spy_effect_runtime_result)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    status.build_task_graph_projection(**deepcopy(cases()["redaction"]))
+    goal_map = task_graph.build_goal_task_map(
+        goal_id="graph-fixture",
+        todos=[],
+        source_truncated=False,
+        public_safe_compact_text=lambda value, cap=80: None if value is None else str(value)[:cap],
+        normalize_todo_status=lambda value: str(value or ""),
+        todo_done_for_status=lambda s: s == "done",
+        todo_status_open="open",
+        monitor_task_class="continuous_monitor",
+    )
+    assert isinstance(goal_map, dict)
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

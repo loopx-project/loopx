@@ -11,7 +11,7 @@ from ..goals.goal_frontier import (
     autonomous_replan_scope_decision,
     goal_frontier_is_terminal_no_followup,
 )
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from .effect_program import ReceiptBoundReplayPhase
 from ..todos.contract import normalize_todo_claimed_by
 from ..work_items.work_lane import work_lane_contract_is_due_monitor_attempt
@@ -287,43 +287,44 @@ def resolve_quota_run_decision(
         if not isinstance(lanes, list):
             lanes = task_orchestration_contract.get("eligible_peer_lanes")
         task_orchestration_lane_count = len(lanes) if isinstance(lanes, list) else 0
-    result = effect_runtime_result("quota.run_decision", {
-        "normal_delivery_allowed": normal_delivery_allowed,
-        "recovery_delivery_allowed": recovery_delivery_allowed,
-        "self_repair_allowed": self_repair_allowed,
-        "repair_effective_action": str(repair_action or ""),
-        "state": state, "reason": reason,
-        "quota_allowed_slots": str(quota["allowed_slots"]) if quota.get("allowed_slots") is not None else None,
-        "quota_spent_slots": str(quota["spent_slots"]) if quota.get("spent_slots") is not None else None,
-        "quota_focus_wait": bool(quota.get("focus_wait")),
-        "capability_gate": _guard_strings(capability_gate, ("action", "reason")),
-        "capability_monitor_fallback": bool(capability_monitor_fallback),
-        "workspace_guard": _guard_strings(workspace_guard, ("reason",)),
-        "automation_prompt_upgrade": _guard_strings(automation_prompt_upgrade, ("reason",)),
-        "automation_prompt_upgrade_required": automation_prompt_upgrade_required,
-        "replan_required": replan_required,
-        "replan_applies": bool(scope.get("applies")),
-        "replan_execution_pending": (
-            receipt_bound_replan_execution_pending
-            and (replan_obligation or {}).get("selection_binding") == "heartbeat_receipt"
-        ),
-        "replan_settlement_pending": (
-            receipt_bound_replan_phase is ReceiptBoundReplayPhase.SETTLEMENT_PENDING
-            and (replan_obligation or {}).get("selection_binding") == "heartbeat_receipt"
-            and isinstance(settlement_packet, dict)
-            and settlement_packet.get("settlement_only") is True
-            and settlement_packet.get("decision") == receipt_bound_replan_phase.value
-        ),
-        "vision_initialization_context": vision_initialization_context,
-        "goal_health_ok": goal_health_ok,
-        "inbox_reply_due": inbox_reply_due,
-        "inbox_material_review_due": inbox_material_review_due,
-        "terminal_no_followup": goal_frontier_is_terminal_no_followup(
-            projection=goal_frontier_projection),
-        "task_orchestration_lane_count": task_orchestration_lane_count,
-        "task_orchestration_contract": _guard_strings(
-            task_orchestration_contract, ("execution_state", "mode")),
-    })
+    with effect_runtime_request_scope():
+        result = effect_runtime_result("quota.run_decision", {
+            "normal_delivery_allowed": normal_delivery_allowed,
+            "recovery_delivery_allowed": recovery_delivery_allowed,
+            "self_repair_allowed": self_repair_allowed,
+            "repair_effective_action": str(repair_action or ""),
+            "state": state, "reason": reason,
+            "quota_allowed_slots": str(quota["allowed_slots"]) if quota.get("allowed_slots") is not None else None,
+            "quota_spent_slots": str(quota["spent_slots"]) if quota.get("spent_slots") is not None else None,
+            "quota_focus_wait": bool(quota.get("focus_wait")),
+            "capability_gate": _guard_strings(capability_gate, ("action", "reason")),
+            "capability_monitor_fallback": bool(capability_monitor_fallback),
+            "workspace_guard": _guard_strings(workspace_guard, ("reason",)),
+            "automation_prompt_upgrade": _guard_strings(automation_prompt_upgrade, ("reason",)),
+            "automation_prompt_upgrade_required": automation_prompt_upgrade_required,
+            "replan_required": replan_required,
+            "replan_applies": bool(scope.get("applies")),
+            "replan_execution_pending": (
+                receipt_bound_replan_execution_pending
+                and (replan_obligation or {}).get("selection_binding") == "heartbeat_receipt"
+            ),
+            "replan_settlement_pending": (
+                receipt_bound_replan_phase is ReceiptBoundReplayPhase.SETTLEMENT_PENDING
+                and (replan_obligation or {}).get("selection_binding") == "heartbeat_receipt"
+                and isinstance(settlement_packet, dict)
+                and settlement_packet.get("settlement_only") is True
+                and settlement_packet.get("decision") == receipt_bound_replan_phase.value
+            ),
+            "vision_initialization_context": vision_initialization_context,
+            "goal_health_ok": goal_health_ok,
+            "inbox_reply_due": inbox_reply_due,
+            "inbox_material_review_due": inbox_material_review_due,
+            "terminal_no_followup": goal_frontier_is_terminal_no_followup(
+                projection=goal_frontier_projection),
+            "task_orchestration_lane_count": task_orchestration_lane_count,
+            "task_orchestration_contract": _guard_strings(
+                task_orchestration_contract, ("execution_state", "mode")),
+        })
     patch = result.pop("quota_patch")
     route_hint_override = result.pop("goal_route_hint_override", None)
     # Only typed edits cross the wire; preserve source numbers and unmodified metadata.

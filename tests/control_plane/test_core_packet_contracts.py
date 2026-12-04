@@ -110,3 +110,45 @@ def test_contract_required_keys_match_producer_invariants() -> None:
     assert InteractionContractPacket.__optional_keys__ == frozenset(
         {"response_plan", "fallback_policy"}
     )
+
+
+def test_resolve_quota_run_decision_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.quota import decision_summary
+
+    revisions = []
+    original = decision_summary.effect_runtime_result
+
+    def spy_effect_runtime_result(method, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(method, payload, **kwargs)
+
+    monkeypatch.setattr(
+        decision_summary, "effect_runtime_result", spy_effect_runtime_result
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    decision = decision_summary.resolve_quota_run_decision(
+        normal_delivery_allowed=True,
+        recovery_delivery_allowed=False,
+        self_repair_allowed=False,
+        stall_self_repair=None,
+        state="active",
+        quota={"allowed_slots": 5, "spent_slots": 1, "focus_wait": False},
+        reason="eligible",
+        capability_gate=None,
+        capability_monitor_fallback=None,
+        workspace_guard=None,
+        automation_prompt_upgrade=None,
+        automation_prompt_upgrade_required=False,
+        replan_obligation=None,
+        goal_health_ok=True,
+        inbox_reply_due=False,
+        inbox_material_review_due=False,
+        agent_frontier_id="antigravity",
+        registered_agent_ids=["antigravity"],
+        goal_frontier_projection=None,
+        task_orchestration_contract=None,
+    )
+    assert decision.should_run is True
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
