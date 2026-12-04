@@ -816,14 +816,17 @@ DSH_LOOPX_RUNTIME="${DSH_AGENTS_HOME:-$HOME/.agents}/runtime/dsh-loopx-plugin"
 test -f "$DSH_LOOPX_RUNTIME/loopx_cli.py" && rm -rf -- "$DSH_LOOPX_RUNTIME"
 ```
 
-To roll back the plugin while preserving LoopX state, remove it and install a
-previously retained package tarball, then read the profile back. Replace the
-placeholder value with the exact path of the old tarball retained before the
-upgrade:
+To roll back the web profile, keep the current plugin installed and run the
+installer from this source checkout with the retained, compatible package.
+Supply the SHA-256 you recorded when verifying the release asset or retaining
+the build. Set `DSH_BIN` to the host used for this profile. The installer
+checks the digest and package identity, copies the archive into the profile's
+content-addressed store, and checks the installed files after replacement.
+The backup can reside outside the profile, including in a deep directory.
 
 ```bash
-RETAINED_PREVIOUS_DSH_LOOPX_TARBALL=/absolute/path/to/retained/previous-dsh-loopx-plugin.tgz
-dsh plugin --profile web remove dsh-loopx-plugin
-dsh plugin --profile web add "$RETAINED_PREVIOUS_DSH_LOOPX_TARBALL" --ignore-scripts --dir=.
+cd packages/dsh-loopx-plugin
+DSH_BIN="$(command -v dsh)" ./install.sh --archive "$RETAINED_PREVIOUS_DSH_LOOPX_TARBALL" \
+  --sha256 "$VERIFIED_PREVIOUS_SHA256"
 dsh --profile web --dump-config
 ```

@@ -9,6 +9,7 @@ PROFILE_NAME="web"
 usage() {
   cat <<'EOF'
 Usage: ./install.sh [--help]
+       ./install.sh --archive FILE --sha256 DIGEST
 
 Build and install the DSH LoopX host plugin into the DSH web profile. This
 installs the automatic LoopX initializer, `/loopx-init` repair command, the
@@ -16,25 +17,37 @@ same-session Driver, and the loopback-only GoalBar Host/Client faces. LoopX
 itself is not a prerequisite; starting DSH installs or verifies the LoopX CLI
 and its DSH skills before the plugin row becomes ready.
 
+To install or roll back to a verified compatible build, pass its retained
+archive and independently recorded SHA-256. The current plugin stays installed
+while the installer checks and stages the replacement.
+
 Environment:
   DSH_BIN=/path/to/dsh  Override the package-local DSH CLI.
 EOF
 }
 
+archive_source=""
 case "${1:-}" in
   -h|--help)
     [[ "$#" -eq 1 ]] || { echo 'install: --help does not accept arguments' >&2; exit 2; }
     usage
     exit 0
     ;;
-  '') ;;
+  --archive)
+    [[ "$#" -eq 4 && "$3" == --sha256 && "$4" =~ ^[0-9a-f]{64}$ && -f "$2" ]] || {
+      echo 'install: expected --archive FILE --sha256 lowercase-SHA256' >&2
+      exit 2
+    }
+    archive_source="$2"
+    expected_digest="$4"
+    ;;
+  '') [[ "$#" -eq 0 ]] || { usage >&2; exit 2; } ;;
   *)
     echo "install: unsupported argument: $1" >&2
     usage >&2
     exit 2
     ;;
 esac
-[[ "$#" -le 1 ]] || { echo 'install: positional arguments are not supported' >&2; exit 2; }
 
 need() {
   command -v "$1" >/dev/null 2>&1 || {
@@ -62,6 +75,30 @@ pnpm_major="${pnpm_version%%.*}"
   exit 2
 }
 
+archive_digest() {
+  node -e 'const fs = require("node:fs"); const crypto = require("node:crypto"); process.stdout.write(crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$1"
+}
+
+restore_dir=""
+pack_dir=""
+cleanup() {
+  if [[ -n "$restore_dir" ]]; then rm -rf -- "$restore_dir"; fi
+  if [[ -n "$pack_dir" ]]; then rm -rf -- "$pack_dir"; fi
+}
+trap cleanup EXIT
+
+target_manifest="$PACKAGE_JSON"
+if [[ -n "$archive_source" ]]; then
+  restore_dir="$(mktemp -d)"
+  cat < "$archive_source" > "$restore_dir/verified.tgz"
+  [[ "$(archive_digest "$restore_dir/verified.tgz")" == "$expected_digest" ]] || {
+    echo 'install: retained archive SHA-256 mismatch' >&2
+    exit 2
+  }
+  target_manifest="$restore_dir/package.json"
+  tar -xzOf - package/package.json < "$restore_dir/verified.tgz" > "$target_manifest"
+fi
+
 PACKAGE_VERSION="$(
   node -e '
     const fs = require("node:fs")
@@ -69,7 +106,7 @@ PACKAGE_VERSION="$(
     if (manifest.name !== "dsh-loopx-plugin") throw new TypeError("unexpected package name")
     if (typeof manifest.version !== "string" || !manifest.version) throw new TypeError("missing version")
     process.stdout.write(manifest.version)
-  ' "$PACKAGE_JSON"
+  ' "$target_manifest"
 )"
 [[ "$PACKAGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] || {
   echo "install: invalid package version: $PACKAGE_VERSION" >&2
@@ -87,10 +124,10 @@ else
 fi
 [[ -x "$dsh_bin" ]] || { echo "install: DSH CLI is unavailable: $dsh_bin" >&2; exit 2; }
 dsh_version="$("$dsh_bin" --version)"
-node - "$PACKAGE_JSON" "$dsh_version" <<'NODE' || exit 2
+node - "$PACKAGE_JSON" "$dsh_version" "$target_manifest" <<'NODE' || exit 2
 const fs = require('node:fs')
 const semver = require('node:module').createRequire(process.argv[2])('semver')
-const manifest = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
+const manifest = JSON.parse(fs.readFileSync(process.argv[4], 'utf8'))
 const version = process.argv[3].trim()
 const range = manifest.peerDependencies['@deepseek-ai/dsh']
 if (!semver.satisfies(version, range)) {
@@ -119,14 +156,17 @@ archive_store=".loopx-archives"
 output_dir="$profile_root/$archive_store"
 mkdir -p "$output_dir"
 pack_dir="$(mktemp -d "$output_dir/.pack.XXXXXXXX")"
-trap 'rm -rf "$pack_dir"' EXIT
 archive_name="$PACKAGE_NAME-$PACKAGE_VERSION.tgz"
-pnpm --dir "$SCRIPT_DIR" pack --out "$pack_dir/$archive_name"
+if [[ -n "$archive_source" ]]; then
+  cp "$restore_dir/verified.tgz" "$pack_dir/$archive_name"
+else
+  pnpm --dir "$SCRIPT_DIR" pack --out "$pack_dir/$archive_name"
+fi
 [[ -s "$pack_dir/$archive_name" ]] || { echo "install: expected tarball was not created" >&2; exit 1; }
 
 # DSH resolves local packages by path. Keep identical rebuilds reusable and
 # give changed bytes a new path even when the public package version is fixed.
-digest="$(node -e 'const fs = require("node:fs"); const crypto = require("node:crypto"); process.stdout.write(crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$pack_dir/$archive_name")"
+digest="$(archive_digest "$pack_dir/$archive_name")"
 mkdir -p "$output_dir/$digest"
 tarball="$output_dir/$digest/$archive_name"
 mv -f "$pack_dir/$archive_name" "$tarball"
