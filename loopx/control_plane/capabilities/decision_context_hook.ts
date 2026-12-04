@@ -767,7 +767,7 @@ export async function executeDecisionContextHook(
 export async function decisionContextHook(request: JsonObject): Promise<JsonObject> {
   const scope = scopeOf(request);
   const directory = join(
-    text(request.runtime_root, "runtime_root", 4096),
+    requestValue(() => text(request.runtime_root, "runtime_root", 4096)),
     "decision-context",
     "agent-bindings",
     hashScope(scope),
