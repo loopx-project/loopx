@@ -102,7 +102,7 @@ NODE
 # pnpm 10 includes the profile-relative tarball path in an index filename.
 # Keeping the archive beside the profile also lets it outlive the checkout.
 # Encode the cwd before it enters DSH's line-oriented command output.
-profile_probe='const cwd = process.cwd().split(require("node:path").sep).join("/"); console.log("loopx-profile-root=" + Buffer.from(cwd).toString("base64"))'
+profile_probe='const cwd = require("node:fs").realpathSync.native(process.cwd()).split(require("node:path").sep).join("/"); console.log("loopx-profile-root=" + Buffer.from(cwd).toString("base64"))'
 if ! encoded_root="$("$dsh_bin" plugin --profile "$PROFILE_NAME" exec node -e "$profile_probe" | sed -n 's/^loopx-profile-root=//p')"; then
   # pnpm 11 loads the profile's pnpmfile before the probe can run.
   echo 'install: unable to query the DSH profile; check the DSH error above and the selected DSH_HOME' >&2
@@ -132,9 +132,9 @@ tarball="$output_dir/$digest/$archive_name"
 mv -f "$pack_dir/$archive_name" "$tarball"
 tar -xzf - -C "$pack_dir" < "$tarball"
 
-# DSH runs pnpm in the profile. An absolute Windows short path can produce
-# a store key containing the entire home path when pnpm resolves its long alias.
-"$dsh_bin" plugin --profile "$PROFILE_NAME" add "file:$archive_store/$digest/$archive_name" --ignore-scripts
+# Match the native path pnpm uses to discover the workspace. On Windows a
+# short project path and a long lockfile path produce an oversized store key.
+"$dsh_bin" plugin --profile "$PROFILE_NAME" add "file:$archive_store/$digest/$archive_name" --ignore-scripts "--dir=$profile_root"
 profile_dump="$("$dsh_bin" --profile "$PROFILE_NAME" --dump-config)" || {
   echo "install: DSH profile $PROFILE_NAME could not be read back" >&2
   exit 1
