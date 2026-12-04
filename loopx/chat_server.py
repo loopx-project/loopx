@@ -113,6 +113,10 @@ from .presentation.goal_source_routing import (
     GOAL_SOURCE_STRATEGIES_PATH, GoalSourceRequestMixin,
 )
 from .chat.todo_detail import TodoDetailRequestMixin
+from .chat.server_defaults import (
+    DEFAULT_CHAT_HOST as DEFAULT_CHAT_HOST,
+    DEFAULT_CHAT_PORT as DEFAULT_CHAT_PORT,
+)
 from .hosts.kiro_cli import KIRO_CLI_BIN
 from .paths import resolve_runtime_root
 from .release_manifest import release_runtime_identity
@@ -137,8 +141,6 @@ from .status_server import (
 )
 
 
-DEFAULT_CHAT_HOST = "127.0.0.1"
-DEFAULT_CHAT_PORT = 8767
 DEFAULT_CHAT_PATH = "/chat/"
 DEFAULT_CHAT_STATUS_PATH = "/status.json"
 CHAT_CAPABILITIES_PATH = "/api/chat/capabilities"
