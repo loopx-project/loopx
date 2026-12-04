@@ -979,6 +979,7 @@ def parse_agent_response(
             if envelope_intents is not None:
                 envelope_intents.update({key: bool(payload.get(key)) for key in (
                     "protected_action", "unfinished_work", "gate", "context_handoff", "goal_draft", "proposals",
+                    "memory_preferences",
                 )})
             # An explicitly empty message reuses the already streamed answer.
             # Resolve only inside a complete envelope, then use the same

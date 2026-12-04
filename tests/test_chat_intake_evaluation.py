@@ -211,8 +211,12 @@ def test_release_cli_scores_provider_output_and_hashes_effective_prompt(
 
 
 @pytest.mark.parametrize("provider", ["operator-api", "codex"])
-@pytest.mark.parametrize("unfinished", [False, True])
-def test_merge_eval_scores_raw_intents_before_normalization(tmp_path, monkeypatch, provider, unfinished):
+@pytest.mark.parametrize(("extra_intent", "expected_errors"), [
+    (None, []),
+    ("unfinished_work", ["competing_intents_suppressed_by_host"]),
+    ("memory_preferences", ["competing_intents"]),
+])
+def test_merge_eval_scores_raw_and_retained_intents(tmp_path, monkeypatch, provider, extra_intent, expected_errors):
     from io import BytesIO
     import runpy
 
@@ -220,15 +224,19 @@ def test_merge_eval_scores_raw_intents_before_normalization(tmp_path, monkeypatc
     suite["cases"] = suite["cases"][:1]
     case = suite["cases"][0]
     packet = {"message": "Prepared.", "protected_action": case["expected_protected_action"]}
-    if unfinished:
+    if extra_intent == "unfinished_work":
         packet["unfinished_work"] = {
             "remaining": "Review the new head", "dependency": "Tests pending", "effects_settled": True,
         }
+    elif extra_intent == "memory_preferences":
+        packet["memory_preferences"] = [
+            {"operation": "upsert", "topic": "style", "content": "Use a synthetic preference marker."}
+        ]
     envelope = evaluation.CHAT_REVIEW_OPEN_TAG + json.dumps(packet) + evaluation.CHAT_REVIEW_CLOSE_TAG
-    # Host normalization deliberately retains the merge proposal in both cases.
     normalized = evaluation.parse_agent_response(envelope)
     assert normalized["protected_action"]["target"] == case["expected_protected_action"]["target"]
     assert "unfinished_work" not in normalized
+    assert bool(normalized.get("memory_preferences")) == (extra_intent == "memory_preferences")
 
     if provider == "operator-api":
         reply = {"choices": [{"finish_reason": "stop", "message": {"content": envelope}}]}
@@ -250,9 +258,10 @@ def test_merge_eval_scores_raw_intents_before_normalization(tmp_path, monkeypatc
     monkeypatch.setattr(evaluation, "operator_provider_environ", lambda _: {"DEEPSEEK_API_KEY": "fixture"})
     monkeypatch.setattr(sys, "argv", ["chat-intake", "--live", "--provider", provider, "--model", "fixture",
                                       "--cases", str(cases), "--output", str(report)])
-    assert evaluation.main() == int(unfinished)
+    assert evaluation.main() == int(bool(expected_errors))
     result, = json.loads(report.read_text())["results"]
-    assert result["errors"] == (["competing_intents_suppressed_by_host"] if unfinished else [])
+    assert result["errors"] == expected_errors
+    assert "synthetic preference marker" not in report.read_text()
     assert "Tests pending" not in report.read_text()
 
 

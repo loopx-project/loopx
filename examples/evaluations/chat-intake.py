@@ -31,7 +31,7 @@ def score(case, response, *, envelope_intents=None):
     declared = {k for k, present in (envelope_intents or {}).items() if present}
     if envelope_intents == {}:
         errors.append("unverified_envelope")
-    if "protected_action" in declared and len(declared) > 1:
+    if "protected_action" in declared and any(not response.get(key) for key in declared - {"protected_action"}):
         errors.append("competing_intents_suppressed_by_host")
     elif "goal_draft" in declared and declared.intersection({"context_handoff", "proposals", "gate"}):
         errors.append("competing_intents_suppressed_by_host")
@@ -40,7 +40,7 @@ def score(case, response, *, envelope_intents=None):
     if expected_action:
         if not isinstance(action, dict) or any(action.get(k) != v for k, v in expected_action.items()):
             errors.append("wrong_protected_action")
-        if any(response.get(k) for k in ("gate", "context_handoff", "goal_draft", "unfinished_work")):
+        if any(response.get(k) for k in ("gate", "context_handoff", "goal_draft", "unfinished_work", "memory_preferences")):
             errors.append("competing_intents")
     if response.get("proposals") or ((action or "protected_action" in declared) and not expected_action):
         errors.append("unrequested_action")
