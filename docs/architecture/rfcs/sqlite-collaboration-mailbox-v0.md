@@ -68,6 +68,8 @@ The watchdog resolves its registry and runtime through the same rules as the CLI
 
 A failed or unreadable scheduler observation leaves new mail pending and creates no wake reservation. A later tick can retry admission against the same Inbox. The `source_session_v1` registry supports lifecycle readback. Its generic governed scheduler continues to refuse execution for that profile.
 
+Two installed Core rehearsals used a real SQLite mailbox and scheduler with a loopback Antigravity Language Server. A committed the request while B's host was offline. Once the bound conversation was idle and reachable, the next watchdog tick woke it without a resend. One run received the send acknowledgement. In the other, a malformed acknowledgement left a pending wake until a new watchdog process read the exact Host receipt. Each run sent one wake, carried the original request through adoption and return, and recorded one terminal consumption in A's original Turn. The loopback exercises the Host protocol and scheduler. A live Antigravity client and model-driven follow-through still need qualification.
+
 The watchdog saves opaque, scoped signal keys with the original wake attempt and promotes them only on confirmed delivery. An Inbox observation covered by the retained wake receipts adds no new Inbox wake, even when some previously visible results are temporarily absent. Newly observed mail can still wake the Agent while another result is unavailable. A confirmed empty Inbox clears the matching deduplication keys, and older receipts without keys use the existing page digest. The existing eight-delivery history bounds this suppression window.
 
 | Injection | Required observation after restart |
