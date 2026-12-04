@@ -13,6 +13,7 @@ from .command_invocation import command_argv
 from .python_install_owner import (
     distribution_record_path,
     installed_loopx_distribution,
+    resolve_loopx_distribution,
     verified_distribution_console,
 )
 from .release_manifest import release_runtime_identity
@@ -308,17 +309,18 @@ def collect_companion_distribution_diagnostics(
     *,
     runtime_identity: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
-    """Inspect installed optional companion wheels for standalone loopx-core."""
+    """Inspect installed companions and companions required by the matching Meta."""
     from importlib.util import find_spec
 
     if find_spec("loopx.cli") is not None:
         return [], [], None
     try:
-        installed = installed_loopx_distribution(distribution)
+        owner = resolve_loopx_distribution(distribution)
     except PackageNotFoundError:
         return [], [], None
-    if getattr(installed, "name", None) != "loopx-core":
+    if getattr(owner.distribution, "name", None) != "loopx-core":
         return [], [], None
+    required_pins = owner.matched_meta_requirements
     from .capabilities.agent_turn_recall.catalog_entry import inspect_agent_turn_recall_distribution
     from .capabilities.benchmark_toolkit.catalog_entry import inspect_benchmark_toolkit_distribution
     from .capabilities.deep_research.catalog_entry import inspect_research_workflow_distribution
@@ -337,7 +339,7 @@ def collect_companion_distribution_diagnostics(
     companions = [
         item
         for item in (inspect_fn(builtin_cli_present=False) for inspect_fn in inspectors)
-        if item["installed"]
+        if item["installed"] or f"{item['distribution']}=={item['core_version']}" in required_pins
     ]
     checks: list[dict[str, Any]] = []
     fix_parts: list[str] = []
@@ -352,22 +354,22 @@ def collect_companion_distribution_diagnostics(
                     *item["unowned_modules"],
                     *item["unowned_resources"],
                 ]
-                summary = (
-                    f"{item['distribution']}=={item['version']} "
-                    f"(core=={item['core_version']}): {','.join(item['reasons'])}"
-                )
+                name = item["distribution"]
+                core_version = item["core_version"]
+                matching_pin = f"{name}=={core_version}"
+                subject = f"{name}=={item['version']} (core=={core_version})" if item["installed"] else matching_pin
+                summary = f"{subject}: {','.join(item['reasons'])}"
                 if missing:
                     summary += f" [{', '.join(missing)}]"
                 details.append(summary)
-                if item["core_version"]:
+                if matching_pin in required_pins:
+                    fix_parts.append(f"Install matching `{matching_pin}` to repair the split LoopX installation.")
+                elif core_version:
                     fix_parts.append(
-                        f"Reinstall matching `{item['distribution']}=={item['core_version']}` "
-                        f"or uninstall `{item['distribution']}`."
+                        f"Reinstall matching `{matching_pin}` or uninstall `{name}`."
                     )
                 else:
-                    fix_parts.append(
-                        f"Reinstall matching `{item['distribution']}` or uninstall `{item['distribution']}`."
-                    )
+                    fix_parts.append(f"Reinstall matching `{name}` or uninstall `{name}`.")
             checks.append(
                 {
                     "id": "companion_distributions_compatible",
