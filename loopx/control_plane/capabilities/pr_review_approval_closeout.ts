@@ -87,11 +87,12 @@ function independentReviewEvidence(reviews: readonly ProviderOpinion[],
   // GitHub can reassign an existing review's reported commit after a force push.
   // A review that predates the reported commit cannot establish current coverage.
   const coversHead = (row: ProviderOpinion) => row.head === head && row.time >= headCommitTime;
-  const qualifies = (row: ProviderOpinion) => row.login !== author && coversHead(row)
-    && row.state !== "DISMISSED" && row.source.is_bot === false
+  const repositoryReviewer = (row: ProviderOpinion) => row.login !== author && row.source.is_bot === false
     && typeof row.source.association === "string" && repositoryReviewers.has(row.source.association)
     && typeof row.source.url === "string" && Boolean(row.source.url.trim());
-  const active = [...latest.values()].filter(qualifies).sort((a, b) => b.time - a.time || b.id - a.id);
+  const qualifies = (row: ProviderOpinion) => repositoryReviewer(row) && coversHead(row) && row.state !== "DISMISSED";
+  const currentOpinions = [...latest.values()];
+  const active = currentOpinions.filter(qualifies).sort((a, b) => b.time - a.time || b.id - a.id);
   const selected = active[0];
   const evidence: JsonObject = {};
   if (selected) evidence.independent_review = {
@@ -100,6 +101,16 @@ function independentReviewEvidence(reviews: readonly ProviderOpinion[],
     submitted_at: selected.source.submitted_at, source_complete: true,
     grants_approval: false, grants_merge_authority: false,
   };
+  // A previous opinion can identify evidence for a comparison, never current coverage.
+  if (!selected && !currentOpinions.some(row => row.state === "CHANGES_REQUESTED")) {
+    const prior = currentOpinions.filter(row => repositoryReviewer(row)
+      && row.state === "APPROVED" && row.head !== head)
+      .sort((a, b) => b.time - a.time || b.id - a.id)[0];
+    if (prior) evidence.prior_approval_for_comparison = {
+      head_oid: prior.head, review_id: prior.id, submitted_at: prior.source.submitted_at,
+      url: prior.source.url,
+    };
+  }
   if (submitted) {
     const logins = new Set(active.map(row => row.login));
     const coverage = new Map<string, {
