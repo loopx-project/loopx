@@ -73,6 +73,10 @@ from .tiktoken_bundled_cache import (
 )
 
 _MAX_VERIFIED_SOURCE_BYTES = 10 * 1024 * 1024
+# Prompt-gate telemetry injects numeric byte/token counters into the rendered payload; crossing
+# decimal digit widths (e.g. 96->104 amortization tokens or 9999->10005 bytes) can require 4 passes
+# to reach exact fixed-point equality while still failing closed quickly for non-converging renderers.
+_PROMPT_GATE_STABILIZATION_MAX_ITERATIONS = 6
 
 
 def _resolve_bundled_tiktoken_cache_dir(
@@ -685,7 +689,7 @@ def _measure_and_finalize_keep_raw_payload(
         ep["rendered_prompt_baseline_tokens"] = baseline_tokens
 
     keep_prompt = _safe_rendered_prompt(updated_keep, renderer=active_renderer)
-    for _ in range(3):
+    for _ in range(_PROMPT_GATE_STABILIZATION_MAX_ITERATIONS):
         if keep_prompt is None:
             _clear_delivered_prompt_telemetry(ep)
             return updated_keep
@@ -918,7 +922,7 @@ def apply_turn_epoch_prefetch_to_request(
     adjudicated: dict[str, Any] | None = None
     before_bytes: int | None = None
     after_bytes: int | None = None
-    for _ in range(2):
+    for _ in range(_PROMPT_GATE_STABILIZATION_MAX_ITERATIONS):
         adjudicated, before_bytes, after_bytes = _adjudicate_candidate_prompt_gate(
             policy_cfg=policy_cfg,
             encoding_name=encoding_name,
