@@ -93,7 +93,9 @@ try {
   const archive = join(archiveRoot, digestDirectory, `${manifest.name}-${manifest.version}.tgz`)
   assert.equal(createHash('sha256').update(await readFile(archive)).digest('hex'), digestDirectory)
   const profileManifest = JSON.parse(await readFile(join(profile, 'package.json'), 'utf8'))
-  assert.equal(profileManifest.dependencies[manifest.name], `file:${relative(profile, archive).split(sep).join('/')}`)
+  // pnpm can persist native separators in a Windows file: dependency.
+  const archiveSpec = profileManifest.dependencies[manifest.name].split(sep).join('/')
+  assert.equal(archiveSpec, `file:${relative(profile, archive).split(sep).join('/')}`)
   const archiveMarker = 'install: artifact retained at '
   const markerIndex = installed.stdout.lastIndexOf(archiveMarker)
   assert.notEqual(markerIndex, -1)
