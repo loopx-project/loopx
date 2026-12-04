@@ -56,9 +56,10 @@ def _setup_hard_lease_outcome_fixture(
     *,
     provider: str,
     periodic_after_turns: int | None = None,
+    handoff_mode: str = "hard_lease",
 ) -> tuple[Path, Path, Path, Path]:
     project, runtime, registry = _write_live_fixture(
-        tmp_path, provider=provider, handoff_mode="hard_lease"
+        tmp_path, provider=provider, handoff_mode=handoff_mode
     )
     if periodic_after_turns is not None:
         reg_doc = json.loads(registry.read_text(encoding="utf-8"))
@@ -101,7 +102,7 @@ def _setup_hard_lease_outcome_fixture(
         "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
         "todo", "claim", "--goal-id", "loopx-turn-fixture", "--todo-id", "todo_fixture0001",
         "--agent-id", "codex-fixture", "--claimed-by", "codex-fixture",
-        "--task-lease-idempotency-key", "claim-fixture-initial-001",
+        *(["--task-lease-idempotency-key", "claim-fixture-initial-001"] if handoff_mode == "hard_lease" else []),
     ])
     assert rc_claim == 0 and claim_out.get("ok") is True, claim_out
     return project, runtime, registry, host_project
@@ -371,8 +372,8 @@ def test_writeback_abort_and_before_publish_crash_under_hard_lease(
         "--turn-instance-id", f"hard-lease-abort-{provider}",
         "--no-global-sync", "--execute",
     ])
-    assert rc_fail == 1
-    assert out_fail["status"] == "failed", out_fail
+    assert rc_fail == 1, out_fail
+    assert out_fail.get("status") == "failed", out_fail
     assert out_fail.get("result_kind") == "writeback_failed", out_fail
     assert out_fail.get("error_code") != "handoff_mode_requires_lease", out_fail
 
@@ -928,3 +929,133 @@ def test_blocked_published_successor_repairs_outcome_binding_preserving_blocked_
         ),
     )
     assert str(acc_2["provider_revision"]) == acc_rev_1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("handoff_mode", ["hard_lease", "soft_claim"])
+def test_writeback_abort_preserves_concurrently_blocked_successor_across_claim_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, handoff_mode: str,
+) -> None:
+    """If a staged successor is marked blocked before refresh rejects, abort cleanup must preserve blocked state and original error."""
+    _project, runtime, registry, host_project = _setup_hard_lease_outcome_fixture(
+        tmp_path, provider=provider, handoff_mode=handoff_mode,
+    )
+    _run_initial_turn(
+        monkeypatch, runtime=runtime, registry=registry,
+        host_project=host_project, result_kind="validated_completion",
+    )
+
+    real_refresh = getattr(turn_run_once_command, "refresh_state_run")
+    block_cond = "resume_at:2099-01-01T00:00:00Z"
+    recorded: dict[str, str] = {}
+
+    def block_then_reject_on_commit(**kwargs: Any) -> dict[str, Any]:
+        if not kwargs.get("dry_run"):
+            _, deferred_list = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "deferred",
+            ])
+            staged = next(t for t in deferred_list["todos"] if t["todo_id"] != "todo_fixture0001")
+            succ_id = str(staged["todo_id"])
+            recorded["succ_id"] = succ_id
+            prev_rev = str(deferred_list["authority_read"]["provider_revision"])
+
+            rc_open, open_out = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "todo", "update", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+                "--role", "agent", "--agent-id", "codex-fixture",
+                "--status", "open", "--clear-resume-when",
+                "--reason", "Concurrent resume before blocker discovery.",
+                "--update-operation-id", f"resume-{handoff_mode}-{provider}",
+                "--update-expected-provider-revision", prev_rev,
+            ])
+            assert rc_open == 0 and open_out.get("ok") is True, open_out
+
+            lease_args: list[str] = []
+            if handoff_mode == "hard_lease":
+                rc_c, c_out = _cli_json([
+                    "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                    "todo", "claim", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+                    "--agent-id", "codex-fixture", "--claimed-by", "codex-fixture",
+                    "--task-lease-idempotency-key", f"claim-abort-blk-{provider}",
+                ])
+                assert rc_c == 0 and c_out.get("ok") is True, c_out
+                lease_args = [
+                    "--task-lease-idempotency-key", f"claim-abort-blk-{provider}",
+                    "--task-lease-expected-version", str(c_out["lease"]["version"]),
+                ]
+
+            rc_u, u_out = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "todo", "update", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+                "--role", "agent", "--agent-id", "codex-fixture",
+                "--status", "blocked", "--resume-when", block_cond,
+                "--reason", "Concurrent upstream dependency block.",
+                *lease_args,
+            ])
+            assert rc_u == 0 and u_out.get("ok") is True, u_out
+
+            _, blk_list = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "blocked",
+            ])
+            recorded["rev_before_cleanup"] = str(blk_list["authority_read"]["provider_revision"])
+
+            raise ReplanWritebackRejected(
+                "concurrent obligation rejection",
+                obligation={"obligation_id": "replan-abcdef0123456789"},
+                semantic_delta={"reason_code": "concurrent_replan_rejected"},
+            )
+        return cast(dict[str, Any], real_refresh(**kwargs))
+
+    monkeypatch.setattr(turn_run_once_command, "refresh_state_run", block_then_reject_on_commit)
+    _patch_codex_cli_host(
+        monkeypatch,
+        lambda req, _p, _s: {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req["turn_key"],
+            "result_kind": "replan_required",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "replan_successor",
+            "recommended_action": "Execute follow-up.",
+            "next_action": "Execute follow-up.",
+            "delivery_batch_scale": "implementation",
+            "delivery_outcome": "outcome_progress",
+            "path_delta_mode": "unchanged",
+            "vision_unchanged_reason": "Same path.",
+            "agent_vision_json": "",
+            "progress_observation_json": "",
+            "replan_successor_json": json.dumps({
+                "schema_version": "turn_replan_successor_v0",
+                "mode": "create_successor",
+                "text": "Follow-up across claim modes",
+                "priority": "P1",
+                "action_kind": "implement",
+                "target_key": f"abort-blocked-{handoff_mode}",
+            }),
+            "summary": "Stage successor.",
+            "work_evidence": ["artifact:plan"],
+            "validation_evidence": ["check:plan"],
+        },
+    )
+
+    rc_fail, out_fail = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", f"abort-blocked-{handoff_mode}-{provider}",
+        "--no-global-sync", "--execute",
+    ])
+    assert rc_fail == 1, out_fail
+    assert out_fail.get("status") == "failed", out_fail
+    assert out_fail.get("result_kind") == "writeback_failed", out_fail
+    assert out_fail.get("error_code") != "handoff_mode_requires_lease", out_fail
+
+    _, blk_after = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "blocked",
+    ])
+    succ_after = next(t for t in blk_after["todos"] if t["todo_id"] == recorded["succ_id"])
+    assert succ_after["status"] == "blocked"
+    assert succ_after["resume_when"] == block_cond
+    assert str(blk_after["authority_read"]["provider_revision"]) == recorded["rev_before_cleanup"]

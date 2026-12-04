@@ -254,11 +254,12 @@ def defer_staged_replan_successor(
             None,
         )
     )
-    if matched is None or matched.get("status") in {"deferred", "done"}:
+    if matched is None or matched.get("status") != "open":
         return {
             "ok": True,
             "changed": False,
             "status": "already_non_runnable",
+            "current_status": str(matched.get("status") or "") if matched is not None else None,
             "todo_id": todo_id,
         }
     authority_read = listed.get("authority_read")
@@ -367,21 +368,24 @@ def materialize_replan_successor_before_refresh(
         raise
     except (ValueError, LocalCoordinationAuthorityRejection, GoalAcceptanceRejected) as exc:
         if staged_successor is not None:
-            defer_staged_replan_successor(
+            defer_res = defer_staged_replan_successor(
                 registry_path=registry_path, runtime_root_arg=runtime_root_arg,
                 settlement_identity=settlement_identity, todo_id=staged_successor["todo_id"],
             )
-            return None, _rejection_payload(exc, staged_replan_successor={**staged_successor, "status": "deferred"})
+            cur_status = str(defer_res.get("current_status") or "deferred")
+            return None, _rejection_payload(exc, staged_replan_successor={**staged_successor, "status": cur_status})
         return None, _rejection_payload(exc)
     except EffectRuntimeRemoteError as exc:
+        cur_status = "deferred"
         if staged_successor is not None:
-            defer_staged_replan_successor(
+            defer_res = defer_staged_replan_successor(
                 registry_path=registry_path, runtime_root_arg=runtime_root_arg,
                 settlement_identity=settlement_identity, todo_id=staged_successor["todo_id"],
             )
+            cur_status = str(defer_res.get("current_status") or "deferred")
         if exc.diagnostic_code != "request_error":
             raise
-        extra = {"staged_replan_successor": {**staged_successor, "status": "deferred"}} if staged_successor is not None else {}
+        extra = {"staged_replan_successor": {**staged_successor, "status": cur_status}} if staged_successor is not None else {}
         return None, _rejection_payload(exc, **extra)
 
 
