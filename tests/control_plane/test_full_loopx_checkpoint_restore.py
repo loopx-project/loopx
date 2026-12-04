@@ -260,3 +260,59 @@ def test_full_state_cannot_be_substituted_for_research_import(retained_point, ch
     c = retained_point
     with pytest.raises(ValueError):
         replace(c["start"], **change).verify(str(c["workspace"]))
+
+
+def test_fork_native_checkpoint_interrupted_guard_shares_single_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.hosts.codex_checkpoint import _fork_native_checkpoint
+
+    unit = tmp_path / "unit"
+    (unit / "components").mkdir(parents=True)
+    held_raw = json.dumps({"decision": "replan", "todo_id": "todo_1"}).encode("utf-8")
+    (unit / "components" / "held-decision").write_bytes(held_raw)
+    decision_sha = hashlib.sha256(held_raw).hexdigest()
+    expected_replan = {"capture": {"goal_id": "goal-a"}, "todo_id": "todo_1"}
+    manifest_payload = {
+        "components": [{"id": "held-decision", "name": "held-decision"}],
+        "point_metadata": {
+            "held_decision_component_id": "held-decision",
+            "replan": expected_replan,
+            "native_session": {
+                "interrupted_guard": {
+                    "decision_sha256": decision_sha,
+                    "goal_id": "goal-a",
+                    "agent_id": "agent-a",
+                    "turn_instance_id": "turn-1",
+                },
+                "guest_home": str(tmp_path / "expected-home"),
+                "guest_workspace": str(tmp_path / "expected-ws"),
+            },
+        },
+    }
+    (unit / "checkpoint.json").write_text(json.dumps(manifest_payload), encoding="utf-8")
+
+    seen: list[tuple[str, str | None]] = []
+
+    def spy_result(effect, request, **kwargs):
+        assert effect == "runtime.checkpoint_artifacts"
+        seen.append((request["action"], effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        if request["action"] == "verify":
+            return {"ok": True}
+        assert request["action"] == "select_replan"
+        return expected_replan
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", spy_result)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    with pytest.raises(ValueError, match="fixed guest paths"):
+        _fork_native_checkpoint(
+            {"CODEX_HOME": str(tmp_path / "wrong-home"), "LOOPX_PROJECT": str(tmp_path / "wrong-ws")},
+            unit,
+            "a" * 64,
+            tmp_path / "config.toml",
+            timeout=10.0,
+        )
+    assert [action for action, _ in seen] == ["verify", "select_replan"]
+    revisions = [revision for _, revision in seen]
+    assert all(revision is not None for revision in revisions)
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

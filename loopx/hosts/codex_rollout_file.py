@@ -56,9 +56,9 @@ def open_rollout(path: Path) -> BinaryIO:
         raise
 
 
-def _rollout_records(stream: BinaryIO, *, deadline: float):
+def complete_rollout_records(stream: BinaryIO, *, deadline: float | None = None):
     while True:
-        if time.monotonic() >= deadline:
+        if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError('Failed native rollout readback window closed')
         raw = stream.readline(_MAX_ROLLOUT_RECORD_BYTES + 1)
         if not raw:
@@ -71,12 +71,65 @@ def _rollout_records(stream: BinaryIO, *, deadline: float):
         yield raw, row, row['payload']
 
 
+def read_completed_exec_turn_message(
+    path: Path, *, session_id: str, workspace: str, input_sha256: str,
+) -> str | None:
+    """Read the latest completed exec Turn only when it carried the exact input."""
+    with open_rollout(path) as stream:
+        before = os.fstat(stream.fileno())
+        if before.st_size > 32 * 1024 * 1024:
+            return None
+        records = complete_rollout_records(stream, deadline=time.monotonic() + 4)
+        _, first, meta = next(records, (None, {}, {}))
+        if (first.get("type") != "session_meta" or meta.get("id") != session_id
+                or meta.get("cwd") != workspace or meta.get("source") != "exec"):
+            return None
+        active, completed = None, None
+        matched = False
+        matches = 0
+        for _, row, payload in records:
+            record_type, kind = row.get("type"), payload.get("type")
+            if record_type == "event_msg" and kind == "task_started":
+                active, completed, matched = None, None, False
+                turn_id, attribution = payload.get("turn_id"), payload.get("turn_attribution")
+                if (isinstance(turn_id, str) and turn_id and payload.get("root_turn_id") == turn_id
+                        and isinstance(attribution, dict) and attribution.get("turn_id") == turn_id
+                        and attribution.get("root_turn_id") == turn_id
+                        and attribution.get("parent_turn_id") is None
+                        and attribution.get("turn_trigger") == "exec"):
+                    active = turn_id
+            elif record_type == "event_msg" and kind in ("task_complete", "task_completed", "turn_aborted"):
+                if (kind != "turn_aborted" and active is not None and matched
+                        and active == payload.get("turn_id") == payload.get("root_turn_id")
+                        and payload.get("error") is None):
+                    completed = payload.get("last_agent_message")
+                else:
+                    completed = None
+                active, matched = None, False
+            elif (active is not None and record_type == "response_item"
+                    and kind == "message" and payload.get("role") == "user"):
+                content = payload.get("content")
+                if (isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
+                        and content[0].get("type") == "input_text" and isinstance(content[0].get("text"), str)
+                        and hashlib.sha256(content[0]["text"].encode()).hexdigest() == input_sha256):
+                    matched = True
+                    matches += 1
+                    if matches > 1:
+                        return None
+        after = path.stat()
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
+        ):
+            return None
+        return completed if isinstance(completed, str) and len(completed.encode()) <= 131072 else None
+
+
 def read_failed_turn_cursor(path: Path, *, session_id: str, workspace: str,
                             process_started_at: float, process_stopped_at: float,
                             deadline: float) -> dict[str, str | float]:
     """Read one failed native Turn from the precise records of the observed process."""
     with open_rollout(path) as stream:
-        records = _rollout_records(stream, deadline=deadline)
+        records = complete_rollout_records(stream, deadline=deadline)
         _, first, meta = next(records, (None, {}, {}))
         if (first.get('type') != 'session_meta' or meta.get('id') != session_id
                 or meta.get('cwd') != workspace):

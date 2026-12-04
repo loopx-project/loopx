@@ -8,7 +8,7 @@
 - **Last normative revision:** 2026-12-01
 - **Implementation baseline:** `2d47ab9efa`
 - **Related contracts:** [Long-horizon research program](long-horizon-harness-benchmark-research-program-v0.md#64-human-attention) · [Post-outcome memory utility](post-outcome-memory-utility-attribution-v0.md)
-- **Language mirror:** [中文版](human-attention-feedback-evaluation-v0.zh-CN.md)
+- **Language mirror:** [中文版](human-attention-feedback-evaluation-v0.zh-CN.md) is the semantic mirror.
 
 ## Document map and maintenance
 
