@@ -676,11 +676,14 @@ replay did not invoke a Host.
 | Headless C1 trial | Independent validation passed. Two fresh and three resume processes. Replay used the original Turn with zero new Hosts and 1 total debit. | `fa250d6cdb4361d9776e258b7daf00e21601b58460e737826b9efcc91c2e979c` | `89c1d85eb4f91f714468b3620693f78e4676eb68b6e1ebce5fea86e39ac07084` |
 | Headless validation rejection | Independent validation rejected the trial. Zero debit. | `42a81e73697d0285f3d536374caa27a0231cfbfde43e2e8667c2bcadbbf0c892` | `ab7bbd9af10bb03f9b400748a9de92cc42d17d03d82aea51ddf2cebe83c3ea79` |
 
-The digests identify the retained local observations. The summaries record
-same-Turn and same-effect comparisons as booleans. An exact source-tree and
-input commitment for every variant, plus anonymized Turn keys, are still
-needed for independently replayable acceptance. Those gaps remain open in
-the C3/C4 acceptance ledger.
+The table identifies historical local observations. The [December 4 rerun
+records](mechanism-c3-c4-recovery-observations-2026-12-04.json) give one row per
+case and backend. Each row includes an anonymized original Turn key and the
+applicable validator or recovery decision, artifact digest, retry/replay Host
+count and quota counters. The rerun used deterministic loopback responses and
+the recorded Core source revision. Full fixture inputs and portable runners
+remain needed for independent reproduction. Product adapter acceptance remains
+open in the C3/C4 acceptance ledger.
 
 ### C1 same-session warm continuation
 

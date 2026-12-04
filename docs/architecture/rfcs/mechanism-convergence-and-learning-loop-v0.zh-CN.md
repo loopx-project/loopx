@@ -523,7 +523,10 @@ Core 的独立校验通过后，两个后端各扣额一次。重放返回原回
 校验条件后，两个后端均拒绝同一产物，扣额为零。原生进程使用本地固定模型响应。本轮验证了
 试验的无界面传输，产品适配器仍需接管角色选择、持久绑定和恢复。
 
-App-server 与 headless 的结果见[试验回执摘要](mechanism-convergence-and-learning-loop-v0.md#c3c4-trial-receipt-summary)。摘要中的同轮和同效果读回是布尔值。完整源代码树、各变体输入承诺和脱敏 Turn 键仍待补齐，独立复跑验收继续保留。
+App-server 与 headless 的历史结果见[试验回执摘要](mechanism-convergence-and-learning-loop-v0.md#c3c4-trial-receipt-summary)。
+[12 月 4 日复跑记录](mechanism-c3-c4-recovery-observations-2026-12-04.json)按用例和后端列出脱敏原 Turn 键，
+以及适用的独立校验或恢复决定、产物摘要、重试或重放的 Host 调用数和扣额。复跑基于记录中的 Core 版本，
+使用确定性的本地模型响应。独立复现仍需完整试验输入和可移植 runner，产品适配器也仍待验收。
 
 ### C1 同会话热接续
 
