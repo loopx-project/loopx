@@ -33,6 +33,7 @@ export async function postLoopbackJson(
   const target = assertLoopbackHttpUrl(rawUrl);
   const response = await fetch(target, {
     method: "POST",
+    redirect: "error",
     headers: {
       "content-type": "application/json",
       ...(options.headers ?? {}),

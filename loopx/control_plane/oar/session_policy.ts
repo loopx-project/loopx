@@ -119,6 +119,35 @@ function hasFlag(args: readonly string[], flag: string): boolean {
   return args.some((arg) => arg === flag || arg.startsWith(`${flag}=`));
 }
 
+function rejectPermissionOverrides(runtimeId: string, args: readonly string[]): void {
+  const reject = (): never => {
+    throw new EffectRuntimeRequestError(
+      `OAR runtime '${runtimeId}' launchArgs cannot override LoopX permissionMode or toolScope`,
+      "oar_unsupported_session_option",
+    );
+  };
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    const flag = arg.split("=", 1)[0]!;
+    if (runtimeId === "claude") {
+      if (["--permission-mode", "--dangerously-skip-permissions", "--tools"].includes(flag)) reject();
+      continue;
+    }
+    if (runtimeId !== "codex") continue;
+    if (["--sandbox", "--ask-for-approval", "--profile", "--full-auto", "--yolo",
+      "--dangerously-bypass-approvals-and-sandbox", "--"].includes(flag)
+      || /^-[sap](?:[^-].*)?$/.test(arg)) reject();
+    let config: string | undefined;
+    if (arg === "-c" || arg === "--config") config = args[++index];
+    else if (arg.startsWith("--config=")) config = arg.slice("--config=".length);
+    else if (arg.startsWith("-c")) config = arg.slice(2).replace(/^=/, "");
+    if (config !== undefined
+      && /^\s*["']?(?:sandbox_mode|sandbox_workspace_write|approval_policy|default_permissions|permissions|profile|profiles)["']?\s*[.=]/.test(config)) {
+      reject();
+    }
+  }
+}
+
 export interface BuiltLoopxSessionOptions {
   readonly sessionOptions: SessionOptions;
   readonly securityBoundary: {
@@ -152,6 +181,10 @@ export function buildLoopxSessionOptions(
   const launchArgs: string[] = [...(request.launchArgs ?? [])];
   const disallowedTools: string[] = [...(request.disallowedTools ?? [])];
   const model = normalizeModelForRuntime(runtime.id, request.provider, request.model);
+
+  if (request.permissionMode !== "unrestricted_explicit") {
+    rejectPermissionOverrides(runtime.id, launchArgs);
+  }
 
   let nativePermissionsInherited = false;
   let yoloOverridden = false;

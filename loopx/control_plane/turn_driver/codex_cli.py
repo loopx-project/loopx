@@ -904,6 +904,7 @@ def _run_codex_via_oar(
                 prompt_payload,
                 on_event=_on_oar_event if child_observer is not None else None,
                 timeout=(timeout_seconds + 15.0) if timeout_seconds is not None else 600.0,
+                launch_guard=launch_guard,
             )
             if child_observer is not None and observed_child_count == 0:
                 raw_children = prompt_result.get("native_child_items")
@@ -941,6 +942,15 @@ def _run_codex_via_oar(
         check_running()
 
     outcome = _mapping(prompt_result.get("outcome"))
+    if prompt_result.get("kind") == "interrupted" and prompt_result.get("interrupted_by") == "timeout":
+        if observed_session:
+            store_session(observed_session[0])
+        raise BuiltInHostError(
+            "codex_cli_timeout", failure_kind="executor_timeout",
+            recovery_kind="resume_session" if observed_session else None,
+        )
+    if prompt_result.get("kind") in {"rejected", "handled", "interrupted"} or outcome.get("kind") not in {"completed", "failed"}:
+        raise BuiltInHostError("codex_cli_turn_not_completed", failure_kind="contract_rejected")
     loopx_failure = _mapping(prompt_result.get("loopx_failure"))
     if outcome.get("kind") == "failed":
         failure_kind = str(loopx_failure.get("failure_kind") or "unknown")

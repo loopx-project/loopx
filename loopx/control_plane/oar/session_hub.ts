@@ -704,6 +704,34 @@ function extractAcpHandshakeMetadata(records: readonly RawEvent[]): {
   return { configOptions, models, agentCapabilities };
 }
 
+function assertCodexResumePermissions(params: OpenOarSessionParams, session: Session): void {
+  if (params.resume === undefined
+    || params.permissionMode === "inherit"
+    || params.permissionMode === "unrestricted_explicit") return;
+  // OAR preserves native rollout permissions on resume/fork ahead of CLI -c
+  // overrides. Admit only a native readback within the requested boundary.
+  const frames = session.records();
+  let sandbox: Record<string, unknown> | null = null;
+  for (const record of frames) {
+    const body = (record as unknown as { body?: unknown }).body;
+    if (!isPlainRecord(body) || !["thread/resume", "thread/fork"].includes(String(body.type))) continue;
+    if (isPlainRecord(body.native) && isPlainRecord(body.native.sandbox)) sandbox = body.native.sandbox;
+  }
+  if (sandbox?.type === "readOnly") return;
+  if (params.permissionMode !== "read_only" && !params.writeDirectory && sandbox?.type === "workspaceWrite") {
+    const allowed = [params.cwd, ...(params.additionalDirectories ?? [])].map((dir) => path.resolve(params.cwd, dir));
+    const roots = sandbox.writableRoots;
+    if (Array.isArray(roots) && roots.every((root) => typeof root === "string" && allowed.some((dir) => {
+      const relative = path.relative(dir, path.resolve(params.cwd, root));
+      return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+    }))) return;
+  }
+  throw new EffectRuntimeRequestError(
+    "Codex resume did not confirm the requested permissions; start a new session with the intended permissionMode",
+    "oar_unsupported_session_option",
+  );
+}
+
 function serializePromptRun(run: PromptRun, session: Session): Record<string, unknown> {
   const usage = session.usage();
   const status = session.status();
@@ -1166,6 +1194,7 @@ export class OarSessionHub {
 
       const session = await runtime.session(effectiveInstallation, built.sessionOptions);
       openedSession = session;
+      if (runtime.id === "codex") assertCodexResumePermissions(params, session);
       if (dshBudgetOverlay !== null) {
         const applied =
           existsSync(dshBudgetOverlay.appliedPath) &&
