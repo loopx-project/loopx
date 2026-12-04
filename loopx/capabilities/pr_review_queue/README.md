@@ -311,6 +311,12 @@ Open PRs with an observed merge conflict (GitHub `CONFLICTING` or `DIRTY`) stay 
 
 GitHub 明确报告冲突的开放 PR 保留在队列中。常规完整评审等冲突解除后继续，也可用 `--fresh-audit-exact-head` 明确要求审查该提交。合并检查仍会报告冲突。
 
+An actionable review plan can suggest a starting reasoning effort. Small, complete
+prose-only diffs under `docs/` can suggest `medium`. A high regression-risk estimate
+can suggest `xhigh`. An absent suggestion leaves the host's choice in effect.
+Inspect the exact diff for changes to policy, behavior and callers before applying
+the advice. All required review evidence and independent acceptance still apply.
+
 The live source scan keeps the list query lightweight and enriches each PR's
 nested commits, reviews, and checks with a bounded pool of concurrent
 `gh pr view` reads (at most eight at a time). Results are reassembled in list

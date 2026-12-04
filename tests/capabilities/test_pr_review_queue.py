@@ -60,6 +60,37 @@ def test_conflict_waits_for_resolution_unless_exact_head_requested(signal):
     assert _action_kind(_concluded_item() | signal) == "qualify_pull_request_merge_readiness"
 
 
+@pytest.mark.parametrize(("paths", "overrides", "effort"), [
+    (["docs/guide.md"], {}, "medium"),
+    (["docs/guide.md"], {"changedFiles": 2}, None),
+    (["docs/guide.md"], {"additions": None}, None),
+    (["docs/guide.md"], {"additions": 900}, "xhigh"),
+    (["docs/guide.md", "src/api.ts"], {}, None),
+    (["docs/helper.py"], {}, None),
+    (["docs/SKILL.md"], {}, None),
+    (["CONTRIBUTING.md"], {}, None),
+])
+def test_review_effort_advice_preserves_exact_head_review(paths, overrides, effort):
+    from loopx.pr_review import build_pr_review_packet, render_pr_review_markdown
+
+    row = {
+        "number": 1, "state": "OPEN", "headRefOid": "a" * 40,
+        "changedFiles": len(paths), "files": [{"path": path} for path in paths],
+        "additions": 5, "deletions": 1, **overrides,
+    }
+    packet = build_pr_review_packet(pull_requests=[row], limit=1, source="fixture",
+                                    repository="example/sample", wait_for_ci=False)
+    item = packet["pull_requests"][0]
+    plan = item["review_plan"]
+    assert plan["suggested_reasoning_effort"] == effort
+    assert plan["target"]["head_oid"] == row["headRefOid"]
+    assert item["review_action_kind"] == "review_pull_request_exact_head"
+    assert "validation_matrix" in plan["required_evidence_ids"]
+    assert item["evidence_commands"] and item["review_template"]
+    markdown = render_pr_review_markdown(packet)
+    assert ("suggested starting reasoning effort" in markdown) == bool(effort)
+
+
 @pytest.mark.parametrize("state,draft,reason", [
     ("OPEN", True, "Draft"),
     ("CLOSED", False, "closed"),

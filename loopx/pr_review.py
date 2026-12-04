@@ -638,8 +638,26 @@ def _main_regression_analysis(pr: dict[str, Any], files: list[dict[str, Any]], *
     else:
         level = "low"
 
+    # A docs directory may contain executable code. A partial inventory or
+    # missing diff totals cannot establish a small prose-only review surface.
+    paths = {row["path"] for row in files}
+    small_prose_change = (
+        level == "low"
+        and area_names == {"public_docs"}
+        and len(paths) == len(files) == pr.get("changedFiles")
+        and all(path.startswith("docs/") and path.endswith((".md", ".rst")) for path in paths)
+        and all(type(pr.get(field)) is int and pr[field] >= 0 for field in ("additions", "deletions"))
+        and churn > 0
+    )
+    effort = None
+    if small_prose_change:
+        effort = "medium"
+    elif level == "high":
+        effort = "xhigh"
+
     return {
         "schema_version": "main_regression_analysis_v0",
+        "suggested_reasoning_effort": effort,
         "risk_level": level,
         "risk_summary": (
             f"{RISK_LEVEL_LABELS.get(level, level)} main regression risk across {_area_phrase(areas)}; "
@@ -1514,6 +1532,9 @@ def render_pr_review_markdown(payload: dict[str, Any]) -> str:
                 f"symbol_map_required=`{applicability.get('symbol_map_required')}`; "
                 f"negative_walkthrough_required=`{applicability.get('negative_walkthrough_required')}`"
             )
+        effort = review_plan.get("suggested_reasoning_effort")
+        if effort:
+            lines.append(f"- suggested starting reasoning effort: `{effort}` (verify against the diff)")
         risk_hint = _as_dict(pr.get("metadata_risk_hint"))
         if risk_hint:
             lines.append(

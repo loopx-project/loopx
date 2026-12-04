@@ -1517,6 +1517,7 @@ def build_review_plan(item: Mapping[str, Any]) -> dict[str, Any]:
     target_key = f"{number}@{head_oid}" if number and head_oid else None
     return {
         "schema_version": "pull_request_review_plan_v1",
+        "suggested_reasoning_effort": _as_mapping(item.get("main_regression_analysis")).get("suggested_reasoning_effort"),
         "contract_ref": "agent_response_contract.review_execution_contract",
         "target": {
             "number": number,
@@ -1644,6 +1645,7 @@ def build_agent_response_contract(*, wait_for_ci: bool = True) -> dict[str, Any]
             "Receive incoming review requests through decision_procedure.establish_goal before selecting the capability-ranked actionable review_sequence; request-scoped exact-head selection may override ordering only, while Todo or monitor prose must not replace the stable policy.",
             "Before evidence commands, obey pull_requests[].review_action_kind. A null action stays in pull_requests inventory but is excluded from review_sequence, carries no execution artifacts, and remains readback-only; generic re-review wording selects the PR but does not force duplicate evidence for an already concluded or merged no-action row.",
             "Execute each non-null pull_requests[].review_plan against the shared review_execution_contract before drafting prose.",
+            "Use suggested_reasoning_effort only as starting guidance. Inspect the exact diff for behavioral or policy changes. A reviewer may use medium effort for a verified type-only cleanup or forwarding shim after checking its callers and compatibility. Preserve required evidence, independent review, and the actual runtime-reported effort.",
             "Do not infer verified evidence from title, labels, changed-file counts, metadata_risk_hint, or green CI alone.",
             ("Observe available CI alongside repository-native validation. APPROVE does not require every CI job to finish or succeed when independent current evidence covers the changed invariants; pending CI is a separate merge-readiness hold. Keep missing decisive coverage and material current failures blocking, and apply validation_matrix's evidence_scope to history." if wait_for_ci else "Do not fetch, poll, or wait for CI for review or merge readiness. repository_required_checks means repository-native local validation; attribute base-equivalent failures and keep missing affected-invariant evidence blocking."),
             "Recheck the exact remote head before verdict and publication.",
