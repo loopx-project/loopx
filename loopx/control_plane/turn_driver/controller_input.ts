@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { EffectRuntimeConflictError, EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { atomicWriteJson, withFileMutationLock } from "../effect_runtime_io.ts";
 import { jsonObject, parseJsonSource, parsedSourceNumberTokens, requireNonEmptyString } from "../runtime_decode.ts";
@@ -77,10 +79,14 @@ export async function queueControllerInput(params: JsonObject): Promise<JsonObje
   const turnKey = requireNonEmptyString(params.turn_key, "turn_key");
   const controller = requireNonEmptyString(params.controller_session_id, "controller_session_id");
   const operationId = requireNonEmptyString(params.operation_id, "operation_id");
+  const registrySource = jsonObject(params.registry_source);
+  const registryPath = requireNonEmptyString(registrySource?.path, "registry_source.path");
+  const registryDigest = requireNonEmptyString(registrySource?.sha256, "registry_source.sha256");
   const digest = /^sha256:([a-f0-9]{64})$/u.exec(turnKey)?.[1];
   const sequence = params.worker_sequence;
   const message = params.text;
   if (!digest || !isAbsolute(runtimeRoot) || runtimeRoot.includes("\0")
+    || !isAbsolute(registryPath) || registryPath.includes("\0") || !BARE_SHA256_PATTERN.test(registryDigest)
     || [".", ".."].includes(goalId) || /[/\\\0]/u.test(goalId)
     || !/^[A-Za-z0-9_-]{1,128}$/u.test(operationId) || typeof sequence !== "number"
     || !Number.isSafeInteger(sequence) || sequence < 1
@@ -89,7 +95,7 @@ export async function queueControllerInput(params: JsonObject): Promise<JsonObje
   }
   const path = join(runtimeRoot, "goals", goalId, "turns", `${digest}.json`);
   const inputPath = inboxPath(path);
-  return await withFileMutationLock(path, async () => {
+  const commit = () => withFileMutationLock(path, async () => {
     const parsed = parseJsonSource(await readFile(path, "utf8"));
     const journal = jsonObject(parsed.value);
     if (!journal) throw new EffectRuntimeRequestError("Original Turn journal is invalid");
@@ -135,6 +141,15 @@ export async function queueControllerInput(params: JsonObject): Promise<JsonObje
     inbox.entries.push({...input, received_at: new Date().toISOString()});
     await writeInbox(inputPath, inbox);
     return { ...receipt, replayed: false };
+  });
+  // Stop takes this same source lock. Keep it through inbox publication even if
+  // the submitting CLI disconnects while waiting for the effect to finish.
+  return await withFileMutationLock(registryPath, async () => {
+    if (createHash("sha256").update(await readFile(registryPath)).digest("hex") !== registryDigest) {
+      throw new EffectRuntimeConflictError("The original Goal changed before Controller input could be queued",
+        "controller_input_unavailable");
+    }
+    return await commit();
   });
 }
 

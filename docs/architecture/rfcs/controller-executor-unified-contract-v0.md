@@ -1140,8 +1140,11 @@ Core can still return an accepted input's receipt for the same operation ID
 and content. The conversation's
 Stop Goal uses the existing owner lifecycle action and binds its confirmation
 to the Goal source observed by the original Turn. It stops advancement for
-that Goal and requests interruption of active work. The conversation shows
-the accepted request, executor exit and any unconfirmed reply separately.
+that Goal and requests interruption of active work. Before queuing input,
+Core checks the original source under the same writer guard as Stop. When
+Stop commits first, no new input is queued and prior receipts remain readable.
+The conversation shows the accepted request, executor exit and any
+unconfirmed reply separately.
 Local File and SQLite trials with matching Core and Workspace wheels
 exercised the browser action while both native model responses were held.
 Cancelling the review made no transition. Confirming interrupted both

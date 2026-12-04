@@ -282,7 +282,11 @@ test("original Controller inbox preserves legacy, ordering, capacity and exactly
     const returned = {...controller, returned: true};
     await commitTurnJournal({path, journal: retained({controller: returned}, {controller: "original"})});
     await commitTurnJournal({path, journal: retained({controller: returned, worker}, {controller: "original", worker: "worker"})});
+    const registry = join(root, "registry.json");
+    const registryBytes = JSON.stringify({goals: [{id: "fixture-goal"}]});
+    await writeFile(registry, registryBytes);
     const submit = {runtime_root: root, turn_key: turnKey, goal_id: "fixture-goal", agent_id: "fixture-agent",
+      registry_source: {path: registry, sha256: createHash("sha256").update(registryBytes).digest("hex")},
       controller_session_id: "original", worker_sequence: 1, operation_id: "input-id", text: "Use revision three"};
     await assert.rejects(queueControllerInput({...submit, worker_sequence: 2}), /Worker call changed/);
     const receipts = await Promise.all([queueControllerInput(submit), queueControllerInput(submit)]);

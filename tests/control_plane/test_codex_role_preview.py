@@ -1,6 +1,8 @@
 """First-party Controller/Worker preview through the governed Turn CLI."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from io import BytesIO, TextIOWrapper
 import json
 import runpy
 import subprocess
@@ -10,11 +12,14 @@ from pathlib import Path
 
 import pytest
 
+from loopx.cli_commands import turn_controller_input
 from loopx.cli_commands.turn_rendering import (
     render_loopx_turn_execution_markdown, render_loopx_turn_journal_inspection_markdown,
 )
+from loopx.control_plane.goals.activation_service import set_goal_activation_state
 from loopx.control_plane.turn_driver import executor
 from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+from loopx.file_lock import exclusive_file_lock
 from tests.control_plane.host_process_fixture import write_python_host_fixture
 
 
@@ -329,10 +334,14 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
     (probe / "armed").touch()
     invoker = [sys.executable, "-m", "loopx.entrypoint"]
 
-    def controller_command(action, turn_key, *options, text=None):
-        return subprocess.run([*invoker, *prefix, "turn", action, "--goal-id", goal,
+    def controller_arguments(action, turn_key, *options):
+        return [*prefix, "turn", action, "--goal-id", goal,
             "--agent-id", agent, "--turn-key", turn_key, "--match-codex-controller-session",
-            "controller-session", *options], input=text, text=True, capture_output=True, timeout=18)
+            "controller-session", *options]
+
+    def controller_command(action, turn_key, *options, text=None):
+        return subprocess.run([*invoker, *controller_arguments(action, turn_key, *options)],
+            input=text, text=True, capture_output=True, timeout=18)
 
     def submit_followup(turn_key, operation):
         return controller_command("submit-controller-input", turn_key, "--worker-sequence", "1",
@@ -395,6 +404,39 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
         assert json.loads(refused.stdout)["error_code"] == "controller_input_worker_changed", refused.stdout
         assert inbox.read_bytes() == retained_input
         assert current.read_bytes() == pending_journal
+        assert activity.read_bytes() == before and smoke["_quota_spend_count"](runtime) == 2
+
+        # Put Stop between the active attachment read and the inbox write.
+        artifact_mutation = turn_controller_input.turn_runtime_artifact_mutation
+
+        @contextmanager
+        def stop_before_mutation(path):
+            stopped = set_goal_activation_state(registry_path=registry, goal_id=goal,
+                state="stopped", actor_kind="owner", runtime_root_override=str(runtime), execute=True)
+            assert stopped["ok"] and stopped["written"], stopped
+            with artifact_mutation(path):
+                yield
+
+        with exclusive_file_lock(current), monkeypatch.context() as racing:
+            active = controller_command("inspect-journal", turn_key)
+            assert active.returncode == 0, active.stdout
+            projected = json.loads(active.stdout)
+            assert projected["controller_goal_activation"]["state"] == "active"
+            assert not projected.get("controller_execution_lost")
+            racing.setattr(turn_controller_input, "turn_runtime_artifact_mutation", stop_before_mutation)
+            with TextIOWrapper(BytesIO(b"Continue after the stale read"), encoding="utf-8") as stdin:
+                racing.setattr(sys, "stdin", stdin)
+                code, refused_after_stop = smoke["_run_cli"](controller_arguments(
+                    "submit-controller-input", turn_key, "--worker-sequence", "1",
+                    "--operation-id", "new-after-committed-stop", "--execute"))
+        assert code == 1 and not refused_after_stop["ok"], refused_after_stop
+        assert refused_after_stop["error_code"] == "controller_input_unavailable"
+        after_stop = controller_command("inspect-journal", turn_key)
+        assert after_stop.returncode == 0, after_stop.stdout
+        stopped_projection = json.loads(after_stop.stdout)
+        assert stopped_projection["controller_goal_activation"]["state"] == "stopped"
+        assert [row["operation_id"] for row in stopped_projection["controller_inputs"]] == ["original-user-followup"]
+        assert inbox.read_bytes() == retained_input and current.read_bytes() == pending_journal
         assert activity.read_bytes() == before and smoke["_quota_spend_count"](runtime) == 2
     finally:
         current.write_bytes(settled_journal)
