@@ -883,6 +883,15 @@ def _reconcile_same_batch_event(
     for key in ("parent_id", "root_id", "thread_id", "sender_type", "sender_id", "create_time"):
         if not merged.get(key) and candidate.get(key):
             merged[key] = candidate[key]
+    if existing.get("create_time") and candidate.get("create_time"):
+        parsed_merged = _parse_create_time(merged.get("create_time"))
+        parsed_candidate = _parse_create_time(candidate["create_time"])
+        if (
+            parsed_merged is not None
+            and parsed_candidate is not None
+            and _TIME_PRECISION_RANK[parsed_candidate[1]] > _TIME_PRECISION_RANK[parsed_merged[1]]
+        ):
+            merged["create_time"] = candidate["create_time"]
     return merged
 
 
@@ -925,6 +934,12 @@ def ingest_lark_event_inbox(
             invalid_count += 1
             continue
         message_id = event["message_id"]
+        if not recover_history_parent:
+            if message_id in existing_message_ids or message_id in accepted:
+                duplicate_count += 1
+                continue
+            accepted[message_id] = event
+            continue
         if message_id in conflicting_message_ids:
             invalid_count += 1
             continue
@@ -939,12 +954,12 @@ def ingest_lark_event_inbox(
             seen_in_batch[message_id] = merged
             if message_id in accepted:
                 accepted[message_id] = merged
-            if recover_history_parent and merged.get("parent_id"):
+            if merged.get("parent_id"):
                 parent_candidates[message_id] = merged
             duplicate_count += 1
             continue
         seen_in_batch[message_id] = event
-        if recover_history_parent and event.get("parent_id"):
+        if event.get("parent_id"):
             parent_candidates[message_id] = event
         if message_id in existing_message_ids:
             duplicate_count += 1

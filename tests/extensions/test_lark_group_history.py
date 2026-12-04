@@ -1296,3 +1296,109 @@ def test_history_same_page_compatible_duplicate_observations_deduplicate(
     stored = json.loads((project / ".loopx/inbox/requirements-a/om_compat_child.json").read_text(encoding="utf-8"))
     assert stored["parent_id"] == "om_parent_b"
     assert receipt["inbox_state_mutated"] is True
+
+
+@pytest.mark.parametrize(
+    "times",
+    [
+        ("2026-08-20T01:00Z", "2026-08-20T01:00:10Z", "2026-08-20T01:00:20Z"),
+        ("2026-08-20T01:00:10Z", "2026-08-20T01:00Z", "2026-08-20T01:00:20Z"),
+        ("2026-08-20T01:00:20Z", "2026-08-20T01:00:10Z", "2026-08-20T01:00Z"),
+    ],
+)
+def test_history_same_page_time_conflict_rejected_regardless_of_order(
+    tmp_path: Path, times: tuple[str, str, str]
+) -> None:
+    project, config = _project(tmp_path)
+    rows = [
+        {
+            **_message("om_perm_time", "Permutation time check"),
+            "chat_id": "oc_fixture_a",
+            "create_time": ts,
+            "reply_to": "om_parent_b",
+        }
+        for ts in times
+    ]
+    receipt = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": rows, "has_more": False}]),
+        execute=True,
+    )
+    assert receipt["ok"] is False
+    assert receipt["status"] == "group_history_inbox_readback_failed"
+    assert receipt["inbox_state_mutated"] is False
+    assert receipt["cursor_state_mutated"] is False
+    assert not (project / ".loopx/inbox/requirements-a/om_perm_time.json").exists()
+
+
+def test_history_same_page_minute_plus_matching_seconds_advances(tmp_path: Path) -> None:
+    project, config = _project(tmp_path)
+    rows = [
+        {
+            **_message("om_prec_match", "Minute plus matching seconds"),
+            "chat_id": "oc_fixture_a",
+            "create_time": ts,
+            "reply_to": "om_parent_b",
+        }
+        for ts in ("2026-08-20T01:00Z", "2026-08-20T01:00:10Z", "2026-08-20T01:00:10Z")
+    ]
+    receipt = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": rows, "has_more": False}]),
+        execute=True,
+    )
+    assert receipt["ok"] is True
+    assert receipt["status"] == "history_complete"
+    assert receipt["accepted_count"] == 1
+    assert receipt["duplicate_count"] == 2
+    assert receipt["cursor_state_mutated"] is True
+    stored = json.loads((project / ".loopx/inbox/requirements-a/om_prec_match.json").read_text(encoding="utf-8"))
+    assert stored["create_time"] == "2026-08-20T01:00:10Z"
+    assert stored["parent_id"] == "om_parent_b"
+
+
+def test_ordinary_ingest_preserves_first_wins_dedup_single_and_split_batches(tmp_path: Path) -> None:
+    single_root = tmp_path / "single"
+    split_root = tmp_path / "split"
+    single_root.mkdir()
+    split_root.mkdir()
+    single_proj, single_cfg = _project(single_root)
+    split_proj, split_cfg = _project(split_root)
+    first = {
+        "schema_version": "lark_event_inbox_event_v0",
+        "message_id": "om_first_wins",
+        "chat_id": "oc_fixture_a",
+        "create_time": "2026-08-20T01:00:00Z",
+        "content": "First body",
+    }
+    second = {
+        "schema_version": "lark_event_inbox_event_v0",
+        "message_id": "om_first_wins",
+        "chat_id": "oc_fixture_a",
+        "create_time": "2026-08-20T01:00:00Z",
+        "content": "Second conflicting body",
+    }
+
+    single_res = ingest_routed_lark_event_inbox(
+        project=single_proj, config_path=single_cfg, events=[first, second], execute=True,
+    )
+    assert single_res["accepted_count"] == 1
+    assert single_res["duplicate_count"] == 1
+
+    split_res1 = ingest_routed_lark_event_inbox(
+        project=split_proj, config_path=split_cfg, events=[first], execute=True,
+    )
+    split_res2 = ingest_routed_lark_event_inbox(
+        project=split_proj, config_path=split_cfg, events=[second], execute=True,
+    )
+    assert split_res1["accepted_count"] == 1
+    assert split_res2["accepted_count"] == 0
+    assert split_res2["duplicate_count"] == 1
+
+    single_stored = json.loads((single_proj / ".loopx/inbox/requirements-a/om_first_wins.json").read_text())
+    split_stored = json.loads((split_proj / ".loopx/inbox/requirements-a/om_first_wins.json").read_text())
+    assert single_stored["content"] == "First body"
+    assert split_stored["content"] == "First body"
+    assert single_stored["message_id"] == split_stored["message_id"]
