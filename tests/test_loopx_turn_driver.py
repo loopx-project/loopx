@@ -2039,7 +2039,7 @@ def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider
         def open_session(self, params):
             return {"session_key": "fixture-session", "native_session_id": "fixture-native"}
 
-        def prompt(self, payload, *, timeout):
+        def prompt_stream(self, payload, *, timeout):
             assert payload["sessionKey"] == "fixture-session"
             submissions.append(payload["input"])
             if interrupted:
