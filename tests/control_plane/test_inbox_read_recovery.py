@@ -253,7 +253,7 @@ def test_inbox_pending_and_record_result_share_request_scope(tmp_path, monkeypat
     monkeypatch.setattr(inbox, "_request_lock", lambda *_a, **_kw: nullcontext())
     monkeypatch.setattr(inbox, "_entry", lambda *_a, **_kw: row)
     monkeypatch.setattr(inbox, "_receipt", lambda *_a, **_kw: ({"decision": "adopt"}, None))
-    monkeypatch.setattr(inbox, "result_paths", lambda _folder: [])
+    monkeypatch.setattr(inbox, "result_paths", lambda _folder, *, include_peer: [])
     monkeypatch.setattr(effect_runtime, "effect_runtime_result", fake_effect)
 
     out = inbox.record_result(tmp_path, row, "conclusion", "done", scope=SimpleNamespace())
