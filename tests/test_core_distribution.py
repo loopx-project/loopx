@@ -244,6 +244,14 @@ def _command(python, arguments):
         # CLI and replay rather than inferring their closure from helper tests.
         source += ("assert 'loopx.capabilities.reward_memory.runtime_hooks' not in sys.modules;"
                    "assert 'loopx.capabilities.reward_memory.read_authority' not in sys.modules;")
+        # The same fixture has no report subscription. The original Turn and replay
+        # must both finish without loading report scheduling or delivery.
+        report_modules = tuple(
+            f"loopx.capabilities.periodic_report.{module}"
+            for module in ("cadence_runtime", "pending_intent", "post_writeback_hook")
+        )
+        source += f"loaded_report_modules = set({report_modules!r}).intersection(sys.modules);"
+        source += "assert not loaded_report_modules, sorted(loaded_report_modules);"
     return [python, "-I", "-c", source + "raise SystemExit(code)", json.dumps(arguments)]
 
 

@@ -317,7 +317,7 @@ def _handle_turn_command_scoped(
             # Only an executing wake may sync inboxes or reserve a calendar window.
             turn_start_hook_dispatch = {}
             if args.turn_command == "run-once" and args.execute:
-                from ..capabilities.periodic_report.cadence_runtime import extend_cadence_turn_start_dispatch
+                from ..capabilities.periodic_report.runtime_hooks import extend_cadence_turn_start_dispatch
                 from ..control_plane.turn_driver.replan_successor_publication import (
                     reconcile_settled_replan_successors,
                 )
