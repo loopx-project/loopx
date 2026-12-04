@@ -20,6 +20,7 @@ from loopx.capabilities.native_chat import (
     steward_monitor,
     steward_monitor_config,
     steward_monitor_pump,
+    steward_monitor_scope,
     steward_monitor_signals,
     steward_monitor_turns,
     steward_turn,
@@ -53,9 +54,11 @@ from loopx.capabilities.native_chat.steward_monitor import (
     steward_background_channel_id,
     steward_background_session_id,
     steward_monitor_delivery_dir,
+    steward_monitor_scope_lock,
     steward_monitor_scope_path,
     steward_monitor_snapshot_path,
     write_steward_monitor_scope,
+    write_steward_monitor_scope_if,
 )
 from loopx.capabilities.native_chat.steward_managed_mode import StewardManagedMode
 from loopx.capabilities.native_chat.steward_monitor_turns import (
@@ -139,6 +142,12 @@ class _StubController:
             bindings or _StubBindings(tmp_path / "bindings.json")
         )
 
+    def write_goal_registry(self, goal_id: str) -> None:
+        self.registry_path.write_text(
+            json.dumps({"goals": [{"id": goal_id, "repo": str(self.registry_path.parent)}]}),
+            encoding="utf-8",
+        )
+
 
 def _as_controller(controller: _StubController) -> StewardControllerProtocol:
     return cast(StewardControllerProtocol, controller)
@@ -206,6 +215,7 @@ def test_steward_monitor_module_budgets_and_import_dag() -> None:
     root = Path(steward_monitor.__file__).resolve().parents[3]
     module_paths = [
         root / "loopx/capabilities/native_chat/steward_monitor.py",
+        root / "loopx/capabilities/native_chat/steward_monitor_scope.py",
         root / "loopx/capabilities/native_chat/steward_monitor_turns.py",
         root / "loopx/capabilities/native_chat/steward_monitor_pump.py",
         root / "loopx/capabilities/native_chat/steward_monitor_signals.py",
@@ -226,6 +236,7 @@ def test_steward_monitor_module_budgets_and_import_dag() -> None:
             if isinstance(n, ast.ImportFrom) and n.module and n.module.startswith("steward_monitor")
         }
 
+    assert not internal_edges["steward_monitor_scope"]
     assert not (
         internal_edges["steward_monitor_turns"]
         & {"steward_monitor", "steward_monitor_pump", "steward_monitor_signals", "steward_monitor_config"}
@@ -258,10 +269,14 @@ def test_steward_monitor_module_budgets_and_import_dag() -> None:
         (resolve_advancement_turn_id, steward_monitor_turns.resolve_advancement_turn_id),
         (is_exhausted_zero_write_followup_todo, steward_monitor_turns.is_exhausted_zero_write_followup_todo),
         (steward_monitor_delivery_dir, steward_monitor_turns.steward_monitor_delivery_dir),
+        (steward_monitor_scope_lock, steward_monitor_turns.steward_monitor_scope_lock),
+        (steward_monitor_scope_lock, steward_monitor_scope.steward_monitor_scope_lock),
         (steward_monitor_scope_path, steward_monitor_turns.steward_monitor_scope_path),
         (steward_monitor_snapshot_path, steward_monitor_turns.steward_monitor_snapshot_path),
         (normalize_steward_monitor_scope, steward_monitor_turns.normalize_steward_monitor_scope),
         (write_steward_monitor_scope, steward_monitor_turns.write_steward_monitor_scope),
+        (write_steward_monitor_scope_if, steward_monitor_turns.write_steward_monitor_scope_if),
+        (write_steward_monitor_scope_if, steward_monitor_scope.write_steward_monitor_scope_if),
         (read_steward_monitor_scope, steward_monitor_turns.read_steward_monitor_scope),
         (_github_repo_slug, steward_monitor_signals._github_repo_slug),
         (_signal_scope_uses_stalled_age, steward_monitor_signals._signal_scope_uses_stalled_age),
@@ -311,6 +326,26 @@ def test_background_session_and_immutable_scope_parity(tmp_path: Path) -> None:
                              "include_portfolio": True, "include_inbox": True}
     assert read_steward_monitor_scope(tmp_path / "runtime", "goal-1", "gh-watch") == default_scope
     assert read_steward_monitor_scope(tmp_path / "runtime", "goal-1", "missing") is None
+    wrote_absent, cas_existing = write_steward_monitor_scope_if(
+        tmp_path / "runtime",
+        "goal-1",
+        "gh-watch",
+        MappingProxyType({"schema_version": "steward_signal_monitor_scope_v0", "include_inbox": False}),
+        predicate=lambda current: current is None,
+    )
+    assert wrote_absent is False
+    assert cas_existing == default_scope
+    assert read_steward_monitor_scope(tmp_path / "runtime", "goal-1", "gh-watch") == default_scope
+    wrote_fresh, cas_fresh = write_steward_monitor_scope_if(
+        tmp_path / "runtime",
+        "goal-1",
+        "cas-fresh",
+        MappingProxyType({"schema_version": "steward_signal_monitor_scope_v0", "include_inbox": False}),
+        predicate=lambda current: current is None,
+    )
+    assert wrote_fresh is True
+    assert cas_fresh is not None and cas_fresh["include_inbox"] is False
+    assert read_steward_monitor_scope(tmp_path / "runtime", "goal-1", "cas-fresh") == cas_fresh
 
     stalled_scope = write_steward_monitor_scope(
         tmp_path / "runtime", "goal-1", "pr-watch",
@@ -540,6 +575,7 @@ def test_due_monitor_pump_tries_earliest_utc_deadline_and_preserves_original_tex
         adapter_kind="codex", upstream_thread_id="fixture-thread",
     )
     actor = {"goal_id": "steward-agent-b-order", "agent_id": "steward", "session_id": session["session_id"]}
+    controller.write_goal_registry(str(actor["goal_id"]))
     controller.project_contexts.conversation_bindings.bindings_rows = [{
         "binding_id": "b-order", "enabled": True, "managed_actor": actor,
     }]
@@ -584,6 +620,7 @@ def test_due_monitors_and_pump_single_todo_read_efficiency(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     controller = _StubController(tmp_path)
+    controller.write_goal_registry("steward-agent-b-eff")
     ctrl_proto = _as_controller(controller)
     fg = controller.store.create_session(
         session_id="sess-fg", goal_id="loopx-manager", agent_id="steward",
@@ -857,6 +894,7 @@ def test_steward_monitor_failure_modes_and_negative_paths(
             turn={"session_id": "s1", "turn_id": "t1"}, context={}, todo=None,
         )
 
+    controller.write_goal_registry("g1")
     ambiguous = [{"todo_id": "1", "target_key": TARGET}, {"todo_id": "2", "target_key": TARGET}]
     monkeypatch.setattr(steward_monitor, "list_goal_todos", lambda **_kwargs: {"todos": ambiguous})
     with pytest.raises(ValueError, match="ambiguous"):
@@ -1098,7 +1136,7 @@ def test_steward_pump_failure_backoff_dedup_and_clear(
 
     monkeypatch.setattr(
         steward_monitor_pump,
-        "_report_config_for_goal",
+        "native_goal_periodic_report_config",
         lambda _ctrl, _gid: {"enabled": True, "profile_preset": "portfolio-progress"},
     )
 
@@ -1291,7 +1329,7 @@ def test_steward_pump_monitor_outer_and_managed_session_backoff(
 
     monkeypatch.setattr(
         steward_monitor_pump,
-        "_report_config_for_goal",
+        "native_goal_periodic_report_config",
         lambda _ctrl, gid: (
             {"enabled": True, "profile_preset": "weekly-progress", "route_ref": f"managed-session:{s_managed['session_id']}"}
             if gid == "goal-managed-1" else {}
@@ -1380,7 +1418,7 @@ def test_managed_session_watch_failure_does_not_starve_report_and_witness_recove
 
     monkeypatch.setattr(
         steward_monitor_pump,
-        "_report_config_for_goal",
+        "native_goal_periodic_report_config",
         lambda _ctrl, _gid: {
             "enabled": True,
             "profile_preset": "weekly-progress",

@@ -22,7 +22,7 @@ from tests.control_plane.test_turn_host_decision_capture import (
 
 
 def _plan(contract, *, scope="todo", turn="complete-request-cutover"):
-    return build_loopx_turn_plan(build_turn_envelope(contract), work_contract=contract,
+    return build_loopx_turn_plan(contract,
         host="codex-cli" if scope == "agent" else "generic-cli",
         execution_mode="isolated-headless", session_scope=scope,
         turn_instance_id=turn)
@@ -37,7 +37,9 @@ def test_complete_source_can_plan_without_producing_a_legacy_adapter(complete_ho
     assert plan["ok"] is True
     assert plan["schema_version"] == "loopx_turn_plan_v1"
     assert plan["work_contract"] == contract and "turn_envelope" not in plan
-    historical = _plan(contract, turn="source-only-plan")
+    historical = build_loopx_turn_plan(legacy["turn_envelope"], host="generic-cli",
+        execution_mode="isolated-headless", session_scope="todo",
+        turn_instance_id="source-only-plan")
     assert plan["route"] == historical["route"]
     assert plan["transaction"] == historical["transaction"]
     assert plan["session"] == historical["session"]
@@ -305,8 +307,10 @@ def test_original_source_capture_keeps_its_read_reference_without_a_fabricated_j
     write_decision_capture(path, contract)
     original = path.read_bytes()
     envelope = build_turn_envelope(contract, captured_decision_path=str(path))
-    plan = build_loopx_turn_plan(envelope, work_contract=contract, host="generic-cli",
+    # Exercise the retained v0 reader with the recorded paired shape.
+    plan = build_loopx_turn_plan(envelope, host="generic-cli",
         execution_mode="isolated-headless", session_scope="todo", turn_instance_id="source-reader")
+    plan["work_contract"] = contract
     request = build_loopx_turn_host_request(plan)
     wire = complete_host_input(request)
     capture = wire["detail_ref"]["captured_decision"]

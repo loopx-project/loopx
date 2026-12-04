@@ -47,6 +47,7 @@ from ..control_plane.turn_driver import (
     run_codex_cli_host,
     run_loopx_turn_once,
 )
+from ..control_plane.turn_driver.host_input import resolve_host_input_renderer
 from ..control_plane.turn_driver.quiet_turn_store import build_cli_quiet_turn_option
 from ..control_plane.turn_driver.transaction import LoopXTurnResultKind
 from ..quota import spend_quota_slot
@@ -135,7 +136,8 @@ def execute_turn_run_once(
             validator_builder=build_loopx_turn_command_validator,
         )
         role_preview = bind_codex_role_preview(args, payload, project=project,
-            runtime_root=runtime_root, registry_path=registry_path, has_validator=task_validator is not None)
+            runtime_root=runtime_root, registry_path=registry_path, has_validator=task_validator is not None,
+            goal_admission=goal_admission if args.execute else None)
         selected_todo = execution_context["selected_todo"]
         expected_todo_text_sha256 = execution_context["sha256"]
         initial_lease_proof = execution_context.get("task_lease_proof") or None
@@ -864,10 +866,8 @@ def execute_turn_run_once(
             if isinstance(planned_session_info.get("context_policy"), Mapping)
             else {}
         )
-        planned_binding_scope = str(
-            planned_context_policy.get("binding_scope") or getattr(args, "session_scope", "agent")
-        )
-        planned_turn_key = str(transaction.get("turn_key") or "") or None
+        planned_binding_scope = str(planned_context_policy.get("binding_scope") or "todo")
+        planned_turn_key = str(transaction.get("turn_key") or "")
         on_candidate_session_stored: Callable[[dict[str, Any]], None] | None = None
         if args.execute and strategy_config.get("mode") == "auto":
             def _record_candidate_doc(written_doc: dict[str, Any]) -> None:
@@ -914,7 +914,7 @@ def execute_turn_run_once(
                 preview_admission = (goal_admission or FirstPartyHostGoalAdmission.for_plan(
                     registry_path=registry_path, goal_id=args.goal_id, planned_goal_ref=goal_ref, agent_id=args.agent_id,
                 )).with_launch_decision(current_launch_decision)
-                host_runner = build_codex_role_host_runner(role_preview, preview_admission)
+                host_runner = build_codex_role_host_runner(role_preview, preview_admission, runtime_root=runtime_root)
             else:
                 host_runner = build_codex_cli_host_runner(
                     args, runtime_root=runtime_root, project=project,
@@ -1057,15 +1057,6 @@ def execute_turn_run_once(
             )
 
         execution_started = bool(args.execute)
-        unmeasurable_host_input = (
-            (args.host == "codex-cli" and bool(getattr(args, "codex_operation_tools", False)))
-            # The private page path is assigned after start admission. Until
-            # then the prepared renderer cannot measure the delivered prompt.
-            or (args.host == "dsh" and (
-                bool(getattr(args, "dsh_operation_module", None))
-                or bool(getattr(args, "dsh_context_pages", False))
-            ))
-        )
         result = run_loopx_turn_once(
             payload,
             decision_capture_payload=decision,
@@ -1112,7 +1103,7 @@ def execute_turn_run_once(
             epoch_prefetch=getattr(args, "epoch_prefetch_json", None),
             quiet_turn=quiet_turn_option,
             semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
-            **({"host_input_renderer": None} if unmeasurable_host_input else {}),
+            host_input_renderer=resolve_host_input_renderer(args.host, options=vars(args)),
         )
         if args.execute and strategy_config.get("mode") == "auto":
             restore_session_binding_on_unsettled_epoch_reset(
@@ -1122,6 +1113,7 @@ def execute_turn_run_once(
                 session_scope=planned_binding_scope,
                 strategy_config=strategy_config,
                 turn_result=result,
+                todo_id=settlement_identity.todo_id,
                 candidate_turn_key=planned_turn_key,
             )
         if args.execute:
