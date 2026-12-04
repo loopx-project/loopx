@@ -433,9 +433,9 @@ def run_dsh_turn(
         if request_timeout_seconds is not None:
             prompt_payload["timeoutMs"] = int(max(1.0, request_timeout_seconds) * 1000)
         try:
-            prompt_result = client.prompt(
+            prompt_result = client.prompt_stream(
                 prompt_payload,
-                timeout=(request_timeout_seconds + 15.0) if request_timeout_seconds is not None else 600.0,
+                timeout=(request_timeout_seconds + 15.0) if request_timeout_seconds is not None else None,
             )
         except OarHostError as exc:
             if exc.code == "oar_dsh_output_token_limit_unsupported":

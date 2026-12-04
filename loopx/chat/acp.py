@@ -37,6 +37,7 @@ from ..hosts.oar_client import (
     OarHostError,
     OarSessionClient,
     default_oar_client,
+    is_oar_root_event,
     oar_execution_engine_selected,
 )
 
@@ -648,6 +649,8 @@ class ACPStdioAdapter:
 
         def on_event(event: dict[str, object]) -> None:
             nonlocal visible_delta_count
+            if not is_oar_root_event(event, self.session_id):
+                return
             kind = str(event.get("kind") or "")
             if kind == "model":
                 if self._merge_oar_observed_values(self.session_config_options, observed_model=event.get("model")):
@@ -681,7 +684,7 @@ class ACPStdioAdapter:
         read_timeout = (
             self.idle_timeout_sec
             if self.idle_timeout_sec is not None
-            else (self.hard_timeout_sec + 15.0) if self.hard_timeout_sec is not None else 600.0
+            else (self.hard_timeout_sec + 15.0) if self.hard_timeout_sec is not None else None
         )
         try:
             res = self._oar_client.prompt_stream(

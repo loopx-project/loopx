@@ -47,7 +47,7 @@ def test_dsh_chat_adapter_streams_reuses_session_and_supports_native_abort(tmp_p
     )
     adapter = chat_dsh.DshChatAdapter(
         work_dir=tmp_path,
-        session_id="dsh-chat-e2e",
+        session_id=str(opened["native_session_id"]),
         objective="Steward DSH E2E",
         provider="deepseek-official",
         model="deepseek-reasoner",
@@ -313,7 +313,7 @@ def test_bound_dsh_turn_rejects_unusable_open_before_prompt(tmp_path, returned_i
             max_tokens=2048, cordis=None, runtime_bin=None, request_timeout_seconds=5,
             resume_existing=resume, store_created_session=stored.append, oar_client=client,
         )
-    client.prompt.assert_not_called()
+    client.prompt_stream.assert_not_called()
     client.close_session.assert_called_once_with("opened")
     assert stored == []
 
@@ -337,7 +337,7 @@ def test_cancelled_resume_closes_open_handle_before_dispatch(tmp_path):
             resume_existing=True, confirm_resume=confirm_resume, before_prompt=before_prompt, oar_client=client,
         )
     before_prompt.assert_not_called()
-    client.prompt.assert_not_called()
+    client.prompt_stream.assert_not_called()
     client.close_session.assert_called_once_with("handle")
 
 
@@ -355,7 +355,9 @@ def test_resume_without_identity_rejects_before_open(tmp_path):
     client.open_session.assert_not_called()
 
 
-def _write_fake_oar_dsh_binary(target: Path, *, ignore_extra_patches: bool = False) -> Path:
+def _write_fake_oar_dsh_binary(
+    target: Path, *, ignore_extra_patches: bool = False, drift_during_long_turn: bool = False,
+) -> Path:
     from loopx.control_plane.runtime.node_probe import probe_node
 
     node_bin = probe_node().executable
@@ -367,6 +369,7 @@ import path from "node:path";
 import {{ randomUUID }} from "node:crypto";
 
 const IGNORE_EXTRA = {str(ignore_extra_patches).lower()};
+const LONG_TURN_DRIFT = {str(drift_during_long_turn).lower()};
 const argv = process.argv.slice(2);
 if (argv.includes("--help")) {{
   process.stdout.write("Usage: dsh [options]\\nDeepSeek Harness CLI\\n");
@@ -501,7 +504,7 @@ function makeAgent(session, route) {{
           model: currentRoute.model,
           ...(currentRoute.reasoningEffort ? {{ reasoningEffort: currentRoute.reasoningEffort }} : {{}}),
         }}));
-        const effectiveMaxTokens = proposed.maxTokens ?? 256000;
+        const effectiveMaxTokens = LONG_TURN_DRIFT ? proposed.maxTokens + 1 : proposed.maxTokens ?? 256000;
         const header = {{
           config: {{
             provider: proposed.provider,
@@ -512,6 +515,10 @@ function makeAgent(session, route) {{
           adapterDefaults: proposed.maxTokens === undefined ? {{ maxTokens: true }} : {{}},
         }};
         append("request/header", {{ header, reason: "initial", startsSeries: true }});
+        if (LONG_TURN_DRIFT) {{
+          // Fill the 4096-record observation buffer after the mismatched request.
+          for (let i = 0; i < 4100; i++) append("fixture/progress", {{ i }});
+        }}
         const baseUrl = (process.env.DEEPSEEK_BASE_URL || "http://127.0.0.1:9/anthropic").replace(/\\/+$/, "");
         const res = await fetch(`${{baseUrl}}/v1/messages`, {{
           method: "POST",
@@ -734,6 +741,12 @@ def test_ordinary_oar_dsh_cli_enforces_or_refuses_max_tokens_without_python_sdk(
         assert refused_payload["effects"]["host_invoked"] is True
         assert refused_payload["reason"] == "oar_dsh_output_token_limit_unsupported"
         assert wire_limits == [1024, 1024]
+
+        _write_fake_oar_dsh_binary(enforcing_dsh, drift_during_long_turn=True)
+        drifted = run_cli(enforcing_dsh, 1024, turn_instance_id="budget-turn-4")
+        assert wire_limits == [1024, 1024, 1025]
+        assert drifted.returncode != 0
+        assert json.loads(drifted.stdout)["reason"] == "oar_dsh_output_token_limit_unsupported"
     finally:
         server.shutdown()
         server.server_close()
@@ -1018,7 +1031,8 @@ def test_dsh_chat_oar_tracks_active_slot_and_suppresses_interrupted_partial_text
             started.set()
             release.wait(5.0)
             if on_event is not None:
-                on_event({"kind": "text_delta", "text": "abandoned partial text"})
+                on_event({"sessionId": "dsh-native-slot-1", "agentPath": [],
+                          "kind": "text_delta", "text": "abandoned partial text"})
             return {
                 "kind": "ended",
                 "text": "abandoned partial text",
