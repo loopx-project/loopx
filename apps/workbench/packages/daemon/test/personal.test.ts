@@ -140,7 +140,8 @@ test('urgencyOf: overdue, the 48-hour boundary, pin expiry, precedence, done nev
   assert.deepEqual(urgencyOf({ ...base, state: 'done' as const, dueAt: '2026-10-01T00:00:00.000Z' }, now), { urgent: false, reason: null });
 });
 
-test('todo importance/urgentUntil/source: validated, stored, listed with urgency, cleared with null', async () => {
+test('todo importance/urgentUntil/source: validated, stored, listed with urgency, cleared with null', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-01T09:00:00.000Z') });
   const h = await setup(); try {
     const created = await (await h.api('/api/todos', 'POST', { text: 'Signal item', importance: 'high', urgentUntil: '2026-12-01T10:00:00.000Z',
       source: { type: 'lark-task', ref: 'task-7', url: 'https://lark.example.com/task/7', from: '王五' } })).json();

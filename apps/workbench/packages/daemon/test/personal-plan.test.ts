@@ -77,7 +77,14 @@ test('calendar reads Lark RSVP and links and tolerates individual malformed even
   } finally { await h.close(); }
 });
 
-test('plan assigns urgent, due and goal rows, excludes done, caps after deduplication; horizon persists', async () => {
+test('plan assigns urgent, due and goal rows, excludes done, caps after deduplication; horizon persists', async (t) => {
+  const previousTimezone = process.env.TZ;
+  t.after(() => {
+    if (previousTimezone === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTimezone;
+  });
+  process.env.TZ = 'UTC';
+  t.mock.timers.enable({ apis: ['Date'], now });
   const h = await setup(); try {
     const add = (id: string, fields = {}) => h.store.createTodo(id, id, null, fields);
     add('overdue', { dueAt: '2026-11-12T00:00:00.000Z' });
