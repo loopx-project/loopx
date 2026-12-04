@@ -167,3 +167,18 @@ test("return attention aggregation rejects inconsistent bounded counts", () => {
     unavailable_count: 0};
   assert.throws(() => projectDelegationTurnContext(params), /invalid delegation return attention/);
 });
+
+test("only independent incoming work reaches planning, including beyond the visible agenda", () => {
+  for (const patch of [{}, {direction: "outgoing", todo_ids: []},
+    {receipt: {kind: "awaiting_conclusion", recorded_decision: "defer"}, todo_ids: []},
+    {evidence_unavailable: true, todo_ids: []}]) {
+    assert.equal(projectDelegationTurnItems({observations: [observation(patch)]}).planning_request, undefined);
+  }
+  const last = {...request, request_id: "b".repeat(64)};
+  const observations = [...Array.from({length: 20}, () => observation()), observation({request: last, todo_ids: []})];
+  const batch = projectDelegationTurnItems({observations});
+  const context = projectDelegationTurnContext({batches: [batch], scan_complete: true, unavailable_count: 0});
+  assert.deepEqual((context.unfinished_delegations as Record<string, unknown>).planning_request,
+    {agent_id: "worker", request_id: last.request_id, request_revision: 1});
+  assert.throws(() => projectDelegationTurnContext({batches: [{...batch, planning_request: {}}]}));
+});

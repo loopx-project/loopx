@@ -152,7 +152,13 @@ export function projectDelegationTurnItems(params: JsonObject): JsonObject {
     throw new EffectRuntimeRequestError("delegation observation batch must contain at most 128 requests");
   }
   const rows = params.observations.map(projectDelegationTurnItem).filter((value): value is JsonObject => value !== null);
-  return {items: visibleRows(rows), incoming_count: rows.filter(row => row.direction === "incoming").length,
+  // Pick from the full scoped source before either display limit is applied.
+  const pending = rows.find(row => row.direction === "incoming" && typeof row.agent_id === "string" && !row.todo_ids
+    && (row.step === "assess_request" || row.step === "review_request_work"));
+  const planning = pending && {request_id: pending.request_id, request_revision: pending.request_revision,
+    agent_id: pending.agent_id};
+  return {...(planning ? {planning_request: planning} : {}), items: visibleRows(rows),
+    incoming_count: rows.filter(row => row.direction === "incoming").length,
     outgoing_count: rows.filter(row => row.direction === "outgoing").length,
     return_attention: peerReturnAttention(rows)};
 }
@@ -173,12 +179,25 @@ export function projectDelegationTurnContext(params: JsonObject): JsonObject {
     }
     return sum + count;
   }, 0);
+  let planning: JsonObject | undefined;
+  for (const batch of batches) {
+    if (batch.planning_request === undefined) continue;
+    const item = requireJsonObject(batch.planning_request, "delegation planning request");
+    const {agent_id, request_id, request_revision} = item;
+    if (typeof agent_id !== "string" || !agent_id.trim()
+        || typeof request_id !== "string" || !BARE_SHA256_PATTERN.test(request_id)
+        || typeof request_revision !== "number" || !Number.isSafeInteger(request_revision) || request_revision < 1) {
+      throw new EffectRuntimeRequestError("invalid delegation planning request");
+    }
+    planning ??= {agent_id, request_id, request_revision};
+  }
   const incoming = total("incoming_count"), outgoing = total("outgoing_count");
   const visible = visibleRows(rows);
   const attention = batches.map(batch => requirePeerReturnAttention(batch.return_attention));
   const attentionCount = attention.reduce((sum, batch) => sum + batch.count, 0);
   const attentionItems = attention.flatMap(batch => batch.items).slice(0, RETURN_ATTENTION_LIMIT);
   return {ok: true, read_complete: false, unfinished_delegations: {
+    ...(planning ? {planning_request: planning} : {}),
     count_unit: "request", items: visible, incoming_count: incoming, outgoing_count: outgoing,
     omitted_count: incoming + outgoing - visible.length,
     return_attention: {count: attentionCount, items: attentionItems,

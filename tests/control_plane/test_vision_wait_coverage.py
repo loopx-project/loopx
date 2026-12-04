@@ -317,6 +317,33 @@ def test_cli_wait_coverage_is_independent_of_display_size(
         waiting["scheduler_hint"]["goal_runtime_continuation"]["disposition"] == "defer"
     )
 
+    if extra_count == 0 and not declared:
+        # A scoped wait still holds for the old Todo. The incoming request
+        # supplies an independent planning input without a new vision requirement.
+        from loopx.control_plane.collaboration.peers import request
+
+        receipt = request(
+            runtime, registry, GOAL, "observer", AGENT, "inspect-evidence",
+            {"schema_version": "collaboration_brief_v0", "purpose": "Inspect existing measurements",
+             "context": "Independent evidence", "constraints": [], "inputs": [], "acceptance": ["Trace the source"],
+             "return_requirement": "Return findings to the requester"})
+        assert cli_main(args) == 0
+        replanned = read_cli_policy_payload(capsys.readouterr().out, returncode=0)
+        assert replanned["effective_action"] == "autonomous_replan_required"
+        assert any(t.get("frontier_revision") == f"{receipt['request_id']}:1"
+                   for t in replanned["autonomous_replan_obligation"]["triggers"])
+        scope = args[:args.index("quota")]
+        assert cli_main([*scope, "todo", "add", "--goal-id", GOAL, "--role", "agent",
+                         "--claimed-by", AGENT, "--priority", "P1", "--action-kind", "verify",
+                         "--text", "Inspect the independent measurements."]) == 0
+        todo_id = json.loads(capsys.readouterr().out)["todo_id"]
+        assert cli_main([*scope, "manager-inbox", "link", "--goal-id", GOAL, "--agent-id", AGENT,
+                         "--request-id", receipt["request_id"], "--related-todo-id", todo_id]) == 0
+        capsys.readouterr()
+        assert cli_main(args) == 0
+        selected = read_cli_policy_payload(capsys.readouterr().out, returncode=0)
+        assert selected["selected_todo"]["todo_id"] == todo_id
+
 
 @pytest.mark.parametrize(
     "metadata",
