@@ -233,10 +233,22 @@ def run_tier0_differential(
                     comparison_kind="same_commit_mechanism_verification",
                     production_hot_path_covered=prod_hot_path_ok,
                     note=(
-                        "Both M2 arms run same-commit mechanism helpers on the candidate checkout; "
-                        "excluded from cross-commit claims and production settlement hot-path "
-                        "claims unless an actual production settlement entrypoint executes and "
-                        "reads back turn settlement."
+                        (
+                            "Both M2 arms run same-commit verification on the candidate checkout and "
+                            "execute + read back live production todo_unit_settlement "
+                            "(prepare_turn_semantic_unit_context -> "
+                            "commit_turn_semantic_unit_fold_after_settlement -> Turn 2 readback) "
+                            "with paired VerifierScopeReceipt FoldToReceipt and plain-receipt "
+                            "KeepRaw (zero obs_next_cmd spawn) checks; still excluded from "
+                            "cross-commit claims."
+                        )
+                        if prod_hot_path_ok
+                        else (
+                            "Both M2 arms run same-commit mechanism helpers on the candidate checkout; "
+                            "excluded from cross-commit claims and production settlement hot-path "
+                            "claims unless an actual production settlement entrypoint executes and "
+                            "reads back turn settlement."
+                        )
                     ),
                 ),
                 "base": {

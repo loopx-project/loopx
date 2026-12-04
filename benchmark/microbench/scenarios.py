@@ -35,10 +35,15 @@ from loopx.control_plane.testing.canary_harness import (
     write_fixture_registry,
 )
 from loopx.control_plane.todos.list_readback import list_goal_todos
+from loopx.control_plane.turn_driver import semantic_unit_hook as _semantic_unit_hook
 from loopx.control_plane.turn_driver.codex_context import codex_context_hook
 from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
 from loopx.control_plane.turn_driver.epoch_prefetch import (
     apply_turn_epoch_prefetch_to_request,
+)
+from loopx.control_plane.turn_driver.todo_unit_settlement import (
+    commit_turn_semantic_unit_fold_after_settlement,
+    prepare_turn_semantic_unit_context,
 )
 
 from .metrics import (
@@ -160,6 +165,7 @@ def _run_cli_with_source(
 
 
 _CANARY_CLI_PATCH_LOCK = threading.RLock()
+_OBS_SPY_LOCK = threading.RLock()
 
 
 @contextmanager
@@ -1044,6 +1050,236 @@ def run_m2_deterministic_arm(
     head_bytes = len(head_prompt_text.encode("utf-8"))
     head_tokens, _ = measure_text_tokens(head_prompt_text)
 
+    # Production Turn-driver VerifierScopeReceipt (#9929) settlement + Turn 2 readback.
+    prod_bloat_suffix = " ".join(
+        f"verified-trace-{idx}-module-boundary-diagnostic-check" for idx in range(260)
+    )
+    prod_shared_prefix = {"goal_policy": "preserve Q while proving VerifierScopeReceipt fold"}
+    ev_dir = fixture.root / "verifier_evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    receipt_file = ev_dir / "verifier-receipt.json"
+    oracle_file = ev_dir / "oracle-evidence.json"
+    summary_file = ev_dir / "summary.md"
+    for target, text in (
+        (receipt_file, '{"verdict":"passed"}\n'),
+        (oracle_file, '{"oracle":"passed"}\n'),
+        (summary_file, "# Verified Compact Summary\n- status: passed\n"),
+    ):
+        target.write_text(text, encoding="utf-8")
+
+    prod_goal_id = "microbench-m2-goal"
+    prod_agent_id = "agent-m2"
+    prod_epoch = "epoch-m2-prod"
+    prod_todo_1 = "todo_m2_prod_1"
+    prod_todo_2 = "todo_m2_prod_2"
+    prod_journal_path = fixture.runtime_root / "goals" / prod_goal_id / "turns" / "turn-m2-prod-1.json"
+    prod_journal_path.parent.mkdir(parents=True, exist_ok=True)
+    prod_identity = {
+        "goal_id": prod_goal_id,
+        "todo_id": prod_todo_1,
+        "parent_epoch_ref": prod_epoch,
+        "child_scope_ref": "scope:m2:prod",
+        "candidate_sha": "sha256:" + "d" * 64,
+        "acceptance_digest": "a" * 64,
+        "verifier_version": "loopx-byoc-operator:0.1.0",
+    }
+    prod_verifier_gate = {
+        "enabled": True,
+        "identity": prod_identity,
+        "receipt_ref": receipt_file.as_uri(),
+        "overlap": "low",
+        "open_obligations": False,
+        "receipt": {
+            "identity": prod_identity,
+            "oracle_evidence_ref": str(oracle_file),
+            "source_ref": str(raw_path),
+            "falsification_refs": [],
+            "verdict": "passed",
+            "summary_ref": str(summary_file),
+        },
+        "evidence_records": [
+            {"ref": str(oracle_file), "role": "oracle_evidence", "identity": prod_identity},
+            {"ref": str(raw_path), "role": "source", "identity": prod_identity},
+            {"ref": str(summary_file), "role": "summary", "identity": prod_identity},
+        ],
+    }
+    prod_plan: dict[str, Any] = {
+        "host": {"kind": "dsh", "supported_capabilities": ["in_tree_span_fold"]},
+        "session": {"action": "start_new", "context_epoch": prod_epoch, "cwd": str(fixture.root)},
+    }
+    prod_todo1_item: dict[str, Any] = {"todo_id": prod_todo_1, "step": 1, "output": prod_bloat_suffix}
+    prod_opts_t1: dict[str, Any] = {
+        "host": "dsh",
+        "semantic_unit_fold": {
+            "enabled": True,
+            "todo_id": prod_todo_1,
+            "turn_instance_id": "turn-m2-prod-1",
+            "context_epoch": prod_epoch,
+            "parent_prefix": prod_shared_prefix,
+            "baseline_text": prod_bloat_suffix,
+            "surface_op": "replace",
+            "verifier_gate": prod_verifier_gate,
+        },
+    }
+    prep1_meta, prep1_req = prepare_turn_semantic_unit_context(
+        plan=prod_plan,
+        request={
+            "parent_prefix": prod_shared_prefix,
+            "exploratory_context": [prod_todo1_item],
+        },
+        journal_path=prod_journal_path,
+        goal_id=prod_goal_id,
+        agent_id=prod_agent_id,
+        turn_key="tk-m2-prod-1",
+        settlement_lineage={"todo_id": prod_todo_1, "turn_instance_id": "turn-m2-prod-1"},
+        options=prod_opts_t1,
+        existing_journal=None,
+        needs_host=True,
+    )
+    prod_settled = commit_turn_semantic_unit_fold_after_settlement(
+        settled={"ok": True, "status": "committed", "effects": {"quota_spent": True}},
+        result={
+            "result_kind": "validated_completion",
+            "summary": "verified unit closed",
+            "work_evidence": [],
+            "validation_evidence": [],
+        },
+        journal={
+            "request": prep1_req,
+            "writeback": {"ok": True, "completion": {"event_id": "evt_m2_prod_1"}},
+        },
+        plan=prod_plan,
+        journal_path=prod_journal_path,
+        goal_id=prod_goal_id,
+        agent_id=prod_agent_id,
+        turn_key="tk-m2-prod-1",
+        settlement_lineage={"todo_id": prod_todo_1, "turn_instance_id": "turn-m2-prod-1"},
+        options=prod_opts_t1,
+    )
+    prod_t2_raw_items = [
+        prod_todo1_item,
+        {"todo_id": prod_todo_2, "step": 0, "output": "fresh todo2 note"},
+    ]
+    prod_t2_meta, prod_t2_req = prepare_turn_semantic_unit_context(
+        plan=prod_plan,
+        request={
+            "parent_prefix": prod_shared_prefix,
+            "exploratory_context": prod_t2_raw_items,
+        },
+        journal_path=prod_journal_path,
+        goal_id=prod_goal_id,
+        agent_id=prod_agent_id,
+        turn_key="tk-m2-prod-2",
+        settlement_lineage={"todo_id": prod_todo_2, "turn_instance_id": "turn-m2-prod-2"},
+        options={
+            "host": "dsh",
+            "host_input_renderer": lambda payload: json.dumps(payload, sort_keys=True),
+            "semantic_unit_fold": {
+                "enabled": True,
+                "todo_id": prod_todo_2,
+                "context_epoch": prod_epoch,
+                "parent_prefix": prod_shared_prefix,
+                "surface_op": "replace",
+                "verifier_gate": {"enabled": True},
+            },
+        },
+        existing_journal=None,
+        needs_host=True,
+    )
+
+    # Negative production paired check: plain completion receipt without VerifierScopeReceipt
+    # under verifier_gate=enabled must fail closed to KeepRaw with zero obs_next_cmd spawn.
+    neg_todo = "todo_m2_unverified"
+    neg_journal_path = fixture.runtime_root / "goals" / prod_goal_id / "turns_neg" / "turn-m2-neg-1.json"
+    neg_journal_path.parent.mkdir(parents=True, exist_ok=True)
+    neg_opts_t1: dict[str, Any] = {
+        "host": "dsh",
+        "semantic_unit_fold": {
+            "enabled": True,
+            "todo_id": neg_todo,
+            "turn_instance_id": "turn-m2-neg-1",
+            "context_epoch": "epoch-m2-prod-neg",
+            "parent_prefix": prod_shared_prefix,
+            "baseline_text": prod_bloat_suffix,
+            "surface_op": "replace",
+            "verifier_gate": {"enabled": True},
+            "obs_next_cmd": {"command": ["cat", str(raw_path)], "max_output_bytes": 4096},
+        },
+    }
+    _, neg_prep1_req = prepare_turn_semantic_unit_context(
+        plan=prod_plan,
+        request={
+            "parent_prefix": prod_shared_prefix,
+            "exploratory_context": [{"todo_id": neg_todo, "step": 1, "output": prod_bloat_suffix}],
+        },
+        journal_path=neg_journal_path,
+        goal_id=prod_goal_id,
+        agent_id=prod_agent_id,
+        turn_key="tk-m2-neg-1",
+        settlement_lineage={"todo_id": neg_todo, "turn_instance_id": "turn-m2-neg-1"},
+        options=neg_opts_t1,
+        existing_journal=None,
+        needs_host=True,
+    )
+    obs_spawn_count = 0
+    with _OBS_SPY_LOCK:
+        orig_run_prefetch = _semantic_unit_hook.run_bounded_prefetch_subprocess
+
+        def _spy_run_prefetch(*args: Any, **kwargs: Any) -> Any:
+            nonlocal obs_spawn_count
+            obs_spawn_count += 1
+            return orig_run_prefetch(*args, **kwargs)
+
+        _semantic_unit_hook.run_bounded_prefetch_subprocess = _spy_run_prefetch
+        try:
+            neg_prod_settled = commit_turn_semantic_unit_fold_after_settlement(
+                settled={"ok": True, "status": "committed", "effects": {"quota_spent": True}},
+                result={
+                    "result_kind": "validated_completion",
+                    "summary": "unverified unit done",
+                    "work_evidence": [],
+                    "validation_evidence": [],
+                },
+                journal={
+                    "request": neg_prep1_req,
+                    "writeback": {"ok": True, "completion": {"event_id": "evt_m2_neg_1"}},
+                },
+                plan=prod_plan,
+                journal_path=neg_journal_path,
+                goal_id=prod_goal_id,
+                agent_id=prod_agent_id,
+                turn_key="tk-m2-neg-1",
+                settlement_lineage={"todo_id": neg_todo, "turn_instance_id": "turn-m2-neg-1"},
+                options=neg_opts_t1,
+            )
+        finally:
+            _semantic_unit_hook.run_bounded_prefetch_subprocess = orig_run_prefetch
+
+    prod_turn1_ok = bool(
+        prep1_meta is not None
+        and isinstance(prod_settled, Mapping)
+        and prod_settled.get("operator") == "FoldToReceipt"
+        and prod_settled.get("preserves_prefix_kv") is True
+    )
+    prod_t2_fold = _mapping(prod_t2_meta.get("semantic_unit_fold")) if isinstance(prod_t2_meta, Mapping) else {}
+    prod_t2_exp = prod_t2_req.get("exploratory_context")
+    prod_turn2_ok = bool(
+        prod_t2_fold.get("operator") == "FoldToReceipt"
+        and prod_t2_fold.get("preserves_prefix_kv") is True
+        and isinstance(prod_t2_exp, list)
+        and prod_todo1_item not in prod_t2_exp
+        and any(isinstance(item, Mapping) and item.get("todo_id") == prod_todo_2 for item in prod_t2_exp)
+    )
+    neg_obs = _mapping(neg_prod_settled.get("obs_next_cmd")) if isinstance(neg_prod_settled, Mapping) else {}
+    prod_neg_ok = bool(
+        isinstance(neg_prod_settled, Mapping)
+        and neg_prod_settled.get("operator") == "KeepRaw"
+        and neg_prod_settled.get("preserves_raw_state") is True
+        and neg_prod_settled.get("executed") is False
+        and neg_obs.get("exit_code") is None
+        and obs_spawn_count == 0
+    )
+
     checks = {
         "positive_prefetch_gate_selected_epoch_reset": pos_ep.get("operator") == "EpochReset",
         "positive_semantic_fold_selected_fold_to_receipt": committed_fold.get("operator") == "FoldToReceipt",
@@ -1068,6 +1304,9 @@ def run_m2_deterministic_arm(
             telemetry["operator_counts"]["EpochReset"] == 1
             and telemetry["operator_counts"]["KeepRaw"] == 1
         ),
+        "production_verifier_gate_turn1_committed_fold": prod_turn1_ok,
+        "production_verifier_gate_turn2_readback_folded": prod_turn2_ok,
+        "production_plain_receipt_keep_raw_zero_obs_spawn": prod_neg_ok,
     }
     violations = tuple(name for name, ok in checks.items() if not ok)
     return {
@@ -1089,13 +1328,17 @@ def run_m2_deterministic_arm(
                 "failure_facts": failure_facts,
                 "open_obligations": open_obligations,
             },
+            "production_verifier_gate": {
+                "turn1_operator": prod_settled.get("operator") if isinstance(prod_settled, Mapping) else None,
+                "turn2_operator": prod_t2_fold.get("operator"),
+                "plain_receipt_operator": neg_prod_settled.get("operator") if isinstance(neg_prod_settled, Mapping) else None,
+                "plain_receipt_obs_spawn_count": obs_spawn_count,
+            },
             "telemetry": telemetry,
         },
         "semantic_unit_settlement_hook_available": _has_todo_unit_settlement(),
-        # Mechanism verification calls fold/prefetch helpers rather than executing and
-        # reading back a live production turn-driver settlement entrypoint.
-        "production_settlement_executed": False,
-        "production_settlement_readback_ok": False,
+        "production_settlement_executed": bool(prod_turn1_ok and prod_neg_ok),
+        "production_settlement_readback_ok": bool(prod_turn2_ok and prod_neg_ok),
     }
 
 
