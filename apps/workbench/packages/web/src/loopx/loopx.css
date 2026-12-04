@@ -63,11 +63,64 @@
 .composer-goal-permission-name { font-size: 12.5px; }
 
 
-.goal-confirm-body { display: flex; flex-direction: column; gap: 12px; margin-bottom: 18px; text-align: left; }
-.goal-confirm-field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }
-.goal-confirm-field textarea { resize: vertical; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm, 8px); background: var(--surface); color: var(--text); font: inherit; font-size: 13.5px; }
+/* New-loop starters live above the composer, without changing other empty pages. */
+.empty.empty-loop-start { display: flex; flex-direction: column; justify-content: center; gap: 12px; height: auto; min-height: 40vh; padding: 24px; }
+.empty-loop-start > p { margin: 0; color: var(--muted); }
+.loop-starters { width: min(100%, 640px); margin-top: 12px; text-align: left; overflow-wrap: anywhere; }
+.loop-starter-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.loop-starter-card { display: flex; align-items: flex-start; gap: 12px; min-width: 0; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.loop-starter-card > svg { flex: none; margin-top: 2px; color: var(--muted); }
+.loop-starter-card > span { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.loop-starter-card strong { font-size: 14px; font-weight: 600; line-height: 1.45; }
+.loop-starter-card span span { font-size: 12.5px; line-height: 1.5; color: var(--muted); }
+.loop-starter-card:hover { background: var(--hover); }
+.loop-starter-discover { background: var(--loop-pill-mist-bg); color: var(--loop-pill-mist-fg); border-color: var(--loopx-blue-soft); }
+.loop-starter-discover > svg, .loop-starter-discover span span { color: inherit; }
+.loop-starter-discover:hover { background: var(--loop-pill-mist-on-bg); }
+.loop-starter-card:focus-visible, .loop-discovery-action:focus-visible, .loop-discovery-create:focus-visible { outline: 2px solid var(--loop-kbd-focus); outline-offset: 3px; }
+.loop-discovery-panel { margin-top: 18px; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+.loop-discovery-panel > header, .loop-discovery-candidate > footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.loop-discovery-panel h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.loop-discovery-note { margin: 10px 0 0; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+.loop-discovery-steps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; list-style: none; padding: 0; margin: 14px 0; }
+.loop-discovery-steps li { min-width: 0; padding-inline-start: 10px; border-inline-start: 2px solid var(--border); font-size: 12px; }
+.loop-discovery-steps li[data-state='running'] { border-color: var(--loopx-blue); }
+.loop-discovery-steps li > span { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.loop-discovery-steps li span span, .loop-discovery-steps li p { color: var(--muted); }
+.loop-discovery-steps li p { margin: 5px 0 0; line-height: 1.5; }
+.loop-discovery-error { padding: 10px; margin-top: 12px; border-radius: var(--radius-sm); background: var(--danger-bg); font-size: 13px; }
+.loop-discovery-error p { margin: 0 0 8px; }
+.loop-discovery-candidates { display: flex; flex-direction: column; gap: 16px; }
+.loop-discovery-candidate { min-width: 0; padding-top: 16px; border-top: 1px solid var(--border); }
+.loop-discovery-category { color: var(--muted); font-size: 12px; }
+.loop-discovery-candidate h4 { margin: 5px 0; font-size: 14px; font-weight: 600; }
+.loop-discovery-candidate > p { margin: 5px 0; font-size: 13px; line-height: 1.6; }
+.loop-discovery-candidate blockquote { margin: 10px 0; padding: 8px 12px; border-inline-start: 2px solid var(--border); color: var(--muted); font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; }
+.loop-discovery-candidate blockquote span { display: block; margin-bottom: 4px; font-weight: 600; }
+.loop-discovery-candidate > footer { justify-content: flex-start; margin-top: 12px; }
+.loop-discovery-action { border: 0; background: none; padding: 4px 0; color: var(--muted); font: inherit; font-size: 12.5px; cursor: pointer; }
+.loop-discovery-action:hover:not(:disabled) { color: var(--text); }
+.loop-discovery-action:disabled { opacity: .5; cursor: default; }
+.loop-discovery-create { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 10px; background: var(--loop-pill-mist-bg); color: var(--loop-pill-mist-fg); font: inherit; font-size: 12.5px; cursor: pointer; }
+.loop-discovery-create:hover { background: var(--loop-pill-mist-on-bg); }
+.goal-confirm { display: flex; flex-direction: column; max-height: calc(100dvh - 32px); }
+/* The fieldset only carries the disabled state (display: contents): a fieldset never clips its overflow, so the plain div inside it is the scroll container; otherwise late fields paint under the actions. */
+.goal-confirm-body { display: contents; }
+.goal-confirm-fields { display: flex; flex-direction: column; flex: 1; min-height: 0; min-inline-size: 0; overflow-y: auto; gap: 12px; margin: 0 0 18px; padding: 2px; text-align: left; }
+.goal-confirm .dialog-actions { flex: none; }
+.goal-confirm-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 12.5px; color: var(--muted); }
+.goal-confirm-field input, .goal-confirm-field textarea { width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; font-size: 13.5px; }
+.goal-confirm-field textarea { resize: vertical; }
+.goal-confirm-schedule { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+@media (max-width: 520px) {
+  .empty.empty-loop-start { padding: 20px 16px; }
+  .loop-starter-grid, .loop-discovery-steps { grid-template-columns: minmax(0, 1fr); }
+  .loop-starter-card { padding: 13px; }
+  .loop-discovery-panel { padding: 12px; }
+  .goal-confirm .goal-confirm-facts { grid-template-columns: minmax(0, 1fr); }
+}
 .goal-confirm-objective { max-height: 120px; overflow: auto; padding: 8px 10px; border-radius: var(--radius-sm, 8px); background: var(--surface-2, var(--surface)); color: var(--text); font-size: 13.5px; white-space: pre-wrap; word-break: break-word; }
-.goal-confirm-facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; font-size: 12.5px; }
+.goal-confirm-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 0; font-size: 12.5px; }
 .goal-confirm-facts dt { color: var(--muted); }
 .goal-confirm-facts dd { margin: 0; word-break: break-all; }
 .goal-confirm-facts dt { align-self: center; }

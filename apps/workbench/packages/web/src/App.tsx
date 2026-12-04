@@ -118,6 +118,8 @@ import { ActivityPage } from './components/ActivityPage';
 import { LoopxGoalGroup } from './components/LoopxGoalGroup';
 import { drivenByApp } from './loopx/session';
 import { GoalConfirm, GoalPermissionPicker } from './components/LoopxGoal';
+import { LoopStarters } from './components/LoopStarters';
+import type { GoalPrefill } from './loopx/starter-templates';
 import { MainConversationDock, type MainDockTab } from './components/MainConversationDock';
 import { LoopSupervisionBar } from './components/LoopSupervisionBar';
 import { LoopInlineTaskCards } from './components/LoopInlineTaskCards';
@@ -689,7 +691,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [draftMain, setDraftMain] = useState(false);
   const [goalCaps, setGoalCaps] = useState<GoalAgentCapability[]>([]);
   const [draftGoalPermission, setDraftGoalPermission] = useState<GoalPermission | null>(null);
-  const [pendingGoal, setPendingGoal] = useState<{ text: string; onCreated?: (threadId: string) => void; resolve: () => void; reject: (e: unknown) => void } | null>(null);
+  const [pendingGoal, setPendingGoal] = useState<(GoalPrefill & { onCreated?: (threadId: string) => void; resolve: () => void; reject: (e: unknown) => void }) | null>(null);
   const [worktreeOffer, setWorktreeOffer] = useState<{ cwd: string; branch: string | null; changes: number } | null>(null);
   const [draftSectionId, setDraftSectionId] = useState<string | null>(null);
   const [draftWorkMode, setDraftWorkMode] = useState<WorkMode>('execute');
@@ -3717,12 +3719,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               } : null}
             />
           ) : (
-            <div className="empty">
+            <div className={`empty${draftMain ? ' empty-loop-start' : ''}`}>
               {draftMain ? (
                 <>
                   <span className="empty-main-mark" aria-hidden="true"><LooMark size={28} /></span>
                   <h2>{t('mainConv.emptyHeading')}</h2>
                   {draftCwd && <p className="empty-sub">{t('mainConv.emptySub', folderName(draftCwd))}</p>}
+                  <LoopStarters api={api} cwd={draftCwd} onChoose={prefill => setPendingGoal({ ...prefill, resolve: () => undefined, reject: () => undefined })} />
                 </>
               ) : (
                 <h2>{draftScratch ? t('app.emptyScratch') : t('app.emptyIn', folderName(draftCwd))}</h2>
@@ -4012,10 +4015,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         />
       )}
       {pendingGoal && (
-        <GoalConfirm token={token} agent={draftAgent} agentLabel={agentLabel} cwd={draftCwd} permission={draftGoalLevel} text={pendingGoal.text}
+        <GoalConfirm api={api} token={token} agent={draftAgent} agentLabel={agentLabel} cwd={draftCwd} permission={draftGoalLevel} prefill={pendingGoal} text={pendingGoal.text}
           model={draftModel} effort={draftEffort}
           onCancel={() => { pendingGoal.reject(new SendCancelled()); setPendingGoal(null); }}
-          onCreated={(threadId) => { pendingGoal.onCreated?.(threadId); pendingGoal.resolve(); setPendingGoal(null); setDraftMain(false); setSelectedId(threadId); setView('thread'); goalsChanged(); }} />
+          onCreated={(threadId, scheduleError) => {
+            pendingGoal.onCreated?.(threadId); pendingGoal.resolve(); setPendingGoal(null); setDraftMain(false); setSelectedId(threadId); setView('thread'); goalsChanged();
+            if (scheduleError) setErrorState({ text: t('loopx.goal.scheduleFailed', scheduleError), thread: threadId });
+          }} />
       )}
       {pendingSend && (
         <Dialog

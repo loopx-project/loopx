@@ -65,7 +65,7 @@ export interface GoalWorkspace { ref: string; title: string; path: string | null
 export const fetchGoalWorkspaces = (token: string | undefined, signal?: AbortSignal) =>
   call<{ workspaces: GoalWorkspace[] }>(token, '/api/loopx/workspaces', undefined, signal).then((r) => r.workspaces);
 
-export interface LaunchInput { agent: string; cwd: string; permission: GoalPermission; objective: string; completion?: string; boundary?: string }
+export interface LaunchInput { agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
 export const previewGoal = (token: string | undefined, input: LaunchInput, signal?: AbortSignal) =>
   call<GoalPreview>(token, '/api/loopx/launch/preview', input, signal);
 
