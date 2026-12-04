@@ -28,6 +28,7 @@ from .capabilities.pr_review_queue.github_source import (
     attach_pr_review_details as _attach_pr_review_details,
 )
 from .capabilities.pr_review_queue.github_source import run_gh_json as _run_gh_json
+from .capabilities.pr_review_queue.selection_execution import normalize_merge_comparison
 from .capabilities.pr_review_queue.github_source import (
     attach_pr_review_details_concurrently as _attach_pr_review_details_concurrently,
 )
@@ -1039,6 +1040,9 @@ def _normalize_pr(
         "metadata_risk_hint": _metadata_risk_hint(pr, files, checks, wait_for_ci=wait_for_ci),
         "main_regression_analysis": _main_regression_analysis(pr, files, wait_for_ci=wait_for_ci),
     }
+    comparison = normalize_merge_comparison(pr.get("merge_comparison"), head_oid=item["head_oid"])
+    if comparison is not None:
+        item["merge_comparison"] = comparison
     item.update(
         materialize_review_execution(
             item,
@@ -1498,6 +1502,12 @@ def render_pr_review_markdown(payload: dict[str, Any]) -> str:
             ]
         )
         applicability = _as_dict(review_plan.get("applicability"))
+        comparison = _as_dict(pr.get("merge_comparison"))
+        if comparison:
+            lines.append(
+                f"- GitHub proposal snapshot base `{pr.get('base_oid')}` and "
+                f"target tip `{comparison.get('base_oid')}` for candidate `{comparison.get('merge_oid')}`"
+            )
         memory = _as_dict(pr.get("repository_experience"))
         if memory:
             lines.extend(["", "### Repository experience (advisory)", "",
@@ -1546,7 +1556,7 @@ def render_pr_review_markdown(payload: dict[str, Any]) -> str:
         commands = [item for item in _as_list(pr.get("evidence_commands")) if item]
         if commands:
             lines.append("- suggested read commands:")
-            for item in commands[:4]:
+            for item in commands[:5]:
                 lines.append(f"  - `{item}`")
         review_order = [str(item) for item in _as_list(template.get("review_order")) if item]
         if review_order:

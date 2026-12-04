@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .selection_execution import normalize_fresh_audit_exact_heads
+from .selection_execution import normalize_fresh_audit_exact_heads, normalize_merge_comparison
 
 GitHubJsonRunner = Callable[..., Any]
 
@@ -50,6 +50,22 @@ PR_LIST_FIELDS = (
     "additions",
     "deletions",
 )
+
+MERGE_COMPARISON_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number
+      state
+      headRefOid
+      baseRefOid
+      baseRefName
+      baseRef { name target { oid } }
+      potentialMergeCommit { oid parents(first: 2) { totalCount nodes { oid } } }
+    }
+  }
+}
+"""
 
 
 def run_gh_json(args: list[str], *, cwd: Path | None = None) -> Any:
@@ -524,6 +540,66 @@ def attach_pr_review_details(
     return True
 
 
+def _read_github_merge_comparison(
+    row: dict[str, Any],
+    *,
+    repository: str,
+    number: str,
+    cwd: Path | None,
+    run_gh_json: GitHubJsonRunner,
+) -> dict[str, str] | None:
+    owner, separator, name = repository.partition("/")
+    expected_url = f"https://github.com/{repository}/pull/{number}"
+    if (
+        not separator
+        or str(row.get("url") or "").casefold() != expected_url.casefold()
+        or row.get("state") != "OPEN"
+        or row.get("isDraft") is True
+    ):
+        return None
+    try:
+        current = run_gh_json(
+            [
+                "api", "graphql", "--hostname", "github.com",
+                "-f", f"query={MERGE_COMPARISON_QUERY}",
+                "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}",
+            ],
+            cwd=cwd,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    for field in ("data", "repository", "pullRequest"):
+        if not isinstance(current, dict):
+            return None
+        current = current.get(field)
+    if not isinstance(current, dict) or current.get("number") != int(number):
+        return None
+    version_fields = ("state", "headRefOid", "baseRefOid", "baseRefName")
+    if any(not isinstance(current.get(field), str) for field in version_fields):
+        return None
+    if any(current[field] != row.get(field) for field in version_fields):
+        raise RuntimeError(f"target PR #{number} changed during merge comparison read")
+
+    target_ref, candidate = current.get("baseRef"), current.get("potentialMergeCommit")
+    if not isinstance(target_ref, dict) or not isinstance(candidate, dict):
+        return None
+    if target_ref.get("name") != row["baseRefName"]:
+        return None
+    target, parents = target_ref.get("target"), candidate.get("parents")
+    if not isinstance(target, dict) or not isinstance(parents, dict):
+        return None
+    nodes = parents.get("nodes")
+    if parents.get("totalCount") != 2 or not isinstance(nodes, list) or len(nodes) != 2:
+        return None
+    base_oid, head_oid = target.get("oid"), row["headRefOid"]
+    if [node.get("oid") for node in nodes if isinstance(node, dict)] != [base_oid, head_oid]:
+        return None
+    return normalize_merge_comparison(
+        {"base_oid": base_oid, "head_oid": head_oid, "merge_oid": candidate.get("oid")},
+        head_oid=head_oid,
+    )
+
+
 def scan_github_pull_request_targets(
     *,
     repository: str,
@@ -577,6 +653,11 @@ def scan_github_pull_request_targets(
         )
         if not details_ok:
             raise RuntimeError(f"target PR #{number} detail read was incomplete")
+        comparison = _read_github_merge_comparison(
+            row, repository=repository, number=number, cwd=cwd, run_gh_json=run_gh_json,
+        )
+        if comparison is not None:
+            row["merge_comparison"] = comparison
         pull_requests.append(row)
 
     return {

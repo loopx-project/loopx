@@ -398,30 +398,88 @@ def test_pr_list_marks_source_incomplete_when_rest_files_are_still_truncated(
     assert "files" not in scan["pull_requests"][0]
 
 
-def test_exact_target_read_skips_lifecycle_queue_scan(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "comparison_state",
+    ["current", "stale_candidate", "wrong_head_parent", "unavailable", "changed_snapshot"],
+)
+def test_exact_target_reads_merge_comparison_without_scanning_queue(
+    comparison_state: str,
+) -> None:
     calls: list[list[str]] = []
+    repository = "owner/repo"
+    targets = [f"1@{HEAD_1}", f"2@{HEAD_2}"]
+    proposal_base, target_tip = "c" * 40, "d" * 40
+    rows = {
+        row["number"]: row | {
+            "baseRefName": "main", "url": f"https://github.com/{repository}/pull/{row['number']}",
+        }
+        for row in _rows()
+    }
 
     def fake(args: list[str], *, cwd: Path | None = None):
         calls.append(args)
+        assert "statusCheckRollup" not in ",".join(args)
+        if args[:2] == ["api", "graphql"]:
+            number = int(next(arg for arg in args if arg.startswith("number=")).split("=")[1])
+            snapshot = rows[number]
+            candidate_base = proposal_base if comparison_state == "stale_candidate" else target_tip
+            candidate_head = proposal_base if comparison_state == "wrong_head_parent" else snapshot["headRefOid"]
+            candidate = {
+                "oid": f"e{number:039x}",
+                "parents": {"totalCount": 2, "nodes": [
+                    {"oid": candidate_base}, {"oid": candidate_head},
+                ]},
+            }
+            current = snapshot | {
+                "baseRef": {"name": "main", "target": {"oid": target_tip}},
+                "potentialMergeCommit": None if comparison_state == "unavailable" else candidate,
+            }
+            if comparison_state == "changed_snapshot":
+                current["baseRefOid"] = target_tip
+            return {"data": {"repository": {"pullRequest": current}}}
         assert args[:2] == ["pr", "view"]
         requested_fields = set(args[args.index("--json") + 1].split(","))
         if "number" in requested_fields:
-            return _rows()[int(args[2]) - 1]
+            return dict(rows[int(args[2])])
         return _fake_run_gh_json(args, cwd=cwd)
 
-    scan = github_source_module.scan_github_pull_request_targets(
-        repository="owner/repo",
-        exact_heads=[f"1@{HEAD_1}", f"2@{HEAD_2}"],
-        run_gh_json=fake,
-    )
+    def scan_targets():
+        return github_source_module.scan_github_pull_request_targets(
+            repository=repository, exact_heads=targets, run_gh_json=fake, wait_for_ci=False,
+        )
 
+    if comparison_state == "changed_snapshot":
+        with pytest.raises(RuntimeError, match="changed during merge comparison read"):
+            scan_targets()
+        return
+    scan = scan_targets()
     assert scan["complete"] is True
     assert scan["mode"] == "exact_targets"
-    assert scan["requested_exact_heads"] == [f"1@{HEAD_1}", f"2@{HEAD_2}"]
+    assert scan["requested_exact_heads"] == targets
     assert [row["number"] for row in scan["pull_requests"]] == [1, 2]
-    assert len(calls) == 4
-    assert all(call[:2] == ["pr", "view"] for call in calls)
-    assert not any(call[:2] == ["pr", "list"] for call in calls)
+    assert [call[:2] for call in calls] == [["pr", "view"], ["pr", "view"], ["api", "graphql"]] * 2
+
+    packet = pr_review_module.build_pr_review_packet(
+        pull_requests=scan["pull_requests"], repository=repository, limit=2,
+        source="github_cli_exact_targets", source_scan=scan,
+        target_exact_heads=targets, wait_for_ci=False,
+    )
+    for row in packet["pull_requests"]:
+        assert row["base_oid"] == proposal_base
+        assert row["scale"]["changed_files"] == 1
+        assert row["review_action_kind"] == "review_pull_request_exact_head"
+        comparison_commands = [command for command in row["evidence_commands"] if "FETCH_HEAD" in command]
+        if comparison_state == "current":
+            merge_oid = f"e{row['number']:039x}"
+            assert row["merge_comparison"] == {
+                "base_oid": target_tip, "head_oid": row["head_oid"], "merge_oid": merge_oid,
+            }
+            assert len(comparison_commands) == 1
+            assert f'"{merge_oid} {target_tip} {row["head_oid"]}"' in comparison_commands[0]
+            assert comparison_commands[0] in pr_review_module.render_pr_review_markdown(packet)
+        else:
+            assert "merge_comparison" not in row
+            assert comparison_commands == []
 
 
 def test_exact_target_read_fails_closed_when_remote_head_changed(
