@@ -1,0 +1,454 @@
+"""Regression tests for Todo-less replan outcome binding and hard-lease staging."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import sys
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from loopx.cli import main as cli_main
+from loopx.cli_commands import turn_run_once as turn_run_once_command
+from loopx.control_plane.goals.acceptance import (
+    inspect_goal_acceptance,
+    public_goal_acceptance,
+    refine_goal_outcome,
+)
+from loopx.control_plane.turn_driver.codex_cli import (
+    normalize_codex_result,
+    prepare_codex_cli_input,
+)
+from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+from loopx.control_plane.turn_driver.recovery import host_result_contract_retry_remediation
+from loopx.control_plane.turn_driver.replan_successor_publication import (
+    reconcile_settled_replan_successors,
+)
+from loopx.control_plane.work_items.semantic_replan_writeback import ReplanWritebackRejected
+from test_loopx_turn_driver import _write_live_fixture
+
+
+def _cli_json(argv: list[str]) -> tuple[int, dict[str, Any]]:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = cli_main(argv)
+    return rc, json.loads(buf.getvalue())
+
+
+def _patch_codex_cli_host(
+    monkeypatch: pytest.MonkeyPatch,
+    responder: Callable[[Mapping[str, Any], str, dict[str, Any]], dict[str, Any]],
+) -> None:
+    def fake_codex(request: Mapping[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        prompt, schema = prepare_codex_cli_input(request)
+        raw = responder(request, prompt, schema)
+        return normalize_codex_result(request, raw)
+
+    monkeypatch.setattr(turn_run_once_command, "run_codex_cli_host", fake_codex)
+
+
+def _setup_hard_lease_outcome_fixture(
+    tmp_path: Path,
+    *,
+    provider: str,
+    periodic_after_turns: int | None = None,
+) -> tuple[Path, Path, Path, Path]:
+    project, runtime, registry = _write_live_fixture(
+        tmp_path, provider=provider, handoff_mode="hard_lease"
+    )
+    if periodic_after_turns is not None:
+        reg_doc = json.loads(registry.read_text(encoding="utf-8"))
+        reg_doc["goals"][0]["domain"] = "project-goal-control-plane"
+        registry.write_text(json.dumps(reg_doc, indent=2) + "\n", encoding="utf-8")
+        rc_cfg, cfg_out = _cli_json([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "configure-goal", "--goal-id", "loopx-turn-fixture",
+            "--execution-replan-after-turns", str(periodic_after_turns),
+            "--execute",
+        ])
+        assert rc_cfg == 0 and cfg_out.get("ok") is True, cfg_out
+    host_project = project / "isolated-host-workspace"
+    host_project.mkdir()
+
+    acceptance = public_goal_acceptance(
+        inspect_goal_acceptance(
+            registry_path=registry,
+            goal_id="loopx-turn-fixture",
+            runtime_root=str(runtime),
+        )
+    )
+    refine_goal_outcome(
+        registry_path=registry,
+        goal_id="loopx-turn-fixture",
+        refinement={
+            "outcome_id": "outcome_primary",
+            "owner_agent_id": "codex-fixture",
+            "objective": "Deliver validated fixture improvements.",
+            "requirements": [{"id": "req_1", "description": "Complete primary deliverable"}],
+            "todo_ids": ["todo_fixture0001"],
+            "source": {"ref": "fixture:plan", "summary": "Fixture plan"},
+        },
+        expected_provider_revision=str(acceptance["provider_revision"]),
+        operation_id="fixture-outcome-init",
+        runtime_root=str(runtime),
+        execute=True,
+    )
+    rc_claim, claim_out = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "claim", "--goal-id", "loopx-turn-fixture", "--todo-id", "todo_fixture0001",
+        "--agent-id", "codex-fixture", "--claimed-by", "codex-fixture",
+        "--task-lease-idempotency-key", "claim-fixture-initial-001",
+    ])
+    assert rc_claim == 0 and claim_out.get("ok") is True, claim_out
+    return project, runtime, registry, host_project
+
+
+def _run_initial_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    runtime: Path,
+    registry: Path,
+    host_project: Path,
+    result_kind: str,
+) -> dict[str, Any]:
+    def responder(request: Mapping[str, Any], _prompt: str, _schema: dict[str, Any]) -> dict[str, Any]:
+        (host_project / "step1.txt").write_text("ok", encoding="utf-8")
+        initial_vision = {
+            "schema_version": "goal_vision_replan_contract_v0",
+            "state": "active",
+            "vision_patch": {
+                "vision_summary": "Initial fixture summary.",
+                "role_scope": "Initial role scope.",
+                "acceptance_summary": "Initial acceptance.",
+                "advancement_policy": "repeat_until_closed",
+            },
+            "path_delta": {
+                "schema_version": "goal_path_delta_v0",
+                "outcome": "continue",
+                "prior_assumption": "Baseline path.",
+                "observed_reality": "Baseline reality.",
+                "retained": ["Baseline step retained."],
+                "evidence_refs": ["fixture:init-1"],
+            },
+        }
+        return {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": request["turn_key"],
+            "result_kind": result_kind,
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "fixture_step1",
+            "recommended_action": "Continue work.",
+            "next_action": "Continue work.",
+            "delivery_batch_scale": "implementation",
+            "delivery_outcome": "outcome_progress",
+            "path_delta_mode": "unchanged",
+            "vision_unchanged_reason": "",
+            "agent_vision_json": json.dumps(initial_vision),
+            "progress_observation_json": "",
+            "replan_successor_json": "",
+            "summary": "Recorded step 1.",
+            "work_evidence": ["artifact:step1.txt"],
+            "validation_evidence": ["check:step1.txt"],
+        }
+
+    _patch_codex_cli_host(monkeypatch, responder)
+    val_script = "import json, pathlib, sys; json.load(sys.stdin); raise SystemExit(0 if pathlib.Path('step1.txt').exists() else 1)"
+    rc, out = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--execution-mode", "isolated-headless",
+        "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", f"seed-{result_kind}",
+        "--validation-command-json", json.dumps([sys.executable, "-c", val_script]),
+        "--execute",
+    ])
+    assert rc == 0 and out["status"] == "committed", out
+    return out
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_periodic_review_stride_decision_with_outcome_id_commits_under_hard_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Staging a successor with outcome_id must not mutate replan_context before refresh_state_run."""
+    _project, runtime, registry, host_project = _setup_hard_lease_outcome_fixture(
+        tmp_path, provider=provider, periodic_after_turns=1,
+    )
+    _run_initial_turn(
+        monkeypatch, runtime=runtime, registry=registry,
+        host_project=host_project, result_kind="validated_progress",
+    )
+
+    rc_plan, plan_preview = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--host", "codex-cli", "--execution-mode", "isolated-headless",
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--include-transaction-detail",
+    ])
+    assert rc_plan == 0, plan_preview
+    assert plan_preview["route"]["effective_action"] == "autonomous_replan_required"
+    obligation = plan_preview["work_contract"]["autonomous_replan_obligation"]
+    obligation_id = str(obligation["obligation_id"])
+    context_id = str(obligation["replan_context"]["context_id"])
+
+    def replan_responder(req: Mapping[str, Any], _p: str, _s: dict[str, Any]) -> dict[str, Any]:
+        vision = {
+            "schema_version": "goal_vision_replan_contract_v0",
+            "goal_id": "loopx-turn-fixture",
+            "agent_id": "codex-fixture",
+            "state": "active",
+            "vision_patch": {
+                "vision_summary": "Initial fixture summary.",
+                "role_scope": "Initial role scope.",
+                "acceptance_summary": "Initial acceptance.",
+                "advancement_policy": "repeat_until_closed",
+                "replan_trigger_summary": "Advance next slice.",
+                "last_patch_summary": "Step 1 verified.",
+            },
+            "path_delta": {
+                "schema_version": "goal_path_delta_v0",
+                "outcome": "continue",
+                "prior_assumption": "Baseline path transfers.",
+                "observed_reality": "Step 1 confirmed expected cost profile.",
+                "retained": ["Existing evaluation Todo."],
+                "evidence_refs": ["evidence:probe-1"],
+            },
+            "stride_decision": {
+                "schema_version": "stride_decision_v2",
+                "strategy_version": "evidence_conditioned_v1",
+                "reference_context_id": context_id,
+                "reference_obligation_id": obligation_id,
+                "basis": "supported_progress",
+                "action": "grow",
+                "axes": {
+                    "work_slice": {"plan": "Implement specialized path.", "reason": "Direct hotspot."},
+                    "route_distance": {"plan": "Retain current architecture.", "reason": "Verified baseline."},
+                    "validation_scope": {"plan": "Run full exactness checks.", "reason": "Guard regressions."},
+                },
+                "next_probe": {
+                    "scope": "Specialized loop path.",
+                    "prediction": "Reduces runtime.",
+                    "adoption_criterion": "Exact output and faster timing.",
+                    "cost_bound": "Bounded single turn.",
+                    "minimum_evidence": "Exact diff and paired timing.",
+                },
+            },
+        }
+        obs = {
+            "schema_version": "typed_progress_observation_v0",
+            "result_class": "advanced",
+            "surface_id": "hot-loop",
+            "hypothesis_id": "loop-specialization",
+            "probe_kind": "cost-probe",
+            "evidence_ids": ["evidence:probe-1"],
+        }
+        succ = {
+            "schema_version": "turn_replan_successor_v0",
+            "mode": "create_successor",
+            "text": "Implement specialized hot-loop optimization with exact output checks.",
+            "priority": "P1",
+            "action_kind": "implement",
+            "target_key": "hot-loop-opt",
+            "outcome_id": "outcome_primary",
+        }
+        return {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req["turn_key"],
+            "result_kind": "replan_required",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "periodic_review_with_successor",
+            "recommended_action": "Execute specialized hot-loop optimization.",
+            "next_action": "Execute specialized hot-loop optimization.",
+            "delivery_batch_scale": "implementation",
+            "delivery_outcome": "outcome_progress",
+            "path_delta_mode": "unchanged",
+            "vision_unchanged_reason": "",
+            "agent_vision_json": json.dumps(vision),
+            "progress_observation_json": json.dumps(obs),
+            "replan_successor_json": json.dumps(succ),
+            "summary": "Periodic review selected hot-loop successor.",
+            "work_evidence": ["artifact:probe-1"],
+            "validation_evidence": ["check:probe-1"],
+        }
+
+    _patch_codex_cli_host(monkeypatch, replan_responder)
+    ok_val = "import json, sys; json.load(sys.stdin); raise SystemExit(0)"
+    rc_replan, out_replan = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--execution-mode", "isolated-headless",
+        "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", f"periodic-replan-{provider}",
+        "--validation-command-json", json.dumps([sys.executable, "-c", ok_val]),
+        "--validation-command-scope", "selected_todo",
+        "--execute",
+    ])
+    assert rc_replan == 0 and out_replan["status"] == "committed", out_replan
+
+    _, listed = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture",
+    ])
+    created = [t for t in listed["todos"] if t.get("target_key") == "hot-loop-opt"]
+    assert len(created) == 1 and created[0]["status"] == "open", listed
+    succ_id = str(created[0]["todo_id"])
+    assert not (runtime / "goals" / "loopx-turn-fixture" / "replan-successors" / f"{succ_id}.json").exists()
+
+    after_acc = cast(
+        dict[str, Any],
+        public_goal_acceptance(
+            inspect_goal_acceptance(
+                registry_path=registry, goal_id="loopx-turn-fixture", runtime_root=str(runtime),
+            )
+        ),
+    )
+    todo_ids = after_acc["goal_acceptance_contract"]["outcome_requirements"]["outcomes"][0]["todo_ids"]
+    assert "todo_fixture0001" in todo_ids and succ_id in todo_ids
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_writeback_abort_and_before_publish_crash_under_hard_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """hard_lease writeback abort must not raise handoff_mode_requires_lease or dirty outcomes."""
+    _project, runtime, registry, host_project = _setup_hard_lease_outcome_fixture(
+        tmp_path, provider=provider,
+    )
+    _run_initial_turn(
+        monkeypatch, runtime=runtime, registry=registry,
+        host_project=host_project, result_kind="validated_completion",
+    )
+
+    real_refresh = getattr(turn_run_once_command, "refresh_state_run")
+
+    def reject_on_commit(**kwargs: Any) -> dict[str, Any]:
+        if not kwargs.get("dry_run"):
+            raise ReplanWritebackRejected(
+                "concurrent obligation rejection",
+                obligation={"obligation_id": "replan-abcdef0123456789"},
+                semantic_delta={"reason_code": "concurrent_replan_rejected"},
+            )
+        return cast(dict[str, Any], real_refresh(**kwargs))
+
+    monkeypatch.setattr(turn_run_once_command, "refresh_state_run", reject_on_commit)
+    _patch_codex_cli_host(
+        monkeypatch,
+        lambda req, _p, _s: {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req["turn_key"],
+            "result_kind": "replan_required",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "replan_successor",
+            "recommended_action": "Execute follow-up.",
+            "next_action": "Execute follow-up.",
+            "delivery_batch_scale": "implementation",
+            "delivery_outcome": "outcome_progress",
+            "path_delta_mode": "unchanged",
+            "vision_unchanged_reason": "Same path.",
+            "agent_vision_json": "",
+            "progress_observation_json": "",
+            "replan_successor_json": json.dumps({
+                "schema_version": "turn_replan_successor_v0",
+                "mode": "create_successor",
+                "text": "Follow-up under hard lease",
+                "priority": "P1",
+                "action_kind": "implement",
+                "target_key": "hard-lease-followup",
+            }),
+            "summary": "Stage successor.",
+            "work_evidence": ["artifact:plan"],
+            "validation_evidence": ["check:plan"],
+        },
+    )
+    rc_fail, out_fail = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", f"hard-lease-abort-{provider}",
+        "--no-global-sync", "--execute",
+    ])
+    assert rc_fail == 1
+    assert out_fail["status"] == "failed", out_fail
+    assert out_fail.get("result_kind") == "writeback_failed", out_fail
+    assert out_fail.get("error_code") != "handoff_mode_requires_lease", out_fail
+
+    mid_acc = cast(
+        dict[str, Any],
+        public_goal_acceptance(
+            inspect_goal_acceptance(
+                registry_path=registry, goal_id="loopx-turn-fixture", runtime_root=str(runtime),
+            )
+        ),
+    )
+    assert mid_acc["goal_acceptance_contract"]["outcome_requirements"]["outcomes"][0]["todo_ids"] == [
+        "todo_fixture0001"
+    ]
+
+    # Resume commits, crash before publish still projects normal_run in read-only plan, then reconciles.
+    monkeypatch.setattr(turn_run_once_command, "refresh_state_run", real_refresh)
+    real_publish = getattr(turn_run_once_command, "publish_settled_replan_successor")
+    monkeypatch.setattr(
+        turn_run_once_command,
+        "publish_settled_replan_successor",
+        lambda **_kw: (_ for _ in ()).throw(SystemExit(73)),
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        _cli_json([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+            "--agent-id", "codex-fixture", "--project", str(host_project),
+            "--resume-turn-key", out_fail["resume_turn_key"], "--retry-failed-turn",
+            "--no-global-sync", "--execute",
+        ])
+    assert exc_info.value.code == 73
+    monkeypatch.setattr(turn_run_once_command, "publish_settled_replan_successor", real_publish)
+
+    journal = json.loads(
+        turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=out_fail["resume_turn_key"]).read_text(encoding="utf-8")
+    )
+    assert journal["status"] == "committed"
+
+    rc_plan, plan_ro = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--turn-instance-id", f"ro-plan-{provider}", "--include-transaction-detail",
+    ])
+    assert rc_plan == 0, plan_ro
+    assert plan_ro["route"]["effective_action"] == "normal_run", plan_ro
+    staged_id = str(plan_ro["route"]["selected_todo"]["todo_id"])
+
+    reconciled = reconcile_settled_replan_successors(
+        registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        goal_id="loopx-turn-fixture", agent_id="codex-fixture",
+    )
+    assert reconciled == [staged_id]
+
+    final_acc = cast(
+        dict[str, Any],
+        public_goal_acceptance(
+            inspect_goal_acceptance(
+                registry_path=registry, goal_id="loopx-turn-fixture", runtime_root=str(runtime),
+            )
+        ),
+    )
+    reqs = final_acc["goal_acceptance_contract"]["outcome_requirements"]
+    assert staged_id in reqs["outcomes"][0]["todo_ids"]
+    assert reqs["acceptance_gaps"] == []
+
+
+def test_remediation_clarifies_vision_unchanged_reason_exclusivity() -> None:
+    from test_loopx_turn_replan_successor import _replan_plan
+
+    msg = host_result_contract_retry_remediation({
+        "plan": _replan_plan(),
+        "status": "failed",
+        "validation_stage": "host_result_contract",
+        "reason": "unchanged path_delta_mode requires vision_unchanged_reason",
+    })
+    assert msg is not None
+    assert "leave vision_unchanged_reason=''" in msg
+    assert "previous_review" in msg

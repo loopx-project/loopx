@@ -8,13 +8,9 @@ from typing import Any
 from uuid import uuid4
 
 from ..authority import validate_public_safe_text
-from ..control_plane.coordination.local_authority import (
-    LocalCoordinationAuthorityRejection, local_authority_is_promoted,
-)
+from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityRejection
 from ..control_plane.effect_runtime import EffectRuntimeRemoteError
-from ..control_plane.goals.acceptance import (
-    GoalAcceptanceRejected, inspect_goal_acceptance, public_goal_acceptance, refine_goal_outcome,
-)
+from ..control_plane.goals.acceptance import GoalAcceptanceRejected
 from ..control_plane.quota.execution_preparation import RefreshTaskLeaseUnavailable
 from ..control_plane.quota.settlement import SettlementIdentity
 from ..control_plane.todos.completion_validation_accountability import AccountableCompletionPending
@@ -27,6 +23,8 @@ from ..control_plane.turn_driver.replan_successor import (
     replan_obligation_trigger_todos,
 )
 from ..control_plane.turn_driver.replan_successor_publication import (
+    STAGED_REPLAN_SUCCESSOR_RESUME_WHEN,
+    outcome_contract_snapshot as _outcome_contract_snapshot,
     publish_settled_replan_successor as publish_settled_replan_successor,
     reconcile_settled_replan_successors as reconcile_settled_replan_successors,
     remove_replan_successor_turn_locator as _remove_replan_successor_turn_locator,
@@ -162,49 +160,24 @@ def refresh_turn_candidate(
         return _rejection_payload(exc)
 
 
-def _outcome_contract_snapshot(
-    *, registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str,
-) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
-    acceptance = public_goal_acceptance(inspect_goal_acceptance(
-        registry_path=registry_path, goal_id=goal_id, runtime_root=str(runtime_root),
-        agent_id=agent_id, include_work_details=False,
-    ))
-    contract = acceptance.get("goal_acceptance_contract")
-    reqs = contract.get("outcome_requirements") if isinstance(contract, Mapping) else {}
-    reqs_map = reqs if isinstance(reqs, Mapping) else {}
-    return (str(acceptance.get("provider_revision") or ""),
-            [dict(o) for o in (reqs_map.get("outcomes") or []) if isinstance(o, Mapping)],
-            [dict(g) for g in (reqs_map.get("acceptance_gaps") or []) if isinstance(g, Mapping)])
-
-
-def _link_successor_to_outcomes(
-    *, registry_path: Path, runtime_root: Path, settlement_identity: SettlementIdentity,
-    todo_id: str, requested_outcome_id: str | None,
+def _validate_requested_outcome_id(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    settlement_identity: SettlementIdentity,
+    requested_outcome_id: str | None,
 ) -> None:
-    if not requested_outcome_id and not local_authority_is_promoted(runtime_root=runtime_root, goal_id=settlement_identity.goal_id):
+    if not requested_outcome_id:
         return
-    rev, outcomes, gaps = _outcome_contract_snapshot(
-        registry_path=registry_path, runtime_root=runtime_root,
-        goal_id=settlement_identity.goal_id, agent_id=settlement_identity.agent_id,
+    _, outcomes, _ = _outcome_contract_snapshot(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id=settlement_identity.goal_id,
+        agent_id=settlement_identity.agent_id,
     )
-    if not outcomes and not requested_outcome_id:
-        return
-    by_id = {str(o["id"]): o for o in outcomes if o.get("id")}
-    target_ids = [requested_outcome_id] if requested_outcome_id else [
-        str(g["outcome_id"]) for g in gaps
-        if g.get("kind") == "goal_outcome_uncovered" and g.get("agent_id") == settlement_identity.agent_id and g.get("outcome_id")
-    ]
-    for oid in dict.fromkeys(target_ids):
-        existing = by_id.get(oid)
-        if existing and todo_id in [str(tid) for tid in (existing.get("todo_ids") or [])]:
-            continue
-        refined = refine_goal_outcome(
-            registry_path=registry_path, goal_id=settlement_identity.goal_id,
-            refinement={"outcome_id": oid, "todo_ids": [todo_id]}, expected_provider_revision=rev,
-            operation_id=f"turn-replan-outcome-bind:{settlement_identity.effect_id}:{oid}",
-            agent_id=settlement_identity.agent_id, runtime_root=str(runtime_root), execute=True,
-        )
-        rev = str(refined.get("provider_revision") or rev)
+    match = next((o for o in outcomes if o.get("id") == requested_outcome_id), None)
+    if match is None or match.get("owner_agent_id") != settlement_identity.agent_id:
+        raise ValueError(f"replan_successor outcome_id {requested_outcome_id!r} is unavailable")
 
 
 def _run_successor_add(
@@ -259,6 +232,42 @@ def defer_staged_replan_successor(
     settlement_identity: SettlementIdentity, todo_id: str,
 ) -> dict[str, Any]:
     """Hold a staged replan successor non-runnable until writeback settles."""
+    listed = list_goal_todos(
+        registry_path=registry_path,
+        runtime_root_arg=runtime_root_arg,
+        goal_id=settlement_identity.goal_id,
+        role="agent",
+        todo_id=todo_id,
+        read_scope="active",
+        include_acceptance=False,
+    )
+    raw_todo = listed.get("todo")
+    matched = (
+        raw_todo
+        if isinstance(raw_todo, Mapping) and raw_todo.get("todo_id") == todo_id
+        else next(
+            (
+                t
+                for t in (listed.get("todos") or [])
+                if isinstance(t, Mapping) and t.get("todo_id") == todo_id
+            ),
+            None,
+        )
+    )
+    if matched is None or matched.get("status") in {"deferred", "done"}:
+        return {
+            "ok": True,
+            "changed": False,
+            "status": "already_non_runnable",
+            "todo_id": todo_id,
+        }
+    authority_read = listed.get("authority_read")
+    expected_provider_revision = (
+        authority_read.get("provider_revision")
+        if isinstance(authority_read, Mapping)
+        and isinstance(authority_read.get("provider_revision"), str)
+        else None
+    )
     return update_goal_todo(
         registry_path=registry_path,
         runtime_root_arg=runtime_root_arg,
@@ -267,9 +276,14 @@ def defer_staged_replan_successor(
         role="agent",
         agent_id=settlement_identity.agent_id,
         status="deferred",
-        resume_when="resume_at:9999-12-31T23:59:59Z",
+        resume_when=STAGED_REPLAN_SUCCESSOR_RESUME_WHEN,
         reason="Staged replan successor awaiting writeback settlement.",
         update_operation_id=f"turn-replan-defer:{settlement_identity.effect_id}:{uuid4().hex[:12]}",
+        **(
+            {"update_expected_provider_revision": expected_provider_revision}
+            if expected_provider_revision
+            else {}
+        ),
     )
 
 
@@ -285,7 +299,16 @@ def materialize_replan_successor_before_refresh(
     staged_successor: dict[str, str] | None = None
     try:
         if spec.get("mode") == "create_successor":
-            tx = plan.get("transaction") if isinstance(plan.get("transaction"), Mapping) else {}
+            raw_oid = spec.get("outcome_id")
+            outcome_id = str(raw_oid) if isinstance(raw_oid, str) and raw_oid else ""
+            _validate_requested_outcome_id(
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                settlement_identity=settlement_identity,
+                requested_outcome_id=outcome_id or None,
+            )
+            raw_tx = plan.get("transaction")
+            tx = raw_tx if isinstance(raw_tx, Mapping) else {}
             turn_key = str(tx.get("turn_key") or "")
             if turn_key:
                 _save_replan_successor_turn_locator(
@@ -295,14 +318,13 @@ def materialize_replan_successor_before_refresh(
                     settlement_identity=settlement_identity,
                     todo_id=_staged_successor_todo_id(settlement_identity),
                     turn_key=turn_key,
+                    requested_outcome_id=outcome_id or None,
                 )
             created = _run_successor_add(spec, registry_path=registry_path, runtime_root_arg=runtime_root_arg,
                                        settlement_identity=settlement_identity, dry_run=False, staged_deferred=True)
             todo_id = str(created.get("todo_id") or "")
             if not todo_id:
                 return None, {"ok": False, "appended": False, "reason": "replan successor creation omitted todo_id"}
-            raw_oid = spec.get("outcome_id")
-            outcome_id = str(raw_oid) if isinstance(raw_oid, str) and raw_oid else ""
             if created.get("already_exists") or created.get("status") in {"recovered", "replayed"}:
                 if _lookup_todo_status(
                     registry_path=registry_path, runtime_root_arg=runtime_root_arg,
@@ -313,10 +335,6 @@ def materialize_replan_successor_before_refresh(
                         settlement_identity=settlement_identity, todo_id=todo_id,
                     )
             staged_successor = {"todo_id": todo_id, **({"outcome_id": outcome_id} if outcome_id else {})}
-            _link_successor_to_outcomes(
-                registry_path=registry_path, runtime_root=runtime_root, settlement_identity=settlement_identity,
-                todo_id=todo_id, requested_outcome_id=outcome_id or None,
-            )
             return staged_successor, None
         if spec.get("mode") == "settle_no_followup":
             prior_id = _staged_successor_todo_id(settlement_identity)
@@ -424,14 +442,16 @@ def build_replan_task_validator(
                 if spec.get("mode") == "create_successor":
                     _run_successor_add(spec, registry_path=registry_path, runtime_root_arg=runtime_root_arg,
                                        settlement_identity=settlement_identity, dry_run=True)
-                    if isinstance(spec.get("outcome_id"), str) and spec["outcome_id"]:
-                        _, outcomes, _ = _outcome_contract_snapshot(
-                            registry_path=registry_path, runtime_root=runtime_root,
-                            goal_id=settlement_identity.goal_id, agent_id=settlement_identity.agent_id,
-                        )
-                        match = next((o for o in outcomes if o.get("id") == spec["outcome_id"]), None)
-                        if match is None or match.get("owner_agent_id") != settlement_identity.agent_id:
-                            raise ValueError(f"replan_successor outcome_id {spec['outcome_id']!r} is unavailable")
+                    _validate_requested_outcome_id(
+                        registry_path=registry_path,
+                        runtime_root=runtime_root,
+                        settlement_identity=settlement_identity,
+                        requested_outcome_id=(
+                            spec["outcome_id"]
+                            if isinstance(spec.get("outcome_id"), str) and spec["outcome_id"]
+                            else None
+                        ),
+                    )
                     try:
                         preview = refresh_candidate(dict(result), dry_run=True)
                     except ReplanWritebackRejected as preview_exc:
