@@ -385,11 +385,15 @@ server.on("close", () => {
   clearTimeout(idleTimer);
   idleTimer = undefined;
   void (async () => {
+    // Abort active prompts before waiting for their RPC handlers to drain.
+    // Destroying a transport alone does not cancel native model/tool execution.
+    await hub.disposeAll();
     if (pendingRequests > 0) {
       await new Promise<void>((resolve) => {
         resolveDrain = resolve;
       });
     }
+    // An already-dispatched open may have completed during the drain.
     await hub.disposeAll();
     await retireRuntime({ infoPath, token, pid: process.pid, fingerprint });
   })().finally(() => process.exit(0));
