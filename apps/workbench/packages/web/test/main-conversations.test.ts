@@ -25,7 +25,9 @@ const {
   cleanReadableSummary,
   executeLoopSupervision,
   parseLoopSupervisionIntent,
+  selectTasksForStandingSupervision,
   supervisionActionsForTask,
+  useLoopMatterState,
   EMPTY_SCOPED_SUPERVISION_STATE,
 } = await import('../src/loopx/supervision.js');
 import type {
@@ -650,6 +652,7 @@ test('LoopSupervisionBar surfaces global OFF with settings link, replaces primar
         classifiedTasks: [],
         activeGrantsByTaskId: new Map<string, StewardSupervisionGrant>(),
         hasAnyLoopGrant: false,
+        standingIntent: null,
         eligibleTaskCount: 1,
         loopRecentEvents: [],
         supervisionUi: { ...EMPTY_SCOPED_SUPERVISION_STATE, panelOpen: true },
@@ -702,6 +705,7 @@ test('LoopSupervisionBar surfaces global OFF with settings link, replaces primar
         classifiedTasks: [],
         activeGrantsByTaskId: new Map([['t1', grantA]]),
         hasAnyLoopGrant: true,
+        standingIntent: null,
         eligibleTaskCount: 1,
         loopRecentEvents: [],
         supervisionUi: { ...EMPTY_SCOPED_SUPERVISION_STATE, panelOpen: true },
@@ -755,4 +759,230 @@ test('LoopSupervisionBar surfaces global OFF with settings link, replaces primar
   assert.deepEqual(openedThreads, ['child-1']);
   assert.equal(openedApprovals, 1);
   inline.unmount();
+});
+
+test('selectTasksForStandingSupervision bridges eligible new tasks, respects post-arm revocations, and skips non-supervisable or attempted tasks', () => {
+  const armed = { armedAt: '2026-12-04T10:00:00.000Z', source: 'chat_input' as const };
+  const tasks = [
+    makeTask({ id: 't-new-ro', title: 'New readonly', status: 'running', readonly: true }),
+    makeTask({ id: 't-active', title: 'Already granted', status: 'running' }),
+    makeTask({ id: 't-revoked-after', title: 'Revoked after arm', status: 'running' }),
+    makeTask({ id: 't-revoked-before', title: 'Revoked before arm', status: 'idle' }),
+    makeTask({ id: 't-done', title: 'Completed', status: 'completed' }),
+    makeTask({ id: 't-wait', title: 'Approval wait', status: 'awaiting_approval' }),
+    makeTask({ id: 't-fenced', title: 'Fenced', status: 'running', supervisionFenced: true }),
+    makeTask({ id: 't-attempted', title: 'Already attempted', status: 'running' }),
+  ];
+  const grants: StewardSupervisionGrant[] = [
+    {
+      taskId: 't-active',
+      threadId: 'c1',
+      scopeCwd: '/tmp/proj',
+      scopeRevision: 'r1',
+      actions: ['retry', 'continue'],
+      grantedAt: '2026-12-04T09:50:00.000Z',
+      revokedAt: null,
+      revokedReason: null,
+      updatedAt: '2026-12-04T09:50:00.000Z',
+    },
+    {
+      taskId: 't-revoked-after',
+      threadId: 'c2',
+      scopeCwd: '/tmp/proj',
+      scopeRevision: 'r1',
+      actions: ['retry', 'continue'],
+      grantedAt: '2026-12-04T10:00:01.000Z',
+      revokedAt: '2026-12-04T10:01:00.000Z',
+      revokedReason: 'manual_revoke',
+      updatedAt: '2026-12-04T10:01:00.000Z',
+    },
+    {
+      taskId: 't-revoked-before',
+      threadId: 'c3',
+      scopeCwd: '/tmp/proj',
+      scopeRevision: 'r1',
+      actions: ['retry', 'continue'],
+      grantedAt: '2026-12-04T09:00:00.000Z',
+      revokedAt: '2026-12-04T09:30:00.000Z',
+      revokedReason: 'old_revoke',
+      updatedAt: '2026-12-04T09:30:00.000Z',
+    },
+  ];
+
+  assert.deepEqual(selectTasksForStandingSupervision(tasks, grants, null, new Set()), []);
+  const selected = selectTasksForStandingSupervision(tasks, grants, armed, new Set(['t-attempted']));
+  assert.deepEqual(
+    selected.map((task) => task.id),
+    ['t-new-ro', 't-revoked-before'],
+  );
+  assert.deepEqual(supervisionActionsForTask(selected[0]!), ['retry', 'continue']);
+});
+
+test('zero-subtask standing intent bridges subsequent same-loop tasks (respecting readonly), isolates Loop B, and stops after explicit revoke', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  const storageMap = new Map<string, string>();
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { storageMap.set(k, v); },
+      removeItem: (k: string) => { storageMap.delete(k); },
+    },
+  });
+
+  try {
+    const threadA = makeThread({ id: 'th-a', title: 'Loop A' });
+    const threadB = makeThread({ id: 'th-b', title: 'Loop B' });
+    const tasksByScope: Record<string, StewardTaskRecord[]> = {
+      'th-a:goal-a': [],
+      'th-b:goal-b': [makeTask({ id: 'tb-1', title: 'Loop B task', status: 'running' })],
+    };
+    const grants: StewardSupervisionGrant[] = [];
+    const grantedCalls: Array<{ taskId: string; actions: string[] }> = [];
+    const revokedCalls: string[] = [];
+
+    const fakeApi = {
+      demo: false,
+      stewardSurface: async () => emptySurface({ supervisionEnabled: true }),
+      stewardTasks: async (q?: { goalId?: string; parentThreadId?: string }) => ({
+        tasks: [...(tasksByScope[`${q?.parentThreadId}:${q?.goalId}`] ?? [])],
+      }),
+      stewardSupervisionStatus: async (): Promise<StewardSupervisionStatus> => ({
+        enabled: true,
+        intervalMs: 30_000,
+        maxTransientRetries: 1,
+        maxReviewReworkRounds: 1,
+        noProgressThreshold: 3,
+        activeGrants: grants.filter((g) => g.revokedAt === null),
+        activeAlerts: [],
+        pendingQuestions: [],
+        escalatedReviews: [],
+        scheduledRetries: [],
+        recentEvents: [],
+      }),
+      stewardSupervisionGrants: async (activeOnly?: boolean) => ({
+        grants: activeOnly ? grants.filter((g) => g.revokedAt === null) : [...grants],
+      }),
+      stewardGrantTaskSupervision: async (taskId: string, body?: { actions?: string[]; scopeCwd?: string }) => {
+        grantedCalls.push({ taskId, actions: body?.actions ?? [] });
+        const now = new Date().toISOString();
+        const grant: StewardSupervisionGrant = {
+          taskId,
+          threadId: `child-${taskId}`,
+          scopeCwd: body?.scopeCwd ?? '/tmp/proj',
+          scopeRevision: 'rev1',
+          actions: (body?.actions ?? ['retry', 'continue']) as StewardSupervisionGrant['actions'],
+          grantedAt: now,
+          revokedAt: null,
+          revokedReason: null,
+          updatedAt: now,
+        };
+        const idx = grants.findIndex((g) => g.taskId === taskId);
+        if (idx >= 0) grants[idx] = grant;
+        else grants.push(grant);
+        return grant;
+      },
+      stewardRevokeTaskSupervision: async (taskId: string) => {
+        revokedCalls.push(taskId);
+        const now = new Date().toISOString();
+        const idx = grants.findIndex((g) => g.taskId === taskId);
+        if (idx >= 0) grants[idx] = { ...grants[idx]!, revokedAt: now, updatedAt: now };
+        return { ok: true, taskId, grant: grants[idx] ?? null };
+      },
+    } as unknown as Api;
+
+    let latestState: ReturnType<typeof useLoopMatterState> | null = null;
+    function Harness(props: { thread: Thread; goalId: string; refreshTick: number }) {
+      const state = useLoopMatterState({
+        api: fakeApi,
+        thread: props.thread,
+        goalId: props.goalId,
+        threads: [threadA, threadB],
+        refreshTick: props.refreshTick,
+        onChanged: () => {},
+      });
+      latestState = state;
+      return createElement(LoopSupervisionBar, {
+        goalId: props.goalId,
+        state,
+        attention: undefined,
+        onOpenGeneralSettings: () => {},
+        onOpenApprovals: () => {},
+      });
+    }
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(createElement(Harness, { thread: threadA, goalId: 'goal-a', refreshTick: 0 }));
+      await tick();
+      await tick();
+    });
+
+    // 1. Arm supervision on Loop A while it has 0 subtasks.
+    await act(async () => {
+      await latestState!.runSupervision('supervise', 'chat_input');
+      await tick();
+      await tick();
+    });
+    assert.ok(latestState!.standingIntent, 'standing intent should be armed at 0 subtasks');
+    assert.equal(grantedCalls.length, 0, 'no grants issued while 0 subtasks exist');
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'loop-supervise-bar' }).props['data-standing-intent'], 'armed');
+    assert.ok(renderer.root.findByProps({ 'data-testid': 'loop-supervise-coverage-note' }));
+    assert.ok(renderer.root.findByProps({ 'data-testid': 'loop-supervise-active-btn' }));
+    assert.ok(renderer.root.findByProps({ 'data-testid': 'loop-supervise-revoke-btn' }));
+
+    // 2. Spawn a readonly task in Loop A -> standing intent automatically bridges per-task grant without expanding permissions.
+    tasksByScope['th-a:goal-a'] = [makeTask({ id: 'ta-ro', title: 'Readonly inspect', status: 'running', readonly: true })];
+    await act(async () => {
+      renderer.update(createElement(Harness, { thread: threadA, goalId: 'goal-a', refreshTick: 1 }));
+      await tick();
+      await tick();
+      await tick();
+    });
+    assert.deepEqual(grantedCalls, [{ taskId: 'ta-ro', actions: ['retry', 'continue'] }]);
+    assert.equal(latestState!.supervisionUi.autoGrantedCount, 1);
+
+    // 3. Switch to Loop B -> Loop B task MUST NOT receive any grant.
+    await act(async () => {
+      renderer.update(createElement(Harness, { thread: threadB, goalId: 'goal-b', refreshTick: 2 }));
+      await tick();
+      await tick();
+    });
+    assert.equal(latestState!.standingIntent, null);
+    assert.deepEqual(grantedCalls, [{ taskId: 'ta-ro', actions: ['retry', 'continue'] }]);
+
+    // 4. Switch back to Loop A, explicitly revoke -> clears standing intent + revokes ta-ro -> next task is NOT auto-granted.
+    await act(async () => {
+      renderer.update(createElement(Harness, { thread: threadA, goalId: 'goal-a', refreshTick: 3 }));
+      await tick();
+      await tick();
+    });
+    await act(async () => {
+      await latestState!.runSupervision('revoke', 'top_bar');
+      await tick();
+      await tick();
+    });
+    assert.equal(latestState!.standingIntent, null);
+    assert.deepEqual(revokedCalls, ['ta-ro']);
+
+    tasksByScope['th-a:goal-a'] = [
+      ...tasksByScope['th-a:goal-a']!,
+      makeTask({ id: 'ta-after-revoke', title: 'After revoke', status: 'running' }),
+    ];
+    await act(async () => {
+      renderer.update(createElement(Harness, { thread: threadA, goalId: 'goal-a', refreshTick: 4 }));
+      await tick();
+      await tick();
+    });
+    assert.deepEqual(grantedCalls, [{ taskId: 'ta-ro', actions: ['retry', 'continue'] }]);
+    renderer.unmount();
+  } finally {
+    if (prevStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
+    }
+  }
 });

@@ -257,7 +257,7 @@ const rewritePrompt = (text) => {
   if (text.includes('请帮我派一个子 Agent 做接口时延巡检')) {
     return 'model-dispatch claude 接口时延巡检 | 检查支付接口时延与异常率';
   }
-  if (text.includes('核对风控依赖安装') && !text.includes('approve')) {
+  if (text.includes('Task: 核对风控依赖安装') && !text.includes('approve')) {
     return text + '\\napprove';
   }
   return text;
@@ -742,4 +742,281 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
       },
     }),
   );
+});
+
+test('zero-subtask supervision lifecycle: arm at 0 tasks -> same-loop bridging (readonly ceiling), Loop D isolation, reload/switch/page-close-reopen/cross-browser boundaries, and revoke stop', async () => {
+  let uiTickRequests = 0;
+  const ctx2 = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  ctx2.on('request', (req) => {
+    if (req.method() === 'POST' && req.url().includes('/api/steward/supervision/tick')) {
+      uiTickRequests += 1;
+    }
+  });
+
+  async function waitForGrant(taskId, timeoutMs = 10_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const status = await (await api(daemon, '/api/steward/supervision')).json();
+      const found = (status.activeGrants ?? []).find((g) => g.taskId === taskId);
+      if (found) return found;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    throw new Error(`Timed out waiting for active supervision grant on task ${taskId}`);
+  }
+
+  let page2 = await ctx2.newPage();
+  let ctx3 = null;
+  try {
+    await openUi(page2, daemon);
+    const sidebar2 = page2.locator('.sidebar');
+    const confirmDialog2 = page2.locator('.goal-confirm');
+    const dock2 = page2.locator('.main-dock');
+
+    // Create Loop C (starts with 0 subtasks).
+    await sidebar2.getByRole('button', { name: '新 loop', exact: true }).click();
+    await page2.locator('.composer textarea').fill('零子任务督办验证');
+    await page2.locator('.composer textarea').press('Enter');
+    await confirmDialog2.waitFor({ timeout: 10_000 });
+    await confirmDialog2.locator('.goal-confirm-note.ok').waitFor({ timeout: 10_000 });
+    await confirmDialog2.getByRole('button', { name: '创建 Goal 并开始' }).click();
+    await confirmDialog2.waitFor({ state: 'detached', timeout: 10_000 });
+    await dock2.waitFor({ timeout: 10_000 });
+    const goalIdC = await dock2.getAttribute('data-goal-id');
+    const threadIdC = await dock2.getAttribute('data-thread-id');
+    assert.ok(goalIdC && threadIdC, 'expected goalIdC & threadIdC');
+
+    // Create Loop D (isolated control loop, also starts with 0 subtasks).
+    await sidebar2.getByRole('button', { name: '新 loop', exact: true }).click();
+    await page2.locator('.composer textarea').fill('隔离对照事项');
+    await page2.locator('.composer textarea').press('Enter');
+    await confirmDialog2.waitFor({ timeout: 10_000 });
+    await confirmDialog2.locator('.goal-confirm-note.ok').waitFor({ timeout: 10_000 });
+    await confirmDialog2.getByRole('button', { name: '创建 Goal 并开始' }).click();
+    await confirmDialog2.waitFor({ state: 'detached', timeout: 10_000 });
+    await page2.waitForFunction((prev) => document.querySelector('.main-dock')?.getAttribute('data-goal-id') !== prev, goalIdC);
+    const goalIdD = await dock2.getAttribute('data-goal-id');
+    const threadIdD = await dock2.getAttribute('data-thread-id');
+    assert.ok(goalIdD && threadIdD && goalIdD !== goalIdC);
+
+    // 1. Switch to Loop C while it has 0 subtasks -> say 「帮我督办」 in chat!
+    await sidebar2.locator(`[data-thread-id="${threadIdC}"] button.thread-item`).click();
+    await page2.waitForFunction((g) => document.querySelector('.main-dock')?.getAttribute('data-goal-id') === g, goalIdC);
+
+    const beforeMsgsC = await page2.locator('.msg.user').count();
+    await page2.locator('.composer textarea').fill('帮我督办');
+    await page2.locator('.composer textarea').press('Enter');
+    await page2.waitForFunction(
+      () => document.querySelector('[data-testid="loop-supervise-bar"]')?.getAttribute('data-standing-intent') === 'armed',
+      { timeout: 10_000 },
+    );
+    assert.equal(await page2.locator('.msg.user').count(), beforeMsgsC, '0-subtask chat 帮我督办 must not post fake user chat turn');
+    await page2.getByTestId('loop-supervise-active-btn').waitFor({ timeout: 5_000 });
+    assert.equal(await page2.getByTestId('loop-supervise-btn').count(), 0);
+    await page2.getByTestId('loop-supervise-coverage-note').waitFor({ timeout: 5_000 });
+    assert.ok((await page2.getByTestId('loop-supervise-receipt').innerText()).includes('当前 0 个子任务'));
+    const statusAtZero = await (await api(daemon, '/api/steward/supervision')).json();
+    assert.equal(statusAtZero.activeGrants.length, 0, 'zero subtasks must not fabricate any backend grant');
+
+    // 2. While Loop C is open, spawn a read_only subtask WITHOUT clicking 帮我督办 again -> auto-grants with readonly ceiling only!
+    await page2.getByTestId('main-dock-tab-dispatch').click();
+    await page2.getByTestId('main-dock-toggle-dispatch-form').click();
+    const trayC = page2.getByTestId('main-dock-tray-dispatch');
+    await trayC.getByLabel('目标 Agent').selectOption('claude');
+    await trayC.getByLabel('子任务权限').selectOption('read_only');
+    await trayC.locator('.main-dock-input').fill('只读巡检首单');
+    await trayC.locator('.main-dock-submit').click();
+    const rowC1 = trayC.locator('.main-dock-task-row').first();
+    await rowC1.waitFor({ timeout: 10_000 });
+    const taskIdC1 = await rowC1.getAttribute('data-task-id');
+    assert.ok(taskIdC1);
+
+    const grantC1 = await waitForGrant(taskIdC1);
+    assert.deepEqual(grantC1.actions, ['retry', 'continue'], 'readonly task must NEVER expand beyond retry+continue');
+    await page2.getByTestId('loop-supervise-auto-granted').waitFor({ timeout: 5_000 });
+    await page2.locator('.main-dock-close').click();
+
+    // 3. Switch to Loop D -> verify standingIntent is OFF and spawning a task in Loop D receives ZERO grants!
+    await sidebar2.locator(`[data-thread-id="${threadIdD}"] button.thread-item`).click();
+    await page2.waitForFunction((g) => document.querySelector('.main-dock')?.getAttribute('data-goal-id') === g, goalIdD);
+    assert.equal(await page2.getByTestId('loop-supervise-bar').getAttribute('data-standing-intent'), 'off');
+
+    await page2.getByTestId('main-dock-tab-dispatch').click();
+    await page2.getByTestId('main-dock-toggle-dispatch-form').click();
+    const trayD = page2.getByTestId('main-dock-tray-dispatch');
+    await trayD.getByLabel('目标 Agent').selectOption('claude');
+    await trayD.getByLabel('子任务权限').selectOption('auto_edit');
+    await trayD.locator('.main-dock-input').fill('隔离对照子任务');
+    await trayD.locator('.main-dock-submit').click();
+    const rowD1 = trayD.locator('.main-dock-task-row').first();
+    await rowD1.waitFor({ timeout: 10_000 });
+    const taskIdD1 = await rowD1.getAttribute('data-task-id');
+    assert.ok(taskIdD1);
+    await page2.waitForTimeout(500);
+    const statusAfterD = await (await api(daemon, '/api/steward/supervision')).json();
+    assert.equal(statusAfterD.activeGrants.some((g) => g.taskId === taskIdD1), false, 'Loop D task must NEVER inherit Loop C intent');
+
+    // 4. While still viewing Loop D (Loop C inactive), spawn a new read_only task under Loop C via daemon API:
+    // honest boundary: NOT granted while viewing Loop D; auto-granted immediately upon switching back to Loop C!
+    const handoffSwitched = await (
+      await api(daemon, '/api/steward/handoff', {
+        method: 'POST',
+        body: JSON.stringify({
+          mode: 'spawn',
+          agent: 'claude',
+          title: '切走期间新增巡检',
+          objective: '验证切回原 loop 后补授',
+          readonly: true,
+          permissionMode: 'read_only',
+          returnRoute: {
+            channel: 'main_conversation',
+            goalId: goalIdC,
+            parentThreadId: threadIdC,
+            originId: threadIdC,
+          },
+        }),
+      })
+    ).json();
+    const taskIdCSwitched = handoffSwitched.task?.id;
+    assert.ok(taskIdCSwitched, `expected taskIdCSwitched, got ${JSON.stringify(handoffSwitched)}`);
+    await page2.waitForTimeout(450);
+    const statusWhileOnD = await (await api(daemon, '/api/steward/supervision')).json();
+    assert.equal(
+      statusWhileOnD.activeGrants.some((g) => g.taskId === taskIdCSwitched),
+      false,
+      'task spawned in Loop C while viewing Loop D is not granted until returning to Loop C',
+    );
+
+    // Switch back to Loop C -> reload (F5) -> verify standingIntent persists AND taskIdCSwitched auto-grants!
+    await sidebar2.locator(`[data-thread-id="${threadIdC}"] button.thread-item`).click();
+    await page2.waitForFunction((g) => document.querySelector('.main-dock')?.getAttribute('data-goal-id') === g, goalIdC);
+    const grantCSwitched = await waitForGrant(taskIdCSwitched);
+    assert.deepEqual(grantCSwitched.actions, ['retry', 'continue']);
+
+    await page2.reload();
+    await sidebar2.locator(`[data-thread-id="${threadIdC}"] button.thread-item`).click();
+    await page2.waitForFunction((g) => document.querySelector('.main-dock')?.getAttribute('data-goal-id') === g, goalIdC);
+    assert.equal(await page2.getByTestId('loop-supervise-bar').getAttribute('data-standing-intent'), 'armed');
+
+    // 5. Close page completely -> spawn a new read_only task under Loop C while ZERO pages are open!
+    await page2.close();
+    const handoffClosed = await (
+      await api(daemon, '/api/steward/handoff', {
+        method: 'POST',
+        body: JSON.stringify({
+          mode: 'spawn',
+          agent: 'claude',
+          title: '关页期间新增巡检',
+          objective: '验证关闭页面与重新打开覆盖边界',
+          readonly: true,
+          permissionMode: 'read_only',
+          returnRoute: {
+            channel: 'main_conversation',
+            goalId: goalIdC,
+            parentThreadId: threadIdC,
+            originId: threadIdC,
+          },
+        }),
+      })
+    ).json();
+    const taskIdCClosed = handoffClosed.task?.id;
+    assert.ok(taskIdCClosed, `expected taskIdCClosed, got ${JSON.stringify(handoffClosed)}`);
+    await new Promise((r) => setTimeout(r, 450));
+    const statusWhileClosed = await (await api(daemon, '/api/steward/supervision')).json();
+    assert.equal(
+      statusWhileClosed.activeGrants.some((g) => g.taskId === taskIdCClosed),
+      false,
+      'honest boundary: backend per-task table does NOT auto-grant tasks spawned while browser is closed',
+    );
+    assert.equal(
+      statusWhileClosed.activeGrants.some((g) => g.taskId === taskIdC1),
+      true,
+      'already-granted task persists in SQLite while browser is closed',
+    );
+
+    // Reopen Loop C in the SAME browser context -> standingIntent loads from localStorage and bridges taskIdCClosed!
+    page2 = await ctx2.newPage();
+    await openUi(page2, daemon);
+    await page2.locator(`.sidebar [data-thread-id="${threadIdC}"] button.thread-item`).click();
+    await page2.waitForFunction((g) => document.querySelector('.main-dock')?.getAttribute('data-goal-id') === g, goalIdC);
+    const grantCClosed = await waitForGrant(taskIdCClosed);
+    assert.deepEqual(grantCClosed.actions, ['retry', 'continue']);
+
+    // 6. Fresh browser context (another device / cleared storage): standingIntent is OFF, while SQLite grants remain visible!
+    ctx3 = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const page3 = await ctx3.newPage();
+    await openUi(page3, daemon);
+    await page3.locator(`.sidebar [data-thread-id="${threadIdC}"] button.thread-item`).click();
+    await page3.waitForFunction((g) => document.querySelector('.main-dock')?.getAttribute('data-goal-id') === g, goalIdC);
+    assert.equal(
+      await page3.getByTestId('loop-supervise-bar').getAttribute('data-standing-intent'),
+      'off',
+      'honest boundary: another browser/device does not inherit localStorage standing intent',
+    );
+    await page3.getByTestId('loop-supervise-active-btn').waitFor({ timeout: 5_000 });
+    await ctx3.close();
+    ctx3 = null;
+
+    // 7. Explicit 「停止督办」 in Loop C clears standingIntent + revokes all Loop C grants; next task is NOT auto-granted!
+    await page2.locator('.composer textarea').fill('停止督办');
+    await page2.locator('.composer textarea').press('Enter');
+    await page2.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="loop-supervise-bar"]')?.getAttribute('data-standing-intent') === 'off' &&
+        document.querySelector('[data-testid="loop-supervise-receipt"]')?.getAttribute('data-mode') === 'revoke',
+      { timeout: 10_000 },
+    );
+    const statusAfterStop = await (await api(daemon, '/api/steward/supervision')).json();
+    assert.equal(statusAfterStop.enabled, true, 'stopping Loop C must keep global switch unchanged');
+    assert.equal(
+      statusAfterStop.activeGrants.filter((g) => [taskIdC1, taskIdCSwitched, taskIdCClosed].includes(g.taskId)).length,
+      0,
+      'all Loop C grants must be revoked on 停止督办',
+    );
+
+    const handoffAfterStop = await (
+      await api(daemon, '/api/steward/handoff', {
+        method: 'POST',
+        body: JSON.stringify({
+          mode: 'spawn',
+          agent: 'claude',
+          title: '撤销后新增子任务',
+          objective: '验证撤销后不再自动补授',
+          readonly: true,
+          permissionMode: 'read_only',
+          returnRoute: {
+            channel: 'main_conversation',
+            goalId: goalIdC,
+            parentThreadId: threadIdC,
+            originId: threadIdC,
+          },
+        }),
+      })
+    ).json();
+    const taskIdCAfterStop = handoffAfterStop.task?.id;
+    assert.ok(taskIdCAfterStop);
+    await page2.waitForTimeout(700);
+    const statusFinal = await (await api(daemon, '/api/steward/supervision')).json();
+    assert.equal(statusFinal.activeGrants.some((g) => g.taskId === taskIdCAfterStop), false, 'task after revoke must NOT auto-grant');
+    assert.equal(statusFinal.activeGrants.some((g) => g.taskId === taskIdD1), false, 'Loop D remains untouched');
+    assert.equal(uiTickRequests, 0, 'UI must NEVER call global /api/steward/supervision/tick');
+
+    console.log(
+      JSON.stringify({
+        timingE2eEvidence: {
+          goalIdC,
+          threadIdC,
+          taskIdC1,
+          taskIdCSwitched,
+          taskIdCClosed,
+          taskIdCAfterStop,
+          goalIdD,
+          taskIdD1,
+          uiTickRequests,
+        },
+      }),
+    );
+  } finally {
+    await ctx3?.close().catch(() => {});
+    await ctx2.close().catch(() => {});
+  }
 });

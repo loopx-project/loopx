@@ -13,14 +13,20 @@ export interface LoopSupervisionBarProps {
 
 function summarizeReceipt(receipt: LoopSupervisionOutcome): string {
   if (receipt.mode === 'revoke') {
-    if (receipt.revokedTaskIds.length === 0) return t('mainConv.supervise.receiptRevokedNone');
+    if (receipt.revokedTaskIds.length === 0) {
+      return receipt.clearedStandingIntent
+        ? t('mainConv.supervise.receiptClearedIntentOnly')
+        : t('mainConv.supervise.receiptRevokedNone');
+    }
     return t('mainConv.supervise.receiptRevoked', receipt.revokedTaskIds.length);
   }
   if (receipt.stoppedForApproval) {
     return t('mainConv.supervise.receiptStoppedApproval', receipt.pendingApprovalsCount);
   }
   if (receipt.noEligibleTasks) {
-    return t('mainConv.supervise.receiptNoTasks');
+    return receipt.globalEnabled
+      ? t('mainConv.supervise.receiptArmedNoTasksGlobalOn')
+      : t('mainConv.supervise.receiptArmedNoTasksGlobalOff');
   }
   if (!receipt.globalEnabled) {
     return t(
@@ -52,6 +58,7 @@ export function LoopSupervisionBar({
     approvalCards,
     activeGrantsByTaskId,
     hasAnyLoopGrant,
+    standingIntent,
     eligibleTaskCount,
     loopRecentEvents,
     supervisionUi,
@@ -61,29 +68,35 @@ export function LoopSupervisionBar({
 
   const activeGrantCount = activeGrantsByTaskId.size;
   const pendingCount = approvalCards.length;
+  const isArmedWaitingTasks = Boolean(standingIntent) && eligibleTaskCount === 0 && pendingCount === 0;
   const isFullySupervised =
     globalSupervisionEnabled &&
     eligibleTaskCount > 0 &&
     activeGrantCount === eligibleTaskCount &&
     pendingCount === 0;
+  const showActiveButton = isFullySupervised || (isArmedWaitingTasks && globalSupervisionEnabled);
 
   const summaryTone = pendingCount > 0
     ? 'is-waiting'
-    : isFullySupervised || (globalSupervisionEnabled && activeGrantCount > 0)
+    : isFullySupervised || (globalSupervisionEnabled && (activeGrantCount > 0 || isArmedWaitingTasks))
       ? 'is-active'
-      : activeGrantCount > 0
+      : activeGrantCount > 0 || isArmedWaitingTasks
         ? 'is-partial'
         : 'is-off';
 
   const summaryText = pendingCount > 0
     ? t('mainConv.supervise.statusWaiting', pendingCount)
-    : globalSupervisionEnabled && activeGrantCount > 0
-      ? t('mainConv.supervise.statusActive', activeGrantCount, eligibleTaskCount)
-      : !globalSupervisionEnabled && activeGrantCount > 0
-        ? t('mainConv.supervise.statusGrantedGlobalOff', activeGrantCount, eligibleTaskCount)
-        : globalSupervisionEnabled
-          ? t('mainConv.supervise.statusGlobalOnIdle')
-          : t('mainConv.supervise.statusGlobalOff');
+    : isArmedWaitingTasks
+      ? globalSupervisionEnabled
+        ? t('mainConv.supervise.statusArmedWaitingTasks')
+        : t('mainConv.supervise.statusArmedGlobalOff')
+      : globalSupervisionEnabled && activeGrantCount > 0
+        ? t('mainConv.supervise.statusActive', activeGrantCount, eligibleTaskCount)
+        : !globalSupervisionEnabled && activeGrantCount > 0
+          ? t('mainConv.supervise.statusGrantedGlobalOff', activeGrantCount, eligibleTaskCount)
+          : globalSupervisionEnabled
+            ? t('mainConv.supervise.statusGlobalOnIdle')
+            : t('mainConv.supervise.statusGlobalOff');
 
   return (
     <section
@@ -91,7 +104,8 @@ export function LoopSupervisionBar({
       data-testid="loop-supervise-bar"
       data-goal-id={goalId}
       data-global-supervision={globalSupervisionEnabled ? 'on' : 'off'}
-      data-supervision-active={isFullySupervised ? 'true' : 'false'}
+      data-supervision-active={showActiveButton ? 'true' : 'false'}
+      data-standing-intent={standingIntent ? 'armed' : 'off'}
       aria-label={t('mainConv.supervise.label')}
     >
       <div className="loop-supervise-bar">
@@ -119,7 +133,7 @@ export function LoopSupervisionBar({
               <span>{t('mainConv.supervise.openSettings')}</span>
             </button>
           )}
-          {isFullySupervised ? (
+          {showActiveButton ? (
             <button
               type="button"
               className="loop-supervise-btn is-active"
@@ -127,7 +141,7 @@ export function LoopSupervisionBar({
               onClick={() => setSupervisionPanelOpen(!supervisionUi.panelOpen)}
             >
               <IconCheck size={13} />
-              <span>{t('mainConv.supervise.activeCta')}</span>
+              <span>{isArmedWaitingTasks ? t('mainConv.supervise.armedCta') : t('mainConv.supervise.activeCta')}</span>
             </button>
           ) : (
             <button
@@ -177,7 +191,17 @@ export function LoopSupervisionBar({
             <code className="loop-supervise-goal-id">{goalId}</code>
           </div>
 
+          <p className="loop-supervise-boundary" data-testid="loop-supervise-coverage-note">
+            {t('mainConv.supervise.coverageHint')}
+          </p>
+
           <p className="loop-supervise-boundary">{t('mainConv.supervise.boundaryHint')}</p>
+
+          {supervisionUi.autoGrantedCount > 0 && (
+            <p className="loop-supervise-note" data-testid="loop-supervise-auto-granted">
+              {t('mainConv.supervise.autoGrantedNote', supervisionUi.autoGrantedCount)}
+            </p>
+          )}
 
           {attention?.recommendedAction && (
             <p className="loop-supervise-rec">
@@ -231,7 +255,7 @@ export function LoopSupervisionBar({
                 {t('mainConv.supervise.handleApprovals', pendingCount)}
               </button>
             )}
-            {hasAnyLoopGrant && (
+            {(hasAnyLoopGrant || standingIntent) && (
               <button
                 type="button"
                 className="main-dock-action-btn"
@@ -239,7 +263,7 @@ export function LoopSupervisionBar({
                 disabled={supervisionUi.busy}
                 onClick={() => void runSupervision('revoke', 'top_bar')}
               >
-                {t('mainConv.supervise.revokeLoop')}
+                {hasAnyLoopGrant ? t('mainConv.supervise.revokeLoop') : t('mainConv.supervise.cancelIntent')}
               </button>
             )}
           </div>
