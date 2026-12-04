@@ -22,6 +22,22 @@ test("native Todos are positioned by creation instant, not by stored id order", 
   ]);
 });
 
+test("creation instants keep microseconds within one millisecond", () => {
+  const items = canonicalTodoReadItems([
+    record("todo_a", "2026-12-03T16:48:27.000900+08:00"),
+    record("todo_b", "2026-12-03T16:48:27.000100+08:00"),
+    record("todo_c", "2026-12-03T16:48:27.000500"),
+  ]);
+  // A naive time is UTC, as in the Python Markdown projection: todo_c is
+  // eight hours after the other two.
+  assert.deepEqual(items.map(item => item.index), [2, 1, 3]);
+});
+
+test("invalid creation times sort last", () => {
+  const items = canonicalTodoReadItems([record("todo_a", "not a time"), record("todo_b", "2026-12-03T09:00:00Z")]);
+  assert.deepEqual(items.map(item => item.index), [2, 1]);
+});
+
 test("equal or missing creation times keep stored order", () => {
   const items = canonicalTodoReadItems([record("todo_a", "2026-12-03T09:00:00Z"),
     record("todo_b", "2026-12-03T09:00:00Z"), record("todo_c"), record("todo_d")]);

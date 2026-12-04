@@ -12,11 +12,11 @@ from typing import Any, Iterable, cast
 
 import hashlib
 import json
-import math
 import re
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
+from ..runtime.time import parse_timestamp
 from ..coordination.coordination_state_contract import (
     TODO_CANONICAL_READ_RECORD_FIELDS,
     TODO_CANONICAL_REQUIRED_READ_FIELDS,
@@ -194,18 +194,19 @@ def _validate_projection_decision_scope(
         ) from exc
 
 
-def _created_at_seconds(record: Mapping[str, object]) -> float:
-    raw = record.get("created_at")
-    if not isinstance(raw, str):
-        return math.inf
-    try:
-        created = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return math.inf
-    return created.timestamp() if created.tzinfo is not None else math.inf
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
-def _record_sort_key(record: Mapping[str, object]) -> tuple[int, float, str]:
+def _created_at_micros(record: Mapping[str, object]) -> tuple[int, int]:
+    # Same instant rule as the TypeScript read codec (parseTodoTimestampMicros):
+    # exact microseconds, naive times as UTC, missing or invalid last.
+    parsed = parse_timestamp(record.get("created_at")) if isinstance(record.get("created_at"), str) else None
+    if parsed is None:
+        return (1, 0)
+    return (0, (parsed - _UNIX_EPOCH) // timedelta(microseconds=1))
+
+
+def _record_sort_key(record: Mapping[str, object]) -> tuple[int, tuple[int, int], str]:
     # A native record has no persisted index and its id is a content hash, so
     # creation time keeps a planner's equal-priority steps in written order.
     raw_index = record.get("index")
@@ -213,7 +214,7 @@ def _record_sort_key(record: Mapping[str, object]) -> tuple[int, float, str]:
         index = int(raw_index) if isinstance(raw_index, (str, int)) else 2**31 - 1
     except (TypeError, ValueError):
         index = 2**31 - 1
-    return index, _created_at_seconds(record), str(record.get("todo_id") or "")
+    return index, _created_at_micros(record), str(record.get("todo_id") or "")
 
 
 def _render_record(
