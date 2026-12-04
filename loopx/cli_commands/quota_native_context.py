@@ -274,14 +274,12 @@ def project_saved_context_capture(
         transport = _capture_selection_transport_template(payload, args, capture_root=root)
         presentation = payload
         if args.initial_read and activation["progressive_enabled"] and not complete:
-            from .quota_presentation import _project_quota_cli_payload
-            from ..control_plane.quota.turn_envelope import project_captured_replan_cli_view
+            from .quota_presentation import project_saved_quota_initial_view
 
             # Keep the saved bytes intact. Stage unstaged readers against the
             # exact path just verified here, including a digest-bound copy.
-            presentation = _project_quota_cli_payload(
-                project_captured_replan_cli_view(payload, captured_decision_path=str(path)),
-                argparse.Namespace(quota_command="should-run"), detail_sections, None,
+            presentation = project_saved_quota_initial_view(
+                payload, detail_sections, captured_decision_path=str(path),
             )
             if "host_poll_receipt" in payload:
                 presentation["host_poll_receipt"] = payload["host_poll_receipt"]

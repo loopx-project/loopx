@@ -43,6 +43,11 @@
 .goal-agent-work-page .attached-conversation-heading h2 {overflow-wrap: anywhere;}
 .agent-work-navigation {display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0;}
 .agent-work-navigation select, .agent-work-directory button {font: inherit; border: 1px solid var(--pw-line); background: var(--pw-card); color: var(--pw-text); border-radius: 6px; padding: 8px 12px; min-height: 44px; max-width: 100%;}
+.agent-next-action {display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 12px; border-bottom: 1px solid var(--pw-line); min-width: 0;}
+.agent-next-action strong {font-weight: 500; font-size: var(--text-caption); color: var(--pw-muted);}
+.agent-next-action p {margin: 4px 0 0; overflow-wrap: anywhere;}
+.agent-next-action button {flex: none; display: grid; place-items: center; width: 44px; height: 44px; background: transparent; color: var(--pw-text); border: 0; border-radius: 6px; cursor: pointer;}
+.agent-next-action button:hover {background: var(--pw-hover);}
 .agent-work-directory {display: grid; gap: 10px; padding-block: 20px; min-width: 0;}
 .agent-work-directory-row {display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--pw-line); border-radius: 8px; background: var(--pw-card); min-width: 0;}
 .agent-work-directory-top {display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0;}
