@@ -115,7 +115,8 @@ if [[ "$profile_root" == *'\'* ]]; then
   echo 'install: Node cannot load plugin exports from this profile path; select a DSH_HOME without a literal backslash' >&2
   exit 2
 fi
-output_dir="$profile_root/.loopx-archives"
+archive_store=".loopx-archives"
+output_dir="$profile_root/$archive_store"
 mkdir -p "$output_dir"
 pack_dir="$(mktemp -d "$output_dir/.pack.XXXXXXXX")"
 trap 'rm -rf "$pack_dir"' EXIT
@@ -131,7 +132,9 @@ tarball="$output_dir/$digest/$archive_name"
 mv -f "$pack_dir/$archive_name" "$tarball"
 tar -xzf - -C "$pack_dir" < "$tarball"
 
-"$dsh_bin" plugin --profile "$PROFILE_NAME" add "$tarball" --ignore-scripts
+# DSH runs pnpm in the profile. An absolute Windows short path can produce
+# a store key containing the entire home path when pnpm resolves its long alias.
+"$dsh_bin" plugin --profile "$PROFILE_NAME" add "file:$archive_store/$digest/$archive_name" --ignore-scripts
 profile_dump="$("$dsh_bin" --profile "$PROFILE_NAME" --dump-config)" || {
   echo "install: DSH profile $PROFILE_NAME could not be read back" >&2
   exit 1

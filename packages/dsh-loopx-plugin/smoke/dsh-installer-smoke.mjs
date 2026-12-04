@@ -20,7 +20,8 @@ const previousTarball = args.length === 2 ? resolve(args[1]) : undefined
 const temp = await mkdtemp(join(tmpdir(), 'dsh-loopx-installer-'))
 const home = join(temp, sep === '/' ? 'dsh-home\nsecond\rpart' : 'dsh-home')
 const env = { ...process.env, DSH_HOME: home, DSH_AGENTS_HOME: join(temp, 'agents'), DSH_BIN: dshBin }
-const installedManifest = join(home, 'profiles', 'web', 'node_modules', manifest.name, 'package.json')
+const profile = join(home, 'profiles', 'web')
+const installedManifest = join(profile, 'node_modules', manifest.name, 'package.json')
 
 function run(file, argv, environment = env) {
   return spawnSync(file, argv, {
@@ -85,12 +86,14 @@ try {
   assert.deepEqual([...profileBefore.stdout.matchAll(/^\s*name:\s+(dsh-loopx-plugin(?:\/\S+)?)\s*$/gmu)]
     .map(match => match[1]), [manifest.name, `${manifest.name}/init-command`,
     `${manifest.name}/driver`, `${manifest.name}/observer`])
-  const archiveRoot = join(home, 'profiles', 'web', '.loopx-archives')
+  const archiveRoot = join(profile, '.loopx-archives')
   const [digestDirectory, ...others] = await readdir(archiveRoot)
   assert.equal(others.length, 0)
   assert.match(digestDirectory, /^[0-9a-f]{64}$/u)
   const archive = join(archiveRoot, digestDirectory, `${manifest.name}-${manifest.version}.tgz`)
   assert.equal(createHash('sha256').update(await readFile(archive)).digest('hex'), digestDirectory)
+  const profileManifest = JSON.parse(await readFile(join(profile, 'package.json'), 'utf8'))
+  assert.equal(profileManifest.dependencies[manifest.name], `file:${relative(profile, archive).split(sep).join('/')}`)
   const archiveMarker = 'install: artifact retained at '
   const markerIndex = installed.stdout.lastIndexOf(archiveMarker)
   assert.notEqual(markerIndex, -1)
