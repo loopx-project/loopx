@@ -372,6 +372,7 @@ def _apply_fold_to_next_request(
     for _ in range(3):
         adjudicated_raw, _, _ = _adjudicate_candidate_prompt_gate(
             policy_cfg=gate_policy,
+            allow_fold_fallback=True,
             encoding_name=encoding_name,
             token_counter=token_counter,
             raw_prompt=raw_prompt,
