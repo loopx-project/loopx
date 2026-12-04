@@ -772,9 +772,9 @@ rollbacks, `--dir=.` makes pnpm resolve that directory explicitly, including
 when Windows exposes both short and long names for the same profile.
 
 On Windows, the same `dsh plugin ... add` command accepts a local `.tgz` file;
-the Bash source installer is optional. Use `--profile desktop` for a desktop
-profile and `--profile web` for a web profile throughout install, readback and
-removal. The old beta.5 asset is not a 0.2 compatibility claim. To build the
+the Bash source installer is optional. Use `--profile web` throughout CLI
+installation, readback and removal for the web profile. DSH 0.2.2-rc.3
+reserves the `desktop` profile for the Electron application. The old beta.5 asset is not a 0.2 compatibility claim. To build the
 current source using native PowerShell, run `pnpm install --frozen-lockfile
 --ignore-scripts` and `npm pack` in this package, then add the resulting `.tgz`
 with the native DSH command.
