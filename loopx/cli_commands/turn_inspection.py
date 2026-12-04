@@ -44,11 +44,11 @@ def handle_turn_journal_inspection(
         session_id = args.match_codex_controller_session
         discover = all(value is None for value in identity)
         if discover:
-            from ..control_plane.turn_driver.journal_store import discover_controller_turn
+            from ..control_plane.turn_driver.journal_store import find_controller_turn
 
             if not session_id or not session_id.strip() or args.retry_failed_turn or args.watch:
                 raise ValueError("Specify the original Turn, or read it by exact Controller session")
-            original = discover_controller_turn(registry_path, runtime_root_arg, session_id)
+            original = find_controller_turn(session_id)
             if original is None:
                 print_payload(
                     {"ok": True, "schema_version": LOOPX_TURN_JOURNAL_INSPECTION_SCHEMA_VERSION, "controller_turn": None,

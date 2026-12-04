@@ -1125,10 +1125,10 @@ retained the original reservation.
 
 In the imported Workbench conversation, Core locates the Turn from the
 observed native Controller session and verifies the original Goal creation.
-When Workbench uses the global registry, discovery follows registered Goal
-sources and reads the session locator in the source runtime. The source Turn
-and its receipts stay in that runtime. An unavailable source can leave the
-attachment unresolved, in which case the composer offers retry.
+The native profile supplies the session locator. For a bound Controller,
+Workbench follows the registered Goal source to read the original Turn and
+receipts. A missing source keeps that Controller in recovery and offers retry.
+Unrelated sources do not affect ordinary Codex conversations.
 The conversation composer sends the follow-up to that Turn, then displays
 the owner's message, actual reply and Worker checkpoint. Native history
 is available in a disclosure. Reopening the conversation recovers the same

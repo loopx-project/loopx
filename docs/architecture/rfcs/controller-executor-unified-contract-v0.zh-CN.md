@@ -892,9 +892,9 @@ Controller。同一对话读回可以取到回应。File 和 SQLite 演练均保
 验收了改动后的产物。daemon 重启和提交重试沿用原保留记录。
 
 打开已导入的 Workbench 对话时，Core 从观测到的原生 Controller 会话定位 Turn，
-并校验 Goal 创建身份。Workbench 使用全局 registry 时，Core 沿已登记的 Goal
-来源读取源运行目录中的会话索引，Turn 和回执仍由该目录持有。来源不可用导致
-无法确认会话归属时，输入框提供重试。使用对话原输入框可向这个 Turn 提交补充。对话展示操作者
+并校验 Goal 创建身份。Core 从原生账户配置目录读取会话索引，仅对已绑定的
+Controller 沿已登记的 Goal 来源读回原 Turn 和回执。原来源不可用时，该 Controller
+进入待恢复状态并提供重试。普通 Codex 对话可继续使用。使用对话原输入框可向这个 Turn 提交补充。对话展示操作者
 的消息、实际回应及 Worker 检查点，原生历史按需展开。重新打开对话可读回同一状态。
 输入框发送前随草稿保存原 Turn、Worker 序号和输入操作 ID。重新加载后，匹配的 Core
 回执会清理该草稿。若请求尚未送达，且原 Turn 和 Worker 调用仍接受输入，重试沿用原操作 ID。

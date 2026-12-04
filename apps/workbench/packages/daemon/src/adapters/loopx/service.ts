@@ -891,7 +891,8 @@ export class LoopxService implements LoopxHooks {
     if (!this.cli.registry) throw new HttpError(503, 'Original Turn reader is unavailable');
     const session = thread.agentSessionId;
     const binding = this.bindings.get(threadId);
-    if (!session || this.deps.adapters.get(thread.agent)?.id !== 'codex') {
+    const adapter = this.deps.adapters.get(thread.agent);
+    if (!session || adapter?.id !== 'codex') {
       if (!subject) return null;
       throw new HttpError(409, 'Conversation does not match the original Controller');
     }
@@ -900,7 +901,7 @@ export class LoopxService implements LoopxHooks {
     }
     const requested = input && subject
       ? submitControllerInput(this.cli, subject.goalId, subject.agentId, subject.turnKey, session, input)
-      : readControllerTurn(this.cli, session, subject);
+      : readControllerTurn(this.cli, session, subject, (await adapter.sessionLocation?.(null, thread.cwd))?.configDir);
     const turn = await requested.catch((error: Error) => {
       throw new HttpError(409, 'Original Controller Turn is unavailable', { code: error.message });
     });

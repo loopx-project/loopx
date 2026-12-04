@@ -105,6 +105,7 @@ function controllerReadbackUnsupported(cli: LoopxCli): Promise<boolean> {
 
 export function readControllerTurn(
   cli: LoopxCli, controllerSessionId: string, subject?: { goalId: string; agentId: string; turnKey: string },
+  codexHome?: string,
 ) {
   if (!cli.registry) return Promise.reject(new Error('original_turn_unavailable'));
   const [exe, ...prefix] = cli.command;
@@ -113,7 +114,10 @@ export function readControllerTurn(
     ...(subject ? ['--goal-id', subject.goalId, '--agent-id', subject.agentId, '--turn-key', subject.turnKey] : []),
     '--match-codex-controller-session', controllerSessionId];
   return new Promise<ControllerTurnReadback | null>((resolve, reject) => {
-    execFile(exe, args, { cwd: cli.cwd, timeout: 10000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, LOOPX_USAGE_PING: '0' } }, (err, stdout) => {
+    execFile(exe, args, {
+      cwd: cli.cwd, timeout: 10000, maxBuffer: 4 * 1024 * 1024,
+      env: { ...process.env, ...(codexHome ? { CODEX_HOME: codexHome } : {}), LOOPX_USAGE_PING: '0' },
+    }, (err, stdout) => {
       if (err) return reject(new Error('original_turn_unavailable'));
       try {
         const payload = JSON.parse(stdout);

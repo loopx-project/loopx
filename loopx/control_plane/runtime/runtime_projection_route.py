@@ -602,35 +602,11 @@ def _source_routes_for_registry(
         if source_payload is None:
             source_runtime = runtime_root
         else:
-            source_runtime = _registry_runtime_root(source_payload, registry_path=source_registry)
+            source_runtime = resolve_runtime_root(source_payload, None)
         item = (source_registry, source_runtime, current_goal_id, source_error)
         if item not in routes:
             routes.append(item)
     return routes
-
-
-def registered_goal_source_runtimes(
-    *, registry_path: Path, runtime_root: Path, registry: dict[str, Any],
-) -> tuple[dict[Path, set[str]], bool]:
-    """Return declared read routes with at most one registry read per source."""
-    registry_path = registry_path.resolve()
-    runtime_root = runtime_root.resolve()
-    linked_ids: set[str] = set()
-    runtimes: dict[Path, set[str]] = {runtime_root: set()}
-    unavailable = False
-    for _, source_runtime, goal_id, error in _source_routes_for_registry(
-        registry_path=registry_path, runtime_root=runtime_root, goal_id=None, registry=registry,
-    ):
-        linked_ids.add(goal_id)
-        if error:
-            unavailable = True
-        else:
-            runtimes.setdefault(source_runtime, set()).add(goal_id)
-    runtimes[runtime_root].update(
-        goal["id"] for goal in registry_goals(registry)
-        if isinstance(goal.get("id"), str) and goal["id"] not in linked_ids
-    )
-    return runtimes, unavailable
 
 
 def _read_source_registry_with_deadline(

@@ -241,7 +241,8 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
         "goal_storage": {"schema_version": "loopx_goal_storage_defaults_v1", "new_goal_provider": provider,
             "canonical_creation": True, "new_goal_handoff_mode": "soft_claim"},
     }}))
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "native-profile"))
+    native_profile = tmp_path / "native-profile"
+    monkeypatch.setenv("CODEX_HOME", str(native_profile))
     goal, agent, marker = (smoke[key] for key in ("GOAL_ID", "AGENT_ID", "MARKER_NAME"))
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
 
@@ -384,6 +385,7 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
             code, worker_readback = read_by_session("worker-session")
             assert code == 0 and worker_readback["controller_turn"] is None, worker_readback
             assert not (shared / "controller-sessions").exists()
+            assert len(list((native_profile / "loopx" / "controller-sessions").glob("*.json"))) == 1
             pending_journal = current.read_bytes()
             submit = submit_followup(turn_key, "original-user-followup")
             assert submit.returncode == 0, submit.stdout
@@ -408,11 +410,17 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
     missing = json.loads(shared_registry.read_bytes())
     missing["goals"][0]["source_registry"] = str(tmp_path / "unavailable.json")
     disconnected.write_text(json.dumps(missing))
+    code, ordinary = read_by_session("ordinary-codex-session", disconnected)
+    assert code == 0 and ordinary["controller_turn"] is None, ordinary
     code, unavailable = read_by_session("controller-session", disconnected)
-    assert code == 1 and "source is unavailable" in unavailable["error"], unavailable
+    assert code == 1 and "source_registry is unavailable" in unavailable["error"], unavailable
     code, restored = read_by_session("controller-session")
     assert code == 0 and restored["controller_turn"]["turn_key"] == turn_key, restored
     assert restored["journal_status"] == "committed"
+    with monkeypatch.context() as other_profile:
+        other_profile.setenv("CODEX_HOME", str(tmp_path / "other-native-profile"))
+        code, unbound = read_by_session("controller-session")
+        assert code == 0 and unbound["controller_turn"] is None, unbound
     before = activity.read_bytes()
     code, stale = run("stale-role-pair", "resume", *continuation)
     assert code == 1 and "latest completion" in stale["error"]

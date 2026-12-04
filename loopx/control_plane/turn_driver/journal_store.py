@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import json
 import hashlib
+import os
 import re
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, nullcontext
@@ -58,8 +59,10 @@ def load_turn_journal(path: Path) -> dict[str, Any] | None:
     return value
 
 
-def _controller_turn_locator(runtime_root: Path, session_id: str) -> Path:
-    return runtime_root / "controller-sessions" / f"{hashlib.sha256(session_id.encode()).hexdigest()}.json"
+def _controller_turn_locator(session_id: str) -> Path:
+    # The native profile identifies the session even when its Goal source is unavailable.
+    native_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    return native_home / "loopx" / "controller-sessions" / f"{hashlib.sha256(session_id.encode()).hexdigest()}.json"
 
 
 def remember_controller_turn(
@@ -71,15 +74,15 @@ def remember_controller_turn(
         raise ValueError("Original Controller Turn route is invalid")
     with turn_runtime_artifact_mutation(journal_path):
         write_json_atomic(
-            _controller_turn_locator(route[0], session_id),
+            _controller_turn_locator(session_id),
             {"goal_id": goal_id, "agent_id": agent_id, "turn_key": turn_key},
             directory_mode=0o700, fsync_directory=True,
         )
 
 
-def find_controller_turn(runtime_root: Path, session_id: str) -> dict[str, str] | None:
+def find_controller_turn(session_id: str) -> dict[str, str] | None:
     try:
-        with open_binary_read_sharing_delete(_controller_turn_locator(runtime_root, session_id)) as stream:
+        with open_binary_read_sharing_delete(_controller_turn_locator(session_id)) as stream:
             record = json.loads(stream.read(4096).decode("utf-8"))
     except FileNotFoundError:
         return None
@@ -87,35 +90,6 @@ def find_controller_turn(runtime_root: Path, session_id: str) -> dict[str, str] 
             or not all(isinstance(value, str) and value for value in record.values())):
         raise ValueError("Original Controller Turn locator is invalid")
     return record
-
-
-def discover_controller_turn(
-    registry_path: Path, runtime_root_override: str | None, session_id: str,
-) -> dict[str, str] | None:
-    """Follow declared Goal sources from a global registry to the native session's locator."""
-    from ...paths import global_registry_path, resolve_runtime_root
-    from ..projects.registry_codec import load_registry
-    from ..runtime.runtime_projection_route import registered_goal_source_runtimes
-
-    registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(registry, runtime_root_override, registry_path=registry_path).resolve()
-    if runtime_root_override or (
-        registry.get("registry_role") != "global-local" and registry_path.resolve() != global_registry_path(runtime_root)
-    ):
-        return find_controller_turn(runtime_root, session_id)
-
-    runtimes, unavailable = registered_goal_source_runtimes(
-        registry_path=registry_path, runtime_root=runtime_root, registry=registry,
-    )
-    original = None
-    for source_runtime, goal_ids in runtimes.items():
-        if goal_ids and (record := find_controller_turn(source_runtime, session_id)) and record["goal_id"] in goal_ids:
-            if original is not None:
-                raise ValueError("The original Controller session matches more than one registered Goal source")
-            original = record
-    if original is None and unavailable:
-        raise ValueError("A registered Goal source is unavailable; the original Controller session could not be determined")
-    return original
 
 
 def _host_attempt_usage_row(

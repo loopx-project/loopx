@@ -125,13 +125,14 @@ test('Controller Turn read requires Core to confirm the original session and lim
   };
   const cli = { registry: 'fixture-registry.json', command: [process.execPath, '-e',
     `if (process.argv.at(-2) !== '--match-codex-controller-session' || process.argv.at(-1) !== 'original') process.exit(1);
+     if (process.env.CODEX_HOME !== 'fixture-native-profile') process.exit(2);
      console.log(JSON.stringify(${JSON.stringify(fixture)}));`, '--'] };
   const turnKey = 'sha256:' + 'a'.repeat(64);
   const subject = { goalId: 'g1', agentId: 'codex', turnKey };
-  assert.deepEqual(await readControllerTurn(cli, 'original', subject), {
+  assert.deepEqual(await readControllerTurn(cli, 'original', subject, 'fixture-native-profile'), {
     ...subject, status: 'in_progress', attempt: 1, calls: [{ role: 'controller', sequence: 1, returned: false }],
   });
-  await assert.rejects(readControllerTurn(cli, 'replacement', subject), /original_turn_unavailable/);
+  await assert.rejects(readControllerTurn(cli, 'replacement', subject, 'fixture-native-profile'), /original_turn_unavailable/);
 });
 
 test('ordinary Codex stays writable with a legacy catalog, while a supported reader failure stays unavailable', async () => {
