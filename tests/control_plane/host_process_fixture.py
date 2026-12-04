@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-import os
+import hashlib
 import json
+import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -89,6 +91,31 @@ def assert_host_task_context(model_input, source):
     if "source_decision_hash" in model_input:
         assert model_input["source_decision_hash"] == source["contract_binding"]["content_hash"]
     return context
+
+
+def assert_host_capture_readback(model_detail, saved_detail):
+    """The model can read the same original capture referenced by the wire."""
+    expected = dict(saved_detail)
+    if os.name == "nt":
+        path = saved_detail["captured_decision"]["path"]
+        literal = "'" + path.replace("'", "''") + "'"
+        expected["full_decision"] = f"Get-Content -LiteralPath {literal} -Raw -Encoding utf8 -ErrorAction Stop"
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        assert model_detail == expected
+        return None
+
+    capture = saved_detail["captured_decision"]
+    digest = hashlib.sha256(Path(capture["path"]).read_bytes()).hexdigest()
+    assert capture["sha256"] == digest
+    command = model_detail["context_read"]
+    reader = shlex.split(command)
+    action = reader.index("--format")
+    assert reader[action:action + 4] == ["--format", "json", "quota", "context-read"]
+    assert reader[reader.index("--capture-file") + 1] == capture["path"]
+    assert reader[reader.index("--capture-sha256") + 1] == digest
+    expected["context_read"] = command
+    assert model_detail == expected
+    return reader
 
 
 def write_python_host_fixture(path: Path, source: str) -> Path:

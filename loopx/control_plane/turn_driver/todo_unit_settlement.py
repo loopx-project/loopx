@@ -24,12 +24,14 @@ from ..quota.turn_envelope import (
 )
 from .epoch_prefetch import (
     DEFAULT_TOKENIZER_ENCODING,
-    HostInputRenderer,
-    UNSET_HOST_INPUT_RENDERER,
     _adjudicate_candidate_prompt_gate,
     _apply_prompt_gate_audit_fields,
-    _resolve_active_host_renderer,
+)
+from .host_input import (
+    HostInputRenderer,
+    UNSET_HOST_INPUT_RENDERER,
     _safe_rendered_prompt,
+    resolve_active_host_renderer,
 )
 from .quiet_turn_store import init_turn_prefetch_sqlite_db
 from .semantic_unit_hook import _evaluate_semantic_unit_fold
@@ -445,10 +447,11 @@ def prepare_turn_semantic_unit_context(
     elif fold_cfg.get("quiescent_boundary") is False or fold_cfg.get("tool_in_flight") or fold_cfg.get("unpaired_tool_calls"):
         conflict_reason = "non_quiescent_boundary"
 
-    options_host = str(options.get("host") or _as_dict(plan.get("host")).get("kind") or "")
-    renderer = _resolve_active_host_renderer(
-        host=options_host,
-        host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
+    host = str(options.get("host") or _as_dict(plan.get("host")).get("kind") or "")
+    host_renderer_opt = options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER)
+    renderer = resolve_active_host_renderer(
+        host=host,
+        host_input_renderer=host_renderer_opt,
     )
     updated_request = dict(request)
     for field in ("parent_prefix", "exploratory_context"):
@@ -483,7 +486,7 @@ def prepare_turn_semantic_unit_context(
                 agent_id=agent_id,
                 context_epoch=context_epoch,
                 conflict_reason=conflict_reason,
-                options_host=options_host,
+                options_host=host,
                 renderer=renderer,
             )
             metadata["semantic_unit_fold"] = projected_fold

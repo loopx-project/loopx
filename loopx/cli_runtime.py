@@ -82,7 +82,8 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
 # Retired from Core-only suppression once Explore CLI ships via RESEARCH_DISTRIBUTION.
 # Full-install selected commands bypass the eager full-CLI facade while
 # preserving standalone-core distribution checks and install-hint refusals.
-_WORKSPACE_COMMANDS = frozenset({"chat", "chat-endpoint", "dashboard"})
+_WORKSPACE_CHAT_COMMANDS = frozenset({"chat", "chat-endpoint", "dashboard"})
+_WORKSPACE_COMMANDS = _WORKSPACE_CHAT_COMMANDS | {"serve-status"}
 _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
 	{
 		"explore",
@@ -94,7 +95,7 @@ _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
 		"external-evidence",
 		"agent-turn-recall",
 	}
-) | _WORKSPACE_COMMANDS
+) | _WORKSPACE_CHAT_COMMANDS
 # Existing CLI vocabulary; this set chooses loading, not operation authority.
 _CAPABILITY_DISCOVERY_COMMANDS = frozenset({"list", "show"})
 _CORE_UPDATE_COMMANDS = frozenset({"update", "upgrade"})
@@ -205,6 +206,17 @@ def user_supplied_registry(argv: list[str] | None) -> bool:
 	return any(value == "--registry" or value.startswith("--registry=") for value in values)
 
 
+def _static_plan_batch_schema_request(args: argparse.Namespace) -> bool:
+	"""True when plan-batch --schema has no --text and reads no Goal state."""
+
+	return (
+		getattr(args, "command", None) == "todo"
+		and getattr(args, "todo_command", None) == "plan-batch"
+		and bool(getattr(args, "schema", False))
+		and getattr(args, "text", None) is None
+	)
+
+
 def resolve_cli_registry(
 	args: argparse.Namespace, raw_argv: list[str]
 ) -> tuple[Path, bool]:
@@ -225,12 +237,7 @@ def resolve_cli_registry(
 		# native-session scope; machine defaults keep their separate route owner.
 		if args.quota_command in {"context-project", "replan-view"} or has_explicit_context_read_source(args):
 			return registry_path, registry_was_configured
-	if (
-		args.command == "todo"
-		and getattr(args, "todo_command", None) == "plan-batch"
-		and getattr(args, "schema", False)
-		and getattr(args, "text", None) is None
-	):
+	if _static_plan_batch_schema_request(args):
 		# Static plan-batch schema reads no Goal or runtime-root state;
 		# option validation still runs in handle_todo_command.
 		return registry_path, registry_was_configured
@@ -947,24 +954,7 @@ def _dispatch_common_command(
 			print_payload=print_payload,
 		)
 	if args.command == "todo":
-		if args.todo_command == "list":
-			from .cli_commands.todo_list import handle_todo_list_command
-			from .cli_rollout import append_cli_rollout_event
-
-			return handle_todo_list_command(
-				args,
-				registry_path=registry_path,
-				runtime_root_arg=args.runtime_root,
-				format_name=output_format(args),
-				print_payload=print_payload,
-				append_cli_rollout_event=append_cli_rollout_event,
-			)
-		from .cli_commands.todo import handle_todo_command
-		from .cli_rollout import append_cli_rollout_event
-		if getattr(args, "turn_instance_id", None) and (
-			args.todo_command in {"complete", "supersede"}
-			or (args.todo_command == "add" and args.replan_obligation_id)
-		):
+		if getattr(args, "goal_id", None) and not _static_plan_batch_schema_request(args):
 			from .control_plane.runtime.runtime_projection_route import resolve_goal_command_source
 
 			try:
@@ -981,6 +971,20 @@ def _dispatch_common_command(
 					render_todo_markdown,
 				)
 				return 1
+		if args.todo_command == "list":
+			from .cli_commands.todo_list import handle_todo_list_command
+			from .cli_rollout import append_cli_rollout_event
+
+			return handle_todo_list_command(
+				args,
+				registry_path=registry_path,
+				runtime_root_arg=args.runtime_root,
+				format_name=output_format(args),
+				print_payload=print_payload,
+				append_cli_rollout_event=append_cli_rollout_event,
+			)
+		from .cli_commands.todo import handle_todo_command
+		from .cli_rollout import append_cli_rollout_event
 		if args.todo_command == "complete":
 			from .capabilities.periodic_report.post_writeback_hook import (
 				build_periodic_report_post_writeback_projection,
@@ -1271,7 +1275,6 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
 		WORKSPACE_DISTRIBUTION,
 		(
 			"loopx.chat",
-			"loopx.chat_loopx_mode",
 			"loopx.chat_manager",
 			"loopx.chat_runtime",
 			"loopx.chat_server",
@@ -1292,6 +1295,7 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
 		resources=(
 			"loopx/chat/endpoints.py",
 			"loopx/chat/lark_api.py",
+			"loopx/chat/loopx_mode.py",
 			"loopx/control_plane/collaboration/steward_reports.ts",
 		),
 	)
@@ -1438,9 +1442,14 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 				"this command is unavailable in the standalone core; "
 				"install the matching loopx-workspace wheel in this environment"
 			)
-		from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
+		if command == "serve-status":
+			from .cli_commands.support_control import register_serve_status_command
 
-		register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
+			register_serve_status_command(subparsers)
+		else:
+			from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
+
+			register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
 		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 	if command in _CORE_BACKUP_COMMANDS and _standalone_core():
 		from importlib.util import find_spec
