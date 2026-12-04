@@ -1048,3 +1048,265 @@ def test_reopened_runtime_settles_persisted_pre_dispatch_interrupting_turn_and_r
         assert _count_turn_starts() - baseline_starts == 1
     finally:
         reopened.close()
+
+
+def test_steward_lane_limiter_strict_fifo_order_and_cancellation_wakeup() -> None:
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat.session_queue import (
+        _StewardLaneLimiter,
+        _StewardLaneWaitAborted,
+    )
+
+    controller = SimpleNamespace(
+        closed=threading.Event(),
+        max_steward_concurrent_lanes=1,
+        steward_fast_lane_reserved_slots=0,
+    )
+    limiter = _StewardLaneLimiter()
+
+    lease0 = limiter.acquire(controller, lane="fast", is_cancelled=lambda: False)
+    acquired_order: list[str] = []
+    aborted: list[tuple[str, str]] = []
+    waiter_entered = {name: threading.Event() for name in ("w1", "w2", "w3")}
+    cancel_w1 = threading.Event()
+
+    def _run_waiter(name: str, *, cancel_flag: threading.Event | None = None) -> None:
+        waiter_entered[name].set()
+        try:
+            lease = limiter.acquire(
+                controller,
+                lane="fast",
+                is_cancelled=(lambda: cancel_flag.is_set()) if cancel_flag is not None else (lambda: False),
+            )
+        except _StewardLaneWaitAborted as exc:
+            aborted.append((name, exc.reason))
+            return
+        acquired_order.append(name)
+        limiter.release(lease)
+
+    threads: list[threading.Thread] = []
+    for name, flag in (("w1", cancel_w1), ("w2", None), ("w3", None)):
+        th = threading.Thread(target=_run_waiter, args=(name,), kwargs={"cancel_flag": flag}, daemon=True)
+        threads.append(th)
+        th.start()
+        assert waiter_entered[name].wait(timeout=2.0)
+        # Wait until ticket is visibly queued in FIFO _waiters before starting next waiter.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with limiter._condition:
+                if len(limiter._waiters) >= len(threads):
+                    break
+            time.sleep(0.005)
+        with limiter._condition:
+            assert len(limiter._waiters) == len(threads)
+
+    # Cancel middle head waiter w1 cleanly without waking w2 prematurely or leaking waiters.
+    cancel_w1.set()
+    limiter.notify_all()
+    threads[0].join(timeout=2.0)
+    assert not threads[0].is_alive()
+    assert aborted == [("w1", "cancelled")]
+    assert acquired_order == []
+
+    # Releasing lease0 wakes w2 then w3 in deterministic FIFO order.
+    limiter.release(lease0)
+    for th in threads[1:]:
+        th.join(timeout=2.0)
+        assert not th.is_alive()
+    assert acquired_order == ["w2", "w3"]
+    with limiter._condition:
+        assert limiter._active_count == 0
+        assert limiter._fast_active == 0
+        assert limiter._slow_active == 0
+        assert len(limiter._waiters) == 0
+
+
+def test_steward_fast_slow_lane_isolation_prevents_interactive_starvation(
+    steward, monkeypatch  # noqa: F811
+) -> None:
+    from loopx.capabilities.native_chat.session_queue import (
+        STEWARD_FAST_LANE_RESERVED_DEFAULT,
+        STEWARD_MAX_CONCURRENT_LANES_DEFAULT,
+        _classify_steward_turn_lane,
+        _resolve_steward_fast_lane_reserved_slots,
+        _steward_lane_limiter,
+    )
+
+    assert STEWARD_MAX_CONCURRENT_LANES_DEFAULT == 12
+    assert STEWARD_FAST_LANE_RESERVED_DEFAULT == 4
+    _, runtime, provider, transport, binding, _, workspace = steward
+    assert _resolve_steward_fast_lane_reserved_slots(runtime, 12) == 4
+
+    # With limit=6 -> reserved_fast=2, slow_limit=4: saturating 4 slow slots leaves 2 dedicated fast slots.
+    runtime.max_steward_concurrent_lanes = 6
+    assert _resolve_steward_fast_lane_reserved_slots(runtime, 6) == 2
+
+    store = runtime.store
+    active_lock = threading.Lock()
+    slow_running_sids: set[str] = set()
+    fast_running_sids: set[str] = set()
+    four_slow_running = threading.Event()
+    release_slow = threading.Event()
+    original_run_turn = runtime._run_turn
+
+    def tracked_run_turn(**kwargs: Any) -> Any:
+        sid = str(kwargs["session_id"])
+        tid = str(kwargs["turn_id"])
+        sess = store.load_session(sid)
+        turn = store.load_turn(sid, tid)
+        lane = _classify_steward_turn_lane(sess, turn)
+        if lane == "slow":
+            with active_lock:
+                slow_running_sids.add(sid)
+                if len(slow_running_sids) >= 4:
+                    four_slow_running.set()
+            release_slow.wait(timeout=8.0)
+            store.update_turn(sid, tid, status="completed", response={"message": "slow ok", "proposals": []})
+            store.update_session(sid, active_turn_id=None)
+            done_ev = kwargs.get("done_event")
+            if done_ev is not None:
+                done_ev.set()
+            return
+        with active_lock:
+            fast_running_sids.add(sid)
+        return original_run_turn(**kwargs)
+
+    monkeypatch.setattr(runtime, "_run_turn", tracked_run_turn)
+    try:
+        # Enqueue 5 heavy slow Steward turns across distinct Topic Lane sessions.
+        slow_reqs = []
+        for idx in range(5):
+            source_ref = identity_ref(binding["provider_ref"], f"slow-chat-{idx}")
+            selected = transport.bindings.resolve(
+                binding_id=binding["binding_id"],
+                source_ref=source_ref,
+                sender_ref=binding["operator_ref"],
+                private_human_message=True,
+            )
+            sess = store.create_session(
+                goal_id="loopx-manager",
+                agent_id=str(binding["executor_endpoint_id"]),
+                executor_endpoint_id=str(binding["executor_endpoint_id"]),
+                adapter_kind="codex_app_server",
+                upstream_thread_id=f"slow-thread-{idx}",
+                channel_id=selected["channel_id"],
+                steward_context=selected["context"],
+            )
+            turn, _ = store.create_queued_turn(
+                sess["session_id"],
+                client_turn_id=f"slow-turn-{idx}",
+                message=f"Heavy background task {idx}",
+                origin="native_loopx",
+            )
+            slow_reqs.append(turn)
+            runtime.resume_session_queue(session_id=sess["session_id"], work_dir=workspace, objective="Slow lane")
+
+        assert four_slow_running.wait(timeout=5.0)
+        time.sleep(0.1)
+        with active_lock:
+            assert len(slow_running_sids) == 4
+        limiter = _steward_lane_limiter(runtime)
+        with limiter._condition:
+            assert limiter._slow_active == 4
+            assert len(limiter._waiters) == 1
+
+        # While all 4 slow slots are saturated and the 5th slow turn is waiting,
+        # 2 interactive foreground Steward Q&A Topic Lanes complete immediately!
+        fast_reqs = [
+            _admit_topic_message(transport, provider, binding, f"fast-qa-{idx}", f"Fast interactive QA {idx}")
+            for idx in range(2)
+        ]
+        for req in fast_reqs:
+            assert finish(runtime, req)["status"] == "completed"
+        with active_lock:
+            assert {r["session_id"] for r in fast_reqs} <= fast_running_sids
+            assert len(slow_running_sids) == 4  # 5th slow turn remained blocked behind slow_limit
+
+        release_slow.set()
+        for t in slow_reqs:
+            assert runtime.wait_for_turn(session_id=t["session_id"], turn_id=t["turn_id"], timeout_sec=8.0)["status"] in {
+                "completed", "failed",
+            }
+        with limiter._condition:
+            assert limiter._active_count == 0
+            assert limiter._fast_active == 0
+            assert limiter._slow_active == 0
+    finally:
+        release_slow.set()
+        runtime.close()
+
+
+def test_steward_foreground_soft_timeout_graceful_handoff_prevents_lockup_and_preserves_default_off(
+    steward, monkeypatch  # noqa: F811
+) -> None:
+    from loopx.capabilities.native_chat.session_queue import (
+        _resolve_steward_foreground_soft_timeout_sec,
+        _steward_lane_limiter,
+    )
+
+    store, runtime, provider, transport, binding, _, _ = steward
+    runtime.max_steward_concurrent_lanes = 1
+
+    # 1. Default-off parity: soft_timeout_sec resolves to None (--hard-timeout-seconds 0) -> no handoff fires.
+    assert _resolve_steward_foreground_soft_timeout_sec(runtime) is None
+    handoff_calls: list[dict[str, Any]] = []
+    runtime.steward_foreground_soft_timeout_hook = lambda **kw: handoff_calls.append(kw)
+
+    slow_started = threading.Event()
+    release_slow = threading.Event()
+    original_run_turn = runtime._run_turn
+
+    def gated_run_turn(**kwargs: Any) -> Any:
+        if kwargs["session_id"] == slow_target["sid"]:
+            slow_started.set()
+            release_slow.wait(timeout=8.0)
+        return original_run_turn(**kwargs)
+
+    slow_target: dict[str, str] = {"sid": ""}
+    monkeypatch.setattr(runtime, "_run_turn", gated_run_turn)
+    try:
+        default_req = _admit_topic_message(transport, provider, binding, "default-off-qa", "Default off check")
+        assert finish(runtime, default_req)["status"] == "completed"
+        assert handoff_calls == []
+
+        # 2. Configured soft timeout frees the foreground slot gracefully without failing the active Turn.
+        runtime.steward_foreground_soft_timeout_sec = 0.08
+        hook_fired = threading.Event()
+
+        def _hook(**kw: Any) -> None:
+            handoff_calls.append(kw)
+            hook_fired.set()
+
+        runtime.steward_foreground_soft_timeout_hook = _hook
+
+        slow_req = _admit_topic_message(transport, provider, binding, "long-fg-qa", "Long foreground query")
+        slow_target["sid"] = slow_req["session_id"]
+        assert slow_started.wait(timeout=5.0)
+        assert hook_fired.wait(timeout=5.0)
+        assert len(handoff_calls) == 1
+        assert handoff_calls[0]["session_id"] == slow_req["session_id"]
+        assert handoff_calls[0]["turn_id"] == slow_req["turn_id"]
+        assert handoff_calls[0]["lane"] == "fast"
+        assert handoff_calls[0]["soft_timeout_sec"] == 0.08
+
+        # Durable soft-timeout handoff event was recorded while the turn stayed non-terminal.
+        events = store.events_after(slow_req["session_id"], slow_req["turn_id"], None)
+        assert any(ev.get("kind") == "turn.soft_timeout_handoff" for ev in events)
+        still_running = store.load_turn(slow_req["session_id"], slow_req["turn_id"])
+        assert still_running is not None and still_running["status"] in {"queued", "starting", "running"}
+
+        # A second interactive foreground Q&A now runs immediately without waiting on slow_req!
+        quick_req = _admit_topic_message(transport, provider, binding, "quick-fg-qa", "Quick follow-up question")
+        assert finish(runtime, quick_req)["status"] == "completed"
+
+        # Now let the original handed-off turn finish gracefully; limiter slot accounting must not underflow.
+        release_slow.set()
+        assert finish(runtime, slow_req)["status"] == "completed"
+        limiter = _steward_lane_limiter(runtime)
+        with limiter._condition:
+            assert limiter._active_count == 0
+            assert limiter._fast_active == 0
+            assert limiter._slow_active == 0
+    finally:
+        release_slow.set()
+        runtime.close()
