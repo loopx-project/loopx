@@ -135,9 +135,7 @@ def handle_heartbeat_prompt_command(
         reward_memory_enabled = False
         effective_available_capabilities: list[str] | None = None
         if effective_agent_id is not None:
-            from ..capabilities.reward_memory.configuration import (
-                reward_memory_automatic_ingest_for_agent,
-            )
+            from ..capabilities.reward_memory import reward_memory_automatic_ingest_for_agent
             from ..control_plane.agents.capability_memory import (
                 heartbeat_evidence_poll_possible,
                 resolve_agent_capabilities,
