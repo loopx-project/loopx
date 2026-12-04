@@ -582,7 +582,23 @@ def _migration_python_cmd() -> str:
     return _python_cmd()
 
 
-def _resolve_python_executable(raw_cmd: str) -> str | None:
+def _lookup_path_override(env: Mapping[str, str] | None) -> tuple[bool, str | None]:
+    if env is None:
+        return (False, None)
+    if "PATH" in env:
+        return (True, env["PATH"])
+    if os.name == "nt":
+        for key, value in env.items():
+            if key.upper() == "PATH":
+                return (True, value)
+    return (False, None)
+
+
+def _resolve_python_executable(
+    raw_cmd: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
     if not raw_cmd:
         return None
     candidate_path = Path(raw_cmd)
@@ -592,23 +608,31 @@ def _resolve_python_executable(raw_cmd: str) -> str | None:
             if candidate_path.is_absolute() and candidate_path.is_file()
             else None
         )
+    has_path, path_override = _lookup_path_override(env)
+    if has_path:
+        if not path_override:
+            return None
+        return shutil.which(raw_cmd, path=path_override)
     return shutil.which(raw_cmd)
 
 
 def _resolve_live_python_command(
     raw_cmd: str,
     *,
+    env: Mapping[str, str] | None = None,
     live_py_cache: dict[str, bool] | None = None,
 ) -> bool:
     """True when ``raw_cmd`` resolves to an executable Python 3.11+ interpreter."""
     if not raw_cmd:
         return False
-    if live_py_cache is not None and raw_cmd in live_py_cache:
-        return live_py_cache[raw_cmd]
-    resolved = _resolve_python_executable(raw_cmd)
+    has_path, path_override = _lookup_path_override(env)
+    cache_key = f"{raw_cmd}\0{path_override or ''}" if has_path else raw_cmd
+    if live_py_cache is not None and cache_key in live_py_cache:
+        return live_py_cache[cache_key]
+    resolved = _resolve_python_executable(raw_cmd, env=env)
     ok = bool(resolved) and _launches_python(resolved)  # type: ignore[arg-type]
     if live_py_cache is not None:
-        live_py_cache[raw_cmd] = ok
+        live_py_cache[cache_key] = ok
     return ok
 
 
@@ -632,8 +656,8 @@ def _resolve_live_mcp_python_command(
     cache_key: _McpProbeCacheKey = (raw_cmd, args_key, script_path, env_key)
     if mcp_py_cache is not None and cache_key in mcp_py_cache:
         return mcp_py_cache[cache_key]
-    resolved = _resolve_python_executable(raw_cmd)
-    if not resolved or not _resolve_live_python_command(raw_cmd, live_py_cache=live_py_cache):
+    resolved = _resolve_python_executable(raw_cmd, env=env)
+    if not resolved or not _resolve_live_python_command(raw_cmd, env=env, live_py_cache=live_py_cache):
         ok = False
     elif script_path is not None:
         ok = _can_run_mcp_script(
@@ -1610,7 +1634,8 @@ def _inspect_mcp_json_migration(
                 live_py_cache=live_py_cache,
                 mcp_py_cache=mcp_py_cache,
             ):
-                return (cand, None, None, None)
+                resolved_cand = _resolve_python_executable(cand, env=entry_env) or cand
+                return (resolved_cand, None, None, None)
 
         bare_py: str | None = None
         for probe_env in (entry_env, None) if entry_env else (None,):
@@ -1623,7 +1648,7 @@ def _inspect_mcp_json_migration(
                     live_py_cache=live_py_cache,
                     mcp_py_cache=mcp_py_cache,
                 ):
-                    bare_py = cand
+                    bare_py = _resolve_python_executable(cand, env=probe_env) or cand
                     break
             if bare_py is not None:
                 break
@@ -1648,11 +1673,12 @@ def _inspect_mcp_json_migration(
                 live_py_cache=live_py_cache,
                 mcp_py_cache=mcp_py_cache,
             ):
+                resolved_cand = _resolve_python_executable(cand) or cand
                 return (
                     None,
                     "manual_migration_required",
                     f"available MCP interpreter cannot load `{new_mcp_script}` in the configured launch context",
-                    cand,
+                    resolved_cand,
                 )
 
         return (None, "skipped_mcp_dependency_missing", _MISSING_MCP_INTERPRETER_REASON, None)

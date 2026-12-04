@@ -3339,3 +3339,234 @@ def test_claude_mcp_migration_validates_preserved_python_args_and_import_context
         env=handshake_env_sp,
     )
     assert {"host_prompt", "should_run", "claim_task", "complete_task"} <= tools_sp
+
+
+def test_claude_mcp_migration_resolves_bare_command_using_entry_env_path(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("mcp.server.fastmcp")
+    import os
+    import stat
+    import subprocess
+    import sys
+    import sysconfig
+    import venv
+
+    from loopx.hosts.claude.scripts import install as claude_install
+
+    repo_root = Path(__file__).resolve().parents[1]
+    source_sites: list[str] = []
+    for key in ("purelib", "platlib"):
+        val = sysconfig.get_path(key)
+        if val and val not in source_sites:
+            source_sites.append(val)
+    assert source_sites
+
+    # Directory containing an incompatible bare `python3` stub (simulating system Python 3.9).
+    bad_bin = tmp_path / "bad-entry-bin"
+    bad_bin.mkdir()
+    bad_py3 = bad_bin / ("python3.exe" if os.name == "nt" else "python3")
+    if os.name == "nt":
+        bad_py3.write_text("@echo off\r\nexit /b 1\r\n", encoding="utf-8")
+    else:
+        bad_py3.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        bad_py3.chmod(bad_py3.stat().st_mode | stat.S_IXUSR)
+
+    # Directory in installer PATH containing a valid Python 3.12+ named `python3`.
+    installer_bin = tmp_path / "installer-bin"
+    installer_bin.mkdir()
+    good_py3 = installer_bin / ("python3.exe" if os.name == "nt" else "python3")
+    if os.name == "nt":
+        good_py3.write_text(f'@echo off\r\n"{sys.executable}" %*\r\n', encoding="utf-8")
+    else:
+        good_py3.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "$@"\n',
+            encoding="utf-8",
+        )
+        good_py3.chmod(good_py3.stat().st_mode | stat.S_IXUSR)
+
+    stale_script = "/opt/removed-loopx/loopx/claude_goal_mode/mcp/loopx_mcp.py"
+
+    # Unit boundary: bare `command="python3"` with `env.PATH=bad_bin` must resolve against
+    # `entry.env.PATH`, NOT installer `os.environ["PATH"]` (even when `good_py3` is on PATH).
+    old_path = os.environ.get("PATH", "")
+    os.environ["PATH"] = f"{installer_bin}{os.pathsep}{old_path}"
+    try:
+        blocked = claude_install._inspect_mcp_json_migration(
+            {
+                "mcpServers": {
+                    "loopx": {
+                        "command": "python3",
+                        "args": [stale_script],
+                        "env": {"PATH": str(bad_bin)},
+                    }
+                }
+            },
+            py_exe="python3",
+        )
+        assert blocked.updated is None
+        assert blocked.diagnostic_status in {
+            "manual_migration_required",
+            "skipped_mcp_dependency_missing",
+        }
+    finally:
+        os.environ["PATH"] = old_path
+
+    # End-to-end: legacy `.mcp.json` uses `"command": "python3"` and `env.PATH=bad_bin`,
+    # while installer runs in plain venv (valid Python 3.12+) + standalone `mcp-venv` + installer `PATH`
+    # containing `good_py3`. Installer rejects unverified bare `"python3"` under `entry.env.PATH`:
+    # - With `-S`: fails closed (`manual_migration_required`), preserves exact original bytes & retry marker.
+    # - Without `-S`: migrates to verified absolute `mcp-venv` python, and real stdio MCP handshake succeeds under `entry.env.PATH`.
+    plain_venv = tmp_path / "plain-venv"
+    venv.EnvBuilder(with_pip=False, symlinks=(os.name != "nt")).create(plain_venv)
+    plain_py = claude_install._venv_python(plain_venv)
+
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    runtime_root = home / ".loopx"
+    runtime_root.mkdir(parents=True)
+    proj = tmp_path / "proj"
+    proj_claude = proj / ".claude"
+    (proj / ".loopx").mkdir(parents=True)
+    (proj / ".loopx" / "registry.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "0.1",
+                "goals": [
+                    {
+                        "id": "cc-path-env",
+                        "repo": str(proj),
+                        "coordination": {"agent_model": "peer_v1", "registered_agents": ["cc"]},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (runtime_root / "registry.global.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "0.1",
+                "goals": [
+                    {
+                        "id": "cc-path-env",
+                        "repo": str(proj),
+                        "source_registry": str(proj / ".loopx" / "registry.json"),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    _seed_legacy_claude_dir(proj_claude, include_custom_statusline=False)
+    (proj_claude / "loop.md").write_text(
+        json.dumps({"goal_id": "cc-path-env"}),
+        encoding="utf-8",
+    )
+    mcp_venv = home / ".local" / "share" / "loopx" / "mcp-venv"
+    venv.EnvBuilder(with_pip=False, symlinks=(os.name != "nt")).create(mcp_venv)
+    vpy = claude_install._venv_python(mcp_venv)
+    site_dir = Path(
+        subprocess.check_output(
+            [str(vpy), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            text=True,
+        ).strip()
+    )
+    (site_dir / "_loopx_test_mcp.pth").write_text(
+        "\n".join(source_sites) + "\n",
+        encoding="utf-8",
+    )
+
+    mcp_path = proj / ".mcp.json"
+    mcp_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "loopx": {
+                        "command": "python3",
+                        "args": ["-S", stale_script],
+                        "env": {"PATH": str(bad_bin), "LOOPX_KEEP_ENV": "yes"},
+                    }
+                }
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    before_bytes = mcp_path.read_bytes()
+
+    installer_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"CLAUDE_HOME", "CLAUDE_CONFIG_DIR", "LOOPX_RUNTIME_ROOT"}
+    }
+    installer_env["HOME"] = str(home)
+    installer_env["LOOPX_RUNTIME_ROOT"] = str(runtime_root)
+    installer_env["PYTHONPATH"] = str(repo_root)
+    installer_env["PATH"] = f"{installer_bin}{os.pathsep}{installer_env.get('PATH', '')}"
+
+    def run_install() -> dict[str, object]:
+        proc = subprocess.run(
+            [
+                str(plain_py),
+                "-m",
+                "loopx.cli",
+                "--format",
+                "json",
+                "slash-commands",
+                "--install",
+                "--surface",
+                "claude-code",
+                "--codex-home",
+                str(home / ".codex"),
+                "--opencode-home",
+                str(home / ".config" / "opencode"),
+            ],
+            cwd=str(proj),
+            env=installer_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        return cast(dict[str, object], json.loads(proc.stdout))
+
+    fail_res = run_install()
+    assert mcp_path.read_bytes() == before_bytes
+    fail_rows = [
+        row
+        for row in fail_res["installed"]  # type: ignore[attr-defined]
+        if isinstance(row, dict) and row.get("path") == str(mcp_path)
+    ]
+    assert len(fail_rows) == 1
+    assert fail_rows[0]["status"] == "manual_migration_required"
+
+    # Removing `-S` while keeping `"command": "python3"` and `env.PATH=bad_bin`:
+    # installer rejects `"python3"` (bad under `env.PATH`), persists verified absolute `vpy`,
+    # preserves `env.PATH`, and real stdio MCP handshake succeeds in that exact `env.PATH`.
+    obj = json.loads(mcp_path.read_text(encoding="utf-8"))
+    obj["mcpServers"]["loopx"]["args"] = [stale_script]
+    mcp_path.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+
+    ok_res = run_install()
+    ok_rows = [
+        row
+        for row in ok_res["installed"]  # type: ignore[attr-defined]
+        if isinstance(row, dict) and row.get("path") == str(mcp_path)
+    ]
+    assert len(ok_rows) == 1
+    assert ok_rows[0]["status"] == "updated"
+
+    migrated = json.loads(mcp_path.read_text(encoding="utf-8"))["mcpServers"]["loopx"]
+    assert migrated["command"] == str(vpy)
+    assert Path(migrated["command"]).is_absolute()
+    assert migrated["env"] == {"PATH": str(bad_bin), "LOOPX_KEEP_ENV": "yes"}
+    handshake_env = {k: v for k, v in installer_env.items() if k != "PYTHONPATH"}
+    handshake_env.update(migrated["env"])
+    tools = _run_mcp_initialize_handshake(
+        command=migrated["command"],
+        args=migrated["args"],
+        cwd=proj,
+        env=handshake_env,
+    )
+    assert {"host_prompt", "should_run", "claim_task", "complete_task"} <= tools
