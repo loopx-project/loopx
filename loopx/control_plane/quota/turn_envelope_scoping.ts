@@ -501,9 +501,9 @@ type ExploreColdReadBase = {
 
 /** A measured Todo can reuse settled evidence before optional Explore authoring.
  * The built-in model recovers the original instructions from this Turn's capture. */
-export function deferCapturedHostExploreGuidance(
+export function capturedHostExploreGuidanceReadCommand(
   decision: JsonObject, context: JsonObject, header: JsonObject, readerArgv: unknown,
-): JsonObject {
+): string | null {
   const agent = object(object(decision.interaction_contract).agent_channel);
   const todo = object(decision.selected_todo), measured = object(context.stride_meta_goal);
   if (decision.effective_action !== EffectiveAction.NORMAL_RUN || decision.normal_delivery_allowed !== true
@@ -511,33 +511,18 @@ export function deferCapturedHostExploreGuidance(
       || decision.replan_action_packet != null || decision.autonomous_replan_obligation != null
       || object(decision.contract_binding).include_vision_detail === true
       || stringList(todo.required_capabilities).includes("explore")
-      || !Array.isArray(context.sources)) return context;
+      || !Array.isArray(context.sources)) return null;
   if (!nonEmptyString(todo.todo_id) || object(measured.meta_goal).todo_id !== todo.todo_id
-      || !nonEmptyString(object(measured.latest_verification).evidence_ref)) return context;
+      || !nonEmptyString(object(measured.latest_verification).evidence_ref)) return null;
 
   const capture = object(object(header.detail_ref).captured_decision);
   if (!isNonEmptyFilePath(capture.path) || capture.turn_key !== header.turn_key
       || typeof capture.sha256 !== "string" || !BARE_SHA256_PATTERN.test(capture.sha256)
       || !Array.isArray(readerArgv) || readerArgv.length === 0
-      || !readerArgv.every(arg => typeof arg === "string" && arg.length > 0 && !/[\x00-\x1f]/.test(arg))) return context;
+      || !readerArgv.every(arg => typeof arg === "string" && arg.length > 0 && !/[\x00-\x1f]/.test(arg))) return null;
 
-  const guidance = exploreResultWritebackAffordance().guidance;
-  const command = [...readerArgv, "--format", "json", "quota", "context-read",
+  return [...readerArgv, "--format", "json", "quota", "context-read",
     "--capture-file", capture.path, "--capture-sha256", capture.sha256].map(shellQuote).join(" ");
-  return {...context, sources: context.sources.map((value, index) => {
-    const source = object(value), content = object(source.content), graph = object(content.graph);
-    if (source.source !== "turn_start_capability_hook" || source.hook_id !== "explore.turn_context"
-        || source.capability_id !== "explore" || graph.result_writeback_guidance !== guidance
-        || Object.hasOwn(graph, "result_writeback_guidance_ref")
-        || Object.hasOwn(graph, "result_writeback_guidance_summary_only")
-        || Object.hasOwn(graph, "result_writeback_guidance_cold_read_command")) return value;
-
-    const {result_writeback_guidance: _guidance, ...retainedGraph} = graph;
-    const pointer = `/interaction_contract/agent_channel/work_context/sources/${index}/content/graph/result_writeback_guidance`;
-    return {...source, content: {...content, graph: {...retainedGraph,
-      result_writeback_guidance_summary_only: true,
-      result_writeback_guidance_cold_read_command: `${command} --select ${shellQuote(pointer)}`}}};
-  })};
 }
 
 function compactExploreGraphBoilerplate(

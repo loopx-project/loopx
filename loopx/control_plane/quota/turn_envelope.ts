@@ -47,7 +47,9 @@ import {
   referenceQuotaSummaryLanes, resolveQuotaSummaryLanes,
 } from "./diagnostic_projection.ts";
 import { completeCliSettlementChannel } from "./settlement_plan.ts";
-import { compactRoutineSettlementPlan, deferCapturedHostExploreGuidance, scopeTurnGoalAcceptance } from "./turn_envelope_scoping.ts";
+import {
+  capturedHostExploreGuidanceReadCommand, compactRoutineSettlementPlan, scopeTurnGoalAcceptance,
+} from "./turn_envelope_scoping.ts";
 import {
   interpretQuotaShouldRunPacket, assertSupportedQuotaPacket,
   settlementIdentityFromPlan, settlementIdentityPayload, type JsonObject,
@@ -968,9 +970,10 @@ function hostModelContextChanges(decision: JsonObject, request: JsonObject): Jso
   // The complete source may share task authoring/evidence with its effect
   // owner. Resolve those existing references before omitting that owner.
   if (Object.hasOwn(agent, "work_context")) {
-    const workContext = deferCapturedHostExploreGuidance(decision, object(agent.work_context),
+    const workContext = object(agent.work_context);
+    const guidanceReader = capturedHostExploreGuidanceReadCommand(decision, workContext,
       object(request.complete_host_request), request.model_context_reader_argv);
-    interaction.agent_channel = {...agent, work_context: resolveExploreGuidance(decision, workContext)};
+    interaction.agent_channel = {...agent, work_context: resolveExploreGuidance(decision, workContext, guidanceReader)};
   }
   const packet = object(decision.replan_action_packet);
   if (Object.hasOwn(object(packet.writeback_contract), "vision_authoring_ref"))
