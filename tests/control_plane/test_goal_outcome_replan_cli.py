@@ -213,6 +213,27 @@ def test_shared_manager_observes_the_source_goal_workspace(acceptance_goal, monk
     assert all(not contract["outcome_requirements"]["acceptance_gaps"] for contract in planning_reads)
 
 
+def test_wait_evidence_change_reopens_acknowledged_scope(acceptance_goal):
+    project, _, cli, run = acceptance_goal
+    requirements = [{"id": "opening", "description": "Deliver the reviewed introduction"},
+        {"id": "appendix", "description": "Verify the offline appendix"}]
+    assert record(project, cli, refinement(requirements, "request:tour"), "declare-tour")[0][0] == 0
+    update = ("todo", "update", "--goal-id", GOAL, "--agent-id", AGENT, "--role", "agent",
+        "--todo-id", "todo_export", "--status", "deferred", "--resume-when", "pr_merged:fixture/project#42", "--execute")
+    assert run(*update, "--evidence", "review:initial", "--reason", "Both sections await review")[0] == 0
+    initial = _decision(run, turn="initial-wait-review")
+    _record_blocker(project, run, initial, turn="initial-wait-review")
+    quiet = _decision(run)
+    assert not quiet.get("autonomous_replan_obligation")
+    assert run(*update, "--evidence", "review:revised", "--reason", "Both sections await review")[0] == 0
+    revised = _decision(run, turn="revised-wait-review")
+    assert _gaps(revised)[0]["frontier_revision"] != _gaps(quiet)[0]["frontier_revision"]
+    assert revised["autonomous_replan_obligation"]
+    assert run(*update, "--evidence", "review:revised", "--reason", "The appendix can be checked offline")[0] == 0
+    reason = _decision(run)
+    assert _gaps(reason)[0]["frontier_revision"] != _gaps(revised)[0]["frontier_revision"]
+
+
 @pytest.mark.parametrize("global_pause", [False, True])
 def test_pr_wait_reviews_unmet_scope_and_resumes_only_on_matching_evidence(acceptance_goal, global_pause):
     from loopx.rollout_event_log import append_rollout_event, build_rollout_event, rollout_event_log_path

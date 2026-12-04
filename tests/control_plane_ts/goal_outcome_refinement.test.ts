@@ -62,6 +62,10 @@ test("a PR-gated successor covers the outcome only when its own resume condition
   const successor = {...parent, todo_id: "todo_next", successor_todo_ids: [], resume_when: "pr_merged:example/project#2"};
   const gaps = (items: JsonObject[]) => (observeOutcomePrWaits(contract, items).outcome_requirements as JsonObject).acceptance_gaps as JsonObject[];
   assert.equal(gaps([parent, successor]).length, 1);
+  const reviewed = {...parent, evidence: "dependency:initial"};
+  const revision = gaps([reviewed, successor])[0].frontier_revision;
+  assert.equal(gaps([{...reviewed, updated_at: "later"}, successor])[0].frontier_revision, revision);
+  assert.notEqual(gaps([{...reviewed, evidence: "dependency:revised"}, successor])[0].frontier_revision, revision);
   assert.equal(gaps([parent, {...successor, resume_ready: true}]).length, 0);
   assert.equal(gaps([parent, {...successor, task_class: "continuous_monitor", resume_ready: true}]).length, 1);
   assert.equal(gaps([{...parent, resume_when: "todo_done:todo_dependency", resume_condition: {kind: "todo_done"}}, successor]).length, 1);

@@ -375,6 +375,14 @@ function waitingWithoutSuccessor(todo: JsonObject, work: ReadonlyMap<string, Jso
   });
 }
 
+// Only waiting work binds its evidence and reason to the scope ACK. Evidence
+// is opaque here; the review decides whether the new information changes work.
+function waitEvidence(todo: JsonObject): JsonObject {
+  return todo.evidence || todo.reason
+    ? {wait_evidence_digest: canonicalAuthoritySha256({evidence: todo.evidence ?? null, reason: todo.reason ?? null})}
+    : {};
+}
+
 /** Join rollout-backed PR readiness only after the full Agent Todo read. The
  * authority snapshot alone has no merge evidence. A view filter must never
  * hide an eligible successor and manufacture a coverage gap. */
@@ -395,7 +403,7 @@ export function observeOutcomePrWaits(acceptance: JsonObject, items: JsonObject[
         && todo.successor_todo_ids.some(id => pending.has(id));
       if ((!pending.has(todo.todo_id) && !conditionalSuccessor) || !waitingWithoutSuccessor(todo, byId, waiting)) return row;
       changed = true;
-      return {...row, waiting_without_successor: true};
+      return {...row, waiting_without_successor: true, ...waitEvidence(todo)};
     })}));
   return changed ? {...acceptance, outcome_requirements: observeOutcomeRequirements({...declaration, outcomes}, acceptance)} : acceptance;
 }
@@ -432,10 +440,13 @@ export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance
             .filter(field => work.get(key)?.[field] !== undefined).map(field => [field, work.get(key)![field]]))}))}),
       work: o.todo_ids.map(key => {
         const todo = work.get(key);
+        const awaiting = todo && waitingWithoutSuccessor(todo, work, waiting);
         // Keep the ordinary work shape and its revision-bound acknowledgement stable.
         return {todo_id: key, status: todo?.status ?? "missing",
           ...(todo && !isAdvancementClass(todo.task_class) ? {task_class: todo.task_class} : {}),
-          ...(todo && waitingWithoutSuccessor(todo, work, waiting) ? {waiting_without_successor: true} : {})};
+          ...(awaiting ? {waiting_without_successor: true} : {}),
+          ...(todo && isAdvancementClass(todo.task_class) && (awaiting || todo.status === "blocked" || todo.status === "deferred")
+            ? waitEvidence(todo) : {})};
       })}; }),
     execution_authority_granted: false, goal_completion_assessed: false}, acceptance);
 }
