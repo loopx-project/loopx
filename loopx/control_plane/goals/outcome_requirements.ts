@@ -198,7 +198,7 @@ export function refineGoalOutcome(head: JsonObject, goalId: string, goalRef: Wir
     }
   }
   const patch = canonicalAuthorityObject(value, "outcome refinement");
-  keys(patch, ["outcome_id"], ["source", "owner_agent_id", "objective", "requirements", "todo_ids", "review", "review_patch", "storage_format"]);
+  keys(patch, ["outcome_id"], ["source", "owner_agent_id", "objective", "requirements", "todo_ids", "review", "review_patch", "storage_format", "withdraw_requirements"]);
   requireValue(patch.storage_format === undefined || patch.storage_format === "records", "unsupported outcome storage format");
   const records = previous?.schema_version === OUTCOME_RECORDS_SCHEMA || patch.storage_format === "records";
   requireValue(patch.review_patch === undefined || records && patch.review === undefined, "review_patch requires record storage and cannot accompany a complete review");
@@ -225,6 +225,18 @@ export function refineGoalOutcome(head: JsonObject, goalId: string, goalRef: Wir
     requireValue(!reqs.has(row.id) || reqs.get(row.id)!.description === row.description, "an existing requirement cannot be overwritten; reconcile conflicting intent explicitly");
     reqs.set(row.id, row);
   }
+  if (patch.withdraw_requirements !== undefined) {
+    requireValue(actor === null && old && patch.source !== undefined,
+      "withdrawing a requirement needs an existing outcome, local owner and correction source");
+    requireValue(Object.keys(patch).every(key => ["outcome_id", "source", "withdraw_requirements"].includes(key)),
+      "withdrawal must be a separate owner correction");
+    const withdrawn = list(patch.withdraw_requirements, "withdrawn requirements", 32)
+      .map(value => id(value, "withdrawn requirement"));
+    unique(withdrawn, "withdrawn requirements");
+    requireValue(withdrawn.length > 0 && withdrawn.length < reqs.size && withdrawn.every(key => reqs.has(key)),
+      "name existing requirements and retain at least one requirement");
+    for (const key of withdrawn) reqs.delete(key);
+  }
   const sources = new Map((old?.sources ?? []).map(row => [row.ref, row]));
   // Declaration origins survive progress reviews. Operation receipts and the
   // review's evidence references retain the new observation, not another origin.
@@ -240,6 +252,9 @@ export function refineGoalOutcome(head: JsonObject, goalId: string, goalRef: Wir
     ...(old?.declaration_owner_agent_id === undefined ? {} : {declaration_owner_agent_id: old.declaration_owner_agent_id}),
     requirements: [...reqs.values()], todo_ids: [...new Set([...(old?.todo_ids ?? []), ...links])], sources: [...sources.values()],
     ...(old?.review ? {review: old.review} : {})};
+  if (patch.withdraw_requirements !== undefined && outcome.review) {
+    outcome.review = {...outcome.review, items: outcome.review.items.filter(item => reqs.has(item.id))};
+  }
   let reviewedTodos = todos;
   if (reviewedWorkUpdate !== undefined) {
     // The host transports only the explicit same-batch additive effect. Hash
