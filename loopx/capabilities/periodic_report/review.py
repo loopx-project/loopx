@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from ...chat_store import ChatSessionStore
 
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
-from ...control_plane.effect_runtime import effect_runtime_result
+from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ...control_plane.todos.list_readback import list_goal_todos
 from ...control_plane.todos.mutation_api import add_goal_todo
 from ...registry import atomic_write_json
@@ -59,6 +59,7 @@ def _review_facts(todos: list[dict[str, Any]]) -> list[dict[str, Any]]:
              "text": str(todo.get("title") or todo.get("text") or "")[:200]} for todo in todos]
 
 
+@effect_runtime_request_scope()
 def request_report_review(*, registry_path: Path, runtime_root: Path, goal_id: str,
                           agent_id: str, bundle: dict[str, Any], execute: bool = False,
                           session_id: str | None = None, session_store: ChatSessionStore | None = None) -> dict[str, Any]:
@@ -109,6 +110,7 @@ def request_report_review(*, registry_path: Path, runtime_root: Path, goal_id: s
         "review_decision_recorded": False, "model_invoked": False, "external_writes_performed": False}
 
 
+@effect_runtime_request_scope()
 def report_review_inventory(*, registry_path: Path, runtime_root: Path, goal_id: str) -> list[dict[str, Any]]:
     from ...control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     source = read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id)
@@ -116,6 +118,7 @@ def report_review_inventory(*, registry_path: Path, runtime_root: Path, goal_id:
                                  large_local_snapshot=True)["items"]
 
 
+@effect_runtime_request_scope()
 def read_report_review(*, registry_path: Path, runtime_root: Path, goal_id: str, todo_id: str) -> dict[str, Any]:
     source = list_goal_todos(registry_path=registry_path, runtime_root_arg=str(runtime_root), goal_id=goal_id, todo_id=todo_id)
     todo = source.get("todo")

@@ -795,6 +795,7 @@ def _backup_name_conflict(path: Path) -> FileExistsError:
         "a new --backup-id or --output-dir", str(path))
 
 
+@effect_runtime_request_scope()
 def execute_state_backup_plan(payload: dict[str, Any]) -> dict[str, Any]:
     archive_path = Path(str(payload["archive_path"])).expanduser()
     manifest_path = Path(str(payload["manifest_path"])).expanduser()

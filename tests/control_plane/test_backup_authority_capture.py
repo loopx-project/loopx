@@ -90,3 +90,36 @@ def test_missing_canonical_owner_is_not_replaced_by_the_earlier_raw_copy(tmp_pat
     [authority] = [row for row in audit["components"] if row["owner_kind"] == "coordination_authority"]
     assert authority["state"] == "unknown" and authority["reason_code"] == "authority_capture_unavailable"
     assert audit["status"] == "held" and audit["execution_authority_granted"] is False
+
+
+def test_execute_state_backup_plan_shares_request_scope(tmp_path, monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    registry, runtime, state = promoted_create_fixture(tmp_path, provider="sqlite")
+    seen: list[tuple[str, object]] = []
+    original = effect_runtime.effect_runtime_request
+
+    def spy(method, params, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return original(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy)
+    backup = execute_state_backup_plan(build_state_backup_plan(
+        project=state.parents[3],
+        runtime_root=runtime,
+        registry_path=registry,
+        output_dir=tmp_path / "backups",
+        backup_id="scope-check",
+        include_registry_projects=False,
+        include_automations=False,
+        include_skills=False,
+    ))
+    assert backup["ok"] is True
+    methods = [method for method, _ in seen]
+    scopes = [scope for _, scope in seen]
+    assert len(seen) >= 3
+    assert "configuration.backup" in methods
+    assert "coordination.authority_backup.capture" in methods
+    assert all(scope is not None for scope in scopes)
+    assert len(set(map(id, scopes))) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
