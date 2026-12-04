@@ -592,7 +592,7 @@ def _is_published_replan_successor_candidate(
         isinstance(todo, Mapping)
         and todo.get("role") == "agent"
         and todo.get("archive_state") != "archive"
-        and todo.get("status") in {"open", "deferred", "done"}
+        and todo.get("status") in {"open", "deferred", "blocked", "done"}
         and not _is_staged_deferred_candidate(todo)
         and bool(todo.get("replan_obligation_id"))
         and (replan_obligation_id is None or todo.get("replan_obligation_id") == replan_obligation_id)

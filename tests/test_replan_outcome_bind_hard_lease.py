@@ -833,3 +833,98 @@ def test_deferred_published_successor_repairs_outcome_binding_preserving_wait_wi
         ),
     )
     assert str(acc_2["provider_revision"]) == acc_rev_1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_blocked_published_successor_repairs_outcome_binding_preserving_blocked_state_without_duplicate_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Marking a published successor blocked via public CLI before migration must preserve blocked state and repair binding."""
+    runtime, registry, succ_id, locator_path = _run_capacity_rejected_periodic_replan(
+        tmp_path, monkeypatch, provider=provider, turn_prefix="cap-blocked-replan",
+    )
+
+    rc_claim, claim_out = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "claim", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+        "--agent-id", "codex-fixture", "--claimed-by", "codex-fixture",
+        "--task-lease-idempotency-key", f"claim-blocked-succ-{provider}",
+    ])
+    assert rc_claim == 0 and claim_out.get("ok") is True, claim_out
+    lease_ver = str(claim_out["lease"]["version"])
+
+    block_cond = "resume_at:2099-01-01T00:00:00Z"
+    rc_blk, blk_out = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "update", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+        "--role", "agent", "--agent-id", "codex-fixture",
+        "--status", "blocked", "--resume-when", block_cond,
+        "--reason", "Blocked on upstream dependency artifact.",
+        "--task-lease-idempotency-key", f"claim-blocked-succ-{provider}",
+        "--task-lease-expected-version", lease_ver,
+    ])
+    assert rc_blk == 0 and blk_out.get("ok") is True, blk_out
+
+    mid_acc = cast(
+        dict[str, Any],
+        public_goal_acceptance(
+            inspect_goal_acceptance(registry_path=registry, goal_id="loopx-turn-fixture", runtime_root=str(runtime))
+        ),
+    )
+    refine_goal_outcome(
+        registry_path=registry,
+        goal_id="loopx-turn-fixture",
+        refinement={"outcome_id": "outcome_primary", "storage_format": "records"},
+        expected_provider_revision=str(mid_acc["provider_revision"]),
+        operation_id="migrate-to-records-blocked",
+        runtime_root=str(runtime),
+        execute=True,
+    )
+
+    reconciled_first = reconcile_settled_replan_successors(
+        registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        goal_id="loopx-turn-fixture", agent_id="codex-fixture",
+    )
+    assert reconciled_first == [succ_id]
+    assert not locator_path.exists()
+
+    _, listed_1 = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "blocked",
+    ])
+    todo_1 = next(t for t in listed_1["todos"] if t["todo_id"] == succ_id)
+    assert todo_1["status"] == "blocked"
+    assert todo_1["resume_when"] == block_cond
+    todo_rev_1 = listed_1["authority_read"]["provider_revision"]
+
+    acc_1 = cast(
+        dict[str, Any],
+        public_goal_acceptance(
+            inspect_goal_acceptance(registry_path=registry, goal_id="loopx-turn-fixture", runtime_root=str(runtime))
+        ),
+    )
+    primary_1 = next(
+        o for o in acc_1["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
+        if o["id"] == "outcome_primary"
+    )
+    assert succ_id in primary_1["todo_ids"]
+    acc_rev_1 = str(acc_1["provider_revision"])
+
+    reconciled_second = reconcile_settled_replan_successors(
+        registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        goal_id="loopx-turn-fixture", agent_id="codex-fixture",
+    )
+    assert reconciled_second == []
+
+    _, listed_2 = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "blocked",
+    ])
+    assert listed_2["authority_read"]["provider_revision"] == todo_rev_1
+    acc_2 = cast(
+        dict[str, Any],
+        public_goal_acceptance(
+            inspect_goal_acceptance(registry_path=registry, goal_id="loopx-turn-fixture", runtime_root=str(runtime))
+        ),
+    )
+    assert str(acc_2["provider_revision"]) == acc_rev_1
