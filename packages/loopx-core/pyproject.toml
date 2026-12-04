@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "LICENSE-MIT"]
-dependencies = ["tzdata; sys_platform == 'win32'"]
+dependencies = ["packaging>=25", "tzdata; sys_platform == 'win32'"]
 
 [project.scripts]
 loopx = "loopx.entrypoint:main"
