@@ -700,12 +700,14 @@ replay did not invoke a Host.
 
 The table identifies historical local observations. The [December 4 rerun
 records](mechanism-c3-c4-recovery-observations-2026-12-04.json) give one row per
-case and backend. Each row includes an anonymized original Turn key and the
-applicable validator or recovery decision, artifact digest, retry/replay Host
-count and quota counters. The rerun used deterministic loopback responses and
-the recorded Core source revision. Full fixture inputs and portable runners
-remain needed for independent reproduction. Product adapter acceptance remains
-open in the C3/C4 acceptance ledger.
+case and backend. The input record pins the checked-in fixture and commits the
+initial Goal and registry after normalizing the disposable root. Each row binds
+the scenario and provider to those inputs and records an anonymized original
+Turn key, the validation or recovery decision, the artifact digest and the
+applicable retry, replay and quota counts. The rerun used deterministic
+loopback responses on the recorded Core revision. Independent reproduction
+still requires the full fixture inputs and portable runners. Product adapter
+acceptance remains open in the C3/C4 acceptance ledger.
 
 ### C1 same-session warm continuation
 
