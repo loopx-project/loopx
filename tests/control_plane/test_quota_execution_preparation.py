@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import timedelta
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,10 +14,16 @@ import sys
 import pytest
 
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.runtime.time import now_utc, utc_isoformat
-from loopx.control_plane.testing.canary_harness import write_fixture_registry, run_json_cli_result
+from loopx.control_plane.testing.canary_harness import write_fixture_registry
+from loopx.entrypoint import main as loopx_cli_main
 from loopx.control_plane.quota.execution_preparation import (
     RefreshTaskLeaseUnavailable,
     active_task_lease_matches_prepared_receipt,
@@ -30,6 +38,151 @@ from loopx.control_plane.quota.execution_preparation import (
 GOAL = "goal-execution-preparation"
 TODO = "todo_execution_preparation"
 AGENT = "agent-a"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    sqlite_runtime_tmp = tmp_path_factory.mktemp("exec-prep-sqlite-runtime")
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(sqlite_runtime_tmp, mp)
+    mp.setenv("LOOPX_USAGE_PING", "0")
+    try:
+        yield sqlite_runtime_tmp
+    finally:
+        captured = capture_disposable_effect_runtimes(sqlite_runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(sqlite_runtime_tmp, captured)
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def run_json_cli_result(
+    *args: str,
+    registry_path: Path,
+    runtime_root: Path | None = None,
+    cwd: Path | None = None,
+) -> tuple[int, dict]:
+    argv = ["--format", "json", "--registry", str(registry_path)]
+    if runtime_root is not None:
+        argv.extend(["--runtime-root", str(runtime_root)])
+    argv.extend(args)
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd()
+    target_cwd = REPO_ROOT if cwd is None else cwd
+    # Match canary_harness.run_json_cli_result: machine consumers need the raw
+    # projection by default while explicit CLI argv (--context-delivery on) can still opt in.
+    previous_context_delivery = os.environ.get("LOOPX_CONTEXT_DELIVERY")
+    os.environ["LOOPX_CONTEXT_DELIVERY"] = "off"
+    try:
+        os.chdir(target_cwd)
+        with effect_runtime_request_scope(), redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            try:
+                code = int(loopx_cli_main(argv))
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    finally:
+        os.chdir(previous_cwd)
+        if previous_context_delivery is None:
+            os.environ.pop("LOOPX_CONTEXT_DELIVERY", None)
+        else:
+            os.environ["LOOPX_CONTEXT_DELIVERY"] = previous_context_delivery
+    raw = stdout_buf.getvalue().strip()
+    assert raw, f"CLI produced no JSON stdout (code={code}): {stderr_buf.getvalue()}"
+    return code, json.loads(raw)
+
+
+def test_inprocess_run_json_cli_result_preserves_raw_default_and_explicit_opt_in(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _make_fixture(root: Path) -> tuple[Path, Path]:
+        root.mkdir(parents=True, exist_ok=True)
+        runtime = root / "runtime"
+        registry = root / "registry.json"
+        state = root / "state.md"
+        state.write_text(
+            "---\nstatus: active\n---\n# Goal\n\n## Objective\n"
+            "Deliver one validated synthetic change.\n\n## Next Action\n"
+            "Run the selected Todo.\n",
+            encoding="utf-8",
+        )
+        write_fixture_registry(
+            project=root,
+            runtime_root=runtime,
+            registry_path=registry,
+            goal_id=GOAL,
+            domain="execution-preparation",
+            adapter_kind="generic_project_goal_v0",
+            state_file=str(state),
+            registered_agents=[AGENT, "agent-b"],
+            quota_allowed_slots=None,
+            extra_goal_fields={
+                "coordination": {
+                    "registered_agents": [AGENT, "agent-b"],
+                    "handoff_mode": "hard_lease",
+                }
+            },
+        )
+        projection = build_todo_runtime_shadow_projection(
+            goal_id=GOAL,
+            todos=[_todo()],
+            leases=[],
+            handoff_mode="hard_lease",
+        )
+        initialize_canonical_authority(
+            runtime, GOAL, projection, state_path=state, provider="file"
+        )
+        return registry, runtime
+
+    raw_registry, raw_runtime = _make_fixture(tmp_path / "raw")
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "on")
+
+    code_raw, raw_packet = run_json_cli_result(
+        "quota",
+        "should-run",
+        "--goal-id",
+        GOAL,
+        "--agent-id",
+        AGENT,
+        "--runtime-profile",
+        "codex_app_heartbeat",
+        "--todo-id",
+        TODO,
+        "--turn-instance-id",
+        "raw-default-turn",
+        registry_path=raw_registry,
+        runtime_root=raw_runtime,
+    )
+    assert code_raw == 0, raw_packet
+    assert raw_packet.get("schema_version") != "context_capture_navigation_v1"
+    assert raw_packet["execution_preparation"]["state"] == "claim_required"
+    assert os.environ.get("LOOPX_CONTEXT_DELIVERY") == "on"
+
+    nav_registry, nav_runtime = _make_fixture(tmp_path / "nav")
+    code_nav, nav_packet = run_json_cli_result(
+        "quota",
+        "should-run",
+        "--goal-id",
+        GOAL,
+        "--agent-id",
+        AGENT,
+        "--runtime-profile",
+        "codex_app_heartbeat",
+        "--todo-id",
+        TODO,
+        "--turn-instance-id",
+        "nav-optin-turn",
+        "--context-delivery",
+        "on",
+        registry_path=nav_registry,
+        runtime_root=nav_runtime,
+    )
+    assert code_nav == 0, nav_packet
+    assert nav_packet.get("schema_version") == "context_capture_navigation_v1"
+    assert "first_read_command" in nav_packet
 
 
 def test_default_runner_keeps_a_valid_receipt_when_stderr_is_undecodable(
@@ -134,7 +287,6 @@ def _run(
     write_scopes: list[str] | None = None,
     guard_cwd: Path | None = None,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime = tmp_path / "runtime"
     registry = tmp_path / "registry.json"
     state = tmp_path / "state.md"
@@ -1432,7 +1584,6 @@ def _writeback_guard_fixture(
 ):
     from types import SimpleNamespace
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project = tmp_path / "project"
     project.mkdir(parents=True, exist_ok=True)
     state_path = project / "ACTIVE_GOAL_STATE.md"

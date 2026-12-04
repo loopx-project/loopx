@@ -13,10 +13,12 @@ import pytest
 from loopx.cli import main as cli_main
 from loopx.control_plane.goals.goal_vision import normalize_goal_vision_packet
 from loopx.control_plane.goals import goal_vision_wait
+from loopx.control_plane.goals.goal_vision_read_model import VISION_ACCEPTANCE_GAP_TRIGGER
 from loopx.control_plane.scheduler.execution_context import (
     scheduler_execution_context_for_runtime_profile,
 )
 from loopx.control_plane.testing.quota_fixtures import quota_status_payload
+from loopx.control_plane.todos import quota_summary
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from loopx.control_plane.work_items.semantic_replan_writeback import (
     ReplanWritebackRejected,
@@ -103,18 +105,68 @@ def fallback_state(metadata: str) -> str:
     )
 
 
-def test_vision_wait_composition_uses_one_runtime_crossing(monkeypatch) -> None:
+@pytest.mark.parametrize("has_active_vision", [False, True])
+def test_vision_wait_composition_uses_one_runtime_crossing(monkeypatch, has_active_vision: bool) -> None:
     methods = []
+    prepared = []
     original = goal_vision_wait.effect_runtime_result
+    project_wires = quota_summary._project_quota_wires
 
     def counted(method, request, **kwargs):
         methods.append(method)
         return original(method, request, **kwargs)
 
+    def capture_basis(requests, *, error):
+        wires = project_wires(requests, error=error)
+        prepared.extend(
+            "vision_wait_basis" in wire
+            for request, wire in zip(requests, wires, strict=True)
+            if request["summary_request"].get("consume_display_views")
+        )
+        return wires
+
     monkeypatch.setattr(goal_vision_wait, "effect_runtime_result", counted)
-    decision()
+    monkeypatch.setattr(quota_summary, "_project_quota_wires", capture_basis)
+    decision(runs=[vision_run()] if has_active_vision else [])
 
     assert methods == ["goal.vision_wait.project"]
+    assert prepared == [has_active_vision]
+
+
+@pytest.mark.parametrize(
+    "gap_kinds,selectable_count",
+    [
+        ([], 0),
+        (["vision_checkpoint_missing"], 0),
+        ([VISION_ACCEPTANCE_GAP_TRIGGER, "vision_checkpoint_missing"], 0),
+        ([VISION_ACCEPTANCE_GAP_TRIGGER], 1),
+    ],
+)
+def test_vision_wait_omits_unused_todo_facts(monkeypatch, gap_kinds, selectable_count: int) -> None:
+    requests = []
+    original = goal_vision_wait.effect_runtime_result
+
+    def capture(method, request, **kwargs):
+        requests.append(request)
+        return original(method, request, **kwargs)
+
+    monkeypatch.setattr(goal_vision_wait, "effect_runtime_result", capture)
+    gaps = [{"kind": kind, "vision_todo_ids": ["todo_0"]} for kind in gap_kinds]
+    rows = [{"todo_id": f"todo_{i}", "status": "deferred"} for i in range(64)]
+    result = goal_vision_wait.build_goal_vision_wait_state(
+        agent_todo_summary=None,
+        agent_id=AGENT,
+        acceptance_gaps=gaps,
+        selectable_advancement_count=selectable_count,
+        source_items=rows,
+    )
+
+    assert result is None
+    assert requests == [{
+        "agent_id": AGENT,
+        "acceptance_gaps": gaps,
+        "selectable_advancement_count": selectable_count,
+    }]
 
 
 @pytest.mark.parametrize(

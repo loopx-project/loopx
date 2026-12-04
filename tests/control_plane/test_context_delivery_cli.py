@@ -756,6 +756,7 @@ def test_native_projection_never_layers_host_projection(tmp_path, monkeypatch, n
         "heartbeat_receipt": {"turn_instance_id": "original-turn", "status": "committed"}}
     monkeypatch.setattr(quota_result_delivery, "handoff_decision",
         lambda *args, capture_sha256: ({"scope": "host-request"}, capture_sha256))
+    monkeypatch.setattr(quota_result_delivery, "compose_quota_work_contract", lambda payload, *args, **kwargs: payload)
     monkeypatch.setattr(quota_result_delivery, "_project_quota_cli_payload", lambda payload, *args, **kwargs: payload)
 
     def competing(*args, **kwargs):
