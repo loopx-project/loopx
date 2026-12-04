@@ -4,5 +4,14 @@
   "result": "SELECT body FROM results WHERE request_id=? AND result_key=?",
   "consumption": "SELECT consumed AS body FROM results WHERE request_id=? AND result_key=? AND consumed IS NOT NULL",
   "resultKeys": "SELECT result_key AS id FROM results WHERE request_id=? ORDER BY result_key",
-  "updateReceiver": "UPDATE requests SET receiver_override=? WHERE receiver_scope=? AND request_id=?"
+  "updateReceiver": "UPDATE requests SET receiver_override=? WHERE receiver_scope=? AND request_id=?",
+  "requestById": "SELECT body FROM requests WHERE request_id=?",
+  "routeFields": [
+    "request_id",
+    "goal_id",
+    "agent_id",
+    "source_id",
+    "source_agent_id",
+    "goal_ref"
+  ]
 }
