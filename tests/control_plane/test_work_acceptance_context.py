@@ -333,11 +333,20 @@ def test_captured_acceptance_does_not_replace_current_work_admission(acceptance_
     if change != "checks_removed":
         assert current["error_code"] == "quota_action_selection_rejected"
     cold = configure("inspect")
-    # Work status and its derived fingerprint may change; every original
-    # objective, requirement, source and work link must remain intact.
+    # The declaration survives the work change. Verify the updated coverage
+    # observation separately when all linked advancement work is waiting.
     requirements_now = cold["goal_acceptance_contract"]["outcome_requirements"]
-    assert {k: v for k, v in requirements_now.items() if k != "outcomes"} == {
-        k: v for k, v in original.items() if k != "outcomes"}
+    observed_fields = {"outcomes", "acceptance_gaps"}
+    assert {k: v for k, v in requirements_now.items() if k not in observed_fields} == {
+        k: v for k, v in original.items() if k not in observed_fields}
+    assert original["acceptance_gaps"] == []
+    if change == "timer_wait":
+        gap, = requirements_now["acceptance_gaps"]
+        assert (gap["kind"], gap["source"]) == ("goal_outcome_uncovered", "goal_acceptance_contract")
+        assert (gap["outcome_id"], gap["agent_id"]) == ("export", agent)
+        assert gap["requirement_ids"] == ["content", "recovery"]
+    else:
+        assert requirements_now["acceptance_gaps"] == []
     old_outcome, = original["outcomes"]
     new_outcome, = requirements_now["outcomes"]
     assert {k: v for k, v in new_outcome.items() if k not in {"work", "basis_digest"}} == {
