@@ -55,11 +55,15 @@ def _import(owner: Path) -> tuple[int, int]:
 
     count = results = 0
     verified_routes: set[str] = set()
+    original_recipients: dict[str, dict] = {}
     for path in sorted((owner / "peer-operations").glob("*/*.json")):
         if not BARE_SHA256_PATTERN.fullmatch(path.stem):
             raise ValueError("invalid peer operation filename")
         row = _record(path)
         if "recipient" in row:  # Original conversation transport stays with its existing owner.
+            request_id, recipient = row.get("request_id"), row["recipient"]
+            if isinstance(request_id, str) and isinstance(recipient, dict):
+                original_recipients[request_id] = recipient
             continue
         entry_path, _ = _addresses(owner, path.parent.name, path.stem, row)
         route_path = owner / "roundtrips" / (row["request_id"] + ".json")
@@ -115,7 +119,12 @@ def _import(owner: Path) -> tuple[int, int]:
         except ValueError:
             # Records with no identifiable local peer kind stay with their existing owners.
             continue
-        if route.get("kind") == "peer" and peer_mailbox.return_route(route_path) != route:
+        if route.get("kind") != "peer":
+            continue
+        original_recipient = original_recipients.get(route_path.stem)
+        if original_recipient is not None and route.get("recipient") == original_recipient:
+            continue
+        if peer_mailbox.return_route(route_path) != route:
             raise ValueError("peer return route has no matching sender operation")
     for entry_path in (owner / "entries").glob("*/*.json"):
         entry = _record(entry_path)

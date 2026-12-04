@@ -1393,7 +1393,8 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     assert not blocked.exists() and route.read_text() == "{}"
 
 
-def test_cold_sqlite_import_rejects_stranded_peer_return_route(scenario):
+@pytest.mark.parametrize("foreign_recipient", [False, True])
+def test_cold_sqlite_import_rejects_stranded_peer_return_route(scenario, foreign_recipient):
     from loopx.control_plane.collaboration.inbox import acknowledge
     from loopx.control_plane.collaboration.peers import return_result
     from scripts.convert_peer_mailbox import convert
@@ -1407,7 +1408,10 @@ def test_cold_sqlite_import_rejects_stranded_peer_return_route(scenario):
     source, output = root / "cold-file", root / "converted"
     assert convert(_root(root), source, "file") == (2, 1)
     route = source / "roundtrips" / (rid + ".json")
-    source_id = json.loads(route.read_text())["source_id"]
+    route_body = json.loads(route.read_text())
+    source_id = route_body["source_id"]
+    if foreign_recipient:
+        route.write_text(json.dumps({**route_body, "recipient": {"session_id": "unrelated"}}))
     next((source / "peer-operations").glob(f"*/{source_id.removeprefix('peer:')}.json")).unlink()
     next((source / "entries").glob(f"*/{rid}.json")).unlink()
     reply = source / "replies" / rid / "conclusion.json"
