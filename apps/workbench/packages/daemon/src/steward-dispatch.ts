@@ -1896,20 +1896,24 @@ export class StewardDispatchService {
     const returnRoute = this.normalizeReturnRoute(input.returnRoute);
     const parentThreadId = returnRoute?.parentThreadId ?? null;
     const clientRequestId = normalizeClientRequestId(input.clientRequestId);
+    const objective = (input.objective ?? input.message ?? '').trim();
+    const title = (input.title ?? objective.split('\n')[0]?.slice(0, 60) ?? '').trim();
+    const readonly = input.readonly === true || input.permissionMode === 'read_only';
+    if (input.mode === 'spawn') {
+      if (!objective) throw new HttpError(400, 'task_objective_required');
+      if (!title) throw new HttpError(400, 'task_title_required');
+    }
+    const spawnDoneWhen = input.mode === 'spawn'
+      ? normalizeDoneWhen(
+          input.doneWhen !== undefined
+            ? input.doneWhen
+            : !readonly && returnRoute?.channel === 'main_conversation' ? [title] : undefined,
+          readonly,
+        )
+      : undefined;
 
     const run = async (): Promise<StewardSessionHandoffResult> => {
       if (input.mode === 'spawn') {
-        const objective = (input.objective ?? input.message ?? '').trim();
-        const title = (input.title ?? objective.split('\n')[0]?.slice(0, 60) ?? '').trim();
-        if (!objective) throw new HttpError(400, 'task_objective_required');
-        if (!title) throw new HttpError(400, 'task_title_required');
-        const readonly = input.readonly === true || input.permissionMode === 'read_only';
-        const doneWhen =
-          input.doneWhen !== undefined
-            ? input.doneWhen
-            : !readonly && returnRoute?.channel === 'main_conversation'
-              ? [title]
-              : undefined;
         const resolvedCwd = this.resolveCwd({ cwd: input.cwd, repo: input.repo });
         const resolvedAgent = await this.resolveAgent(input.agent);
         const permissionMode = normalizeTaskPermissionMode(input.permissionMode, readonly);
@@ -1927,6 +1931,7 @@ export class StewardDispatchService {
                 agent: existing.agent,
                 cwd: canonicalPath(existing.sourceCwd),
                 objective: existing.objective,
+                doneWhen: existing.doneWhen,
                 readonly: existing.readonly,
                 permissionMode: existing.permissionMode ?? null,
               });
@@ -1935,6 +1940,7 @@ export class StewardDispatchService {
                 agent: resolvedAgent,
                 cwd: canonicalPath(resolvedCwd),
                 objective,
+                doneWhen: spawnDoneWhen,
                 readonly,
                 permissionMode: permissionMode ?? null,
               });
@@ -1962,7 +1968,7 @@ export class StewardDispatchService {
             {
               title,
               objective,
-              doneWhen,
+              doneWhen: spawnDoneWhen,
               readonly,
               cwd: resolvedCwd,
               agent: resolvedAgent,
@@ -2001,7 +2007,6 @@ export class StewardDispatchService {
       if (!targetId) throw new HttpError(400, 'missing_target_id');
 
       const ownerStep = normalizeOwnerStep(input.ownerStep);
-      const readonly = input.readonly === true || input.permissionMode === 'read_only';
       const permissionMode = normalizeTaskPermissionMode(input.permissionMode, readonly);
       const doneWhen = input.doneWhen ? normalizeDoneWhen(input.doneWhen, true) : [];
 
@@ -2158,6 +2163,7 @@ export class StewardDispatchService {
         cwd: (input.cwd ?? '').trim(),
         repo: (input.repo ?? '').trim(),
         objective: (input.objective ?? input.message ?? '').trim(),
+        ...(input.mode === 'spawn' ? { doneWhen: spawnDoneWhen } : {}),
         readonly: input.readonly === true || input.permissionMode === 'read_only',
         permissionMode: input.permissionMode ?? null,
         targetKind: input.targetKind ?? null,

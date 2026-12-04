@@ -404,6 +404,94 @@ test('Hardening 1: model-side dispatch derives authority from server binding, en
   }
 });
 
+test('spawn replay binds normalized acceptance criteria over HTTP and preserves existing ledger rows', async () => {
+  const h = await createHarness();
+  try {
+    const main = await h.bindGoalThread('goal_replay', h.wsA, 'workspace_auto', 'Replay');
+    const input = {
+      mode: 'spawn', agent: 'codex', cwd: h.wsA, title: 'Draft report', objective: 'Write report',
+      clientRequestId: 'acceptance-replay', requireApproval: true,
+      doneWhen: ['Include the opening'],
+      returnRoute: { channel: 'main_conversation', goalId: 'goal_replay', parentThreadId: main.id },
+    };
+    const post = (body: unknown) => fetch(`${h.httpBase}/api/steward/handoff`, {
+      method: 'POST', headers: { Authorization: `Bearer ${h.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const first = await post(input);
+    assert.equal(first.status, 200);
+    const original = await first.json();
+    for (const doneWhen of [input.doneWhen, ['  Include the opening  ', '']]) {
+      const response = await post({ ...input, doneWhen });
+      assert.equal(response.status, 200);
+      const replay = await response.json();
+      assert.equal(replay.reused, true);
+      assert.equal(replay.task.id, original.task.id);
+    }
+    const conflict = await post({ ...input, doneWhen: ['Include the appendix'] });
+    assert.equal(conflict.status, 409);
+    assert.match(JSON.stringify(await conflict.json()), /client_request_id_conflict/);
+    const fresh = await post({ ...input, clientRequestId: 'new-acceptance', doneWhen: ['Include the appendix'] });
+    assert.equal(fresh.status, 200);
+    const changed = await fresh.json();
+    assert.notEqual(changed.task.id, original.task.id);
+    assert.deepEqual(changed.task.doneWhen, ['Include the appendix']);
+    assert.equal(h.store.db.prepare('SELECT COUNT(*) AS n FROM steward_tasks').get()?.n, 2);
+    assert.equal(h.store.db.prepare('SELECT done_when_json FROM steward_tasks WHERE id = ?').get(original.task.id)?.done_when_json,
+      JSON.stringify(input.doneWhen));
+
+    // Rows created through the existing plan API have no request fingerprint metadata.
+    const historical = await h.ledger.dispatch.taskPlan({
+      tasks: [{ ...input, clientRequestId: 'historical-default', doneWhen: [input.title] }],
+      requireApproval: true, returnRoute: input.returnRoute,
+    });
+    const retry = await post({ ...input, clientRequestId: 'historical-default', doneWhen: undefined });
+    assert.equal(retry.status, 200);
+    assert.equal((await retry.json()).task.id, historical.tasks[0]!.id);
+    const invalid = await post({ ...input, doneWhen: [] });
+    assert.equal(invalid.status, 400);
+  } finally {
+    await h.close();
+  }
+});
+
+test('in-flight spawn rejects changed acceptance and reuses normalized or default-equivalent criteria', async () => {
+  const h = await createHarness();
+  try {
+    const main = await h.bindGoalThread('goal_inflight', h.wsA, 'workspace_auto', 'In flight');
+    for (const readonly of [false, true]) {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      h.codex.available = async () => { await gate; return true; };
+      const input = {
+        mode: 'spawn' as const, agent: 'codex', cwd: h.wsA, title: 'Include the opening',
+        objective: 'Write report', readonly, requireApproval: true,
+        clientRequestId: `acceptance-inflight-${readonly}`,
+        returnRoute: { channel: 'main_conversation', goalId: 'goal_inflight', parentThreadId: main.id },
+      };
+      const first = h.ledger.dispatch.sessionHandoff(input);
+      const equivalent = h.ledger.dispatch.sessionHandoff({
+        ...input, doneWhen: readonly ? ['  '] : [' Include the opening ', ''],
+      });
+      const conflict = h.ledger.dispatch.sessionHandoff({ ...input, doneWhen: ['Include the appendix'] });
+      release();
+      const [original, replay, changed] = await Promise.allSettled([first, equivalent, conflict]);
+      assert.equal(original.status, 'fulfilled');
+      assert.equal(replay.status, 'fulfilled');
+      assert.equal(changed.status, 'rejected');
+      if (original.status !== 'fulfilled' || replay.status !== 'fulfilled' || changed.status !== 'rejected') {
+        assert.fail('unexpected replay outcomes');
+      }
+      assert.equal(replay.value.task.id, original.value.task.id);
+      assert.equal(replay.value.reused, true);
+      assert.ok(changed.reason instanceof HttpError);
+      assert.equal(changed.reason.status, 409);
+    }
+  } finally {
+    await h.close();
+  }
+});
+
 test('Hardening 2: concurrent clientRequestId runs once, succeeded continue retry precedes expectedLastTurnId fence, and failed first launch is honestly retryable', async () => {
   const h = await createHarness();
   try {

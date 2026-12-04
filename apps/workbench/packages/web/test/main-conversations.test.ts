@@ -448,7 +448,7 @@ test('executeLoopSupervision uses ONLY per-task grants (never instance-wide tick
   assert.equal(activeGrants.has('other-loop-task'), true, 'must never revoke another loop task grant');
 });
 
-test('MainConversationDock isolates matters, removes duplicate composer title, collapses dispatch form, deduplicates banner button, and scopes async dispatch errors per loop', async () => {
+test('MainConversationDock isolates matters, dispatch errors and successful receipts per loop', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
   const surfaceCalls: Array<{ goalId?: string | null; parentThreadId?: string | null }> = [];
@@ -458,6 +458,7 @@ test('MainConversationDock isolates matters, removes duplicate composer title, c
   let changedCount = 0;
 
   let rejectHandoffA: ((err: Error) => void) | null = null;
+  let resolveHandoffA: (() => void) | null = null;
 
   const surfaceByGoal: Record<string, StewardSurfaceSnapshot> = {
     'goal-a': emptySurface({
@@ -497,7 +498,8 @@ test('MainConversationDock isolates matters, removes duplicate composer title, c
       return { tasks: tasksByGoal[opts?.goalId ?? ''] ?? [] };
     },
     stewardHandoff: () =>
-      new Promise<never>((_resolve, reject) => {
+      new Promise<void>((resolve, reject) => {
+        resolveHandoffA = resolve;
         rejectHandoffA = reject;
       }),
     decide: async (approvalId: string, body: { optionId?: string }) => {
@@ -510,6 +512,12 @@ test('MainConversationDock isolates matters, removes duplicate composer title, c
   const threadA = makeThread({ id: 'th-a', title: 'Loop A', loopxInfo: { goalId: 'goal-a', goalTitle: 'Loop A', basis: 'workbench', source: 'launch' } });
   const threadB = makeThread({ id: 'th-b', title: 'Loop B', loopxInfo: { goalId: 'goal-b', goalTitle: 'Loop B', basis: 'workbench', source: 'launch' } });
   const childA = makeThread({ id: 'child-a', title: 'Child A', waiting: true });
+  const dockProps = {
+    api: fakeApi, token: 'tok', agents, threads: [threadA, threadB, childA], refreshTick: 0,
+    goal: undefined, attention: undefined,
+    onOpenThread: (id: string) => openedThreads.push(id),
+    onChanged: () => { changedCount += 1; },
+  };
 
   let renderer!: ReactTestRenderer;
   await act(async () => {
@@ -625,6 +633,36 @@ test('MainConversationDock isolates matters, removes duplicate composer title, c
     await tick();
   });
   assert.equal(renderer.root.findByProps({ 'data-testid': 'main-dock-dispatch-error' }).children.join(''), 'loop A failed');
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'main-dock-dispatch-form' }).props.onSubmit({ preventDefault() {} });
+    await tick();
+  });
+  await act(async () => {
+    renderer.update(createElement(MainConversationDock, {
+      ...dockProps, thread: threadB, goalId: 'goal-b',
+    }));
+    await tick();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ className: 'main-dock-input' }).props.onChange({ target: { value: 'Keep loop B draft' } });
+    await tick();
+  });
+  assert.ok(resolveHandoffA);
+  await act(async () => {
+    resolveHandoffA!();
+    await tick();
+  });
+  assert.equal(renderer.root.findByProps({ className: 'main-dock-input' }).props.value, 'Keep loop B draft');
+  assert.equal(renderer.root.findByProps({ className: 'main-dock-input' }).props.disabled, false);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'main-dock-dispatch-error' }).length, 0);
+  await act(async () => {
+    renderer.update(createElement(MainConversationDock, {
+      ...dockProps, thread: threadA, goalId: 'goal-a',
+    }));
+    await tick();
+  });
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'main-dock-dispatch-form' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'main-dock-dispatch-error' }).length, 0);
   renderer.unmount();
 });
 
