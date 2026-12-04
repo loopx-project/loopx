@@ -434,7 +434,8 @@ def test_first_goal_preview_refuses_an_unavailable_agent_as_a_typed_gate(tmp_pat
         assert previewed["proposal"]["action_kind"] == "goal.create"
 
         # A host that runs the Goal's conversation itself (open_session=false) does not
-        # need this core's endpoint live; the Agent must still be registered.
+        # need this core's endpoint live, but the Agent must still be registered in the
+        # catalog — unregistered arbitrary agent IDs are refused as typed 409 gates.
         hosted = {**create, "idempotency_key": "hosted",
                   "normalized_parameters": {**create["normalized_parameters"], "goal_id": "goal-hosted", "open_session": False}}
         catalog["rows"] = [{"agent_id": "codex", "available": False, "tool_calls": True, "trust_scope": "read_only",
@@ -442,8 +443,16 @@ def test_first_goal_preview_refuses_an_unavailable_agent_as_a_typed_gate(tmp_pat
         status, hosted_preview = request("/api/actions/preview", hosted)
         assert status == 201, hosted_preview
         catalog["rows"] = []
-        status, hosted_unregistered = request("/api/actions/preview", hosted)
-        assert status == 409 and hosted_unregistered["gate"]["registered"] is False
+        hosted_unregistered = {**create, "idempotency_key": "hosted-unregistered",
+                               "normalized_parameters": {**create["normalized_parameters"], "goal_id": "goal-hosted-unreg", "agent_id": "arbitrary-unregistered-id", "open_session": False}}
+        status, hosted_unreg_res = request("/api/actions/preview", hosted_unregistered)
+        assert status == 409, hosted_unreg_res
+        assert hosted_unreg_res["gate"]["kind"] == "agent_unavailable"
+        assert hosted_unreg_res["gate"]["registered"] is False
+        hosted_bad = {**create, "idempotency_key": "hosted-bad",
+                      "normalized_parameters": {**create["normalized_parameters"], "goal_id": "goal-hosted-bad", "agent_id": "../escape", "open_session": False}}
+        status, hosted_bad_res = request("/api/actions/preview", hosted_bad)
+        assert status == 400, hosted_bad_res
 
         # Losing the endpoint after preview keeps the checked workspace, but
         # creates no Goal. Restoring it can finish the same confirmation.
@@ -616,6 +625,118 @@ def test_goal_create_without_a_session_returns_the_managed_agent_address(tmp_pat
         assert "goal_instance_id" in resources
         assert [goal["id"] for goal in json.loads(registry.read_text())["goals"]] == ["goal-nosession"]
         assert sessions.list_sessions() == [] if hasattr(sessions, "list_sessions") else True
+
+        # Host-mode creation enforces server-configured workspace_roots (--scan-path):
+        # paths outside workspace_roots (and symlinks escaping them) are rejected, while
+        # subdirectories inside workspace_roots persist root-relative refs that survive Core restarts.
+        outside_dir = tmp_path / "outside-project"
+        outside_dir.mkdir()
+        escaped_link = project / "escape-link"
+        escaped_link.symlink_to(outside_dir)
+        sub_dir = project / "sub-project"
+        sub_dir.mkdir()
+
+        # workspace_path is rejected when open_session is not false.
+        status, bad_mode = request("/api/actions/preview", {
+            "action_kind": "goal.create", "summary": "Bad mode", "idempotency_key": "ws-path-open",
+            "context": {"kind": "manager", "goal_id": None},
+            "normalized_parameters": {"goal_id": "goal-ws-bad-mode", "title": "Bad", "objective": "Test",
+                                      "agent_id": "codex", "workspace_path": str(sub_dir)},
+        })
+        assert status == 400, bad_mode
+
+        # Missing directory is rejected.
+        status, missing_dir = request("/api/actions/preview", {
+            "action_kind": "goal.create", "summary": "Missing", "idempotency_key": "ws-path-missing",
+            "context": {"kind": "manager", "goal_id": None},
+            "normalized_parameters": {"goal_id": "goal-ws-missing", "title": "Missing", "objective": "Test",
+                                      "agent_id": "codex", "open_session": False, "workspace_path": str(project / "nope")},
+        })
+        assert status == 400, missing_dir
+
+        # Directory outside configured --scan-path is strictly rejected (default deny).
+        status, outside_res = request("/api/actions/preview", {
+            "action_kind": "goal.create", "summary": "Outside workspace", "idempotency_key": "ws-path-outside",
+            "context": {"kind": "manager", "goal_id": None},
+            "normalized_parameters": {"goal_id": "goal-outside", "title": "Outside", "objective": "Escape",
+                                      "agent_id": "codex", "open_session": False,
+                                      "workspace_ref": goal_workspace_ref(outside_dir), "workspace_path": str(outside_dir)},
+        })
+        assert status == 400, outside_res
+        assert not (outside_dir / ".loopx").exists()
+
+        # Symlink inside workspace_roots pointing outside is also strictly rejected.
+        status, symlink_res = request("/api/actions/preview", {
+            "action_kind": "goal.create", "summary": "Symlink escape", "idempotency_key": "ws-path-symlink",
+            "context": {"kind": "manager", "goal_id": None},
+            "normalized_parameters": {"goal_id": "goal-symlink", "title": "Escape", "objective": "Escape",
+                                      "agent_id": "codex", "open_session": False, "workspace_path": str(escaped_link)},
+        })
+        assert status == 400, symlink_res
+        assert not (outside_dir / ".loopx").exists()
+
+        # Unregistered agent_id is rejected even with open_session=false and an allowed workspace_path.
+        status, unreg_agent = request("/api/actions/preview", {
+            "action_kind": "goal.create", "summary": "Unregistered agent", "idempotency_key": "ws-unreg-agent",
+            "context": {"kind": "manager", "goal_id": None},
+            "normalized_parameters": {"goal_id": "goal-unreg", "title": "Unreg", "objective": "Test",
+                                      "agent_id": "arbitrary-unregistered-id", "open_session": False,
+                                      "workspace_path": str(sub_dir)},
+        })
+        assert status == 409 and unreg_agent["gate"]["kind"] == "agent_unavailable", unreg_agent
+
+        # Valid subdirectory inside --scan-path previews without persisting raw local paths
+        # AND still applies after reconstructing ChatActionService (simulating Core restart).
+        status, sub_preview = request("/api/actions/preview", {
+            "action_kind": "goal.create", "summary": "Subdirectory workspace", "idempotency_key": "ws-path-ok",
+            "context": {"kind": "manager", "goal_id": None},
+            "normalized_parameters": {"goal_id": "goal-sub", "title": "Sub", "objective": "Ship sub",
+                                      "agent_id": "codex", "open_session": False,
+                                      "workspace_ref": goal_workspace_ref(sub_dir), "workspace_path": str(sub_dir)},
+        })
+        assert status == 201, sub_preview
+        norm_params = sub_preview["proposal"]["normalized_parameters"]
+        assert norm_params["workspace_ref"] == goal_workspace_ref(sub_dir)
+        assert norm_params["workspace_root_ref"] == goal_workspace_ref(project)
+        assert norm_params["workspace_subpath"] == "sub-project"
+        assert "workspace_path" not in norm_params
+        assert str(project) not in json.dumps(sub_preview["proposal"])
+
+        # Simulate Core restart: rebuild ChatActionService from disk with the same workspace_roots.
+        restarted_store = ChatActionStore(selected / "chat/actions")
+        server.action_store = restarted_store
+        server.action_service = ChatActionService(
+            store=restarted_store, registry_path=registry,
+            chat_store=sessions, runtime_controller=controller, workspace_roots=[project],
+            runtime_root_override=str(selected),
+        )
+        status, sub_applied = request(f"/api/actions/{sub_preview['proposal']['proposal_id']}/apply", {})
+        assert status in {200, 202}, sub_applied
+        assert sub_applied["proposal"]["status"] == "applied"
+        assert sub_applied["proposal"]["receipt"]["outcome"] == "goal_created"
+        assert sub_applied["proposal"]["receipt"]["resource_ids"]["goal_id"] == "goal-sub"
+        goals_after = {goal["id"]: goal for goal in json.loads(registry.read_text())["goals"]}
+        assert Path(goals_after["goal-sub"]["repo"]).resolve() == sub_dir.resolve()
+
+        # If Core restarts without that root in --scan-path, apply must refuse with 409 gate.
+        sub_dir_2 = project / "sub-project-2"
+        sub_dir_2.mkdir()
+        status, sub2_preview = request("/api/actions/preview", {
+            "action_kind": "goal.create", "summary": "Revoked workspace", "idempotency_key": "ws-path-revoked",
+            "context": {"kind": "manager", "goal_id": None},
+            "normalized_parameters": {"goal_id": "goal-sub-2", "title": "Sub 2", "objective": "Ship sub 2",
+                                      "agent_id": "codex", "open_session": False, "workspace_path": str(sub_dir_2)},
+        })
+        assert status == 201, sub2_preview
+        server.action_service = ChatActionService(
+            store=ChatActionStore(selected / "chat/actions"), registry_path=registry,
+            chat_store=sessions, runtime_controller=controller, workspace_roots=[],
+            runtime_root_override=str(selected),
+        )
+        status, revoked_apply = request(f"/api/actions/{sub2_preview['proposal']['proposal_id']}/apply", {})
+        assert status == 409 and revoked_apply["error_code"] == "protected_action", revoked_apply
+        assert revoked_apply["gate"]["kind"] == "workspace_selection_required"
+        assert "goal-sub-2" not in {goal["id"] for goal in json.loads(registry.read_text())["goals"]}
     finally:
         server.shutdown()
         thread.join(timeout=5)

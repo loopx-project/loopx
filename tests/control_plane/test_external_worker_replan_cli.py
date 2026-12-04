@@ -489,6 +489,17 @@ def test_settled_replan_host_failure_allows_only_verified_next_work(tmp_path, mo
     args.goal_id, args.agent_id, args.quota_timeout_seconds, args.once = GOAL, AGENT, 90, True
     real_quota = worker.run_quota_should_run
     real_wake = worker._run_wake
+    read_settlement = worker.read_heartbeat_settlement
+
+    def read_original_proof(*args, **kwargs):
+        proof = read_settlement(*args, **kwargs)
+        if proof is not None and proof.replay_phase == "settled":
+            assert proof.settlement.value is None, "worker reconciliation must omit settled record bodies"
+            assert proof.writeback_run is None and proof.spend_run is None
+            assert proof.heartbeat_receipt is None
+        return proof
+
+    monkeypatch.setattr(worker, "read_heartbeat_settlement", read_original_proof)
     turn, decisions, requests, original = [TURN], [], [], {}
 
     def quota(command, **kwargs):

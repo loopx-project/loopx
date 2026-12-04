@@ -10,8 +10,11 @@ import re
 import sqlite3
 import tempfile
 from contextlib import closing, contextmanager
+from os import fsencode
 from pathlib import Path
+from urllib.parse import quote_from_bytes
 
+from ..content_digest import BARE_SHA256_PATTERN
 from ..runtime.document_io import fsync_state_directory
 
 DATABASE = Path("peer-mailbox-v1/messages.sqlite3")
@@ -72,8 +75,11 @@ def _database(root: Path, *, create: bool = False) -> Path | None:
 @contextmanager
 def _connection(path: Path, *, write: bool = False):
     mode = "rw" if write else "ro"
+    # Encode the native filename as the URI path. On Windows, as_uri() treats
+    # the extended-length prefix as a host, which SQLite rejects.
+    filename = quote_from_bytes(fsencode(path.absolute()), safe="")
     try:
-        with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode={mode}", uri=True)) as db, db:
+        with closing(sqlite3.connect(f"file:{filename}?mode={mode}", uri=True)) as db, db:
             if write:
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA synchronous=FULL")
@@ -111,9 +117,9 @@ def read_message(path: Path) -> dict | None:
             or path.parents[3].name != ".local" or path.suffix != ".json"):
         return None
     lane = path.parent.parent.name
-    if lane == "entries" and re.fullmatch(r"[0-9a-f]{64}", path.stem):
+    if lane == "entries" and BARE_SHA256_PATTERN.fullmatch(path.stem):
         return receiver_entry(path)
-    if lane == "peer-operations" and re.fullmatch(r"[0-9a-f]{64}", path.stem):
+    if lane == "peer-operations" and BARE_SHA256_PATTERN.fullmatch(path.stem):
         return operation(path)
     if lane == "replies" and re.fullmatch(r"conclusion(?:-[0-9]{8})?", path.stem):
         return result(path)
@@ -130,7 +136,10 @@ def addresses(root: Path, request_id: str | None):
     query = "SELECT receiver_scope, request_id FROM requests"
     rows = _read(root, query + " WHERE request_id=?", (request_id,)) if request_id else _read(root, query, ())
     for receiver, rid in rows:
-        if not all(isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) for key in (receiver, rid)):
+        if not all(
+            isinstance(key, str) and BARE_SHA256_PATTERN.fullmatch(key)
+            for key in (receiver, rid)
+        ):
             raise ValueError("invalid peer mailbox address")
         yield receiver, rid
 

@@ -21,6 +21,7 @@ from .subagent_execution_topology import (
 )
 from ...extensions.codex_native_child import native_child_observer
 from .codex_input_trace import capture_codex_input_source
+from .codex_resume_usage import CodexResumeUsageCapture, codex_usage_counts
 from .codex_sessions import (
     CODEX_CLI_SESSION_SCHEMA_VERSION as CODEX_CLI_SESSION_SCHEMA_VERSION,
     _discard_codex_cli_session,
@@ -45,7 +46,7 @@ from .executor import (
 )
 from ..capability_hooks import capability_result_fields
 from .execution_profile import require_supported_reasoning_effort
-from .host_failure import BuiltInHostError
+from .host_failure import BuiltInHostError, bind_recovery_native_session
 from .host_candidate import assert_turn_host_request_version, execution_profile_present
 from .host_process_transport import (
     HostOutputLines,
@@ -910,7 +911,7 @@ def _codex_command(
     project: Path,
     schema_path: Path | None,
     output_path: Path | None,
-    sandbox: str,
+    sandbox: str | None,
     model: str | None,
     reasoning_effort: str | None,
     session_id: str | None,
@@ -918,8 +919,13 @@ def _codex_command(
     mcp_turn_environment: Mapping[str, str],
     write_directory: Path | None = None,
     captured_decision: Mapping[str, Any] | None = None,
+    config_arguments: list[str] | None = None,
 ) -> list[str]:
-    if write_directory is not None:
+    if sandbox is None:
+        if not config_arguments or write_directory is not None or mcp_server is not None:
+            raise ValueError("Codex CLI requires an isolated native permissions profile")
+        sandbox_arguments = config_arguments
+    elif write_directory is not None:
         # Entry names can merge with ambient config. Use this invocation's own
         # profile and bind sessions to the stable directory separately.
         profile = f"loopx_{os.urandom(16).hex()}"
@@ -1010,6 +1016,83 @@ def _run_codex_exec(
     return observation
 
 
+def _codex_exec_usage(event_usage: Any, model: str | None) -> dict[str, Any] | None:
+    """Select verified aggregate counters from the native terminal event."""
+    counters = codex_usage_counts(event_usage)
+    if counters is None or not isinstance(model, str) or not model.strip():
+        return None
+    # Codex emits zero defaults if it received no token usage notification.
+    if not (counters["input_tokens"] or counters["output_tokens"]):
+        return None
+    return {**counters, "model": model}
+
+
+class _CodexExecUsageObservation:
+    """Observe one completed Codex exec turn from its native evidence."""
+
+    def __init__(
+        self, model: str | None, record: Callable[[Mapping[str, Any]], None] | None, *,
+        session_id: str | None, project: Path,
+    ) -> None:
+        self.model = model
+        self.record = record
+        self.resumed = session_id is not None
+        self.source = (
+            CodexResumeUsageCapture.before_launch(project, session_id)
+            if session_id and model and record is not None
+            else None
+        )
+        self.starts = 0
+        self.completions = 0
+        self.valid = True
+        self.terminal_usage: dict[str, Any] | None = None
+
+    def observe(self, event: Any, session_count: int) -> None:
+        if self.record is None:
+            return
+        event_type = event.get("type") if isinstance(event, dict) else None
+        if event_type == "turn.started":
+            self.starts += 1
+            self.valid = self.valid and session_count == 1
+        elif event_type == "turn.completed":
+            self.completions += 1
+            if self.starts == self.completions == session_count == 1:
+                self.terminal_usage = _codex_exec_usage(event.get("usage"), self.model)
+        elif event_type == "turn.failed" or not isinstance(event_type, str):
+            self.valid = False
+
+    def invalid_line(self, text: str) -> None:
+        if text.strip():
+            self.valid = False
+
+    def finish(self, *, session_count: int, stream_complete: bool, prompt: str | None) -> None:
+        if (
+            self.record is not None and self.valid and stream_complete
+            and self.starts == self.completions == session_count == 1
+            and self.terminal_usage is not None
+        ):
+            usage = self.terminal_usage
+            if self.resumed:
+                usage = self.source.read_attempt(prompt, usage) if self.source is not None and prompt is not None else None
+            if usage is not None:
+                self.record(usage)
+
+
+def _require_codex_session_identity(
+    observed_session: list[str],
+    *,
+    session_id: str | None,
+    session_scope: str,
+    returncode: int,
+) -> None:
+    if len(observed_session) > 1 or (
+        session_scope == "agent" and returncode == 0 and not observed_session
+    ):
+        raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
+    if session_id and any(candidate != session_id for candidate in observed_session):
+        raise BuiltInHostError("codex_cli_resume_session_identity_changed")
+
+
 def run_codex_cli_host(
     request: Mapping[str, Any],
     *,
@@ -1025,6 +1108,7 @@ def run_codex_cli_host(
     registry_path: Path | None = None,
     write_directory: Path | None = None,
     on_session_stored: Callable[[dict[str, Any]], None] | None = None,
+    on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
     finalize_request: HostRequestFinalizer | None = None,
 ) -> dict[str, Any]:
     assert_turn_host_request_version(request)
@@ -1088,6 +1172,7 @@ def run_codex_cli_host(
     if planned_action not in {"resume", "start_new"}:
         raise ValueError("Codex CLI host request has no executable session action")
     session_id = str(binding.get("session_id")) if binding else None
+    request = bind_recovery_native_session(request, session_id)
     if binding and binding.get("operation_transport"):
         raise ValueError(
             "operation-equipped session requires its original managed transport; select a fresh iteration explicitly to change it"
@@ -1179,12 +1264,16 @@ def run_codex_cli_host(
             ),
         )
         observed_session: list[str] = []
+        usage = _CodexExecUsageObservation(
+            model, on_usage_observed, session_id=session_id, project=project,
+        )
         failures = CodexFailureObservation()
 
         def observe_event(line: str) -> None:
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
+                usage.invalid_line(line)
                 return
             if isinstance(event, dict):
                 candidate = codex_cli_event_session_id(event)
@@ -1192,6 +1281,7 @@ def run_codex_cli_host(
                     observed_session.append(candidate)
                 item = event.get("item")
                 if (child_observer is not None and observed_session
+                        and (session_id is None or observed_session == [session_id])
                         and event.get("type") == "item.completed" and isinstance(item, Mapping)):
                     def record_child() -> None:
                         child_observer.observe(item, session_id=observed_session[0], invocation_id=invocation_id)
@@ -1201,6 +1291,7 @@ def run_codex_cli_host(
                     else:
                         goal_admission.accept_result(record_child)
                 failures.observe_event(event)
+            usage.observe(event, len(observed_session))
 
         def observe_stderr(line: str) -> None:
             failures.observe_stderr(line)
@@ -1211,7 +1302,9 @@ def run_codex_cli_host(
             assert admission is not None
             admission.require_running(operation="codex_cli_host_continue")
 
-        with capture_codex_input_source(project, lambda: prepared_input, lineage["goal_id"], observed_session):
+        with capture_codex_input_source(
+            project, lambda: prepared_input, lineage["goal_id"], observed_session, resume_session_id=session_id,
+        ):
             observed = _run_codex_exec(
                 command, project=project, input_text=input_text, timeout_seconds=timeout_seconds,
                 on_stdout=events.feed, on_stderr=diagnostics.feed,
@@ -1225,19 +1318,22 @@ def run_codex_cli_host(
         output_observation_incomplete = not (observed["output_complete"] and events.complete and diagnostics.complete)
         if observed["outcome"] not in {"exited", "timeout"}:
             raise BuiltInHostError("codex_cli_process_" + observed["outcome"])
-        if session_scope == "agent" and (
-            len(observed_session) > 1 or (returncode == 0 and not observed_session)
-        ):
-            raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
-        if session_id and any(candidate != session_id for candidate in observed_session):
-            raise BuiltInHostError("codex_cli_resume_session_identity_changed")
+        _require_codex_session_identity(
+            observed_session, session_id=session_id,
+            session_scope=session_scope, returncode=returncode,
+        )
+        usage.finish(
+            session_count=len(observed_session),
+            stream_complete=not (timed_out or output_observation_incomplete),
+            prompt=prepared_input,
+        )
         if timed_out:
             if observed_session:
                 store_session(observed_session[0])
             raise BuiltInHostError(
                 "codex_cli_timeout",
                 failure_kind="executor_timeout",
-                recovery_kind=("resume_session" if observed_session else None),
+                native_session_id=observed_session[0] if observed_session else None,
             )
         category = failures.category(complete=not output_observation_incomplete)
         if binding is not None and session_scope == "todo" and returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES:
@@ -1250,8 +1346,8 @@ def run_codex_cli_host(
             raise BuiltInHostError(
                 f"codex_cli_{category}",
                 failure_kind=_FAILURE_KINDS.get(category, "unknown"),
-                recovery_kind=(
-                    "resume_session"
+                native_session_id=(
+                    observed_session[0]
                     if observed_session
                     and category in _SESSION_RESUMABLE_FAILURE_CATEGORIES
                     else None

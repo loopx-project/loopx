@@ -1093,12 +1093,7 @@ def commit_turn_quiet_state_after_success(
         extract_semantic_unit_fold_option,
     )
 
-    if extract_semantic_unit_fold_option(
-        options,
-        options.get("decision_capture_payload")
-        if isinstance(options.get("decision_capture_payload"), Mapping)
-        else None,
-    ) is not None:
+    if extract_semantic_unit_fold_option(options) is not None:
         raw_tx_obj = plan.get("transaction")
         raw_tx = dict(raw_tx_obj) if isinstance(raw_tx_obj, Mapping) else {}
         fold_outcome = commit_turn_semantic_unit_fold_after_settlement(
