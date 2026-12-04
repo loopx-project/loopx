@@ -116,6 +116,7 @@ def execute_turn_run_once(
     turn_start_hook_dispatch: Mapping[str, Any] | None = None,
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+    native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -1064,7 +1065,7 @@ def execute_turn_run_once(
             host_argv=raw_argv,
             host_adapter_request_schema=getattr(args, "host_adapter_request_schema", None),
             host_runner=host_runner,
-            host_usage_readback=read_host_usage if observe_codex_usage else None,
+            host_usage_readback=read_host_usage if observe_codex_usage else native_host_usage_readback,
             session_binding_resolver=session_binding_resolver,
             project=project,
             runtime_root=runtime_root,
