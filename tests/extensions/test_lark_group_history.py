@@ -1225,3 +1225,74 @@ def test_history_rejects_malformed_expansion_without_advancing_coverage(
     assert receipt["cursor_state_mutated"] is False
     assert receipt["inbox_state_mutated"] is False
     assert not (project / ".loopx/inbox").exists()
+
+
+def test_history_same_page_conflicting_parents_do_not_poison_retry(
+    tmp_path: Path,
+) -> None:
+    project, config = _project(tmp_path)
+    first_obs = {
+        **_message("om_dup_child", "Reply with corrected retry"),
+        "chat_id": "oc_fixture_a",
+        "reply_to": "om_parent_a",
+    }
+    second_obs = {
+        **_message("om_dup_child", "Reply with corrected retry"),
+        "chat_id": "oc_fixture_a",
+        "reply_to": "om_parent_b",
+    }
+    conflict_receipt = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [first_obs, second_obs], "has_more": False}]),
+        execute=True,
+    )
+    assert conflict_receipt["ok"] is False
+    assert conflict_receipt["status"] == "group_history_inbox_readback_failed"
+    assert conflict_receipt["inbox_state_mutated"] is False
+    assert conflict_receipt["cursor_state_mutated"] is False
+    archive = project / ".loopx/inbox/requirements-a/om_dup_child.json"
+    assert not archive.exists()
+
+    # Corrected single-observation retry with B succeeds and advances cursor cleanly.
+    retry_receipt = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [second_obs], "has_more": False}]),
+        execute=True,
+    )
+    assert retry_receipt["ok"] is True
+    assert retry_receipt["status"] == "history_complete"
+    assert retry_receipt["inbox_state_mutated"] is True
+    assert retry_receipt["cursor_state_mutated"] is True
+    stored = json.loads(archive.read_text(encoding="utf-8"))
+    assert stored["parent_id"] == "om_parent_b"
+
+
+def test_history_same_page_compatible_duplicate_observations_deduplicate(
+    tmp_path: Path,
+) -> None:
+    project, config = _project(tmp_path)
+    without_parent = {
+        **_message("om_compat_child", "Duplicate row on same page"),
+        "chat_id": "oc_fixture_a",
+    }
+    with_parent = {
+        **_message("om_compat_child", "Duplicate row on same page"),
+        "chat_id": "oc_fixture_a",
+        "reply_to": "om_parent_b",
+    }
+    receipt = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [without_parent, with_parent, with_parent], "has_more": False}]),
+        execute=True,
+    )
+    assert receipt["ok"] is True
+    assert receipt["status"] == "history_complete"
+    assert receipt["accepted_count"] == 1
+    assert receipt["duplicate_count"] == 2
+    assert receipt["cursor_state_mutated"] is True
+    stored = json.loads((project / ".loopx/inbox/requirements-a/om_compat_child.json").read_text(encoding="utf-8"))
+    assert stored["parent_id"] == "om_parent_b"
+    assert receipt["inbox_state_mutated"] is True

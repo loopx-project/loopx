@@ -862,6 +862,30 @@ def _recover_history_parent(path: Path, event: Mapping[str, Any]) -> bool:
     return True
 
 
+def _reconcile_same_batch_event(
+    existing: Mapping[str, Any], candidate: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """Merge compatible duplicate observations from one page; return None on conflict."""
+    if any(existing.get(key) != candidate.get(key) for key in ("message_id", "route_key", "content")):
+        return None
+    if any(
+        existing.get(key) and candidate.get(key) and existing[key] != candidate[key]
+        for key in ("parent_id", "root_id", "thread_id", "sender_type")
+    ):
+        return None
+    if (
+        existing.get("create_time")
+        and candidate.get("create_time")
+        and not _equivalent_create_time(existing["create_time"], candidate["create_time"])
+    ):
+        return None
+    merged = dict(existing)
+    for key in ("parent_id", "root_id", "thread_id", "sender_type", "sender_id", "create_time"):
+        if not merged.get(key) and candidate.get(key):
+            merged[key] = candidate[key]
+    return merged
+
+
 def ingest_lark_event_inbox(
     *,
     project: str | Path,
@@ -883,6 +907,8 @@ def ingest_lark_event_inbox(
         if path.name != "processed.json"
         if (event := _event_from_file(path)) is not None
     }
+    seen_in_batch: dict[str, dict[str, Any]] = {}
+    conflicting_message_ids: set[str] = set()
     accepted: dict[str, dict[str, Any]] = {}
     parent_candidates: dict[str, dict[str, Any]] = {}
     invalid_count = 0
@@ -899,9 +925,28 @@ def ingest_lark_event_inbox(
             invalid_count += 1
             continue
         message_id = event["message_id"]
+        if message_id in conflicting_message_ids:
+            invalid_count += 1
+            continue
+        if message_id in seen_in_batch:
+            merged = _reconcile_same_batch_event(seen_in_batch[message_id], event)
+            if merged is None:
+                conflicting_message_ids.add(message_id)
+                accepted.pop(message_id, None)
+                parent_candidates.pop(message_id, None)
+                invalid_count += 1
+                continue
+            seen_in_batch[message_id] = merged
+            if message_id in accepted:
+                accepted[message_id] = merged
+            if recover_history_parent and merged.get("parent_id"):
+                parent_candidates[message_id] = merged
+            duplicate_count += 1
+            continue
+        seen_in_batch[message_id] = event
         if recover_history_parent and event.get("parent_id"):
             parent_candidates[message_id] = event
-        if message_id in existing_message_ids or message_id in accepted:
+        if message_id in existing_message_ids:
             duplicate_count += 1
             continue
         accepted[message_id] = event
