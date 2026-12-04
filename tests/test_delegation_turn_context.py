@@ -641,6 +641,9 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
         if cursor is None:
             break
     assert seen == request_ids and logical_pages == 2 and captured_pages > 1
+    if reader_output_bytes == 64_000:
+        # The 23-request fixture fits in a handful of declared large pages.
+        assert captured_pages <= 8
     assert (largest_reader_output > 5_000) is (reader_output_bytes > 5_000)
     _, saved = read_selection(view["recovery"]["command"] + " --select " + shlex.quote(address))
     assert saved[address] == channel["work_context"]["sources"][index]["content"]["unfinished_delegations"]
