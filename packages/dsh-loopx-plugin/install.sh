@@ -46,6 +46,7 @@ need() {
 
 need node
 need pnpm
+need tar
 
 node -e '
   if (!/^\d+\.\d+\.\d+$/.test(process.versions.node)) process.exit(1)
@@ -100,9 +101,19 @@ if (!semver.satisfies(version, range)) {
 NODE
 
 mkdir -p "$OUTPUT_DIR"
-tarball="$OUTPUT_DIR/$PACKAGE_NAME-$PACKAGE_VERSION.tgz"
-pnpm --dir "$SCRIPT_DIR" pack --out "$tarball"
-[[ -s "$tarball" ]] || { echo "install: expected tarball was not created" >&2; exit 1; }
+pack_dir="$(mktemp -d "$OUTPUT_DIR/.pack.XXXXXXXX")"
+trap 'rm -rf "$pack_dir"' EXIT
+archive_name="$PACKAGE_NAME-$PACKAGE_VERSION.tgz"
+pnpm --dir "$SCRIPT_DIR" pack --out "$pack_dir/$archive_name"
+[[ -s "$pack_dir/$archive_name" ]] || { echo "install: expected tarball was not created" >&2; exit 1; }
+
+# DSH resolves local packages by path. Keep identical rebuilds reusable and
+# give changed bytes a new path even when the public package version is fixed.
+digest="$(node -e 'const fs = require("node:fs"); const crypto = require("node:crypto"); process.stdout.write(crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$pack_dir/$archive_name")"
+mkdir -p "$OUTPUT_DIR/$digest"
+tarball="$OUTPUT_DIR/$digest/$archive_name"
+mv -f "$pack_dir/$archive_name" "$tarball"
+tar -xzf "$tarball" -C "$pack_dir"
 
 "$dsh_bin" plugin --profile "$PROFILE_NAME" add "$tarball" --ignore-scripts
 profile_dump="$("$dsh_bin" --profile "$PROFILE_NAME" --dump-config)" || {
@@ -139,8 +150,8 @@ printf '%s' "$profile_dump" | node -e '
   exit 1
 }
 
-"$dsh_bin" plugin --profile "$PROFILE_NAME" exec node -e 'const manifest = require("dsh-loopx-plugin/package.json"); if (manifest.name !== "dsh-loopx-plugin" || manifest.version !== process.argv[1]) { throw new Error(`installed plugin version does not match ${process.argv[1]}`); }' "$PACKAGE_VERSION" || {
-  echo 'install: DSH installed package did not match the built version' >&2
+"$dsh_bin" plugin --profile "$PROFILE_NAME" exec node "$SCRIPT_DIR/scripts/verify-installed.mjs" "$PACKAGE_VERSION" "$pack_dir/package" || {
+  echo 'install: DSH installed package did not match the built archive' >&2
   exit 1
 }
 

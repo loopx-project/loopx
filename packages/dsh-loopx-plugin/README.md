@@ -742,8 +742,9 @@ dsh --profile web --dump-config
 ```
 The installer rejects an incompatible host before changing its profile. A
 successful profile contains `loopx-goalbar`, `loopx-init-command`, `loopx-driver`,
-and the passive `loopx-shadow-observer` in that order. The installer also reads
-the installed package version back. Restart DSH after upgrading a running host; then
+and the passive `loopx-shadow-observer` in that order. The installer retains the local
+archive under its SHA-256 digest and verifies the installed files against it,
+including when you rebuild the same version. Restart DSH after upgrading a running host, then
 check the native GoalBar and `/loopx-init` in that same Session. Profile
 registration alone does not prove that a Client loaded or that work continued.
 
@@ -775,8 +776,8 @@ with the native DSH command.
 For release qualification, run `pnpm smoke:install` with `DSH_BIN` pointing to
 each supported host executable. To qualify an upgrade rather than a fresh
 installation, run `pnpm smoke:install --previous-tarball /path/to/retained.tgz`.
-It invokes the actual source installer in an isolated profile, verifies the
-installed version, rejects an incompatible host before profile operations,
+The previous tarball can be a different build of the same version. The smoke
+invokes the source installer in an isolated profile, verifies the installed files, rejects an incompatible host before profile operations,
 and removes the plugin. It makes no model calls and does not qualify a browser
 or the user's existing profile.
 

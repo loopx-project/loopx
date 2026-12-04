@@ -3,18 +3,16 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const manifest = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8'))
 const dshBin = (process.env.DSH_BIN || join(packageRoot, 'node_modules', '.bin', 'dsh'))
   .replaceAll('\\', '/')
-const installerSource = await readFile(join(packageRoot, 'install.sh'), 'utf8')
-const versionVerifier = installerSource.match(/exec node -e '([^']*)' "\$PACKAGE_VERSION"/u)?.[1]
-assert(versionVerifier, 'installer must verify the installed package version')
+const verifier = join(packageRoot, 'scripts', 'verify-installed.mjs')
 const args = process.argv.slice(2)
 assert(args.length === 0 || (args.length === 2 && args[0] === '--previous-tarball'),
   'usage: dsh-installer-smoke.mjs [--previous-tarball PATH]')
@@ -43,12 +41,13 @@ function runDsh(argv) {
 }
 
 try {
+  let previousVersion
   if (previousTarball) {
     expectSuccess(runDsh(['plugin', '--profile', 'web', 'add', previousTarball,
       '--prefer-offline', '--ignore-scripts']))
     const previous = JSON.parse(await readFile(installedManifest, 'utf8'))
     assert.equal(previous.name, manifest.name)
-    assert.notEqual(previous.version, manifest.version, 'upgrade requires a different previous version')
+    previousVersion = previous.version
   }
 
   // Invoke the shipped entry from outside the checkout, rather than mirroring
@@ -68,14 +67,32 @@ try {
   assert.deepEqual([...profileBefore.stdout.matchAll(/^\s*name:\s+(dsh-loopx-plugin(?:\/\S+)?)\s*$/gmu)]
     .map(match => match[1]), [manifest.name, `${manifest.name}/init-command`,
     `${manifest.name}/driver`, `${manifest.name}/observer`])
-  expectSuccess(runDsh(['plugin', '--profile', 'web', 'exec', 'node', '-e',
-    versionVerifier, manifest.version]))
+  const reportedArchive = installed.stdout.match(/^install: artifact retained at (.+)$/mu)?.[1].trim()
+  assert(reportedArchive, 'installer must return the retained artifact path')
+  // Git Bash reports POSIX paths on Windows. Locate the retained artifact
+  // from the package root shared by the installer and this native Node process.
+  const archive = join(packageRoot, 'output', basename(dirname(reportedArchive)), basename(reportedArchive))
+  const digest = createHash('sha256').update(await readFile(archive)).digest('hex')
+  assert.equal(basename(dirname(archive)), digest)
+  const extracted = join(temp, 'expected')
+  await mkdir(extracted)
+  expectSuccess(run('tar', ['-xzf', archive, '-C', extracted]))
+  const expected = join(extracted, 'package')
+  expectSuccess(runDsh(['plugin', '--profile', 'web', 'exec', 'node', verifier, manifest.version, expected]))
+  if (previousVersion === manifest.version) {
+    const previousDigest = createHash('sha256').update(await readFile(previousTarball)).digest('hex')
+    assert.notEqual(previousDigest, digest, 'same-version upgrade requires distinct archives')
+  }
   const staleVersion = '0.0.0-installer-smoke'
-  const stale = runDsh(['plugin', '--profile', 'web', 'exec', 'node', '-e',
-    versionVerifier, staleVersion])
+  const stale = runDsh(['plugin', '--profile', 'web', 'exec', 'node', verifier, staleVersion, expected])
   assert.ifError(stale.error)
   assert.notEqual(stale.status, 0, 'installed-version verifier accepted a stale version')
   assert(`${stale.stdout}\n${stale.stderr}`.includes(`installed plugin version does not match ${staleVersion}`))
+  await writeFile(join(expected, 'lib', 'driver.js'), '// different build, same version')
+  const different = runDsh(['plugin', '--profile', 'web', 'exec', 'node', verifier, manifest.version, expected])
+  assert.ifError(different.error)
+  assert.notEqual(different.status, 0)
+  assert.match(different.stdout + different.stderr, /installed package content differs: lib[/\\]driver\.js/u)
   assert.equal(await readFile(installedManifest, 'utf8'), installedText)
   const profileAfter = runDsh(['--profile', 'web', '--dump-config'])
   expectSuccess(profileAfter)
