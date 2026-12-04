@@ -232,6 +232,17 @@ The installed Core composition ran eight independent Goals, each with two active
 
 Rates and percentiles are medians of the three trial summaries. Retry and failure counts cover all timed exchanges. Each layout completed 768 exchanges, with one result and terminal consumption per request. Every database passed integrity and foreign-key checks. The bound result read includes writing its receipt. The Python transaction timing covers publish, result write and consumption. The largest gains are in the Inbox and result-read tails, while the measured Python transaction tails are similar. These short trials establish the effect of runtime placement for this load. They leave single-Goal capacity, large-history contention and live Host capacity open.
 
+### Shared and separate SQLite files under a short two-Goal load
+
+The installed Core composition used the same Mac and local SSD for four interleaved runs in shared, separate, separate, shared order. Each run used a fresh SQLite v3 mailbox with rollback journaling and FULL synchronization, one Goal with a 1,000-Agent roster and 12 active pairs, and a second Goal with one active pair. The hot Goal offered 96 exchanges over 15.2 seconds. The quiet Goal offered 12 over 6.6 seconds. The driver opened bound MCP sessions before timing and added no retries. Latency runs from the scheduled offer through request, Inbox read, adoption, return, result read and terminal consumption.
+
+| Database layout | Hot Goal p95 by run | Quiet Goal p95 by run | Hot drain after the final offer |
+|---|---:|---:|---:|
+| Shared | 4.03 s, 0.40 s | 556 ms, 199 ms | 3.11 s, 0.18 s |
+| Separate | 19.51 s, 3.42 s | 628 ms, 777 ms | 18.08 s, 0.70 s |
+
+All 432 exchanges completed with one matching Turn token and terminal receipt per request. The quiet Goal finished before hot arrivals stopped in every run. Integrity and foreign-key checks passed. The split layout showed no latency gain in this workload, and the large variation across runs leaves the layout decision open. These short tests use fresh history and establish neither a sustained capacity limit nor the share of latency due to Goal fences and SQLite writers.
+
 ### Several peer pairs in one Goal
 
 A second placement comparison kept one SQLite database in each trial, with the same rollback journal, FULL synchronization, installed Core and local SSD. Eight pairs of Agents ran 24 timed bound MCP exchanges each after one warm exchange per pair. The same registry contained both layouts. The callers worked either within one Goal or across eight independent Goals. Each layout completed 576 timed exchanges in three interleaved trials, with one terminal consumption per request and clean integrity and foreign-key checks.
