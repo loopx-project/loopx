@@ -382,8 +382,11 @@ def link_settled_replan_successor_to_outcomes(
     settlement_identity: SettlementIdentity,
     todo_id: str,
     requested_outcome_id: str | None,
-) -> None:
-    """Idempotently bind a settled replan successor Todo to its owning Goal outcome(s)."""
+) -> tuple[bool, bool, str | None, str | None]:
+    """Idempotently bind a settled replan successor Todo to its owning Goal outcome(s).
+
+    Returns ``(outcomes_linked, outcome_changed, error_code, error_detail)``.
+    """
     effective_runtime = _source_runtime_root(
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -393,7 +396,7 @@ def link_settled_replan_successor_to_outcomes(
     if not requested_outcome_id and not local_authority_is_promoted(
         runtime_root=effective_runtime, goal_id=settlement_identity.goal_id
     ):
-        return
+        return True, False, None, None
     rev, outcomes, gaps = outcome_contract_snapshot(
         registry_path=registry_path,
         runtime_root=effective_runtime,
@@ -401,14 +404,26 @@ def link_settled_replan_successor_to_outcomes(
         agent_id=settlement_identity.agent_id,
     )
     if not outcomes and not requested_outcome_id:
-        return
+        return True, False, None, None
     by_id = {str(o["id"]): o for o in outcomes if o.get("id")}
+    if requested_outcome_id:
+        explicit = by_id.get(requested_outcome_id)
+        if explicit is None or explicit.get("owner_agent_id") != settlement_identity.agent_id:
+            return (
+                False,
+                False,
+                "replan_successor_outcome_unavailable",
+                f"replan_successor outcome_id {requested_outcome_id!r} was not available for binding.",
+            )
     target_ids = _select_outcome_ids_for_successor(
         outcomes=outcomes,
         gaps=gaps,
         agent_id=settlement_identity.agent_id,
         requested_outcome_id=requested_outcome_id,
     )
+    changed = False
+    first_code: str | None = None
+    errors: list[str] = []
     for oid in dict.fromkeys(target_ids):
         existing = by_id.get(oid)
         if existing is None or (
@@ -429,8 +444,15 @@ def link_settled_replan_successor_to_outcomes(
                 execute=True,
             )
             rev = str(refined.get("provider_revision") or rev)
-        except GoalAcceptanceRejected:
-            continue
+            changed = True
+        except GoalAcceptanceRejected as exc:
+            if first_code is None:
+                first_code = exc.code
+            detail = exc.payload.get("error_detail") if isinstance(exc.payload, Mapping) else None
+            errors.append(str(detail) if isinstance(detail, str) and detail else exc.code)
+    if errors:
+        return False, changed, first_code, "; ".join(errors)
+    return True, changed, None, None
 
 
 def _requested_outcome_id_from_journal_or_locator(
@@ -586,7 +608,7 @@ def publish_settled_replan_successor(
         goal_id=settlement_identity.goal_id,
     )
     if not dry_run and (
-        current.get("status") == "open"
+        current.get("status") in {"open", "done"}
         and current.get("replan_obligation_id") == settlement_identity.replan_obligation_id
         and current.get("claimed_by") == settlement_identity.agent_id
     ):
@@ -598,21 +620,50 @@ def publish_settled_replan_successor(
             explicit_outcome_id=requested_outcome_id,
             preloaded_journal=committed_journal,
         )
-        link_settled_replan_successor_to_outcomes(
+        outcomes_linked, outcome_changed, err_code, err_detail = link_settled_replan_successor_to_outcomes(
             registry_path=registry_path,
             runtime_root=effective_runtime,
             settlement_identity=settlement_identity,
             todo_id=target_id,
             requested_outcome_id=resolved_oid,
         )
-        remove_replan_successor_turn_locator(
+        if outcomes_linked:
+            remove_replan_successor_turn_locator(
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                runtime_root_arg=runtime_root_arg,
+                goal_id=settlement_identity.goal_id,
+                todo_id=target_id,
+            )
+            return {
+                "ok": True,
+                "changed": outcome_changed,
+                "status": "applied" if outcome_changed else "replayed",
+                "todo_id": target_id,
+                "todo_opened": True,
+                "outcomes_linked": True,
+                "locator_retained": False,
+            }
+        save_replan_successor_turn_locator(
             registry_path=registry_path,
             runtime_root=runtime_root,
             runtime_root_arg=runtime_root_arg,
-            goal_id=settlement_identity.goal_id,
+            settlement_identity=settlement_identity,
             todo_id=target_id,
+            turn_key=turn_key,
+            requested_outcome_id=resolved_oid,
         )
-        return {"ok": True, "changed": False, "status": "replayed", "todo_id": target_id}
+        return {
+            "ok": False,
+            "changed": outcome_changed,
+            "status": "outcome_binding_pending",
+            "todo_id": target_id,
+            "todo_opened": True,
+            "outcomes_linked": False,
+            "locator_retained": True,
+            "error_code": err_code or "outcome_binding_rejected",
+            "error": err_detail or err_code or "replan successor outcome binding failed",
+        }
     if (
         current.get("status") != "deferred"
         or current.get("resume_when") != STAGED_REPLAN_SUCCESSOR_RESUME_WHEN
@@ -659,20 +710,52 @@ def publish_settled_replan_successor(
     if not dry_run and isinstance(result, Mapping) and result.get("ok") is True and (
         result.get("changed") is True or result.get("status") in {"applied", "recovered", "replayed"}
     ):
-        link_settled_replan_successor_to_outcomes(
+        todo_changed = bool(result.get("changed"))
+        outcomes_linked, outcome_changed, err_code, err_detail = link_settled_replan_successor_to_outcomes(
             registry_path=registry_path,
             runtime_root=effective_runtime,
             settlement_identity=settlement_identity,
             todo_id=target_id,
             requested_outcome_id=resolved_oid,
         )
-        remove_replan_successor_turn_locator(
+        if outcomes_linked:
+            remove_replan_successor_turn_locator(
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                runtime_root_arg=runtime_root_arg,
+                goal_id=settlement_identity.goal_id,
+                todo_id=target_id,
+            )
+            return {
+                **dict(result),
+                "ok": True,
+                "changed": bool(todo_changed or outcome_changed),
+                "todo_id": target_id,
+                "todo_opened": True,
+                "outcomes_linked": True,
+                "locator_retained": False,
+            }
+        save_replan_successor_turn_locator(
             registry_path=registry_path,
             runtime_root=runtime_root,
             runtime_root_arg=runtime_root_arg,
-            goal_id=settlement_identity.goal_id,
+            settlement_identity=settlement_identity,
             todo_id=target_id,
+            turn_key=turn_key,
+            requested_outcome_id=resolved_oid,
         )
+        return {
+            **dict(result),
+            "ok": False,
+            "status": "outcome_binding_pending",
+            "changed": bool(todo_changed or outcome_changed),
+            "todo_id": target_id,
+            "todo_opened": True,
+            "outcomes_linked": False,
+            "locator_retained": True,
+            "error_code": err_code or "outcome_binding_rejected",
+            "error": err_detail or err_code or "replan successor outcome binding failed",
+        }
     return result
 
 
@@ -798,11 +881,12 @@ def reconcile_settled_replan_successors(
                 runtime_root_arg=runtime_root_arg or str(effective_runtime),
                 goal_id=goal_id,
                 todo_id=loc_todo_id,
-                status="open",
+                status=None,
             )
             if (
                 isinstance(open_todo, Mapping)
                 and open_todo.get("role") == "agent"
+                and open_todo.get("status") in {"open", "done"}
                 and open_todo.get("replan_obligation_id")
                 and open_todo.get("claimed_by")
                 and (agent_id is None or open_todo.get("claimed_by") == agent_id)

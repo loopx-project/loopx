@@ -452,3 +452,276 @@ def test_remediation_clarifies_vision_unchanged_reason_exclusivity() -> None:
     assert msg is not None
     assert "leave vision_unchanged_reason=''" in msg
     assert "previous_review" in msg
+
+
+def _fill_legacy_outcome_declaration_near_capacity(
+    *, registry: Path, runtime: Path, goal_id: str,
+) -> str:
+    """Populate legacy outcome_requirements up to <=131072 bytes so adding 1 todo_id overflows."""
+    from loopx.control_plane.goals.acceptance import GoalAcceptanceRejected
+
+    acc = cast(
+        dict[str, Any],
+        public_goal_acceptance(
+            inspect_goal_acceptance(registry_path=registry, goal_id=goal_id, runtime_root=str(runtime))
+        ),
+    )
+    rev = str(acc["provider_revision"])
+    # Add 6 filler outcomes (~19.5 KiB each -> ~118 KiB), then binary-search final outcome size
+    # so the retained legacy declaration sits within [131050, 131072] UTF-8 bytes.
+    for idx in range(6):
+        res = refine_goal_outcome(
+            registry_path=registry,
+            goal_id=goal_id,
+            refinement={
+                "outcome_id": f"outcome_filler_{idx}",
+                "owner_agent_id": "codex-fixture",
+                "objective": "Filler objective " + ("x" * 980),
+                "requirements": [
+                    {"id": f"r_{idx}_{j}", "description": "d" * 500}
+                    for j in range(32)
+                ],
+                "source": {"ref": f"fixture:filler:{idx}", "summary": "s" * 480},
+            },
+            expected_provider_revision=rev,
+            operation_id=f"fill-outcome-{idx}",
+            runtime_root=str(runtime),
+            execute=True,
+        )
+        rev = str(res["provider_revision"])
+
+    # Probe exact byte gap using dry-run overflow diagnostic, then fill to 131065 bytes.
+    probe_reqs = [{"id": f"rp_{j}", "description": "p" * 500} for j in range(32)]
+    try:
+        refine_goal_outcome(
+            registry_path=registry,
+            goal_id=goal_id,
+            refinement={
+                "outcome_id": "outcome_cap_tail",
+                "owner_agent_id": "codex-fixture",
+                "objective": "Tail " + ("t" * 990),
+                "requirements": probe_reqs,
+                "source": {"ref": "fixture:tail", "summary": "y" * 480},
+            },
+            expected_provider_revision=rev,
+            operation_id="probe-overflow",
+            runtime_root=str(runtime),
+            execute=False,
+        )
+        raise AssertionError("Expected probe refinement to exceed 131072 legacy declaration limit")
+    except GoalAcceptanceRejected as exc:
+        detail = str(exc.payload.get("error_detail") or "")
+        # "outcome declaration capacity exceeded: candidate N UTF-8 bytes, retained M, limit 131072..."
+        cand_bytes = int(detail.split("candidate ")[1].split(" UTF-8 bytes")[0])
+    excess = cand_bytes - 131065
+    assert excess > 0, cand_bytes
+    trimmed_reqs: list[dict[str, str]] = []
+    rem = excess
+    for j in range(32):
+        desc_len = 500
+        if rem > 0:
+            cut = min(rem, 490)
+            desc_len -= cut
+            rem -= cut
+        trimmed_reqs.append({"id": f"rp_{j}", "description": "p" * desc_len})
+    res_tail = refine_goal_outcome(
+        registry_path=registry,
+        goal_id=goal_id,
+        refinement={
+            "outcome_id": "outcome_cap_tail",
+            "owner_agent_id": "codex-fixture",
+            "objective": "Tail " + ("t" * 990),
+            "requirements": trimmed_reqs,
+            "source": {"ref": "fixture:tail", "summary": "y" * 480},
+        },
+        expected_provider_revision=rev,
+        operation_id="commit-near-cap-tail",
+        runtime_root=str(runtime),
+        execute=True,
+    )
+    return str(res_tail["provider_revision"])
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_outcome_declaration_capacity_rejection_retains_locator_and_reconciles_after_records_migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Capacity rejection during post-settlement outcome binding must surface pending status and retain locator."""
+    _project, runtime, registry, host_project = _setup_hard_lease_outcome_fixture(
+        tmp_path, provider=provider, periodic_after_turns=1,
+    )
+    _run_initial_turn(
+        monkeypatch, runtime=runtime, registry=registry,
+        host_project=host_project, result_kind="validated_progress",
+    )
+    _fill_legacy_outcome_declaration_near_capacity(
+        registry=registry, runtime=runtime, goal_id="loopx-turn-fixture",
+    )
+
+    rc_plan, plan_preview = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--host", "codex-cli", "--execution-mode", "isolated-headless",
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--include-transaction-detail",
+    ])
+    assert rc_plan == 0, plan_preview
+    obligation = plan_preview["work_contract"]["autonomous_replan_obligation"]
+    obligation_id = str(obligation["obligation_id"])
+    context_id = str(obligation["replan_context"]["context_id"])
+
+    def replan_responder(req: Mapping[str, Any], _p: str, _s: dict[str, Any]) -> dict[str, Any]:
+        vision = {
+            "schema_version": "goal_vision_replan_contract_v0",
+            "goal_id": "loopx-turn-fixture",
+            "agent_id": "codex-fixture",
+            "state": "active",
+            "vision_patch": {
+                "vision_summary": "Initial fixture summary.",
+                "role_scope": "Initial role scope.",
+                "acceptance_summary": "Initial acceptance.",
+                "advancement_policy": "repeat_until_closed",
+                "replan_trigger_summary": "Advance next slice.",
+                "last_patch_summary": "Step 1 verified.",
+            },
+            "path_delta": {
+                "schema_version": "goal_path_delta_v0",
+                "outcome": "continue",
+                "prior_assumption": "Baseline path transfers.",
+                "observed_reality": "Step 1 confirmed expected cost profile.",
+                "retained": ["Existing evaluation Todo."],
+                "evidence_refs": ["evidence:cap-1"],
+            },
+            "stride_decision": {
+                "schema_version": "stride_decision_v2",
+                "strategy_version": "evidence_conditioned_v1",
+                "reference_context_id": context_id,
+                "reference_obligation_id": obligation_id,
+                "basis": "supported_progress",
+                "action": "grow",
+                "axes": {
+                    "work_slice": {"plan": "Implement specialized path.", "reason": "Direct hotspot."},
+                    "route_distance": {"plan": "Retain current architecture.", "reason": "Verified baseline."},
+                    "validation_scope": {"plan": "Run full exactness checks.", "reason": "Guard regressions."},
+                },
+                "next_probe": {
+                    "scope": "Specialized loop path.",
+                    "prediction": "Reduces runtime.",
+                    "adoption_criterion": "Exact output and faster timing.",
+                    "cost_bound": "Bounded single turn.",
+                    "minimum_evidence": "Exact diff and paired timing.",
+                },
+            },
+        }
+        obs = {
+            "schema_version": "typed_progress_observation_v0",
+            "result_class": "advanced",
+            "surface_id": "hot-loop",
+            "hypothesis_id": "loop-specialization",
+            "probe_kind": "cost-probe",
+            "evidence_ids": ["evidence:cap-1"],
+        }
+        succ = {
+            "schema_version": "turn_replan_successor_v0",
+            "mode": "create_successor",
+            "text": "Follow-up optimization after legacy declaration fills to 131065 bytes.",
+            "priority": "P1",
+            "action_kind": "implement",
+            "target_key": "cap-successor-opt",
+            "outcome_id": "outcome_primary",
+        }
+        return {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req["turn_key"],
+            "result_kind": "replan_required",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "periodic_review_capacity_bound",
+            "recommended_action": "Execute follow-up optimization.",
+            "next_action": "Execute follow-up optimization.",
+            "delivery_batch_scale": "implementation",
+            "delivery_outcome": "outcome_progress",
+            "path_delta_mode": "unchanged",
+            "vision_unchanged_reason": "",
+            "agent_vision_json": json.dumps(vision),
+            "progress_observation_json": json.dumps(obs),
+            "replan_successor_json": json.dumps(succ),
+            "summary": "Periodic review selected capacity-bound successor.",
+            "work_evidence": ["artifact:cap-1"],
+            "validation_evidence": ["check:cap-1"],
+        }
+
+    _patch_codex_cli_host(monkeypatch, replan_responder)
+    ok_val = "import json, sys; json.load(sys.stdin); raise SystemExit(0)"
+    rc_replan, out_replan = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--execution-mode", "isolated-headless",
+        "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", f"cap-replan-{provider}",
+        "--validation-command-json", json.dumps([sys.executable, "-c", ok_val]),
+        "--validation-command-scope", "selected_todo",
+        "--execute",
+    ])
+    assert rc_replan == 0 and out_replan["status"] == "committed", out_replan
+
+    pub_rec = out_replan.get("replan_successor_publication")
+    assert isinstance(pub_rec, dict), out_replan
+    assert pub_rec["ok"] is False
+    assert pub_rec["status"] == "outcome_binding_pending"
+    assert pub_rec["todo_opened"] is True
+    assert pub_rec["outcomes_linked"] is False
+    assert pub_rec["locator_retained"] is True
+    assert "131072" in str(pub_rec.get("error") or "")
+
+    succ_id = str(pub_rec["todo_id"])
+    locator_path = runtime / "goals" / "loopx-turn-fixture" / "replan-successors" / f"{succ_id}.json"
+    assert locator_path.is_file()
+
+    # Before migrating storage_format, ordinary reconciliation retries, sees capacity still full, and keeps locator.
+    still_pending = reconcile_settled_replan_successors(
+        registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        goal_id="loopx-turn-fixture", agent_id="codex-fixture",
+    )
+    assert still_pending == []
+    assert locator_path.is_file()
+
+    # Maintainer migrates outcome storage to lossless paged records without manually listing todo_ids.
+    mid_acc = cast(
+        dict[str, Any],
+        public_goal_acceptance(
+            inspect_goal_acceptance(registry_path=registry, goal_id="loopx-turn-fixture", runtime_root=str(runtime))
+        ),
+    )
+    primary_before = next(
+        o for o in mid_acc["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
+        if o["id"] == "outcome_primary"
+    )
+    assert succ_id not in primary_before["todo_ids"]
+    refine_goal_outcome(
+        registry_path=registry,
+        goal_id="loopx-turn-fixture",
+        refinement={"outcome_id": "outcome_primary", "storage_format": "records"},
+        expected_provider_revision=str(mid_acc["provider_revision"]),
+        operation_id="migrate-to-records",
+        runtime_root=str(runtime),
+        execute=True,
+    )
+
+    # Ordinary reconciliation now binds the open successor to outcome_primary and removes the locator.
+    reconciled = reconcile_settled_replan_successors(
+        registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        goal_id="loopx-turn-fixture", agent_id="codex-fixture",
+    )
+    assert reconciled == [succ_id]
+    assert not locator_path.exists()
+
+    after_acc = cast(
+        dict[str, Any],
+        public_goal_acceptance(
+            inspect_goal_acceptance(registry_path=registry, goal_id="loopx-turn-fixture", runtime_root=str(runtime))
+        ),
+    )
+    primary_after = next(
+        o for o in after_acc["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
+        if o["id"] == "outcome_primary"
+    )
+    assert succ_id in primary_after["todo_ids"]

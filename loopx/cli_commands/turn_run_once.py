@@ -1118,13 +1118,20 @@ def execute_turn_run_once(
             )
         if args.execute:
             if result.get("status") == "committed":
-                publish_settled_replan_successor(
+                pub_receipt = publish_settled_replan_successor(
                     registry_path=registry_path, runtime_root=runtime_root,
                     runtime_root_arg=runtime_root_arg, settlement_identity=settlement_identity,
                     selected_todo=selected_todo,
-                    turn_key=str(result.get("turn_key") or result.get("resume_turn_key") or transaction.get("turn_key") or ""),
+                    turn_key=str(
+                        result.get("turn_key")
+                        or result.get("resume_turn_key")
+                        or (transaction.get("turn_key") if isinstance(transaction, Mapping) else "")
+                        or ""
+                    ),
                     goal_ref=goal_ref,
                 )
+                if isinstance(pub_receipt, Mapping):
+                    result["replan_successor_publication"] = dict(pub_receipt)
             result.update(drain_committed_turn_post_writeback_hooks(
                 registry_path=registry_path, runtime_root=runtime_root,
                 identity=settlement_identity, goal_ref=goal_ref,
