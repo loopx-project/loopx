@@ -1028,23 +1028,15 @@
   padding: 8px 12px;
   border: 0;
   border-radius: 12px;
-  background: color-mix(in srgb, var(--warn) 8%, var(--bg));
+  background: color-mix(in srgb, var(--loop-pill-mist-bg) 55%, var(--bg));
   color: var(--text);
   font-size: 12.5px;
-}
-:root[data-theme='dark'] .main-dock-alert {
-  background: color-mix(in srgb, var(--warn) 12%, var(--bg));
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .main-dock-alert {
-    background: color-mix(in srgb, var(--warn) 12%, var(--bg));
-  }
 }
 .main-dock-alert-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--warn);
+  background: var(--loop-pill-mist-dot);
   flex: none;
 }
 .main-dock-alert-text {
@@ -1417,10 +1409,10 @@
   background: var(--hover);
 }
 .loop-inline-task-card.is-waiting {
-  background: color-mix(in srgb, var(--warn) 6%, var(--bg));
+  background: color-mix(in srgb, var(--loop-pill-mist-bg) 55%, var(--bg));
 }
 .loop-inline-task-card.is-waiting:hover {
-  background: color-mix(in srgb, var(--warn) 10%, var(--bg));
+  background: color-mix(in srgb, var(--loop-pill-mist-bg) 80%, var(--bg));
 }
 .loop-inline-task-card.is-reviewing {
   background: color-mix(in srgb, var(--loopx-blue) 6%, var(--bg));
@@ -1431,9 +1423,6 @@
 .loop-inline-task-card.is-error {
   background: color-mix(in srgb, var(--danger) 7%, var(--bg));
 }
-:root[data-theme='dark'] .loop-inline-task-card.is-waiting {
-  background: color-mix(in srgb, var(--warn) 10%, var(--bg));
-}
 :root[data-theme='dark'] .loop-inline-task-card.is-reviewing {
   background: color-mix(in srgb, var(--loopx-blue) 10%, var(--bg));
 }
@@ -1441,9 +1430,6 @@
   background: color-mix(in srgb, var(--danger) 11%, var(--bg));
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .loop-inline-task-card.is-waiting {
-    background: color-mix(in srgb, var(--warn) 10%, var(--bg));
-  }
   :root:not([data-theme='light']) .loop-inline-task-card.is-reviewing {
     background: color-mix(in srgb, var(--loopx-blue) 10%, var(--bg));
   }
@@ -1463,7 +1449,7 @@
   background: var(--faint);
   flex: none;
 }
-.loop-inline-task-dot.is-waiting { background: var(--warn); }
+.loop-inline-task-dot.is-waiting { background: var(--loop-pill-mist-dot); }
 .loop-inline-task-dot.is-running { background: var(--positive); }
 .loop-inline-task-dot.is-reviewing { background: var(--loopx-blue); }
 .loop-inline-task-dot.is-done { background: var(--faint); }
@@ -1524,6 +1510,10 @@
   white-space: nowrap;
   flex: none;
 }
+.loop-inline-task-card.is-waiting .loop-inline-task-sup-note {
+  color: var(--muted);
+  font-weight: 400;
+}
 .loop-inline-task-alert-mark {
   display: inline-flex;
   align-items: center;
@@ -1537,7 +1527,7 @@
   font-weight: 700;
   flex: none;
 }
-.loop-inline-task-status.is-waiting { color: var(--warn); }
+.loop-inline-task-status.is-waiting { color: var(--loop-pill-mist-fg); }
 .loop-inline-task-status.is-running { color: var(--positive); }
 .loop-inline-task-status.is-reviewing { color: var(--loopx-blue); }
 .loop-inline-task-status.is-error { color: var(--danger); }
@@ -1558,7 +1548,7 @@
   line-height: 1;
   padding-left: 4px;
 }
-.loop-inline-task-card.is-waiting .loop-inline-task-arrow { color: var(--warn); }
+.loop-inline-task-card.is-waiting .loop-inline-task-arrow { color: var(--loop-pill-mist-dot); }
 .loop-inline-task-card.is-reviewing .loop-inline-task-arrow { color: var(--loopx-blue); }
 
 .main-dock-tray-head-actions {

@@ -39,7 +39,7 @@
    - **真实状态与权限边界**：分子与分母严格同源（仅统计当前可督办子任务集合中的已授权数，`active <= eligible`）；全量授权或零任务已登记且全局已开启时顶栏切为状态按钮而不再重复突出「帮我督办」主按钮；明确区分全局「管家自动督办」开关（未开启时仅记录本 `loop` 子任务授权、不虚报自动巡检已运行，并提供「前往通用设置」引导，绝不静默改动全局开关影响其他项目）；只读子任务仅授予 `['retry', 'continue']` 不扩写权限；存在待审批/待确认项时停在审批前，绝不自动放行审批；连点去重、同授权幂等、切 `loop` 互不阻塞/不串回执；撤销仅撤销本 `loop` 任务授权。
 2. **对话流内联子任务卡**（`<LoopInlineTaskCards>`）：
    - 直接在 `loop` 对话流中以无外框轻量任务行呈现真实 `StewardTaskRecord`（相对时间不折行、语义状态圆点、内联 Agent/只读来源文字、已授权督办提示与直达子会话 `↗`），通过 `cleanReadableSummary()` 过滤原始 closeout 模板与内部派工 UUID（无可读摘要时隐藏摘要片段），不伪造未知字段（后端未持久化新建/续接唤醒模式故不虚构该角标）：
-     - `waiting` / `awaiting_approval` → `需要你`（`--warn`）
+     - `waiting` / `awaiting_approval` → `需要你`（雾蓝语义：`--loop-pill-mist-bg` 轻量混合底色 + `--loop-pill-mist-dot` 圆点与箭头 + `--loop-pill-mist-fg` 状态文字 + 深中性主文与中性「已授权督办」辅助层级）
      - `running` → `工作中`（`--positive`）；`queued_workspace` → `排队中`
      - `idle` 且位于 `stewardReviewing` → `待验收`（`--loopx-blue`）
      - `failed` / `cancelled` → `已中断`（`--danger` + 真实错误信息）

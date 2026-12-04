@@ -588,11 +588,15 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
     };
     const capsules = [...document.querySelectorAll('.main-dock-capsule')];
     const attCap = document.querySelector('[data-testid="main-dock-tab-approvals"]');
-    const inlineCard = document.querySelector('.loop-inline-task-card');
+    const inlineCard = document.querySelector('.loop-inline-task-card.is-waiting');
+    const dockAlert = document.querySelector('[data-testid="main-dock-approval-banner"]');
     return {
       warnToken: probe('var(--warn)'),
+      mutedToken: probe('var(--muted)'),
       mistBgToken: probe('var(--loop-pill-mist-bg)'),
       mistFgToken: probe('var(--loop-pill-mist-fg)'),
+      mistDotToken: probe('var(--loop-pill-mist-dot)'),
+      mistSurfaceToken: probe('color-mix(in srgb, var(--loop-pill-mist-bg) 55%, var(--bg))'),
       dockBorderTop: getComputedStyle(document.querySelector('.main-dock')).borderTopWidth,
       stripBorderTop: getComputedStyle(document.querySelector('.main-dock-strip')).borderTopWidth,
       capsBorderTop: getComputedStyle(document.querySelector('.main-dock-capsules')).borderTopWidth,
@@ -601,7 +605,11 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
       attCapFg: getComputedStyle(attCap).color,
       inlineCardBorder: getComputedStyle(inlineCard).borderTopWidth,
       superviseWaitingDot: getComputedStyle(document.querySelector('.loop-supervise-dot.is-waiting')).backgroundColor,
-      inlineWaitingText: getComputedStyle(document.querySelector('.loop-inline-task-status.is-waiting')).color,
+      inlineWaitingDot: getComputedStyle(inlineCard.querySelector('.loop-inline-task-dot.is-waiting')).backgroundColor,
+      inlineWaitingText: getComputedStyle(inlineCard.querySelector('.loop-inline-task-status.is-waiting')).color,
+      inlineWaitingArrow: getComputedStyle(inlineCard.querySelector('.loop-inline-task-arrow')).color,
+      inlineWaitingSupNote: getComputedStyle(inlineCard.querySelector('.loop-inline-task-sup-note')).color,
+      dockAlertBg: getComputedStyle(dockAlert).backgroundColor,
       dockAlertDot: getComputedStyle(document.querySelector('.main-dock-alert-dot')).backgroundColor,
       inlineCardBg: getComputedStyle(inlineCard).backgroundColor,
     };
@@ -614,8 +622,14 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
   assert.equal(lightColors.attCapFg, lightColors.mistFgToken, 'light attention capsule must use Mist Blue fg');
   assert.equal(lightColors.inlineCardBorder, '0px', 'inline task row must be frameless');
   assert.equal(lightColors.superviseWaitingDot, lightColors.warnToken, 'top bar waiting dot must resolve to --warn');
-  assert.equal(lightColors.inlineWaitingText, lightColors.superviseWaitingDot, 'inline waiting status must match top bar --warn');
-  assert.equal(lightColors.dockAlertDot, lightColors.superviseWaitingDot, 'dock alert dot must match top bar --warn');
+  assert.equal(lightColors.inlineCardBg, lightColors.mistSurfaceToken, 'light waiting card must use lighter Mist Blue surface');
+  assert.equal(lightColors.dockAlertBg, lightColors.inlineCardBg, 'light approval banner must share Mist Blue waiting surface');
+  assert.notEqual(lightColors.inlineCardBg, lightColors.attCapBg, 'light waiting surfaces must stay lighter than Mist Blue capsule');
+  assert.equal(lightColors.inlineWaitingDot, lightColors.mistDotToken, 'light waiting dot must use Mist Blue dot token');
+  assert.equal(lightColors.inlineWaitingText, lightColors.mistFgToken, 'light waiting status must use Mist Blue fg token');
+  assert.equal(lightColors.inlineWaitingArrow, lightColors.mistDotToken, 'light waiting arrow must use Mist Blue dot token');
+  assert.equal(lightColors.dockAlertDot, lightColors.mistDotToken, 'light dock alert dot must use Mist Blue dot token');
+  assert.equal(lightColors.inlineWaitingSupNote, lightColors.mutedToken, 'light waiting supervised note must use neutral muted text');
   await snap('01-desktop-light-loop-a-supervise-cards');
 
   // Verify Mist Blue selected capsule + separate keyboard focus ring (status text & focus separated).
@@ -732,11 +746,15 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
     };
     const capsules = [...document.querySelectorAll('.main-dock-capsule')];
     const attCap = document.querySelector('[data-testid="main-dock-tab-approvals"]');
-    const inlineCard = document.querySelector('.loop-inline-task-card');
+    const inlineCard = document.querySelector('.loop-inline-task-card.is-waiting');
+    const dockAlert = document.querySelector('[data-testid="main-dock-approval-banner"]');
     return {
       warnToken: probe('var(--warn)'),
+      mutedToken: probe('var(--muted)'),
       mistBgToken: probe('var(--loop-pill-mist-bg)'),
       mistFgToken: probe('var(--loop-pill-mist-fg)'),
+      mistDotToken: probe('var(--loop-pill-mist-dot)'),
+      mistSurfaceToken: probe('color-mix(in srgb, var(--loop-pill-mist-bg) 55%, var(--bg))'),
       dangerToken: probe('var(--danger)'),
       positiveToken: probe('var(--positive)'),
       loopxBlueToken: probe('var(--loopx-blue)'),
@@ -744,7 +762,11 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
       attCapBg: getComputedStyle(attCap).backgroundColor,
       attCapFg: getComputedStyle(attCap).color,
       superviseWaitingDot: getComputedStyle(document.querySelector('.loop-supervise-dot.is-waiting')).backgroundColor,
-      inlineWaitingText: getComputedStyle(document.querySelector('.loop-inline-task-status.is-waiting')).color,
+      inlineWaitingDot: getComputedStyle(inlineCard.querySelector('.loop-inline-task-dot.is-waiting')).backgroundColor,
+      inlineWaitingText: getComputedStyle(inlineCard.querySelector('.loop-inline-task-status.is-waiting')).color,
+      inlineWaitingArrow: getComputedStyle(inlineCard.querySelector('.loop-inline-task-arrow')).color,
+      inlineWaitingSupNote: getComputedStyle(inlineCard.querySelector('.loop-inline-task-sup-note')).color,
+      dockAlertBg: getComputedStyle(dockAlert).backgroundColor,
       dockAlertDot: getComputedStyle(document.querySelector('.main-dock-alert-dot')).backgroundColor,
       inlineCardBg: getComputedStyle(inlineCard).backgroundColor,
     };
@@ -753,8 +775,14 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
   assert.equal(darkColors.attCapBg, darkColors.mistBgToken, 'dark attention capsule must use dark Mist Blue bg');
   assert.equal(darkColors.attCapFg, darkColors.mistFgToken, 'dark attention capsule must use dark Mist Blue fg');
   assert.equal(darkColors.superviseWaitingDot, darkColors.warnToken, 'dark top bar waiting dot must resolve to dark --warn');
-  assert.equal(darkColors.inlineWaitingText, darkColors.superviseWaitingDot, 'dark inline waiting must match dark --warn');
-  assert.equal(darkColors.dockAlertDot, darkColors.superviseWaitingDot, 'dark dock alert dot must match dark --warn');
+  assert.equal(darkColors.inlineCardBg, darkColors.mistSurfaceToken, 'dark waiting card must use dark lighter Mist Blue surface');
+  assert.equal(darkColors.dockAlertBg, darkColors.inlineCardBg, 'dark approval banner must share dark Mist Blue waiting surface');
+  assert.notEqual(darkColors.inlineCardBg, darkColors.attCapBg, 'dark waiting surfaces must stay lighter than Mist Blue capsule');
+  assert.equal(darkColors.inlineWaitingDot, darkColors.mistDotToken, 'dark waiting dot must use dark Mist Blue dot token');
+  assert.equal(darkColors.inlineWaitingText, darkColors.mistFgToken, 'dark waiting status must use dark Mist Blue fg token');
+  assert.equal(darkColors.inlineWaitingArrow, darkColors.mistDotToken, 'dark waiting arrow must use dark Mist Blue dot token');
+  assert.equal(darkColors.dockAlertDot, darkColors.mistDotToken, 'dark dock alert dot must use dark Mist Blue dot token');
+  assert.equal(darkColors.inlineWaitingSupNote, darkColors.mutedToken, 'dark waiting supervised note must use neutral muted text');
   assert.notEqual(darkColors.inlineCardBg, lightColors.inlineCardBg, 'dark inline card tint must differ from light tint');
   assert.equal(darkColors.dangerToken, 'rgb(249, 112, 102)');
   assert.equal(darkColors.positiveToken, 'rgb(63, 154, 114)');
@@ -771,8 +799,13 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
   assert.equal(await page.locator(`[data-testid="loop-inline-task-card"][data-task-id="${taskIdA1}"]`).count(), 0, 'Loop A task must NOT leak to Loop B');
   assert.equal(await page.locator(`[data-testid="loop-inline-task-card"][data-task-id="${taskIdB}"]`).count(), 1, 'Loop B keeps its own task');
 
-  // 9. Return to Loop A -> click banner 「去处理」 -> child link -> child <ActionSheet> -> approve -> return via 「← loop · ...」!
+  // 9. Return to Loop A -> verify inline waiting card entry & banner 「去处理」 entry -> approve -> return via 「← loop · ...」!
   await sidebar.locator(`[data-thread-id="${threadIdA}"] button.thread-item`).click();
+  await banner.waitFor({ timeout: 10_000 });
+  await inlineCardA.click();
+  await page.locator('.action-sheet').waitFor({ timeout: 10_000 });
+  await page.getByTestId('back-to-main-conversation').click();
+  await page.waitForFunction((g) => document.querySelector('.main-dock')?.getAttribute('data-goal-id') === g, goalIdA);
   await banner.waitFor({ timeout: 10_000 });
   await page.getByTestId('main-dock-banner-action').click();
   await page.getByTestId('main-dock-tray-approvals').waitFor({ timeout: 5_000 });
