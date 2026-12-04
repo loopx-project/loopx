@@ -204,18 +204,18 @@ def test_required_pytest_check_rejects_incomplete_upstream_jobs(
     assert "needs: [changes, checks, test-shard]" in WORKFLOW
 
 
-def test_merge_gate_runs_on_all_prs_and_checks_every_core_aggregate() -> None:
+def test_merge_gate_checks_every_core_aggregate() -> None:
     trigger = WORKFLOW.split("  pull_request:", 1)[1].split("  push:", 1)[0]
     assert "paths:" not in trigger and "paths-ignore:" not in trigger
-    gate = WORKFLOW.split("  merge-gate:", 1)[1]
-    assert "if: always()" in gate
+    gate = WORKFLOW.split("  merge-qualification:", 1)[1]
+    assert "always() &&" in gate
     assert (
         "needs: [changes, checks, pytest, node-minimum-compatibility, "
         "stage2c-correctness-e2e, windows-powershell, presentation]"
     ) in gate
     assert "NEEDS_JSON: ${{ toJSON(needs) }}" in gate
     assert "run: python scripts/ci/review_gate.py verify" in gate
-    gate_policy = yaml.safe_load(WORKFLOW)["jobs"]["merge-gate"]
+    gate_policy = yaml.safe_load(WORKFLOW)["jobs"]["merge-qualification"]
     assert "continue-on-error" not in gate_policy
     # Only the read-only diagnostic report may fail independently. Checkout,
     # setup and the qualification verdict must still fail the required check.
@@ -242,7 +242,7 @@ def test_merge_gate_runs_on_all_prs_and_checks_every_core_aggregate() -> None:
 
 
 def test_presentation_exemption_retains_real_frontend_checks_and_force_full() -> None:
-    job = WORKFLOW.split("  presentation:\n", 1)[1].split("  merge-gate:\n", 1)[0]
+    job = WORKFLOW.split("  presentation:\n", 1)[1].split("  merge-qualification:\n", 1)[0]
     assert "name: chat-bundle-${{ github.sha }}" in job
     producer = WORKFLOW.split("  chat-bundle:\n", 1)[1].split("  chat-bundle-browser:\n", 1)[0]
     browser = WORKFLOW.split("  chat-bundle-browser:\n", 1)[1].split("  kernel-static-checks:\n", 1)[0]
@@ -846,5 +846,5 @@ def test_merge_queue_candidates_run_full_qualification() -> None:
     assert 'if [[ "$EVENT_NAME" == pull_request ]]; then' in classify
     assert "--non-pr" in classify.split("else", 1)[1]
     assert "github.event_name != 'merge_group'" in WORKFLOW.split("  sonar:\n", 1)[1].split("    uses:", 1)[0]
-    # The required check list is unchanged: merge-gate always reports.
-    assert "if: always()" in WORKFLOW.split("  merge-gate:\n", 1)[1]
+    # A merge-queue candidate always receives the required verdict.
+    assert "always() &&" in WORKFLOW.split("  merge-qualification:\n", 1)[1]
