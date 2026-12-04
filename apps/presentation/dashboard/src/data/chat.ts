@@ -844,9 +844,10 @@ export type AgentModelDiscovery = {
   ok: true;
   schema_version: "loopx_chat_agent_model_options_v1";
   agent_id: string;
+  oar_runtime_id?: string;
   supported: boolean;
-  model: { id: string; label: string; selected: string; options: AgentModelOption[] } | null;
-  reasoning_effort?: { id: string; label: string; selected: string; options: AgentModelOption[] } | null;
+  model: { id: string; label: string; selected: string | null; options: AgentModelOption[] } | null;
+  reasoning_effort?: { id: string; label: string; selected: string | null; options: AgentModelOption[] } | null;
 };
 
 export function discoverAgentModelOptions(agentId: string, signal?: AbortSignal, goalId?: string, modelId?: string) {

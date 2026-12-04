@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import type { Frame, RawEvent } from "@botiverse/oar";
+import type { ConversationState, SessionView, TaskState } from "@botiverse/oar/observe";
 import { scriptedRuntime } from "@botiverse/oar/testing";
 
 import { SqliteAuthorityStore } from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
 import { LoopxControlPlaneMcpBridge } from "../../loopx/control_plane/oar/control_plane_mcp.ts";
-import { OarSessionHub } from "../../loopx/control_plane/oar/session_hub.ts";
+import { decodeSendPromptParams, OarSessionHub } from "../../loopx/control_plane/oar/session_hub.ts";
 import {
   OAR_SESSIONS_SQLITE_SCHEMA,
   OarSessionSqliteStore,
@@ -24,6 +27,7 @@ test("OarSessionSqliteStore persists sessions, records, steering reservations, a
   const dir = await tempDir(t);
   const dbPath = path.join(dir, "state", "sessions.sqlite");
   const legacyDir = path.join(dir, "legacy-chat-sessions");
+  await mkdir(path.dirname(dbPath), { mode: 0o755 });
   const store = new OarSessionSqliteStore(dbPath);
   t.after(() => store.close());
 
@@ -38,8 +42,9 @@ test("OarSessionSqliteStore persists sessions, records, steering reservations, a
   });
 
   if (process.platform !== "win32") {
-    const info = await stat(dbPath);
-    assert.equal(info.mode & 0o777, 0o600);
+    for (const file of [dbPath, dbPath + "-wal", dbPath + "-shm"]) {
+      assert.equal((await stat(file)).mode & 0o777, 0o600);
+    }
   }
 
   store.appendRecord("sess-wal-1", "thr_01", {
@@ -117,11 +122,44 @@ test("OarSessionSqliteStore persists sessions, records, steering reservations, a
   assert.equal(upgraded.model, "gpt-5.4");
   assert.equal(upgraded.effort, "medium");
 
+  // The original store marked this metadata-only row open. Reopening upgrades it.
+  store.close();
+  const oldDatabase = new DatabaseSync(dbPath);
+  try {
+    oldDatabase.exec("PRAGMA user_version = 1");
+    oldDatabase.prepare("UPDATE oar_sessions SET status = 'open', closed_at_ms = NULL WHERE session_key = ?")
+      .run(legacySessionId);
+  } finally {
+    oldDatabase.close();
+  }
+  assert.equal(store.getSession(legacySessionId)?.status, "closed");
+  const stream = {
+    sessionKey: legacySessionId,
+    runtimeId: "codex",
+    nativeSessionId: upgraded.native_session_id,
+    cwd: dir,
+    permissionMode: "read_only",
+    openStream: true,
+  };
+  store.upsertSession(stream);
+  const concurrentStore = new OarSessionSqliteStore(dbPath);
+  try {
+    assert.throws(() => concurrentStore.upsertSession(stream), { code: "oar_session_exists" });
+  } finally {
+    concurrentStore.close();
+  }
+  const nextRecord: RawEvent = {
+    seq: 0, receivedAt: 0, agentPath: [], sessionId: upgraded.native_session_id,
+    kind: "frame", body: { type: "model", native: {}, events: [{ kind: "model", model: "model-after-upgrade" }] },
+  };
+  store.appendRecord(legacySessionId, upgraded.native_session_id, nextRecord);
   const afterUpgrade = store.readSessionWithLegacyFallback(legacySessionId, {
     legacyChatSessionsDir: legacyDir,
   });
   assert.ok(afterUpgrade);
   assert.equal(afterUpgrade.source, "sqlite");
+  assert.deepEqual(afterUpgrade.legacy_messages, dualRead.legacy_messages);
+  assert.deepEqual(afterUpgrade.records, [nextRecord]);
 
   // Path traversal session key is strictly rejected on legacy fallback.
   assert.equal(
@@ -197,6 +235,89 @@ test("OarSessionHub persists records and steering reservations to sessions.sqlit
   const persisted = hub2.readPersistedSession("persist-1");
   assert.equal(persisted.source, "sqlite");
   assert.equal(persisted.session_key, "persist-1");
+});
+
+test("persisted session keys keep their original transcript across new opens and resumes", async t => {
+  const dir = await tempDir(t);
+  const store = new OarSessionSqliteStore(path.join(dir, "sessions.sqlite"));
+  const runtime = scriptedRuntime({ turn: turn => { turn.say(turn.input); } });
+  const resolveRuntime = t.mock.fn(async () => runtime);
+  const hub = new OarSessionHub({ sessionStore: store, runtimeResolver: resolveRuntime });
+  t.after(async () => { await hub.disposeAll(); store.close(); });
+  const open = { sessionKey: "saved", runtimeId: runtime.id, cwd: dir };
+  const first = await hub.openSession(open);
+  await hub.sendPrompt({ sessionKey: open.sessionKey, input: "first turn" });
+  await hub.closeSession(open.sessionKey);
+  const original = hub.readPersistedSession(open.sessionKey);
+  for (const options of [open, { ...open, resume: String(first.native_session_id) }]) {
+    await assert.rejects(hub.openSession(options), { code: "oar_session_exists" });
+    assert.deepEqual(hub.readPersistedSession(open.sessionKey), original);
+  }
+  assert.equal(resolveRuntime.mock.callCount(), 1);
+  const resumed = await hub.openSession({ ...open, sessionKey: "resumed", resume: String(first.native_session_id) });
+  assert.equal(resumed.native_session_id, first.native_session_id);
+});
+
+test("cold projections include records beyond the first 2,000 while the response remains paginated", async t => {
+  const dir = await tempDir(t);
+  const store = new OarSessionSqliteStore(path.join(dir, "sessions.sqlite"));
+  t.after(() => store.close());
+  const sessionKey = "long-stream";
+  const nativeSessionId = "long-thread";
+  store.upsertSession({ sessionKey, runtimeId: "scripted", nativeSessionId, cwd: dir, permissionMode: "read_only" });
+  const appendFrame = (seq: number, events: Frame["body"]["events"]) => {
+    store.appendRecord(sessionKey, nativeSessionId, {
+      sessionId: nativeSessionId, seq, receivedAt: seq, agentPath: [], kind: "frame",
+      body: { type: "frame", native: {}, events },
+    });
+  };
+  appendFrame(0, [{ kind: "task_started", taskType: "tool", taskId: "tool" }]);
+  for (let seq = 1; seq < 2_000; seq++) appendFrame(seq, []);
+  appendFrame(2_000, [
+    { kind: "task_ended", taskId: "tool", status: "completed" },
+    { kind: "model", model: "final-model" },
+  ]);
+  const hub = new OarSessionHub({ sessionStore: store });
+  for (const afterSeq of [-1, 1_999, 2_000]) {
+    const page = hub.readRecords({ sessionKey, afterSeq, limit: 1, includeView: true, includeTasks: true });
+    assert.deepEqual((page.records as RawEvent[]).map(record => record.seq), afterSeq < 2_000 ? [afterSeq + 1] : []);
+    assert.equal(page.last_seq, 2_000);
+    assert.equal((page.view as SessionView).model, "final-model");
+    assert.equal((page.conversation as ConversationState).cursors.get(nativeSessionId), 2_000);
+    assert.equal((page.tasks as TaskState).tasks.get("tool")?.status, "completed");
+  }
+});
+
+test("steering reports the native delivery even when its reservation stays pending", async t => {
+  const dir = await tempDir(t);
+  const store = new OarSessionSqliteStore(path.join(dir, "sessions.sqlite"));
+  let signalActive!: () => void;
+  const active = new Promise<void>(resolve => { signalActive = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const runtime = scriptedRuntime({ turn: async turn => {
+    signalActive();
+    await gate;
+    turn.say(turn.steered.join(" "));
+  } });
+  const hub = new OarSessionHub({ sessionStore: store, runtimeResolver: async () => runtime });
+  t.after(async () => { release(); await hub.disposeAll(); store.close(); });
+  const sessionKey = "steering";
+  await hub.openSession({ sessionKey, runtimeId: runtime.id, cwd: dir });
+  const prompt = hub.sendPrompt({ sessionKey, turnId: "turn", input: "start" });
+  await active;
+  const settlement = t.mock.method(store, "settleSteeringReservation", () => { throw new Error("store busy"); });
+  try {
+    for (const [input, requireSteer] of [["one", true], ["two", false]] as const) {
+      const response = await hub.steerOrQueue({ sessionKey, input, requireSteer, expectedTurnId: "turn" });
+      assert.equal((response.result as { landed: string }).landed, "steered");
+    }
+  } finally {
+    release();
+  }
+  assert.equal((await prompt).text, "one two");
+  assert.deepEqual(settlement.mock.calls.map(call => call.arguments[1]), ["steered", "steered"]);
+  assert.deepEqual(store.listSteeringReservations(sessionKey).map(row => row.status), ["pending", "pending"]);
 });
 
 test("LoopxControlPlaneMcpBridge enforces write grants and commits claim, task lease, and terminal settlement in-process", async (t) => {
@@ -277,6 +398,10 @@ test("LoopxControlPlaneMcpBridge enforces write grants and commits claim, task l
     };
   };
 
+  const inactive = await callTool(12, "loopx_turn_grant_status", {});
+  assert.equal(inactive.isError, true);
+  assert.equal(inactive.payload.error_code, "turn_capability_grant_revoked");
+
   // 1) Read-only turn grant MUST reject authority mutations fail-closed.
   bridge.issueTurnGrant({
     goalId,
@@ -285,6 +410,8 @@ test("LoopxControlPlaneMcpBridge enforces write grants and commits claim, task l
     allowWrite: false,
     sqliteAuthorityDir: dir,
   });
+  const writeStatus = async () => (await callTool(11, "loopx_turn_grant_status", {})).payload.allow_write;
+  assert.equal(await writeStatus(), false);
   const roDenied = await callTool(2, "loopx_authority_claim_todo", {
     todo_id: "todo_alpha",
     operation_id: "op-claim-ro",
@@ -292,14 +419,32 @@ test("LoopxControlPlaneMcpBridge enforces write grants and commits claim, task l
   assert.equal(roDenied.isError, true);
   assert.equal(roDenied.payload.error_code, "turn_write_not_permitted");
 
-  // 2) Active write turn grant claims Todo, acquires write-scope lease, and settles terminal completion in-process.
+  const hostGrant = {
+    goal_id: goalId, turn_id: "turn-rw", actor_id: "worker-1",
+    allow_write: true, sqlite_authority_dir: dir,
+  };
+  function registerGrant(registeredAgents?: string[]) {
+    const { grant } = decodeSendPromptParams({
+      session_key: "write-tools", input: "Check authority",
+      grant: { ...hostGrant, registered_agents: registeredAgents },
+    });
+    assert.ok(grant);
+    bridge.issueTurnGrant(grant);
+  }
   bridge.issueTurnGrant({
-    goalId,
-    turnId: "turn-rw",
-    actorId: "worker-1",
-    allowWrite: true,
-    sqliteAuthorityDir: dir,
+    goalId, turnId: "turn-no-store", actorId: "worker-1",
+    allowWrite: true, registeredAgents: ["worker-1"],
   });
+  assert.equal(await writeStatus(), false);
+  registerGrant();
+  assert.equal(await writeStatus(), false);
+  const unregistered = await callTool(7, "loopx_authority_claim_todo", {
+    todo_id: "todo_alpha", operation_id: "op-unregistered",
+  });
+  assert.equal(unregistered.isError, true);
+  assert.equal(unregistered.payload.error_code, "turn_actor_not_registered");
+  registerGrant(["worker-1"]);
+  assert.equal(await writeStatus(), true);
 
   const leaseRes = await callTool(3, "loopx_authority_acquire_task_lease", {
     todo_id: "todo_alpha",
@@ -309,7 +454,15 @@ test("LoopxControlPlaneMcpBridge enforces write grants and commits claim, task l
   });
   assert.equal(leaseRes.isError, false, JSON.stringify(leaseRes.payload));
   assert.equal(leaseRes.payload.ok, true);
-  assert.equal((leaseRes.payload.result as Record<string, unknown>).status, "applied");
+  const acquired = leaseRes.payload.result as {status: string; lease: {owner: string}};
+  assert.equal(acquired.status, "applied");
+  assert.equal(acquired.lease.owner, "worker-1");
+
+  const preview = await callTool(8, "loopx_authority_claim_todo", {
+    todo_id: "todo_alpha", operation_id: "preview-claim", dry_run: true,
+  });
+  assert.equal(preview.isError, false, JSON.stringify(preview.payload));
+  assert.equal((preview.payload.result as Record<string, unknown>).status, "planned");
 
   const claimRes = await callTool(4, "loopx_authority_claim_todo", {
     todo_id: "todo_alpha",
@@ -317,9 +470,17 @@ test("LoopxControlPlaneMcpBridge enforces write grants and commits claim, task l
   });
   assert.equal(claimRes.isError, false, JSON.stringify(claimRes.payload));
   assert.equal(claimRes.payload.ok, true);
-  assert.equal((claimRes.payload.result as Record<string, unknown>).status, "applied");
+  const claimed = claimRes.payload.result as {status: string; claimed_by: string};
+  assert.equal(claimed.status, "applied");
+  assert.equal(claimed.claimed_by, "worker-1");
 
-  const settleRes = await callTool(5, "loopx_authority_settle_todo_terminal", {
+  const repeatedClaim = await callTool(9, "loopx_authority_claim_todo", {
+    todo_id: "todo_alpha", operation_id: "op-claim-already-held",
+  });
+  assert.equal(repeatedClaim.isError, false, JSON.stringify(repeatedClaim.payload));
+  assert.equal((repeatedClaim.payload.result as Record<string, unknown>).status, "no_change");
+
+  const settlement = {
     todo_id: "todo_alpha",
     command: "complete",
     operation_id: "op-complete-1",
@@ -327,7 +488,13 @@ test("LoopxControlPlaneMcpBridge enforces write grants and commits claim, task l
     lease_expected_version: 1,
     note: "Completed via in-process MCP tool",
     evidence: "tests passed",
+  };
+  const settlementPreview = await callTool(10, "loopx_authority_settle_todo_terminal", {
+    ...settlement, dry_run: true,
   });
+  assert.equal(settlementPreview.isError, false, JSON.stringify(settlementPreview.payload));
+  assert.equal((settlementPreview.payload.result as Record<string, unknown>).status, "planned");
+  const settleRes = await callTool(5, "loopx_authority_settle_todo_terminal", settlement);
   assert.equal(settleRes.isError, false, JSON.stringify(settleRes.payload));
   assert.equal(settleRes.payload.ok, true);
   assert.equal((settleRes.payload.result as Record<string, unknown>).status, "applied");

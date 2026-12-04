@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,29 @@ from loopx.hosts.oar_client import (
     collect_oar_runtime_readiness,
     oar_execution_engine_selected,
 )
+
+
+def test_prompt_stream_distinguishes_omitted_and_unbounded_deadlines(tmp_path: Path) -> None:
+    client = OarSessionClient(
+        runtime_dir=tmp_path / "deadlines", timeout_seconds=0.2, allow_scripted_runtime=True,
+    )
+    try:
+        for unbounded in (False, True):
+            session = client.open_session({
+                "runtimeId": "scripted", "cwd": str(tmp_path),
+                "scriptedTurns": [{"delayMs": 600, "text": "Completed after the default timeout."}],
+            }, timeout=5)
+            payload = {"sessionKey": session["session_key"], "input": "Continue."}
+            if unbounded:
+                assert client.prompt_stream(payload, timeout=None)["outcome"]["kind"] == "completed"
+            else:
+                with pytest.raises(OarHostError) as exc:
+                    client.prompt_stream(payload)
+                assert exc.value.code == "oar_prompt_timeout"
+            client.close_session(str(session["session_key"]))
+    finally:
+        client.shutdown()
+        client.close_transport()
 
 
 def test_oar_execution_engine_selection_flag() -> None:
@@ -374,3 +399,80 @@ def test_oar_source_fingerprint_tracks_shared_control_plane_and_lockfile(
     lock_file.write_text('{"lockfileVersion":3,"packages":{}}\n', encoding="utf-8")
     fp3 = oar_client._source_fingerprint()
     assert fp3 != fp2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shutdown signals")
+@pytest.mark.parametrize("shutdown_signal", [signal.SIGTERM, signal.SIGINT])
+def test_oar_shutdown_signal_aborts_active_prompt_before_draining_requests(
+    tmp_path: Path, shutdown_signal: signal.Signals,
+) -> None:
+    client = OarSessionClient(runtime_dir=tmp_path / "oar-signal", allow_scripted_runtime=True)
+    opened = client.open_session({
+        "runtime_id": "scripted", "cwd": str(tmp_path),
+        "scripted_turns": [{"delayMs": 30_000, "text": "must be interrupted"}],
+    })
+    session_key = str(opened["session_key"])
+    endpoint = client._endpoint
+    assert endpoint is not None
+    exited = False
+    errors: list[Exception] = []
+
+    def prompt() -> None:
+        try:
+            client.prompt_stream({"session_key": session_key, "input": "long task"}, timeout=35)
+        except Exception as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=prompt)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 3
+        while True:
+            status = client.read_records(session_key)["status"]
+            if isinstance(status, dict) and status.get("kind") == "running":
+                break
+            assert time.monotonic() < deadline, "prompt never became active"
+            time.sleep(0.01)
+
+        os.kill(endpoint.pid, shutdown_signal)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            waited, status = os.waitpid(endpoint.pid, os.WNOHANG)
+            if waited == endpoint.pid:
+                exited = True
+                assert os.waitstatus_to_exitcode(status) == 0
+                break
+            time.sleep(0.01)
+        assert exited, "shutdown waited for the running prompt instead of aborting it"
+        assert not endpoint.info_path.exists(), "shutdown did not retire the daemon locator"
+        worker.join(timeout=1)
+        assert not worker.is_alive()
+        assert errors, "closing the daemon must interrupt its outstanding prompt transport"
+    finally:
+        if not exited:
+            try:
+                os.kill(endpoint.pid, signal.SIGKILL)
+                os.waitpid(endpoint.pid, 0)
+            except ProcessLookupError:
+                pass
+        worker.join(timeout=3)
+        client.close_transport()
+
+
+def test_packaged_dependencies_own_fingerprint_without_scanning_types(tmp_path, monkeypatch):
+    root = tmp_path / "installed"
+    embedded = root / "loopx/control_plane/oar"
+    package = embedded / "node_modules/@botiverse/oar"
+    package.mkdir(parents=True)
+    (embedded / "session_host_server.ts").write_text("export {};\n")
+    manifest = embedded / "npm-runtime-manifest.json"
+    manifest.write_text('{"inputs":{"package-lock.json":"original"}}')
+    metadata = package / "package.json"
+    metadata.write_text('{"version":"0.142.0"}')
+    monkeypatch.setattr(oar_client, "_repo_root", lambda: root)
+    assert oar_client.oar_package_manifest_path() == metadata
+    original = oar_client._source_fingerprint()
+    (package / "index.d.ts").write_text("export declare const ignored: string;\n")
+    assert oar_client._source_fingerprint() == original
+    manifest.write_text('{"inputs":{"package-lock.json":"updated"}}')
+    assert oar_client._source_fingerprint() != original

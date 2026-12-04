@@ -104,6 +104,7 @@ def is_ordinary_oar_codex_chat_eligible(
     host_config: Mapping[str, Any] | None,
     execution_mode: bool,
     has_history_import: bool = False,
+    requires_native_turn_options: bool = False,
     oar_client: OarSessionClient | None,
 ) -> bool:
     """Return True only when no Codex app-server-only security/isolation hook is active."""
@@ -126,6 +127,7 @@ def is_ordinary_oar_codex_chat_eligible(
             bool(host_config),
             execution_mode,
             has_history_import,
+            requires_native_turn_options,
         )
     ):
         return False
@@ -200,12 +202,12 @@ def start_oar_codex_chat_session(
     resolved_model = (
         observed_model
         if isinstance(observed_model, str) and observed_model.strip()
-        else model
+        else None
     )
     resolved_effort = (
         observed_effort
         if isinstance(observed_effort, str) and observed_effort.strip()
-        else reasoning_effort
+        else None
     )
     service_tier = (
         observed_service_tier
@@ -278,6 +280,15 @@ def send_oar_codex_chat_turn(
         sandbox_policy=sandbox_policy,
         turn_start_guard=turn_start_guard,
     )
+    if sandbox_policy is not None or output_schema is not None:
+        raise error_cls(
+            "OAR cannot apply a per-turn Codex sandbox policy or output schema.",
+            error_code="unsupported_configuration",
+            gate=gate_fn(
+                "This turn requires native Codex turn options.",
+                "Open a direct Codex app-server session for this turn.",
+            ),
+        )
     image_dir = None
     if reply_image_turn_id is not None:
         from ..capabilities.native_chat.file_discovery import reply_image_directory
@@ -467,6 +478,13 @@ def send_oar_codex_chat_turn(
             ),
         )
 
+    if run_kind != "ended" or outcome_kind != "completed":
+        raise error_cls(
+            "OAR Codex Chat did not confirm a completed turn.",
+            error_code="protocol_error",
+            gate=gate_fn("Codex Chat returned an unconfirmed turn result.", "Check the session before retrying."),
+        )
+
     native_id = str(prompt_result.get("native_session_id") or "")
     if native_id:
         session.thread_id = native_id
@@ -559,6 +577,32 @@ def interrupt_oar_codex_chat(session: Any) -> None:
             session._oar_client.abort(session._oar_session_key)
         except Exception:
             pass
+
+
+def healthcheck_oar_codex_chat(session: Any) -> bool:
+    """Check the owned native session before the Chat controller reuses it."""
+    client: OarSessionClient | None = session._oar_client
+    session_key: str | None = session._oar_session_key
+    if client is None or session_key is None:
+        return False
+    try:
+        listing = client.call("oar.list_sessions", timeout=5.0)
+    except (OarHostError, OSError):
+        return False
+    sessions = listing.get("sessions")
+    if not isinstance(sessions, list):
+        return False
+    for entry in sessions:
+        if not isinstance(entry, dict) or entry.get("session_key") != session_key:
+            continue
+        status = entry.get("status")
+        return (
+            isinstance(status, dict)
+            and status.get("kind") in {"idle", "running"}
+            and status.get("released") is not True
+            and entry.get("exited") is None
+        )
+    return False
 
 
 def compact_oar_codex_chat(session: Any) -> int | None:

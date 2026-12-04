@@ -31,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import EllipsisType
 import uuid
 from typing import Protocol
 
@@ -99,14 +100,25 @@ def _server_entrypoint() -> Path:
     return _repo_root() / "loopx" / "control_plane" / "oar" / "session_host_server.ts"
 
 
+def oar_package_manifest_path() -> Path:
+    """Match Node's preference for the wheel's adjacent dependency bundle."""
+    embedded = _server_entrypoint().parent / "node_modules" / "@botiverse" / "oar" / "package.json"
+    return embedded if embedded.is_file() else _repo_root() / "node_modules" / "@botiverse" / "oar" / "package.json"
+
+
 def _source_fingerprint() -> str:
     root = _repo_root()
     control_plane_dir = root / "loopx" / "control_plane"
     digest = hashlib.sha256()
-    digest.update(b"loopx_oar_host_fingerprint_v1\0")
+    # Older locators can refer to a daemon with different inherited storage.
+    digest.update(b"loopx_oar_host_fingerprint_v2\0")
     digest.update(os.fsencode(os.path.normcase(os.fspath(root.resolve()))))
     digest.update(b"\0")
-    for path in sorted(control_plane_dir.rglob("*.ts")):
+    sources = []
+    for directory, subdirectories, filenames in os.walk(control_plane_dir):
+        subdirectories[:] = [name for name in subdirectories if name != "node_modules"]
+        sources.extend(Path(directory) / name for name in filenames if name.endswith(".ts"))
+    for path in sorted(sources):
         rel = path.relative_to(root).as_posix()
         digest.update(rel.encode("utf-8"))
         digest.update(b"\0")
@@ -119,7 +131,24 @@ def _source_fingerprint() -> str:
             digest.update(b"\0")
             digest.update(manifest_path.read_bytes())
             digest.update(b"\0")
+    for path in (_server_entrypoint().parent / "npm-runtime-manifest.json", oar_package_manifest_path()):
+        if path.is_file():
+            digest.update(path.relative_to(root).as_posix().encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(path.read_bytes())
+            digest.update(b"\0")
     return digest.hexdigest()
+
+
+def _storage_path(override: Path | None, env_key: str) -> Path | None:
+    if override is None:
+        value = os.environ.get(env_key, "").strip()
+        if not value:
+            return None
+        # The daemon runs from the package root, including for relative env paths.
+        override = _repo_root() / value
+    # Leave symlinks visible for the daemon's storage permission checks.
+    return Path(os.path.abspath(override))
 
 
 def _default_runtime_dir() -> Path:
@@ -370,13 +399,9 @@ class OarSessionClient:
         self._idle_ms = idle_ms
         self._timeout = timeout_seconds
         self._allow_scripted_runtime = allow_scripted_runtime
-        self._sessions_db_path = (
-            sessions_db_path.resolve() if sessions_db_path is not None else None
-        )
-        self._legacy_chat_sessions_dir = (
-            legacy_chat_sessions_dir.resolve()
-            if legacy_chat_sessions_dir is not None
-            else None
+        self._sessions_db_path = _storage_path(sessions_db_path, "LOOPX_OAR_SESSIONS_DB")
+        self._legacy_chat_sessions_dir = _storage_path(
+            legacy_chat_sessions_dir, "LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR"
         )
         self._containment = _OarDaemonContainment(
             platform_name=_platform_name,
@@ -465,10 +490,8 @@ class OarSessionClient:
                 env["LOOPX_OAR_HOST_IDLE_MS"] = str(self._idle_ms)
             if self._allow_scripted_runtime:
                 env["LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME"] = "1"
-            if self._sessions_db_path is not None:
-                env["LOOPX_OAR_SESSIONS_DB"] = str(self._sessions_db_path)
-            if self._legacy_chat_sessions_dir is not None:
-                env["LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR"] = str(self._legacy_chat_sessions_dir)
+            env["LOOPX_OAR_SESSIONS_DB"] = str(self._sessions_db_path or "")
+            env["LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR"] = str(self._legacy_chat_sessions_dir or "")
 
             cmd = [
                 probe.executable,
@@ -702,7 +725,7 @@ class OarSessionClient:
         params: dict[str, object],
         *,
         on_event: StreamEventCallback | None = None,
-        timeout: float | None = None,
+        timeout: float | None | EllipsisType = ...,
         idle_timeout: float | None = None,
         launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> dict[str, object]:
@@ -711,8 +734,11 @@ class OarSessionClient:
 
         When ``idle_timeout`` is supplied, it is enforced against the timestamp of
         the most recent streamed event (inactivity timeout) independently of the
-        absolute ``timeout`` limit.
+        absolute ``timeout`` limit. Explicit None disables the absolute limit.
+        An omitted timeout uses the client default when there is no idle limit.
         """
+        if isinstance(timeout, EllipsisType):
+            timeout = self._timeout if idle_timeout is None else None
         connect_timeout = self._timeout if timeout is None else max(1.0, timeout)
         endpoint, sock = self._open_dedicated_socket(connect_timeout)
         buf = bytearray()
@@ -729,11 +755,7 @@ class OarSessionClient:
             with launch_guard() if launch_guard is not None else nullcontext():
                 sock.sendall(wire)
             now = time.monotonic()
-            hard_deadline = (
-                (now + timeout)
-                if timeout is not None
-                else (now + self._timeout if idle_timeout is None else None)
-            )
+            hard_deadline = now + timeout if timeout is not None else None
             idle_deadline = (now + idle_timeout) if idle_timeout is not None else None
             while True:
                 nl = buf.find(b"\n")
@@ -1025,7 +1047,7 @@ def default_oar_client() -> OarSessionClient:
 def collect_oar_runtime_readiness() -> dict[str, object]:
     """Non-throwing readiness summary for ``loopx doctor`` and diagnostics."""
     probe = probe_node()
-    pkg_path = _repo_root() / "node_modules" / "@botiverse" / "oar" / "package.json"
+    pkg_path = oar_package_manifest_path()
     oar_version: str | None = None
     if pkg_path.is_file():
         try:

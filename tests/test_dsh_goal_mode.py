@@ -1221,7 +1221,6 @@ def test_run_dsh_host_maps_raised_capacity_prose_to_a_typed_retryable_kind(
 
 def test_build_oar_dsh_session_params_targets_oar_dsh_runtime(tmp_path: Path) -> None:
     dsh_home = tmp_path / "dsh-home"
-    cordis = tmp_path / "config" / ".." / "cordis.yml"
     params = turn_host_adapter.build_oar_dsh_session_params(
         provider="deepseek-official",
         model="deepseek-v4-flash",
@@ -1229,7 +1228,7 @@ def test_build_oar_dsh_session_params_targets_oar_dsh_runtime(tmp_path: Path) ->
         workspace=tmp_path,
         dsh_home=dsh_home,
         max_tokens=1024,
-        cordis=cordis,
+        cordis=None,
         runtime_bin="/opt/dsh/bin/dsh",
     )
     assert params["runtimeId"] == "dsh"

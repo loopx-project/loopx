@@ -8,7 +8,13 @@ import os
 from pathlib import Path
 from typing import Any
 
+from ..hosts.dsh.session_profile import (
+    dsh_session_id_matches_lineage,
+    dsh_session_profile_digest as legacy_dsh_session_profile_digest,
+    new_dsh_session_id,
+)
 from ..hosts.dsh.turn_host_adapter import DshHostConfig, DshSession, run_dsh_host
+from ..hosts.oar_client import oar_execution_engine_selected
 from ..hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from ..control_plane.turn_driver.codex_sessions import (
@@ -36,6 +42,8 @@ DshHostRunner = Callable[[Mapping[str, Any]], dict[str, Any]]
 
 
 def dsh_session_profile_digest(arguments: Mapping[str, Any]) -> str | None:
+    if not oar_execution_engine_selected():
+        return legacy_dsh_session_profile_digest(arguments)
     cordis = arguments.get("cordis")
     patch = Path(cordis).expanduser().resolve() if cordis is not None else None
     profile = {
@@ -93,6 +101,8 @@ def _prepare_dsh_session(
         session_scope=session_scope,
         checked_lineage={key: str(identity.get(key) or "") for key in ("goal_id", "agent_id", "todo_id")},
     )
+    using_oar = oar_execution_engine_selected()
+    lineage_id = arguments["session_id"]
     if action == "resume":
         def selected_binding() -> dict[str, Any] | None:
             return select_codex_cli_session(
@@ -107,6 +117,7 @@ def _prepare_dsh_session(
             raise BuiltInHostError("dsh_session_binding_missing", failure_kind="contract_rejected")
         native_id = original["session_id"]
         if (original["session_profile_digest"] != profile_digest
+                or (not using_oar and not dsh_session_id_matches_lineage(native_id, lineage_id))
                 or original.get("goal_ref") != request.get("goal_ref")):
             raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
 
@@ -122,7 +133,11 @@ def _prepare_dsh_session(
     if binding_path.exists() or binding_path.is_symlink():
         raise BuiltInHostError("dsh_session_binding_conflict", failure_kind="contract_rejected")
 
+    requested_id = None if using_oar else new_dsh_session_id(lineage_id)
+
     def store_created(native_id: str) -> None:
+        if requested_id is not None and native_id != requested_id:
+            raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
         written_doc: dict[str, Any] | None = None
 
         def store() -> None:
@@ -140,7 +155,7 @@ def _prepare_dsh_session(
         if written_doc is not None and on_session_stored is not None:
             on_session_stored(written_doc)
 
-    return DshSession(session_id=None, store_created=store_created)
+    return DshSession(session_id=requested_id, store_created=store_created)
 
 
 def build_dsh_host_runner(

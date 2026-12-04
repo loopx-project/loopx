@@ -40,6 +40,37 @@ def _oar_chat_error(
     )
 
 
+def grok_chat_model_options(work_dir: Path) -> dict[str, Any]:
+    """Read Grok's creation form choices without opening a Chat session."""
+    from ..capabilities.native_chat.model_settings import normalize_agent_model_id
+    from .acp import _compact_label
+
+    try:
+        probe = default_oar_client().probe_runtime("grok", cwd=str(work_dir), include_models=True)
+    except OarHostError as exc:
+        raise _oar_chat_error("Grok", "Could not read the local Grok model catalog.",
+                              error_code="provider_unavailable") from exc
+    if probe.get("available") is not True:
+        raise _oar_chat_error("Grok", "The Grok CLI is unavailable.", error_code="provider_unavailable")
+    listing = probe.get("models")
+    if isinstance(listing, dict) and listing.get("kind") == "unauthenticated":
+        raise _oar_chat_error("Grok", "Sign in to the local Grok CLI and retry.",
+                              error_code="authentication_required")
+    options = []
+    selected = None
+    if isinstance(listing, dict) and listing.get("kind") == "ok":
+        for item in listing["models"]:
+            if item.get("disabled"):
+                continue
+            value = normalize_agent_model_id(item["id"])
+            options.append({"value": value, "label": _compact_label(item.get("displayName"), fallback=value),
+                            "reasoning_efforts": [normalize_agent_model_id(level) for level in item.get("effortLevels", [])]})
+            if item.get("default") is True:
+                selected = value
+    return {"agent_id": "grok", "oar_runtime_id": "grok", "supported": bool(options),
+            "model": {"id": "model", "label": "Model", "selected": selected, "options": options}}
+
+
 @dataclass
 class OarChatAdapter:
     """First-class LoopX Chat adapter backed directly by ``OarSessionClient``."""
@@ -230,8 +261,10 @@ class OarChatAdapter:
         outcome_kind = str(outcome.get("kind") or "")
         if run_kind == "rejected":
             code = str(prompt_result.get("code") or "")
-            if code in {"exited", "disposed"}:
-                self._unhealthy = True
+            if code in {"runtime_exited", "session_released", "disposed", "exited"}:
+                with self.lock:
+                    if self._oar_session_key == session_key:
+                        self._unhealthy = True
             reason = str(prompt_result.get("reason") or code or "prompt rejected")
             raise _oar_chat_error(
                 self.display_name,
@@ -258,6 +291,12 @@ class OarChatAdapter:
                 self.display_name,
                 str(outcome.get("reason") or f"{self.display_name} reported a terminal turn failure."),
                 error_code=failure_kind,
+            )
+        if run_kind != "ended" or outcome_kind != "completed":
+            raise _oar_chat_error(
+                self.display_name,
+                f"{self.display_name} turn did not complete.",
+                error_code="protocol_error",
             )
 
         result_text = str(prompt_result.get("text") or "")
@@ -312,4 +351,27 @@ class OarChatAdapter:
 
     def healthcheck(self) -> bool:
         with self.lock:
-            return not self._unhealthy and self._oar_session_key is not None
+            session_key = self._oar_session_key
+            if self._unhealthy or session_key is None:
+                return False
+            client = self.oar_client or default_oar_client()
+        try:
+            listing = client.call("oar.list_sessions", timeout=5.0)
+        except (OarHostError, OSError):
+            return False
+        sessions = listing.get("sessions")
+        if not isinstance(sessions, list):
+            return False
+        for entry in sessions:
+            if not isinstance(entry, dict) or entry.get("session_key") != session_key:
+                continue
+            status = entry.get("status")
+            live = (
+                isinstance(status, dict)
+                and status.get("kind") in {"idle", "running"}
+                and status.get("released") is not True
+                and entry.get("exited") is None
+            )
+            with self.lock:
+                return live and not self._unhealthy and self._oar_session_key == session_key
+        return False

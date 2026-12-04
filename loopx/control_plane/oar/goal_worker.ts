@@ -15,6 +15,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import { withFileMutationLock } from "../effect_runtime_io.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { OarSessionHub, type OpenOarSessionParams } from "./session_hub.ts";
 import { resolveOarRuntimeId } from "./runtime_loader.ts";
@@ -382,80 +383,86 @@ export function createGoalWorkerStateStore(options: {
       ownerId?: string,
     ): Promise<{ acquired: boolean; existing?: GoalWorkerLock }> {
       const target = lockPath(goalId);
-      try {
-        const raw = await fs.readFile(target, "utf8");
-        const existing = JSON.parse(raw) as GoalWorkerLock;
+      return withFileMutationLock(target, async () => {
+        try {
+          const raw = await fs.readFile(target, "utf8");
+          const existing = JSON.parse(raw) as GoalWorkerLock;
+          const ownedByOther =
+            existing.ownerId !== undefined && ownerId !== undefined
+              ? existing.ownerId !== ownerId
+              : existing.pid !== process.pid;
+          if (ownedByOther && leaseIsLive(existing, { staleMs, now })) {
+            return { acquired: false, existing };
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            // Malformed or unreadable lock is treated as stale and reclaimed.
+          }
+        }
+        const ts = now();
+        await writeAtomicPrivateJson(target, {
+          pid: process.pid,
+          ...(ownerId !== undefined ? { ownerId } : {}),
+          acquiredAt: ts,
+          heartbeatAt: ts,
+        });
+        return { acquired: true };
+      });
+    },
+    async refreshLease(goalId: string, ownerId?: string): Promise<void> {
+      const target = lockPath(goalId);
+      await withFileMutationLock(target, async () => {
+        let existing: GoalWorkerLock;
+        try {
+          const raw = await fs.readFile(target, "utf8");
+          existing = JSON.parse(raw) as GoalWorkerLock;
+        } catch (error) {
+          throw new GoalWorkerLeaseLostError(
+            `goal worker lease lock is missing or unreadable: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
         const ownedByOther =
           existing.ownerId !== undefined && ownerId !== undefined
             ? existing.ownerId !== ownerId
             : existing.pid !== process.pid;
-        if (ownedByOther && leaseIsLive(existing, { staleMs, now })) {
-          return { acquired: false, existing };
+        if (ownedByOther) {
+          throw new GoalWorkerLeaseLostError(
+            `goal worker lease taken over by pid ${String(existing.pid)}`,
+          );
         }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
-          // Malformed or unreadable lock is treated as stale and reclaimed.
-        }
-      }
-      const ts = now();
-      await writeAtomicPrivateJson(target, {
-        pid: process.pid,
-        ...(ownerId !== undefined ? { ownerId } : {}),
-        acquiredAt: ts,
-        heartbeatAt: ts,
-      });
-      return { acquired: true };
-    },
-    async refreshLease(goalId: string, ownerId?: string): Promise<void> {
-      const target = lockPath(goalId);
-      let existing: GoalWorkerLock;
-      try {
-        const raw = await fs.readFile(target, "utf8");
-        existing = JSON.parse(raw) as GoalWorkerLock;
-      } catch (error) {
-        throw new GoalWorkerLeaseLostError(
-          `goal worker lease lock is missing or unreadable: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-      const ownedByOther =
-        existing.ownerId !== undefined && ownerId !== undefined
-          ? existing.ownerId !== ownerId
-          : existing.pid !== process.pid;
-      if (ownedByOther) {
-        throw new GoalWorkerLeaseLostError(
-          `goal worker lease taken over by pid ${String(existing.pid)}`,
-        );
-      }
-      const ts = now();
-      await writeAtomicPrivateJson(target, {
-        pid: process.pid,
-        ...(ownerId !== undefined
-          ? { ownerId }
-          : existing.ownerId !== undefined
-            ? { ownerId: existing.ownerId }
-            : {}),
-        acquiredAt: existing.acquiredAt || ts,
-        heartbeatAt: ts,
+        const ts = now();
+        await writeAtomicPrivateJson(target, {
+          pid: process.pid,
+          ...(ownerId !== undefined
+            ? { ownerId }
+            : existing.ownerId !== undefined
+              ? { ownerId: existing.ownerId }
+              : {}),
+          acquiredAt: existing.acquiredAt || ts,
+          heartbeatAt: ts,
+        });
       });
     },
     async releaseLease(goalId: string, ownerId?: string): Promise<void> {
       const target = lockPath(goalId);
-      try {
-        if (ownerId !== undefined) {
-          const raw = await fs.readFile(target, "utf8");
-          const existing = JSON.parse(raw) as GoalWorkerLock;
-          const ownedByOther =
-            existing.ownerId !== undefined
-              ? existing.ownerId !== ownerId
-              : existing.pid !== process.pid;
-          if (ownedByOther) {
-            return;
+      await withFileMutationLock(target, async () => {
+        try {
+          if (ownerId !== undefined) {
+            const raw = await fs.readFile(target, "utf8");
+            const existing = JSON.parse(raw) as GoalWorkerLock;
+            const ownedByOther =
+              existing.ownerId !== undefined
+                ? existing.ownerId !== ownerId
+                : existing.pid !== process.pid;
+            if (ownedByOther) {
+              return;
+            }
           }
+          await fs.unlink(target);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
         }
-        await fs.unlink(target);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
-      }
+      });
     },
   };
 }

@@ -7,11 +7,12 @@
  * proof chains and migrations remain 100% untouched.
  */
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { RawEvent } from "@botiverse/oar";
 
+import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { sqliteAuthorityRuntime } from "../coordination/sqlite_runtime.ts";
 
 export const OAR_SESSIONS_SQLITE_SCHEMA = "loopx_oar_sessions_sqlite_v1";
@@ -96,7 +97,7 @@ CREATE INDEX IF NOT EXISTS idx_oar_steering_session ON oar_steering_reservations
 `;
 
 function safeOpaqueSessionId(sessionKey: string): boolean {
-  return /^[A-Za-z0-9._-]{1,160}$/u.test(sessionKey);
+  return sessionKey !== "." && sessionKey !== ".." && /^[A-Za-z0-9._-]{1,160}$/u.test(sessionKey);
 }
 
 function readLegacyJsonlFile(filePath: string): Record<string, unknown>[] {
@@ -135,22 +136,53 @@ export class OarSessionSqliteStore {
     const dir = path.dirname(this.dbPath);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const { driver } = sqliteAuthorityRuntime();
-    const db = new driver.DatabaseSync(this.dbPath);
-    db.exec("PRAGMA journal_mode = WAL;");
-    db.exec("PRAGMA synchronous = NORMAL;");
-    db.exec("PRAGMA busy_timeout = 5000;");
-    db.exec("PRAGMA foreign_keys = ON;");
-    db.exec(SCHEMA_DDL);
-    db.exec("PRAGMA user_version = 1;");
     if (process.platform !== "win32") {
+      const parent = lstatSync(dir);
+      if (!parent.isDirectory() || parent.uid !== process.getuid?.() || (parent.mode & 0o022) !== 0) {
+        throw new Error("OAR session database needs an owner-controlled directory");
+      }
+      // SQLite inherits the main file's mode when it creates WAL and SHM files.
       try {
-        chmodSync(this.dbPath, 0o600);
-      } catch {
-        // Best-effort private permissions on POSIX.
+        writeFileSync(this.dbPath, "", { flag: "wx", mode: 0o600 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+        const file = this.dbPath + suffix;
+        const info = lstatSync(file, { throwIfNoEntry: false });
+        if (!info) continue;
+        if (!info.isFile() || info.uid !== parent.uid || info.nlink !== 1) {
+          throw new Error("OAR session database files must be private regular files");
+        }
+        if ((info.mode & 0o777) !== 0o600) chmodSync(file, 0o600);
       }
     }
-    this.db = db;
-    return db;
+    const db = new driver.DatabaseSync(this.dbPath);
+    try {
+      db.exec("PRAGMA busy_timeout = 5000;");
+      db.exec("PRAGMA journal_mode = WAL;");
+      db.exec("PRAGMA synchronous = NORMAL;");
+      db.exec("PRAGMA foreign_keys = ON;");
+      db.exec("BEGIN IMMEDIATE;");
+      const version = db.prepare("PRAGMA user_version").get()?.user_version;
+      if (version !== 0 && version !== 1 && version !== 2) {
+        throw new Error(`Unsupported OAR session database version: ${String(version)}`);
+      }
+      db.exec(SCHEMA_DDL);
+      if (version === 1) {
+        // Older metadata imports marked sessions open without attaching an OAR stream.
+        db.exec(`UPDATE oar_sessions SET status = 'closed', closed_at_ms = updated_at_ms
+          WHERE legacy_session_id IS NOT NULL AND status = 'open'
+            AND NOT EXISTS (SELECT 1 FROM oar_records WHERE session_key = oar_sessions.session_key)`);
+      }
+      db.exec("PRAGMA user_version = 2;");
+      db.exec("COMMIT;");
+      this.db = db;
+      return db;
+    } catch (error) {
+      db.close();
+      throw error;
+    }
   }
 
   close(): void {
@@ -172,27 +204,32 @@ export class OarSessionSqliteStore {
     readonly serviceTier?: string | null;
     readonly openedAtMs?: number;
     readonly legacySessionId?: string | null;
+    readonly openStream?: boolean;
   }): void {
     const db = this.ensureOpen();
     const now = Date.now();
     const opened = params.openedAtMs ?? now;
-    db.prepare(
+    const metadataOnly = params.legacySessionId != null && !params.openStream;
+    const result = db.prepare(
       `INSERT INTO oar_sessions (
         session_key, runtime_id, native_session_id, cwd, permission_mode,
         model, effort, service_tier, status, opened_at_ms, updated_at_ms, closed_at_ms, legacy_session_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, NULL, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_key) DO UPDATE SET
-        runtime_id = excluded.runtime_id,
-        native_session_id = excluded.native_session_id,
         cwd = excluded.cwd,
         permission_mode = excluded.permission_mode,
         model = COALESCE(excluded.model, oar_sessions.model),
         effort = COALESCE(excluded.effort, oar_sessions.effort),
         service_tier = COALESCE(excluded.service_tier, oar_sessions.service_tier),
-        status = 'open',
+        status = CASE WHEN excluded.status = 'open' THEN 'open' ELSE oar_sessions.status END,
         updated_at_ms = excluded.updated_at_ms,
-        closed_at_ms = NULL,
-        legacy_session_id = COALESCE(excluded.legacy_session_id, oar_sessions.legacy_session_id)`,
+        closed_at_ms = CASE WHEN excluded.status = 'open' THEN NULL ELSE oar_sessions.closed_at_ms END,
+        legacy_session_id = COALESCE(excluded.legacy_session_id, oar_sessions.legacy_session_id)
+      WHERE oar_sessions.runtime_id = excluded.runtime_id
+        AND oar_sessions.native_session_id = excluded.native_session_id
+        AND (? = 0 OR (oar_sessions.legacy_session_id IS NOT NULL AND oar_sessions.status = 'closed' AND NOT EXISTS (
+          SELECT 1 FROM oar_records WHERE session_key = excluded.session_key
+        )))`,
     ).run(
       params.sessionKey,
       params.runtimeId,
@@ -202,10 +239,19 @@ export class OarSessionSqliteStore {
       params.model ?? null,
       params.effort ?? null,
       params.serviceTier ?? null,
+      metadataOnly ? "closed" : "open",
       opened,
       now,
+      metadataOnly ? now : null,
       params.legacySessionId ?? null,
+      params.openStream ? 1 : 0,
     );
+    if (!result.changes) {
+      throw new EffectRuntimeRequestError(
+        `OAR session key '${params.sessionKey}' already belongs to a persisted stream`,
+        "oar_session_exists",
+      );
+    }
   }
 
   markSessionClosed(sessionKey: string, closedAtMs = Date.now()): void {
@@ -220,18 +266,20 @@ export class OarSessionSqliteStore {
   appendRecord(sessionKey: string, nativeSessionId: string, record: RawEvent): void {
     const db = this.ensureOpen();
     const now = Date.now();
-    db.prepare(
-      `INSERT OR REPLACE INTO oar_records (
-        session_key, seq, native_session_id, kind, record_json, recorded_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(
-      sessionKey,
-      record.seq,
-      nativeSessionId,
-      String(record.kind ?? "unknown"),
-      JSON.stringify(record),
-      now,
-    );
+    const encoded = JSON.stringify(record);
+    const inserted = db.prepare(
+      `INSERT INTO oar_records (session_key, seq, native_session_id, kind, record_json, recorded_at_ms)
+       SELECT session_key, ?, native_session_id, ?, ?, ? FROM oar_sessions
+       WHERE session_key = ? AND native_session_id = ?
+       ON CONFLICT(session_key, seq) DO NOTHING`,
+    ).run(record.seq, record.kind, encoded, now, sessionKey, nativeSessionId);
+    if (!inserted.changes) {
+      const existing = db.prepare(
+        "SELECT record_json FROM oar_records WHERE session_key = ? AND seq = ? AND native_session_id = ?",
+      ).get(sessionKey, record.seq, nativeSessionId);
+      if (existing?.record_json === encoded) return;
+      throw new Error("OAR record conflicts with the persisted stream");
+    }
     db.prepare(`UPDATE oar_sessions SET updated_at_ms = ? WHERE session_key = ?`).run(
       now,
       sessionKey,
@@ -354,6 +402,13 @@ export class OarSessionSqliteStore {
     };
   }
 
+  *recordsThrough(sessionKey: string, lastSeq: number): Iterable<RawEvent> {
+    const rows = this.ensureOpen().prepare(
+      "SELECT record_json FROM oar_records WHERE session_key = ? AND seq <= ? ORDER BY seq",
+    ).iterate(sessionKey, lastSeq);
+    for (const row of rows) yield JSON.parse(row.record_json as string) as RawEvent;
+  }
+
   /**
    * Dual-Read helper: reads from `sessions.sqlite` first; when absent and a
    * matching legacy `~/.loopx/chat/sessions/<sessionKey>/session.json` exists,
@@ -364,6 +419,7 @@ export class OarSessionSqliteStore {
     sessionKey: string,
     options: { readonly legacyChatSessionsDir?: string; readonly afterSeq?: number; readonly limit?: number } = {},
   ): DualReadSessionResult | null {
+    const legacyRoot = options.legacyChatSessionsDir;
     const sqliteSession = this.getSession(sessionKey);
     if (sqliteSession) {
       const { records } = this.readRecords(sessionKey, {
@@ -377,11 +433,12 @@ export class OarSessionSqliteStore {
         resumable_thread_id: sqliteSession.native_session_id,
         session: { ...sqliteSession },
         records,
-        legacy_messages: [],
+        legacy_messages: legacyRoot && sqliteSession.legacy_session_id && safeOpaqueSessionId(sqliteSession.legacy_session_id)
+          ? readLegacyJsonlFile(path.join(legacyRoot, sqliteSession.legacy_session_id, "messages.jsonl"))
+          : [],
       };
     }
 
-    const legacyRoot = options.legacyChatSessionsDir;
     if (!legacyRoot || !safeOpaqueSessionId(sessionKey)) {
       return null;
     }

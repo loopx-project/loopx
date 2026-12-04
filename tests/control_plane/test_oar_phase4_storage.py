@@ -68,6 +68,13 @@ def test_oar_client_persists_records_across_daemon_restart_and_dual_reads_legacy
         assert isinstance(prompted["outcome"], dict)
         assert prompted["outcome"]["kind"] == "completed"
         assert prompted["text"] == "stored in sqlite"
+        live = client1.read_records("persist-py-1", include_view=True, include_tasks=True)
+        conversation = live["conversation"]
+        assert isinstance(conversation, dict)
+        inputs = [message["input"] for message in conversation["inputs"].values()]
+        assert inputs == ["hello persistent daemon"]
+        assert conversation["cursors"] == {opened["native_session_id"]: live["last_seq"]}
+        assert isinstance(live["tasks"], dict) and live["tasks"]["exitErrors"] == []
         client1.close_session("persist-py-1")
     finally:
         client1.shutdown()
@@ -98,7 +105,10 @@ def test_oar_client_persists_records_across_daemon_restart_and_dual_reads_legacy
         assert cold["source"] == "sqlite"
         assert cold["status"] == "closed"
         assert isinstance(cold["records"], list) and len(cold["records"]) > 0
-        assert "view" in cold
+        assert isinstance(cold["conversation"], dict)
+        assert cold["conversation"]["inputs"] == conversation["inputs"]
+        assert cold["conversation"]["cursors"] == {opened["native_session_id"]: cold["last_seq"]}
+        assert isinstance(cold["tasks"], dict) and cold["tasks"]["exitErrors"] == []
 
         # Persisted session readback from SQLite.
         persisted = client2.read_persisted_session("persist-py-1")

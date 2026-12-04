@@ -36,6 +36,8 @@ export interface TurnCapabilityGrantInput {
   readonly leaseEpoch?: number;
   readonly allowWrite: boolean;
   readonly sqliteAuthorityDir?: string;
+  /** Registration facts supplied by the host issuing the grant. */
+  readonly registeredAgents?: readonly string[];
 }
 
 export interface ActiveTurnGrant {
@@ -47,8 +49,36 @@ export interface ActiveTurnGrant {
   readonly leaseEpoch: number | null;
   readonly allowWrite: boolean;
   readonly sqliteAuthorityDir: string | null;
+  readonly registeredAgents: readonly string[];
   revoked: boolean;
   readonly controller: AbortController;
+}
+
+function authorityWriteAccess(grant: ActiveTurnGrant):
+  | { readonly ok: true; readonly directory: string }
+  | { readonly ok: false; readonly error_code: string; readonly message: string } {
+  if (!grant.allowWrite) {
+    return {
+      ok: false,
+      error_code: "turn_write_not_permitted",
+      message: "Active turn capability grant is read-only and cannot mutate canonical authority.",
+    };
+  }
+  if (!grant.sqliteAuthorityDir) {
+    return {
+      ok: false,
+      error_code: "authority_store_not_bound",
+      message: "This turn grant has no bound SQLite authority directory.",
+    };
+  }
+  if (!grant.registeredAgents.includes(grant.actorId)) {
+    return {
+      ok: false,
+      error_code: "turn_actor_not_registered",
+      message: "The write grant must bind its actor to the Goal's registered agents.",
+    };
+  }
+  return { ok: true, directory: grant.sqliteAuthorityDir };
 }
 
 export interface LoopbackCallbackToolConfig {
@@ -66,6 +96,12 @@ function jsonToolResult(payload: unknown, isError = false): HostToolResult {
     content: [{ type: "text", text: JSON.stringify(payload) }],
     ...(isError ? { isError: true } : {}),
   };
+}
+
+function authorityMutationResult(result: Record<string, unknown>, dryRun = false): HostToolResult {
+  const ok = ["applied", "no_change", "replayed", "recovered"].includes(String(result.status))
+    || (dryRun && result.status === "planned");
+  return jsonToolResult({ ok, result }, !ok);
 }
 
 /**
@@ -190,6 +226,7 @@ export class LoopxControlPlaneMcpBridge {
       leaseEpoch: input.leaseEpoch ?? null,
       allowWrite: input.allowWrite,
       sqliteAuthorityDir: input.sqliteAuthorityDir ?? null,
+      registeredAgents: Object.freeze([...(input.registeredAgents ?? [])]),
       revoked: false,
       controller: new AbortController(),
     };
@@ -241,36 +278,12 @@ export class LoopxControlPlaneMcpBridge {
     const check = this.requireActiveGrant(signal);
     if (!check.ok) return check;
     const { grant } = check;
-    if (!grant.allowWrite) {
-      return {
-        ok: false,
-        denied: jsonToolResult(
-          {
-            ok: false,
-            error_code: "turn_write_not_permitted",
-            message: "Active turn capability grant is read-only and cannot mutate canonical authority.",
-          },
-          true,
-        ),
-      };
-    }
-    if (!grant.sqliteAuthorityDir) {
-      return {
-        ok: false,
-        denied: jsonToolResult(
-          {
-            ok: false,
-            error_code: "authority_store_not_bound",
-            message: "This turn grant has no bound SQLite authority directory.",
-          },
-          true,
-        ),
-      };
-    }
+    const access = authorityWriteAccess(grant);
+    if (!access.ok) return { ok: false, denied: jsonToolResult(access, true) };
     return {
       ok: true,
       grant,
-      store: new SqliteAuthorityStore(grant.sqliteAuthorityDir, grant.goalId, {
+      store: new SqliteAuthorityStore(access.directory, grant.goalId, {
         existingOnly: true,
       }),
     };
@@ -281,7 +294,7 @@ export class LoopxControlPlaneMcpBridge {
       {
         name: "loopx_turn_grant_status",
         description:
-          "Inspect the active LoopX turn authorization scope (goal_id, turn_id, lease_epoch, allow_write).",
+          "Inspect the active turn scope. allow_write reports whether this grant authorizes canonical authority writes.",
         inputSchema: {
           type: "object",
           properties: {},
@@ -305,7 +318,7 @@ export class LoopxControlPlaneMcpBridge {
             turn_id: grant.turnId,
             actor_id: grant.actorId,
             lease_epoch: grant.leaseEpoch,
-            allow_write: grant.allowWrite,
+            allow_write: authorityWriteAccess(grant).ok,
           });
         },
       },
@@ -405,8 +418,6 @@ export class LoopxControlPlaneMcpBridge {
           properties: {
             todo_id: { type: "string" },
             operation_id: { type: "string" },
-            claimed_by: { type: "string" },
-            registered_agents: { type: "array", items: { type: "string" } },
             expected_role: { type: "string", enum: ["agent", "user"] },
             expected_provider_revision: { type: "string" },
             dry_run: { type: "boolean" },
@@ -436,13 +447,6 @@ export class LoopxControlPlaneMcpBridge {
               true,
             );
           }
-          const claimedBy =
-            typeof args.claimed_by === "string" && args.claimed_by.trim()
-              ? args.claimed_by.trim()
-              : grant.actorId;
-          const registeredAgents = Array.isArray(args.registered_agents)
-            ? args.registered_agents.filter((v): v is string => typeof v === "string")
-            : [grant.actorId];
           const expectedRole =
             args.expected_role === "agent" || args.expected_role === "user"
               ? args.expected_role
@@ -456,10 +460,10 @@ export class LoopxControlPlaneMcpBridge {
             {
               goal_id: grant.goalId,
               todo_id: todoId,
-              claimed_by: claimedBy,
+              claimed_by: grant.actorId,
               actor_agent_id: grant.actorId,
               expected_role: expectedRole,
-              registered_agents: registeredAgents,
+              registered_agents: grant.registeredAgents,
               operation_id: operationId,
               ...(expectedProviderRevision !== undefined
                 ? { expected_provider_revision: expectedProviderRevision }
@@ -469,11 +473,7 @@ export class LoopxControlPlaneMcpBridge {
             },
             async () => !grant.revoked && !grant.controller.signal.aborted && !signal.aborted,
           );
-          const ok =
-            result.status === "applied" ||
-            result.status === "replayed" ||
-            result.status === "dry_run";
-          return jsonToolResult({ ok, result }, !ok);
+          return authorityMutationResult(result, args.dry_run === true);
         },
       },
       {
@@ -488,8 +488,6 @@ export class LoopxControlPlaneMcpBridge {
             write_scopes: { type: "array", items: { type: "string" } },
             expected_version: { type: ["integer", "null"] },
             ttl_seconds: { type: ["integer", "null"] },
-            owner: { type: "string" },
-            registered_agents: { type: "array", items: { type: "string" } },
           },
           required: ["todo_id", "idempotency_key", "write_scopes"],
           additionalProperties: false,
@@ -520,11 +518,6 @@ export class LoopxControlPlaneMcpBridge {
               true,
             );
           }
-          const owner =
-            typeof args.owner === "string" && args.owner.trim() ? args.owner.trim() : grant.actorId;
-          const registeredAgents = Array.isArray(args.registered_agents)
-            ? args.registered_agents.filter((v): v is string => typeof v === "string")
-            : [owner];
           const expectedVersion =
             typeof args.expected_version === "number" ? args.expected_version : null;
           const ttlSeconds = typeof args.ttl_seconds === "number" ? args.ttl_seconds : 300;
@@ -533,12 +526,12 @@ export class LoopxControlPlaneMcpBridge {
             {
               goal_id: grant.goalId,
               todo_id: todoId,
-              owner,
+              owner: grant.actorId,
               idempotency_key: idempotencyKey,
               expected_version: expectedVersion,
               ttl_seconds: ttlSeconds,
               write_scopes: writeScopes,
-              registered_agents: registeredAgents,
+              registered_agents: grant.registeredAgents,
               now: new Date(),
             },
             async () => {
@@ -550,8 +543,7 @@ export class LoopxControlPlaneMcpBridge {
               }
             },
           );
-          const ok = result.status === "applied" || result.status === "replayed";
-          return jsonToolResult({ ok, result }, !ok);
+          return authorityMutationResult(result);
         },
       },
       {
@@ -565,7 +557,6 @@ export class LoopxControlPlaneMcpBridge {
             command: { type: "string", enum: ["complete", "supersede"] },
             operation_id: { type: "string" },
             expected_role: { type: "string", enum: ["agent", "user"] },
-            registered_agents: { type: "array", items: { type: "string" } },
             note: { type: ["string", "null"] },
             evidence: { type: ["string", "null"] },
             reason: { type: ["string", "null"] },
@@ -605,9 +596,6 @@ export class LoopxControlPlaneMcpBridge {
             args.expected_role === "agent" || args.expected_role === "user"
               ? args.expected_role
               : "agent";
-          const registeredAgents = Array.isArray(args.registered_agents)
-            ? args.registered_agents.filter((v): v is string => typeof v === "string")
-            : [grant.actorId];
           const result = await executeCoordinationTodoTerminalLifecycle(
             store,
             {
@@ -618,7 +606,7 @@ export class LoopxControlPlaneMcpBridge {
               requested_completion_turn_key: null,
               expected_role: expectedRole,
               actor_agent_id: grant.actorId,
-              registered_agents: registeredAgents,
+              registered_agents: grant.registeredAgents,
               lifecycle_grants: [],
               authority_reason: null,
               decision_outcome: null,
@@ -645,11 +633,7 @@ export class LoopxControlPlaneMcpBridge {
             },
             async () => !grant.revoked && !grant.controller.signal.aborted && !signal.aborted,
           );
-          const ok =
-            result.status === "applied" ||
-            result.status === "replayed" ||
-            result.status === "dry_run";
-          return jsonToolResult({ ok, result }, !ok);
+          return authorityMutationResult(result, args.dry_run === true);
         },
       },
     ];

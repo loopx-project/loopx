@@ -545,6 +545,7 @@ function decodeTurnGrantInput(raw: unknown): TurnCapabilityGrantInput {
   const goalInstanceId = optionalStringField(raw, "goal_instance_id", "goalInstanceId");
   const leaseEpoch = optionalNumberField(raw, "lease_epoch", "leaseEpoch");
   const sqliteAuthorityDir = optionalStringField(raw, "sqlite_authority_dir", "sqliteAuthorityDir");
+  const registeredAgents = optionalStringArrayField(raw, "registered_agents", "registeredAgents");
   return {
     goalId,
     ...(goalInstanceId !== undefined ? { goalInstanceId } : {}),
@@ -553,6 +554,7 @@ function decodeTurnGrantInput(raw: unknown): TurnCapabilityGrantInput {
     ...(leaseEpoch !== undefined ? { leaseEpoch } : {}),
     allowWrite,
     ...(sqliteAuthorityDir !== undefined ? { sqliteAuthorityDir } : {}),
+    ...(registeredAgents !== undefined ? { registeredAgents } : {}),
   };
 }
 
@@ -703,6 +705,34 @@ function extractAcpHandshakeMetadata(records: readonly RawEvent[]): {
     }
   }
   return { configOptions, models, agentCapabilities };
+}
+
+function assertCodexResumePermissions(params: OpenOarSessionParams, session: Session): void {
+  if (params.resume === undefined
+    || params.permissionMode === "inherit"
+    || params.permissionMode === "unrestricted_explicit") return;
+  // OAR preserves native rollout permissions on resume/fork ahead of CLI -c
+  // overrides. Admit only a native readback within the requested boundary.
+  const frames = session.records();
+  let sandbox: Record<string, unknown> | null = null;
+  for (const record of frames) {
+    const body = (record as unknown as { body?: unknown }).body;
+    if (!isPlainRecord(body) || !["thread/resume", "thread/fork"].includes(String(body.type))) continue;
+    if (isPlainRecord(body.native) && isPlainRecord(body.native.sandbox)) sandbox = body.native.sandbox;
+  }
+  if (sandbox?.type === "readOnly") return;
+  if (params.permissionMode !== "read_only" && !params.writeDirectory && sandbox?.type === "workspaceWrite") {
+    const allowed = [params.cwd, ...(params.additionalDirectories ?? [])].map((dir) => path.resolve(params.cwd, dir));
+    const roots = sandbox.writableRoots;
+    if (Array.isArray(roots) && roots.every((root) => typeof root === "string" && allowed.some((dir) => {
+      const relative = path.relative(dir, path.resolve(params.cwd, root));
+      return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+    }))) return;
+  }
+  throw new EffectRuntimeRequestError(
+    "Codex resume did not confirm the requested permissions; start a new session with the intended permissionMode",
+    "oar_unsupported_session_option",
+  );
 }
 
 function serializePromptRun(run: PromptRun, session: Session): Record<string, unknown> {
@@ -1012,6 +1042,7 @@ export class OarSessionHub {
       native_session_id: entry.session.id,
       placement: entry.session.placement,
       status: entry.session.status().value,
+      exited: entry.view.exited,
       model: entry.session.model().value,
       effort: entry.session.effort().value,
       mcp_attached: entry.mcpAttached,
@@ -1097,6 +1128,15 @@ export class OarSessionHub {
     let dshBudgetOverlay: DshMaxTokensOverlay | null = null;
     let persistedSessionRow = false;
     try {
+      if (params.sessionKey && this.sessionStore) {
+        const saved = this.sessionStore.getSession(sessionKey);
+        if (saved && (saved.legacy_session_id === null || saved.status === "open" || saved.native_session_id !== params.resume)) {
+          throw new EffectRuntimeRequestError(
+            `OAR session key '${sessionKey}' already belongs to a persisted stream`,
+            "oar_session_exists",
+          );
+        }
+      }
       const isScripted =
         params.runtimeId === "scripted" &&
         process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME === "1";
@@ -1179,6 +1219,7 @@ export class OarSessionHub {
 
       const session = await runtime.session(effectiveInstallation, built.sessionOptions);
       openedSession = session;
+      if (runtime.id === "codex") assertCodexResumePermissions(params, session);
       if (dshBudgetOverlay !== null) {
         const applied =
           existsSync(dshBudgetOverlay.appliedPath) &&
@@ -1229,6 +1270,7 @@ export class OarSessionHub {
         effort: session.effort().value ?? params.effort ?? null,
         serviceTier: session.serviceTier().value ?? params.serviceTier ?? null,
         openedAtMs: entry.openedAtMs,
+        openStream: true,
       });
       persistedSessionRow = this.sessionStore !== null;
 
@@ -1433,6 +1475,7 @@ export class OarSessionHub {
       inputId: normalizedInputId ?? null,
       expectedTurnId: params.expectedTurnId ?? activeTurnId ?? null,
     }) ?? null;
+    let result: Awaited<ReturnType<Session["steerOrQueue"]>>;
     try {
       if (params.requireSteer === true) {
         if (typeof entry.session.steer !== "function") {
@@ -1457,33 +1500,13 @@ export class OarSessionHub {
             "oar_turn_mismatch",
           );
         }
-        if (reservationId) {
-          this.sessionStore?.settleSteeringReservation(reservationId, "steered");
-        }
-        return {
-          schema_version: "loopx_oar_steer_result_v0",
-          session_key: entry.sessionKey,
-          turn_id: activeTurnId,
-          result: { landed: "steered", result: outcome },
-        };
+        result = { landed: "steered", result: outcome };
+      } else {
+        result = await entry.session.steerOrQueue(
+          params.input,
+          normalizedInputId !== undefined ? { inputId: normalizedInputId } : undefined,
+        );
       }
-      const result = await entry.session.steerOrQueue(
-        params.input,
-        normalizedInputId !== undefined ? { inputId: normalizedInputId } : undefined,
-      );
-      if (reservationId) {
-        const landed =
-          result && typeof result === "object" && "landed" in result && result.landed === "steered"
-            ? "steered"
-            : "queued";
-        this.sessionStore?.settleSteeringReservation(reservationId, landed);
-      }
-      return {
-        schema_version: "loopx_oar_steer_result_v0",
-        session_key: entry.sessionKey,
-        turn_id: activeTurnId,
-        result,
-      };
     } catch (error) {
       if (reservationId) {
         try {
@@ -1494,6 +1517,19 @@ export class OarSessionHub {
       }
       throw normalizeOarError(error);
     }
+    if (reservationId) {
+      try {
+        this.sessionStore?.settleSteeringReservation(reservationId, result.landed);
+      } catch {
+        // Delivery already happened. Leave the reservation pending for reconciliation.
+      }
+    }
+    return {
+      schema_version: "loopx_oar_steer_result_v0",
+      session_key: entry.sessionKey,
+      turn_id: activeTurnId,
+      result,
+    };
   }
 
   async withdraw(sessionKey: string, inputId: string): Promise<Record<string, unknown>> {
@@ -1676,9 +1712,9 @@ export class OarSessionHub {
           let tasks: TaskState | undefined;
           if (params.includeView || params.includeConversation || params.includeTasks) {
             const allRecords =
-              afterSeq === -1 && records.length < limit
+              afterSeq === -1 && (records.at(-1)?.seq ?? -1) === lastSeq
                 ? records
-                : this.sessionStore.readRecords(params.sessionKey, { afterSeq: -1, limit: 2_000 }).records;
+                : this.sessionStore.recordsThrough(params.sessionKey, lastSeq);
             view = initialSessionView(persisted.native_session_id);
             conversation = initialConversation();
             tasks = initialTaskState();

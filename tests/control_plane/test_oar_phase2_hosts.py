@@ -944,8 +944,8 @@ def test_acp_oar_failed_outcome_never_publishes_partial_text_as_final(tmp_path: 
             self._outcome = outcome
             self._loopx_failure = loopx_failure
 
-        def prompt_stream(self, params, *, on_event=None, timeout=None):
-            del params, timeout
+        def prompt_stream(self, params, *, on_event=None, timeout=None, idle_timeout=None):
+            del params, timeout, idle_timeout
             if on_event is not None:
                 on_event({"kind": "text_delta", "text": "Partial answer."})
             return {

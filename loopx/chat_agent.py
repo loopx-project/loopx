@@ -564,6 +564,7 @@ class CodexChatAgentSession:
         worker_identity: CodexWorkerIdentity | None = None,
         _compatibility_catalog_path: Path | None = None,
         has_history_import: bool = False,
+        requires_native_turn_options: bool = False,
         thread_name: str | None = None,
         oar_client: Any = None,
         oar_runtime_id: str = "codex",
@@ -666,6 +667,9 @@ class CodexChatAgentSession:
             host_config=account_base_config,
             execution_mode=execution_mode,
             has_history_import=has_history_import,
+            requires_native_turn_options=requires_native_turn_options or (
+                project_context is not None and policy["context"].get("audience") == "bound_owner"
+            ),
             oar_client=oar_client,
         ):
             return start_oar_codex_chat_session(
@@ -1013,6 +1017,7 @@ class CodexChatAgentSession:
                     launch_guard=launch_guard,
                     account_runtime_root=account_runtime_root,
                     account_consumer=account_consumer,
+                    requires_native_turn_options=requires_native_turn_options,
                     _compatibility_catalog_path=catalog_path,
                 )
         except Exception:
@@ -1033,6 +1038,15 @@ class CodexChatAgentSession:
         write_guard: Callable[[], AbstractContextManager[None]] | None = None,
         deadline: float | None = None,
     ) -> None:
+        if self.process is None:
+            raise CodexChatAgentError(
+                "Direct Codex app-server RPC is unavailable for this OAR session.",
+                error_code="unsupported_configuration",
+                gate=_host_tool_gate(
+                    "The OAR session cannot provide direct Codex native inventory evidence.",
+                    "Keep recovery unverified until native session evidence is available.",
+                ),
+            )
         if self.process.stdin is None:
             raise self._runtime_error("Codex app-server input stream is closed.")
         frame = json.dumps(payload, ensure_ascii=False) + "\n"
@@ -1617,6 +1631,8 @@ class CodexChatAgentSession:
         _native_task: bool = False,
         sandbox_policy: dict[str, object] | None = None,
     ) -> dict[str, Any]:
+        if not _native_task and (self._native_task_policy_used or self._managed_goal_read_default) and sandbox_policy is None:
+            sandbox_policy = {"type": "readOnly", "networkAccess": False}
         if self._oar_session_key is not None:
             from .chat.oar_codex_chat import send_oar_codex_chat_turn
 
@@ -1638,8 +1654,6 @@ class CodexChatAgentSession:
                 timeout_error_cls=CodexChatTimeoutError,
                 gate_fn=_host_tool_gate,
             )
-        if not _native_task and (self._native_task_policy_used or self._managed_goal_read_default) and sandbox_policy is None:
-            sandbox_policy = {"type": "readOnly", "networkAccess": False}
         from .capabilities.native_chat.codex_adapter import native_turn_response, prepare_native_turn_text
         text, output_schema = prepare_native_turn_text(self, user_message, output_schema=output_schema,
             project_collaboration=project_collaboration, native_task=_native_task,

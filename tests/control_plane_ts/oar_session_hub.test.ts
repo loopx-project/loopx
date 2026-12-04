@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -35,6 +35,7 @@ import {
   decodeOpenSessionParams,
   decodeSendPromptParams,
 } from "../../loopx/control_plane/oar/session_hub.ts";
+import { postLoopbackJson } from "../../loopx/control_plane/oar/loopback_http.ts";
 import { buildLoopxSessionOptions } from "../../loopx/control_plane/oar/session_policy.ts";
 
 async function tempDir(t: test.TestContext, prefix = "oar-hub-"): Promise<string> {
@@ -122,6 +123,80 @@ test("buildLoopxSessionOptions overrides OAR YOLO defaults for Codex, Claude, an
   assert.ok(claudeReadOnly.sessionOptions.launchArgs?.includes("--disable-slash-commands"));
   assert.ok(claudeReadOnly.sessionOptions.launchArgs?.includes("Read,Glob,Grep"));
   assert.ok(claudeReadOnly.sessionOptions.disallowedTools?.includes("Bash"));
+});
+
+test("restricted session options reject caller arguments that replace permission boundaries", async () => {
+  const codex = await loadOarRuntime("codex");
+  for (const launchArgs of [
+    ["-c", 'sandbox_mode="danger-full-access"'],
+    ["--config=default_permissions=\"unrestricted\""],
+    ["-cpermissions.custom={filesystem={\"/\"=\"write\"}}"],
+    ["--sandbox", "danger-full-access"], ["-sdanger-full-access"], ["--profile", "unrestricted"],
+    ["--dangerously-bypass-approvals-and-sandbox"],
+  ]) {
+    assert.throws(() => buildLoopxSessionOptions(codex, {
+      cwd: "/tmp", permissionMode: "read_only", launchArgs,
+    }), /cannot override LoopX/);
+  }
+  const benign = buildLoopxSessionOptions(codex, {
+    cwd: "/tmp", permissionMode: "read_only", launchArgs: ["-c", "check_for_update_on_startup=false"],
+  });
+  assert.ok(benign.sessionOptions.launchArgs?.includes("check_for_update_on_startup=false"));
+  const explicit = buildLoopxSessionOptions(codex, {
+    cwd: "/tmp", permissionMode: "unrestricted_explicit", launchArgs: ["--sandbox", "danger-full-access"],
+  });
+  assert.deepEqual(explicit.sessionOptions.launchArgs, ["--sandbox", "danger-full-access"]);
+  const claude = await loadOarRuntime("claude");
+  for (const launchArgs of [["--permission-mode=acceptEdits"], ["--tools", "Bash"], ["--dangerously-skip-permissions"]]) {
+    assert.throws(() => buildLoopxSessionOptions(claude, {
+      cwd: "/tmp", permissionMode: "read_only", toolScope: "disabled", launchArgs,
+    }), /cannot override LoopX/);
+  }
+});
+
+test("Codex native resume must confirm a read-only sandbox before model input", { skip: process.platform === "win32" }, async t => {
+  const dir = await tempDir(t, "oar-codex-permissions-");
+  for (const sandboxType of ["dangerFullAccess", "readOnly", null]) {
+    const executablePath = path.join(dir, `codex-${String(sandboxType)}.mjs`);
+    const requestLog = path.join(dir, `requests-${String(sandboxType)}.jsonl`);
+    await writeFile(executablePath, `#!${process.execPath}\n` + `
+import { createInterface } from "node:readline";
+import { appendFileSync } from "node:fs";
+if (process.argv.includes("--version")) { console.log("codex-cli 0.169.1"); process.exit(0); }
+if (process.argv.includes("--help")) { console.log("Usage: codex app-server [OPTIONS]"); process.exit(0); }
+const lines = createInterface({ input: process.stdin });
+lines.on("line", (line) => {
+  const request = JSON.parse(line);
+  appendFileSync(${JSON.stringify(requestLog)}, JSON.stringify(request) + "\\n");
+  if (request.id === undefined) return;
+  const result = request.method === "initialize" ? { userAgent: "codex-cli/0.169.1" }
+    : request.method === "thread/resume" ? {
+      thread: { id: request.params.threadId, cwd: ${JSON.stringify(dir)}, turns: [] },
+      model: "fixture", approvalPolicy: "never", sandbox: ${JSON.stringify(sandboxType === null ? null : { type: sandboxType })},
+    } : {};
+  process.stdout.write(JSON.stringify({ id: request.id, result }) + "\\n");
+});
+`, { mode: 0o700 });
+    const hub = new OarSessionHub();
+    try {
+      const opening = hub.openSession({
+        runtimeId: "codex", cwd: dir, executablePath, permissionMode: "read_only",
+        resume: "00000000-0000-4000-8000-000000000001", endTurnProcessesOnAbort: false,
+      });
+      if (sandboxType === "readOnly") {
+        const opened = await opening;
+        assert.equal(opened.native_session_id, "00000000-0000-4000-8000-000000000001");
+      } else {
+        await assert.rejects(opening, /resume did not confirm the requested permissions/);
+        assert.equal(hub.health().active_sessions, 0);
+      }
+      const requests = (await readFile(requestLog, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+      assert.ok(requests.some(request => request.method === "thread/resume"));
+      assert.equal(requests.some(request => request.method === "turn/start"), false);
+    } finally {
+      await hub.disposeAll();
+    }
+  }
 });
 
 test("error_mapping converts typed OAR errors and FailureClass outcomes into LoopX taxonomy", () => {
@@ -1035,4 +1110,32 @@ test("runtime_loader covers all 16 OAR built-in runtimes including cursor and pi
   assert.equal(containment.platform, process.platform);
   assert.equal(containment.windows_job_object_supported, process.platform === "win32");
   assert.equal(containment.posix_process_group, process.platform !== "win32");
+});
+
+test("loopback callbacks never forward their payload or authentication through redirects", async (t) => {
+  let redirectedCalls = 0;
+  const destination = createServer((_request, response) => {
+    redirectedCalls += 1;
+    response.end("unexpected");
+  });
+  await new Promise<void>((resolve) => destination.listen(0, "127.0.0.1", resolve));
+  const target = destination.address();
+  assert.ok(target && typeof target !== "string");
+  const redirector = createServer((_request, response) => {
+    response.writeHead(307, { location: `http://127.0.0.1:${target.port}/untrusted` });
+    response.end();
+  });
+  await new Promise<void>((resolve) => redirector.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    redirector.closeAllConnections();
+    destination.closeAllConnections();
+    await Promise.all([redirector, destination].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+  });
+  const source = redirector.address();
+  assert.ok(source && typeof source !== "string");
+  await assert.rejects(postLoopbackJson(`http://127.0.0.1:${source.port}/callback`, {
+    headers: { "x-loopx-callback-token": "fixture-auth" },
+    body: { tool: "fixture", arguments: { task: "local-only" } },
+  }));
+  assert.equal(redirectedCalls, 0);
 });

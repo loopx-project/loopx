@@ -1046,6 +1046,7 @@ class CodexAppServerAdapter:
         dynamic_tools: list[JsonDict] | None = None, account_runtime_root: Path | None = None,
         account_consumer: str = "worker", history_check: Callable[[], None] | None = None,
         working_continuation: NativeWorkingContinuation | None = None,
+        requires_native_turn_options: bool = False,
         oar_client: object = None, oar_runtime_id: str = "codex",
         oar_scripted_turns: list[JsonDict] | None = None,
     ) -> CodexAppServerAdapter:
@@ -1082,6 +1083,7 @@ class CodexAppServerAdapter:
                     fork_thread_id=(working_continuation.thread_id
                                     if working_continuation is not None and working_continuation.suffix else None),
                     has_history_import=bool(history_items),
+                    requires_native_turn_options=requires_native_turn_options,
                     thread_name="LoopX Chat" if not resume_thread_id else None,
                     oar_client=oar_client,
                     oar_runtime_id=oar_runtime_id,
@@ -1206,7 +1208,9 @@ class CodexAppServerAdapter:
 
     def healthcheck(self) -> bool:
         if getattr(self.session, "_oar_session_key", None) is not None:
-            return True
+            from ...chat.oar_codex_chat import healthcheck_oar_codex_chat
+
+            return healthcheck_oar_codex_chat(self.session)
         return self.session.process is not None and self.session.process.poll() is None
 
 
@@ -1362,7 +1366,7 @@ def start_runtime_adapter(controller: ChatRuntimeController, *, work_dir: Path, 
         history=history, history_check=history_check, working_continuation=working_continuation,
         resume_thread_id=resume_thread_id, startup_timeout_sec=controller.startup_timeout_sec,
         idle_timeout_sec=controller.idle_timeout_sec, hard_timeout_sec=controller.hard_timeout_sec,
-        execution_mode=execution_mode,
+        execution_mode=execution_mode, requires_native_turn_options=managed_read_default,
         sandbox="read-only" if review_context else str(manager_profile["sandbox"]) if manager_profile is not None else None,
         project_context=project_context, read_only_review=read_only_review,
         metadata_review_context=metadata_review_context, answer_review_context=answer_review_context,

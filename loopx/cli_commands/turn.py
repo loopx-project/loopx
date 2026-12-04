@@ -115,6 +115,10 @@ def _handle_turn_command_scoped(
             effects["state_written"] = preparation_state_written
     try:
         args.execution_mode = turn_cli_execution_mode(args.host, args.execution_mode)
+        if args.host == "oar":
+            from ..control_plane.turn_driver.oar_turn_host import normalize_oar_turn_runtime_id
+
+            args.oar_runtime = normalize_oar_turn_runtime_id(getattr(args, "oar_runtime", None))
         if (native_host_runner is not None or native_session_binding_resolver is not None) and (
             args.host != "codex-app-server" or native_host_runner is None or native_session_binding_resolver is None
         ):
@@ -477,6 +481,16 @@ def _handle_turn_command_scoped(
                 resolved_binding = session_binding
                 if native_session_binding_resolver is not None:
                     resolved_binding = native_session_binding_resolver(decision)
+                if (args.host == "oar" and not resume_requested
+                        and not getattr(args, "resume_turn_key", None) and iter_ctx != "fresh"
+                        and decision.get("selected_todo")
+                        and decision.get("effective_action") != EffectiveAction.GOVERNED_CAPABILITY_INTENT.value):
+                    from ..control_plane.turn_driver.oar_turn_host import oar_turn_session_binding
+
+                    resolved_binding = oar_turn_session_binding(
+                        runtime_root, runtime_id=args.oar_runtime, work_contract=decision,
+                        goal_admission=strict_goal_admission,
+                    )
                 if (
                     ((args.turn_command == "run-once" and (args.host == "codex-cli" or dsh_operation_module))
                      or (builtin_dsh_session and (decision.get("selected_todo") or session_scope == "agent")))

@@ -43,6 +43,10 @@ from loopx.hosts.oar_client import (
     collect_oar_runtime_readiness,
 )
 from tests.test_loopx_turn_codex_cli import _request
+from tests.test_dsh_goal_mode import _signed_request
+from tests.control_plane.test_turn_host_decision_capture import (
+    complete_host_request as complete_host_request,
+)
 
 
 def _scripted_client(tmp_path: Path) -> OarSessionClient:
@@ -122,6 +126,145 @@ def test_turn_cli_registers_oar_host_and_preserves_claude_code_mode_gate() -> No
         normalize_oar_turn_runtime_id("unknown-runtime-xyz")
 
 
+def test_oar_host_reaches_the_real_turn_planner(complete_host_request) -> None:
+    from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
+
+    _, contract = complete_host_request
+    plan = build_loopx_turn_plan(
+        contract, host="oar", execution_mode="isolated-headless",
+        turn_instance_id="oar-planning-fixture",
+    )
+    assert plan["host"]["kind"] == "oar"
+    assert plan["host"]["scheduler_owner"] == "outer_controller"
+    assert plan["route"]["kind"] != "contract_error"
+
+
+def test_oar_turn_result_satisfies_the_core_result_contract(tmp_path: Path) -> None:
+    from loopx.control_plane.turn_driver.executor import validate_loopx_turn_host_result
+    request = _signed_request(todo_id="todo_oar_result")
+    client = _scripted_client(tmp_path)
+    try:
+        result = run_oar_turn_host(
+            request, runtime_id="scripted", runtime_root=tmp_path / "runtime",
+            project=tmp_path, oar_client=client,
+            oar_scripted_turns=[{"text": json.dumps({"result_kind": "wait", "summary": "Waiting."})}],
+        )
+        plan = {"transaction": {"turn_key": request["turn_key"]},
+                "turn_envelope": request["turn_envelope"]}
+        checked = validate_loopx_turn_host_result(plan, result)
+        assert checked["ok"], checked["errors"]
+    finally:
+        client.shutdown()
+        client.close_transport()
+
+
+def test_oar_turn_rejects_unsigned_authority_before_starting(tmp_path: Path) -> None:
+    class UnusedClient:
+        def open_session(self, *_args, **_kwargs):
+            pytest.fail("unsigned Turn authority must never open a native session")
+
+    with pytest.raises(ValueError, match="signature"):
+        run_oar_turn_host(
+            _request(), runtime_id="scripted", runtime_root=tmp_path,
+            project=tmp_path, oar_client=UnusedClient(),
+        )
+
+
+@pytest.mark.parametrize("deadline", [None, 0.125, 3.0])
+def test_oar_runner_preserves_the_cli_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deadline) -> None:
+    from loopx.control_plane.turn_driver import oar_turn_host
+
+    calls = []
+    monkeypatch.setattr(oar_turn_host, "run_oar_turn_host", lambda request, **kwargs: calls.append(kwargs) or {})
+    runner = oar_turn_host.build_oar_turn_host_runner(
+        argparse.Namespace(oar_runtime="kimi", timeout_seconds=deadline),
+        runtime_root=tmp_path, registry_path=tmp_path / "registry.json", project=tmp_path,
+    )
+    runner({})
+    assert calls[0]["timeout_seconds"] == deadline
+
+
+def test_oar_complete_turn_resumes_through_the_public_plan(
+    complete_host_request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.turn_driver.executor import (
+        build_loopx_turn_host_request,
+        validate_loopx_turn_host_result,
+    )
+    from tests.control_plane.test_turn_host_decision_capture import _fixture_module
+
+    _, source = complete_host_request
+    fixture = _fixture_module()
+    runtime_root = Path(source["runtime_root"])
+    client = _scripted_client(tmp_path)
+    open_params = []
+    real_open = client.open_session
+
+    def scripted_open(params, **kwargs):
+        open_params.append(dict(params))
+        return real_open({**params, "runtimeId": "scripted", "scriptedTurns": [
+            {"text": json.dumps({"result_kind": "wait", "summary": "Awaiting the next input."})},
+        ]}, **kwargs)
+
+    monkeypatch.setattr(client, "open_session", scripted_open)
+    argv = ["--registry", source["registry"], "--runtime-root", str(runtime_root),
+            "--format", "json", "turn", "plan", "--goal-id", source["goal_id"],
+            "--agent-id", fixture.AGENT_ID, "--host", "oar", "--oar-runtime", "codex",
+            "--include-transaction-detail"]
+    try:
+        for index, expected_action in enumerate(("start_new", "resume")):
+            code, plan = fixture._run_cli([*argv, "--turn-instance-id", f"oar-fixture-{index}"])
+            assert code == 0, plan
+            assert plan["session"]["action"] == expected_action
+            request = build_loopx_turn_host_request(plan)
+            assert request["schema_version"] == "loopx_turn_host_request_v1"
+            assert "turn_envelope" not in request
+            result = run_oar_turn_host(
+                request, runtime_id="codex", runtime_root=runtime_root,
+                project=tmp_path, oar_client=client,
+            )
+            checked = validate_loopx_turn_host_result(plan, result)
+            assert checked["ok"], checked["errors"]
+        assert "resume" not in open_params[0]
+        assert open_params[1]["resume"]
+        sessions = list(runtime_root.glob(f"goals/{source['goal_id']}/turn-sessions/*.oar-codex.json"))
+        assert len(sessions) == 1
+        stored = json.loads(sessions[0].read_text())
+        assert stored["goal_id"] == source["goal_id"]
+        assert stored["agent_id"] == fixture.AGENT_ID
+        assert stored["session_id"] == open_params[1]["resume"]
+    finally:
+        client.shutdown()
+        client.close_transport()
+
+
+def test_registered_chat_endpoint_keeps_its_command_when_oar_cli_appears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from loopx.chat.endpoints import AgentEndpointRegistry
+    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat_store import ChatSessionStore
+
+    store = ChatSessionStore(tmp_path / "chat")
+    registry = AgentEndpointRegistry(store.root)
+    command = [sys.executable, "-u", "custom-acp-fixture.py"]
+    registry.upsert({"agent_id": "kimi", "display_name": "Configured Kimi", "command": command})
+    controller = ChatRuntimeController(store=store, endpoint_registry=registry, codex_bin="missing-codex")
+    monkeypatch.setattr("loopx.chat.endpoint_catalog.shutil.which", lambda name: sys.executable)
+    selected = [row for row in controller.capabilities() if row["agent_id"] == "kimi"]
+    assert len(selected) == 1
+    assert selected[0]["adapter_kind"] == "acp"
+    calls = []
+    sentinel = object()
+    monkeypatch.setattr(controller, "_start_acp_adapter", lambda **kwargs: calls.append(kwargs) or sentinel)
+    monkeypatch.setattr(OarChatAdapter, "start", lambda **kwargs: pytest.fail("registered command was replaced"))
+    assert controller._start_adapter(
+        agent_id="kimi", work_dir=tmp_path, goal_id=None, objective="Use the configured endpoint",
+    ) is sentinel
+    assert calls[0]["command"] == tuple(command)
+
+
 def test_run_oar_turn_host_executes_resumes_and_enforces_goal_admission(tmp_path: Path) -> None:
     project = tmp_path / "project"
     project.mkdir()
@@ -142,7 +285,7 @@ def test_run_oar_turn_host_executes_resumes_and_enforces_goal_admission(tmp_path
 
     try:
         # 1) Normal start persists native session id and returns validated result.
-        req1 = _request()
+        req1 = _signed_request(todo_id="todo_oar_resume")
         res1 = run_oar_turn_host(
             req1,
             runtime_id="scripted",
@@ -152,11 +295,12 @@ def test_run_oar_turn_host_executes_resumes_and_enforces_goal_admission(tmp_path
             oar_scripted_turns=[{"text": valid_answer}],
         )
         assert res1["result_kind"] == "validated_progress"
-        first_session_id = str(res1["session"]["session_id"])
+        session_path = next(runtime_root.glob("goals/*/turn-sessions/*.oar-scripted.json"))
+        first_session_id = json.loads(session_path.read_text())["session_id"]
         assert first_session_id
 
         # 2) Resume reuses persisted native session id.
-        req2 = _request()
+        req2 = _signed_request(todo_id="todo_oar_resume")
         req2["session"]["action"] = "resume"
         res2 = run_oar_turn_host(
             req2,
@@ -167,7 +311,7 @@ def test_run_oar_turn_host_executes_resumes_and_enforces_goal_admission(tmp_path
             oar_scripted_turns=[{"text": valid_answer}],
         )
         assert res2["result_kind"] == "validated_progress"
-        assert res2["session"]["session_id"] == first_session_id
+        assert json.loads(session_path.read_text())["session_id"] == first_session_id
 
         # 3) Goal pause mid-turn triggers live abort and raises FirstPartyHostRuntimeRejected.
         class _RevokingAdmission:
@@ -184,9 +328,18 @@ def test_run_oar_turn_host_executes_resumes_and_enforces_goal_admission(tmp_path
 
                 return nullcontext()
 
+            def select_state(self, *, read_state, goal_ref_of):
+                return read_state()
+
+            def require_current(self) -> None:
+                pass
+
+            def accept_result(self, commit):
+                return commit()
+
         with pytest.raises(FirstPartyHostRuntimeRejected):
             run_oar_turn_host(
-                _request(),
+                _signed_request(todo_id="todo_oar_paused"),
                 runtime_id="scripted",
                 runtime_root=runtime_root,
                 project=project,
@@ -198,7 +351,7 @@ def test_run_oar_turn_host_executes_resumes_and_enforces_goal_admission(tmp_path
         # 4) Failed runtime exit maps to BuiltInHostError.
         with pytest.raises(BuiltInHostError):
             run_oar_turn_host(
-                _request(),
+                _signed_request(todo_id="todo_oar_failed"),
                 runtime_id="scripted",
                 runtime_root=runtime_root,
                 project=project,
@@ -285,6 +438,108 @@ def test_oar_chat_endpoint_discovery_and_adapter_streaming_and_failure_rejection
         assert client.list_sessions()["active_sessions"] == 0
         client.shutdown()
         client.close_transport()
+
+
+@pytest.mark.parametrize("terminal", [
+    {"kind": "handled", "outcome": {"kind": "completed"}},
+    {"kind": "ended"},
+    {"kind": "ended", "outcome": {"kind": "unknown"}},
+    {"kind": "unknown", "outcome": {"kind": "completed"}},
+])
+@pytest.mark.parametrize("surface", ["chat", "turn"])
+def test_oar_surfaces_require_explicit_completion(tmp_path: Path, terminal, surface) -> None:
+    class TerminalClient:
+        closed = []
+
+        def open_session(self, _params, **_kwargs):
+            return {"session_key": "terminal-fixture", "native_session_id": "fixture-native"}
+
+        def prompt_stream(self, _params, **_kwargs):
+            return {**terminal, "text": json.dumps({"result_kind": "wait", "summary": "Partial result."})}
+
+        def close_session(self, key):
+            self.closed.append(key)
+
+    client = TerminalClient()
+    if surface == "turn":
+        with pytest.raises(BuiltInHostError, match="did not complete") as caught:
+            run_oar_turn_host(
+                _signed_request(todo_id="todo_completion_fixture"), runtime_id="scripted", runtime_root=tmp_path / "runtime",
+                project=tmp_path, oar_client=client,
+            )
+        assert caught.value.failure_kind == "contract_rejected"
+    else:
+        adapter = OarChatAdapter.start(
+            runtime_id="scripted", display_name="Fixture", work_dir=tmp_path, oar_client=client,
+        )
+        events = []
+        try:
+            with pytest.raises(CodexChatAgentError, match="did not complete") as caught:
+                adapter.start_turn("Status", lambda kind, _payload: events.append(kind))
+            assert caught.value.error_code == "protocol_error"
+            assert "answer.final" not in events
+            assert adapter.resumed is False
+        finally:
+            adapter.close_session()
+    assert client.closed == ["terminal-fixture"]
+
+
+def test_oar_chat_healthcheck_detects_a_removed_native_session(tmp_path: Path) -> None:
+    client = _scripted_client(tmp_path)
+    adapter = OarChatAdapter.start(
+        runtime_id="scripted", display_name="Fixture", work_dir=tmp_path, oar_client=client,
+    )
+    try:
+        assert adapter.healthcheck() is True
+        client.close_session(adapter._oar_session_key)
+        assert adapter.healthcheck() is False
+    finally:
+        adapter.close_session()
+        client.shutdown()
+        client.close_transport()
+
+
+@pytest.mark.parametrize(("code", "can_reuse"), [
+    ("runtime_exited", False), ("session_released", False), ("disposed", False), ("busy", True),
+])
+def test_oar_chat_terminal_rejection_prevents_reuse(tmp_path: Path, code: str, can_reuse: bool) -> None:
+    class RejectedClient:
+        def open_session(self, _params):
+            return {"session_key": "known", "native_session_id": "native"}
+
+        def prompt_stream(self, *_args, **_kwargs):
+            return {"kind": "rejected", "code": code}
+
+        def call(self, _method, **_kwargs):
+            return {"sessions": [{"session_key": "known", "status": {"kind": "idle"}}]}
+
+    adapter = OarChatAdapter.start(runtime_id="scripted", display_name="Fixture", work_dir=tmp_path,
+                                   oar_client=RejectedClient())
+    with pytest.raises(CodexChatAgentError, match="rejected prompt"):
+        adapter.start_turn("Hello", lambda *_: None)
+    assert adapter.healthcheck() is can_reuse
+
+
+@pytest.mark.parametrize(("status", "exited", "expected"), [
+    ({"kind": "idle"}, None, True),
+    ({"kind": "running"}, None, True),
+    ({"kind": "idle", "released": True}, None, False),
+    ({"kind": "idle"}, {"code": 1}, False),
+    ({"kind": "unrecognized"}, None, False),
+    (None, None, False),
+])
+def test_oar_chat_healthcheck_requires_live_native_status(tmp_path: Path, status, exited, expected) -> None:
+    class InventoryClient:
+        def call(self, method, *, timeout):
+            assert method == "oar.list_sessions" and timeout == 5.0
+            return {"sessions": [{"session_key": "inventory-fixture", "status": status, "exited": exited}]}
+
+    adapter = OarChatAdapter(
+        runtime_id="scripted", display_name="Fixture", work_dir=tmp_path,
+        session_id="fixture-native", oar_client=InventoryClient(),
+    )
+    adapter._oar_session_key = "inventory-fixture"
+    assert adapter.healthcheck() is expected
 
 
 def test_oar_daemon_windows_job_object_containment_lifecycle() -> None:

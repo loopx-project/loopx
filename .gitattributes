@@ -5,3 +5,7 @@ benchmark/frontiercs2-single-host-v1/** text eol=lf
 # Published study archives bind sha256 of their own LF bytes in index.json, so
 # a CRLF checkout must not rewrite them either.
 benchmark/edgebench/studies/**/data/** text eol=lf
+
+# Snapshot and desktop OAR bundles bind the exact Git bytes of both npm inputs.
+/package.json text eol=lf
+/package-lock.json text eol=lf

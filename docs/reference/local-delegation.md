@@ -1191,17 +1191,44 @@ paths, credential/endpoint configuration, or provider payloads.
 或原 runner 配置，再重新核验。模块可用不证明凭据、profile、任务验收或远端容量；
 此检查不暴露解释器路径、凭据/endpoint 配置或 provider 原始数据。
 
-Ordinary DSH Turns use OAR. Their preview leaves runtime availability unverified until
+Ordinary DSH Turns use OAR by default. Set `LOOPX_EXECUTION_ENGINE=legacy` to
+use the original SDK transport, including custom `--dsh-cordis` patches. OAR
+rejects those patches before launch with `dsh_cordis_requires_legacy_engine`.
+Session bindings retain their transport profile; start a fresh session when
+switching engines. The OAR preview leaves runtime availability unverified until
 OAR opens the session with the selected executable, applies and verifies the configured
 per-request output token limit across every Messages request, and fails closed with
 `oar_dsh_output_token_limit_unsupported` before model input if the runtime does not apply
 that limit. If the runtime is unavailable, restore it or correct the executable path
 before starting a fresh Turn.
 
-普通 DSH Turn 通过 OAR 运行。预览时运行时可用性为未知，打开会话时由 OAR 核对所选的可执行文件，
+普通 DSH Turn 默认通过 OAR 运行。设置 `LOOPX_EXECUTION_ENGINE=legacy` 可使用原 SDK
+传输及自定义 `--dsh-cordis` 补丁；OAR 对此类补丁在启动前以
+`dsh_cordis_requires_legacy_engine` 拒绝。会话绑定保留传输配置，切换引擎时应新建会话。
+OAR 预览时运行时可用性为未知，打开会话时由 OAR 核对所选的可执行文件，
 在实际启动时注入并核对每次 Messages 请求的输出上限，若运行时未生效则在发送模型请求前以
 `oar_dsh_output_token_limit_unsupported` 拒绝。如果运行时不可用，请恢复运行时或修正路径，
 然后发起新的 Turn。
+
+Restricted OAR Codex and Claude sessions reject raw launch arguments that
+replace the selected permission or tool boundary. Codex resume/fork also
+requires native sandbox readback within that boundary; a wider or unconfirmed
+persisted policy requires a new session.
+
+受限 OAR Codex 和 Claude 会话拒绝通过原始启动参数覆盖权限或工具范围。Codex
+恢复或分叉会话时，还会核对原生沙箱读回；持久权限超出请求范围或无法确认时，须新建会话。
+
+An OAR host that issues a canonical write grant must bind the Goal's SQLite
+authority directory and the actor's registration from the Goal registry to that
+turn. `loopx_turn_grant_status.allow_write` reports whether the grant meets
+these requirements. LoopX managed-operation sessions use the approval-bound
+`loopx_operation` callback and report canonical write access as disabled,
+including in a writable workspace.
+
+OAR 宿主签发控制面写入授权时，须为当前 Turn 绑定 Goal 的 SQLite 权威目录，
+并从 Goal 注册表确认执行者已登记。`loopx_turn_grant_status.allow_write`
+反映授权是否满足这些条件。LoopX 托管操作通过受审批约束的 `loopx_operation`
+回调执行，在可写工作区中也保持控制面直接写入关闭。
 
 For DSH operations using OAR, inspection reports `owned_oar_mcp` and a null
 runtime probe. Output limits outside 1–32,768 tokens fail with

@@ -129,6 +129,10 @@
     "vite": "^8.3.4"
   },
   "overrides": {
+    "@botiverse/bottega": {
+      "undici": "^7.30.2"
+    },
+    "cross-spawn": "^7.1.2",
     "nanoid": "3.3.18",
     "postcss": "8.5.26"
   }

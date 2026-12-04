@@ -396,8 +396,9 @@ def test_oar_refuses_missing_or_replaced_native_session_before_prompt(tmp_path, 
             return {"session_key": "fixture-key", "native_session_id": self.native_id}
 
         def prompt(self, params, *, timeout):
+            assert params["grant"]["allowWrite"] is False
             self.prompts.append(params["sessionKey"])
-            return {"text": "{}"}
+            return {"kind": "ended", "outcome": {"kind": "completed"}, "text": "{}"}
 
         def close_session(self, key):
             self.closed.append(key)
@@ -408,7 +409,7 @@ def test_oar_refuses_missing_or_replaced_native_session_before_prompt(tmp_path, 
     options = dict(host="dsh", runtime_id="scripted", runtime_root=store.root.parent.parent,
                    registry_path=service.registry_path, project=tmp_path / "project",
                    dsh_home=tmp_path / "dsh", max_tokens=64, provider="deepseek-official",
-                   model="fixture-model", reasoning_effort="high", oar_client=client)
+                   model="fixture-model", reasoning_effort="high", oar_client=client, sandbox="workspace-write")
     run_oar_operation_host(request, **options)
     request["session"]["action"] = "resume"
     client.native_id = returned_id

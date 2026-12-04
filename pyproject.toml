@@ -75,6 +75,7 @@ loopx-openviking-semantic-preference = "loopx.extensions.openviking_semantic_pre
 
 [tool.setuptools.packages.find]
 include = ["loopx*"]
+exclude = ["loopx.control_plane.oar.node_modules*"]
 
 [tool.setuptools.exclude-package-data]
 "loopx.semantics" = ["project_registry_io_manifest_v1.json"]
@@ -90,6 +91,7 @@ include = ["loopx*"]
 "loopx.control_plane.coordination" = ["*.ts", "*.json"]
 "loopx.control_plane.goals" = ["*.ts"]
 "loopx.control_plane.goals.goal_frontier" = ["*.ts"]
+"loopx.control_plane.oar" = ["*.ts", "npm-runtime-manifest.json"]
 "loopx.control_plane.quota" = ["*.ts"]
 "loopx.control_plane.runtime" = ["*.ts"]
 "loopx.control_plane.scheduler" = ["*.ts"]

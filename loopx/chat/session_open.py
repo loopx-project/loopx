@@ -298,7 +298,9 @@ def goal_creation_display_message(store: ChatSessionStore, *, session_id: str, c
 
 
 def _supports_live_model_id(adapter: object) -> bool:
-    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter)) or (
+    from .oar_chat_adapter import OarChatAdapter
+
+    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, OarChatAdapter)) or (
         getattr(adapter, "adapter_kind", None) == "antigravity_ls"
     )
 
@@ -479,6 +481,11 @@ class ChatSessionLifecycleMixin:
             return self._start_acp_adapter(
                 command=kiro_cli_chat_command(self.kiro_cli_bin), work_dir=work_dir,
                 resume_thread_id=resume_thread_id, execution_mode=execution_mode, agent_config=agent_config)
+        endpoint = self.endpoint_registry.get(agent_id)
+        if endpoint is not None:
+            return self._start_acp_adapter(
+                command=endpoint.command, work_dir=work_dir, agent_work_dir=endpoint.mapped_work_dir(work_dir),
+                resume_thread_id=resume_thread_id, execution_mode=execution_mode, agent_config=agent_config)
         from .endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
         oar_spec = OAR_CHAT_RUNTIME_BY_AGENT_ID.get(agent_id)
         if oar_spec is not None:
@@ -494,11 +501,6 @@ class ChatSessionLifecycleMixin:
                 model=agent_config.get("model") if agent_config else None,
                 reasoning_effort=agent_config.get("reasoning_effort") if agent_config else None,
             )
-        endpoint = self.endpoint_registry.get(agent_id)
-        if endpoint is not None:
-            return self._start_acp_adapter(
-                command=endpoint.command, work_dir=work_dir, agent_work_dir=endpoint.mapped_work_dir(work_dir),
-                resume_thread_id=resume_thread_id, execution_mode=execution_mode, agent_config=agent_config)
         raise ValueError(f"unknown Agent endpoint: {agent_id}")
 
     def open_session(

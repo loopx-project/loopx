@@ -260,6 +260,12 @@ async function handleMethod(
   }
 }
 
+function encodeOarCollection(_key: string, value: unknown): unknown {
+  if (value instanceof Map) return Object.fromEntries(value);
+  if (value instanceof Set) return [...value];
+  return value;
+}
+
 async function processLine(
   rawLine: string,
   socket: Socket,
@@ -294,7 +300,7 @@ async function processLine(
         : undefined;
     const result = await handleMethod(method, params, streamSink);
     return {
-      frame: `${JSON.stringify({ ok: true, request_id: requestId, result })}\n`,
+      frame: `${JSON.stringify({ ok: true, request_id: requestId, result }, encodeOarCollection)}\n`,
       keepAlive: keepAlive && !shutdownRequested,
     };
   } catch (error) {
@@ -419,11 +425,15 @@ server.on("close", () => {
   clearTimeout(idleTimer);
   idleTimer = undefined;
   void (async () => {
+    // Abort active prompts before waiting for their RPC handlers to drain.
+    // Destroying a transport alone does not cancel native model/tool execution.
+    await hub.disposeAll();
     if (pendingRequests > 0) {
       await new Promise<void>((resolve) => {
         resolveDrain = resolve;
       });
     }
+    // An already-dispatched open may have completed during the drain.
     await hub.disposeAll();
     sessionStore?.close();
     await retireRuntime({ infoPath, token, pid: process.pid, fingerprint });

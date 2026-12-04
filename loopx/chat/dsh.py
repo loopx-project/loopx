@@ -23,9 +23,11 @@ from ..hosts.dsh.turn_host_adapter import (
     build_oar_dsh_session_params,
     normalize_runner_outcome,
     resolve_dsh_home,
+    run_dsh_turn,
+    terminal_error_reason,
     terminal_output_budget_state,
 )
-from ..hosts.oar_client import OarHostError, OarSessionClient, default_oar_client
+from ..hosts.oar_client import OarHostError, OarSessionClient, default_oar_client, oar_execution_engine_selected
 
 EventSink = Callable[[str, dict[str, Any]], None]
 
@@ -74,12 +76,17 @@ class DshChatAdapter:
     def upstream_thread_id(self) -> str:
         return self.session_id
 
+    def _uses_oar(self) -> bool:
+        return self.runner is None and (
+            self.oar_client is not None or oar_execution_engine_selected()
+        )
+
     def capabilities(self) -> dict[str, Any]:
         return {
             "adapter_kind": "deepseek_harness_segment",
-            "streaming": self.runner is None,
+            "streaming": self._uses_oar(),
             "resume": True,
-            "interrupt": self.runner is None,
+            "interrupt": self._uses_oar(),
             "tool_calls": False,
             "trust_scope": "read_only",
         }
@@ -204,7 +211,7 @@ class DshChatAdapter:
 
         raw_outcome = res.get("outcome")
         outcome: dict[str, Any] = raw_outcome if isinstance(raw_outcome, dict) else {}
-        if slot.interrupted or res.get("kind") == "interrupted" or outcome.get("kind") == "interrupted":
+        if slot.interrupted or res.get("kind") == "interrupted" or outcome.get("kind") in {"aborted", "interrupted"}:
             with self._slot_lock:
                 slot.interrupted = True
             return {
@@ -217,7 +224,7 @@ class DshChatAdapter:
         if tail and not slot.interrupted:
             streamed_visible = True
             event_sink("answer.delta", {"text": tail})
-        if outcome.get("kind") == "failed":
+        if res.get("kind") in {"rejected", "handled"} or outcome.get("kind") != "completed":
             if outcome.get("failure") == "limit_reached":
                 return {
                     "final_response": str(res.get("text") or ""),
@@ -238,9 +245,7 @@ class DshChatAdapter:
         }
 
     def _run_custom_runner(self, prompt: str, budget: Mapping[str, Any], slot: _SegmentSlot) -> dict[str, Any]:
-        runner = self.runner
-        if runner is None:
-            raise RuntimeError("custom runner is not configured")
+        runner = self.runner or run_dsh_turn
         segment_env = {**dict(self.credential or {}), **STEWARD_SEGMENT_ENV}
         outcome: dict[str, Any] = {}
         failure: list[BaseException] = []
@@ -310,9 +315,14 @@ class DshChatAdapter:
             prompt = self._prompt(message)
             outcome = (
                 self._run_oar_turn(prompt, budget, event_sink, slot)
-                if self.runner is None
+                if self._uses_oar()
                 else self._run_custom_runner(prompt, budget, slot)
             )
+            if terminal_error_reason(outcome) is not None:
+                raise CodexChatAgentError(
+                    "The managed host failed to run this segment.",
+                    gate=None, error_code=MANAGED_HOST_CHAT_FAILED,
+                )
             budget_state = terminal_output_budget_state(outcome)
             if budget_state is not None:
                 raise CodexChatAgentError(
