@@ -3,7 +3,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 PACKAGE_JSON="$SCRIPT_DIR/package.json"
-OUTPUT_DIR="$SCRIPT_DIR/output"
 PACKAGE_NAME="dsh-loopx-plugin"
 PROFILE_NAME="web"
 
@@ -100,8 +99,15 @@ if (!semver.satisfies(version, range)) {
 }
 NODE
 
-mkdir -p "$OUTPUT_DIR"
-pack_dir="$(mktemp -d "$OUTPUT_DIR/.pack.XXXXXXXX")"
+# pnpm 10 includes the profile-relative tarball path in an index filename.
+# Keeping the archive beside the profile also lets it outlive the checkout.
+profile_root="$("$dsh_bin" plugin --profile "$PROFILE_NAME" exec node -e '
+  console.log("loopx-profile-root=" + process.cwd().replaceAll("\\", "/"))
+' | sed -n 's/^loopx-profile-root=//p' | tr -d '\r')"
+[[ -n "$profile_root" && -d "$profile_root" ]] || { echo "install: unable to locate DSH profile" >&2; exit 1; }
+output_dir="$profile_root/.loopx-archives"
+mkdir -p "$output_dir"
+pack_dir="$(mktemp -d "$output_dir/.pack.XXXXXXXX")"
 trap 'rm -rf "$pack_dir"' EXIT
 archive_name="$PACKAGE_NAME-$PACKAGE_VERSION.tgz"
 pnpm --dir "$SCRIPT_DIR" pack --out "$pack_dir/$archive_name"
@@ -110,8 +116,8 @@ pnpm --dir "$SCRIPT_DIR" pack --out "$pack_dir/$archive_name"
 # DSH resolves local packages by path. Keep identical rebuilds reusable and
 # give changed bytes a new path even when the public package version is fixed.
 digest="$(node -e 'const fs = require("node:fs"); const crypto = require("node:crypto"); process.stdout.write(crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$pack_dir/$archive_name")"
-mkdir -p "$OUTPUT_DIR/$digest"
-tarball="$OUTPUT_DIR/$digest/$archive_name"
+mkdir -p "$output_dir/$digest"
+tarball="$output_dir/$digest/$archive_name"
 mv -f "$pack_dir/$archive_name" "$tarball"
 tar -xzf "$tarball" -C "$pack_dir"
 

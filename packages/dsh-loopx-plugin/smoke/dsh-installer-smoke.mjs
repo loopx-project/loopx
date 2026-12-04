@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -41,13 +41,16 @@ function runDsh(argv) {
 }
 
 try {
-  let previousVersion
+  const installedDriver = join(dirname(installedManifest), 'lib', 'driver.js')
+  let previousDriver
   if (previousTarball) {
-    expectSuccess(runDsh(['plugin', '--profile', 'web', 'add', previousTarball,
+    const baseline = join(temp, 'previous-build.tgz')
+    await copyFile(previousTarball, baseline)
+    expectSuccess(runDsh(['plugin', '--profile', 'web', 'add', baseline,
       '--prefer-offline', '--ignore-scripts']))
     const previous = JSON.parse(await readFile(installedManifest, 'utf8'))
     assert.equal(previous.name, manifest.name)
-    previousVersion = previous.version
+    if (previous.version === manifest.version) previousDriver = await readFile(installedDriver)
   }
 
   // Invoke the shipped entry from outside the checkout, rather than mirroring
@@ -69,9 +72,7 @@ try {
     `${manifest.name}/driver`, `${manifest.name}/observer`])
   const reportedArchive = installed.stdout.match(/^install: artifact retained at (.+)$/mu)?.[1].trim()
   assert(reportedArchive, 'installer must return the retained artifact path')
-  // Git Bash reports POSIX paths on Windows. Locate the retained artifact
-  // from the package root shared by the installer and this native Node process.
-  const archive = join(packageRoot, 'output', basename(dirname(reportedArchive)), basename(reportedArchive))
+  const archive = join(home, 'profiles', 'web', '.loopx-archives', basename(dirname(reportedArchive)), basename(reportedArchive))
   const digest = createHash('sha256').update(await readFile(archive)).digest('hex')
   assert.equal(basename(dirname(archive)), digest)
   const extracted = join(temp, 'expected')
@@ -79,16 +80,18 @@ try {
   expectSuccess(run('tar', ['-xzf', archive, '-C', extracted]))
   const expected = join(extracted, 'package')
   expectSuccess(runDsh(['plugin', '--profile', 'web', 'exec', 'node', verifier, manifest.version, expected]))
-  if (previousVersion === manifest.version) {
-    const previousDigest = createHash('sha256').update(await readFile(previousTarball)).digest('hex')
-    assert.notEqual(previousDigest, digest, 'same-version upgrade requires distinct archives')
+  const expectedDriver = await readFile(join(expected, 'lib', 'driver.js'))
+  if (previousDriver) {
+    assert(!previousDriver.equals(expectedDriver), 'same-version upgrade requires changed Driver bytes')
+    assert.deepEqual(await readFile(installedDriver), expectedDriver)
   }
   const staleVersion = '0.0.0-installer-smoke'
   const stale = runDsh(['plugin', '--profile', 'web', 'exec', 'node', verifier, staleVersion, expected])
   assert.ifError(stale.error)
   assert.notEqual(stale.status, 0, 'installed-version verifier accepted a stale version')
   assert(`${stale.stdout}\n${stale.stderr}`.includes(`installed plugin version does not match ${staleVersion}`))
-  await writeFile(join(expected, 'lib', 'driver.js'), '// different build, same version')
+  const alternateDriver = Buffer.concat([expectedDriver, Buffer.from('\n// earlier same-version build\n')])
+  await writeFile(join(expected, 'lib', 'driver.js'), alternateDriver)
   const different = runDsh(['plugin', '--profile', 'web', 'exec', 'node', verifier, manifest.version, expected])
   assert.ifError(different.error)
   assert.notEqual(different.status, 0)
@@ -99,6 +102,16 @@ try {
   assert.equal(profileAfter.stdout, profileBefore.stdout, 'version verification changed the profile')
   const profileHash = createHash('sha256').update(profileAfter.stdout).digest('hex')
   process.stdout.write(`installed profile unchanged after version checks (sha256 ${profileHash})\n`)
+
+  if (!previousTarball) {
+    // Exercise the same-version upgrade on fresh-install CI runs as well.
+    const earlier = join(temp, 'earlier-build.tgz')
+    expectSuccess(run('tar', ['-czf', earlier, '-C', extracted, 'package']))
+    expectSuccess(runDsh(['plugin', '--profile', 'web', 'add', earlier, '--ignore-scripts']))
+    assert.deepEqual(await readFile(installedDriver), alternateDriver)
+    expectSuccess(run('bash', [join(packageRoot, 'install.sh')]))
+    assert.deepEqual(await readFile(installedDriver), expectedDriver)
+  }
 
   // An incompatible version must fail before any DSH profile operation. The
   // shim represents only host version reporting, never a successful runtime.
@@ -119,7 +132,7 @@ try {
   const removed = runDsh(['--profile', 'web', '--dump-config'])
   expectSuccess(removed)
   assert(!removed.stdout.includes('name: dsh-loopx-plugin'))
-  process.stdout.write(`dsh-loopx installer smoke passed (${previousTarball ? 'upgrade' : 'fresh install'}, stale-version rejection, incompatible-host rejection, removal)\n`)
+  process.stdout.write(`dsh-loopx installer smoke passed (${previousTarball ? 'upgrade' : 'fresh install and same-version Driver replacement'}, stale-version rejection, incompatible-host rejection, removal)\n`)
 } finally {
   await rm(temp, { recursive: true, force: true })
 }
