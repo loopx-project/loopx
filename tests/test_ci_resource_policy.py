@@ -426,7 +426,11 @@ def package_preparation_outputs(steps: list[dict]) -> list[str]:
                     command = command[2:]
                 elif command[:1] == ["--extra=test"]:
                     command = command[1:]
-            if len(command) < 2 or command[0] != "python" or (ROOT / command[1]).resolve() != prepare_script:
+            if (
+                len(command) < 2
+                or command[0] not in {"python", "python3"}
+                or (ROOT / command[1]).resolve() != prepare_script
+            ):
                 continue
             args = parser.parse_args(command[2:])
             assert args.distribution not in distributions, f"duplicate preparation: {args.distribution}"
@@ -462,6 +466,23 @@ def test_package_smoke_rejects_equivalent_duplicate_preparations(invocation: str
     duplicate = f'{invocation} --distribution loopx-workspace --output "$RUNNER_TEMP/workspace-source"'
     with pytest.raises(AssertionError, match="duplicate preparation: loopx-workspace"):
         package_preparation_outputs([*package_smoke_companion_steps(), {"run": duplicate}])
+
+
+def test_package_smoke_counts_python3_workspace_preparation() -> None:
+    steps = package_smoke_companion_steps()
+    command = "python packages/loopx-core/prepare.py --distribution loopx-workspace"
+    [workspace_step] = [step for step in steps if command in step.get("run", "")]
+    python3_step = {
+        **workspace_step,
+        "run": workspace_step["run"].replace(
+            command, "python3 packages/loopx-core/prepare.py --distribution loopx-workspace", 1
+        ),
+    }
+    replaced_steps = [python3_step if step is workspace_step else step for step in steps]
+
+    assert package_preparation_outputs(replaced_steps) == package_preparation_outputs(steps)
+    with pytest.raises(AssertionError, match="duplicate preparation: loopx-workspace"):
+        package_preparation_outputs([*steps, python3_step])
 
 
 def test_package_smoke_prepares_each_distribution_output_once_before_workspace() -> None:
