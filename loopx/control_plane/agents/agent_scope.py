@@ -12,6 +12,7 @@ from .agent_scope_frontier import (
     build_agent_scope_frontier_payload,
 )
 from ..todos.contract import (
+    TODO_RESUME_KIND_PR_MERGED,
     TODO_TASK_CLASS_ADVANCEMENT,
     TODO_TASK_CLASS_MONITOR,
     normalize_todo_blocks_agent,
@@ -907,16 +908,24 @@ def _blocked_todo_wait_frontier(context: _AgentScopeNoCandidateContext) -> dict[
     blocked_items = project_todo_resume_planning(context.summary, agent_id=context.agent_id).get("blocked_wait_items")
     if not blocked_items:
         return None
+    candidate = blocked_items[0]
+    condition = _as_dict(candidate.get("resume_condition"))
+    recommendation = (
+        "Wait for the blocker to be resolved or its resume condition to become ready; "
+        "recheck when the Todo state or available work changes."
+    )
+    if condition.get("kind") == TODO_RESUME_KIND_PR_MERGED and condition.get("target"):
+        recommendation = (
+            f"{candidate['todo_id']} awaits merge evidence for {condition['target']}. "
+            "Resume that Todo on matching evidence. Continue any independent work as it becomes available."
+        )
     return build_agent_scope_frontier_payload(
         agent_id=context.agent_id,
         action=AgentScopeFrontierAction.AGENT_SCOPE_WAIT,
         quiet_noop_allowed=True,
         spend_policy="no quota spend while scoped work is blocked",
         reason=f"current agent {context.agent_id} has blocked work and no runnable candidate",
-        recommended_action=(
-            "Wait for the blocker to be resolved or its resume condition to become ready; "
-            "recheck when the Todo state or available work changes."
-        ),
+        recommended_action=recommendation,
         candidate_counts=context.counts(blocked_todo_wait_count=len(blocked_items)),
         extra_fields={"blocked_todo_wait_candidates": blocked_items[:3]},
     )

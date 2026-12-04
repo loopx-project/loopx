@@ -410,15 +410,27 @@ commitment. With a retained outcome, `{"outcome_id":"...","scope":{"kind":"goal"
 uses the original requirement descriptions and needs no placeholder Todo.
 The outcome ID binds the receipt to that outcome. A standalone Goal check
 reports on the Goal as a whole. An unmet configured check cannot be satisfied
-by an Agent's self-review or local Todo completion. The outcome remains available to ordinary replanning when its
-linked work ends; permission, Stop, real blockers and the host's finite budget
-still govern execution. A scope declaration itself never runs a checker.
+by an Agent's self-review or local Todo completion. Unmet requirements return to
+replanning when the linked advancement work ends. A Todo that changes to another
+class retains its identity and status in the outcome. Only current advancement
+Todos can cover the remaining work. If every remaining advancement Todo is blocked or
+deferred, review which requirements can proceed independently. This also applies
+when open linked work awaits another Todo or a monitor change and its independent
+successor work has ended. The stored open status is preserved. A review bound
+to the current outcome and work evidence can retain a necessary wait. Changed
+evidence requires a fresh review. The host Todo read also checks pending PR
+conditions against recorded merge evidence. It selects independent available work
+first and resumes the gated Todo when its matching PR is observed. Permission, Stop and budget still govern execution. A scope declaration itself never runs a checker.
 
 `goal` 只验收整个 Goal，不给局部 Todo 加执行或完成门禁，`bindings` 必须为空。
 它适用于跨任务的独立验收承诺，可直接引用既有成果要求，无需占位 Todo。
 `outcome_id` 将检查回执绑定到对应成果。独立的 Goal 检查报告整个 Goal 的验证结果。
-局部任务完成或 Agent 自评不能替代已配置检查；未满足的成果在工作结束后仍进入
-原有重规划流程。权限、Stop、真实阻塞及宿主有限预算继续生效。
+关联推进任务结束或全部转为监控等其他类别时，未满足的要求进入重规划。关联记录
+保留任务的当前状态和变更后的类别。若剩余关联推进任务均被阻塞或延期，需核对
+哪些要求仍可独立推进。开放任务等待另一项任务完成或监控变化、其独立后续工作已结束时，
+也需复核。原任务仍保持开放。复核当前成果与任务证据后可以保留必要等待，依据变化后需重新判断。
+宿主读取任务时会核对 PR 合并凭证。独立任务可先执行，对应 PR 的合并凭证到达后再恢复受限任务。
+已配置的检查仍需独立验收，权限、Stop 和预算继续生效。
 
 Legacy persisted documents without `scope` retain their Goal-wide behavior and
 original digest. Reading or upgrading does not narrow them. A fresh configuration
