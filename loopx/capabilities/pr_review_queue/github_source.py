@@ -57,6 +57,7 @@ query($owner: String!, $name: String!, $number: Int!) {
     pullRequest(number: $number) {
       number
       state
+      isDraft
       headRefOid
       baseRefOid
       baseRefName
@@ -577,7 +578,7 @@ def _read_github_merge_comparison(
     version_fields = ("state", "headRefOid", "baseRefOid", "baseRefName")
     if any(not isinstance(current.get(field), str) for field in version_fields):
         return None
-    if any(current[field] != row.get(field) for field in version_fields):
+    if any(current[field] != row.get(field) for field in version_fields) or current.get("isDraft") is not False:
         raise RuntimeError(f"target PR #{number} changed during merge comparison read")
 
     target_ref, candidate = current.get("baseRef"), current.get("potentialMergeCommit")

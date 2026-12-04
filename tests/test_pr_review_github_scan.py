@@ -400,7 +400,8 @@ def test_pr_list_marks_source_incomplete_when_rest_files_are_still_truncated(
 
 @pytest.mark.parametrize(
     "comparison_state",
-    ["current", "stale_candidate", "wrong_head_parent", "unavailable", "changed_snapshot"],
+    ["current", "stale_candidate", "wrong_head_parent", "unavailable", "changed_snapshot",
+     "draft_with_candidate", "draft_without_candidate", "missing_draft_state"],
 )
 def test_exact_target_reads_merge_comparison_without_scanning_queue(
     comparison_state: str,
@@ -411,7 +412,7 @@ def test_exact_target_reads_merge_comparison_without_scanning_queue(
     proposal_base, target_tip = "c" * 40, "d" * 40
     rows = {
         row["number"]: row | {
-            "baseRefName": "main", "url": f"https://github.com/{repository}/pull/{row['number']}",
+            "baseRefName": "main", "isDraft": False, "url": f"https://github.com/{repository}/pull/{row['number']}",
         }
         for row in _rows()
     }
@@ -420,6 +421,7 @@ def test_exact_target_reads_merge_comparison_without_scanning_queue(
         calls.append(args)
         assert "statusCheckRollup" not in ",".join(args)
         if args[:2] == ["api", "graphql"]:
+            assert "isDraft" in next(arg for arg in args if arg.startswith("query="))
             number = int(next(arg for arg in args if arg.startswith("number=")).split("=")[1])
             snapshot = rows[number]
             candidate_base = proposal_base if comparison_state == "stale_candidate" else target_tip
@@ -432,10 +434,14 @@ def test_exact_target_reads_merge_comparison_without_scanning_queue(
             }
             current = snapshot | {
                 "baseRef": {"name": "main", "target": {"oid": target_tip}},
-                "potentialMergeCommit": None if comparison_state == "unavailable" else candidate,
+                "potentialMergeCommit": None if comparison_state in {"unavailable", "draft_without_candidate"} else candidate,
             }
             if comparison_state == "changed_snapshot":
                 current["baseRefOid"] = target_tip
+            if comparison_state in {"draft_with_candidate", "draft_without_candidate"}:
+                current["isDraft"] = True
+            if comparison_state == "missing_draft_state":
+                current.pop("isDraft")
             return {"data": {"repository": {"pullRequest": current}}}
         assert args[:2] == ["pr", "view"]
         requested_fields = set(args[args.index("--json") + 1].split(","))
@@ -448,7 +454,7 @@ def test_exact_target_reads_merge_comparison_without_scanning_queue(
             repository=repository, exact_heads=targets, run_gh_json=fake, wait_for_ci=False,
         )
 
-    if comparison_state == "changed_snapshot":
+    if comparison_state in {"changed_snapshot", "draft_with_candidate", "draft_without_candidate", "missing_draft_state"}:
         with pytest.raises(RuntimeError, match="changed during merge comparison read"):
             scan_targets()
         return
