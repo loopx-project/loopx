@@ -42,6 +42,37 @@ export function matchesQuestionYardstick(entry: JsonObject, cue: JsonObject): bo
     && !!profile && !!observed && matchesWorkYardstickProfile(observed, profile);
 }
 
+/** Bind the same Explore cue for the opening, Host projection and settled-proof lookup. */
+export function selectOrdinaryWorkYardstick(
+  sources: unknown, scope: {goalId: string; agentId: string; todoId: string}, question: JsonObject | null,
+) {
+  if (!Array.isArray(sources)) return;
+  const {goalId, agentId, todoId} = scope;
+  const meta = jsonObject(question?.meta_goal);
+  for (const [sourceIndex, value] of sources.entries()) {
+    const source = jsonObject(value), view = jsonObject(source?.content);
+    const graph = jsonObject(view?.graph);
+    if (source?.kind !== "explore_turn_context" || source.capability_id !== "explore" ||
+        view?.ok !== true || view.graph_enabled !== true || view.goal_id !== goalId ||
+        view.agent_id !== agentId || (view.todo_id !== undefined && view.todo_id !== todoId) ||
+        !graph || typeof jsonObject(graph.work_yardstick_capture)?.guidance !== "string") continue;
+    const measurements = graph.work_measurements;
+    const measurementIndex = Array.isArray(measurements)
+      ? measurements.findIndex(row => jsonObject(row)?.todo_id === todoId) : -1;
+    const cues = graph.work_yardsticks;
+    const cueIndex = Array.isArray(cues) ? cues.findIndex(row => {
+      const cue = jsonObject(row);
+      return cue && cue.todo_id === todoId && (!question || question.agent_id === agentId
+        && meta?.todo_id === todoId && matchesQuestionYardstick(question, cue));
+    }) : -1;
+    const cue = Array.isArray(cues) && cueIndex >= 0 ? jsonObject(cues[cueIndex]) : undefined;
+    const candidate = cue?.comparison_candidate_ref;
+    const comparisonCandidateRef = typeof candidate === "string" && ENVELOPED_SHA256_PATTERN.test(candidate)
+      && !jsonObject(cue?.next_probe_candidate) ? candidate : undefined;
+    return {sourceIndex, measurementIndex, cueIndex, comparisonCandidateRef};
+  }
+}
+
 export type MetaGoalVerification = {
   candidate_ref: string; planned_method_id: string; executed_method_id: string;
   change_reason?: string; result_ref: string; value: number | null; exit_code?: number;

@@ -229,12 +229,16 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     [entry] = view["todo_meta_goals"]
     assert view["capabilities"]["explore"]["work_yardstick_reversal"]["acceptance_ref"] == basis["acceptance_ref"]
     save("formal-link", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
-    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "2", "--execute")
+    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "3", "--execute")
     verified("qualifying-build", basis["acceptance_ref"], [89, 95, 90], expected_reversal=True, previous_result=("second-over-budget", 125))
+    compared_pass = detail()["latest_verification"]
+    assert compared_pass["verification_result"]["candidate_ref"] == candidate
     verified("earlier-pass", question, [89, 96], build="retested-build", previous_result=("qualifying-build", 95))
+    verified("after-other-pass", "acceptance:different-question", [70], expected_reversal=False,
+             previous_result=("earlier-pass", 96), passing=compared_pass, check_host=True)
     packet, view, page = review("compare-builds")
     [entry] = view["todo_meta_goals"]
-    by_result = {row["verification_result"]["result_ref"]: row for row in entry["evidence"]}
+    by_result = {row["verification_result"]["result_ref"]: row for row in entry["evidence"] if "verification_result" in row}
     earlier = by_result["result:earlier-pass"]
     passed = by_result["result:qualifying-build"]
     assert earlier["verification_result"]["value"] == 96

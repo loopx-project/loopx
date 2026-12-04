@@ -6,7 +6,8 @@ import {isDeepStrictEqual} from "node:util";
 import {visionAuthoringContract} from "../goals/vision_checkpoint.ts";
 import {exploreResultWritebackAffordance} from "../capabilities/explore_context_delivery.ts";
 import {completeGoalNarrative} from "../work_items/goal_context_source.ts";
-import {hasPassingVerificationForCandidate, matchesQuestionYardstick} from "../work_items/meta_goal_measurements.ts";
+import {hasPassingVerificationForCandidate, matchesQuestionYardstick,
+  selectOrdinaryWorkYardstick} from "../work_items/meta_goal_measurements.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
 import {GOAL_OUTCOMES_SCHEMA, isGoalOutcomeIdentifier, OUTCOME_CONTEXT_NAVIGATION_SCHEMA} from "../goals/outcome_requirements.ts";
@@ -1219,31 +1220,12 @@ export function scopedOrdinaryWorkYardstick(decision: JsonObject) {
       (identityAgent !== undefined && identityAgent !== agentId)) return;
   const agent = jsonObject(jsonObject(decision.interaction_contract)?.agent_channel);
   const work = jsonObject(agent?.work_context);
-  const sources = work?.sources;
-  if (!Array.isArray(sources)) return;
   const question = jsonObject(work?.stride_meta_goal);
-  const meta = jsonObject(question?.meta_goal);
-  for (const [sourceIndex, value] of sources.entries()) {
-    const source = jsonObject(value), view = jsonObject(source?.content);
-    const graph = jsonObject(view?.graph);
-    if (source?.kind !== "explore_turn_context" || source.capability_id !== "explore" ||
-        view?.ok !== true || view.graph_enabled !== true || view.goal_id !== decision.goal_id ||
-        view.agent_id !== agentId || (view.todo_id !== undefined && view.todo_id !== todoId) ||
-        !graph || typeof jsonObject(graph.work_yardstick_capture)?.guidance !== "string") continue;
-    const measurements = graph.work_measurements;
-    const measurementIndex = Array.isArray(measurements)
-      ? measurements.findIndex(row => jsonObject(row)?.todo_id === todoId) : -1;
-    const cues = graph.work_yardsticks;
-    const cueIndex = Array.isArray(cues) ? cues.findIndex(row => {
-      const cue = jsonObject(row);
-      return cue && cue.todo_id === todoId && (!question || question.agent_id === agentId
-        && meta?.todo_id === todoId && matchesQuestionYardstick(question, cue));
-    }) : -1;
-    const cue = Array.isArray(cues) && cueIndex >= 0 ? jsonObject(cues[cueIndex]) : undefined;
-    const redundantCue = question && !jsonObject(cue?.next_probe_candidate) &&
-      hasPassingVerificationForCandidate(question, cue?.comparison_candidate_ref);
-    return {sourceIndex, measurementIndex, cueIndex: redundantCue ? -1 : cueIndex, hasQuestion: !!question};
-  }
+  const selected = selectOrdinaryWorkYardstick(work?.sources, {goalId: decision.goal_id, agentId, todoId}, question);
+  if (!selected) return;
+  const {comparisonCandidateRef, ...projection} = selected;
+  const redundantCue = question && hasPassingVerificationForCandidate(question, comparisonCandidateRef);
+  return {...projection, cueIndex: redundantCue ? -1 : projection.cueIndex, hasQuestion: !!question};
 }
 
 export function scopedReplanMetaGoalMeasurements(decision: JsonObject) {
