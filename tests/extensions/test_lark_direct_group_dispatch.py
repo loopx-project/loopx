@@ -228,17 +228,17 @@ def test_dual_mention_steward_and_worker_dedups_steward_silently(
         **_event("om_dual_mention", "@Steward @Worker Bot implement this task"),
         "chat_type": "group",
         "chat_mode": "group",
-        "root_id": "om_worker_topic_root",
         "mentions": [
             {"id": {"open_id": "ou_steward_bot"}, "name": "LoopX Mew"},
             {"id": {"open_id": "ou_worker_bot"}, "name": "Worker Bot"},
         ],
     }
 
-    # 1. Dual-@ (@steward + @worker): Steward silently captures context without execution/reply.
+    # 1. Dual-@ (@steward + @worker): Steward silently captures context without execution/reply
+    #    when Worker holds an active executable Goal binding matching this event.
     steward_result = runtime.process_lark_goal_topic_event(
         target_payload=fixture["target_payload"],
-        binding_payloads=fixture["steward_bindings"],
+        binding_payloads=fixture["combined_bindings"],
         event=dual_event,
         runtime_root=fixture["runtime_root"],
         answer=forbidden,
@@ -254,7 +254,7 @@ def test_dual_mention_steward_and_worker_dedups_steward_silently(
     # Replay of the exact dual-@ event remains context-only and idempotent.
     replay_result = runtime.process_lark_goal_topic_event(
         target_payload=fixture["target_payload"],
-        binding_payloads=fixture["steward_bindings"],
+        binding_payloads=fixture["combined_bindings"],
         event=dual_event,
         runtime_root=fixture["runtime_root"],
         answer=forbidden,
@@ -285,7 +285,7 @@ def test_dual_mention_steward_and_worker_dedups_steward_silently(
     worker_result = runtime.process_lark_goal_topic_event(
         target_payload=fixture["target_payload"],
         binding_payloads=fixture["worker_bindings"],
-        event=dual_event,
+        event={**dual_event, "root_id": "om_worker_topic_root"},
         runtime_root=fixture["runtime_root"],
         answer=lambda _route, text: worker_answers.append(text) or "Worker completed.",
         reply_runner=worker_reply_runner,
@@ -375,3 +375,278 @@ def test_dual_mention_with_native_private_profile_group_worker_dedups_steward(tm
     assert result["reason"] == "worker_co_addressed"
     assert result["turn_authorized"] is False
     assert result["model_invoked"] is False
+
+
+def _steward_poll_runner():
+    state = {}
+    base = _reply_runner(state)
+
+    def runner(args):
+        res = base(args)
+        if "auth" in args and "status" in args:
+            res = {**res, "stdout": res["stdout"].replace("linkmacbot", "LoopX Mew")}
+        return res
+
+    return state, runner
+
+
+def _worker_poll_runner():
+    state = {}
+    base = _reply_runner(state)
+
+    def runner(args):
+        res = base(args)
+        if "auth" in args and "status" in args:
+            payload = json.loads(res["stdout"])
+            payload["appId"] = "cli_worker_bot"
+            payload["identities"]["bot"]["appName"] = "Worker Bot"
+            res = {**res, "stdout": json.dumps(payload)}
+        elif "+chat-members-list" in args:
+            payload = json.loads(res["stdout"])
+            payload["data"]["items"].append(
+                {"app_id": "cli_worker_bot", "member_id": "ou_worker_bot"}
+            )
+            res = {**res, "stdout": json.dumps(payload)}
+        return res
+
+    return state, runner
+
+
+@pytest.mark.parametrize("case", ["target_only", "binding_disabled", "target_disabled"])
+def test_dual_mention_with_non_executable_worker_target_runs_steward(
+    tmp_path, monkeypatch, case
+):
+    fixture = _dual_mention_fixture(tmp_path, turn_trigger="addressed")
+    monkeypatch.setattr(
+        runtime, "ensure_lark_event_inbox_received_reaction", lambda **_: {"ok": True}
+    )
+    target_payload = json.loads(json.dumps(fixture["target_payload"]))
+    bindings = json.loads(json.dumps(fixture["combined_bindings"]))
+    if case == "target_only":
+        bindings = json.loads(json.dumps(fixture["steward_bindings"]))
+    elif case == "binding_disabled":
+        bindings["goal-beta"]["bindings"]["goal-beta"]["connections"]["conn_worker_beta"]["enabled"] = False
+    elif case == "target_disabled":
+        target_payload["targets"]["lark_worker"]["enabled"] = False
+
+    event = {
+        **_event(f"om_non_exec_{case}", "@Steward @Worker Bot handle this"),
+        "chat_type": "group",
+        "chat_mode": "group",
+        "root_id": "om_worker_topic_root",
+        "mentions": [
+            {"id": {"open_id": "ou_steward_bot"}, "name": "LoopX Mew"},
+            {"id": {"open_id": "ou_worker_bot"}, "name": "Worker Bot"},
+        ],
+    }
+
+    worker_poll = runtime.poll_lark_goal_topic_profile_once(
+        profile="worker-bot",
+        snapshot={"target_payload": target_payload, "binding_payloads": bindings},
+        runtime_root=fixture["runtime_root"],
+        answer=lambda *_a: "unreachable",
+        consume_runner=lambda _a: {"returncode": 0, "stdout": json.dumps(event), "stderr": ""},
+    )
+    assert worker_poll["status"] == "inactive"
+
+    steward_answers = []
+    _state, runner = _steward_poll_runner()
+    direct_res = runtime.process_lark_goal_topic_event(
+        target_payload=target_payload,
+        binding_payloads=bindings,
+        event=event,
+        runtime_root=fixture["runtime_root"],
+        answer=lambda route, text: steward_answers.append(text) or {
+            "response_text": "Steward replied on non-executable worker case.",
+            "effect_receipt": runtime._session_turn_effect(route),
+        },
+        reply_runner=runner,
+    )
+    assert direct_res["status"] == "replied_and_acknowledged"
+    assert steward_answers == [event["content"]]
+
+    poll_event = {**event, "message_id": f"om_poll_{case}", "event_id": f"evt_poll_{case}"}
+    poll_answers = []
+    _pstate, prunner = _steward_poll_runner()
+    steward_poll = runtime.poll_lark_goal_topic_profile_once(
+        profile="mew",
+        snapshot={"target_payload": target_payload, "binding_payloads": bindings},
+        runtime_root=fixture["runtime_root"],
+        answer=lambda route, text: poll_answers.append(text) or {
+            "response_text": "Steward polled and replied.",
+            "effect_receipt": runtime._session_turn_effect(route),
+        },
+        consume_runner=lambda _a: {"returncode": 0, "stdout": json.dumps(poll_event), "stderr": ""},
+        reply_runner=prunner,
+    )
+    assert steward_poll["replied_count"] == 1
+    assert steward_poll["event_statuses"] == ["replied_and_acknowledged"]
+    assert poll_answers == [poll_event["content"]]
+
+
+def test_dual_mention_in_different_topic_from_worker_executes_steward(
+    tmp_path, monkeypatch
+):
+    fixture = _dual_mention_fixture(tmp_path, turn_trigger="addressed")
+    monkeypatch.setattr(
+        runtime, "ensure_lark_event_inbox_received_reaction", lambda **_: {"ok": True}
+    )
+    snapshot = {
+        "target_payload": fixture["target_payload"],
+        "binding_payloads": fixture["combined_bindings"],
+    }
+    other_topic_event = {
+        **_event("om_other_topic_dual", "@Steward @Worker Bot check this topic"),
+        "chat_type": "group",
+        "chat_mode": "group",
+        "root_id": "om_unrelated_topic_root",
+        "mentions": [
+            {"id": {"open_id": "ou_steward_bot"}, "name": "LoopX Mew"},
+            {"id": {"open_id": "ou_worker_bot"}, "name": "Worker Bot"},
+        ],
+    }
+
+    worker_poll = runtime.poll_lark_goal_topic_profile_once(
+        profile="worker-bot",
+        snapshot=snapshot,
+        runtime_root=fixture["runtime_root"],
+        answer=lambda *_a: "unreachable",
+        consume_runner=lambda _a: {"returncode": 0, "stdout": json.dumps(other_topic_event), "stderr": ""},
+    )
+    assert worker_poll["replied_count"] == 0
+    assert worker_poll["event_statuses"] == ["ignored"]
+    assert worker_poll["event_reasons"] == ["topic_mismatch"]
+
+    answers = []
+    _state, runner = _steward_poll_runner()
+    steward_poll = runtime.poll_lark_goal_topic_profile_once(
+        profile="mew",
+        snapshot=snapshot,
+        runtime_root=fixture["runtime_root"],
+        answer=lambda route, text: answers.append(text) or {
+            "response_text": "Steward handled other topic.",
+            "effect_receipt": runtime._session_turn_effect(route),
+        },
+        consume_runner=lambda _a: {"returncode": 0, "stdout": json.dumps(other_topic_event), "stderr": ""},
+        reply_runner=runner,
+    )
+    assert steward_poll["replied_count"] == 1
+    assert steward_poll["event_statuses"] == ["replied_and_acknowledged"]
+    assert answers == [other_topic_event["content"]]
+
+
+@pytest.mark.parametrize("root_id", ["om_worker_topic_root", ""])
+def test_dual_mention_poll_once_dedups_steward_when_worker_matches(
+    tmp_path, monkeypatch, root_id
+):
+    fixture = _dual_mention_fixture(tmp_path, turn_trigger="addressed")
+    monkeypatch.setattr(
+        runtime, "ensure_lark_event_inbox_received_reaction", lambda **_: {"ok": True}
+    )
+    snapshot = {
+        "target_payload": fixture["target_payload"],
+        "binding_payloads": fixture["combined_bindings"],
+    }
+    event = {
+        **_event("om_poll_dual_" + (root_id or "top"), "@Steward @Worker Bot ship fix"),
+        "chat_type": "group",
+        "chat_mode": "group",
+        **({"root_id": root_id} if root_id else {}),
+        "mentions": [
+            {"id": {"open_id": "ou_steward_bot"}, "name": "LoopX Mew"},
+            {"id": {"open_id": "ou_worker_bot"}, "name": "Worker Bot"},
+        ],
+    }
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("Dual-@ Steward poll must stay context-only when Worker matches")
+
+    steward_poll = runtime.poll_lark_goal_topic_profile_once(
+        profile="mew",
+        snapshot=snapshot,
+        runtime_root=fixture["runtime_root"],
+        answer=forbidden,
+        reply_runner=forbidden,
+        provider_runner=forbidden,
+        consume_runner=lambda _a: {"returncode": 0, "stdout": json.dumps(event), "stderr": ""},
+    )
+    assert steward_poll["replied_count"] == 0
+    assert steward_poll["event_statuses"] == ["context_only_captured"]
+    assert steward_poll["event_reasons"] == ["worker_co_addressed"]
+
+    worker_answers = []
+    _wstate, wrunner = _worker_poll_runner()
+    worker_poll = runtime.poll_lark_goal_topic_profile_once(
+        profile="worker-bot",
+        snapshot=snapshot,
+        runtime_root=fixture["runtime_root"],
+        answer=lambda _route, text: worker_answers.append(text) or "Worker done.",
+        consume_runner=lambda _a: {"returncode": 0, "stdout": json.dumps(event), "stderr": ""},
+        reply_runner=wrunner,
+    )
+    assert worker_poll["replied_count"] == 1
+    assert worker_poll["event_statuses"] == ["replied_and_acknowledged"]
+    assert worker_answers == [event["content"]]
+
+
+def test_dual_mention_top_level_ambiguous_multi_topic_worker_executes_steward(
+    tmp_path, monkeypatch
+):
+    fixture = _dual_mention_fixture(tmp_path, turn_trigger="addressed")
+    monkeypatch.setattr(
+        runtime, "ensure_lark_event_inbox_received_reaction", lambda **_: {"ok": True}
+    )
+    bindings = json.loads(json.dumps(fixture["combined_bindings"]))
+    worker_conn = bindings["goal-beta"]["bindings"]["goal-beta"]["connections"]["conn_worker_beta"]
+    second_conn = json.loads(json.dumps(worker_conn))
+    second_conn["connection_id"] = "conn_worker_gamma"
+    second_conn["goal_id"] = "goal-gamma"
+    second_conn["channel"]["pinned_message_id"] = "om_worker_topic_root_2"
+    second_conn["topic"]["root_message_id"] = "om_worker_topic_root_2"
+    bindings["goal-gamma"] = {
+        "schema_version": bindings["goal-beta"]["schema_version"],
+        "bindings": {
+            "goal-gamma": {
+                "schema_version": "loopx_goal_channel_connection_set_v0",
+                "default_connection_id": "conn_worker_gamma",
+                "connections": {"conn_worker_gamma": second_conn},
+            }
+        },
+    }
+    snapshot = {"target_payload": fixture["target_payload"], "binding_payloads": bindings}
+    top_event = {
+        **_event("om_ambig_top_dual", "@Steward @Worker Bot clarify route"),
+        "chat_type": "group",
+        "chat_mode": "group",
+        "mentions": [
+            {"id": {"open_id": "ou_steward_bot"}, "name": "LoopX Mew"},
+            {"id": {"open_id": "ou_worker_bot"}, "name": "Worker Bot"},
+        ],
+    }
+
+    worker_poll = runtime.poll_lark_goal_topic_profile_once(
+        profile="worker-bot",
+        snapshot=snapshot,
+        runtime_root=fixture["runtime_root"],
+        answer=lambda *_a: "unreachable",
+        consume_runner=lambda _a: {"returncode": 0, "stdout": json.dumps(top_event), "stderr": ""},
+    )
+    assert worker_poll["replied_count"] == 0
+    assert worker_poll["event_statuses"] == ["topic_context_ambiguous"]
+
+    answers = []
+    _state, runner = _steward_poll_runner()
+    steward_poll = runtime.poll_lark_goal_topic_profile_once(
+        profile="mew",
+        snapshot=snapshot,
+        runtime_root=fixture["runtime_root"],
+        answer=lambda route, text: answers.append(text) or {
+            "response_text": "Steward handled ambiguous top-level dual-@.",
+            "effect_receipt": runtime._session_turn_effect(route),
+        },
+        consume_runner=lambda _a: {"returncode": 0, "stdout": json.dumps(top_event), "stderr": ""},
+        reply_runner=runner,
+    )
+    assert steward_poll["replied_count"] == 1
+    assert steward_poll["event_statuses"] == ["replied_and_acknowledged"]
+    assert answers == [top_event["content"]]

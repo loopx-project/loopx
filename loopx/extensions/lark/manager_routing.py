@@ -22,7 +22,12 @@ from .goal_channel_transport import (
     MESSAGE_ID_PATTERN,
     lark_provider_mention_identities,
 )
-from .goal_topic_routing import _normalize_mention_name, is_event_addressed_to_bot
+from .goal_topic_routing import (
+    _normalize_mention_name,
+    decide_worker_topic_event,
+    is_event_addressed_to_bot,
+    topic_roots_for_target,
+)
 
 
 class ManagerAuthorityMode(str, Enum):
@@ -147,35 +152,61 @@ def _is_provider_mention_for_identity(
     return False
 
 
-def _group_worker_identities(
+def _scoped_target_bindings(
+    binding_payloads: Mapping[str, Any],
+    *,
+    target_ref: str,
+) -> dict[str, dict[str, Any]]:
+    """Build a binding payload view limited to enabled non-manager bindings for target_ref."""
+
+    scoped: dict[str, dict[str, Any]] = {}
+    for goal_id, payload in binding_payloads.items():
+        if not isinstance(payload, Mapping):
+            continue
+        matched: dict[str, Any] = {}
+        for index, binding in enumerate(bindings_for_goal(payload, str(goal_id))):
+            if (
+                binding.get("enabled") is not True
+                or str(binding.get("target_ref") or "") != target_ref
+            ):
+                continue
+            raw_routing = binding.get("routing")
+            routing = raw_routing if isinstance(raw_routing, Mapping) else {}
+            if routing.get("conversation_kind") == "manager":
+                continue
+            conn_id = str(binding.get("connection_id") or f"conn_{index}")
+            matched[conn_id] = binding
+        if matched:
+            scoped[str(goal_id)] = {
+                "schema_version": str(
+                    payload.get("schema_version") or "loopx_goal_channel_binding_v0"
+                ),
+                "bindings": {
+                    str(goal_id): {
+                        "schema_version": "loopx_goal_channel_connection_set_v0",
+                        "connections": matched,
+                    }
+                },
+            }
+    return scoped
+
+
+def _executable_group_worker_identities(
     *,
     target_payload: Mapping[str, Any],
     binding_payloads: Mapping[str, Any],
+    event: Mapping[str, Any],
     chat_id: str,
-    manager_target_ref: str,
-    manager_identity: Mapping[str, Any],
-    peer_worker_identities: Sequence[Mapping[str, Any]] | None = None,
+    manager_target_ref: str = "",
+    manager_identity: Mapping[str, Any] | None = None,
+    exclude_profile: str = "",
 ) -> list[Mapping[str, Any]]:
-    """Collect distinct non-manager bot identities active in the same group."""
+    """Collect identities of enabled group Workers that actually route this event."""
 
-    manager_tokens = _identity_tokens(manager_identity)
+    manager_tokens = _identity_tokens(manager_identity or {})
     workers: list[Mapping[str, Any]] = []
-    seen_targets: set[str] = {manager_target_ref}
-    manager_targets: set[str] = {manager_target_ref}
-
-    def add_identity(candidate: Mapping[str, Any] | None) -> None:
-        if not isinstance(candidate, Mapping):
-            return
-        tokens = _identity_tokens(candidate)
-        if manager_tokens and tokens.intersection(manager_tokens):
-            return
-        if not tokens and not (
-            str(candidate.get("bot_display_name") or "").strip()
-            or str(candidate.get("sender_profile") or "").strip()
-        ):
-            return
-        workers.append(candidate)
-
+    candidate_targets: list[tuple[str, Mapping[str, Any]]] = []
+    seen_targets: set[str] = {manager_target_ref} if manager_target_ref else set()
     for goal_id, payload in binding_payloads.items():
         if not isinstance(payload, Mapping):
             continue
@@ -183,34 +214,87 @@ def _group_worker_identities(
             if binding.get("enabled") is not True:
                 continue
             target_ref = str(binding.get("target_ref") or "")
-            target = goal_channel_target_for_name(target_payload, target_ref) or {}
-            if (target.get("channel") or {}).get("chat_id") != chat_id:
+            if not target_ref or target_ref in seen_targets:
                 continue
             raw_routing = binding.get("routing")
             routing = raw_routing if isinstance(raw_routing, Mapping) else {}
             if routing.get("conversation_kind") == "manager":
-                manager_targets.add(target_ref)
+                seen_targets.add(target_ref)
                 continue
-            seen_targets.add(target_ref)
-            raw_id = target.get("identity")
-            add_identity(raw_id if isinstance(raw_id, Mapping) else None)
-
-    targets = target_payload.get("targets")
-    if isinstance(targets, Mapping):
-        for target_ref, target in targets.items():
-            ref = str(target_ref)
-            if ref in seen_targets or ref in manager_targets or not isinstance(target, Mapping):
-                continue
-            if target.get("enabled") is not True:
+            target = goal_channel_target_for_name(target_payload, target_ref)
+            if not isinstance(target, Mapping) or target.get("enabled") is not True:
                 continue
             channel = target.get("channel")
             if not isinstance(channel, Mapping) or channel.get("chat_id") != chat_id:
                 continue
-            raw_id = target.get("identity")
-            add_identity(raw_id if isinstance(raw_id, Mapping) else None)
+            identity = target.get("identity")
+            if not isinstance(identity, Mapping):
+                continue
+            if exclude_profile and str(identity.get("sender_profile") or "").strip() == exclude_profile:
+                continue
+            tokens = _identity_tokens(identity)
+            if manager_tokens and tokens.intersection(manager_tokens):
+                continue
+            seen_targets.add(target_ref)
+            candidate_targets.append((target_ref, identity))
 
+    root_id = str(event.get("root_id") or "")
+    for target_ref, identity in candidate_targets:
+        if has_manager_binding(binding_payloads, target_ref):
+            continue
+        worker_bindings = _scoped_target_bindings(binding_payloads, target_ref=target_ref)
+        if not worker_bindings:
+            continue
+        worker_event = dict(event)
+        if not MESSAGE_ID_PATTERN.fullmatch(root_id):
+            candidate_roots = topic_roots_for_target(worker_bindings, target_ref=target_ref)
+            if len(candidate_roots) != 1:
+                continue
+            worker_event["root_id"] = candidate_roots[0]
+        decision = decide_worker_topic_event(
+            target_payload=target_payload,
+            binding_payloads=worker_bindings,
+            event=worker_event,
+            require_enabled_target=True,
+        )
+        if decision.get("matched") is True:
+            workers.append(identity)
+    return workers
+
+
+def _group_worker_identities(
+    *,
+    target_payload: Mapping[str, Any],
+    binding_payloads: Mapping[str, Any],
+    event: Mapping[str, Any],
+    chat_id: str,
+    manager_target_ref: str,
+    manager_identity: Mapping[str, Any],
+    peer_worker_identities: Sequence[Mapping[str, Any]] | None = None,
+) -> list[Mapping[str, Any]]:
+    """Collect non-manager bot identities that can execute this group event."""
+
+    manager_tokens = _identity_tokens(manager_identity)
+    workers = _executable_group_worker_identities(
+        target_payload=target_payload,
+        binding_payloads=binding_payloads,
+        event=event,
+        chat_id=chat_id,
+        manager_target_ref=manager_target_ref,
+        manager_identity=manager_identity,
+    )
     for candidate in peer_worker_identities or ():
-        add_identity(candidate)
+        if not isinstance(candidate, Mapping):
+            continue
+        tokens = _identity_tokens(candidate)
+        if manager_tokens and tokens.intersection(manager_tokens):
+            continue
+        if not tokens and not (
+            str(candidate.get("bot_display_name") or "").strip()
+            or str(candidate.get("sender_profile") or "").strip()
+        ):
+            continue
+        workers.append(candidate)
     return workers
 
 
@@ -243,24 +327,48 @@ def group_peer_worker_identities(
     snapshot: Mapping[str, Any],
     *,
     profile: str = "",
+    event: Mapping[str, Any] | None = None,
 ) -> list[dict[str, str]]:
-    """Collect active native group worker identities from the runtime snapshot."""
+    """Collect active group worker identities that can handle the current event."""
 
-    raw_profiles = snapshot.get("private_profiles")
-    if not isinstance(raw_profiles, Mapping):
-        return []
     peers: list[dict[str, str]] = []
-    for peer_profile, raw_config in raw_profiles.items():
-        if str(peer_profile) == profile or not isinstance(raw_config, Mapping):
-            continue
-        if raw_config.get("audience") != "group":
-            continue
-        entry: dict[str, str] = {"sender_profile": str(peer_profile)}
-        for key in ("bot_app_id", "bot_open_id", "bot_display_name"):
-            value = str(raw_config.get(key) or "").strip()
-            if value:
-                entry[key] = value
-        peers.append(entry)
+    raw_profiles = snapshot.get("private_profiles")
+    if isinstance(raw_profiles, Mapping):
+        for peer_profile, raw_config in raw_profiles.items():
+            if str(peer_profile) == profile or not isinstance(raw_config, Mapping):
+                continue
+            if raw_config.get("audience") != "group":
+                continue
+            entry: dict[str, str] = {"sender_profile": str(peer_profile)}
+            for key in ("bot_app_id", "bot_open_id", "bot_display_name"):
+                value = str(raw_config.get(key) or "").strip()
+                if value:
+                    entry[key] = value
+            peers.append(entry)
+    if event is not None:
+        chat_id = str(event.get("chat_id") or "")
+        target_payload = snapshot.get("target_payload")
+        binding_payloads = snapshot.get("binding_payloads")
+        if (
+            CHAT_ID_PATTERN.fullmatch(chat_id)
+            and isinstance(target_payload, Mapping)
+            and isinstance(binding_payloads, Mapping)
+        ):
+            for identity in _executable_group_worker_identities(
+                target_payload=target_payload,
+                binding_payloads=binding_payloads,
+                event=event,
+                chat_id=chat_id,
+                exclude_profile=profile,
+            ):
+                peers.append(
+                    {
+                        str(k): str(v)
+                        for k, v in identity.items()
+                        if k in {"sender_profile", "bot_app_id", "bot_open_id", "bot_display_name"}
+                        and str(v or "").strip()
+                    }
+                )
     return peers
 
 
@@ -313,7 +421,7 @@ def decide_manager_event(
                 or ""
             )
             if routing.get("conversation_kind") != "manager":
-                if root and root == topic_root:
+                if target.get("enabled") is True and root and root == topic_root:
                     return None
                 continue
             candidates.append((goal_id, binding, target, routing, topic_root))
@@ -338,6 +446,7 @@ def decide_manager_event(
     worker_identities = _group_worker_identities(
         target_payload=target_payload,
         binding_payloads=binding_payloads,
+        event=event,
         chat_id=chat_id,
         manager_target_ref=str(binding.get("target_ref") or ""),
         manager_identity=identity,

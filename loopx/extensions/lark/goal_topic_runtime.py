@@ -484,7 +484,7 @@ def _profile_event_lane(
     scoped, _status = _profile_event_route(profile=profile, snapshot=snapshot, event=event)
     if scoped is not None:
         targets, bindings, routed_event = scoped
-        peers = _group_peer_worker_identities(snapshot, profile=profile)
+        peers = _group_peer_worker_identities(snapshot, profile=profile, event=event)
         decision = decide_lark_topic_event(
             target_payload=targets, binding_payloads=bindings,
             event=routed_event, runtime_root=runtime_root,
@@ -565,7 +565,7 @@ def poll_lark_goal_topic_profile_once(
             event_reasons.append(None)
             continue
         target_payload, binding_payloads, routed_event = scoped
-        peers = _group_peer_worker_identities(snapshot, profile=profile)
+        peers = _group_peer_worker_identities(snapshot, profile=profile, event=event)
         try:
             event_result = process_lark_goal_topic_event(
                 target_payload=target_payload, binding_payloads=binding_payloads, event=routed_event,

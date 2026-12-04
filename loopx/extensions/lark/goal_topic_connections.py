@@ -39,7 +39,6 @@ from .goal_channel_contracts import (
     bindings_for_goal,
     goal_channel_connection_id,
     GOAL_CHANNEL_CONNECTION_SET_SCHEMA_VERSION,
-    LarkTopicEventDecisionReason,
     goal_from_registry,
     goal_objective,
     now_iso,
@@ -93,7 +92,7 @@ from .goal_topic_routing import (
     ReplyMode,
     _routing_value,
     _connection_routing_modes,
-    decide_lark_topic_route_event,
+    decide_worker_topic_event,
 )
 from .cli_transport import (
     DEFAULT_CLI_BIN,
@@ -1192,171 +1191,11 @@ def decide_lark_topic_event(
     )
     if manager_decision is not None:
         return manager_decision
-    chat_id = str(event.get("chat_id") or "")
-    root_id = str(event.get("root_id") or "")
-    message_id = str(event.get("message_id") or "")
-    if not (
-        CHAT_ID_PATTERN.fullmatch(chat_id)
-        and MESSAGE_ID_PATTERN.fullmatch(root_id)
-        and MESSAGE_ID_PATTERN.fullmatch(message_id)
-    ):
-        return {
-            "matched": False,
-            "reason": LarkTopicEventDecisionReason.INVALID_EVENT.value,
-            "route": None,
-        }
-    has_binding = False
-    matched_chat = False
-    candidates: list[dict[str, Any]] = []
-    for goal_id, payload in binding_payloads.items():
-        for binding in bindings_for_goal(payload, goal_id):
-            if binding.get("enabled") is not True:
-                continue
-            has_binding = True
-            target_ref = str(binding.get("target_ref") or "")
-            target = goal_channel_target_for_name(target_payload, target_ref)
-            if target is None:
-                continue
-            channel = (
-                target.get("channel")
-                if isinstance(target.get("channel"), Mapping)
-                else {}
-            )
-            if str(channel.get("chat_id") or "") != chat_id:
-                continue
-            matched_chat = True
-            identity = (
-                target.get("identity")
-                if isinstance(target.get("identity"), Mapping)
-                else {}
-            )
-            raw_topic = binding.get("topic")
-            topic = raw_topic if isinstance(raw_topic, Mapping) else {}
-            raw_binding_channel = binding.get("channel")
-            binding_channel = raw_binding_channel if isinstance(raw_binding_channel, Mapping) else {}
-            topic_root = str(
-                topic.get("root_message_id")
-                or binding_channel.get("pinned_message_id")
-                or ""
-            )
-            raw_routing = binding.get("routing")
-            routing = raw_routing if isinstance(raw_routing, Mapping) else {}
-            try:
-                capture_scope, ingress_mode, reply_mode = _connection_routing_modes(routing)
-                connector = binding.get("connector")
-                if connector is not None:
-                    if not isinstance(connector, Mapping):
-                        raise ValueError("connector binding must be an object")
-                    connector_status = project_external_connector_status(connector)
-                    if (
-                        connector_status["goal_ref"] != goal_id
-                        or connector_status["agent_ref"]
-                        != str(binding.get("agent_id") or "")
-                        or connector_status["ingress_policy"] != ingress_mode
-                    ):
-                        raise ValueError(
-                            "connector binding does not match the Lark route"
-                        )
-            except ValueError:
-                return {
-                    "matched": False,
-                    "reason": LarkTopicEventDecisionReason.INVALID_ROUTING_STATE.value,
-                    "route": None,
-                }
-            candidates.append(
-                {
-                    "goal_id": goal_id,
-                    "connection_id": str(binding.get("connection_id") or ""),
-                    "binding": binding,
-                    "identity": identity,
-                    "target_ref": target_ref,
-                    "topic_root": topic_root,
-                    "capture_scope": capture_scope,
-                    "ingress_mode": ingress_mode,
-                    "reply_mode": reply_mode,
-                    "routing": routing,
-                    "connector": connector,
-                }
-            )
-
-    exact_topic_candidates = [
-        candidate for candidate in candidates if candidate["topic_root"] == root_id
-    ]
-    eligible = exact_topic_candidates or [
-        candidate
-        for candidate in candidates
-        if candidate["capture_scope"] == CaptureScope.CONFIGURED_CHAT_ALL.value
-    ]
-    if len(eligible) > 1:
-        return {
-            "matched": False,
-            "reason": LarkTopicEventDecisionReason.ROUTE_AMBIGUOUS.value,
-            "route": None,
-        }
-    if not eligible:
-        reason = (
-            LarkTopicEventDecisionReason.BINDING_UNAVAILABLE
-            if not has_binding
-            else LarkTopicEventDecisionReason.CHAT_MISMATCH
-            if not matched_chat
-            else LarkTopicEventDecisionReason.TOPIC_MISMATCH
-        )
-        return {"matched": False, "reason": reason.value, "route": None}
-
-    selected = eligible[0]
-    identity = selected["identity"]
-    capture_scope = str(selected["capture_scope"])
-    route_decision = decide_lark_topic_route_event(
+    return decide_worker_topic_event(
+        target_payload=target_payload,
+        binding_payloads=binding_payloads,
         event=event,
-        chat_id=chat_id,
-        topic_root_message_id=str(selected["topic_root"]),
-        capture_scope=capture_scope,
-        identity=identity,
     )
-    if route_decision is not LarkTopicEventDecisionReason.MATCHED:
-        return {
-            "matched": False,
-            "reason": route_decision.value,
-            "route": None,
-        }
-    binding = selected["binding"]
-    ingress_mode = str(selected["ingress_mode"])
-    routing = selected["routing"]
-    connector = selected["connector"]
-    route = {
-        "app_ref": str(identity.get("sender_profile") or "default"),
-        "goal_id": str(selected["goal_id"]),
-        "connection_id": str(selected["connection_id"]),
-        "message_id": message_id,
-        "reply_mode": str(selected["reply_mode"]),
-        "target_ref": str(selected["target_ref"]),
-        "topic_root_message_id": str(selected["topic_root"]),
-    }
-    if ingress_mode != IngressMode.DIRECT_SESSION.value or binding.get("agent_id"):
-        route.update(
-            {
-                "agent_id": str(binding.get("agent_id") or ""),
-                "session_id": str(binding.get("session_id") or ""),
-                "capture_scope": capture_scope,
-                "ingress_mode": ingress_mode,
-                "inbox_config_ref": str(routing.get("inbox_config_ref") or ""),
-                **(
-                    {"connector": dict(connector)}
-                    if isinstance(connector, Mapping)
-                    else {}
-                ),
-                **(
-                    {"event_id": str(event.get("event_id") or message_id)}
-                    if isinstance(connector, Mapping)
-                    else {}
-                ),
-            }
-        )
-    return {
-        "matched": True,
-        "reason": LarkTopicEventDecisionReason.MATCHED.value,
-        "route": route,
-    }
 
 
 def route_lark_topic_event(
