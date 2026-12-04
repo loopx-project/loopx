@@ -954,13 +954,23 @@ def test_initial_navigation_keeps_the_original_recipe_when_cursor_metadata_is_un
     tmp_path, monkeypatch, decision, include_vision_detail,
 ):
     import errno
-    from loopx.cli_commands import quota_capture
+    from loopx.control_plane.turn_driver import decision_capture
 
-    def unavailable(*args, **kwargs):
-        raise OSError(errno.ENOSPC, "synthetic cursor metadata unavailable")
+    decision.update(should_run=True, normal_delivery_allowed=True, effective_action="normal_run")
+    decision["interaction_contract"]["agent_channel"]["delivery_allowed"] = True
+    write_capture = decision_capture.write_decision_capture
+    cursor_write_attempted = False
 
-    monkeypatch.setattr(quota_capture, "write_context_read_reference", unavailable)
+    def write_with_unavailable_cursor(path, payload, **kwargs):
+        nonlocal cursor_write_attempted
+        if payload.get("schema_version") == "context_capture_read_reference_v1" and "selection" in payload:
+            cursor_write_attempted = True
+            raise OSError(errno.ENOSPC, "synthetic cursor metadata unavailable")
+        return write_capture(path, payload, **kwargs)
+
+    monkeypatch.setattr(decision_capture, "write_decision_capture", write_with_unavailable_cursor)
     view = native_context_capture_view(decision, tmp_path, include_vision_detail=include_vision_detail)
+    assert cursor_write_attempted
     assert "first_read_reference" not in view
     assert ("--initial-read" in view["first_read_command"]) is not include_vision_detail
     if include_vision_detail:
