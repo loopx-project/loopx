@@ -74,6 +74,8 @@ def test_microbench_m2_l0_head_arm_paired_counterfactuals_and_anti_whitewashing(
         "retain_turn1_raw_with_extra_source_field",
         "strip_turn2_current_output",
         "drop_turn1_folded_receipt_marker",
+        "mutate_turn2_parent_prefix",
+        "mutate_turn2_source_and_receipt_digests",
     ],
 )
 def test_microbench_m2_l0_turn2_readback_rejects_malformed_host_inputs(
@@ -81,7 +83,7 @@ def test_microbench_m2_l0_turn2_readback_rejects_malformed_host_inputs(
     monkeypatch: pytest.MonkeyPatch,
     mutation_kind: str,
 ) -> None:
-    """Controlled counterexamples: retained Turn 1 raw text, lost Turn 2 output, or missing receipt revoke coverage."""
+    """Controlled counterexamples: raw leak, lost Turn 2 output, missing receipt, prefix drift, or digest mismatch revoke coverage."""
     orig_prepare = todo_unit_settlement.prepare_turn_semantic_unit_context
 
     def _mutated_prepare(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
@@ -111,6 +113,23 @@ def test_microbench_m2_l0_turn2_readback_rejects_malformed_host_inputs(
                 for item in exp
                 if not (isinstance(item, dict) and item.get("todo_id") == "todo_m2_prod_1")
             ]
+        elif mutation_kind == "mutate_turn2_parent_prefix":
+            mutated_req["parent_prefix"] = {"goal_policy": "mutated unrelated parent prefix"}
+        elif mutation_kind == "mutate_turn2_source_and_receipt_digests":
+            bogus_source_sha = "f" * 64
+            bogus_receipt_sha = "e" * 64
+            for item in exp:
+                if isinstance(item, dict) and item.get("todo_id") == "todo_m2_prod_1":
+                    if isinstance(item.get("source_ref"), dict):
+                        item["source_ref"] = {**item["source_ref"], "sha256": bogus_source_sha}
+            fold_obj = dict(req.get("semantic_unit_fold") or {})
+            fold_obj["receipt_sha256"] = bogus_receipt_sha
+            mu_obj = dict(fold_obj.get("receipt_mu") or {})
+            mu_obj["sha256"] = bogus_receipt_sha
+            if isinstance(mu_obj.get("source_ref"), dict):
+                mu_obj["source_ref"] = {**mu_obj["source_ref"], "sha256": bogus_source_sha}
+            fold_obj["receipt_mu"] = mu_obj
+            mutated_req["semantic_unit_fold"] = fold_obj
         mutated_req["exploratory_context"] = exp
         return meta, mutated_req
 

@@ -1263,12 +1263,20 @@ def run_m2_deterministic_arm(
         and prod_settled.get("preserves_prefix_kv") is True
     )
     prod_t2_fold = _mapping(prod_t2_meta.get("semantic_unit_fold")) if isinstance(prod_t2_meta, Mapping) else {}
+    prod_settled_map = _mapping(prod_settled) if isinstance(prod_settled, Mapping) else {}
+    prod_settled_mu = _mapping(prod_settled_map.get("receipt_mu"))
+    prod_settled_source_ref = _mapping(prod_settled_mu.get("source_ref"))
     prod_turn2_ok = _verify_m2_prod_turn2_readback(
         prod_t2_meta=prod_t2_meta,
         prod_t2_req=prod_t2_req,
         folded_todo_id=prod_todo_1,
         folded_raw_text=prod_bloat_suffix,
+        expected_parent_prefix=prod_shared_prefix,
+        expected_prefix_digest=str(prod_settled_map.get("prefix_digest") or ""),
         expected_receipt_id="evt_m2_prod_1",
+        expected_receipt_sha256=str(prod_settled_map.get("receipt_sha256") or ""),
+        expected_completion_sha256=str(prod_settled_mu.get("sha256") or ""),
+        expected_source_sha256=str(prod_settled_source_ref.get("sha256") or ""),
         expected_turn2_item=prod_todo2_item,
     )
     neg_obs = _mapping(neg_prod_settled.get("obs_next_cmd")) if isinstance(neg_prod_settled, Mapping) else {}
@@ -1349,23 +1357,40 @@ def _verify_m2_prod_turn2_readback(
     prod_t2_req: Mapping[str, Any] | None,
     folded_todo_id: str,
     folded_raw_text: str,
+    expected_parent_prefix: Mapping[str, Any],
+    expected_prefix_digest: str,
     expected_receipt_id: str,
+    expected_receipt_sha256: str,
+    expected_completion_sha256: str,
+    expected_source_sha256: str,
     expected_turn2_item: Mapping[str, Any],
 ) -> bool:
-    """Independently verify Turn 2 host input folded Turn 1 raw text, kept Turn 2 content, and preserved receipt identity."""
+    """Independently verify Turn 2 host input kept parent_prefix, folded Turn 1 raw text, matched Turn 1 digests, and preserved Turn 2 content."""
     if not isinstance(prod_t2_meta, Mapping) or not isinstance(prod_t2_req, Mapping):
+        return False
+    if (
+        not expected_prefix_digest.strip()
+        or not expected_receipt_sha256.strip()
+        or not expected_completion_sha256.strip()
+        or not expected_source_sha256.strip()
+    ):
+        return False
+    if prod_t2_req.get("parent_prefix") != expected_parent_prefix:
         return False
     prod_t2_fold = _mapping(prod_t2_meta.get("semantic_unit_fold"))
     if prod_t2_fold.get("operator") != "FoldToReceipt" or prod_t2_fold.get("preserves_prefix_kv") is not True:
         return False
     req_fold = _mapping(prod_t2_req.get("semantic_unit_fold"))
     req_receipt_mu = _mapping(req_fold.get("receipt_mu"))
+    req_mu_source_ref = _mapping(req_receipt_mu.get("source_ref"))
     if (
         req_fold.get("operator") != "FoldToReceipt"
         or req_fold.get("todo_id") != folded_todo_id
+        or req_fold.get("prefix_digest") != expected_prefix_digest
+        or req_fold.get("receipt_sha256") != expected_receipt_sha256
         or req_receipt_mu.get("completion_receipt_id") != expected_receipt_id
-        or not isinstance(req_fold.get("receipt_sha256"), str)
-        or not str(req_fold.get("receipt_sha256")).strip()
+        or req_receipt_mu.get("sha256") != expected_completion_sha256
+        or req_mu_source_ref.get("sha256") != expected_source_sha256
     ):
         return False
 
@@ -1381,7 +1406,7 @@ def _verify_m2_prod_turn2_readback(
         return False
 
     # Every entry referencing folded_todo_id must be a valid folded replacement marker without raw output,
-    # and at least one identifiable folded receipt marker must be present.
+    # matching Turn 1's exact source_ref digest and receipt identity.
     folded_marker_found = False
     for item in prod_t2_exp:
         if not isinstance(item, Mapping):
@@ -1396,8 +1421,7 @@ def _verify_m2_prod_turn2_readback(
             and item.get("completion_receipt_id") == expected_receipt_id
             and isinstance(source_ref.get("path"), str)
             and bool(str(source_ref.get("path")).strip())
-            and isinstance(source_ref.get("sha256"), str)
-            and bool(str(source_ref.get("sha256")).strip())
+            and source_ref.get("sha256") == expected_source_sha256
         ):
             return False
         folded_marker_found = True
