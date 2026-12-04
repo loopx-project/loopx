@@ -198,6 +198,10 @@ LoopX 的权威与决策基座（`AuthorityStore`、`CAS`、`claim/lease`、`Tur
 | M2，语义折叠 | 保留每项失败事实、未结义务及对应 Todo ID。缺完成回执或节省为负时返回 `KeepRaw`。 | 同提交机制对照检验折叠规则。生产验收还需在实际结算入口读回结果。 |
 | M3，领取与结算 | Gate 阻止交付与消耗，其他执行者无法抢占，重放结算最多扣减一次。 | 检查单一所有者和幂等性，跨宿主恢复另行验证。 |
 
+用[现有场景](../../../benchmark/microbench/scenarios.py)生成反例和对照。M1 若漏掉阻塞的 P0 或无法按指针恢复原文，即使输入变短也判失败。一次按需读取节省输入但耗时上升的对照，只支持该次运行的结论。
+
+按 [Verify Tree 的组合验收路径](verify-tree-v0.zh-CN.md)，M2 的实机负例只给普通完成回执，或替换其中一个叶子的候选版本，期望保留原文。正例固定 Goal、Todo、父 epoch、子作用域、候选提交、验收摘要与验证器版本，通过所有必需叶子，再从实际宿主读回折叠决策和原始回执。M3 的普通重放仅覆盖相同身份的重复结算。提交后丢响应须找回原回执，旧租约须被拒绝，接任者须重新取得授权。分别从后端读回这三种结果，再评定组合恢复。M3 的两个 Tier-1 子场景不作效率归因。
+
 离线分叉回放（[#9923](https://github.com/loopx-project/loopx/pull/9923)）、分配边界和组合反例（[#9940](https://github.com/loopx-project/loopx/pull/9940)）提供局部证据。[#9947](https://github.com/loopx-project/loopx/pull/9947) 将折叠收敛到单一 TypeScript 实现。下一步是在实际宿主和后端组合回放领取、回写、结算。
 
 ### 架构收敛与稳定性重构专项（#9852 细化路线）
@@ -598,7 +602,7 @@ Muse 设计页在浏览器超时，其文章通过网页检索读取。本次调
 | --- | --- | --- | --- |
 | [完整状态恢复与受控重新激活 v0](complete-state-recovery-v0.zh-CN.md) | S2/S10 | 已接受；备份创建、仅配置的隔离恢复，以及有界 M1 `backup-state verify` + 打包 Settings/Capability Center 只读 File/SQLite 审计（`execution_authority_granted=false`，v0 仍保持 hold）已存在；M2 捕获一致性与 M3 受控重新激活尚不存在 | M2：捕获一致性及字节流／静默 checkpoint 不变量；M3：恢复一个 packaged local 文件／SQLite Goal、继续未完成工作，并记录找回／丢失工作、人工成本、hold、owner 复用及零受保护重复 operation |
 | [面向独立验证的 Hook 协同契约（v0）](verifier-hook-co-design-v0.zh-CN.md) | S2/S4/S6/S11 | 已接受；双语 RFC、TypeScript 接口及可执行契约样例已合入（[#9262](https://github.com/loopx-project/loopx/pull/9262)），定义 `VerifiedClose`（`KeepRaw -> FoldToReceipt -> EpochReset`）、树外 Oracle 与 Yardstick 分离及 L0–L2 能力档位；树外 BYOC 领域验证隔离已合入（[#9570](https://github.com/loopx-project/loopx/pull/9570)）；真实 Todo 单元折叠已合入（[#9503](https://github.com/loopx-project/loopx/pull/9503)），需显式启用。默认启用、其他宿主与历史工作集消费者端到端验收仍待验证 | 将运行时 `VerifiedClose` / `task_postcondition` 与折叠门禁收敛至 `VerifiedScopeIdentity` 回执；在实际安装宿主上验收 L0–L2 Hook、缺证/陈旧回执拒绝以及同条件 Stop-Hook 反事实对照 |
-| [Verify Tree：面向语义状态机与系统演化的分层验证（v0）](verify-tree-v0.zh-CN.md) | S2/S3/S10 | 仅设计；复用局部 conformance 证据 | P1：一条 typed 边界，再验 ownership/writeback/settlement 故障序列与有条件推进；真实入口及后端证据 |
+| [Verify Tree：面向语义状态机与系统演化的分层验证（v0）](verify-tree-v0.zh-CN.md) | S2/S3/S10 | 已有有界 Turn 结算恢复和局部一致性证据；跨域组合及运行时折叠门禁仍待验收 | P1：一条 typed 边界，再验 ownership/writeback/settlement 故障序列与有条件推进；真实入口及后端证据 |
 | [Agent Loop Effect Interpreter](agent-loop-effect-interpreter-v0.zh-CN.md) | S2 | Accepted；核心已实现，继续采用 | P0：复用 effect/recovery，先补 R1 部分提交反例，保持 replan ACK domain-local |
 | [Controller / Executor 与统一工作契约](controller-executor-unified-contract-v0.zh-CN.md) | S2/S4/S6/S7/S11 | 仅设计；schema cutover 与双会话未实现 | P1：C1–C9 收敛统一契约、精确差分、角色绑定、共享生命周期与 benchmark/App 采用；独立成果和完整成本先于默认提升 |
 | [可回读历史工作集与上下文策略扩展 v0](history-working-set-context-policy-v0.zh-CN.md) | S2/S4/S6/S8/S11 | 仅提案；#8450 细化 T02；`#9213` Stage-then-Swap EpochReset 遥测默认关闭落地，，`#9503` 已合入显式启用的真实 Todo 单元折叠，历史策略消费者仍待端到端验收 | 按 `#9852` P1-1 保留并瘦身受 VerifyTree 回执门控的 `KeepRaw -> FoldToReceipt -> EpochReset (Stage-then-Swap)`，与冻结静态前缀 + `<4KB` `TurnDirective` + 分组 `--select`（`#9763`/`#9833`/`#9843`）配合，在推广前通过 `#9508` M1–M3 双模型微基准验收 |
