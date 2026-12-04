@@ -1,4 +1,5 @@
 /** A measured Todo question keeps its original criterion, comparison profile and optional pass condition. */
+import {ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireJsonObject, type JsonObject} from "../runtime_decode.ts";
 import type {executedCandidateMeasurements} from "../capabilities/explore_measurements.ts";
@@ -78,4 +79,23 @@ export function passesMetaGoalVerification(result: MetaGoalVerification, basis: 
       || Number.isInteger(result.value) && !Number.isSafeInteger(result.value)) return false;
   return basis.authoritative.higher_is_better
     ? result.value >= basis.verification.threshold : result.value <= basis.verification.threshold;
+}
+
+/** The selected question's settled proof can make a comparison for the same candidate redundant. */
+export function hasPassingVerificationForCandidate(entry: JsonObject, candidate: unknown): boolean {
+  if (typeof candidate !== "string" || !ENVELOPED_SHA256_PATTERN.test(candidate)) return false;
+  const goal = jsonObject(entry.meta_goal);
+  if (goal?.resolution !== undefined || !jsonObject(goal?.measurement_basis)) return false;
+  const latest = jsonObject(entry.latest_verification);
+  const row = jsonObject(latest?.verification_result)?.candidate_ref === candidate
+    ? latest : jsonObject(entry.current_passing_verification);
+  const result = jsonObject(row?.verification_result);
+  if (typeof row?.evidence_ref !== "string" || !row.evidence_ref || result?.candidate_ref !== candidate
+      || typeof result.value !== "number" || !Number.isFinite(result.value)) return false;
+  try {
+    return passesMetaGoalVerification(result as MetaGoalVerification, normalizeMetaGoalMeasurementBasis(goal?.measurement_basis));
+  } catch (error) {
+    if (!(error instanceof EffectRuntimeRequestError)) throw error;
+    return false;
+  }
 }

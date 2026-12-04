@@ -13,7 +13,7 @@ import {
   contextSourceIdentity, resolveQuotaSummaryLanes, type ProjectionSourceValues,
 } from "./diagnostic_projection.ts";
 import { EFFECTIVE_ACTIONS, EffectiveAction } from "./effective_action.generated.ts";
-import { scopedReplanMetaGoalMeasurements, scopedReplanYardstickReversal } from "./progressive_context.ts";
+import { scopedOrdinaryWorkYardstick, scopedReplanMetaGoalMeasurements, scopedReplanYardstickReversal } from "./progressive_context.ts";
 import { resolveSettlementWorkspaceRequirement } from "./settlement_workspace_causality.ts";
 import {
   COMPLETE_TURN_DECISION_VERSION, COMPLETE_TURN_HASH_CODEC, canonicalHash, canonicalValue,
@@ -113,6 +113,44 @@ export function resolveExploreGuidance(payload: JsonObject, context: JsonObject)
     delete graph.result_writeback_guidance_ref;
     return {...source, content: {...content, graph: {...graph, result_writeback_guidance: attachment.guidance}}};
   })};
+}
+
+/** Keep a cue and its guidance inline when they match the selected question.
+ * The original capture supplies optional details by exact pointer. */
+export function projectCapturedWorkYardstick(decision: JsonObject, context: JsonObject): JsonObject {
+  const selection = scopedOrdinaryWorkYardstick(decision);
+  if (!selection?.hasQuestion || !Array.isArray(context.sources)) return context;
+  const {sourceIndex, cueIndex} = selection;
+  const source = object(context.sources[sourceIndex]), content = object(source.content);
+  const graph = object(content.graph), capture = object(graph.work_yardstick_capture);
+  const path = `/interaction_contract/agent_channel/work_context/sources/${sourceIndex}/content/graph`;
+  const referenceField = (row: JsonObject, field: string, parentPath: string) => {
+    const referenceKey = field + "_ref", reference = parentPath + "/" + field;
+    if (!Object.hasOwn(row, field) || Object.hasOwn(row, referenceKey) ||
+        Buffer.byteLength(JSON.stringify(row[field]), "utf8") <= Buffer.byteLength(JSON.stringify(reference), "utf8") + 4) return;
+    delete row[field];
+    row[referenceKey] = reference;
+  };
+  const capturePath = path + "/work_yardstick_capture";
+  if (cueIndex < 0) {
+    delete capture.guidance;
+    capture.guidance_ref = capturePath + "/guidance";
+  }
+  referenceField(capture, "template", capturePath);
+  graph.work_yardstick_capture = capture;
+  referenceField(graph, "work_yardstick_command", path);
+  const cues = graph.work_yardsticks;
+  if (Array.isArray(cues)) {
+    const retained = cueIndex >= 0 ? [cues[cueIndex]] : [];
+    graph.work_yardsticks = retained;
+    const omitted = graph.omitted_work_yardsticks;
+    if (typeof omitted === "number" && Number.isSafeInteger(omitted + cues.length)) {
+      graph.omitted_work_yardsticks = omitted + cues.length - retained.length;
+    }
+  }
+  const sources = [...context.sources];
+  sources[sourceIndex] = {...source, content: {...content, graph}};
+  return {...context, sources};
 }
 
 /** Existing acceptance carriers only: this is not a general JSON-path codec.
