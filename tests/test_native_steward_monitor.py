@@ -9,7 +9,7 @@ from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import steward as steward_fixture, finish
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from loopx.capabilities.native_chat.steward_monitor import StewardMonitor, pump_steward_monitors
-from loopx.chat_loopx_mode import DelegationWakeService
+from loopx.chat.loopx_mode import DelegationWakeService
 
 steward = steward_fixture
 

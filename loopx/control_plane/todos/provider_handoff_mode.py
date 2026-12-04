@@ -10,6 +10,7 @@ from ..coordination.local_authority import (
 )
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from ..runtime.time import now_local_iso
@@ -81,17 +82,18 @@ def migrate_registered_handoff_mode(*, registry_path: Path, runtime_root: Path |
     from ..projects.registry_codec import load_registry
     from ..coordination.authority_source_capture import authority_registry_source
 
-    with authority_registry_source(registry_path) as witness:
-        registry = load_registry(registry_path)
-        resolved_root = resolve_runtime_root(registry, str(runtime_root) if runtime_root is not None else None,
-                                             registry_path=registry_path)
-        goal = find_registry_goal(registry, goal_id)
-        if goal is None:
-            raise ValueError("Goal is not registered")
-        agents = registered_agent_ids_for_goal(goal)
-        source = {**witness, "registered_agents": agents}
-    return migrate_canonical_handoff_mode(
-        runtime_root=resolved_root, goal_id=goal_id, action=action, plan=plan,
-        registered_agents=agents, registry_source=source, mode=mode,
-        plan_sha256=plan_sha256, execute=execute,
-    )
+    with effect_runtime_request_scope():
+        with authority_registry_source(registry_path) as witness:
+            registry = load_registry(registry_path)
+            resolved_root = resolve_runtime_root(registry, str(runtime_root) if runtime_root is not None else None,
+                                                 registry_path=registry_path)
+            goal = find_registry_goal(registry, goal_id)
+            if goal is None:
+                raise ValueError("Goal is not registered")
+            agents = registered_agent_ids_for_goal(goal)
+            source = {**witness, "registered_agents": agents}
+        return migrate_canonical_handoff_mode(
+            runtime_root=resolved_root, goal_id=goal_id, action=action, plan=plan,
+            registered_agents=agents, registry_source=source, mode=mode,
+            plan_sha256=plan_sha256, execute=execute,
+        )

@@ -19,7 +19,7 @@ import sqlite3
 from typing import Any
 
 from ...control_plane.capability_hooks import TurnContextHookRegistration
-from ...control_plane.projects.registry_codec import load_project_registry
+from ...control_plane.projects.registry_codec import ProjectRegistryProtocolError, load_registry
 from ...control_plane.quota.turn_envelope import (
     adjudicate_context_strategy_adoption,
     parse_context_strategy_proposal,
@@ -28,7 +28,6 @@ from ...control_plane.quota.turn_envelope import (
 from ...control_plane.runtime.document_io import atomic_write_private_json
 from ...paths import validate_goal_id_path_segment
 from ...control_plane.turn_driver.codex_sessions import (
-    DEFAULT_NATIVE_SESSION_FILE,
     _read_codex_cli_session_document,
     _session_path,
     restore_codex_cli_session_if_current,
@@ -42,7 +41,7 @@ from ...control_plane.turn_driver.epoch_prefetch import (
 from ...control_plane.turn_driver.post_settlement import PostSettlementHookRegistration
 from ...control_plane.turn_driver.quiet_turn_store import init_turn_prefetch_sqlite_db
 from ...file_lock import exclusive_file_lock
-from ...hosts.capabilities import DEFAULT_HOST_CAPABILITIES_REGISTRY
+from ...hosts.capabilities import DEFAULT_HOST_CAPABILITIES_REGISTRY, builtin_native_session_file
 
 CONTEXT_STRATEGY_MODES = ("off", "auto")
 CONTEXT_STRATEGY_CAPABILITY_ID = "context-strategy"
@@ -53,14 +52,6 @@ HOST_CONTEXT_STRATEGY_PROPOSAL_JSON_MAX_CHARS = 2_400
 _DEFAULT_PREFETCH_TIMEOUT_MS = 5_000
 _DEFAULT_PREFETCH_MAX_OUTPUT_BYTES = 16_384
 _MAX_ROLLOUT_INSPECT_BYTES = 8 * 1024 * 1024
-
-
-def _native_session_file(host_id: str):
-    if host_id == "dsh":
-        from ...hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
-
-        return DSH_SDK_SESSION_FILE
-    return DEFAULT_NATIVE_SESSION_FILE
 
 
 def _now_iso() -> str:
@@ -140,7 +131,7 @@ def resolve_context_strategy_config(
     # Check Goal policy in registry when CLI flags are omitted.
     if registry_path is not None and goal_id and registry_path.is_file():
         try:
-            registry = load_project_registry(registry_path)
+            registry = load_registry(registry_path)
             goal = next(
                 (g for g in registry.get("goals", []) if isinstance(g, Mapping) and g.get("id") == goal_id),
                 None,
@@ -151,7 +142,10 @@ def resolve_context_strategy_config(
                 return {"mode": "off", "enabled": False}
             if goal_cs.get("mode") == "auto" or goal_cs.get("enabled") is True:
                 return {**goal_cs, "mode": "auto", "enabled": True}
-        except Exception:  # noqa: BLE001 - registry read failure fails closed to off
+        except ProjectRegistryProtocolError:
+            return {"mode": "off", "enabled": False}
+        except (OSError, TypeError, ValueError):
+            # Preserve the decision fallback when optional Goal policy cannot be read.
             pass
 
     if isinstance(decision, Mapping):
@@ -162,8 +156,18 @@ def resolve_context_strategy_config(
     return {"mode": "off", "enabled": False}
 
 
-def _scope_key(goal_id: str, agent_id: str, session_scope: str = "agent") -> str:
-    return f"context_strategy:{goal_id}:{agent_id}:{session_scope}"
+def _scope_key(goal_id: str, agent_id: str, session_scope: str, todo_id: str) -> str:
+    scope = f"context_strategy:{goal_id}:{agent_id}:{session_scope}"
+    return f"{scope}:{todo_id}" if session_scope == "todo" else scope
+
+
+def _planned_todo_id(plan: Mapping[str, Any]) -> str:
+    route = _as_dict(plan.get("route"))
+    selection = _as_dict(route.get("selected_todo"))
+    legacy_envelope = plan.get("turn_envelope")
+    if "selected_todo" not in route and isinstance(legacy_envelope, Mapping):
+        selection = selected_turn_todo(legacy_envelope)
+    return str(selection.get("todo_id") or "")
 
 
 def _state_paths(runtime_root: Path, goal_id: str, scope_key: str) -> tuple[Path, Path, Path]:
@@ -237,9 +241,10 @@ def read_context_strategy_state(
     goal_id: str,
     agent_id: str,
     session_scope: str = "agent",
+    todo_id: str = "",
 ) -> dict[str, Any]:
-    """Read durable dual-backed context-strategy state for `(goal_id, agent_id, session_scope)`."""
-    scope_key = _scope_key(goal_id, agent_id, session_scope)
+    """Read context-strategy state for the admitted native session binding."""
+    scope_key = _scope_key(goal_id, agent_id, session_scope, todo_id)
     _cs_dir, file_path, sqlite_path = _state_paths(runtime_root, goal_id, scope_key)
     file_state: dict[str, Any] | None = None
     if file_path.is_file():
@@ -392,8 +397,10 @@ def verify_staged_handoff_provenance(
     }:
         return False, "unsupported_pending_status"
 
-    expected_scope = _scope_key(goal_id, agent_id, session_scope)
+    expected_scope = _scope_key(goal_id, agent_id, session_scope, todo_id)
     prov = _as_dict(pending.get("staged_provenance"))
+    if session_scope == "todo" and (not todo_id or prov.get("todo_id") != todo_id):
+        return False, "todo_id_mismatch"
     if prov.get("scope_key") not in (None, expected_scope):
         return False, "scope_key_mismatch"
     if prov.get("goal_id") not in (None, goal_id):
@@ -431,7 +438,7 @@ def verify_staged_handoff_provenance(
                     goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
                 ),
                 session_scope=session_scope,
-                session_file=_native_session_file(host_id),
+                session_file=builtin_native_session_file(host_id),
             )
         except Exception:  # noqa: BLE001
             return False, "native_session_read_failed"
@@ -493,12 +500,13 @@ def prepare_planned_iteration_context_for_strategy(
         or resume_requested
         or bool(resume_turn_key)
         or requested_iteration_context != "resume"
+        or (persist_backup and not candidate_turn_key)
     ):
         return requested_iteration_context, None
 
     if not persist_backup:
         state = read_context_strategy_state(
-            runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope,
+            runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope, todo_id=todo_id,
         )
         if state.get("state_conflict") is True:
             return requested_iteration_context, None
@@ -522,11 +530,11 @@ def prepare_planned_iteration_context_for_strategy(
             return requested_iteration_context, None
         return "fresh", pending
 
-    scope_key = _scope_key(goal_id, agent_id, session_scope)
+    scope_key = _scope_key(goal_id, agent_id, session_scope, todo_id)
     _cs_dir, file_path, _sqlite_path = _state_paths(runtime_root, goal_id, scope_key)
     with exclusive_file_lock(file_path, operation="context_strategy_prepare"):
         state = read_context_strategy_state(
-            runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope,
+            runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope, todo_id=todo_id,
         )
         if state.get("state_conflict") is True:
             return requested_iteration_context, None
@@ -569,7 +577,7 @@ def prepare_planned_iteration_context_for_strategy(
                     goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
                 )
                 ordinary_dsh = host == "dsh"
-                session_file = _native_session_file(host)
+                session_file = builtin_native_session_file(host)
                 sess_file = _session_path(
                     runtime_root, lineage, session_scope, session_file=session_file,
                 )
@@ -609,28 +617,25 @@ def record_candidate_session_binding_for_epoch_reset(
     agent_id: str,
     session_scope: str,
     candidate_document: Mapping[str, Any],
-    candidate_turn_key: str | None = None,
+    candidate_turn_key: str,
 ) -> bool:
     """Bind the newly created candidate native session document to the active backup."""
-    scope_key = _scope_key(goal_id, agent_id, session_scope)
+    if not candidate_turn_key:
+        return False
+    todo_id = str(candidate_document.get("todo_id") or "")
+    scope_key = _scope_key(goal_id, agent_id, session_scope, todo_id)
     _cs_dir, file_path, _sqlite_path = _state_paths(runtime_root, goal_id, scope_key)
     with exclusive_file_lock(file_path, operation="context_strategy_record_candidate"):
         state = read_context_strategy_state(
-            runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope,
+            runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope, todo_id=todo_id,
         )
         backup = _as_dict(state.get("prior_session_binding_backup"))
-        if not backup or not isinstance(backup.get("document"), Mapping):
-            return False
-        recorded_turn_key = backup.get("candidate_turn_key")
         if (
-            candidate_turn_key is not None
-            and recorded_turn_key is not None
-            and recorded_turn_key != candidate_turn_key
+            backup.get("candidate_turn_key") != candidate_turn_key
+            or not isinstance(backup.get("document"), Mapping)
         ):
             return False
         backup["candidate_document"] = dict(candidate_document)
-        if candidate_turn_key is not None:
-            backup["candidate_turn_key"] = candidate_turn_key
         state["prior_session_binding_backup"] = backup
         _save_context_strategy_state(
             runtime_root, goal_id=goal_id, scope_key=scope_key, state=state,
@@ -646,10 +651,11 @@ def restore_session_binding_on_unsettled_epoch_reset(
     session_scope: str,
     strategy_config: Mapping[str, Any],
     turn_result: Mapping[str, Any],
-    candidate_turn_key: str | None = None,
+    todo_id: str = "",
+    candidate_turn_key: str,
 ) -> bool:
     """Conditionally restore the backed-up native session iff current binding is still this candidate."""
-    if strategy_config.get("mode") != "auto":
+    if strategy_config.get("mode") != "auto" or not candidate_turn_key:
         return False
     if turn_result.get("ok") is True and turn_result.get("status") in {
         "committed",
@@ -657,21 +663,14 @@ def restore_session_binding_on_unsettled_epoch_reset(
     }:
         return False
 
-    scope_key = _scope_key(goal_id, agent_id, session_scope)
+    scope_key = _scope_key(goal_id, agent_id, session_scope, todo_id)
     _cs_dir, file_path, _sqlite_path = _state_paths(runtime_root, goal_id, scope_key)
     with exclusive_file_lock(file_path, operation="context_strategy_restore"):
         state = read_context_strategy_state(
-            runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope,
+            runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope, todo_id=todo_id,
         )
         backup = _as_dict(state.get("prior_session_binding_backup"))
-        if not backup:
-            return False
-        recorded_turn_key = backup.get("candidate_turn_key")
-        if (
-            candidate_turn_key is not None
-            and recorded_turn_key is not None
-            and recorded_turn_key != candidate_turn_key
-        ):
+        if backup.get("candidate_turn_key") != candidate_turn_key:
             return False
         doc = backup.get("document")
         expected_candidate = backup.get("candidate_document")
@@ -687,14 +686,12 @@ def restore_session_binding_on_unsettled_epoch_reset(
             lineage=lineage,
             session_scope=b_scope,
             host=host,
-            session_file=_native_session_file(host),
+            session_file=builtin_native_session_file(host),
             restored_document=doc,
             expected_current_document=expected_candidate,
         )
+        state.pop("prior_session_binding_backup", None)
         if restored_ok:
-            backup["candidate_document"] = None
-            backup["candidate_turn_key"] = None
-            state["prior_session_binding_backup"] = backup
             _save_context_strategy_state(
                 runtime_root, goal_id=goal_id, scope_key=scope_key, state=state,
             )
@@ -702,7 +699,6 @@ def restore_session_binding_on_unsettled_epoch_reset(
 
         # A newer valid binding superseded `expected_candidate` under the native session lock;
         # preserve the newer binding and retire the stale backup + pending handoff.
-        state.pop("prior_session_binding_backup", None)
         pending = _as_dict(state.get("pending_handoff"))
         if pending.get("status") == "staged_for_next_turn":
             state["last_invalidated_epoch_reset"] = {
@@ -765,7 +761,7 @@ def context_strategy_turn_registration(
     enabled = strategy_config.get("mode") == "auto"
     session = _as_dict(payload.get("session"))
     context_policy = _as_dict(session.get("context_policy"))
-    session_scope = str(context_policy.get("binding_scope") or "agent")
+    session_scope = str(context_policy.get("binding_scope") or "todo")
     host_info = _as_dict(payload.get("host"))
     host_id = str(host_info.get("kind") or strategy_config.get("host") or "codex-cli")
     override_caps = strategy_config.get("supported_capabilities_override")
@@ -782,9 +778,7 @@ def context_strategy_turn_registration(
                 "instructions": [],
                 "result_fields": {},
             }
-        route = _as_dict(payload.get("route"))
-        selected_todo = _as_dict(route.get("selected_todo"))
-        todo_id = str(selected_todo.get("todo_id") or "")
+        todo_id = _planned_todo_id(payload)
         planned_mode = context_policy.get("mode")
         planned_tx = _as_dict(payload.get("transaction"))
         planned_turn_key = str(planned_tx.get("turn_key") or "") or None
@@ -808,6 +802,7 @@ def context_strategy_turn_registration(
                 goal_id=goal_id,
                 agent_id=agent_id,
                 session_scope=session_scope,
+                todo_id=todo_id,
             )
             if final_ctx == "fresh" and verified_pending is not None:
                 pending = verified_pending
@@ -817,6 +812,7 @@ def context_strategy_turn_registration(
                 goal_id=goal_id,
                 agent_id=agent_id,
                 session_scope=session_scope,
+                todo_id=todo_id,
             )
             pending = _as_dict(state.get("pending_handoff")) or None
             if pending is not None:
@@ -973,7 +969,7 @@ def evaluate_and_commit_turn_context_strategy(
     """Run post-settlement Agent Proposal x HostCapabilities x Core Adoption transaction."""
     session = _as_dict(plan.get("session"))
     context_policy = _as_dict(session.get("context_policy"))
-    session_scope = str(context_policy.get("binding_scope") or "agent")
+    session_scope = str(context_policy.get("binding_scope") or "todo")
     host_info = _as_dict(plan.get("host"))
     host_id = str(host_info.get("kind") or strategy_config.get("host") or "codex-cli")
     override_caps = strategy_config.get("supported_capabilities_override")
@@ -982,13 +978,14 @@ def evaluate_and_commit_turn_context_strategy(
         override=override_caps if isinstance(override_caps, (list, tuple)) else None,
     )
     forced_session_mode = str(strategy_config.get("forced_session_mode") or "dynamic")
+    todo_id = _planned_todo_id(plan)
 
-    scope_key = _scope_key(goal_id, agent_id, session_scope)
+    scope_key = _scope_key(goal_id, agent_id, session_scope, todo_id)
     cs_dir, file_path, _sqlite_path = _state_paths(runtime_root, goal_id, scope_key)
 
     with exclusive_file_lock(file_path, operation="context_strategy_settle"):
         state = read_context_strategy_state(
-            runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope,
+            runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope, todo_id=todo_id,
         )
         turn_key = str(_as_dict(plan.get("transaction")).get("turn_key") or result.get("turn_key") or "")
         history = list(state.get("history") or [])
@@ -1047,16 +1044,13 @@ def evaluate_and_commit_turn_context_strategy(
 
         # Resolve active native session ID when available for rollout measurement.
         active_session_id: str | None = None
-        envelope = _as_dict(plan.get("turn_envelope") or plan.get("work_contract"))
-        selected_todo = selected_turn_todo(_as_dict(plan.get("turn_envelope"))) if plan.get("turn_envelope") else _as_dict(_as_dict(envelope.get("action")).get("selected_todo"))
-        todo_id = str(selected_todo.get("todo_id") or "")
         if host_id in {"codex-cli", "dsh"}:
             try:
                 doc = _read_codex_cli_session_document(
                     runtime_root,
                     lineage=_session_lineage_for_backup(goal_id=goal_id, agent_id=agent_id, todo_id=todo_id),
                     session_scope=session_scope,
-                    session_file=_native_session_file(host_id),
+                    session_file=builtin_native_session_file(host_id),
                 )
                 if isinstance(doc, Mapping) and isinstance(doc.get("session_id"), str):
                     active_session_id = doc["session_id"]
@@ -1166,6 +1160,7 @@ def evaluate_and_commit_turn_context_strategy(
             "goal_id": goal_id,
             "agent_id": agent_id,
             "session_scope": session_scope,
+            **({"todo_id": todo_id} if session_scope == "todo" else {}),
             "host_id": host_id,
             "source_ref": dict(source_ref),
             "had_native_session": active_session_id is not None,

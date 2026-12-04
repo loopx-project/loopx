@@ -18,7 +18,11 @@ from ..coordination.shadow_management import (
     require_shadow_primary_write_allowed,
     shadow_maintenance_lock_target,
 )
-from ..effect_runtime import CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS, effect_runtime_result
+from ..effect_runtime import (
+    CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..goals.activation import goal_is_stopped
 from ..todos.contract import normalize_todo_claimed_by, normalize_todo_id
 from ..work_items.action_selection_contract import (
@@ -43,6 +47,7 @@ def _unavailable_facts(*, goal_id: str, todo_id: str, agent_id: str) -> dict[str
     }
 
 
+@effect_runtime_request_scope()
 def project_selected_todo_execution_preparation(
     *,
     runtime_root: str | Path | None,
@@ -260,6 +265,7 @@ def commit_execution_loss_closeout(
     return result
 
 
+@effect_runtime_request_scope()
 def read_active_task_lease_epoch(
     *,
     runtime_root: Path,
@@ -528,72 +534,73 @@ def guard_first_writeback_execution(
     allow_same_generation_lease_renewal: bool = False,
     validation_recovery_turn_instance_id: str | None = None,
 ) -> Iterator[None]:
-    prepared_lease = settlement.prepared_lease
-    prepared_required = settlement.prepared_lease_required or prepared_lease is not None
-    if (requested_proof is None and not prepared_required
-            and not local_authority_is_promoted(runtime_root=runtime_root, goal_id=goal_id)):
-        yield
-        return
+    with effect_runtime_request_scope():
+        prepared_lease = settlement.prepared_lease
+        prepared_required = settlement.prepared_lease_required or prepared_lease is not None
+        if (requested_proof is None and not prepared_required
+                and not local_authority_is_promoted(runtime_root=runtime_root, goal_id=goal_id)):
+            yield
+            return
 
-    # The typed receipt owner positively admits a non-delivery planning review.
-    # A selected Todo supplies context; it is not business execution. Explicit
-    # or previously prepared execution proofs retain the original lease gate.
-    planning_only = (getattr(settlement, "replan_execution_pending", False)
-                     and not prepared_required and requested_proof is None)
+        # The typed receipt owner positively admits a non-delivery planning review.
+        # A selected Todo supplies context; it is not business execution. Explicit
+        # or previously prepared execution proofs retain the original lease gate.
+        planning_only = (getattr(settlement, "replan_execution_pending", False)
+                         and not prepared_required and requested_proof is None)
 
-    # Legacy spend acquires maintenance before the run index. Try maintenance
-    # once here so this order cannot block a competing accounting process.
-    with ExitStack() as locks:
-        locks.enter_context(exclusive_mutation_file_lock(
-            shadow_maintenance_lock_target(runtime_root, goal_id),
-            timeout_seconds=0,
-            operation="refresh-state-execution",
-        ))
-        require_shadow_primary_write_allowed(runtime_root, goal_id)
-        snapshot = None
-        if not planning_only:
-            snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id)
-            if snapshot is None:
-                raise RefreshTaskLeaseUnavailable("The selected Todo's execution authority could not be read.")
-            if prepared_required and snapshot.get("handoff_mode") != "hard_lease":
-                raise RefreshTaskLeaseUnavailable("The Todo's original hard-lease authority is unavailable.")
-            if snapshot.get("handoff_mode") == "hard_lease":
-                if not _hard_lease_execution_bound(
-                    snapshot=snapshot,
-                    goal_id=goal_id,
-                    todo_id=todo_id,
-                    agent_id=agent_id,
-                    requested_proof=requested_proof,
-                    settlement=settlement,
-                    allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
-                    validation_recovery_turn_instance_id=validation_recovery_turn_instance_id,
-                ):
-                    raise RefreshTaskLeaseUnavailable(
-                        "The original writeback needs a current task lease recorded for this Turn. "
-                        "Read the same Todo and Turn through its current guard before retrying."
-                    )
-                if (
-                    snapshot["todo"].get("status") == "done"
-                    and prepared_required
-                    and settlement.completion_event is None
-                    and not _todo_superseded_for_turn(settlement, todo_id=todo_id, agent_id=agent_id)
-                ):
-                    raise RefreshTaskLeaseUnavailable("The completed Todo is missing this Turn's completion receipt.")
-        if planning_only or (snapshot is not None and snapshot.get("handoff_mode") == "hard_lease"):
-            goal = locked_goal
-            if goal is None:
-                source, _ = load_recommendation_source_goal(registry_path, goal_id)
-                invoked = registry_path.resolve()
-                for registry in dict.fromkeys((source, invoked)):
-                    locks.enter_context(exclusive_cross_runtime_file_lock(
-                        registry, timeout_seconds=0, operation="refresh-state-execution",
-                    ))
-                current_source, goal = load_recommendation_source_goal(registry_path, goal_id)
-                if current_source != source or goal is None:
-                    raise RefreshTaskLeaseUnavailable("The Goal source changed before this writeback committed.")
-            if goal_is_stopped(goal):
-                raise RefreshTaskLeaseUnavailable("The Goal was stopped before this writeback committed.")
-        yield
+        # Legacy spend acquires maintenance before the run index. Try maintenance
+        # once here so this order cannot block a competing accounting process.
+        with ExitStack() as locks:
+            locks.enter_context(exclusive_mutation_file_lock(
+                shadow_maintenance_lock_target(runtime_root, goal_id),
+                timeout_seconds=0,
+                operation="refresh-state-execution",
+            ))
+            require_shadow_primary_write_allowed(runtime_root, goal_id)
+            snapshot = None
+            if not planning_only:
+                snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id)
+                if snapshot is None:
+                    raise RefreshTaskLeaseUnavailable("The selected Todo's execution authority could not be read.")
+                if prepared_required and snapshot.get("handoff_mode") != "hard_lease":
+                    raise RefreshTaskLeaseUnavailable("The Todo's original hard-lease authority is unavailable.")
+                if snapshot.get("handoff_mode") == "hard_lease":
+                    if not _hard_lease_execution_bound(
+                        snapshot=snapshot,
+                        goal_id=goal_id,
+                        todo_id=todo_id,
+                        agent_id=agent_id,
+                        requested_proof=requested_proof,
+                        settlement=settlement,
+                        allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
+                        validation_recovery_turn_instance_id=validation_recovery_turn_instance_id,
+                    ):
+                        raise RefreshTaskLeaseUnavailable(
+                            "The original writeback needs a current task lease recorded for this Turn. "
+                            "Read the same Todo and Turn through its current guard before retrying."
+                        )
+                    if (
+                        snapshot["todo"].get("status") == "done"
+                        and prepared_required
+                        and settlement.completion_event is None
+                        and not _todo_superseded_for_turn(settlement, todo_id=todo_id, agent_id=agent_id)
+                    ):
+                        raise RefreshTaskLeaseUnavailable("The completed Todo is missing this Turn's completion receipt.")
+            if planning_only or (snapshot is not None and snapshot.get("handoff_mode") == "hard_lease"):
+                goal = locked_goal
+                if goal is None:
+                    source, _ = load_recommendation_source_goal(registry_path, goal_id)
+                    invoked = registry_path.resolve()
+                    for registry in dict.fromkeys((source, invoked)):
+                        locks.enter_context(exclusive_cross_runtime_file_lock(
+                            registry, timeout_seconds=0, operation="refresh-state-execution",
+                        ))
+                    current_source, goal = load_recommendation_source_goal(registry_path, goal_id)
+                    if current_source != source or goal is None:
+                        raise RefreshTaskLeaseUnavailable("The Goal source changed before this writeback committed.")
+                if goal_is_stopped(goal):
+                    raise RefreshTaskLeaseUnavailable("The Goal was stopped before this writeback committed.")
+            yield
 
 
 def apply_selected_todo_execution_preparation(
