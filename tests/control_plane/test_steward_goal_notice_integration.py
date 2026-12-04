@@ -152,3 +152,59 @@ def test_notice_freshness_tracks_selected_facts_not_independent_work(tmp_path, m
             row for row in source_before if row["todo_id"] == reference)
     else:
         assert result["blocker"] == "steward_notice_unavailable"
+
+
+def test_current_notice_revision_reuses_request_runtime_revision_across_calls(tmp_path, monkeypatch):
+    from loopx.capabilities.manager_context.goal_notice import current_notice_revision
+    from loopx.control_plane import effect_runtime
+    from loopx.todos import add_goal_todo
+
+    registry, runtime, _ = promoted_create_fixture(tmp_path)
+    add_goal_todo(
+        registry_path=registry, runtime_root_arg=str(runtime), goal_id="goal-a",
+        role="user", text="Review scoped notice evidence", task_class="user_gate",
+        agent_id="agent-a", operation_id="scoped-notice-fixture",
+    )
+    record = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a")["todos"][0]
+    reference = record["todo_id"]
+    facts = {
+        "goal_id": "goal-a",
+        "decision_notice": {
+            "items": [{"request_id": reference, "text": record["text"], "reason": "", "evidence": ""}],
+        },
+    }
+
+    fingerprint_calls = 0
+    rpc_methods: list[str] = []
+    real_fingerprint = effect_runtime._runtime_fingerprint
+    real_request = effect_runtime.effect_runtime_request
+
+    def spy_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return real_fingerprint()
+
+    def spy_request(method, params, **kwargs):
+        rpc_methods.append(method)
+        return real_request(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+
+    rev1 = current_notice_revision(
+        registry_path=registry, runtime_root=runtime, goal_id="goal-a",
+        facts=facts, scope_valid=lambda: True,
+    )
+    first_call_count = len(rpc_methods)
+    assert first_call_count >= 2
+    assert "todo.read" in rpc_methods
+    assert "presentation.goal_attention.project" in rpc_methods
+    assert fingerprint_calls == 1
+
+    rev2 = current_notice_revision(
+        registry_path=registry, runtime_root=runtime, goal_id="goal-a",
+        facts=facts, scope_valid=lambda: True,
+    )
+    assert rev1 == rev2
+    assert len(rpc_methods) == first_call_count * 2
+    assert fingerprint_calls == 2

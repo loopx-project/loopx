@@ -16,7 +16,7 @@ import time
 from time import monotonic, sleep
 
 from ..control_plane.content_digest import BARE_SHA256_PATTERN
-from ..control_plane.effect_runtime import effect_runtime_result
+from ..control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..file_lock import exclusive_file_lock, write_json_atomic
 
 _STATE = ".checkpoint-retention"
@@ -175,6 +175,7 @@ def _recover_trash(bank: Path, state: Path) -> list[dict]:
     return recovered
 
 
+@effect_runtime_request_scope()
 def rotate_bank(bank: Path, policy: dict | None = None, *, execute: bool = False,
                 expected_plan_sha256: str | None = None) -> dict:
     """Plan, then recheck and quarantine exact unprotected points under a lock.

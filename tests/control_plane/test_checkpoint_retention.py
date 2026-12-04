@@ -269,3 +269,36 @@ def test_cli_watcher_revisits_grace_expiry_without_a_new_capture(bank, policy, t
     assert len(packets) == 2
     assert {p["id"] for p in packets[1]["deleted"]} == {"p4", "p5"}
     assert [p.name for p in sorted(bank.glob("p*"))] == ["p0", "p6", "p7"]
+
+
+def test_rotate_bank_reuses_request_runtime_revision_across_calls(bank, policy, monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    fingerprint_calls = 0
+    rpc_methods: list[str] = []
+    real_fingerprint = effect_runtime._runtime_fingerprint
+    real_request = effect_runtime.effect_runtime_request
+
+    def spy_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return real_fingerprint()
+
+    def spy_request(method, params, **kwargs):
+        rpc_methods.append(method)
+        return real_request(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+
+    first = transport.rotate_bank(bank, policy, execute=True)
+    first_call_count = len(rpc_methods)
+    assert first["deleted"]
+    assert first_call_count >= 2
+    assert all(method == "runtime.checkpoint_artifacts" for method in rpc_methods)
+    assert fingerprint_calls == 1
+
+    second = transport.rotate_bank(bank, {**policy, "keep_latest": 1}, execute=True)
+    assert second["deleted"]
+    assert len(rpc_methods) > first_call_count
+    assert fingerprint_calls == 2
