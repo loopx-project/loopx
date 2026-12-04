@@ -864,3 +864,61 @@ def test_codex_chat_oar_steer_enforces_expected_turn_id_and_rejects_stale_target
         session.close()
         client.shutdown()
         client.close_transport()
+
+
+def test_chat_stream_keeps_child_text_out_of_parent_answer(tmp_path: Path) -> None:
+    class ChatClient:
+        def open_session(self, *_args, **_kwargs):
+            return {"session_key": "fixture-key", "native_session_id": "root"}
+
+        def prompt_stream(self, *_args, on_event, **_kwargs):
+            assert _kwargs["timeout"] is None
+            for session_id, path, text in (
+                ("child", [], "Child session reply. "),
+                ("root", ["worker"], "Nested agent reply. "),
+                ("root", [], "Root answer."),
+            ):
+                on_event({"kind": "text_delta", "sessionId": session_id, "agentPath": path, "text": text})
+            return {"kind": "ended", "outcome": {"kind": "completed"}, "text": "Root answer."}
+
+        def close_session(self, _key):
+            pass
+
+    adapter = CodexAppServerAdapter.start(
+        codex_bin="codex", work_dir=tmp_path, goal_id="fixture", objective="Check answer",
+        oar_client=ChatClient(),
+    )
+    events = []
+    try:
+        response = adapter.start_turn("Status", lambda kind, data: events.append((kind, data)))
+        assert response["message"] == "Root answer."
+        assert "".join(data["text"] for kind, data in events if kind == "answer.delta") == "Root answer."
+    finally:
+        adapter.close_session()
+
+
+def test_codex_chat_retire_missing_session_while_host_still_lists_it(tmp_path: Path) -> None:
+    class MissingClient:
+        def open_session(self, *_args, **_kwargs):
+            return {"session_key": "fixture-key", "native_session_id": "root"}
+
+        def prompt_stream(self, *_args, **_kwargs):
+            return {"kind": "rejected", "code": "session_not_found"}
+
+        def call(self, *_args, **_kwargs):
+            return {"sessions": [{"session_key": "fixture-key", "status": {"kind": "idle"}}]}
+
+        def close_session(self, _key):
+            pass
+
+    adapter = CodexAppServerAdapter.start(
+        codex_bin="codex", work_dir=tmp_path, goal_id="fixture",
+        objective="Recover session", oar_client=MissingClient(),
+    )
+    try:
+        assert adapter.healthcheck()
+        with pytest.raises(CodexChatAgentError, match="rejected prompt"):
+            adapter.start_turn("Continue", lambda *_: None)
+        assert not adapter.healthcheck()
+    finally:
+        adapter.close_session()

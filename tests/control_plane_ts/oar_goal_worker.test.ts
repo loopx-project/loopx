@@ -351,6 +351,44 @@ test("runOarGoalWorker preserves initial taskBody when sendPrompt is rejected an
   }
 });
 
+test("goal worker reopens a lost session and pauses after native input handling", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-goal-worker-handled-"));
+  const opened: Array<string | undefined> = [];
+  const closed: string[] = [];
+  let dispatches = 0;
+  const hub = {
+    async openSession({ resume }: { resume?: string }) {
+      opened.push(resume);
+      return { session_key: `key-${opened.length}`, native_session_id: "native-id" };
+    },
+    async sendPrompt() {
+      dispatches++;
+      if (dispatches === 1) return { kind: "rejected", code: "session_not_found" };
+      if (dispatches === 2) return { kind: "handled" };
+      throw new Error("The runtime already handled this input");
+    },
+    async closeSession(key: string) { closed.push(key); },
+  } as unknown as OarSessionHub;
+  try {
+    const result = await runOarGoalWorker({
+      hub, runtimeId: "scripted", goalId: "goal-native-handled", directory: dir,
+      stateDir: dir, taskBody: "Run a native command", quotaProbe: async () => runNowDecision(),
+      sleepImpl: async () => {},
+    });
+    assert.deepEqual(opened, [undefined, "native-id"]);
+    assert.deepEqual(closed, ["key-1", "key-2"]);
+    assert.equal(result.kind, "paused");
+    assert.equal(result.turns, 0);
+    assert.equal(result.reason, "prompt_handled_without_turn");
+    assert.equal(dispatches, 2);
+    const saved = await createGoalWorkerStateStore({ root: dir }).read("goal-native-handled");
+    assert.equal(saved?.pendingTaskBody, null);
+    assert.equal(saved?.initialTaskDelivered, true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("runOarGoalWorker persists native session and inFlightDispatch before waiting and reconciles on restart", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-goal-worker-reconcile-"));
   const stateDir = path.join(dir, "state");
@@ -360,17 +398,30 @@ test("runOarGoalWorker persists native session and inFlightDispatch before waiti
     // Case A: transport crash leaves uncertain execution -> restart resumes native session and pauses fail-closed.
     const openCallsA: Record<string, unknown>[] = [];
     let sendCallsA = 0;
+    let inFlightInputA = "";
     const crashingHubA = {
       async openSession(params: Record<string, unknown>) {
         openCallsA.push(params);
         return { session_key: "sk-a", native_session_id: "native-sess-a" };
       },
-      async sendPrompt() {
+      async sendPrompt(params: {inputId: string}) {
+        inFlightInputA = params.inputId;
         sendCallsA += 1;
         throw new Error("transport lost mid-turn");
       },
       readRecords() {
-        return { records: [] };
+        return {
+          native_session_id: "native-sess-a",
+          last_seq: 3,
+          records: [
+            { seq: 1, sessionId: "native-sess-a", agentPath: [], kind: "request", direction: "toRuntime",
+              id: "req-a", body: { kind: "prompt", input: "work", inputId: inFlightInputA } },
+            { seq: 2, sessionId: "child-session", agentPath: [], kind: "frame",
+              body: { events: [{ kind: "turn_ended", outcome: { kind: "completed" } }] } },
+            { seq: 3, sessionId: "native-sess-a", agentPath: ["child-agent"], kind: "frame",
+              body: { events: [{ kind: "turn_ended", outcome: { kind: "completed" } }] } },
+          ],
+        };
       },
       async abortTurn() {
         return { outcome: { kind: "accepted" } };
@@ -442,11 +493,13 @@ test("runOarGoalWorker persists native session and inFlightDispatch before waiti
       },
       readRecords() {
         return {
+          native_session_id: "native-sess-b",
+          last_seq: 2,
           records: [
-            { seq: 1, kind: "request", id: "req-1", body: { inputId: capturedInputId } },
+            { seq: 1, sessionId: "native-sess-b", agentPath: [], kind: "request", direction: "toRuntime",
+              id: "req-1", body: { kind: "prompt", input: "work", inputId: capturedInputId } },
             {
-              seq: 2,
-              kind: "frame",
+              seq: 2, sessionId: "native-sess-b", agentPath: [], kind: "frame",
               body: { events: [{ kind: "turn_ended", outcome: { kind: "completed" } }] },
             },
           ],

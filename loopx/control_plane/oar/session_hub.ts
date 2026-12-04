@@ -193,6 +193,7 @@ interface ManagedSessionEntry {
   activeTurnAbort: AbortController | null;
   activeTurnId: string | null;
   readonly expectedMaxTokens?: number;
+  turnBudgetError: EffectRuntimeRequestError | null;
   readonly cleanupOverlay?: (() => void) | null;
 }
 
@@ -301,33 +302,17 @@ function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxT
   }
 }
 
-function assertDshRequestHeadersMatchBudget(
-  records: readonly RawEvent[],
-  startIndex: number,
-  expectedMaxTokens: number,
-): void {
-  for (let idx = startIndex; idx < records.length; idx += 1) {
-    const rec = records[idx] as unknown as {
-      readonly body?: {
-        readonly type?: unknown;
-        readonly native?: {
-          readonly data?: {
-            readonly header?: {
-              readonly config?: { readonly maxTokens?: unknown };
-            };
-          };
-        };
-      };
-    };
-    if (rec?.body?.type !== "session/event:request/header") continue;
-    const observed = rec.body.native?.data?.header?.config?.maxTokens;
-    if (observed !== expectedMaxTokens) {
-      throw new EffectRuntimeRequestError(
-        `DSH request header reported maxTokens=${String(observed)} instead of requested ${String(expectedMaxTokens)}`,
-        "oar_dsh_output_token_limit_unsupported",
-      );
-    }
-  }
+function dshRequestBudgetError(record: RawEvent, expectedMaxTokens: number): EffectRuntimeRequestError | null {
+  if (record.kind !== "frame" || record.body.type !== "session/event:request/header") return null;
+  const native = record.body.native as {
+    readonly data?: { readonly header?: { readonly config?: { readonly maxTokens?: unknown } } };
+  } | null;
+  const observed = native?.data?.header?.config?.maxTokens;
+  if (observed === expectedMaxTokens) return null;
+  return new EffectRuntimeRequestError(
+    `DSH request header reported maxTokens=${String(observed)} instead of requested ${String(expectedMaxTokens)}`,
+    "oar_dsh_output_token_limit_unsupported",
+  );
 }
 
 export type RuntimeResolver = (runtimeId: string) => Promise<Runtime>;
@@ -1236,6 +1221,7 @@ export class OarSessionHub {
         lastActivityMs: Date.now(),
         activeTurnAbort: null,
         activeTurnId: null,
+        turnBudgetError: null,
         expectedMaxTokens: !isScripted && runtime.id === "dsh" ? params.maxTokens : undefined,
         cleanupOverlay: dshBudgetOverlay?.cleanup ?? null,
       };
@@ -1243,6 +1229,10 @@ export class OarSessionHub {
       const unsub = session.rawEvents(
         (record: RawEvent) => {
           entry.lastActivityMs = Date.now();
+          // A long turn may evict its native request header before settlement.
+          if (entry.activeTurnAbort && entry.expectedMaxTokens !== undefined && !entry.turnBudgetError) {
+            entry.turnBudgetError = dshRequestBudgetError(record, entry.expectedMaxTokens);
+          }
           const sanitized = redactRecord(record);
           entry.records.push(sanitized);
           if (entry.records.length > entry.maxBufferedRecords) {
@@ -1343,7 +1333,7 @@ export class OarSessionHub {
           },
         )
       : null;
-    const startRecordIndex = entry.records.length;
+    entry.turnBudgetError = null;
     let grant: ReturnType<LoopxControlPlaneMcpBridge["issueTurnGrant"]> | null = null;
     try {
       grant = params.grant && entry.mcpBridge
@@ -1355,9 +1345,7 @@ export class OarSessionHub {
         ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
         signal: turnAbort.signal,
       });
-      if (entry.expectedMaxTokens !== undefined) {
-        assertDshRequestHeadersMatchBudget(entry.records, startRecordIndex, entry.expectedMaxTokens);
-      }
+      if (entry.turnBudgetError) throw entry.turnBudgetError;
       return {
         schema_version: "loopx_oar_prompt_result_v0",
         session_key: entry.sessionKey,
@@ -1632,7 +1620,7 @@ export class OarSessionHub {
     };
   }
 
-  readRecords(params: ReadRecordsParams): Record<string, unknown> {
+  readRecords(params: ReadRecordsParams) {
     const entry = this.requireEntry(params.sessionKey);
     entry.lastActivityMs = Date.now();
     const afterSeq = params.afterSeq ?? -1;

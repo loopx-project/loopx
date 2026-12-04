@@ -27,7 +27,9 @@ from ..hosts.dsh.turn_host_adapter import (
     terminal_error_reason,
     terminal_output_budget_state,
 )
-from ..hosts.oar_client import OarHostError, OarSessionClient, default_oar_client, oar_execution_engine_selected
+from ..hosts.oar_client import (
+    OarHostError, OarSessionClient, default_oar_client, is_oar_root_event, oar_execution_engine_selected,
+)
 
 EventSink = Callable[[str, dict[str, Any]], None]
 
@@ -174,7 +176,7 @@ class DshChatAdapter:
 
         def on_stream_event(event: dict[str, object]) -> None:
             nonlocal streamed_visible
-            if slot.interrupted:
+            if slot.interrupted or not is_oar_root_event(event, self.session_id):
                 return
             kind = str(event.get("kind") or "")
             if kind == "text_delta":
