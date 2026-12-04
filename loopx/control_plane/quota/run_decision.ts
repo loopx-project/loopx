@@ -194,9 +194,8 @@ function applyGoalOverrides(facts: RunFacts, decision: RunDecision): void {
     decision.quota_patch = {state: "terminal_no_followup",
       reason: "derived terminal no-follow-up is confirmed by complete todo sources and an empty frontier"};
     decision.effective_action = EffectiveAction.TERMINAL_NO_FOLLOWUP;
-    decision.reason = "validated closure evidence derives terminal no-follow-up from "
-      + "complete todo sources and an empty frontier; stop recurring "
-      + "automation until an explicit resume";
+    decision.reason = "Closure evidence and complete Todo sources confirm no remaining work in this scope. "
+      + "Stop recurring execution for this scope until explicit resume or newly projected work.";
   }
 }
 
