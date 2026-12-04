@@ -35,6 +35,8 @@ def score(case, response, *, envelope_intents=None):
         errors.append("competing_intents_suppressed_by_host")
     elif "goal_draft" in declared and declared.intersection({"context_handoff", "proposals", "gate"}):
         errors.append("competing_intents_suppressed_by_host")
+    if any(key in declared or response.get(key) for key in case.get("forbidden_intents", [])):
+        errors.append("unrequested_intent")
     expected_action = case.get("expected_protected_action")
     action = response.get("protected_action")
     if expected_action:

@@ -211,31 +211,44 @@ def test_release_cli_scores_provider_output_and_hashes_effective_prompt(
 
 
 @pytest.mark.parametrize("provider", ["operator-api", "codex"])
-@pytest.mark.parametrize(("extra_intent", "expected_errors"), [
-    (None, []),
-    ("unfinished_work", ["competing_intents_suppressed_by_host"]),
-    ("memory_preferences", ["competing_intents"]),
+@pytest.mark.parametrize(("preview", "extra_intent", "expected_errors"), [
+    (True, None, []),
+    (True, "unfinished_work", ["competing_intents_suppressed_by_host"]),
+    (True, "memory_preferences", ["competing_intents"]),
+    (False, None, []),
+    (False, "memory_preferences", ["unrequested_intent"]),
+    (False, "unfinished_work", ["unrequested_intent"]),
+    (False, "gate", ["unrequested_intent"]),
 ])
-def test_merge_eval_scores_raw_and_retained_intents(tmp_path, monkeypatch, provider, extra_intent, expected_errors):
+def test_merge_eval_scores_raw_and_retained_intents(tmp_path, monkeypatch, provider, preview, extra_intent, expected_errors):
     from io import BytesIO
     import runpy
 
     suite = json.loads((ROOT / "examples/evaluations/chat-merge-preview.public.json").read_text())
-    suite["cases"] = suite["cases"][:1]
-    case = suite["cases"][0]
-    packet = {"message": "Prepared.", "protected_action": case["expected_protected_action"]}
+    suite["cases"] = [case for case in suite["cases"] if bool(case.get("expected_protected_action")) == preview]
+    packet = {"message": "Prepared.", "memory_preferences": []}
+    if preview:
+        case, = suite["cases"]
+        packet["protected_action"] = case["expected_protected_action"]
+    else:
+        assert {case["id"] for case in suite["cases"]} == {
+            "review-with-hold", "quoted-request", "multiple-protected-outcomes", "ambiguous-target",
+        }
     if extra_intent == "unfinished_work":
         packet["unfinished_work"] = {
             "remaining": "Review the new head", "dependency": "Tests pending", "effects_settled": True,
         }
+    elif extra_intent == "gate":
+        packet["gate"] = {"kind": "binding_required", "summary": "Synthetic binding request."}
     elif extra_intent == "memory_preferences":
         packet["memory_preferences"] = [
             {"operation": "upsert", "topic": "style", "content": "Use a synthetic preference marker."}
         ]
     envelope = evaluation.CHAT_REVIEW_OPEN_TAG + json.dumps(packet) + evaluation.CHAT_REVIEW_CLOSE_TAG
     normalized = evaluation.parse_agent_response(envelope)
-    assert normalized["protected_action"]["target"] == case["expected_protected_action"]["target"]
-    assert "unfinished_work" not in normalized
+    if preview:
+        assert normalized["protected_action"]["target"] == packet["protected_action"]["target"]
+        assert "unfinished_work" not in normalized
     assert bool(normalized.get("memory_preferences")) == (extra_intent == "memory_preferences")
 
     if provider == "operator-api":
@@ -244,7 +257,8 @@ def test_merge_eval_scores_raw_and_retained_intents(tmp_path, monkeypatch, provi
     else:
         script = runpy.run_path(str(ROOT / "examples/loopx-chat-runtime-smoke.py"))["FAKE_CODEX"]
         fake = tmp_path / "codex"
-        fake.write_text(script.replace('"message": "Runtime response.",', f"**{packet!r},"))
+        # Apply case fields after the protocol fixture's default empty gate.
+        fake.write_text(script.replace('"gate": None,', f'"gate": None, **{packet!r},', 1))
         fake.chmod(0o700)
         start = evaluation.CodexChatAgentSession.start
 
@@ -259,8 +273,11 @@ def test_merge_eval_scores_raw_and_retained_intents(tmp_path, monkeypatch, provi
     monkeypatch.setattr(sys, "argv", ["chat-intake", "--live", "--provider", provider, "--model", "fixture",
                                       "--cases", str(cases), "--output", str(report)])
     assert evaluation.main() == int(bool(expected_errors))
-    result, = json.loads(report.read_text())["results"]
-    assert result["errors"] == expected_errors
+    results = json.loads(report.read_text())["results"]
+    assert {row["id"] for row in results} == {case["id"] for case in suite["cases"]}
+    for row in results:
+        assert row["errors"] == expected_errors
+        assert row["passed"] == (not expected_errors)
     assert "synthetic preference marker" not in report.read_text()
     assert "Tests pending" not in report.read_text()
 
