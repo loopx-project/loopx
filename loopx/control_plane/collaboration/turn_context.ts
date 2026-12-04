@@ -157,7 +157,7 @@ export function projectDelegationTurnItems(params: JsonObject): JsonObject {
     return_attention: peerReturnAttention(rows)};
 }
 
-export function projectDelegationTurnContext(params: JsonObject): JsonObject {
+export function projectDelegationTurnContext(params: JsonObject, contended = false): JsonObject {
   if (!Array.isArray(params.batches) || params.batches.length > 64) {
     throw new EffectRuntimeRequestError("delegation context must contain at most 64 batches");
   }
@@ -191,6 +191,7 @@ export function projectDelegationTurnContext(params: JsonObject): JsonObject {
       "These are receipt facts, not verified task completion or a priority/authority grant. " +
       "Read the full current request before assessing, executing or returning it; use the existing Inbox read/status and result consumption routes. " +
       "A linked Todo being done does not return an answer; a queued conclusion is not delivered; delivery is not requester adoption. " +
-      "Omitted items or incomplete coverage are not an empty queue. Recover unavailable receipts without replaying work or effects.",
+      "Omitted items or incomplete coverage are not an empty queue. Recover unavailable receipts without replaying work or effects." +
+      (contended ? " SQLite was busy during the agenda scan. Reread the Inbox after the writer releases the mailbox." : ""),
   }};
 }

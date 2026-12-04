@@ -329,6 +329,7 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
             update_id=update_id, attachment_refs=attachment_refs,
             request_revision=request_revision, remaining_work=remaining_work,
             workspace=workspace, registry=registry, caller_goal_ref=caller_goal_ref,
+            require_registered_agent=True,
         )
 
     if caller_goal_ref is not None:
