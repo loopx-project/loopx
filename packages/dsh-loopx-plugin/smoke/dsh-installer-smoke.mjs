@@ -195,6 +195,16 @@ try {
     delete legacy.exports['./native-operation-context']
     await writeFile(archiveManifest, JSON.stringify(legacy))
     expectSuccess(run('node', [verifier, legacy.version, expected, '--staged']))
+    delete legacy.exports['./observer']
+    legacy.version = '0.1.1-beta.5'
+    await writeFile(archiveManifest, JSON.stringify(legacy))
+    const missingObserver = run('node', [verifier, legacy.version, expected, '--staged'])
+    assert.ifError(missingObserver.error)
+    assert.notEqual(missingObserver.status, 0)
+    assert.match(missingObserver.stderr, /observer/u)
+    legacy.version = '0.1.1-beta.4'
+    await writeFile(archiveManifest, JSON.stringify(legacy))
+    expectSuccess(run('node', [verifier, legacy.version, expected, '--staged']))
     await writeFile(archiveManifest, originalManifest)
 
     expectSuccess(run('bash', [...rollback, digest]))

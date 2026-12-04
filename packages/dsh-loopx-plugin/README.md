@@ -822,8 +822,8 @@ Supply the SHA-256 you recorded when verifying the release asset or retaining
 the build. Set `DSH_BIN` to the host used for this profile. The installer
 checks the digest, package identity, and every public runtime entry point declared
 by this source checkout for the target version, plus any additional exports
-advertised by the archive. Both optional native operation modules are required
-from beta.7 onward.
+advertised by the archive. The observer export and profile row are required
+from beta.5 onward. Both optional native operation modules are required from beta.7.
 It resolves their local JavaScript imports before replacing the current plugin. It retains the
 archive in the profile, resolves the installed entry points and compares the
 installed files with the archive.

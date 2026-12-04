@@ -176,41 +176,13 @@ mv -f "$pack_dir/$archive_name" "$tarball"
 # Match the native path pnpm uses to discover the workspace. On Windows a
 # short project path and a long lockfile path produce an oversized store key.
 "$dsh_bin" plugin --profile "$PROFILE_NAME" add "file:$archive_store/$digest/$archive_name" --ignore-scripts "--dir=$profile_root"
-profile_dump="$("$dsh_bin" --profile "$PROFILE_NAME" --dump-config)" || {
+profile_dump="$pack_dir/profile.yml"
+"$dsh_bin" --profile "$PROFILE_NAME" --dump-config > "$profile_dump" || {
   echo "install: DSH profile $PROFILE_NAME could not be read back" >&2
   exit 1
 }
 
-printf '%s' "$profile_dump" | node -e '
-  const fs = require("node:fs")
-  const dump = fs.readFileSync(0, "utf8")
-  const rows = [
-    ["loopx-goalbar", "dsh-loopx-plugin"],
-    ["loopx-init-command", "dsh-loopx-plugin/init-command"],
-    ["loopx-driver", "dsh-loopx-plugin/driver"],
-    ["loopx-shadow-observer", "dsh-loopx-plugin/observer"],
-  ]
-  const packageNames = dump
-    .split(/\r?\n/u)
-    .map(line => line.match(/^\s*name:\s+(\S+)\s*$/u)?.[1])
-    .filter(name => name === "dsh-loopx-plugin" || name?.startsWith("dsh-loopx-plugin/"))
-  const expectedNames = rows.map(([, name]) => name)
-  if (JSON.stringify(packageNames) !== JSON.stringify(expectedNames)) {
-    throw new Error(`unexpected package rows: ${packageNames.join(",")}`)
-  }
-  let previous = -1
-  for (const [id, name] of rows) {
-    const position = dump.indexOf(`id: ${id}`)
-    if (position <= previous) throw new Error(`missing or unordered row ${id}`)
-    if (!dump.includes(`name: ${name}`)) throw new Error(`missing module ${name}`)
-    previous = position
-  }
-' || {
-  echo 'install: DSH profile readback did not match the Host/Client plugin contract' >&2
-  exit 1
-}
-
-"$dsh_bin" plugin --profile "$PROFILE_NAME" exec node "$SCRIPT_DIR/scripts/verify-installed.mjs" "$PACKAGE_VERSION" "$pack_dir/package" || {
+"$dsh_bin" plugin --profile "$PROFILE_NAME" exec node "$SCRIPT_DIR/scripts/verify-installed.mjs" "$PACKAGE_VERSION" "$pack_dir/package" --profile-dump "$profile_dump" || {
   echo 'install: DSH installed package did not match the built archive' >&2
   exit 1
 }

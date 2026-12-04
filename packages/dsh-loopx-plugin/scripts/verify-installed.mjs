@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 const packageName = 'dsh-loopx-plugin'
-const [version, expected, mode] = process.argv.slice(2)
+const [version, expected, mode, profileDump] = process.argv.slice(2)
 const staged = mode === '--staged'
 // Resolve from the staged package itself or from the selected DSH profile.
 const owner = createRequire(join(staged ? resolve(expected) : process.cwd(), 'package.json'))
@@ -20,10 +20,13 @@ if (staged && root !== realpathSync(expected)) {
 // Rollback archives can omit an export declaration as well as its file.
 const sourceManifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const sourceRequire = createRequire(import.meta.url)
+const semver = sourceRequire('semver')
+const hasObserver = semver.gte(version, '0.1.1-beta.5')
 const requiredEntries = new Set(Object.keys(sourceManifest.exports))
+if (!hasObserver) requiredEntries.delete('./observer')
 // These independently loaded tools first shipped in beta.7. Older compatible
 // releases still need to resolve every export they actually advertise.
-if (sourceRequire('semver').lt(version, '0.1.1-beta.7')) {
+if (semver.lt(version, '0.1.1-beta.7')) {
   requiredEntries.delete('./native-operation')
   requiredEntries.delete('./native-operation-context')
 }
@@ -58,6 +61,28 @@ function verifyDirectory(source, target) {
     else if (!readFileSync(from).equals(readFileSync(to))) {
       throw new Error(`installed package content differs: ${relative(root, to)}`)
     }
+  }
+}
+
+if (mode === '--profile-dump') {
+  const dump = readFileSync(profileDump, 'utf8')
+  const rows = [
+    ['loopx-goalbar', packageName],
+    ['loopx-init-command', packageName + '/init-command'],
+    ['loopx-driver', packageName + '/driver'],
+  ]
+  if (hasObserver) rows.push(['loopx-shadow-observer', packageName + '/observer'])
+  const names = dump.split(/\r?\n/u)
+    .map(line => line.match(/^\s*name:\s+(\S+)\s*$/u)?.[1])
+    .filter(name => name === packageName || name?.startsWith(packageName + '/'))
+  if (JSON.stringify(names) !== JSON.stringify(rows.map(([, name]) => name))) {
+    throw new Error(`unexpected package rows: ${names.join(',')}`)
+  }
+  let previous = -1
+  for (const [id] of rows) {
+    const position = dump.indexOf(`id: ${id}`)
+    if (position <= previous) throw new Error(`missing or unordered row ${id}`)
+    previous = position
   }
 }
 
