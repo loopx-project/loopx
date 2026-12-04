@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -98,6 +100,31 @@ def test_mistyped_choice_names_the_closest_match_without_listing_every_command(
     # is repeated for one mistyped word.
     assert "bootstrap-command-pack" not in result.stderr
     assert len(result.stderr) < 1000, result.stderr
+
+
+@pytest.mark.parametrize("module", ["loopx.entrypoint", "loopx.cli"])
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["stauts"],
+        ["todo", "lst", "--goal-id", "example-goal"],
+        ["quota", "--goal-id", "example-goal", "--runtime-profile", "codex"],
+    ],
+)
+def test_module_launch_help_hint_runs(tmp_path: Path, module: str, argv: list[str]) -> None:
+    # Before Python 3.14 argparse names a module launch after its file
+    # (`cli.py`). The hint printed in the error must be a command that runs.
+    environment = {**os.environ, "LOOPX_USAGE_PING": "0", "PYTHONPATH": str(REPO_ROOT)}
+    rejected = subprocess.run([sys.executable, "-m", module, *argv], cwd=tmp_path,
+                              env=environment, capture_output=True, text=True, timeout=120)
+    assert rejected.returncode == 2, rejected.stderr
+    hint = re.search(r"see: (.+?) --help\)", rejected.stderr)
+    assert hint is not None, rejected.stderr
+    assert not re.search(r"\b(cli|entrypoint)\.py\b", rejected.stderr), rejected.stderr
+    shown = subprocess.run([*shlex.split(hint.group(1)), "--help"], cwd=tmp_path,
+                           env=environment, capture_output=True, text=True, timeout=120)
+    assert shown.returncode == 0, (hint.group(1), shown.stderr)
+    assert shown.stdout.strip()
 
 
 def test_command_reference_omits_retired_demo_launchers() -> None:

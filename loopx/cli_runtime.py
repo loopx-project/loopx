@@ -119,7 +119,7 @@ class LoopXArgumentParser(argparse.ArgumentParser):
 	def error(self, message: str) -> None:
 		usage = self.format_usage()
 		if len(usage) > _ERROR_USAGE_LIMIT:
-			usage = f"usage: {self.prog} [options]  (see '{self.prog} --help')\n"
+			usage = f"usage: {self.prog} [options]  (see: {self.prog} --help)\n"
 		self.exit(2, f"{usage}{self.prog}: error: {message}\n")
 
 	def _check_value(self, action: argparse.Action, value: Any) -> None:
@@ -131,7 +131,7 @@ class LoopXArgumentParser(argparse.ArgumentParser):
 		names = [str(choice) for choice in choices]
 		close = difflib.get_close_matches(str(value), names, n=3)
 		if len(names) > _INLINE_CHOICE_LIMIT:
-			detail = f"{len(names)} choices; see '{self.prog} --help'"
+			detail = f"{len(names)} choices; see: {self.prog} --help"
 		else:
 			detail = f"choose from {', '.join(map(repr, names))}"
 		suggestion = f"; did you mean {' or '.join(map(repr, close))}?" if close else ""
@@ -207,12 +207,31 @@ def resolve_global_output_format(args: argparse.Namespace) -> str:
 	return "markdown"
 
 
+def _module_invocation_prog() -> str | None:
+	"""Name a module launch by the command that re-runs it.
+
+	Before Python 3.14 argparse names `python -m loopx.cli` after the file
+	(`cli.py`), so a usage or `--help` hint copied from an error cannot run.
+	Console scripts and other launches keep argparse's own name.
+	"""
+	main = sys.modules.get("__main__")
+	spec = getattr(main, "__spec__", None)
+	module = getattr(spec, "name", None)
+	if not isinstance(module, str) or not module.startswith("loopx") or not sys.executable:
+		return None
+	import shlex
+
+	module = module.removesuffix(".__main__")
+	return f"{shlex.quote(sys.executable)} -m {module}"
+
+
 def build_cli_parser(
 	*, parser_class: type[LoopXArgumentParser] = LoopXArgumentParser
 ) -> tuple[LoopXArgumentParser, argparse._SubParsersAction]:
 	"""Build the one canonical global grammar and return its command registrar."""
 
-	parser = parser_class(description="LoopX control-plane helper.")
+	prog = _module_invocation_prog()
+	parser = parser_class(description="LoopX control-plane helper.", **({"prog": prog} if prog else {}))
 	parser.add_argument("--version", action="version", version=f"loopx {__version__}")
 	parser.add_argument(
 		"--registry",
