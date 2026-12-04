@@ -31,6 +31,29 @@ from loopx.hosts.oar_client import (
 )
 
 
+def test_prompt_stream_distinguishes_omitted_and_unbounded_deadlines(tmp_path: Path) -> None:
+    client = OarSessionClient(
+        runtime_dir=tmp_path / "deadlines", timeout_seconds=0.2, allow_scripted_runtime=True,
+    )
+    try:
+        for unbounded in (False, True):
+            session = client.open_session({
+                "runtimeId": "scripted", "cwd": str(tmp_path),
+                "scriptedTurns": [{"delayMs": 600, "text": "Completed after the default timeout."}],
+            }, timeout=5)
+            payload = {"sessionKey": session["session_key"], "input": "Continue."}
+            if unbounded:
+                assert client.prompt_stream(payload, timeout=None)["outcome"]["kind"] == "completed"
+            else:
+                with pytest.raises(OarHostError) as exc:
+                    client.prompt_stream(payload)
+                assert exc.value.code == "oar_prompt_timeout"
+            client.close_session(str(session["session_key"]))
+    finally:
+        client.shutdown()
+        client.close_transport()
+
+
 def test_oar_execution_engine_selection_flag() -> None:
     assert oar_execution_engine_selected({}) is True
     assert oar_execution_engine_selected({OAR_EXECUTION_ENGINE_ENV: "legacy"}) is False
