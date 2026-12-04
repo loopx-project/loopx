@@ -128,6 +128,15 @@ def test_kunluncode_binding_fails_closed_for_unregistered_agent(tmp_path: Path) 
     assert kunluncode_context(tmp_path) is None
 
 
+def _settled_heartbeat():
+    return {
+        "schema_version": "quota_settlement_progress_v0",
+        "state": "settled",
+        "next_step": None,
+        "quota_spend_source": "heartbeat",
+    }
+
+
 def test_mcp_uses_kunluncode_profile_and_rejects_agent_impersonation(
     mock_goal_cli,
 ) -> None:
@@ -179,12 +188,7 @@ def test_mcp_uses_kunluncode_profile_and_rejects_agent_impersonation(
                         ),
                         "settlement_identity": identity.as_dict(),
                         "settlement_result": {"failure": None},
-                        "settlement_progress": {
-                            "schema_version": "quota_settlement_progress_v0",
-                            "state": "settled",
-                            "next_step": None,
-                            "quota_spend_source": "heartbeat",
-                        },
+                        "settlement_progress": _settled_heartbeat(),
                     }
                 )
             else:
@@ -194,12 +198,7 @@ def test_mcp_uses_kunluncode_profile_and_rejects_agent_impersonation(
                         "appended": True,
                         "settlement_identity": identity.as_dict(),
                         "settlement_result": {"failure": None},
-                        "settlement_progress": {
-                            "schema_version": "quota_settlement_progress_v0",
-                            "state": "settled",
-                            "next_step": None,
-                            "quota_spend_source": "heartbeat",
-                        },
+                        "settlement_progress": _settled_heartbeat(),
                     }
                 )
         return subprocess.CompletedProcess(command, 0, payload, "")
@@ -293,12 +292,7 @@ def test_fastmcp_complete_task_forwards_complete_task_lease_fence(
                         "completion_continuation": "active_goal",
                         "settlement_identity": identity.as_dict(),
                         "settlement_result": {"failure": None},
-                        "settlement_progress": {
-                            "schema_version": "quota_settlement_progress_v0",
-                            "state": "settled",
-                            "next_step": None,
-                            "quota_spend_source": "heartbeat",
-                        },
+                        "settlement_progress": _settled_heartbeat(),
                     }
                 )
             else:
@@ -308,12 +302,7 @@ def test_fastmcp_complete_task_forwards_complete_task_lease_fence(
                         "appended": True,
                         "settlement_identity": identity.as_dict(),
                         "settlement_result": {"failure": None},
-                        "settlement_progress": {
-                            "schema_version": "quota_settlement_progress_v0",
-                            "state": "settled",
-                            "next_step": None,
-                            "quota_spend_source": "heartbeat",
-                        },
+                        "settlement_progress": _settled_heartbeat(),
                     }
                 )
         return subprocess.CompletedProcess(command, 0, payload, "")
@@ -344,10 +333,8 @@ def test_fastmcp_complete_task_forwards_complete_task_lease_fence(
         assert not any("task-lease" in part for part in complete_command)
 
 
-def test_mcp_spends_only_after_typed_completed_state(
-    mock_goal_cli,
-) -> None:
-    control = GoalModeMCPControlPlane(
+def _claude_control_plane():
+    return GoalModeMCPControlPlane(
         GoalModeMCPConfig(
             server_name="loopx-test",
             runtime_profile="claude_code",
@@ -359,6 +346,12 @@ def test_mcp_spends_only_after_typed_completed_state(
             "agent_id": "claude",
         },
     )
+
+
+def test_mcp_spends_only_after_typed_completed_state(
+    mock_goal_cli,
+) -> None:
+    control = _claude_control_plane()
     commands: list[list[str]] = []
     control.command_prefix = lambda: ["loopx"]
 
@@ -389,18 +382,7 @@ def test_mcp_spends_only_after_typed_completed_state(
 def test_complete_task_spends_bound_to_selected_todo_and_refreshes_state(
     mock_goal_cli,
 ) -> None:
-    control = GoalModeMCPControlPlane(
-        GoalModeMCPConfig(
-            server_name="loopx-test",
-            runtime_profile="claude_code",
-            legacy_host_surface="claude_code",
-        ),
-        lambda: {
-            "goal_id": "shared-goal",
-            "registry": "/project/.loopx/registry.json",
-            "agent_id": "claude",
-        },
-    )
+    control = _claude_control_plane()
     commands: list[list[str]] = []
     control.command_prefix = lambda: ["loopx"]
 
@@ -432,12 +414,7 @@ def test_complete_task_spends_bound_to_selected_todo_and_refreshes_state(
                     "status": "done",
                     "settlement_identity": identity.as_dict(),
                     "settlement_result": {"failure": None},
-                    "settlement_progress": {
-                        "schema_version": "quota_settlement_progress_v0",
-                        "state": "settled",
-                        "next_step": None,
-                        "quota_spend_source": "heartbeat",
-                    },
+                    "settlement_progress": _settled_heartbeat(),
                 }
             )
         else:
@@ -447,12 +424,7 @@ def test_complete_task_spends_bound_to_selected_todo_and_refreshes_state(
                     "appended": True,
                     "settlement_identity": identity.as_dict(),
                     "settlement_result": {"failure": None},
-                    "settlement_progress": {
-                        "schema_version": "quota_settlement_progress_v0",
-                        "state": "settled",
-                        "next_step": None,
-                        "quota_spend_source": "heartbeat",
-                    },
+                    "settlement_progress": _settled_heartbeat(),
                 }
             )
         return subprocess.CompletedProcess(command, 0, payload, "")
@@ -511,18 +483,7 @@ def test_complete_task_spends_bound_to_selected_todo_and_refreshes_state(
 def test_complete_task_classifies_terminal_no_selection_and_fails_closed(
     mock_goal_cli,
 ) -> None:
-    control = GoalModeMCPControlPlane(
-        GoalModeMCPConfig(
-            server_name="loopx-test",
-            runtime_profile="claude_code",
-            legacy_host_surface="claude_code",
-        ),
-        lambda: {
-            "goal_id": "shared-goal",
-            "registry": "/project/.loopx/registry.json",
-            "agent_id": "claude",
-        },
-    )
+    control = _claude_control_plane()
     commands: list[list[str]] = []
     control.command_prefix = lambda: ["loopx"]
 
@@ -553,18 +514,7 @@ def test_complete_task_classifies_terminal_no_selection_and_fails_closed(
 def test_complete_task_fails_closed_on_unparseable_snapshot(
     mock_goal_cli,
 ) -> None:
-    control = GoalModeMCPControlPlane(
-        GoalModeMCPConfig(
-            server_name="loopx-test",
-            runtime_profile="claude_code",
-            legacy_host_surface="claude_code",
-        ),
-        lambda: {
-            "goal_id": "shared-goal",
-            "registry": "/project/.loopx/registry.json",
-            "agent_id": "claude",
-        },
-    )
+    control = _claude_control_plane()
     commands: list[list[str]] = []
     control.command_prefix = lambda: ["loopx"]
 
@@ -1395,6 +1345,20 @@ def test_native_controller_cli_guard_preserves_reads_and_other_goals(
     assert retirement["operation"] == "retire-global-goal"
 
 
+def _run_goal_pro(tmp_path, control, factory):
+    return run_native_goal(
+        tmp_path,
+        _native_context(tmp_path),
+        mode="goal-pro",
+        permission_mode="auto",
+        max_duration_secs=60,
+        controller_timeout_secs=120,
+        kunluncode_bin="/usr/bin/kunluncode",
+        control_plane=control,
+        client_factory=factory,
+    )
+
+
 def test_native_goal_pro_commits_only_after_verified_terminal_state(
     tmp_path: Path,
 ) -> None:
@@ -1406,17 +1370,7 @@ def test_native_goal_pro_commits_only_after_verified_terminal_state(
         clients.append(client)
         return client
 
-    result = run_native_goal(
-        tmp_path,
-        _native_context(tmp_path),
-        mode="goal-pro",
-        permission_mode="auto",
-        max_duration_secs=60,
-        controller_timeout_secs=120,
-        kunluncode_bin="/usr/bin/kunluncode",
-        control_plane=control,
-        client_factory=factory,
-    )
+    result = _run_goal_pro(tmp_path, control, factory)
 
     assert result["status"] == "committed"
     assert control.calls == [
@@ -1474,17 +1428,7 @@ def test_native_goal_prepares_released_execution_before_model_launch(
         clients.append(client)
         return client
 
-    result = run_native_goal(
-        tmp_path,
-        _native_context(tmp_path),
-        mode="goal-pro",
-        permission_mode="auto",
-        max_duration_secs=60,
-        controller_timeout_secs=120,
-        kunluncode_bin="/usr/bin/kunluncode",
-        control_plane=control,
-        client_factory=factory,
-    )
+    result = _run_goal_pro(tmp_path, control, factory)
 
     assert result["status"] == "committed"
     assert control.calls[:3] == [
@@ -1709,17 +1653,7 @@ def test_native_goal_resumes_the_same_thread_and_goal_after_interruption(
         clients.append(client)
         return client
 
-    result = run_native_goal(
-        tmp_path,
-        _native_context(tmp_path),
-        mode="goal-pro",
-        permission_mode="auto",
-        max_duration_secs=60,
-        controller_timeout_secs=120,
-        kunluncode_bin="/usr/bin/kunluncode",
-        control_plane=control,
-        client_factory=factory,
-    )
+    result = _run_goal_pro(tmp_path, control, factory)
 
     assert result["status"] == "committed"
     assert result["recovered"] is True
@@ -1751,17 +1685,7 @@ def test_native_goal_does_not_duplicate_work_when_recorded_thread_cannot_resume(
         return client
 
     with pytest.raises(KunlunAppServerError, match="recorded thread is unavailable"):
-        run_native_goal(
-            tmp_path,
-            _native_context(tmp_path),
-            mode="goal-pro",
-            permission_mode="auto",
-            max_duration_secs=60,
-            controller_timeout_secs=120,
-            kunluncode_bin="/usr/bin/kunluncode",
-            control_plane=control,
-            client_factory=factory,
-        )
+        _run_goal_pro(tmp_path, control, factory)
 
     assert clients[0].calls == ["initialize", "resume:thread-existing"]
     assert not any(call.startswith("record:") for call in control.calls)
@@ -1792,17 +1716,7 @@ def test_native_goal_pro_rejects_complete_without_verifier_pass(
         return client
 
     with pytest.raises(KunlunNativeGoalRuntimeError, match="accepted terminal"):
-        run_native_goal(
-            tmp_path,
-            _native_context(tmp_path),
-            mode="goal-pro",
-            permission_mode="auto",
-            max_duration_secs=60,
-            controller_timeout_secs=120,
-            kunluncode_bin="/usr/bin/kunluncode",
-            control_plane=control,
-            client_factory=factory,
-        )
+        _run_goal_pro(tmp_path, control, factory)
 
     assert "record:goal-pro" not in control.calls
     assert "complete:todo-native-1" not in control.calls

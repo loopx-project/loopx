@@ -40,7 +40,8 @@ function effectiveOpinions<T extends Opinion>(reviews: readonly T[], author: str
  * inline thread replies and issue comments do not establish or retire activity.
  * Dismissal retires only that actor. */
 function independentReviewEvidence(reviews: readonly ProviderOpinion[],
-  complete: boolean, author: string | null, head: string, includeCoverage: boolean): JsonObject {
+  complete: boolean, author: string | null, head: string, includeCoverage: boolean,
+  headCommitTime: number): JsonObject {
   if (!complete || !author) return {};
   const latest = new Map<string, ProviderOpinion>();
   const submitted: ProviderOpinion[] | null = includeCoverage ? [] : null;
@@ -83,7 +84,10 @@ function independentReviewEvidence(reviews: readonly ProviderOpinion[],
       latest.set(row.login, candidate);
     }
   }
-  const qualifies = (row: ProviderOpinion) => row.login !== author && row.head === head
+  // GitHub can reassign an existing review's reported commit after a force push.
+  // A review that predates the reported commit cannot establish current coverage.
+  const coversHead = (row: ProviderOpinion) => row.head === head && row.time >= headCommitTime;
+  const qualifies = (row: ProviderOpinion) => row.login !== author && coversHead(row)
     && row.state !== "DISMISSED" && row.source.is_bot === false
     && typeof row.source.association === "string" && repositoryReviewers.has(row.source.association)
     && typeof row.source.url === "string" && Boolean(row.source.url.trim());
@@ -107,7 +111,7 @@ function independentReviewEvidence(reviews: readonly ProviderOpinion[],
     // Process oldest first so an opinion change retires the prior coverage.
     for (const row of submitted.sort((a, b) => a.time - b.time || a.id - b.id)) {
       if (!logins.has(row.login)) continue;
-      if (row.head !== head || row.state === "DISMISSED") {
+      if (!coversHead(row) || row.state === "DISMISSED") {
         coverage.delete(row.login);
         continue;
       }
@@ -157,6 +161,9 @@ export function selectPrReviewConclusion(value: unknown): JsonObject {
   });
   const author = typeof request.author === "string" ? request.author.toLowerCase() : null;
   const head = requireNonEmptyString(request.head, "current head").toLowerCase();
+  const headCommitTime = typeof request.head_committed_at === "string"
+    ? parseIsoTimestamp(request.head_committed_at)?.getTime() ?? Number.NEGATIVE_INFINITY
+    : Number.NEGATIVE_INFINITY;
   const effective = effectiveOpinions(reviews, author, conclusions)
     .sort((a, b) => b.time - a.time || b.id - a.id);
   // Unformatted dissent remains dissent. A different reviewer's later approval
@@ -167,7 +174,7 @@ export function selectPrReviewConclusion(value: unknown): JsonObject {
     ?? effective[0] ?? reviews[0];
   return {index: history.length - selected.id,
     ...independentReviewEvidence(reviews, request.reviews_complete === true, author, head,
-      request.include_independent_coverage === true)};
+      request.include_independent_coverage === true, headCommitTime)};
 }
 
 export function planPrReviewApprovalCloseout(value: unknown): JsonObject {

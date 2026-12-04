@@ -12,6 +12,7 @@ import {
   cliErrorFields,
   coreRouteBin,
   resolveLoopXCommand,
+  runFile,
   runJsonCommand,
   supportedLoopXVersion,
 } from './cli.ts'
@@ -29,11 +30,22 @@ import type {
   GoalBarContinuationAdmissionV1,
 } from './goalbar/protocol.ts'
 import {
-  applyTodoUnitFoldAndPrefetch,
-  hasValidDshToolCallPairing,
-  recordDshTodoUnitAnchor,
-  validateTodoUnitObsForExecution,
+  createDefaultDshObsRunner,
+  extractTodoIdFromQuotaAndHeartbeat,
 } from './todo-unit-fold.ts'
+import {
+  anchorQueuedTodoUnit,
+  anchorTodoUnitOnSession,
+  clearTodoUnitSessionRetention,
+  foldSettledActiveTodoUnit,
+  noteTodoUnitSessionEvent,
+  rollbackQueuedTodoUnitAnchor,
+  settleTodoUnitWithCoalescing,
+} from './todo-unit-fold-coordinator.ts'
+import type {
+  TodoUnitFoldCoordinatorHost,
+  TodoUnitFoldRetentionSlice,
+} from './todo-unit-fold-coordinator.ts'
 import type {
   LoopXTodoFoldMessageSource,
   TodoUnitAnchor,
@@ -121,14 +133,12 @@ interface Reservation extends Binding {
   preserveAcrossPause: boolean
 }
 
-interface SessionDriverRetention {
+interface SessionDriverRetention extends TodoUnitFoldRetentionSlice {
   readonly agent: Agent
   paused: boolean
   goalBarPaused?: boolean
   admissionFailure?: GoalBarAdmissionFailureCategoryV1 | undefined
   reservation?: Reservation | undefined
-  todoUnitAnchors?: Map<string, TodoUnitAnchor> | undefined
-  todoUnitFolds?: Map<string, TodoUnitFoldOutcome> | undefined
 }
 
 // HMR can replace this module while the same Agent and Session keep running.
@@ -187,6 +197,7 @@ interface QueuePlan extends Binding {
   readonly turnInstanceId: string
   readonly taskBody: string
   readonly selectionRequired: boolean
+  readonly todoId?: string | undefined
 }
 
 interface WaitPlan {
@@ -635,6 +646,7 @@ async function readQuotaCapture(
   reference: string,
   options: QuotaReadOptions,
   revalidateOnly: boolean,
+  includeSelectedTodo = false,
 ): Promise<Record<string, unknown>> {
   // Entering a queued step requires the original Turn receipt. The scheduler
   // and reward memory are only used when first deciding whether to queue work.
@@ -651,7 +663,10 @@ async function readQuotaCapture(
     if (!QUOTA_REQUIRED_POINTERS.every(pointer => present.has(pointer))) {
       throw new LoopXCliError('invalid_schema', 'LoopX quota capture lacks admission fields', false)
     }
-    pointers = [...QUOTA_REQUIRED_POINTERS, ...QUOTA_OPTIONAL_POINTERS.filter(pointer => present.has(pointer))]
+    const optional = includeSelectedTodo
+      ? [...QUOTA_OPTIONAL_POINTERS, '/selected_todo']
+      : QUOTA_OPTIONAL_POINTERS
+    pointers = [...QUOTA_REQUIRED_POINTERS, ...optional.filter(pointer => present.has(pointer))]
   }
   const selected = await readQuotaSelections(
     command, reference, pointers.flatMap(pointer => ['--select', pointer]), QUOTA_SELECTION_SCHEMA, options,
@@ -889,16 +904,30 @@ export class LoopXContinuationDriver {
     this.onAdmissionChange = options.onAdmissionChange
     this.todoUnitFold = options.todoUnitFold
     this.runObsCommand = options.runObsCommand
+      ?? (options.todoUnitFold?.enabled === true
+        ? createDefaultDshObsRunner(options.runner ?? runFile)
+        : undefined)
+  }
+
+  private todoUnitCoordinatorHost(state: DriverState): TodoUnitFoldCoordinatorHost {
+    return {
+      policy: this.todoUnitFold,
+      runObsCommand: this.runObsCommand,
+      runner: this.runner,
+      isDisposed: () => this.disposed,
+      warn: message => this.warn(message),
+      ensureReady: (signal, session) => this.ensureReady(state, signal, session),
+    }
   }
 
   /** Record a Todo semantic-unit anchor pinning parent KV prefix Q before exploratory steps. */
   anchorTodoUnit(agent: Agent, input: TodoUnitAnchorInput): TodoUnitAnchor | null {
-    if (this.todoUnitFold?.enabled !== true) return null
-    const anchor = recordDshTodoUnitAnchor(agent.session, input)
-    const retained = retainedState(agent, agent.session)
-    retained.todoUnitAnchors ??= new Map()
-    retained.todoUnitAnchors.set(anchor.todoId, anchor)
-    return anchor
+    return anchorTodoUnitOnSession(
+      agent,
+      retainedState(agent, agent.session),
+      this.todoUnitFold,
+      input,
+    )
   }
 
   /**
@@ -906,74 +935,16 @@ export class LoopXContinuationDriver {
    * atomically pops contiguous suffix `[anchor..now] -> [mu + Obs(next_cmd)]` on
    * quiescent boundaries while keeping parent prefix Q byte-identical and tool pairing valid.
    */
-  async onTodoUnitSettled(agent: Agent, request: TodoUnitFoldRequest): Promise<TodoUnitFoldOutcome> {
-    const policy = this.todoUnitFold
-    if (policy?.enabled !== true) {
-      return applyTodoUnitFoldAndPrefetch(agent.session, policy, request)
-    }
+  onTodoUnitSettled(agent: Agent, request: TodoUnitFoldRequest): Promise<TodoUnitFoldOutcome> {
     const state = this.stateFor(agent)
     const retained = retainedState(agent, agent.session)
-    const foldKey = request.completionReceipt?.completionReceiptId
-      ? `${request.todoId}:${request.turnInstanceId}:${request.completionReceipt.completionReceiptId}:${request.contextEpoch}`
-      : undefined
-    const cached = foldKey !== undefined ? retained.todoUnitFolds?.get(foldKey) : undefined
-    if (cached !== undefined) {
-      return cached
-    }
-    const quiescent = agent.status === 'idle'
-      && state.commands.size === 0
-      && !inboxHasPending(agent.inbox)
-      && state.activation.pendingModelCalls.size === 0
-      && agent.id === agent.session.id
-      && agent.id === agent.session.header.id
-      && typeof agent.session.header.cwd === 'string'
-      && agent.session.header.cwd.length > 0
-      && request.quiescentBoundary !== false
-    const sessionCwd = agent.session.header.cwd
-    const storedAnchor = retained.todoUnitAnchors?.get(request.todoId)
-    const activeAnchor = request.anchor ?? storedAnchor
-    let effectiveRequest: TodoUnitFoldRequest = {
-      ...request,
-      quiescentBoundary: quiescent,
-    }
-    if (
-      quiescent
-      && typeof sessionCwd === 'string'
-      && sessionCwd.length > 0
-      && activeAnchor !== undefined
-      && activeAnchor.todoId === request.todoId
-      && activeAnchor.turnInstanceId === request.turnInstanceId
-      && activeAnchor.contextEpoch === request.contextEpoch
-      && request.completionReceipt?.exitCode === 0
-      && request.completionReceipt.todoId.trim() === request.todoId
-      && hasValidDshToolCallPairing(agent.session, activeAnchor.prefixNodeCount)
-      && this.runObsCommand !== undefined
-    ) {
-      const safeArgv = validateTodoUnitObsForExecution(request.obsNextCmd)
-      if (safeArgv !== null && request.obsNextCmd !== undefined) {
-        const obsRes = await this.runObsCommand(safeArgv, sessionCwd)
-        effectiveRequest = {
-          ...effectiveRequest,
-          obsNextCmd: {
-            ...request.obsNextCmd,
-            command: safeArgv,
-            exitCode: obsRes.exitCode,
-            output: obsRes.output,
-            timedOut: obsRes.timedOut,
-            truncated: obsRes.truncated,
-          },
-        }
-      }
-    }
-    const outcome = applyTodoUnitFoldAndPrefetch(agent.session, policy, effectiveRequest, storedAnchor)
-    if (outcome.operator === 'FoldToReceipt') {
-      retained.todoUnitAnchors?.delete(request.todoId)
-      if (foldKey !== undefined) {
-        retained.todoUnitFolds ??= new Map()
-        retained.todoUnitFolds.set(foldKey, outcome)
-      }
-    }
-    return outcome
+    return settleTodoUnitWithCoalescing(
+      this.todoUnitCoordinatorHost(state),
+      agent,
+      state,
+      retained,
+      request,
+    )
   }
 
   /** Named alias matching FoldAndPrefetch hook semantics on the real Driver. */
@@ -1004,8 +975,7 @@ export class LoopXContinuationDriver {
     state.schedulerToken = ''
     state.unchangedPolls = 0
     state.commands.clear()
-    retainedState(agent, agent.session).todoUnitAnchors?.clear()
-    retainedState(agent, agent.session).todoUnitFolds?.clear()
+    clearTodoUnitSessionRetention(retainedState(agent, agent.session))
     state.activation = foldSessionActivation(agent.session)
     this.requestEvaluation(state)
   }
@@ -1159,16 +1129,26 @@ export class LoopXContinuationDriver {
       }
       return
     }
-    if (event.type === 'user/message'
+    const matchedReservation = event.type === 'user/message'
       && state.reservation !== undefined
-      && event.data.id === state.reservation.messageId) {
+      && event.data.id === state.reservation.messageId
+    if (matchedReservation && state.reservation !== undefined) {
       state.reservation.phase = 'admitted'
+    }
+    noteTodoUnitSessionEvent(
+      retainedState(agent, agent.session),
+      event,
+      state.reservation?.turnInstanceId,
+      matchedReservation,
+    )
+    if (matchedReservation) {
       return
     }
-    if (event.type === 'turn/end'
-      && (event.data.reason.kind === 'max-tokens' || event.data.reason.kind === 'aborted')) {
-      this.setErrorPause(state, true)
-      this.cancelPending(state)
+    if (event.type === 'turn/end') {
+      if (event.data.reason.kind === 'max-tokens' || event.data.reason.kind === 'aborted') {
+        this.setErrorPause(state, true)
+        this.cancelPending(state)
+      }
     }
   }
 
@@ -1462,6 +1442,15 @@ export class LoopXContinuationDriver {
     this.clearAdmissionFailure(state)
     if (!this.ready(state) || state.agent.session !== plan.session) return true
     const message = automaticMessage(plan)
+    anchorQueuedTodoUnit({
+      agent: state.agent,
+      retained: retainedState(state.agent, plan.session),
+      policy: this.todoUnitFold,
+      goalId: plan.goalId,
+      agentId: plan.agentId,
+      turnInstanceId: plan.turnInstanceId,
+      todoId: plan.todoId,
+    })
     const reservation: Reservation = {
       messageId: message.id,
       content: message.content,
@@ -1477,6 +1466,9 @@ export class LoopXContinuationDriver {
     try {
       state.agent.followup(message)
     } catch (error: unknown) {
+      if (this.todoUnitFold?.enabled === true) {
+        rollbackQueuedTodoUnitAnchor(retainedState(state.agent, plan.session), plan.turnInstanceId)
+      }
       this.retireReservation(state)
       this.warn(`dsh-loopx-driver: could not queue same-session work: ${renderThrown(error)}`)
     }
@@ -1540,7 +1532,13 @@ export class LoopXContinuationDriver {
     }
     state.retrySelection = false
     turnInstanceId ??= this.makeTurnInstanceId()
-    const quota = await this.readQuota(command, state.agent, binding, turnInstanceId, { signal })
+    const quota = await this.readQuota(
+      command,
+      state.agent,
+      binding,
+      turnInstanceId,
+      { signal, includeSelectedTodo: this.todoUnitFold?.enabled === true },
+    )
     this.ensureReady(state, signal, session)
     if (quota.ok !== true) {
       throw new LoopXCliError(
@@ -1556,6 +1554,10 @@ export class LoopXContinuationDriver {
         'LoopX quota response did not match the bound Goal and Agent',
         false,
       )
+    }
+    if (this.todoUnitFold?.enabled === true) {
+      await this.tryFoldSettledActiveTodoUnit(command, state, binding, quota, signal)
+      this.ensureReady(state, signal, session)
     }
     if (quota.should_run !== true) {
       const wait = schedulerWait(quota, state.schedulerToken, state.unchangedPolls)
@@ -1594,6 +1596,9 @@ export class LoopXContinuationDriver {
       )
     }
     const receipt = record(quota.heartbeat_receipt)
+    const todoId = this.todoUnitFold?.enabled === true
+      ? extractTodoIdFromQuotaAndHeartbeat(quota, heartbeat)
+      : undefined
     return {
       kind: 'queue',
       ...binding,
@@ -1602,6 +1607,7 @@ export class LoopXContinuationDriver {
       taskBody: taskBodyWithRewardMemory(taskBody, quota),
       selectionRequired: (receipt?.status === 'committed' || receipt?.status === 'replayed')
         && receipt.selection_required === true && receipt.settlement_binding_owed === true,
+      ...(todoId !== undefined ? { todoId } : {}),
     }
   }
 
@@ -1720,7 +1726,11 @@ export class LoopXContinuationDriver {
     agent: Agent,
     binding: Binding,
     turnInstanceId: string,
-    { signal, revalidateOnly = false }: { signal: AbortSignal; revalidateOnly?: boolean },
+    {
+      signal,
+      revalidateOnly = false,
+      includeSelectedTodo = false,
+    }: { signal: AbortSignal; revalidateOnly?: boolean; includeSelectedTodo?: boolean },
   ): Promise<Record<string, unknown>> {
     // The 2.3 CLI supplies immutable navigation and its bounded reader. Older
     // supported CLIs continue to answer this Host-only call with raw JSON.
@@ -1756,11 +1766,32 @@ export class LoopXContinuationDriver {
     const reference = progressive ? quotaNavigationReference(quota) : undefined
     if (reference === undefined) return quota
     // Retry the exact saved page on transport loss, outside the guard retry.
-    const decision = await readQuotaCapture(command, reference, options, revalidateOnly)
+    const decision = await readQuotaCapture(
+      command, reference, options, revalidateOnly, includeSelectedTodo,
+    )
     if (!rawAdmission(decision)) {
       throw new LoopXCliError('invalid_schema', 'LoopX quota capture did not match the bound Goal', false)
     }
     return decision
+  }
+
+  private async tryFoldSettledActiveTodoUnit(
+    command: LoopXCommand,
+    state: DriverState,
+    binding: Binding,
+    quota: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    await foldSettledActiveTodoUnit({
+      host: this.todoUnitCoordinatorHost(state),
+      command,
+      agent: state.agent,
+      state,
+      retained: retainedState(state.agent, state.activation.session),
+      binding,
+      quota,
+      signal,
+    })
   }
 
   private async readSelectionReceipt(
@@ -1877,8 +1908,18 @@ export class LoopXContinuationDriver {
   }
 
   private retireReservation(state: DriverState): void {
-    if (state.reservation === undefined) return
-    state.reservation.phase = 'retired'
+    const reservation = state.reservation
+    if (reservation === undefined) return
+    if (reservation.phase !== 'admitted') {
+      const retained = retainedState(state.agent, state.activation.session)
+      if (retained.activeTodoUnit?.turnInstanceId === reservation.turnInstanceId) {
+        if (retained.activeTodoUnit.todoId !== undefined) {
+          retained.todoUnitAnchors?.delete(retained.activeTodoUnit.todoId)
+        }
+        retained.activeTodoUnit = undefined
+      }
+    }
+    reservation.phase = 'retired'
     state.reservation = undefined
   }
 
@@ -1963,13 +2004,17 @@ function watchReplacementUnload(ctx: Context): () => boolean {
   return () => moduleReplacement || (fiber !== undefined && fiber.uid !== null)
 }
 
-export function apply(ctx: Context): void {
+export function apply(
+  ctx: Context,
+  config?: { readonly todoUnitFold?: TodoUnitFoldPolicy | undefined },
+): void {
   const driver = new LoopXContinuationDriver({
     isLiveAgent: agent => ctx.agents.get(agent.id) === agent,
     resolveCommand: signal => resolvePluginLoopXCommand({ signal }),
     runDetached: operation => ctx.agents.withoutInitiator(operation),
     warn: message => { ctx.logger.warn(message) },
     onAdmissionChange: session => { goalBarCoordinator.publishAdmissionChange(session) },
+    ...(config?.todoUnitFold !== undefined ? { todoUnitFold: config.todoUnitFold } : {}),
   })
   const replacementUnload = watchReplacementUnload(ctx)
 

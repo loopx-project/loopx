@@ -471,21 +471,80 @@ def collect_registry_host_delivery_diagnosis(
         codex_delivery_expectations,
         codex_thread_observers,
     )
+    from ...hosts.agy.thread_activity import (
+        antigravity_delivery_evidence,
+        antigravity_delivery_expectations,
+        antigravity_thread_observers,
+        installed_antigravity_watchdogs,
+    )
 
-    # Only an installed app automation carries a cadence. A Goal bound to a CLI
-    # TUI or IDE thread keeps its own loop, so reporting such a lane here would
-    # permanently read "unverified" and teach operators to ignore the check.
-    observers = codex_thread_observers()
-    observers = (
-        {CODEX_APP_BINDING_SURFACE: observers[CODEX_APP_BINDING_SURFACE]}
-        if CODEX_APP_BINDING_SURFACE in observers
+    # Only an installed app automation or LaunchAgent watchdog carries a cadence.
+    # Interactive CLI/TUI/IDE threads without a scheduled watchdog keep their own
+    # loop, so reporting them here would permanently read "unverified".
+    codex_observers = codex_thread_observers()
+    observers: dict[str, HostThreadObserver] = (
+        {CODEX_APP_BINDING_SURFACE: codex_observers[CODEX_APP_BINDING_SURFACE]}
+        if CODEX_APP_BINDING_SURFACE in codex_observers
         else {}
     )
+    agy_watchdogs = installed_antigravity_watchdogs()
+    measured_goals: list[Mapping[str, Any]] = list(goals)
+    if agy_watchdogs:
+        agy_observers = antigravity_thread_observers()
+        watchdog_keys = set(agy_watchdogs)
+        filtered_goals: list[Mapping[str, Any]] = []
+        for goal in goals:
+            if not isinstance(goal, Mapping):
+                filtered_goals.append(goal)
+                continue
+            goal_id = str(goal.get("id") or "").strip()
+            coordination = goal.get("coordination")
+            if not isinstance(coordination, Mapping):
+                filtered_goals.append(goal)
+                continue
+            raw_bindings = coordination.get("thread_agent_bindings")
+            if not isinstance(raw_bindings, list):
+                filtered_goals.append(goal)
+                continue
+            kept_bindings: list[Any] = []
+            for raw in raw_bindings:
+                if not isinstance(raw, Mapping):
+                    kept_bindings.append(raw)
+                    continue
+                surface = str(raw.get("host_surface") or "").strip()
+                agent_id = str(raw.get("agent_id") or "").strip()
+                thread_id = str(raw.get("thread_id") or "").strip()
+                if surface in agy_observers:
+                    if not thread_id or not agent_id:
+                        observers[surface] = agy_observers[surface]
+                        kept_bindings.append(raw)
+                    elif (goal_id, agent_id, thread_id) in watchdog_keys:
+                        observers[surface] = agy_observers[surface]
+                        kept_bindings.append(raw)
+                else:
+                    kept_bindings.append(raw)
+            filtered_goals.append(
+                {
+                    **goal,
+                    "coordination": {
+                        **coordination,
+                        "thread_agent_bindings": kept_bindings,
+                    },
+                }
+            )
+        measured_goals = filtered_goals
+
     return collect_host_delivery_diagnosis(
-        goals,
+        measured_goals,
         observers=observers,
-        expectations=codex_delivery_expectations,
-        evidence=codex_delivery_evidence,
+        expectations=lambda scopes: {
+            **antigravity_delivery_expectations(scopes),
+            **codex_delivery_expectations(scopes),
+        },
+        evidence=lambda scopes: {
+            **antigravity_delivery_evidence(scopes),
+            **codex_delivery_evidence(scopes),
+        },
         max_lanes=max_lanes,
     )
 

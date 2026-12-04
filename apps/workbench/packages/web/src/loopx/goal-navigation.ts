@@ -8,7 +8,7 @@ import { goalOf } from './launch';
 export const GOALS_BOARD_HASH = '#/board';
 
 /** The disclosures of the in-place Goal reader. */
-export const GOAL_SECTIONS = ['overview', 'tasks', 'files', 'acceptance'] as const;
+export const GOAL_SECTIONS = ['overview', 'tasks', 'files', 'acceptance', 'conversations'] as const;
 export type GoalSection = (typeof GOAL_SECTIONS)[number];
 const goalSection = (value: string | null | undefined): GoalSection | null =>
   (GOAL_SECTIONS as readonly string[]).includes(value ?? '') ? value as GoalSection : null;

@@ -40,12 +40,21 @@
     },
     {
       "id": "ARC-PLAN-B-SERVER-PG",
-      "retired_in": "PR #9223 (Open)",
+      "retired_in": "2.4.x (#9223 Merged)",
       "evidence_refs": [
         "#9223"
       ],
       "component": "In-repo server-side PostgreSQL RLS storage & RemoteAuthority HTTP server",
       "replacement": "Extracted to private loopx-cloud; OSS keeps File/SQLite + openPostgresqlStore SPI + outbound RemoteAuthority client"
+    },
+    {
+      "id": "ARC-LOOCHAT-STANDALONE-SURFACE",
+      "retired_in": "2.4.x (#9890)",
+      "evidence_refs": [
+        "#9890"
+      ],
+      "component": "Standalone @loopx/loochat evaluation target (rubric_v0 line 6.5)",
+      "replacement": "Folded into unified apps/workbench single-workbench convergence (rubric_v1 line 6.5)"
     }
   ]
 }

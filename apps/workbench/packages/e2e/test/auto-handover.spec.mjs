@@ -83,8 +83,8 @@ test('manual exhausted card offers one-click lightweight fork continuation and m
     await page.getByRole('button', { name: '用 Agent 3 · gemini-pro 分叉继续', exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: /Agent 2/ }).count(), 0);
     await page.getByRole('button', { name: '换其他模型', exact: true }).click();
-    await page.locator('.fork-subchat-dialog').waitFor();
-    await page.locator('.fork-subchat-dialog').getByRole('button', { name: '取消' }).click();
+    await page.locator('.handoff-composer').waitFor();
+    await page.locator('.handoff-composer').getByRole('button', { name: '取消' }).click();
     await page.getByRole('button', { name: '用 Agent 3 · gemini-pro 分叉继续', exact: true }).click();
     const next = await wait(async () => (await request('/api/threads')).find(t => t.forkedFrom === source.id));
     assert.equal(next.agent, 'agy3'); assert.equal(next.model, 'gemini-pro');

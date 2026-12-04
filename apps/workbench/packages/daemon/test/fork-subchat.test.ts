@@ -421,3 +421,91 @@ test('rejected model or forkTag validation with worktree leaves zero orphan git 
     await h.close();
   }
 });
+
+test('lightweight fork accepts images (with text or image-only), validates effort before creating threads, and rejects non-image models', async () => {
+  const PNG_1X1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+  const h = await setup();
+  try {
+    const root = await h.manager.createThread({ agent: 'pi-a', cwd: h.dir, title: '接力带图主线' });
+    await h.manager.startTurn(root.id, { text: '主线先排查接口', fromUser: true });
+    await h.idle(root.id);
+
+    const threadsBefore = h.manager.listThreads().length;
+    const badRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkKind: 'handoff',
+      agent: 'pi-b',
+      model: 'fake/plain',
+      firstMessage: '看图',
+      images: [{ data: PNG_1X1, mimeType: 'image/png' }],
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal(h.manager.listThreads().length, threadsBefore, 'rejected image fork must not leave an orphan thread');
+
+    const withTextRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkKind: 'handoff',
+      agent: 'pi-b',
+      firstMessage: '结合这张图继续定位',
+      images: [{ data: PNG_1X1, mimeType: 'image/png' }],
+    });
+    assert.equal(withTextRes.status, 201);
+    const withText = await withTextRes.json();
+    assert.equal(withText.title, '结合这张图继续定位');
+    await h.idle(withText.id);
+    const withTextStart = h.store.listEventsOfType(withText.id, 'turn.started')[0];
+    assert.ok(withTextStart);
+    assert.equal(Array.isArray(withTextStart.data.images) && withTextStart.data.images.length, 1);
+    assert.match(String(withTextStart.data.text), /<loochat-fork-anchor>/);
+    assert.equal(String(withTextStart.data.displayText ?? ''), '结合这张图继续定位');
+
+    const imageOnlyRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkKind: 'handoff',
+      agent: 'pi-b',
+      images: [{ data: PNG_1X1, mimeType: 'image/png' }],
+    });
+    assert.equal(imageOnlyRes.status, 201);
+    const imageOnly = await imageOnlyRes.json();
+    assert.equal(imageOnly.title, '接力带图主线（继续）');
+    await h.idle(imageOnly.id);
+    const imageOnlyStart = h.store.listEventsOfType(imageOnly.id, 'turn.started')[0];
+    assert.ok(imageOnlyStart);
+    assert.equal(Array.isArray(imageOnlyStart.data.images) && imageOnlyStart.data.images.length, 1);
+    assert.match(String(imageOnlyStart.data.text), /<loochat-fork-anchor>/);
+    assert.match(String(imageOnlyStart.data.text), /主线先排查接口/);
+    assert.equal(String(imageOnlyStart.data.displayText ?? ''), '');
+
+    const threadsBeforeBadEffort = h.manager.listThreads().length;
+    const badEffortRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkKind: 'handoff',
+      agent: 'pi-b',
+      model: 'fake/think',
+      effort: 'bogus-effort',
+    });
+    assert.equal(badEffortRes.status, 400);
+    assert.equal(h.manager.listThreads().length, threadsBeforeBadEffort, 'invalid effort must not leave an orphan thread');
+
+    const withEffortRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkKind: 'handoff',
+      agent: 'pi-b',
+      model: 'fake/think',
+      effort: 'high',
+      continueFromSource: true,
+    });
+    assert.equal(withEffortRes.status, 201);
+    const withEffort = await withEffortRes.json();
+    assert.equal(withEffort.model, 'fake/think');
+    assert.equal(withEffort.effort, 'high');
+    await h.idle(withEffort.id);
+  } finally {
+    await h.close();
+  }
+});

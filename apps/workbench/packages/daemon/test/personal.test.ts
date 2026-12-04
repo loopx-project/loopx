@@ -1101,9 +1101,11 @@ test('daily summaries keep the same parent and thread links across a title chang
       let parentId: string | undefined;
       let childId: string | undefined;
       if (seedLegacy) {
-        const parent = h.service.create({ text: `今日 TODO ${month}-${day}`, owner: 'me' });
-        const child = h.service.create({ text: 'Release follow-up', parentId: parent.id, owner: 'me' });
-        h.store.linkTodoThread(child.id, work.id);
+        const legacyRun = await h.manager.createThread({ agent: 'claude', cwd: h.cwd, title: `今日 TODO ${month}-${day}` });
+        h.store.saveSummaryRun('legacy-summary-run', legacyRun.id, 1);
+        const parent = h.service.create({ text: `今日 TODO ${month}-${day}`, owner: 'me' }, legacyRun.id);
+        h.service.update(parent.id, { rev: parent.rev, note: '## 做完了什么\n无\n## 还没做完的\nFollow up on a release\n## 需要你决定的\n无' }, legacyRun.id);
+        const child = h.service.create({ text: 'Release follow-up', parentId: parent.id, owner: 'me', threads: [work.id] }, legacyRun.id);
         parentId = parent.id;
         childId = child.id;
       }
@@ -1137,6 +1139,54 @@ test('daily summaries keep the same parent and thread links across a title chang
       assert.deepEqual(h.store.todoThreadIds(child.id), [work.id]);
     } finally { await h.close(); }
   }
+});
+
+test('first daily summary keeps same-name manual items and their user notes independent across languages', async () => {
+  const now = new Date();
+  const month = now.getMonth() + 1, day = now.getDate();
+  const date = [month, day].map(part => String(part).padStart(2, '0')).join('-');
+  const h = await setup();
+  try {
+    const work = await h.manager.createThread({ agent: 'claude', cwd: h.outside, title: 'Ship cross-language summary fix' });
+    await h.manager.startTurn(work.id, { text: 'Ship cross-language summary fix' });
+    await wait(() => h.store.getThread(work.id)?.status === 'idle');
+
+    const manualRes = await h.api('/api/todos', 'POST', { text: `今日 TODO ${month}-${day}` });
+    assert.equal(manualRes.status, 201);
+    const manual = await manualRes.json();
+    const noteRes = await h.api(`/api/todos/${manual.id}`, 'PATCH', { rev: manual.rev, note: '用户的独立备注' });
+    assert.equal(noteRes.status, 200);
+
+    const start = async (input: Record<string, unknown>) => {
+      const response = await h.api('/api/todos/summary', 'POST', input);
+      assert.equal(response.status, 201);
+      const thread = await response.json();
+      await wait(() => h.store.getThread(thread.id)?.status === 'idle');
+      return thread;
+    };
+
+    // First summary of the day runs from the English plan page; it must not hijack the manual Chinese item.
+    await start({ days: 1, title: 'Summary of today', heading: `${date} Today's TODO`, dailyParent: true });
+    const roots = () => h.store.listTodos().filter(todo => !todo.parentId);
+    assert.equal(roots().length, 2);
+    const summaryParent = roots().find(todo => todo.id !== manual.id)!;
+    assert.ok(summaryParent);
+    assert.equal(summaryParent.text, `${date} Today's TODO`);
+    assert.equal(h.store.todoNote(manual.id).text, '用户的独立备注');
+    assert.deepEqual(h.store.listTodos().filter(todo => todo.parentId === manual.id), []);
+    assert.deepEqual(h.store.todoThreadIds(manual.id), []);
+    const summaryChildren = () => h.store.listTodos().filter(todo => todo.parentId === summaryParent.id);
+    assert.equal(summaryChildren().length, 1);
+    assert.deepEqual(h.store.todoThreadIds(summaryChildren()[0].id), [work.id]);
+    assert.match(h.store.todoNote(summaryParent.id).text, /## 还没做完的/);
+
+    // Subsequent runs (daemon default & Japanese plan page) reuse the bound summary parent and still leave the manual item alone.
+    await start({ days: 1 });
+    await start({ days: 1, title: '今日のまとめ', heading: `${date} 今日の TODO`, dailyParent: true });
+    assert.deepEqual(roots().map(todo => todo.id).sort(), [manual.id, summaryParent.id].sort());
+    assert.equal(h.store.todoNote(manual.id).text, '用户的独立备注');
+    assert.deepEqual(h.store.listTodos().filter(todo => todo.parentId === manual.id), []);
+  } finally { await h.close(); }
 });
 
 test('subscription CLI and API validate kinds/refs, deduplicate, cap at twenty and let explicit unsubscribe win', async () => {

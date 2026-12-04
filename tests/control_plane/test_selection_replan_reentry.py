@@ -626,7 +626,7 @@ def test_inline_replan_failure_reports_the_actual_receipt(
     tmp_path, monkeypatch, capsys, provider, failure_stage, limit,
 ):
     from loopx.cli import main
-    from loopx.cli_commands import quota
+    from loopx.cli_commands import quota, quota_result_delivery
     from loopx.control_plane.turn_driver import codex_context, decision_capture
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
@@ -737,7 +737,7 @@ def test_inline_replan_failure_reports_the_actual_receipt(
         elif failure_stage == "registration":
             patch.setattr(codex_context, "record_native_claim_source", fail_registration)
         elif failure_stage in {"capture", "long_no_capture", "long_diagnostic_reference_io"}:
-            patch.setattr(quota, "_prepare_quota_result_context", fail_capture)
+            patch.setattr(quota_result_delivery, "_quota_result_context_activation", fail_capture)
         else:
             patch.setattr(quota, "build_live_quota_should_run_decision", fail_collection)
         code = main([*cli_prefix, "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",

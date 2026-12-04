@@ -49,12 +49,16 @@ def _run(
     }
 
 
-def test_empty_runtime_is_fail_closed_observation(tmp_path: Path) -> None:
-    observation = build_stride_observation(
+def _observe_agent_stride(tmp_path):
+    return build_stride_observation(
         tmp_path,
         goal_id=GOAL_ID,
         agent_id=AGENT_ID,
     )
+
+
+def test_empty_runtime_is_fail_closed_observation(tmp_path: Path) -> None:
+    observation = _observe_agent_stride(tmp_path)
 
     assert observation["schema_version"] == STRIDE_OBSERVATION_SCHEMA_VERSION
     assert observation["lineage"]["source_run_count"] == 0
@@ -64,35 +68,35 @@ def test_empty_runtime_is_fail_closed_observation(tmp_path: Path) -> None:
     assert observation["authority"]["segment_disposition"] == "unknown"
 
 
+def _bounded_progress_run(*, classification, outcome, minutes_ago):
+    return _run(
+        classification=classification,
+        outcome=outcome,
+        minutes_ago=minutes_ago,
+    )
+
+
 def test_derives_delivery_and_authority_from_run_receipts(
     tmp_path: Path,
 ) -> None:
     _write_run_index(
         tmp_path,
         [
-            _run(
+            _bounded_progress_run(
                 classification="bounded_replan_progress",
                 outcome="outcome_progress",
                 minutes_ago=180,
             ),
-            _run(
+            _bounded_progress_run(
                 classification="exact_head_review_delivered_3206",
                 outcome="outcome_progress",
                 minutes_ago=60,
             ),
-            _run(
-                classification="monitor_watch",
-                outcome="surface_only",
-                minutes_ago=1,
-            ),
+            _bounded_progress_run(classification="monitor_watch", outcome="surface_only", minutes_ago=1),
         ],
     )
 
-    observation = build_stride_observation(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    observation = _observe_agent_stride(tmp_path)
 
     assert observation["lineage"]["source_run_count"] == 3
     assert observation["delivery"]["material_slices"] == 2
@@ -107,19 +111,11 @@ def test_stale_evidence_reports_settlement_lag_signal(tmp_path: Path) -> None:
     _write_run_index(
         tmp_path,
         [
-            _run(
-                classification="monitor_watch",
-                outcome="surface_only",
-                minutes_ago=12 * 60,
-            )
+            _bounded_progress_run(classification="monitor_watch", outcome="surface_only", minutes_ago=12 * 60)
         ],
     )
 
-    observation = build_stride_observation(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    observation = _observe_agent_stride(tmp_path)
 
     assert observation["delivery"]["evidence_fresh"] is False
     assert observation["mismatch_signals"] == ["settlement_lag"]
@@ -147,11 +143,7 @@ def test_other_agent_runs_are_not_attributed(tmp_path: Path) -> None:
         ],
     )
 
-    observation = build_stride_observation(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    observation = _observe_agent_stride(tmp_path)
 
     assert observation["lineage"]["source_run_count"] == 0
 
@@ -182,35 +174,31 @@ def test_boundary_observation_stays_shadow_only_across_segment_states(
     states: dict[str, list[dict]] = {
         "no_receipts": [],
         "mid_segment_fresh": [
-            _run(
+            _bounded_progress_run(
                 classification="bounded_progress_report",
                 outcome="outcome_progress",
                 minutes_ago=90,
             ),
-            _run(
+            _bounded_progress_run(
                 classification="bounded_progress_report",
                 outcome="outcome_progress",
                 minutes_ago=30,
             ),
         ],
         "after_authority_marker": [
-            _run(
+            _bounded_progress_run(
                 classification="bounded_progress_report",
                 outcome="outcome_progress",
                 minutes_ago=120,
             ),
-            _run(
+            _bounded_progress_run(
                 classification="bounded_replan_progress",
                 outcome="outcome_progress",
                 minutes_ago=60,
             ),
         ],
         "stale_evidence": [
-            _run(
-                classification="monitor_watch",
-                outcome="surface_only",
-                minutes_ago=12 * 60,
-            ),
+            _bounded_progress_run(classification="monitor_watch", outcome="surface_only", minutes_ago=12 * 60),
         ],
     }
     for name, rows in states.items():
@@ -266,11 +254,7 @@ def test_boundary_missing_metrics_stay_unknown_not_inferred_from_prose(
         ],
     )
 
-    observation = build_stride_observation(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    observation = _observe_agent_stride(tmp_path)
 
     assert observation["lineage"]["source_run_count"] == 2
     assert observation["delivery"]["material_slices"] == 0
@@ -290,32 +274,20 @@ def test_boundary_authority_changes_require_explicit_markers(
     _write_run_index(
         tmp_path / "with_markers",
         [
-            _run(
+            _bounded_progress_run(
                 classification="bounded_progress_report",
                 outcome="outcome_progress",
                 minutes_ago=240,
             ),
-            _run(
-                classification="surface_status_note",
-                outcome="surface_only",
-                minutes_ago=180,
-            ),
-            _run(
+            _bounded_progress_run(classification="surface_status_note", outcome="surface_only", minutes_ago=180),
+            _bounded_progress_run(
                 classification="bounded_replan_progress",
                 outcome="outcome_progress",
                 minutes_ago=120,
             ),
-            _run(
-                classification="monitor_watch",
-                outcome="surface_only",
-                minutes_ago=60,
-            ),
-            _run(
-                classification="operator_gate_deferred",
-                outcome="surface_only",
-                minutes_ago=30,
-            ),
-            _run(
+            _bounded_progress_run(classification="monitor_watch", outcome="surface_only", minutes_ago=60),
+            _bounded_progress_run(classification="operator_gate_deferred", outcome="surface_only", minutes_ago=30),
+            _bounded_progress_run(
                 classification="exact_head_review_delivered",
                 outcome="outcome_progress",
                 minutes_ago=5,
@@ -335,17 +307,9 @@ def test_boundary_authority_changes_require_explicit_markers(
     _write_run_index(
         tmp_path / "without_markers",
         [
-            _run(
-                classification="surface_status_note",
-                outcome="surface_only",
-                minutes_ago=120,
-            ),
-            _run(
-                classification="monitor_watch",
-                outcome="surface_only",
-                minutes_ago=60,
-            ),
-            _run(
+            _bounded_progress_run(classification="surface_status_note", outcome="surface_only", minutes_ago=120),
+            _bounded_progress_run(classification="monitor_watch", outcome="surface_only", minutes_ago=60),
+            _bounded_progress_run(
                 classification="exact_head_review_delivered",
                 outcome="outcome_progress",
                 minutes_ago=10,
@@ -388,17 +352,13 @@ def test_boundary_unknown_classifications_stay_no_change(
     _write_run_index(
         tmp_path,
         [
-            _run(
+            _bounded_progress_run(
                 classification="bounded_progress_report",
                 outcome="outcome_progress",
                 minutes_ago=120,
             ),
-            _run(
-                classification=classification,
-                outcome="surface_only",
-                minutes_ago=60,
-            ),
-            _run(
+            _bounded_progress_run(classification=classification, outcome="surface_only", minutes_ago=60),
+            _bounded_progress_run(
                 classification="exact_head_review_delivered",
                 outcome="outcome_progress",
                 minutes_ago=10,
@@ -406,11 +366,7 @@ def test_boundary_unknown_classifications_stay_no_change(
         ],
     )
 
-    observation = build_stride_observation(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    observation = _observe_agent_stride(tmp_path)
 
     assert observation["authority"]["bounded_slices_since_change"] == 3
 
@@ -431,17 +387,13 @@ def test_boundary_controlled_authority_classifications_reset_stride(
     _write_run_index(
         tmp_path,
         [
-            _run(
+            _bounded_progress_run(
                 classification="bounded_progress_report",
                 outcome="outcome_progress",
                 minutes_ago=120,
             ),
-            _run(
-                classification=classification,
-                outcome="surface_only",
-                minutes_ago=60,
-            ),
-            _run(
+            _bounded_progress_run(classification=classification, outcome="surface_only", minutes_ago=60),
+            _bounded_progress_run(
                 classification="exact_head_review_delivered",
                 outcome="outcome_progress",
                 minutes_ago=10,
@@ -449,11 +401,7 @@ def test_boundary_controlled_authority_classifications_reset_stride(
         ],
     )
 
-    observation = build_stride_observation(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    observation = _observe_agent_stride(tmp_path)
 
     assert observation["authority"]["bounded_slices_since_change"] == 1
 
@@ -464,16 +412,8 @@ def test_boundary_projection_replays_byte_identical(tmp_path: Path) -> None:
     # twice in two different runtime roots, with timestamps far from the
     # evidence-freshness boundary so wall-clock drift cannot flip a signal.
     rows = [
-        _run(
-            classification="bounded_replan_progress",
-            outcome="outcome_progress",
-            minutes_ago=300,
-        ),
-        _run(
-            classification="bounded_progress_report",
-            outcome="outcome_progress",
-            minutes_ago=45,
-        ),
+        _bounded_progress_run(classification="bounded_replan_progress", outcome="outcome_progress", minutes_ago=300),
+        _bounded_progress_run(classification="bounded_progress_report", outcome="outcome_progress", minutes_ago=45),
     ]
     roots = [tmp_path / "runtime_alpha", tmp_path / "runtime_beta"]
     for root in roots:

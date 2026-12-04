@@ -12,6 +12,381 @@ export interface GeneralSettings {
   autoArchiveDays: AutoArchiveDays;
   /** List every conversation the agents on this machine already have; off: only LoopX Goal conversations. */
   autoImportLocal: boolean;
+  /** Let Steward read and search local Workbench and CLI sessions on demand (read-only). Defaults to true. */
+  ledgerCapture?: boolean;
+  /** Enable automatic Steward supervision for explicitly granted tasks. Defaults to false. */
+  supervisionEnabled?: boolean;
+}
+
+import type { CoreActionKind, CoreActionRiskLevel } from './loopx/actions';
+
+export type StewardLedgerPhase = 'running' | 'needs_user' | 'blocked' | 'idle_open' | 'done_recent';
+export type StewardGovernanceTier = 'goal' | 'supervised' | 'observed';
+
+export interface StewardSourceHealthEntry {
+  status: 'ok' | 'stale' | 'unavailable';
+  reason?: string;
+  error?: string;
+  scannedAt?: string | null;
+  itemCount?: number;
+}
+
+export interface StewardCoreGoalProjection {
+  goalId: string;
+  status: string;
+  activationState: string;
+  waitingOn: string | null;
+  userTodosOpen: number;
+  agentTodosOpen: number;
+  topTodo: string | null;
+  recommendedAction: string | null;
+  linkedThreadIds: string[];
+  linkedTaskIds: string[];
+}
+
+export interface StewardLedgerItem {
+  id: string;
+  kind: 'core_goal' | 'workbench_thread' | 'local_session';
+  governanceTier?: StewardGovernanceTier;
+  phase: StewardLedgerPhase;
+  title: string;
+  agent: string;
+  cwd: string;
+  updatedAt: string | null;
+  goalId: string | null;
+  goalTitle: string | null;
+  linkedGoalId?: string | null;
+  taskId?: string | null;
+  taskStatus?: string | null;
+  promotedGoalId?: string | null;
+  supervisionFenced?: boolean;
+  summary: string | null;
+  chainIds: string[];
+  task?: {
+    taskId: string;
+    planId: string | null;
+    status: string;
+    doneWhen: string[];
+    ownerStep: StewardOwnerStep | null;
+    workspacePolicy: string;
+    queuedBehindTaskId: string | null;
+    promotedGoalId?: string | null;
+    promotedAt?: string | null;
+    supervisionFenced?: boolean;
+  } | null;
+  coreGoal?: StewardCoreGoalProjection | null;
+  jumpTarget:
+    | { kind: 'goal'; goalId: string; threadId?: string | null }
+    | { kind: 'thread'; threadId: string }
+    | { kind: 'local_session'; agent: string; sessionId: string; cwd: string }
+    | null;
+}
+
+export interface StewardLedgerSnapshot {
+  revision: string;
+  generatedAt: string;
+  ledgerCapture: boolean;
+  sourceHealth: {
+    coreGoals?: StewardSourceHealthEntry;
+    workbenchThreads: StewardSourceHealthEntry;
+    localSessions: StewardSourceHealthEntry;
+  };
+  sources?: {
+    coreGoals: StewardSourceHealthEntry;
+    workbenchThreads: StewardSourceHealthEntry;
+    localSessions: StewardSourceHealthEntry;
+  };
+  coverage: {
+    coreGoals?: 'complete' | 'unavailable';
+    workbenchThreads: 'complete' | 'unavailable';
+    localSessions: 'complete' | 'unavailable';
+  };
+  counts: Record<StewardLedgerPhase, number>;
+  tierCounts?: Record<StewardGovernanceTier, number>;
+  items: StewardLedgerItem[];
+  nextCursor: string | null;
+}
+
+export interface StewardPromoteTaskInput {
+  mode: 'attach' | 'create';
+  goalId?: string;
+  title?: string;
+  objective?: string;
+  completion?: string;
+  boundary?: string;
+  permission?: 'read_only' | 'workspace_auto';
+  cwd?: string;
+  agent?: string;
+}
+
+export interface StewardPromoteTaskResult {
+  task: {
+    id: string;
+    title: string;
+    status: string;
+    threadId: string | null;
+    promotedGoalId: string | null;
+    promotedAt: string | null;
+    supervisionFenced: boolean;
+  };
+  mode: 'attach' | 'create';
+  goalId: string;
+  goalTitle: string;
+  threadId: string | null;
+  proposalId: string | null;
+  alreadyPromoted: boolean;
+  supervisionFenced: true;
+  promotedAt: string;
+}
+
+export interface StewardSessionFindHit {
+  id: string;
+  kind: 'workbench_thread' | 'local_session';
+  title: string;
+  agent: string;
+  cwd: string;
+  updatedAt: string | null;
+  phase: StewardLedgerPhase;
+  goalId: string | null;
+  snippet: string;
+  jumpTarget:
+    | { kind: 'thread'; threadId: string }
+    | { kind: 'local_session'; agent: string; sessionId: string; cwd: string };
+}
+
+export interface StewardSessionsFindResult {
+  query: string;
+  revision: string;
+  indexStatus: 'ready' | 'rebuilding';
+  sourceHealth: StewardLedgerSnapshot['sourceHealth'];
+  hits: StewardSessionFindHit[];
+}
+
+export interface StewardSessionReadChunk {
+  index: number;
+  role: 'user' | 'assistant' | 'tool' | 'summary';
+  ts: string | null;
+  text: string;
+}
+
+export interface StewardSessionReadResult {
+  id: string;
+  kind: 'workbench_thread' | 'local_session';
+  title: string;
+  agent: string;
+  cwd: string;
+  updatedAt: string | null;
+  imported: boolean;
+  mode: 'outline' | 'recent_turns' | 'turn_range';
+  chunks: StewardSessionReadChunk[];
+  nextCursor: string | null;
+}
+
+export type StewardOwnerStep = 'money' | 'outward' | 'irreversible';
+
+export interface StewardConcernRecord {
+  id: string;
+  title: string;
+  conditionSummary: string;
+  targetThreadId: string | null;
+  originLaneKey: string;
+  status: 'open' | 'reported' | 'cancelled';
+  reportText: string | null;
+  reportEvidence: string | null;
+  acknowledgedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  closedAt: string | null;
+}
+
+export interface StewardFollowupRecord {
+  id: string;
+  prompt: string;
+  dueAt: string;
+  everyMinutes: number | null;
+  threadId: string | null;
+  status: 'scheduled' | 'due' | 'fired' | 'cancelled';
+  lastFiredAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StewardReviewFinding {
+  severity: 'blocking' | 'advisory';
+  criterion: string;
+  detail: string;
+}
+
+export type StewardInlineCard =
+  | {
+      id: string;
+      kind: 'plan_approval';
+      planId: string;
+      title: string;
+      ownerSteps: StewardOwnerStep[];
+      tasks: Array<{
+        taskId: string;
+        title: string;
+        objective: string;
+        doneWhen: string[];
+        cwd: string;
+        agent: string;
+        ownerStep: StewardOwnerStep | null;
+      }>;
+      createdAt: string;
+    }
+  | {
+      id: string;
+      kind: 'thread_approval';
+      approvalId: string;
+      threadId: string;
+      threadTitle: string;
+      title: string;
+      options: Array<{ optionId: string; name: string; kind: string }>;
+    }
+  | {
+      id: string;
+      kind: 'thread_input';
+      inputId: string;
+      threadId: string;
+      threadTitle: string;
+      inputKind: 'question' | 'plan';
+      title: string;
+      plan?: string;
+      questions: UserQuestion[];
+    }
+  | {
+      id: string;
+      kind: 'concern_report';
+      concernId: string;
+      title: string;
+      reportText: string;
+      reportEvidence: string | null;
+      targetThreadId: string | null;
+      closedAt: string | null;
+    }
+  | {
+      id: string;
+      kind: 'followup_due';
+      followupId: string;
+      prompt: string;
+      dueAt: string;
+      everyMinutes: number | null;
+      threadId: string | null;
+    }
+  | {
+      id: string;
+      kind: 'free_text_question';
+      threadId: string;
+      threadTitle: string;
+      turnId: string;
+      question: string;
+      options: string[];
+      verbatimVerified: true;
+      detectedAt: string;
+    }
+  | {
+      id: string;
+      kind: 'supervision_alert';
+      alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+      threadId: string;
+      threadTitle: string;
+      turnId: string | null;
+      summary: string;
+      detail: string | null;
+      retryCount: number;
+      detectedAt: string;
+    }
+  | {
+      id: string;
+      kind: 'review_escalated';
+      taskId: string;
+      threadId: string | null;
+      title: string;
+      reworkCount: number;
+      maxReworkRounds: number;
+      summary: string;
+      findings: StewardReviewFinding[];
+      doneWhen: string[];
+      updatedAt: string;
+    }
+  | {
+      id: string;
+      kind: 'core_action_proposal';
+      proposalId: string;
+      actionKind: CoreActionKind;
+      summary: string;
+      status: string;
+      goalId: string | null;
+      parameters: Record<string, unknown>;
+      evidence: string[];
+      availableTransitions: string[];
+      permissionClassification: string | null;
+      riskLevel: CoreActionRiskLevel;
+      requiresConfirmation: boolean;
+      stale: boolean;
+      gate: { kind: string; summary: string; nextAction: string | null } | null;
+      error: string | null;
+      regeneratedFrom: string | null;
+      createdAt: string | null;
+      updatedAt: string | null;
+    };
+
+export type StewardSupervisionAction = 'retry' | 'continue' | 'review' | 'rework' | 'answer_choice';
+
+export interface StewardSupervisionGrant {
+  taskId: string;
+  threadId: string | null;
+  scopeCwd: string;
+  scopeRevision: string;
+  actions: StewardSupervisionAction[];
+  grantedAt: string;
+  revokedAt: string | null;
+  revokedReason: string | null;
+  updatedAt: string;
+}
+
+export interface StewardSurfaceItem {
+  id: string;
+  kind: 'task' | 'thread';
+  taskId: string | null;
+  threadId: string | null;
+  title: string;
+  agent: string;
+  cwd: string;
+  status: string;
+  summary: string | null;
+  doneWhen: string[];
+  queuedBehindTaskId: string | null;
+  supervisionGrant?: StewardSupervisionGrant | null;
+  updatedAt: string;
+}
+
+export interface StewardSurfaceSourceHealth {
+  status: 'ok' | 'unavailable';
+  itemCount?: number;
+  error?: string;
+}
+
+export interface StewardSurfaceSnapshot {
+  generatedAt: string;
+  supervisionEnabled?: boolean;
+  counts: {
+    needsYou: number;
+    coreActions?: number;
+    inProgress: number;
+    stewardReviewing: number;
+    openConcerns: number;
+    dueFollowups: number;
+  };
+  sources?: {
+    coreActions?: StewardSurfaceSourceHealth;
+  };
+  inlineCards: StewardInlineCard[];
+  inProgress: StewardSurfaceItem[];
+  stewardReviewing: StewardSurfaceItem[];
+  concerns: StewardConcernRecord[];
+  followups: StewardFollowupRecord[];
 }
 import type { DraftModelPreference, ModelPreferencePatch } from '../../daemon/src/model-preferences';
 export type { DraftModelPreference } from '../../daemon/src/model-preferences';
@@ -570,12 +945,13 @@ export interface SignalMaterialRead {
   material: SignalMaterial;
   content: string | null;
 }
-/** A signal the channel kept on a matter, and where it went. */
+export interface SignalReviewCursor { at: string; key: string }
+/** A signal the channel archived, and where it went. */
 export interface MatterSignal {
   key: string;
   at: string;
   summary: string | null;
-  disposition: { outcome: 'filtered' | 'delivered' | 'router'; reason?: string; pending?: boolean };
+  disposition: { outcome: 'filtered' | 'delivered' | 'router' | 'unconfirmed' | 'withdrawn'; reason?: string; pending?: boolean };
   source?: SignalSource | null;
   meeting?: SignalMeeting | null;
   material?: SignalMaterial | null;
@@ -1313,6 +1689,91 @@ export class Api {
 
   generalSettings(): Promise<GeneralSettings> { return this.request('GET', '/api/general-settings'); }
   saveGeneralSettings(value: GeneralSettings): Promise<GeneralSettings> { return this.request('PUT', '/api/general-settings', value); }
+  stewardLedger(opts: { cursor?: string | null; limit?: number; includeDoneSince?: string } = {}, signal?: AbortSignal): Promise<StewardLedgerSnapshot> {
+    const q = new URLSearchParams();
+    if (opts.cursor) q.set('cursor', opts.cursor);
+    if (opts.limit !== undefined) q.set('limit', String(opts.limit));
+    if (opts.includeDoneSince) q.set('includeDoneSince', opts.includeDoneSince);
+    const suffix = q.toString();
+    return this.request('GET', `/api/steward/ledger${suffix ? `?${suffix}` : ''}`, undefined, { signal });
+  }
+  stewardFindSessions(query: string, opts: { repo?: string; agent?: string; limit?: number } = {}, signal?: AbortSignal): Promise<StewardSessionsFindResult> {
+    const q = new URLSearchParams({ q: query });
+    if (opts.repo) q.set('repo', opts.repo);
+    if (opts.agent) q.set('agent', opts.agent);
+    if (opts.limit !== undefined) q.set('limit', String(opts.limit));
+    return this.request('GET', `/api/steward/sessions/find?${q}`, undefined, { signal });
+  }
+  stewardReadSession(
+    kind: 'workbench_thread' | 'local_session',
+    id: string,
+    opts: { agent?: string; mode?: 'outline' | 'recent_turns' | 'turn_range'; cursor?: string; maxChars?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<StewardSessionReadResult> {
+    const q = new URLSearchParams({ kind, id });
+    if (opts.agent) q.set('agent', opts.agent);
+    if (opts.mode) q.set('mode', opts.mode);
+    if (opts.cursor) q.set('cursor', opts.cursor);
+    if (opts.maxChars !== undefined) q.set('maxChars', String(opts.maxChars));
+    return this.request('GET', `/api/steward/sessions/read?${q}`, undefined, { signal });
+  }
+  stewardSurface(signal?: AbortSignal): Promise<StewardSurfaceSnapshot> {
+    return this.request('GET', '/api/steward/surface', undefined, { signal });
+  }
+  stewardApprovePlan(planId: string): Promise<{ id: string; tasks: unknown[] }> {
+    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, {});
+  }
+  stewardRejectPlan(planId: string, reason?: string): Promise<{ id: string; cancelledCount: number }> {
+    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, reason ? { reason } : {});
+  }
+  stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null }> {
+    return this.request('POST', `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`, {});
+  }
+  stewardAckConcern(concernId: string): Promise<StewardConcernRecord> {
+    return this.request('POST', `/api/steward/concerns/${encodeURIComponent(concernId)}/ack`, {});
+  }
+  stewardCancelConcern(concernId: string): Promise<StewardConcernRecord> {
+    return this.request('POST', `/api/steward/concerns/${encodeURIComponent(concernId)}/cancel`, {});
+  }
+  stewardAckFollowup(followupId: string, expectedDueAt?: string): Promise<StewardFollowupRecord> {
+    return this.request('POST', `/api/steward/followups/${encodeURIComponent(followupId)}/ack`, expectedDueAt ? { expectedDueAt } : {});
+  }
+  stewardCancelFollowup(followupId: string): Promise<StewardFollowupRecord> {
+    return this.request('POST', `/api/steward/followups/${encodeURIComponent(followupId)}/cancel`, {});
+  }
+  stewardAnswerFreeTextQuestion(threadId: string, answer: string): Promise<{ threadId: string; turnId: string | null }> {
+    return this.request('POST', `/api/steward/supervision/questions/${encodeURIComponent(threadId)}/answer`, { answer });
+  }
+  stewardDismissFreeTextQuestion(threadId: string): Promise<{ threadId: string; dismissed: boolean }> {
+    return this.request('POST', `/api/steward/supervision/questions/${encodeURIComponent(threadId)}/dismiss`, {});
+  }
+  stewardDismissAlert(threadId: string): Promise<{ threadId: string; dismissed: boolean }> {
+    return this.request('POST', `/api/steward/supervision/alerts/${encodeURIComponent(threadId)}/dismiss`, {});
+  }
+  stewardDismissCoreAction(proposalId: string): Promise<{ proposalId: string; dismissed: boolean; dismissedAt: string }> {
+    return this.request('POST', `/api/steward/core-actions/${encodeURIComponent(proposalId)}/dismiss`, {});
+  }
+  stewardReviewTask(
+    taskId: string,
+    body: { action?: 'accept' | 'rework'; feedback?: string } = {},
+  ): Promise<unknown> {
+    return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
+  }
+  stewardPromoteTask(taskId: string, body: StewardPromoteTaskInput): Promise<StewardPromoteTaskResult> {
+    return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/promote-goal`, body);
+  }
+  stewardSupervisionGrants(activeOnly = false): Promise<{ grants: StewardSupervisionGrant[] }> {
+    return this.request('GET', `/api/steward/supervision/grants${activeOnly ? '?activeOnly=true' : ''}`);
+  }
+  stewardGrantTaskSupervision(
+    taskId: string,
+    body: { actions?: StewardSupervisionAction[]; scopeCwd?: string } = {},
+  ): Promise<StewardSupervisionGrant> {
+    return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/grant`, body);
+  }
+  stewardRevokeTaskSupervision(taskId: string, reason?: string): Promise<StewardSupervisionGrant> {
+    return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/revoke`, reason ? { reason } : {});
+  }
   exploreSources(): Promise<ExploreSource[]> { return this.request('GET', '/api/personal/explore/sources'); }
   startExplore(sources: ExploreSourceId[]): Promise<{ id: string }> { return this.request('POST', '/api/personal/explore', { sources }); }
   exploreStatus(): Promise<ExploreStatus | null> { return this.request('GET', '/api/personal/explore'); }
@@ -1338,6 +1799,17 @@ export class Api {
   larkStatus(): Promise<LarkChannelStatus> { return this.request('GET', '/api/personal/channels/lark/status'); }
   runLark(): Promise<LarkChannelStatus> { return this.request('POST', '/api/personal/channels/lark/run'); }
   searchLark(kind: 'people' | 'chats', q: string): Promise<LarkSearchResult[]> { return this.request('GET', `/api/personal/channels/lark/search?kind=${kind}&q=${encodeURIComponent(q)}`); }
+  signalReviewCount(): Promise<{ count: number }> {
+    return this.request('GET', '/api/personal/signals?outcome=unconfirmed&view=count');
+  }
+  signalReviewPage(after?: SignalReviewCursor): Promise<{ signals: MatterSignal[]; nextCursor: SignalReviewCursor | null }> {
+    const query = new URLSearchParams({ outcome: 'unconfirmed' });
+    if (after) { query.set('afterAt', after.at); query.set('afterKey', after.key); }
+    return this.request('GET', '/api/personal/signals?' + query);
+  }
+  reconcileSignal(key: string): Promise<{ key: string; disposition: MatterSignal['disposition'] }> {
+    return this.request('POST', `/api/personal/signals/${encodeURIComponent(key)}/reconcile`, {});
+  }
   matterSignals(matterId: string): Promise<{ signals: MatterSignal[] }> { return this.request('GET', `/api/personal/signals?matterId=${encodeURIComponent(matterId)}`); }
   readSignalMaterial(key: string): Promise<SignalMaterialRead> { return this.request('GET', `/api/personal/signals/${encodeURIComponent(key)}/material`); }
   todoNote(id: string): Promise<TodoNote> { return this.request('GET', `/api/todos/${id}/note`); }
@@ -1853,18 +2325,24 @@ export class Api {
       worktree?: boolean;
       agent?: string;
       model?: string | null;
+      effort?: string | null;
+      speed?: string | null;
       grouped?: boolean;
       lightweight?: boolean;
       continueFromSource?: boolean;
       forkKind?: 'fork' | 'handoff' | 'ask' | null;
       forkTag?: string | null;
       firstMessage?: string;
+      images?: OutgoingImage[];
+      references?: string[];
     } = {},
   ): Promise<Thread> {
     const body = {
       ...(opts.turnId ? { turnId: opts.turnId } : {}),
       ...(opts.agent ? { agent: opts.agent } : {}),
       ...(opts.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
+      ...(opts.speed !== undefined ? { speed: opts.speed } : {}),
       ...(opts.worktree ? { worktree: true } : {}),
       ...(opts.grouped ? { grouped: true } : {}),
       ...(opts.lightweight ? { lightweight: true } : {}),
@@ -1872,6 +2350,8 @@ export class Api {
       ...(opts.forkKind ? { forkKind: opts.forkKind } : {}),
       ...(typeof opts.forkTag === 'string' && opts.forkTag.trim() ? { forkTag: opts.forkTag.trim() } : {}),
       ...(typeof opts.firstMessage === 'string' && opts.firstMessage.trim() ? { firstMessage: opts.firstMessage.trim() } : {}),
+      ...(opts.images?.length ? { images: opts.images } : {}),
+      ...(opts.references?.length ? { references: opts.references } : {}),
     };
     return this.request('POST', `/api/threads/${threadId}/fork`, Object.keys(body).length ? body : undefined);
   }

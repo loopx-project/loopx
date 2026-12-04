@@ -6,7 +6,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -18,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from examples.fixture_support import assert_public_safe_payload  # noqa: E402
 from loopx.capabilities.issue_fix.pr_lifecycle import (  # noqa: E402
     ISSUE_FIX_PR_LIFECYCLE_MONITOR_SCHEMA_VERSION,
     build_issue_fix_pr_lifecycle_monitor_packet,
@@ -36,15 +36,6 @@ from loopx.rollout_event_log import (  # noqa: E402
 from loopx.status import parse_active_state_todos  # noqa: E402
 
 
-PRIVATE_PATTERNS = [
-    re.compile(r"/Users/[A-Za-z0-9._-]+/"),
-    re.compile(r"/home/[A-Za-z0-9._-]+/"),
-    re.compile(r"/private/"),
-    re.compile(r"[A-Za-z]:\\\\Users\\\\"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._-]+"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-]
-
 FORBIDDEN_VALUES = [
     "raw issue body text that must stay gated",
     "full issue comment text that must stay gated",
@@ -56,16 +47,7 @@ FORBIDDEN_VALUES = [
 
 
 def assert_public_safe(payload: dict[str, Any] | str) -> None:
-    text = (
-        payload
-        if isinstance(payload, str)
-        else json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    )
-    for pattern in PRIVATE_PATTERNS:
-        if pattern.search(text):
-            raise AssertionError(f"payload matched private pattern {pattern.pattern!r}")
-    leaked = [value for value in FORBIDDEN_VALUES if value in text]
-    assert not leaked, leaked
+    assert_public_safe_payload(payload, FORBIDDEN_VALUES)
 
 
 def run_cli(
@@ -122,6 +104,19 @@ def assert_packet_shape(packet: dict[str, Any]) -> None:
     assert packet["domain_state_projection"]["path_recorded"] is False
     assert packet["validation"]["ok"] is True, packet
     assert_public_safe(packet)
+
+
+def _execute_merged_gate_review(review_base_args, gate_merged_metadata_path, registry_path, runtime_root):
+    return run_cli(
+        [
+            *review_base_args,
+            "--metadata-json",
+            str(gate_merged_metadata_path),
+            "--execute",
+        ],
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+    )
 
 
 def check_lifecycle(provider: str) -> None:
@@ -603,16 +598,7 @@ def check_lifecycle(provider: str) -> None:
             str(project),
         ]
         unacknowledged_review = json.loads(
-            run_cli(
-                [
-                    *review_base_args,
-                    "--metadata-json",
-                    str(gate_merged_metadata_path),
-                    "--execute",
-                ],
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-            ).stdout
+            _execute_merged_gate_review(review_base_args, gate_merged_metadata_path, registry_path, runtime_root).stdout
         )
         assert unacknowledged_review["terminal"] is False, unacknowledged_review
         assert unacknowledged_review["owner_acknowledged"] is False, (
@@ -668,16 +654,7 @@ def check_lifecycle(provider: str) -> None:
         )
 
         reconciled_review = json.loads(
-            run_cli(
-                [
-                    *review_base_args,
-                    "--metadata-json",
-                    str(gate_merged_metadata_path),
-                    "--execute",
-                ],
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-            ).stdout
+            _execute_merged_gate_review(review_base_args, gate_merged_metadata_path, registry_path, runtime_root).stdout
         )
         assert reconciled_review["reconciled"] is True, reconciled_review
         assert reconciled_review["write_performed"] is True, reconciled_review
@@ -700,16 +677,7 @@ def check_lifecycle(provider: str) -> None:
         assert_public_safe(reconciled_review)
 
         repeated_review = json.loads(
-            run_cli(
-                [
-                    *review_base_args,
-                    "--metadata-json",
-                    str(gate_merged_metadata_path),
-                    "--execute",
-                ],
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-            ).stdout
+            _execute_merged_gate_review(review_base_args, gate_merged_metadata_path, registry_path, runtime_root).stdout
         )
         assert repeated_review["already_reconciled"] is True, repeated_review
         assert repeated_review["write_performed"] is False, repeated_review

@@ -189,6 +189,12 @@ top-level packages:
   versus `FoldAndPrefetch` support, stdio/encoding requirements, and stop/pause
   fence fidelity—never claiming autonomous execution or budget enforcement a host
   cannot verify.
+  V1 declares local pointer reads, session identity, captured-file delta, and
+  lifecycle-hook delta independently. Branch folding, in-process span folding,
+  and trajectory size observation require their own host evidence. Existing v0
+  descriptors remain readable. `loopx host-mode-plan --host-identity` reports the
+  registered descriptor for a known visible host alongside its operator-supplied
+  readiness inputs.
 - **Consolidating `loopx/*_goal_mode/` into `loopx/hosts/`:** migrate the `9`
   top-level `loopx/*_goal_mode/` packages (`6` migrated into `loopx/hosts/`:
   `hosts/agy`, `hosts/dsh`, `hosts/kiro_cli`, `hosts/opencode`, `hosts/opencode2`,
@@ -701,7 +707,7 @@ subsystem was not performed. Section 8 records the focused audit.
 | RFC | Stream | Current boundary | Next slice / acceptance |
 | --- | --- | --- | --- |
 | [Complete State Recovery and Controlled Reactivation v0](complete-state-recovery-v0.md) | S2/S10 | Accepted; backup create, configuration-only isolated recovery, and bounded M1 `backup-state verify` + packaged Settings/Capability Center inert File/SQLite audit (`execution_authority_granted=false`, v0 held) exist; M2 capture consistency and M3 reactivation do not | M2: capture-consistency and byte/quiescent-checkpoint invariants; M3: recover one packaged local File/SQLite Goal, continue unfinished work, and record recovered/lost work, human cost, holds, owner reuse, and zero protected duplicate operations |
-| [Composable State Machines and Recovery Verification v0](composable-state-machines-recovery-verification-v0.md) | S2/S3/S10 | Design only; local conformance is reusable evidence | P1: one typed boundary, then ownership/writeback/settlement fault sequences and conditional progress; production entrypoint and real-backend evidence |
+| [Verify Tree: Layered Verification for Semantic State Machines and System Evolution v0](verify-tree-v0.md) | S2/S3/S10 | Design only; local conformance is reusable evidence | P1: one typed boundary, then ownership/writeback/settlement fault sequences and conditional progress; production entrypoint and real-backend evidence |
 | [Agent Loop Effect Interpreter](agent-loop-effect-interpreter-v0.md) | S2 | Accepted; core implemented, adoption continues | P0: reuse effect/recovery, cover R1 partial commits; retain domain-local replan ACK |
 | [Controller / Executor and Unified Work Contract](controller-executor-unified-contract-v0.md) | S2/S4/S6/S7/S11 | Design only; schema cutover and dual-session behavior unimplemented | P1: C1–C9 converge one contract, exact differential context, role binding, shared lifecycle and benchmark/App adoption; require independent outcomes and complete costs before default promotion |
 | [Recoverable History Working Sets and Context Policy Extensions v0](history-working-set-context-policy-v0.md) | S2/S4/S6/S8/S11 | Proposal only; #8450 details T02, with no history policy or plugin port shipped | Coordinate with active C1; qualify one final model-input consumer and same-capture recovery, then source-bound optional history views, extension lifecycle and matched outcome/complete-cost (including control-plane tax) evidence before promotion |

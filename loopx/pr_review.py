@@ -881,6 +881,14 @@ def _review_conclusion(
     ]
     history = {"head": head_oid, "author": pr_author,
         "reviews_complete": pr.get("reviews_complete") is True, "reviews": review_rows}
+    head_committed_at = next((
+        commit["committedDate"] for commit in _as_list(pr.get("commits"))
+        if isinstance(commit, Mapping)
+        and str(commit.get("oid") or "").casefold() == head_oid.casefold()
+        and isinstance(commit.get("committedDate"), str)
+    ), None)
+    if head_committed_at is not None:
+        history["head_committed_at"] = head_committed_at
     model_reports: list[tuple[str, str] | None] = []
     if include_model_coverage:
         from .capabilities.pr_review_queue.model_coverage import published_review_model

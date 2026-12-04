@@ -115,10 +115,18 @@ export class SummaryService {
     const parent = daily && this.store.transaction(() => {
       const existing = this.store.summaryParent(daily.day);
       if (existing) return existing;
+      // Only adopt a legacy same-day parent when a pre-binding summary thread wrote its note;
+      // manual items that happen to share a daily heading stay untouched.
+      const legacySummaries = this.store.legacySummaryThreadIds();
+      if (!legacySummaries.size) return undefined;
       const start = dayStart(0, now), end = dayStart(-1, now);
-      const legacy = this.store.listTodos().filter(todo => !todo.parentId && todo.owner === 'me' && !todo.proposed
-        && todo.createdAt >= start && todo.createdAt < end && (todo.text === heading || dailyHeadings.includes(todo.text)))
-        .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id))[0];
+      const legacy = this.store.listTodos().filter(todo => {
+        if (todo.parentId || todo.owner !== 'me' || todo.proposed) return false;
+        if (todo.createdAt < start || todo.createdAt >= end) return false;
+        if (todo.text !== heading && !dailyHeadings.includes(todo.text)) return false;
+        const noteThreadId = this.store.todoNote(todo.id).threadId;
+        return Boolean(noteThreadId && legacySummaries.has(noteThreadId));
+      }).sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id))[0];
       if (legacy) this.store.bindSummaryParent(daily.day, legacy.id);
       return legacy;
     });

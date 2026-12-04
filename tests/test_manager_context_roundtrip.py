@@ -1,5 +1,6 @@
 """One delegation automatically returns a conclusion without a second question."""
 
+from contextlib import closing
 import json
 import os
 import threading
@@ -29,6 +30,7 @@ from loopx.capabilities.manager_context.roundtrip import (
     report,
     reply_status,
 )
+from loopx.chat_action_store import ChatActionStore
 from loopx.chat_store import ChatSessionStore
 from loopx.control_plane.collaboration import conversation_scope
 
@@ -97,7 +99,7 @@ def private_snapshot(frozen_private_reply, tmp_path):
 
     def read(*, expected_status=200, session_id=session["session_id"], headers=None, path=None, raw=False, **query):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request("GET", path or f"/api/chat/sessions/{session_id}?{urlencode(query)}",
                                headers=headers or {})
             response = connection.getresponse()
@@ -107,8 +109,6 @@ def private_snapshot(frozen_private_reply, tmp_path):
             payload = json.loads(body)
             assert response.status == expected_status, payload
             return payload
-        finally:
-            connection.close()
 
     try:
         yield read
@@ -381,6 +381,160 @@ def flow(tmp_path):
         return session, turn, receipt
 
     return tmp_path, registry, store, create
+
+
+@pytest.mark.parametrize("peer_database", ["exclusive_writer", "unavailable"])
+@pytest.mark.parametrize("exact", [False, True], ids=["legacy", "source-session"])
+def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_database, exact, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.capabilities.manager_context.roundtrip import _route, register
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import read_inbox, request
+
+    root, registry, store, create = flow
+    config = json.loads(registry.read_text())
+    if exact:
+        config.update(profile_id="source_session_v1", session_bindings=[], session_receipts=[], lifetime_receipts=[])
+        config["goals"][0].update(status="active", goal_instance_id="ginst_" + "a" * 32)
+    config["goals"][0]["coordination"]["registered_agents"].append("reviewer")
+    registry.write_text(json.dumps(config))
+    session, turn, chat = create()
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Check an independent input",
+             "context": "Keep the original route", "constraints": [], "inputs": [],
+             "acceptance": ["Inspect the evidence"], "return_requirement": "Return the finding"}
+    peer = request(root, registry, "research", "worker", "reviewer", "independent-peer", brief)
+    assert peer["request_id"] != chat["request_id"]
+    acknowledge(root, "research", "reviewer", peer["request_id"], "adopt", "Review the peer input", registry=registry)
+    path = _root(root) / "roundtrips" / (chat["request_id"] + ".json")
+    saved = path.read_bytes()
+    database = _root(root) / DATABASE
+    rid = chat["request_id"]
+    sid = session["session_id"]
+    acknowledge(root, "research", "worker", rid, "adopt", "Review the original input", registry=registry)
+    report(root, "research", "worker", rid, "conclusion", "Verified the original evidence", registry=registry)
+    unopened_session, unopened_turn, unopened = create()
+
+    class InterruptedAfterAppend(BaseException):
+        pass
+
+    def no_external_delivery(*_):
+        pytest.fail("An owner-only return cannot send an external message")
+
+    append_message = store.append_message
+
+    def interrupt_after_append(*args, **kwargs):
+        message = append_message(*args, **kwargs)
+        if kwargs.get("origin") == "manager_followup":
+            raise InterruptedAfterAppend()
+        return message
+
+    initial_clock = datetime.now(timezone.utc)
+    recovery_clock = initial_clock + timedelta(seconds=3)
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(store, "append_message", interrupt_after_append)
+        with pytest.raises(InterruptedAfterAppend):
+            drain(root, registry, store, no_external_delivery, now=initial_clock)
+    [committed] = [message for message in store.messages(sid) if message.get("origin") == "manager_followup"]
+
+    def original_readback():
+        register(root, chat, session, turn)
+        route = _route(root, chat)
+        assert route["session_id"] == session["session_id"]
+        assert route["client_turn_id"] == turn["client_turn_id"]
+        assert path.read_bytes() == saved
+        reopened = ChatSessionStore(root)
+        with monkeypatch.context() as recovery:
+            if exact:
+                state = _root(root) / "replies" / rid / "conclusion.delivery.json"
+                admitted = state.read_bytes()
+                assert json.loads(admitted)["status"] == "admitted"
+                with monkeypatch.context() as invalid_readback:
+                    invalid_readback.setattr(reopened, "read_history_message",
+                        lambda *_: {**committed, "turn_id": "different-turn"})
+                    assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 0
+                assert state.read_bytes() == admitted
+
+                def unexpected_append(*args, **kwargs):
+                    pytest.fail("Recovering an existing private result must not append another message")
+
+                recovery.setattr(reopened, "append_message", unexpected_append)
+            assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 1
+        assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 0
+        messages = project_chat_return_deliveries(root, sid, reopened.messages(sid), source_store=reopened, registry=registry)
+        [returned] = [message for message in messages if message.get("origin") == "manager_followup"]
+        assert returned["message_id"] == committed["message_id"] and returned["turn_id"] == turn["turn_id"]
+        assert returned["return_delivery"]["status"] == "delivered"
+
+        def publish_update():
+            return report(root, "research", "worker", rid, "conclusion", "Verified a correction after restart",
+                          update_id="correction", registry=registry)
+
+        update = publish_update()
+        assert update["status"] == "queued_for_original_conversation" and update["result_key"] != "conclusion"
+        assert publish_update()["result_key"] == update["result_key"]
+        assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 1
+        assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 0
+        messages = project_chat_return_deliveries(root, sid, reopened.messages(sid), source_store=reopened, registry=registry)
+        returns = [message for message in messages if message.get("origin") == "manager_followup"]
+        assert [message["return_delivery"]["status"] for message in returns] == ["delivered", "delivered"]
+        assert {message["turn_id"] for message in returns} == {turn["turn_id"]}
+        assert returns[1]["text"].startswith("Verified a correction after restart")
+
+        unopened_id = unopened["request_id"]
+        if exact:
+            # With a Chat action store, the CLI records the read in a second
+            # runtime call after checking the receiver's linked work.
+            ChatActionStore(store.root / "actions")
+        [offered] = read_inbox(root, registry, "research", "worker", request_id=unopened_id)["items"]
+        assert offered["request_id"] == unopened_id
+        assert acknowledge(root, "research", "worker", unopened_id, "adopt",
+                           "Assess the newly read evidence", registry=registry)["decision"] == "adopt"
+        report(root, "research", "worker", unopened_id, "conclusion", "Verified a second original request",
+               registry=registry)
+        assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 1
+        [second] = [message for message in reopened.messages(unopened_session["session_id"])
+                    if message.get("origin") == "manager_followup"]
+        assert second["turn_id"] == unopened_turn["turn_id"]
+
+    if peer_database == "exclusive_writer":
+        with closing(sqlite3.connect(database)) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            try:
+                original_readback()
+            finally:
+                writer.rollback()
+    else:
+        offline = database.with_suffix(".offline")
+        database.rename(offline)
+        try:
+            original_readback()
+            assert not database.exists()
+            with pytest.raises(OSError, match="peer mailbox database is missing"):
+                report(root, "research", "reviewer", peer["request_id"], "conclusion", "Peer input verified",
+                       registry=registry)
+            peer_route = path.with_name(peer["request_id"] + ".json")
+            prior_route = peer_route.read_bytes() if peer_route.exists() else None
+            [peer_entry] = (_root(root) / "entries").glob(f"*/{peer['request_id']}.json")
+            original = json.loads(peer_entry.read_bytes())
+            _write(peer_route, {**json.loads(saved), **{key: original[key]
+                   for key in ("request_id", "source_id", "agent_id")}})
+            try:
+                with pytest.raises(ValueError, match="context return route identity mismatch"):
+                    acknowledge(root, "research", "reviewer", peer["request_id"], "defer", "Cannot confirm ownership",
+                                registry=registry)
+                with pytest.raises(ValueError, match="peer return route identity conflict"):
+                    report(root, "research", "reviewer", peer["request_id"], "conclusion", "Peer input verified",
+                           registry=registry)
+            finally:
+                if prior_route is None:
+                    peer_route.unlink()
+                else:
+                    peer_route.write_bytes(prior_route)
+            assert not (_root(root) / "replies" / peer["request_id"] / "conclusion.json").exists()
+        finally:
+            offline.rename(database)
 
 
 @pytest.mark.parametrize("external", [False, True], ids=["owner", "original-audience"])
@@ -1048,10 +1202,7 @@ def test_legacy_route_is_recovered_only_from_exact_persisted_chat_receipt(flow):
     )
 
 
-def test_ambiguous_provider_write_is_not_blindly_resent(flow):
-    root, registry, store, create = flow
-    _, _, r = create(True)
-    rid = r["request_id"]
+def _adopt_research_reply(root, rid):
     acknowledge(root, "research", "worker", rid, "adopt", "Checked")
     report(
         root,
@@ -1061,6 +1212,13 @@ def test_ambiguous_provider_write_is_not_blindly_resent(flow):
         "conclusion",
         "Processed with a recorded validation result.",
     )
+
+
+def test_ambiguous_provider_write_is_not_blindly_resent(flow):
+    root, registry, store, create = flow
+    _, _, r = create(True)
+    rid = r["request_id"]
+    _adopt_research_reply(root, rid)
     calls = []
 
     def ambiguous(*args):
@@ -1148,6 +1306,16 @@ def test_accepted_return_with_missing_original_route_terminates_without_resend(f
     assert sender.sends == 1 and path.read_bytes() == saved
 
 
+def _provider_reply_attempt():
+    return {
+        "schema_version": "manager_return_delivery_attempt_v0",
+        "provider": "lark",
+        "message_ref": "om_provider_reply",
+        "intent_digest": "sha256:" + "a" * 64,
+        "provider_receipt": "sha256:" + "b" * 64,
+    }
+
+
 def test_known_provider_locator_is_verified_after_restart_without_resend(flow, monkeypatch):
     from loopx.capabilities.manager_context import roundtrip
 
@@ -1163,15 +1331,7 @@ def test_known_provider_locator_is_verified_after_restart_without_resend(flow, m
     root, registry, store, create = flow
     session, _, receipt = create(True)
     rid = receipt["request_id"]
-    acknowledge(root, "research", "worker", rid, "adopt", "Checked")
-    report(
-        root,
-        "research",
-        "worker",
-        rid,
-        "conclusion",
-        "Processed with a recorded validation result.",
-    )
+    _adopt_research_reply(root, rid)
 
     class Transport:
         def __init__(self):
@@ -1181,13 +1341,7 @@ def test_known_provider_locator_is_verified_after_restart_without_resend(flow, m
         def send_with_attempt(self, route, session, turn, text, record_attempt):
             self.send_calls += 1
             record_attempt(
-                {
-                    "schema_version": "manager_return_delivery_attempt_v0",
-                    "provider": "lark",
-                    "message_ref": "om_provider_reply",
-                    "intent_digest": "sha256:" + "a" * 64,
-                    "provider_receipt": "sha256:" + "b" * 64,
-                }
+                _provider_reply_attempt()
             )
             raise RuntimeError("synthetic process interruption after provider send")
 
@@ -1384,12 +1538,10 @@ def returned_file_http(returned_file_history):
 
     def get(path, headers=None):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request("GET", path, headers=headers or {})
             response = connection.getresponse()
             return response.status, dict(response.getheaders()), response.read()
-        finally:
-            connection.close()
 
     try:
         yield get
@@ -1595,14 +1747,14 @@ def test_history_fallback_reads_only_visible_result_states(returned_history, mon
             })
     expected = {"schema_version": "manager_return_delivery_status_v0", **reply_status(root, receipt)[0]}
     before = {path: path.read_bytes() for path in root.rglob("*.json")}
-    original_read, reads = inbox._read, []
+    original_read, reads = inbox._read_file, []
 
     def read(path):
         if path.parent.parent == replies:
             reads.append(path)
         return original_read(path)
 
-    monkeypatch.setattr(inbox, "_read", read)
+    monkeypatch.setattr(inbox, "_read_file", read)
     messages = store.messages(sid)
     projected = project_chat_return_deliveries(root, sid, messages, source_store=store)
     returned = [message for message in projected if message.get("return_delivery")]
@@ -1665,14 +1817,14 @@ def test_paged_history_filters_result_io_and_rereads_late_state(frozen_private_r
         if index == 0:
             for filler in range(205):
                 store.append_message(sid, role="agent", message_id=f"filler-{filler}", text=f"Earlier row {filler}")
-    original_read, reads = inbox._read, []
+    original_read, reads = inbox._read_file, []
 
     def read(path):
         if path.parent == replies:
             reads.append(path.name)
         return original_read(path)
 
-    monkeypatch.setattr(inbox, "_read", read)
+    monkeypatch.setattr(inbox, "_read_file", read)
     first = private_snapshot(message_limit=200)
     assert set(reads) == {"decision.json", "decision.delivery.json"}
     assert next(message for message in first["messages"] if message.get("return_delivery"))["text"] == body
@@ -1768,13 +1920,7 @@ def test_provider_verification_outage_retries_read_only_without_resend(flow):
         def send_with_attempt(self, route, session, turn, text, record_attempt):
             self.send_calls += 1
             record_attempt(
-                {
-                    "schema_version": "manager_return_delivery_attempt_v0",
-                    "provider": "lark",
-                    "message_ref": "om_provider_reply",
-                    "intent_digest": "sha256:" + "a" * 64,
-                    "provider_receipt": "sha256:" + "b" * 64,
-                }
+                _provider_reply_attempt()
             )
             return {"external_write_performed": True, "reply_verified": False}
 
@@ -1846,13 +1992,7 @@ def test_provider_verification_stops_after_return_authority_revocation(flow):
 
         def send_with_attempt(self, route, session, turn, text, record_attempt):
             record_attempt(
-                {
-                    "schema_version": "manager_return_delivery_attempt_v0",
-                    "provider": "lark",
-                    "message_ref": "om_provider_reply",
-                    "intent_digest": "sha256:" + "a" * 64,
-                    "provider_receipt": "sha256:" + "b" * 64,
-                }
+                _provider_reply_attempt()
             )
             return {"external_write_performed": True, "reply_verified": False}
 
@@ -1913,13 +2053,7 @@ def test_legacy_verification_required_without_locator_is_never_resent(flow):
 
 
 def accepted_attempt():
-    return {
-        "schema_version": "manager_return_delivery_attempt_v0",
-        "provider": "lark",
-        "message_ref": "om_provider_reply",
-        "intent_digest": "sha256:" + "a" * 64,
-        "provider_receipt": "sha256:" + "b" * 64,
-    }
+    return _provider_reply_attempt()
 
 
 @pytest.mark.parametrize(
@@ -2063,10 +2197,8 @@ def test_background_service_delivers_without_another_agent_or_query(flow, monkey
 
     service = ReturnService(root, registry, store, transport)
     service.start()
-    try:
+    with closing(service):
         assert sent.wait(timeout=5)
-    finally:
-        service.close()
     state = json.loads(
         (_root(root) / "replies" / rid / "conclusion.delivery.json").read_text()
     )
@@ -2119,10 +2251,8 @@ def test_host_recovery_returns_the_original_result_once(flow, monkeypatch):
     service = ReturnService(root, registry, store, transport)
     service.start()
     service.start()
-    try:
+    with closing(service):
         assert sent.wait(10)
-    finally:
-        service.close()
     drain(root, registry, store, transport)
     assert sends == [True]
     assert starts == [True], "Step recovery must retain its scope instead of replaying startup discovery"
@@ -2156,10 +2286,8 @@ def test_host_recovery_retains_the_queued_source_probe_backoff(flow, monkeypatch
     monkeypatch.setattr(execution, "QueuedSourcePump", make_pump)
     service = ReturnService(root, registry, store, lambda *_: pytest.fail("No send is authorized"))
     service.start()
-    try:
+    with closing(service):
         assert recovered.wait(10)
-    finally:
-        service.close()
     assert len(created) == 1 and deadlines[0] == deadlines[1]
     assert store.list_sessions() == [], "Host recovery cannot enroll a new Turn"
 
@@ -2196,15 +2324,7 @@ def test_provider_write_without_a_locator_is_terminal_and_not_repeated(flow):
     root, registry, store, create = flow
     session, _, receipt = create(True)
     rid = receipt["request_id"]
-    acknowledge(root, "research", "worker", rid, "adopt", "Checked")
-    report(
-        root,
-        "research",
-        "worker",
-        rid,
-        "conclusion",
-        "Processed with a recorded validation result.",
-    )
+    _adopt_research_reply(root, rid)
 
     class Transport:
         def __init__(self):

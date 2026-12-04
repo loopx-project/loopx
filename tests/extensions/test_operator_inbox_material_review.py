@@ -240,6 +240,16 @@ def test_legacy_configured_chat_event_without_addressing_evidence_fails_closed(
     assert urgency["material_review_due"] is True
 
 
+def _settle_informational_message(tmp_path, config, *, no_follow_up_reason):
+    return settle_lark_event_inbox_material_review(
+        project=tmp_path,
+        config_path=config,
+        message_id="om_material_text",
+        no_follow_up_reason=no_follow_up_reason,
+        execute=True,
+    )
+
+
 def test_material_review_no_follow_up_settlement_is_idempotent(tmp_path: Path) -> None:
     config = _config(tmp_path)
     _ingest(tmp_path, config)
@@ -255,20 +265,8 @@ def test_material_review_no_follow_up_settlement_is_idempotent(tmp_path: Path) -
     assert preview["receipt_recorded"] is False
     assert preview["write_performed"] is False
 
-    first = settle_lark_event_inbox_material_review(
-        project=tmp_path,
-        config_path=config,
-        message_id="om_material_text",
-        no_follow_up_reason="Informational context already captured.",
-        execute=True,
-    )
-    replay = settle_lark_event_inbox_material_review(
-        project=tmp_path,
-        config_path=config,
-        message_id="om_material_text",
-        no_follow_up_reason="Informational context already captured.",
-        execute=True,
-    )
+    first = _settle_informational_message(tmp_path, config, no_follow_up_reason="Informational context already captured.")
+    replay = _settle_informational_message(tmp_path, config, no_follow_up_reason="Informational context already captured.")
 
     assert first["status"] == "settled"
     assert first["effect_kind"] == "no_follow_up"
@@ -276,13 +274,7 @@ def test_material_review_no_follow_up_settlement_is_idempotent(tmp_path: Path) -
     assert first["write_performed"] is True
     assert replay["status"] == "already_settled"
     assert replay["write_performed"] is False
-    conflict = settle_lark_event_inbox_material_review(
-        project=tmp_path,
-        config_path=config,
-        message_id="om_material_text",
-        no_follow_up_reason="A conflicting replay rationale.",
-        execute=True,
-    )
+    conflict = _settle_informational_message(tmp_path, config, no_follow_up_reason="A conflicting replay rationale.")
     assert conflict["ok"] is False
     assert conflict["status"] == "material_review_receipt_conflict"
     assert inspect_lark_event_inbox(
@@ -461,13 +453,7 @@ def test_material_settlement_repairs_ledger_written_ack_missing(
         interrupted_ack,
     )
     with pytest.raises(RuntimeError, match="simulated interruption"):
-        settle_lark_event_inbox_material_review(
-            project=tmp_path,
-            config_path=config,
-            message_id="om_material_text",
-            no_follow_up_reason="Reviewed before interruption.",
-            execute=True,
-        )
+        _settle_informational_message(tmp_path, config, no_follow_up_reason="Reviewed before interruption.")
     inbox = tmp_path / ".loopx" / "inbox" / "lark" / "material-review"
     assert (inbox / "material-review" / "receipts.json").is_file()
     assert not (inbox / "processed.json").is_file()
@@ -477,13 +463,7 @@ def test_material_settlement_repairs_ledger_written_ack_missing(
         "_acknowledge_lark_event_inbox_state",
         original_ack,
     )
-    repaired = settle_lark_event_inbox_material_review(
-        project=tmp_path,
-        config_path=config,
-        message_id="om_material_text",
-        no_follow_up_reason="Reviewed before interruption.",
-        execute=True,
-    )
+    repaired = _settle_informational_message(tmp_path, config, no_follow_up_reason="Reviewed before interruption.")
     assert repaired["status"] == "settled"
     assert repaired["receipt_recorded"] is True
     assert json.loads((inbox / "processed.json").read_text(encoding="utf-8"))[

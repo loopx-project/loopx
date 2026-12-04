@@ -7,7 +7,7 @@ import {heartbeatReceiptBinding, heartbeatReceiptDetails, heartbeatReceiptFactFr
 import {
   evaluateTodoResumeConditions,
   normalizeTodoResumeWhen,
-  resumeConditionHasKnownPendingTarget,
+  resumeConditionHasRegisteredPendingTarget,
   TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION,
   TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION,
 } from "../todos/resume_condition.ts";
@@ -48,7 +48,7 @@ function causalCondition(waiting: JsonObject, target: JsonObject): JsonObject | 
     : condition?.scoped_material_change_generation;
   if (kind === "monitor_changed" &&
       currentGeneration !== waiting.resume_monitor_generation) return null;
-  return condition && resumeConditionHasKnownPendingTarget(condition, waiting)
+  return condition && resumeConditionHasRegisteredPendingTarget(condition, waiting)
     ? condition : null;
 }
 
@@ -184,7 +184,7 @@ export function prepareBlockedWait(value: unknown): JsonObject {
     const target = targets[0];
     const current = targets.length === 1 && target ? causalCondition(todo, target) : null;
     if (!target || !condition || !current ||
-        !resumeConditionHasKnownPendingTarget(condition, todo)) {
+        !resumeConditionHasRegisteredPendingTarget(condition, todo)) {
       reject("requires a registered pending causal target with its captured generation");
     }
     // A projection must describe exactly the same generation as its source.

@@ -58,6 +58,8 @@ helper delivery neither launches trials nor changes frozen historical arms.
 
 ## Current work
 
+- [Dual-Model `Behavior Constraint × Efficiency` Microbenchmark (M1/M2/M3)](microbench/README.md) provides a bounded Tier-0 (`<15s` deterministic differential) and Tier-1 (1–3m Base vs Head `Codex GPT` + `DeepSeek V4.1 Flash` suite) for M1 scoped envelope recovery (`#9498`/`#9504`), M2 Stage-then-Swap / semantic-unit fold (`#9503`), and M3 basic claim/block/settle invariants, keeping long-horizon M4/M5 studies in `edgebench/`.
+
 - [Compare a local proxy with released scores](../docs/reference/benchmark-behavior-findings.md#compare-a-local-proxy-with-released-scores) covers source matching, missing feedback and the later-submission control for an offline study.
 
 - [FrontierCS-2 compatibility repair v2](frontiercs2/README.md) provides an opt-in
@@ -146,6 +148,29 @@ The [FrontierCS-2 single-host v1 archive note](frontiercs2-single-host-versions.
 registers the frozen native-client, HTTP bridge, Docker transport and verifier
 wrapper used by a one-task four-arm pilot. The companion note links the separate
 data release, dependencies, read-only identity check and qualification limits.
+
+## C1 Controller/Worker conformance
+
+For a local conformance wake, keep the existing benchmark worker environment,
+admitted Todo and independent validator. Select `LOOPX_EXECUTION_MODE=turn`,
+`LOOPX_ITERATION_CONTEXT=fresh`, `LOOPX_CODEX_SANDBOX=workspace-write` and a
+finite Turn deadline via `LOOPX_CODEX_TURN_TIMEOUT_SEC` or the existing phase
+budget, then run:
+
+```sh
+python -m benchmark.runtime.worker --codex-controller-worker-preview work
+```
+
+Use the actual relative subdirectory authorized by the Goal and Todo in place
+of `work`. The worker forwards this option to the [product Turn
+entry](../docs/reference/protocols/loopx-turn-v0.md#repeatable-codex-cli-qualification).
+Use the same option with a pending Turn. The original Turn deadline stays bound
+to the product profile, while the worker enforces its current phase deadline.
+The worker receipt exposes the product result, independently validated
+settlement and per-role cumulative tokens from the original Turn. Read each
+role's last reported total once. Use `unobserved_usage_roles` for coverage.
+Fixed local responses qualify execution and recovery. Outcome and complete-cost
+comparisons require matched studies.
 
 ## Matched model provider routing
 

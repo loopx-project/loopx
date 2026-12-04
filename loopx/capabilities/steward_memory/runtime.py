@@ -14,7 +14,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ...control_plane.effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ...control_plane.runtime.public_safety import public_safe_compact_text
 from ...paths import PATH_SEGMENT_UNSAFE_RE
 from ..context_providers.openviking_scope import classify_openviking_scope
@@ -633,6 +637,38 @@ def commit_steward_memory_after_turn(
     runner: CommandRunner = subprocess.run,
 ) -> dict[str, Any] | None:
     """Persist speaker-scoped preference mutations and compact turn event after completion."""
+    with effect_runtime_request_scope():
+        return _commit_steward_memory_after_turn_in_scope(
+            runtime_root=runtime_root,
+            session=session,
+            scope=scope,
+            turn=turn,
+            turn_id=turn_id,
+            user_message=user_message,
+            response=response,
+            sender_ref=sender_ref,
+            sender_type=sender_type,
+            sender_label=sender_label,
+            timeout_seconds=timeout_seconds,
+            runner=runner,
+        )
+
+
+def _commit_steward_memory_after_turn_in_scope(
+    *,
+    runtime_root: Path,
+    session: Mapping[str, Any],
+    scope: Mapping[str, Any],
+    turn: Mapping[str, Any] | None,
+    turn_id: str,
+    user_message: str,
+    response: Mapping[str, Any],
+    sender_ref: str | None = None,
+    sender_type: str | None = None,
+    sender_label: str | None = None,
+    timeout_seconds: float = COMMIT_TIMEOUT_SECONDS,
+    runner: CommandRunner = subprocess.run,
+) -> dict[str, Any] | None:
     plan = _plan_turn(
         runtime_root,
         session,

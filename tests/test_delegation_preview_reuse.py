@@ -1,4 +1,5 @@
 """Real original CLI comparisons; reusable processes must not reuse decisions."""
+from contextlib import closing
 import asyncio
 import json
 import os
@@ -270,7 +271,7 @@ def test_real_source_edit_reloads_python_module_and_environment(tmp_path):
             runtime_root=tmp_path / "runtime", goal_id="goal", agent_id="agent", todo_id="todo",
             argv=("fixture",), timeout=5)
 
-    try:
+    with closing(transport):
         assert read() == {"module": "old", "env": "before"}
         first = transport._process
         module.write_text("VALUE = 'updated'\n")
@@ -280,8 +281,6 @@ def test_real_source_edit_reloads_python_module_and_environment(tmp_path):
         environment["LOOPX_PREVIEW_FIXTURE"] = "after"
         assert read() == {"module": "updated", "env": "after"}
         assert second.poll() == 0
-    finally:
-        transport.close()
 
 
 def test_concurrent_services_preserve_registry_runtime_and_workspace_partition(service, tmp_path, request, monkeypatch):
@@ -373,11 +372,9 @@ def test_partial_supervisor_frame_obeys_parent_deadline_and_eof_cleanup():
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     transport._process = process
     started = time.monotonic()
-    try:
+    with closing(transport):
         with pytest.raises(subprocess.TimeoutExpired):
             transport._read(started + 0.1, 0.1)
-    finally:
-        transport.close()
     assert time.monotonic() - started < 2
     assert process.poll() == 0
 
@@ -579,7 +576,7 @@ def test_unaccepted_request_recovers_only_after_owned_retirement(
                    registry=tmp_path / "registry.json", runtime_root=tmp_path / "runtime",
                    goal_id="fixture", agent_id="lead", todo_id="todo_fixture",
                    argv=("inspect",), timeout=5)
-    try:
+    with closing(transport):
         assert transport.preview(**options) == {"read_only": True}
         original = transport._process
         os.kill(original.pid, signal.SIGUSR2)
@@ -601,8 +598,6 @@ def test_unaccepted_request_recovers_only_after_owned_retirement(
         assert original.poll() == 0
         assert transport._process.pid != original.pid
         assert transport._sequence == 1
-    finally:
-        transport.close()
 
 
 @pytest.mark.parametrize("frame", [
@@ -652,7 +647,7 @@ def test_stop_during_preview_delivery_does_not_rearm_idle_retirement(tmp_path):
     environment = {**_pinned_release_environment(),
                    "NODE_OPTIONS": "--import=data:text/javascript," + quote(preload, safe="")}
     transport = DelegationPreviewTransport()
-    try:
+    with closing(transport):
         assert transport.preview(command=[sys.executable, "-c", worker], workspace=tmp_path,
                                  release=tmp_path, environment=environment,
                                  registry=tmp_path / "registry.json", runtime_root=tmp_path / "runtime",
@@ -663,5 +658,3 @@ def test_stop_during_preview_delivery_does_not_rearm_idle_retirement(tmp_path):
         transport.close()
         assert process.poll() == 0
         assert transport._process is None
-    finally:
-        transport.close()

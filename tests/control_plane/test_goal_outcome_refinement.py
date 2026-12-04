@@ -237,7 +237,7 @@ def test_typed_outcome_gaps_are_transported_only_to_their_agent():
 
 def test_native_conversation_records_host_bound_outcome_and_reads_it(conversation_check):
     project, cli, controller, sid, _, _, adapter = conversation_check
-    from loopx.chat_loopx_mode import TOOL
+    from loopx.chat.loopx_mode import TOOL
     handler = adapter.session.read_tool_handler
     before = handler(TOOL["name"], {"action": "outcomes"})
     request = {"action": "refine_outcome", "operation_id": "capture-user-delivery", "expected_provider_revision": before["provider_revision"],

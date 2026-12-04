@@ -237,3 +237,61 @@ test("explicit blocked work waits in scope regardless of class or resume metadat
     assert.deepEqual(projectTodoResumePlanning({...input, agent_id: null}).blocked_wait_items, []);
   }
 });
+
+test("pr_merged and same-lane blocked advancement prerequisites do not become successor waits", () => {
+  const prTodo = {todo_id: "todo_pr_wait", role: "agent", status: "deferred",
+    task_class: "advancement_task", claimed_by: "agent-a", text: "Verify adoption after PR merges",
+    resume_when: "pr_merged:loopx-project/loopx#9549"};
+  const selfBlockedPrereq = {todo_id: "todo_prereq_self", role: "agent", status: "blocked",
+    task_class: "advancement_task", claimed_by: "agent-a", text: "Blocked prerequisite"};
+  const peerBlockedPrereq = {todo_id: "todo_prereq_peer", role: "agent", status: "blocked",
+    task_class: "advancement_task", claimed_by: "agent-b", text: "Peer-owned blocked prerequisite"};
+  const gateBlockedPrereq = {todo_id: "todo_prereq_gate", role: "user", status: "blocked",
+    task_class: "user_gate", text: "Human approval gate"};
+  const selfWaiter = {todo_id: "todo_wait_self", role: "agent", status: "open",
+    task_class: "advancement_task", claimed_by: "agent-a", text: "Downstream of self blocked task",
+    resume_when: "todo_done:todo_prereq_self"};
+  const unclaimedWaiter = {todo_id: "todo_wait_unclaimed", role: "agent", status: "open",
+    task_class: "advancement_task", text: "Unclaimed downstream of agent-a blocked task",
+    resume_when: "todo_done:todo_prereq_self"};
+  const peerWaiter = {todo_id: "todo_wait_peer", role: "agent", status: "open",
+    task_class: "advancement_task", claimed_by: "agent-a", text: "Downstream of peer blocked task",
+    resume_when: "todo_done:todo_prereq_peer"};
+  const gateWaiter = {todo_id: "todo_wait_gate", role: "agent", status: "open",
+    task_class: "advancement_task", claimed_by: "agent-a", text: "Downstream of user gate",
+    resume_when: "todo_done:todo_prereq_gate"};
+  const allTodos = [prTodo, selfBlockedPrereq, peerBlockedPrereq, gateBlockedPrereq,
+    selfWaiter, unclaimedWaiter, peerWaiter, gateWaiter];
+  const evaluated = new Map(
+    (evaluateTodoResumeConditions({
+      schema_version: "todo_resume_evaluation_request_v0",
+      items: [prTodo, selfWaiter, unclaimedWaiter, peerWaiter, gateWaiter],
+      source_items: allTodos,
+    }).conditions as JsonObject[]).map(row => [String(row.todo_id), row.condition as JsonObject]),
+  );
+  const toFact = (todo: JsonObject, index: number) => {
+    const cond = evaluated.get(String(todo.todo_id)) ?? null;
+    return fact(String(todo.todo_id), {
+      index, status: todo.status, claim: (todo.claimed_by as string | undefined) ?? null,
+      resume: (todo.resume_when as string | undefined) ?? null,
+      target_id: (cond?.target_todo_id as string | undefined) ?? null,
+      target_status: (cond?.target_status as string | undefined) ?? null,
+      target_class: (cond?.target_task_class as string | undefined) ?? "advancement_task",
+      payload: {...todo, index, resume_ready: false, ...(cond ? {resume_condition: cond} : {})},
+    });
+  };
+  const input = request({item_limit: 10});
+  (input.sources as JsonObject).deferred_items = [toFact(prTodo, 1)];
+  (input.sources as JsonObject).resume_blocked_items = [
+    toFact(selfWaiter, 2), toFact(unclaimedWaiter, 3), toFact(peerWaiter, 4), toFact(gateWaiter, 5),
+  ];
+  const result = projectTodoResumePlanning(input);
+  assert.deepEqual(
+    (result.blocked_successor_items as JsonObject[]).map(row => row.todo_id),
+    ["todo_wait_peer", "todo_wait_gate"],
+  );
+  assert.deepEqual(
+    (result.deferred_items as JsonObject[]).map(row => row.todo_id),
+    ["todo_pr_wait"],
+  );
+});

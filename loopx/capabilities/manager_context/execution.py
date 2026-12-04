@@ -21,7 +21,9 @@ from ...control_plane.content_digest import BARE_SHA256_PATTERN
 from ...control_plane.collaboration.source_grant_observation import (
     read_delegation_source_execution, source_execution_bindings,
 )
-from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ...control_plane.effect_runtime import (
+    EffectRuntimeRejected, effect_runtime_request_scope, effect_runtime_result,
+)
 from ...orchestration import compact_orchestration_policy, normalize_subagent_execution_config
 
 
@@ -77,68 +79,69 @@ def dispatch(root: Path, registry: Path, *, session: dict[str, Any], turn: dict[
     selected = request.get("execution_binding_id")
     if selected is None:
         return {"submitted": False}
-    try:
-        if not execution_allowed():
-            raise ValueError("source Turn is no longer active")
-        target = {key: request[key] for key in ("goal_id", "agent_id")}
-        if receipt.get("status") != "delivered" or any(receipt.get(key) != value for key, value in target.items()):
-            raise ValueError("original handoff receipt mismatch")
-        grant = next((row for row in _grants(root, registry, session, turn)
-                      if all(row[key] == value for key, value in target.items())
-                      and row["binding_id"] == selected), None)
-        if grant is None:
-            raise ValueError("execution binding not granted to this source")
-        service, binding = _service(root, registry, grant)
-        operation = "context-" + receipt["request_id"]
-        replayed = service.path(operation).exists()
-        saved = {}
-        if replayed:
-            row = read_delegation_source_execution(service, selected, operation,
-                source_request_id=receipt["request_id"], brief=request["brief"],
-                conversation={"session_id": session["session_id"], "turn_id": turn["turn_id"]})
-            saved = {"operation_id": operation, "todo_id": binding["todo_id"],
-                     "status": row["status"], "replayed": True}
-            # Only a still-prepared operation can submit a worker. Other
-            # states remain observations, including an accepted operation
-            # whose now-completed Todo would refuse a new admission.
-            if row["status"] != "prepared":
-                return {"submitted": True, **saved}
-        # A crash before spawn leaves the original prepared operation pending.
-        # Its recovery needs the same fresh native preflight as first dispatch;
-        # otherwise a busy/unknown lane can strand it in a premature rejection.
-        preflight = service.inspect(selected, **({"source_request_id": receipt["request_id"]} if binding["todo_id"] is None else {}))
-        # Match the existing start owner: an unprobed configured runtime may
-        # attempt bounded execution, but is never presented as ready/running.
-        # Known refusal, missing canonical acceptance or an unavailable runtime
-        # must stop before dispatch. Actual launch and acceptance remain owned
-        # by the governed Turn, not this point-in-time preview.
-        if preflight.get("dispatch_allowed") is not True:
-            if not replayed and preflight.get("queueable") is True:
-                if not execution_allowed() or grant not in _grants(root, registry, session, turn):
-                    raise ValueError("source execution grant changed before queueing")
-                result = service.start(selected, operation, request["brief"],
-                    conversation={"session_id": session["session_id"], "turn_id": turn["turn_id"]},
-                    source_request_id=receipt["request_id"], _defer_worker=True)
+    with effect_runtime_request_scope():
+        try:
+            if not execution_allowed():
+                raise ValueError("source Turn is no longer active")
+            target = {key: request[key] for key in ("goal_id", "agent_id")}
+            if receipt.get("status") != "delivered" or any(receipt.get(key) != value for key, value in target.items()):
+                raise ValueError("original handoff receipt mismatch")
+            grant = next((row for row in _grants(root, registry, session, turn)
+                          if all(row[key] == value for key, value in target.items())
+                          and row["binding_id"] == selected), None)
+            if grant is None:
+                raise ValueError("execution binding not granted to this source")
+            service, binding = _service(root, registry, grant)
+            operation = "context-" + receipt["request_id"]
+            replayed = service.path(operation).exists()
+            saved = {}
+            if replayed:
+                row = read_delegation_source_execution(service, selected, operation,
+                    source_request_id=receipt["request_id"], brief=request["brief"],
+                    conversation={"session_id": session["session_id"], "turn_id": turn["turn_id"]})
                 saved = {"operation_id": operation, "todo_id": binding["todo_id"],
-                         "status": result["status"], "replayed": False}
-            return {"submitted": False, **saved, "preflight": preflight, "reason": "execution_not_launchable"}
-        # Re-read the source and operator selection after the potentially slow
-        # preview. Delegations.start itself rechecks the exact binding and Turn.
-        if not execution_allowed() or grant not in _grants(root, registry, session, turn):
-            raise ValueError("source execution grant changed before launch")
-        if replayed:
-            # Keep the prepared-source CAS through worker startup. A delayed
-            # child must not retry an operation that has already advanced.
-            result = service.resume(operation, prepared_source_request_id=receipt["request_id"])
-        else:
-            result = service.start(selected, operation, request["brief"],
-                                   conversation={"session_id": session["session_id"], "turn_id": turn["turn_id"]},
-                                   source_request_id=receipt["request_id"])
-        return {"submitted": True, "operation_id": operation, "todo_id": binding["todo_id"],
-                "status": result["status"], "replayed": replayed,
-                **({} if replayed else {"runtime_readiness": preflight["state"]})}
-    except (OSError, ValueError, KeyError, TypeError, EffectRuntimeRejected):
-        return {"submitted": False, "reason": "execution_binding_or_admission_unavailable"}
+                         "status": row["status"], "replayed": True}
+                # Only a still-prepared operation can submit a worker. Other
+                # states remain observations, including an accepted operation
+                # whose now-completed Todo would refuse a new admission.
+                if row["status"] != "prepared":
+                    return {"submitted": True, **saved}
+            # A crash before spawn leaves the original prepared operation pending.
+            # Its recovery needs the same fresh native preflight as first dispatch;
+            # otherwise a busy/unknown lane can strand it in a premature rejection.
+            preflight = service.inspect(selected, **({"source_request_id": receipt["request_id"]} if binding["todo_id"] is None else {}))
+            # Match the existing start owner: an unprobed configured runtime may
+            # attempt bounded execution, but is never presented as ready/running.
+            # Known refusal, missing canonical acceptance or an unavailable runtime
+            # must stop before dispatch. Actual launch and acceptance remain owned
+            # by the governed Turn, not this point-in-time preview.
+            if preflight.get("dispatch_allowed") is not True:
+                if not replayed and preflight.get("queueable") is True:
+                    if not execution_allowed() or grant not in _grants(root, registry, session, turn):
+                        raise ValueError("source execution grant changed before queueing")
+                    result = service.start(selected, operation, request["brief"],
+                        conversation={"session_id": session["session_id"], "turn_id": turn["turn_id"]},
+                        source_request_id=receipt["request_id"], _defer_worker=True)
+                    saved = {"operation_id": operation, "todo_id": binding["todo_id"],
+                             "status": result["status"], "replayed": False}
+                return {"submitted": False, **saved, "preflight": preflight, "reason": "execution_not_launchable"}
+            # Re-read the source and operator selection after the potentially slow
+            # preview. Delegations.start itself rechecks the exact binding and Turn.
+            if not execution_allowed() or grant not in _grants(root, registry, session, turn):
+                raise ValueError("source execution grant changed before launch")
+            if replayed:
+                # Keep the prepared-source CAS through worker startup. A delayed
+                # child must not retry an operation that has already advanced.
+                result = service.resume(operation, prepared_source_request_id=receipt["request_id"])
+            else:
+                result = service.start(selected, operation, request["brief"],
+                                       conversation={"session_id": session["session_id"], "turn_id": turn["turn_id"]},
+                                       source_request_id=receipt["request_id"])
+            return {"submitted": True, "operation_id": operation, "todo_id": binding["todo_id"],
+                    "status": result["status"], "replayed": replayed,
+                    **({} if replayed else {"runtime_readiness": preflight["state"]})}
+        except (OSError, ValueError, KeyError, TypeError, EffectRuntimeRejected):
+            return {"submitted": False, "reason": "execution_binding_or_admission_unavailable"}
 
 
 class QueuedSourcePump:
@@ -163,20 +166,21 @@ class QueuedSourcePump:
             self.paths = (_root(self.root) / "executions").glob("*/*.json")
         # Advance the cursor past refused/unavailable rows so one request cannot
         # starve another. At most 20 local records and one full native preflight.
-        for _ in range(20):
-            if cancelled():
-                break
-            path = next(self.paths, None)
-            if path is None:
-                self.paths = None
-                break
-            try:
-                if self._resume(path, cancelled):
+        with effect_runtime_request_scope():
+            for _ in range(20):
+                if cancelled():
                     break
-            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
-                # Keep the original intent.
+                path = next(self.paths, None)
+                if path is None:
+                    self.paths = None
+                    break
+                try:
+                    if self._resume(path, cancelled):
+                        break
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                    # Keep the original intent.
 
-                continue
+                    continue
 
     def _resume(self, path: Path, cancelled: Callable[[], bool]) -> bool:
         from ...control_plane.collaboration.inbox import _entry, _read

@@ -159,7 +159,8 @@ def update_with_prompts(payload: dict, *, registry: Path, runtime_root: str | No
     # but preserve the failed aggregate result and its original repair action.
     runtime_ready = bool(updated.get("ok"))
     execution = updated.get("execution", {})
-    installed = runtime_ready or (updated.get("changes_applied") is True
+    installed = runtime_ready or ((updated.get("changes_applied") is True
+        or execution.get("package_identity_verified") is True)
         and execution.get("install_returncode") == 0
         and execution.get("doctor_returncode") == 0)
     updated["upgrade_complete"] = False
@@ -187,11 +188,14 @@ def update_with_prompts(payload: dict, *, registry: Path, runtime_root: str | No
         command += ["--runtime-root", runtime_root]
     command += ["automation-prompts", "sync-installed", "--codex-home", str(home),
                 "--plan-file", str(plan_file), "--execute"]
+    from loopx.extensions.process_runtime import no_console_creationflags
+
     try:
         # Do not accidentally import a checkout through the parent's PYTHONPATH.
         env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
         result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
-                                timeout=timeout_seconds, cwd=directory)
+                                timeout=timeout_seconds, cwd=directory,
+                                creationflags=no_console_creationflags())
         report = json.loads(result.stdout)
         if not isinstance(report, dict) or "results" not in report:
             raise ValueError("new runtime returned no prompt migration result")

@@ -151,12 +151,16 @@ def rest_review(row):
         "submitted_at": row["submittedAt"], "commit_id": row["commit"]["oid"], "body": row["body"]}
 
 
-def provider(pages, *, unavailable=False, after_head=HEAD):
+def provider(pages, *, unavailable=False, after_head=HEAD, commits=None,
+             review_decision="CHANGES_REQUESTED"):
     """Metadata substitutes GitHub IO, never the typed policy under test."""
     snapshot = review()
     snapshot["author"].pop("is_bot")  # Actual gh view omits actor type.
     pr = raw_pr([snapshot])
     pr.pop("reviews_complete")
+    pr["reviewDecision"] = review_decision
+    if commits is not None:
+        pr["commits"] = commits
     calls = []
 
     def run(args, *, cwd=None):
@@ -213,6 +217,25 @@ def test_provider_rechecks_head_after_history_before_suppressing_work():
     run, _ = provider([[rest_review(review())]], after_head=OLD)
     with pytest.raises(RuntimeError, match="detail read was incomplete"):
         source_packet(run)
+
+
+@pytest.mark.parametrize("head_committed_at, action", [
+    ("2026-10-01T00:00:02Z", "review_pull_request_exact_head"),
+    ("2026-10-01T00:00:01Z", None),
+    ("2026-10-01T00:00:00Z", None),
+    (None, None),
+])
+def test_provider_review_cannot_cover_a_head_committed_after_it(head_committed_at, action):
+    # The provider can reassign an old approval's commit_id to the new head.
+    # A different commit's date or an authored date is not the head's commit time.
+    run, _ = provider([[rest_review(review(state="APPROVED"))]], review_decision="APPROVED", commits=[
+        {"oid": OLD, "committedDate": "2026-10-01T00:00:03Z"},
+        {"oid": HEAD, "committedDate": head_committed_at, "authoredDate": "2026-10-01T00:00:04Z"},
+    ])
+    row = source_packet(run)["pull_requests"][0]
+    assert row["review_action_kind"] == action
+    assert ("independent_review" in row) == (action is None)
+    assert row["review_conclusion"]["valid"] is False
 
 
 @pytest.mark.parametrize("pages", [[{}], [[{}]], [[rest_review(review()) | {"user": None}]]])

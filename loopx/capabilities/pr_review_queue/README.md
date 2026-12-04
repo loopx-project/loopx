@@ -887,6 +887,10 @@ comments. The typed history owner uses each reviewer's latest submitted event;
 pending reviews do not erase prior activity, and dismissal retires that actor's
 coverage. Missing actor/association metadata, incomplete reads or a new head
 cannot establish coverage. The live provider rechecks head/base after history.
+GitHub can report a new commit on an older review after a force push. When the
+provider includes the current head's commit time, a review submitted earlier
+cannot establish coverage. This check leaves formal review opinions available
+to the existing closeout rules.
 
 Covered rows remain in inventory with the reviewer, review URL/state and exact
 head, a null action, null plan/template and no evidence commands. Read that
@@ -904,6 +908,8 @@ CONTRIBUTOR 的账号提交 COMMENTED、APPROVED 或 CHANGES_REQUESTED。这里�
 review（包括只有行内意见的评审），不包括普通 issue 评论。复用同一 TypeScript
 历史 owner，按每个评审者最近的已提交记录判断；待提交不会抹去旧记录，撤销只
 撤回该账号的覆盖。身份未知、来源不完整或换头时不跳过，读取后还须核对 head/base。
+强推后 GitHub 可能给较早的评审返回新提交。若来源提供当前 head 的提交时间，
+此前提交的评审无法证明已覆盖当前 head。正式评审意见仍由原 closeout 规则处理。
 载荷的 `independent_review` 给出评审者、原记录链接、状态和精确提交；该行仍在
 inventory，但不生成可执行计划或证据命令。第三方无需使用本 agent 的双语格式。
 原批准正文、closeout、验证

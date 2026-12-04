@@ -211,10 +211,11 @@ def test_production_pump_returns_to_original_private_source_after_restart(privat
     assert capture.read_bytes() == before_host_calls
 
 
-def test_scheduled_native_return_retains_original_chat_when_provider_transport_is_unavailable(private_return):
+@pytest.mark.parametrize("case", ["new", "recover", "conflict", "revoked"])
+def test_scheduled_native_return_verifies_original_app_transcript(private_return, case):
     sender, session, _, original_route, _, provider, transport, replies = private_return
-    from loopx.capabilities.manager_context import register_ingress
-    from loopx.capabilities.manager_context.roundtrip import project_chat_return_deliveries
+    from loopx.capabilities.manager_context import _hash, register_ingress
+    from loopx.capabilities.manager_context.roundtrip import ReturnTransportUnavailable, project_chat_return_deliveries
 
     controller = transport.core.controller
     store = controller.store
@@ -238,22 +239,60 @@ def test_scheduled_native_return_retains_original_chat_when_provider_transport_i
     acknowledge(sender.root, target["goal_id"], target["agent_id"], rid, "adopt", "Check the original request")
     conclusion = "The result remains available in the original Chat conversation."
     report(sender.root, target["goal_id"], target["agent_id"], rid, "conclusion", conclusion)
+    result_folder = _root(sender.root) / "replies" / rid
+    message_id = f"handoff.{_hash([rid, 'conclusion'])}"
+    saved = None
+    if case in {"recover", "conflict"}:
+        # Model the old pump stopping after the original append, when the
+        # provider adapter could not deliver a scheduled result.
+        adapter_text = f"{conclusion}\n\n协作回复 · {target['agent_id']} · 委托 {rid[:8]}"
+        saved = store.append_message(session_id, role="agent", turn_id=turn["turn_id"],
+            text=adapter_text if case == "recover" else "A different result",
+            origin="manager_followup", message_id=message_id)
+        _write(result_folder / "conclusion.delivery.json", {
+            "status": "retry_pending", "error": "return_transport_unavailable", "attempts": 1,
+        })
+    if case == "revoked":
+        _write(_root(sender.root) / "policy.json", {"schema_version": POLICY_SCHEMA, "sources": {}})
+    else:
+        adapter_route = _read_json(_root(sender.root) / "roundtrips" / f"{rid}.json")
+        with pytest.raises(ReturnTransportUnavailable):
+            sender(adapter_route, session, turn, conclusion)
     provider_count = len(provider.calls)
 
-    drain(sender.root, controller.registry_path, store, sender)
-    drain(sender.root, controller.registry_path, store, sender,
-          now=datetime.now(timezone.utc) + timedelta(minutes=10))
+    wrong_host = ChatSessionStore(store.root.parent / "unrelated-chat")
+    assert drain(sender.root, controller.registry_path, wrong_host, sender) == 0
+    assert wrong_host.messages(session_id) == []
+    assert drain(sender.root, controller.registry_path, store, sender) == 1
 
     state = reply_status(sender.root, route)[0]
-    assert state["status"] == "retry_pending" and state["error"] == "return_transport_unavailable", state
+    restarted = ChatSessionStore(store.root.parent)
+    assert drain(sender.root, controller.registry_path, restarted, sender,
+                 now=datetime.now(timezone.utc) + timedelta(minutes=10)) == (1 if case == "revoked" else 0)
     assert replies == [] and len(provider.calls) == provider_count
-    messages = project_chat_return_deliveries(sender.root, session_id, store.messages(session_id), source_store=store)
+    messages = project_chat_return_deliveries(sender.root, session_id, restarted.messages(session_id), source_store=restarted)
     followups = [item for item in messages if item.get("origin") == "manager_followup"]
+    if case == "revoked":
+        assert state["status"] == "retry_pending"
+        assert state["error"] == "return_authorization_unavailable"
+        assert not followups
+        return
+    if case == "conflict":
+        assert state["status"] == "explicit_unverified"
+        assert state["error"] == "manager_return_payload_conflict"
+        assert len(followups) == 1 and followups[0]["text"] == saved["text"]
+        return
+    assert state["status"] == "delivered"
+    delivery = _read_json(result_folder / "conclusion.delivery.json")
+    assert delivery["message_id"] == message_id
+    assert "provider_receipt" not in delivery and "reply_verified" not in delivery
     assert len(followups) == 1
     assert followups[0]["turn_id"] == turn["turn_id"]
     assert conclusion in followups[0]["text"]
-    assert followups[0]["return_delivery"]["status"] == "retry_pending"
-    assert followups[0]["return_delivery"]["error"] == "return_transport_unavailable"
+    assert followups[0]["return_delivery"]["status"] == "delivered"
+    assert delivery["delivered_at"] == followups[0]["created_at"]
+    if saved is not None:
+        assert followups[0]["created_at"] == saved["created_at"]
 
 
 @pytest.mark.parametrize("revoke_before_recovery", [False, True])
@@ -805,3 +844,111 @@ def test_worker_restart_between_preview_and_locator(private_return, interrupted_
     returns = [message for message in reopened.messages(session["session_id"]) if message.get("origin") == "manager_followup"]
     assert [message["turn_id"] for message in returns] == [turn["turn_id"]]
     assert host_requests.read_bytes() == original_requests
+
+
+@pytest.mark.parametrize(("private_return", "return_root", "accepted", "transport_outage"), [
+    ("native", "shared", True, False),
+    ("legacy", "separate", False, False),
+    ("native", "separate", True, True),
+], indirect=["private_return", "return_root"])
+def test_upgrade_of_uncheckpointed_worker_preserves_original_return(private_return, accepted, transport_outage):
+    sender, session, turn, route, _, provider, transport, replies = private_return
+    controller = transport.core.controller
+    store = controller.store
+    acknowledge(sender.root, route["goal_id"], route["agent_id"], route["request_id"], "adopt", "Inspect receipt")
+    report(sender.root, route["goal_id"], route["agent_id"], route["request_id"], "conclusion", "Original result")
+    provider.verify_replies = True
+
+    class WorkerStopped(BaseException):
+        pass
+
+    class PreviousTransport:
+        # The old worker stored the transcript first and could post before its
+        # first durable provider callback. Both interruptions left it queued.
+        def send_with_attempt(self, route, session, turn, text, record):
+            if accepted:
+                def stop_before_locator(attempt):
+                    raise WorkerStopped
+                sender.send_with_attempt(route, session, turn, text, stop_before_locator)
+            raise WorkerStopped
+
+    with pytest.raises(WorkerStopped):
+        drain(sender.root, controller.registry_path, store, PreviousTransport())
+    before = [m for m in store.messages(session["session_id"]) if m.get("origin") == "manager_followup"]
+    assert len(before) == 1 and "return_dispatch_provider" not in before[0]
+    assert len(replies) == int(accepted)
+    assert reply_status(sender.root, route)[0]["status"] == "queued"
+
+    recovered = ChatSessionStore(store.root.parent)
+    if transport_outage:
+        def unavailable(*args):
+            raise OSError("transport unavailable")
+        drain(sender.root, controller.registry_path, recovered, unavailable)
+        assert reply_status(sender.root, route)[0]["status"] == "retry_pending"
+    for minutes in (120, 125):
+        drain(sender.root, controller.registry_path, recovered, sender,
+              now=datetime.now(timezone.utc) + timedelta(minutes=minutes))
+    state = reply_status(sender.root, route)[0]
+    assert (state["status"], state["error"]) == ("explicit_unverified", "provider_locator_unavailable")
+    assert len(replies) == int(accepted)
+    original = recovered.read_history_message(session["session_id"], before[0]["message_id"])
+    assert original == before[0] and original["turn_id"] == turn["turn_id"]
+
+
+@pytest.mark.parametrize(("private_return", "return_root"), [("native", "shared")], indirect=True)
+def test_fresh_return_resumes_when_binding_observation_recovers(private_return, monkeypatch):
+    from loopx.capabilities.native_chat.transports import ChatConversationTransports
+
+    sender, session, _, route, _, provider, transport, replies = private_return
+    controller = transport.core.controller
+    store = controller.store
+    composition = ChatConversationTransports(observe_default=transport.bindings.observe,
+        transports=[SimpleNamespace(transport_ref="another-transport")])
+    composition.bindings, composition.default_return = transport.bindings, sender
+    provider.verify_replies = True
+    acknowledge(sender.root, route["goal_id"], route["agent_id"], route["request_id"], "adopt", "Inspect receipt")
+    report(sender.root, route["goal_id"], route["agent_id"], route["request_id"], "conclusion", "Original result")
+
+    def unavailable(*args, **kwargs):
+        raise OSError("provider observation unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transport.bindings, "session_context", unavailable)
+        drain(sender.root, controller.registry_path, store, composition)
+    assert reply_status(sender.root, route)[0]["status"] in {"queued", "retry_pending"} and replies == []
+    for minutes in (120, 125):
+        drain(sender.root, controller.registry_path, store, composition,
+              now=datetime.now(timezone.utc) + timedelta(minutes=minutes))
+    assert reply_status(sender.root, route)[0]["status"] == "delivered" and len(replies) == 1
+    assert len([m for m in store.messages(session["session_id"]) if m.get("origin") == "manager_followup"]) == 1
+
+
+def test_fresh_return_resumes_when_binding_index_read_recovers(private_return, monkeypatch):
+    from loopx.capabilities.native_chat.transports import ChatConversationTransports
+
+    sender, session, _, route, _, provider, transport, replies = private_return
+    controller = transport.core.controller
+    store = controller.store
+    composition = ChatConversationTransports(observe_default=transport.bindings.observe,
+        transports=[SimpleNamespace(transport_ref="another-transport")])
+    composition.bindings, composition.default_return = transport.bindings, sender
+    provider.verify_replies = True
+    acknowledge(sender.root, route["goal_id"], route["agent_id"], route["request_id"], "adopt", "Inspect receipt")
+    report(sender.root, route["goal_id"], route["agent_id"], route["request_id"], "conclusion", "Original result")
+
+    def unavailable(*args, **kwargs):
+        raise OSError("binding index unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(composition, "return_dispatch_provider", unavailable)
+        drain(sender.root, controller.registry_path, store, composition)
+    assert reply_status(sender.root, route)[0]["status"] in {"queued", "retry_pending"} and replies == []
+    assert not [m for m in store.messages(session["session_id"]) if m.get("origin") == "manager_followup"]
+
+    for minutes in (120, 125):
+        drain(sender.root, controller.registry_path, store, composition,
+              now=datetime.now(timezone.utc) + timedelta(minutes=minutes))
+    assert reply_status(sender.root, route)[0]["status"] == "delivered" and len(replies) == 1
+    followups = [m for m in store.messages(session["session_id"]) if m.get("origin") == "manager_followup"]
+    assert len(followups) == 1
+    assert followups[0].get("return_dispatch_provider") == "lark"
