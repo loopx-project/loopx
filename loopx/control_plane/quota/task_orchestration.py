@@ -10,7 +10,10 @@ from ..todos.contract import (
     normalize_required_capabilities,
     normalize_todo_claimed_by,
 )
-from ..work_items.work_lane import WORK_LANE_CONTRACT_SCHEMA_VERSION
+from ..work_items.work_lane import (
+    WORK_LANE_CONTRACT_SCHEMA_VERSION,
+    work_lane_contract_is_due_monitor_attempt,
+)
 from ..work_items.work_lane_context import build_work_lane_context_contract
 from .effective_action import EffectiveAction
 from .recent_runs import latest_unchanged_monitor_observation
@@ -171,7 +174,16 @@ def payload_work_lane_contract(
         and effective_action == EffectiveAction.OUTCOME_FLOOR_RECOVERY.value
     ):
         return None
-    if not isinstance(work_lane_contract, Mapping):
+    if not isinstance(work_lane_contract, dict):
+        work_lane_contract = _as_dict_or_none(work_lane_contract)
+    if work_lane_contract is None:
+        return None
+    # A due monitor remains in the Todo summary. Replan has its own execution
+    # obligation and cannot settle the competing monitor poll.
+    if (
+        effective_action == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value
+        and work_lane_contract_is_due_monitor_attempt(work_lane_contract)
+    ):
         return None
     if (
         effective_action in AGENT_SCOPE_NON_EXECUTION_ACTIONS
@@ -183,9 +195,7 @@ def payload_work_lane_contract(
             effective_action=effective_action,
             agent_scope_frontier=agent_scope_frontier,
         )
-    if isinstance(work_lane_contract, dict):
-        return work_lane_contract
-    return _as_dict_or_none(work_lane_contract)
+    return work_lane_contract
 
 
 def apply_task_orchestration_contract(
