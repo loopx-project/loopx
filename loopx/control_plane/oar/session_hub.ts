@@ -429,6 +429,7 @@ function serializePromptRun(run: PromptRun, session: Session): Record<string, un
 
 export class OarSessionHub {
   private readonly sessions = new Map<string, ManagedSessionEntry>();
+  private readonly pendingSessionKeys = new Set<string>();
   private readonly resolveRuntime: RuntimeResolver;
   private readonly maxBufferedRecords: number;
   private readonly startedAtMs = Date.now();
@@ -497,38 +498,40 @@ export class OarSessionHub {
     if (!sessionKey) {
       throw new EffectRuntimeRequestError("sessionKey must be non-empty", "invalid_request");
     }
-    if (this.sessions.has(sessionKey)) {
+    if (this.sessions.has(sessionKey) || this.pendingSessionKeys.has(sessionKey)) {
       throw new EffectRuntimeRequestError(
         `OAR session '${sessionKey}' is already open`,
         "oar_session_exists",
       );
     }
-
-    const runtime = await this.resolveRuntime(params.runtimeId);
-    const installation = runtime.installation
-      ? await runtime.installation()
-      : ({ kind: "available", via: "bundled" } as AvailableInstallation);
-    if (installation.kind !== "available") {
-      throw new EffectRuntimeRequestError(
-        `OAR runtime '${runtime.id}' is not available (${installation.kind})`,
-        "oar_runtime_unavailable",
-      );
-    }
+    this.pendingSessionKeys.add(sessionKey);
 
     let mcpBridge: LoopxControlPlaneMcpBridge | null = null;
-    let mcpAttached = false;
-    const mcpServers: McpServer[] = [...(params.mcpServers ?? [])];
-
-    if (params.attachControlPlaneMcp === true) {
-      if (canAttachHttpMcp(runtime, installation)) {
-        mcpBridge = new LoopxControlPlaneMcpBridge();
-        const served = await mcpBridge.start();
-        mcpServers.push(served.server);
-        mcpAttached = true;
-      }
-    }
-
+    let openedSession: Session | null = null;
     try {
+      const runtime = await this.resolveRuntime(params.runtimeId);
+      const installation = runtime.installation
+        ? await runtime.installation()
+        : ({ kind: "available", via: "bundled" } as AvailableInstallation);
+      if (installation.kind !== "available") {
+        throw new EffectRuntimeRequestError(
+          `OAR runtime '${runtime.id}' is not available (${installation.kind})`,
+          "oar_runtime_unavailable",
+        );
+      }
+
+      let mcpAttached = false;
+      const mcpServers: McpServer[] = [...(params.mcpServers ?? [])];
+
+      if (params.attachControlPlaneMcp === true) {
+        if (canAttachHttpMcp(runtime, installation)) {
+          mcpBridge = new LoopxControlPlaneMcpBridge();
+          const served = await mcpBridge.start();
+          mcpServers.push(served.server);
+          mcpAttached = true;
+        }
+      }
+
       const built = buildLoopxSessionOptions(
         runtime,
         {
@@ -557,6 +560,7 @@ export class OarSessionHub {
       );
 
       const session = await runtime.session(installation, built.sessionOptions);
+      openedSession = session;
       const records: RawEvent[] = [];
       const entry: ManagedSessionEntry = {
         sessionKey,
@@ -588,6 +592,7 @@ export class OarSessionHub {
       );
       (entry as { unsubscribe: () => void }).unsubscribe = unsub;
       this.sessions.set(sessionKey, entry);
+      openedSession = null;
 
       return {
         schema_version: "loopx_oar_session_opened_v0",
@@ -600,10 +605,15 @@ export class OarSessionHub {
         security_boundary: built.securityBoundary,
       };
     } catch (error) {
+      if (openedSession) {
+        await openedSession.dispose().catch(() => {});
+      }
       if (mcpBridge) {
-        await mcpBridge.close();
+        await mcpBridge.close().catch(() => {});
       }
       throw error;
+    } finally {
+      this.pendingSessionKeys.delete(sessionKey);
     }
   }
 

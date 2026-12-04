@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createConnection, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -427,4 +428,201 @@ test("OAR RPC decoders translate snake_case payloads and validate answer_questio
     () => decodeAnswerQuestionParams({ session_key: "sess-snake", request_id: "q-3", answer: { kind: "bad" } }),
     /answer\.kind/,
   );
+});
+
+test("OarSessionHub reserves explicit sessionKey across concurrent opens, releases on failure, and closes to zero live sessions", async t => {
+  const dir = await tempDir(t, "oar-concurrent-open-");
+  let createdNative = 0;
+  let liveNative = 0;
+  let failMode: "none" | "unavailable" | "session_throw" = "none";
+
+  const baseRuntime = scriptedRuntime({
+    id: "scripted-concurrent-open",
+    turn: async (turn) => {
+      turn.say(`ok:${turn.input}`);
+    },
+  });
+
+  const wrappedRuntime = {
+    ...baseRuntime,
+    installation: async () => {
+      await sleep(30);
+      if (failMode === "unavailable") {
+        return { kind: "missing" as const };
+      }
+      return baseRuntime.installation!();
+    },
+    session: async (installation: Parameters<typeof baseRuntime.session>[0], opts: Parameters<typeof baseRuntime.session>[1]) => {
+      await sleep(40);
+      if (failMode === "session_throw") {
+        throw new Error("simulated native session startup failure");
+      }
+      const realSession = await baseRuntime.session(installation, opts);
+      createdNative += 1;
+      liveNative += 1;
+      const origDispose = realSession.dispose.bind(realSession);
+      return {
+        ...realSession,
+        dispose: async () => {
+          liveNative -= 1;
+          await origDispose();
+        },
+      };
+    },
+  };
+
+  const hub = new OarSessionHub({
+    runtimeResolver: async () => wrappedRuntime as never,
+  });
+  t.after(() => hub.disposeAll());
+
+  // 1) Two concurrent clients opening the exact same explicit sessionKey:
+  // exactly one succeeds, one fails with oar_session_exists, and only one native session is created.
+  const [r1, r2] = await Promise.allSettled([
+    hub.openSession({
+      sessionKey: "shared-explicit-key",
+      runtimeId: "scripted-concurrent-open",
+      cwd: dir,
+      permissionMode: "read_only",
+    }),
+    hub.openSession({
+      sessionKey: "shared-explicit-key",
+      runtimeId: "scripted-concurrent-open",
+      cwd: dir,
+      permissionMode: "read_only",
+    }),
+  ]);
+  const fulfilled = [r1, r2].filter((r) => r.status === "fulfilled");
+  const rejected = [r1, r2].filter((r) => r.status === "rejected");
+  assert.equal(fulfilled.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.equal(
+    ((rejected[0] as PromiseRejectedResult).reason as { code?: string }).code,
+    "oar_session_exists",
+  );
+  assert.equal(createdNative, 1);
+  assert.equal(liveNative, 1);
+  assert.equal(hub.activeSessionCount, 1);
+
+  // Closing the single registered key returns both hub and native live session counts to zero.
+  const closed = await hub.closeSession("shared-explicit-key");
+  assert.equal(closed.closed, true);
+  assert.equal(hub.activeSessionCount, 0);
+  assert.equal(liveNative, 0);
+
+  // 2) Failed open (unavailable installation) releases the reserved key so retry succeeds.
+  failMode = "unavailable";
+  await assert.rejects(
+    () =>
+      hub.openSession({
+        sessionKey: "retry-after-fail",
+        runtimeId: "scripted-concurrent-open",
+        cwd: dir,
+        permissionMode: "read_only",
+      }),
+    (err: unknown) => (err as { code?: string }).code === "oar_runtime_unavailable",
+  );
+  assert.equal(hub.activeSessionCount, 0);
+  assert.equal(liveNative, 0);
+
+  // 3) Failed open (runtime.session throws) also releases the reserved key so retry succeeds.
+  failMode = "session_throw";
+  await assert.rejects(
+    () =>
+      hub.openSession({
+        sessionKey: "retry-after-fail",
+        runtimeId: "scripted-concurrent-open",
+        cwd: dir,
+        permissionMode: "read_only",
+      }),
+    /simulated native session startup failure/,
+  );
+  assert.equal(hub.activeSessionCount, 0);
+  assert.equal(liveNative, 0);
+
+  failMode = "none";
+  const retried = await hub.openSession({
+    sessionKey: "retry-after-fail",
+    runtimeId: "scripted-concurrent-open",
+    cwd: dir,
+    permissionMode: "read_only",
+  });
+  assert.equal(retried.session_key, "retry-after-fail");
+  assert.equal(hub.activeSessionCount, 1);
+  assert.equal(liveNative, 1);
+
+  await hub.closeSession("retry-after-fail");
+  assert.equal(hub.activeSessionCount, 0);
+  assert.equal(liveNative, 0);
+
+  // 4) Two concurrent TCP clients sending oar.open_session with the same explicit session_key.
+  const server = createNetServer((sock) => {
+    let buf = "";
+    sock.setEncoding("utf8");
+    sock.on("data", (chunk: string) => {
+      buf += chunk;
+      const idx = buf.indexOf("\n");
+      if (idx < 0) return;
+      const line = buf.slice(0, idx);
+      buf = buf.slice(idx + 1);
+      const req = JSON.parse(line) as { method: string; params: Record<string, unknown> };
+      void (async () => {
+        try {
+          const result =
+            req.method === "oar.open_session"
+              ? await hub.openSession(decodeOpenSessionParams(req.params))
+              : await hub.closeSession(String(req.params.session_key));
+          sock.end(`${JSON.stringify({ ok: true, result })}\n`);
+        } catch (err) {
+          sock.end(`${JSON.stringify({ ok: false, code: (err as { code?: string }).code ?? "error" })}\n`);
+        }
+      })();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+  const rpc = (method: string, params: Record<string, unknown>) =>
+    new Promise<{ ok: boolean; code?: string; result?: Record<string, unknown> }>((resolve, reject) => {
+      const client = createConnection({ host: "127.0.0.1", port: addr.port }, () => {
+        client.write(`${JSON.stringify({ method, params })}\n`);
+      });
+      let out = "";
+      client.setEncoding("utf8");
+      client.on("data", (c: string) => {
+        out += c;
+      });
+      client.on("end", () => resolve(JSON.parse(out.trim()) as { ok: boolean; code?: string; result?: Record<string, unknown> }));
+      client.on("error", reject);
+    });
+
+  const beforeTcp = createdNative;
+  const [tcp1, tcp2] = await Promise.all([
+    rpc("oar.open_session", {
+      session_key: "tcp-concurrent-key",
+      runtime_id: "scripted-concurrent-open",
+      cwd: dir,
+      permission_mode: "read_only",
+    }),
+    rpc("oar.open_session", {
+      session_key: "tcp-concurrent-key",
+      runtime_id: "scripted-concurrent-open",
+      cwd: dir,
+      permission_mode: "read_only",
+    }),
+  ]);
+  const tcpOk = [tcp1, tcp2].filter((r) => r.ok);
+  const tcpErr = [tcp1, tcp2].filter((r) => !r.ok);
+  assert.equal(tcpOk.length, 1);
+  assert.equal(tcpErr.length, 1);
+  assert.equal(tcpErr[0]?.code, "oar_session_exists");
+  assert.equal(createdNative - beforeTcp, 1);
+  assert.equal(liveNative, 1);
+
+  const tcpClosed = await rpc("oar.close_session", { session_key: "tcp-concurrent-key" });
+  assert.equal(tcpClosed.ok, true);
+  assert.equal(hub.activeSessionCount, 0);
+  assert.equal(liveNative, 0);
 });
