@@ -187,6 +187,10 @@ export function GoalReportReviews({goalId, sourceId, zh, focusTodoId, refreshKey
           {html && markdown ? <button type="button" onClick={() => setTextOnly(value => !value)}>{textOnly ? (zh ? "页面版" : "Page view") : (zh ? "文字版" : "Text view")}</button> : null}</div></div>
         {attention ? <div className="report-review-actions"><AttentionActions item={attention} callbacks={callbacks}
           fallbackAgentId={selected.review.bound_agent ?? ""} readOnly={readOnly}/></div> : null}
+        {attention?.details?.reason ? <details className="report-review-note">
+          <summary>{zh ? "审阅备注" : "Review note"}</summary>
+          <p>{attention.details.reason}</p>
+        </details> : null}
         {html && !textOnly ? <iframe title={selected.document.title} sandbox="" referrerPolicy="no-referrer" srcDoc={htmlView}/>
           : markdown ? <div className="report-review-prose"><MarkdownText text={markdown.content}/></div> : <p role="alert">{zh ? "缺少可读正文" : "Readable content is missing"}</p>}
         <details><summary>{zh ? "来源与版本" : "Source and edition"}</summary><p>{selected.generation_id}</p><code>{selected.review.bundle_sha256}</code></details>
