@@ -253,7 +253,9 @@ def _active_group_profile_configs(snapshot: Mapping[str, object]) -> dict[str, d
 def _active_profile_configs(snapshot: Mapping[str, object]) -> dict[str, dict[str, object]]:
     from .conversation_identity import identity_ref
 
-    profiles = _active_group_profile_configs(snapshot)
+    profiles: dict[str, dict[str, object]] = {
+        k: dict(v) for k, v in _active_group_profile_configs(snapshot).items()
+    }
     for profile, raw_config in _as_mapping(snapshot.get("private_profiles")).items():
         config = dict(raw_config) if isinstance(raw_config, Mapping) else {}
         if profile in profiles:
