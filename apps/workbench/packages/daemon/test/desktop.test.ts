@@ -1,13 +1,12 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Server } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
 import WebSocket from 'ws';
 import { AttachmentStore } from '../src/attachments.js';
-import { writeFileSync } from 'node:fs';
 import { Desktop, listeningPorts, parseDesktopSetting } from '../src/desktop.js';
 import { createHttpServer } from '../src/http.js';
 import { Store } from '../src/store.js';
@@ -39,22 +38,31 @@ before(async () => {
 
 after(async () => {
   desktop.dispose();
-  server.close();
-  server.closeAllConnections();
+  await closeHttp(server);
   await vnc.close();
   await manager.shutdown();
   store.close();
   rmSync(dataDir, { recursive: true, force: true });
 });
 
+function closeHttp(server: Server): Promise<void> {
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  });
+}
+
 const ticket = async () => ((await (await fetch(`${base}/api/desktop/ticket`, { headers: auth })).json()) as { url: string }).url;
 
 /** Opens the WebSocket; resolves with it once open, or with the HTTP status it was refused with. */
-function open(path: string): Promise<WebSocket | number> {
+function open(path: string, origin = base): Promise<WebSocket | number> {
   return new Promise((resolve) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${new URL(base).port}${path}`);
+    const ws = new WebSocket(`ws://127.0.0.1:${new URL(origin).port}${path}`);
     ws.on('open', () => resolve(ws));
-    ws.on('unexpected-response', (_req, res) => resolve(res.statusCode ?? 0));
+    ws.on('unexpected-response', (_req, res) => {
+      res.resume();
+      resolve(res.statusCode ?? 0);
+    });
     ws.on('error', () => resolve(0));
   });
 }
@@ -75,20 +83,24 @@ test('LOOCHAT_DESKTOP_VNC: unset looks at displays :0 to :9 here, off turns it o
   assert.throws(() => parseDesktopSetting('h:70000'), /host:port or off/);
 });
 
-test('a desktop is found from the ports listening here, without connecting to it', async () => {
-  const ports = listeningPorts()!;
+test('a desktop is found from the ports listening here, without connecting to it', async (t) => {
+  // Keep live /proc coverage on Linux and supply the same kernel format on other hosts.
+  const file = join(dataDir, 'tcp');
+  const port = vnc.port.toString(16).padStart(4, '0');
+  writeFileSync(file, `  sl  local_address rem_address   st\n   0: 0100007F:${port} 00000000:0000 0A\n   1: 0100007F:170E 0100007F:9C40 01\n`);
+  const fixturePorts = listeningPorts([file])!;
+  assert.deepEqual([...fixturePorts.ipv4], [vnc.port]);
+  const ports = process.platform === 'linux' ? listeningPorts()! : fixturePorts;
   assert.ok(ports.ipv4.has(vnc.port), 'the fake server is seen listening');
   let connections = 0;
   vnc.server.on('connection', () => connections++);
-  const seen = new Desktop({ targets: [{ host: '127.0.0.1', port: vnc.port + 1 }, { host: '127.0.0.1', port: vnc.port }] });
+  const seen = new Desktop({
+    targets: [{ host: '127.0.0.1', port: vnc.port + 1 }, { host: '127.0.0.1', port: vnc.port }],
+    listening: () => ports,
+  });
+  t.after(() => seen.dispose());
   assert.deepEqual(await seen.find(), { host: '127.0.0.1', port: vnc.port });
   assert.equal(connections, 0, 'looking never connects: TigerVNC would count it as a failed sign-in');
-  seen.dispose();
-
-  // /proc as Linux writes it: a header, then rows; 0A is LISTEN and the port is hex.
-  const file = join(dataDir, 'tcp');
-  writeFileSync(file, '  sl  local_address rem_address   st\n   0: 0100007F:170D 00000000:0000 0A\n   1: 0100007F:170E 0100007F:9C40 01\n');
-  assert.deepEqual([...listeningPorts([file])!.ipv4], [5901]);
   assert.equal(listeningPorts([join(dataDir, 'nope')]), null);
 
   // Without /proc: a server named outright is taken as given, the ports guessed at are not.
@@ -104,11 +116,22 @@ test('a desktop is found from the ports listening here, without connecting to it
 
 test('an IPv6-only desktop is found at its IPv6 address, never at IPv4', async (t) => {
   let connections = 0;
-  const server = createServer(() => connections++);
+  const server = createServer((socket) => {
+    connections++;
+    socket.destroy();
+  });
   await new Promise<void>((resolve) => server.listen({ host: '::1', port: 0, ipv6Only: true }, resolve));
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
   const { port } = server.address() as AddressInfo;
-  const seen = new Desktop({ targets: [{ host: '127.0.0.1', port }, { host: '::1', port }] });
+  const file = join(dataDir, 'tcp6');
+  const hex = port.toString(16).padStart(4, '0');
+  writeFileSync(file, `  sl  local_address rem_address   st\n   0: 00000000000000000000000001000000:${hex} 00000000000000000000000000000000:0000 0A\n`);
+  const fixturePorts = listeningPorts([file])!;
+  assert.deepEqual([...fixturePorts.ipv6], [port]);
+  const seen = new Desktop({
+    targets: [{ host: '127.0.0.1', port }, { host: '::1', port }],
+    listening: () => process.platform === 'linux' ? listeningPorts() : fixturePorts,
+  });
   t.after(() => seen.dispose());
   assert.deepEqual(await seen.find(), { host: '::1', port });
   assert.equal(connections, 0);
@@ -135,15 +158,21 @@ test('a ticket opens one WebSocket, joined byte for byte to the VNC server', asy
   assert.equal(await open(url), 403, 'a ticket is spent once used');
 });
 
-test("a server's version line reaches the page in a message of its own, even with more behind it", async () => {
+test("a server's version line reaches the page in a message of its own, even with more behind it", async (t) => {
   // TigerVNC refusing an address sends the version and the reason at once, then closes.
   const refusing = await fakeVnc('RFB 003.003\n\0\0\0\0\0\0\0\x03no!');
   const d = new Desktop({ targets: [{ host: '127.0.0.1', port: refusing.port }] });
   const s = createHttpServer({ manager, desktop: d, token: TOKEN, webDir: null, version: 'test' });
   await new Promise<void>((r) => s.listen(0, '127.0.0.1', () => r()));
+  t.after(async () => {
+    d.dispose();
+    await closeHttp(s);
+    await refusing.close();
+  });
   const b = `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
   const { url } = (await (await fetch(`${b}/api/desktop/ticket`, { headers: auth })).json()) as { url: string };
   const ws = new WebSocket(b.replace('http', 'ws') + url);
+  t.after(() => ws.terminate());
   const messages: string[] = [];
   await new Promise<void>((resolve) => {
     ws.on('message', (m: Buffer) => {
@@ -152,11 +181,6 @@ test("a server's version line reaches the page in a message of its own, even wit
     });
   });
   assert.deepEqual(messages, ['RFB 003.003\n', '\0\0\0\0\0\0\0\x03no!']);
-  ws.close();
-  s.close();
-  s.closeAllConnections();
-  d.dispose();
-  await refusing.close();
 });
 
 test('no ticket, a forged one, an expired one, or another path is turned away', async () => {
@@ -170,24 +194,26 @@ test('no ticket, a forged one, an expired one, or another path is turned away', 
   assert.equal(await open('/api/terminals'), 404);
 });
 
-test('without a VNC server, or with the desktop off, there is no desktop', async () => {
+test('without a VNC server, or with the desktop off, there is no desktop', async (t) => {
   const off = new Desktop({ targets: null });
+  t.after(() => off.dispose());
   assert.equal(await off.find(), null);
   const gone = await fakeVnc();
   await gone.close();
-  const none = new Desktop({ targets: [{ host: '127.0.0.1', port: gone.port }] });
+  const none = new Desktop({
+    targets: [{ host: '127.0.0.1', port: gone.port }],
+    listening: () => ({ ipv4: new Set(), ipv6: new Set() }),
+  });
   const noneServer = createHttpServer({ manager, desktop: none, token: TOKEN, webDir: null, version: 'test' });
   await new Promise<void>((r) => noneServer.listen(0, '127.0.0.1', () => r()));
+  t.after(async () => {
+    none.dispose();
+    await closeHttp(noneServer);
+  });
   const noneBase = `http://127.0.0.1:${(noneServer.address() as AddressInfo).port}`;
   assert.deepEqual(await (await fetch(`${noneBase}/api/desktop`, { headers: auth })).json(), { available: false });
   const { url } = (await (await fetch(`${noneBase}/api/desktop/ticket`, { headers: auth })).json()) as { url: string };
-  const status = await new Promise<number>((resolve) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${new URL(noneBase).port}${url}`);
-    ws.on('unexpected-response', (_req, res) => resolve(res.statusCode ?? 0));
-    ws.on('open', () => resolve(101));
-  });
+  const status = await open(url, noneBase);
+  if (status instanceof WebSocket) t.after(() => status.terminate());
   assert.equal(status, 404);
-  noneServer.close();
-  none.dispose();
-  off.dispose();
 });

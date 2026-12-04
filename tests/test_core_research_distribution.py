@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from hashlib import sha256
 import importlib.util
 import json
 import os
@@ -642,29 +643,50 @@ def test_installed_c1_explore_readback_across_research_reinstall(tmp_path, monke
     workspace, runtime, registry, _ = _prepare_task(
         tmp_path, monkeypatch, python, provider=provider, claim=True,
     )
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
     route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     binding = ("--goal-id", GOAL, "--agent-id", AGENT)
 
     def cli(*arguments, expected=0):
         return _run(python, [*route, *arguments], workspace, expected=expected)
 
-    def read(command):
+    def read_json(command):
         result = subprocess.run(command, cwd=workspace, env=_environment(python),
                                 capture_output=True, text=True, timeout=45)
         assert result.returncode == 0, result.stderr
-        payload = json.loads(result.stdout)
+        return json.loads(result.stdout)
+
+    def read(command):
+        payload = read_json(command)
         assert (payload["goal_id"], payload["agent_id"]) == (GOAL, AGENT)
         return payload["graph"]
 
     def capture(turn):
         directory = tmp_path / turn
         shown = json.loads(cli("quota", "should-run", *binding, "--turn-instance-id", turn,
-                               "--context-delivery", "off", "--decision-output-dir", str(directory)).stdout)
-        assert shown["schema_version"] == "loopx_turn_envelope_v1" and shown["should_run"]
-        decision = directory / "decision.json"
-        channel = json.loads(decision.read_bytes())["interaction_contract"]["agent_channel"]
-        [source] = [row for row in channel["work_context"]["sources"]
-                    if row.get("hook_id") == "explore.turn_context"]
+                               "--decision-output-dir", str(directory)).stdout)
+        if os.name == "posix" and callable(getattr(os, "getuid", None)):
+            assert shown["schema_version"] == "context_capture_navigation_v1" and shown["ok"]
+            recovery = shown["recovery"]
+            sources_pointer = "/interaction_contract/agent_channel/work_context/sources"
+            page = read_json([*shlex.split(recovery["command"]),
+                              "--select", "/should_run", "--select", sources_pointer])
+            assert page["schema_version"] == "context_capture_selection_page_v1"
+            assert page["eof"] is True and page["offset"] == 0
+            reference = json.loads(Path(recovery["reference_file"]).read_bytes())
+            assert reference["schema_version"] == "context_capture_read_reference_v1"
+            decision = Path(reference["path"]).resolve(strict=True)
+            assert decision.is_relative_to(tmp_path.resolve())
+            assert reference["sha256"] == sha256(decision.read_bytes()).hexdigest()
+            selected = {row["pointer"]: row["value"] for row in json.loads(page["content"])["selections"]}
+            assert selected["/should_run"] is True
+            sources = selected[sources_pointer]
+        else:
+            assert shown["schema_version"] == "loopx_turn_envelope_v1" and shown["should_run"]
+            decision = directory / "decision.json"
+            channel = json.loads(decision.read_bytes())["interaction_contract"]["agent_channel"]
+            sources = channel["work_context"]["sources"]
+        [source] = [row for row in sources if row.get("hook_id") == "explore.turn_context"]
         return decision, shlex.split(source["command"])
 
     cli("configure-goal", "--goal-id", GOAL, "--explore-mode", "planning", "--execute")

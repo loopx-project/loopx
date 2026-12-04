@@ -41,14 +41,13 @@ def _validate(bundle: dict[str, Any], *, new: bool = False) -> dict[str, Any]:
     if checked != bundle or len(_encoded(bundle)) > MAX_BUNDLE_BYTES:
         raise ValueError("Report bundle is invalid or exceeds its reading bound")
     if new:
-        # Only LoopX's escaped report renderers enter this reader. Arbitrary
-        # supplied HTML cannot impersonate a built-in artifact by hashing it.
-        from ...presentation.renderers.periodic_report_html import render_periodic_report_html
-        from ...presentation.renderers.periodic_report_markdown import render_periodic_report_markdown
-        canonical = build_periodic_report_generation_bundle(document=bundle["document"], artifacts=[
-            render_periodic_report_markdown(bundle["document"]), render_periodic_report_html(bundle["document"])])
-        if canonical != bundle:
-            raise ValueError("Review requires matching built-in Markdown and HTML artifacts")
+        # Only LoopX's shipped escaped report renderers enter this reader.
+        # Arbitrary supplied HTML cannot impersonate a built-in artifact by
+        # hashing it, while pre-upgrade frozen bundles keep their bounded
+        # shipped summary and presentation rules.
+        from .private_generation import validate_shipped_report_bundle
+
+        validate_shipped_report_bundle(checked)
     return checked
 
 
@@ -86,7 +85,8 @@ def request_report_review(*, registry_path: Path, runtime_root: Path, goal_id: s
         "todos": _review_facts(source["todos"])}, large_local_snapshot=True)
     # A canonical binding already owns these exact bytes. Recovery can restore
     # them after an interrupted write without reinterpreting an older renderer
-    # or reopening a human decision. First requests require current renderers.
+    # or reopening a human decision. First requests require shipped built-in
+    # renderers.
     if not plan.get("existing_todo_id"):
         _validate(bundle, new=True)
     if execute:

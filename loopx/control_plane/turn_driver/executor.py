@@ -45,8 +45,6 @@ from .driver import (
 )
 from .decision_capture import StagedTurnDecisionCapture, stage_turn_decision_capture
 from .epoch_prefetch import (
-    HostInputRenderer,
-    UNSET_HOST_INPUT_RENDERER,
     attach_epoch_metadata_to_journal,
     attach_turn_replay_epoch_metadata,
     finalize_turn_epoch_prefetch_request,
@@ -54,6 +52,7 @@ from .epoch_prefetch import (
     project_epoch_prefetch_receipt,
     reset_failed_turn_journal_with_epoch_metadata,
 )
+from .host_input import HostInputRenderer, UNSET_HOST_INPUT_RENDERER
 from .quiet_turn_store import (
     assert_no_conflicting_quiet_turn_skip,
     commit_turn_quiet_state_after_success,
@@ -204,6 +203,7 @@ class JournaledRoleHostRunner:
     profile_digest: str | None
     write_scope: str | None
     recover: Callable[[Mapping[str, Any], Mapping[str, Any]], dict[str, Any] | None]
+    prepare: Callable[[Mapping[str, Any]], None] | None = None
 
     def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("native role preview requires a durable Turn journal")
@@ -312,6 +312,8 @@ def _prepare_host_dispatch(
     complete_turn_host_source(
         request, operation="host_dispatch_context", required_write_scope=required_write_scope,
     )
+    if isinstance(runner, JournaledRoleHostRunner) and runner.prepare is not None:
+        runner.prepare(request)
     return capture, request, None
 
 

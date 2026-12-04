@@ -751,8 +751,7 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
            if observation_producer is not None else {}),
         **({"context_delivery": "on"} if execution.context_delivery != "off" else {}),
         **({"official_stop_hook": True} if execution.official_stop_hook else {}),
-        **({"context_strategy_mode": execution.context_strategy_mode}
-           if execution.context_strategy_mode != "off" else {}),
+        **execution.context_strategy_receipt(),
         **({"official_stop_hook_mode": execution.official_stop_hook_mode}
            if execution.official_stop_hook_mode is not None else {}),
         **({"native_child_limit": execution.native_child_limit}
