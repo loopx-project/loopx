@@ -479,6 +479,21 @@ class ChatSessionLifecycleMixin:
             return self._start_acp_adapter(
                 command=kiro_cli_chat_command(self.kiro_cli_bin), work_dir=work_dir,
                 resume_thread_id=resume_thread_id, execution_mode=execution_mode, agent_config=agent_config)
+        from .endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
+        oar_spec = OAR_CHAT_RUNTIME_BY_AGENT_ID.get(agent_id)
+        if oar_spec is not None:
+            from .oar_chat_adapter import OarChatAdapter
+
+            return OarChatAdapter.start(
+                runtime_id=oar_spec["runtime_id"],
+                display_name=oar_spec["display_name"],
+                work_dir=work_dir,
+                executable=oar_spec["executable"],
+                resume_thread_id=resume_thread_id,
+                context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
+                model=agent_config.get("model") if agent_config else None,
+                reasoning_effort=agent_config.get("reasoning_effort") if agent_config else None,
+            )
         endpoint = self.endpoint_registry.get(agent_id)
         if endpoint is not None:
             return self._start_acp_adapter(
@@ -514,7 +529,7 @@ class ChatSessionLifecycleMixin:
             and capability.get("available")
             and agent_model_id
             and agent_id not in {"codex", "antigravity", "claude-code"}
-            and capability.get("adapter_kind") != "acp"
+            and capability.get("adapter_kind") not in {"acp", "oar_runtime"}
         ):
             raise CodexChatAgentError("This Agent does not offer model selection.",
                                       error_code="unsupported_configuration", gate=None)
@@ -524,7 +539,7 @@ class ChatSessionLifecycleMixin:
                 capability
                 and capability.get("available")
                 and agent_id not in {"codex", "antigravity"}
-                and capability.get("adapter_kind") != "acp"
+                and capability.get("adapter_kind") not in {"acp", "oar_runtime"}
             ):
                 raise CodexChatAgentError("This Agent does not offer reasoning choices.",
                                           error_code="unsupported_configuration", gate=None)

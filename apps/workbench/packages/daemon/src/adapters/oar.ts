@@ -1,7 +1,26 @@
 import type { AvailableInstallation, Event, Runtime, Session, SessionOptions } from '@botiverse/oar/browser';
+import { installedSessionCapabilities } from '@botiverse/oar/capabilities';
 import type { AgentAdapter, AgentSession, LoginSession, LoginState, ModelOption, StartOptions, TurnHooks, TurnInput, TurnResult } from './types.js';
 import { EFFORT_LEVELS, sessionEnvironment } from './types.js';
 import { agentLoginRequired } from './diagnostics.js';
+
+const MINIMUM_OAR_NODE_VERSION = [24, 21, 0] as const;
+
+function isSupportedOarNodeVersion(version: string): boolean {
+  const parts = version.replace(/^v/u, '').split('.').map(part => Number.parseInt(part, 10));
+  if (parts.length < 3 || parts.some(part => !Number.isFinite(part))) return false;
+  for (let i = 0; i < MINIMUM_OAR_NODE_VERSION.length; i += 1) {
+    if (parts[i]! > MINIMUM_OAR_NODE_VERSION[i]!) return true;
+    if (parts[i]! < MINIMUM_OAR_NODE_VERSION[i]!) return false;
+  }
+  return true;
+}
+
+function enforceIsolatedPlacement(runtime: Runtime): Runtime {
+  return runtime.execution === 'process' && typeof runtime.withPlacement === 'function'
+    ? runtime.withPlacement('isolated')
+    : runtime;
+}
 
 /** These are additional providers; existing adapters keep their native contracts. */
 export const OAR_AGENTS = [
@@ -64,8 +83,12 @@ export class OarAdapter implements AgentAdapter {
   }
 
   private engine(): Promise<Runtime> {
-    if (Number(process.versions.node.split('.')[0]) < 24) throw new Error('OAR requires Node.js 24 or newer.');
-    return this.runtime ??= this.runtimeLoader(this.id).catch(error => { this.runtime = undefined; throw error; });
+    if (!isSupportedOarNodeVersion(process.versions.node)) {
+      throw new Error('OAR requires Node.js 24.21.0 or newer.');
+    }
+    return this.runtime ??= this.runtimeLoader(this.id)
+      .then(enforceIsolatedPlacement)
+      .catch(error => { this.runtime = undefined; throw error; });
   }
 
   private environment(context?: Record<string, string>): NonNullable<SessionOptions['env']> {
@@ -86,7 +109,7 @@ export class OarAdapter implements AgentAdapter {
           return null;
         }
         this.unavailableReason = undefined;
-        this.capabilities.images = runtime.sessionCapabilities?.(result).images === true;
+        this.capabilities.images = installedSessionCapabilities(runtime, result).images === true;
         return result;
       } catch (error) {
         this.unavailableReason = error instanceof Error ? error.message : 'OAR runtime unavailable';

@@ -981,6 +981,11 @@ export class OarSessionHub {
       loaded_runtimes: loadedOarRuntimeIds(),
       rss_bytes: mem.rss,
       heap_used_bytes: mem.heapUsed,
+      process_containment: {
+        platform: process.platform,
+        windows_job_object_supported: process.platform === "win32",
+        posix_process_group: process.platform !== "win32",
+      },
     };
   }
 

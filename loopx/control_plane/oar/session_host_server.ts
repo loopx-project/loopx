@@ -395,6 +395,21 @@ server.on("close", () => {
   })().finally(() => process.exit(0));
 });
 
+const handleShutdownSignal = (): void => {
+  if (shutdownRequested) return;
+  shutdownRequested = true;
+  clearTimeout(idleTimer);
+  idleTimer = undefined;
+  if (server.listening) {
+    server.close();
+  }
+  for (const sock of sockets) {
+    sock.destroy();
+  }
+};
+process.once("SIGTERM", handleShutdownSignal);
+process.once("SIGINT", handleShutdownSignal);
+
 server.once("error", (error: Error) => {
   const { code } = effectRuntimeErrorPayload(error);
   failStartup(code, `OAR Session Host failed to bind loopback socket (${code})`);

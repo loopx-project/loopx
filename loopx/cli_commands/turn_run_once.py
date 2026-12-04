@@ -977,6 +977,18 @@ def execute_turn_run_once(
                     )
 
                 session_binding_resolver = resolve_dsh_session
+        elif args.host == "oar":
+            from ..control_plane.turn_driver.oar_turn_host import build_oar_turn_host_runner
+
+            host_runner = build_oar_turn_host_runner(
+                args,
+                runtime_root=runtime_root,
+                registry_path=registry_path,
+                project=project,
+                goal_ref=goal_ref,
+                goal_admission=goal_admission,
+                current_launch_decision=current_launch_decision,
+            )
 
         request_locator = payload.get("delegation_operation_locator")
         settlement_admission = None

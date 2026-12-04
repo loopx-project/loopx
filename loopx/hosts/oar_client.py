@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import secrets
 import select
+import signal
 import socket
 import stat
 import subprocess
@@ -31,6 +32,7 @@ import tempfile
 import threading
 import time
 import uuid
+from typing import Protocol
 
 from ..control_plane.runtime.node_probe import (
     MINIMUM_NODE_VERSION_TEXT,
@@ -253,6 +255,102 @@ def _decode_error(decoded: dict[str, object]) -> OarHostError:
     return OarHostError(code, message, failure_kind=failure_kind)
 
 
+class _WindowsJobHandle(Protocol):
+    name: str
+
+    def assign(self, process: subprocess.Popen[bytes]) -> None: ...
+
+    def finish(self) -> None: ...
+
+    def __exit__(self, *exc: object) -> None: ...
+
+
+class _OarDaemonContainment:
+    """Cross-platform process-tree containment for the spawned OarSessionHost daemon.
+
+    - On Windows (``nt``): assigns the Node daemon process to a non-inherited,
+      non-breakaway ``WindowsHostJob`` (``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``)
+      immediately after spawn so no OAR child CLI processes survive daemon crash
+      or parent exit.
+    - On POSIX: starts the daemon in its own process group (``start_new_session``)
+      and falls back to ``os.killpg(pgid, SIGTERM)`` when graceful RPC shutdown
+      fails or times out.
+    """
+
+    def __init__(
+        self,
+        *,
+        platform_name: str | None = None,
+        windows_job_factory: Callable[[], _WindowsJobHandle] | None = None,
+    ) -> None:
+        self._platform_name = os.name if platform_name is None else platform_name
+        self._windows_job_factory = windows_job_factory
+        self._lock = threading.Lock()
+        self._windows_job: _WindowsJobHandle | None = None
+        self._spawned_pid: int | None = None
+
+    @property
+    def mode(self) -> str:
+        return "windows_job_object" if self._platform_name == "nt" else "posix_process_group"
+
+    def popen_kwargs(self) -> dict[str, object]:
+        if self._platform_name == "nt":
+            create_no_window = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+            create_new_group = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
+            return {"creationflags": create_no_window | create_new_group}
+        return {"start_new_session": True}
+
+    def _create_windows_job(self) -> _WindowsJobHandle:
+        if self._windows_job_factory is not None:
+            return self._windows_job_factory()
+        from ..control_plane.turn_driver.windows_host_job import WindowsHostJob
+
+        return WindowsHostJob()  # type: ignore[return-value]
+
+    def attach(self, proc: subprocess.Popen[bytes]) -> None:
+        with self._lock:
+            self._release_locked(terminate=False)
+            self._spawned_pid = proc.pid
+            if self._platform_name == "nt":
+                job = self._create_windows_job()
+                try:
+                    job.assign(proc)
+                except BaseException:
+                    try:
+                        job.__exit__(None, None, None)
+                    except Exception:
+                        pass
+                    raise
+                self._windows_job = job
+
+    def terminate_and_close(self) -> None:
+        with self._lock:
+            self._release_locked(terminate=True)
+
+    def _release_locked(self, *, terminate: bool) -> None:
+        job = self._windows_job
+        pid = self._spawned_pid
+        self._windows_job = None
+        self._spawned_pid = None
+        if job is not None:
+            try:
+                if terminate:
+                    job.finish()
+            finally:
+                try:
+                    job.__exit__(None, None, None)
+                except Exception:
+                    pass
+            return
+        if terminate and pid is not None and self._platform_name != "nt":
+            try:
+                pgid = os.getpgid(pid)
+                if pgid == pid:
+                    os.killpg(pgid, signal.SIGTERM)
+            except (OSError, ProcessLookupError):
+                pass
+
+
 class OarSessionClient:
     """Thread-safe persistent Keep-Alive client for ``session_host_server.ts``."""
 
@@ -263,11 +361,17 @@ class OarSessionClient:
         idle_ms: int | None = None,
         timeout_seconds: float = DEFAULT_RPC_TIMEOUT_SECONDS,
         allow_scripted_runtime: bool = False,
+        _platform_name: str | None = None,
+        _windows_job_factory: Callable[[], _WindowsJobHandle] | None = None,
     ) -> None:
         self._runtime_dir = runtime_dir or _default_runtime_dir()
         self._idle_ms = idle_ms
         self._timeout = timeout_seconds
         self._allow_scripted_runtime = allow_scripted_runtime
+        self._containment = _OarDaemonContainment(
+            platform_name=_platform_name,
+            windows_job_factory=_windows_job_factory,
+        )
         self._endpoint_lock = threading.Lock()
         self._lock = threading.Lock()
         self._control_lock = threading.Lock()
@@ -361,8 +465,13 @@ class OarSessionClient:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                start_new_session=True,
+                **self._containment.popen_kwargs(),
             )
+            try:
+                self._containment.attach(proc)
+            except BaseException:
+                proc.kill()
+                raise
 
             deadline = time.monotonic() + STARTUP_WAIT_SECONDS
             while time.monotonic() < deadline:
@@ -370,6 +479,7 @@ class OarSessionClient:
                     stderr_text = ""
                     if proc.stderr is not None:
                         stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                    self._containment.terminate_and_close()
                     raise OarHostError(
                         "oar_host_startup_failed",
                         f"OAR Session Host exited during startup (code={proc.returncode}): {stderr_text[:300]}",
@@ -388,6 +498,7 @@ class OarSessionClient:
                 time.sleep(0.025)
 
             proc.kill()
+            self._containment.terminate_and_close()
             raise OarHostError(
                 "oar_host_startup_timeout",
                 "Timed out waiting for OAR Session Host locator",
@@ -832,7 +943,18 @@ class OarSessionClient:
         return self.call("oar.close_session", {"session_key": session_key})
 
     def shutdown(self) -> dict[str, object]:
-        return self.call("oar.shutdown")
+        try:
+            return self.call("oar.shutdown")
+        finally:
+            # On Windows, ensure the Job Object terminates any lingering child
+            # processes and closes its handle cleanly after graceful shutdown.
+            if self._containment.mode == "windows_job_object":
+                self._containment.terminate_and_close()
+
+    def terminate_contained_processes(self) -> None:
+        """Force-terminate any daemon process tree owned by this client."""
+        self.close_transport()
+        self._containment.terminate_and_close()
 
 
 _DEFAULT_CLIENT_LOCK = threading.Lock()
@@ -868,4 +990,7 @@ def collect_oar_runtime_readiness() -> dict[str, object]:
         "detected_node_version": probe.version,
         "oar_package_installed": oar_version is not None,
         "oar_version": oar_version,
+        "process_containment": (
+            "windows_job_object" if os.name == "nt" else "posix_process_group"
+        ),
     }
