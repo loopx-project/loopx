@@ -76,7 +76,7 @@ if (phase === 'intent-cut') {
     if (state === 'started') process.exit(75);
   };
 }
-if (phase === 'inflight-cut') process.env.FAKE_LARK_HOLD_SOURCE = 'om_fixture_a';
+if (phase === 'inflight-cut' || phase === 'delivered-exit') process.env.FAKE_LARK_HOLD_SOURCE = 'om_fixture_a';
 if (['cut', 'fanout-cut', 'inflight-cut'].includes(phase)) {
   const start = manager.startTurn.bind(manager);
   manager.startTurn = async (...args) => {
@@ -94,6 +94,16 @@ if (phase !== 'prepare') {
   if (busy) await manager.startTurn(workerOne, { text: 'slow' });
   const status = await channel.run();
   if (status.lastError) throw new Error(status.lastError);
+  if (phase === 'delivered-exit') {
+    const router = store.routerSignals.read('lark-message:om_fixture_a');
+    assert.ok(router && router.state === 'started');
+    await waitFor(() => store.listEvents(router.threadId).some(event =>
+      event.turnId === router.turnId && event.type === 'turn.done' && event.data.stopReason === 'end_turn'));
+    const archived = store.getSignal('lark-message:om_fixture_a');
+    assert.equal(archived?.disposition.outcome, 'delivered');
+    assert.ok(manager.activeTurnId(workerOne));
+    process.exit(76);
+  }
   if (phase === 'replay' || busy) {
     const a = store.getSignal('lark-message:om_fixture_a');
     assert.ok(a);

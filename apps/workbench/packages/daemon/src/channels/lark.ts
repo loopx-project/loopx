@@ -249,6 +249,7 @@ export class LarkChannel {
   start(): void {
     if (this.timer || this.stopped) return;
     this.store.pruneSignals(this.now());
+    this.reconcileInterruptedDeliveries();
     this.nextRunAt = nextLarkRun(this.settings(), this.now());
     this.timer = setInterval(() => { void this.tick(); }, 30_000);
     this.timer.unref();
@@ -494,7 +495,7 @@ export class LarkChannel {
     const cursorOnly = prior.reason === 'legacy-seen';
     const workerQueued = prior.workerStates?.some(worker => worker.state === 'queued');
     if (!prior.pending && !cursorOnly && !workerQueued) {
-      if (prior.outcome === 'unconfirmed') this.reconcileSignal(key);
+      if (prior.outcome === 'unconfirmed' || prior.outcome === 'delivered' || prior.deliveries?.length) this.reconcileSignal(key);
       return null;
     }
 
@@ -659,23 +660,63 @@ export class LarkChannel {
     return true;
   }
 
+  /** Reconcile archived deliveries whose original Worker turn did not complete normally. */
+  private reconcileInterruptedDeliveries(): void {
+    for (const record of this.store.listSignals({ hasWorkerDeliveries: true, limit: 1000 })) {
+      this.reconcileWorkerResults(record.key, record.disposition);
+    }
+  }
+
   /** Re-read a late proof for a held delivery without starting another Worker or Router. */
   private reconcileWorkerResults(key: string, previous: SignalDisposition): void {
-    if (!previous.workerStates?.some(w => w.state === 'unconfirmed')) return;
     const receipts = this.store.signalWorkerReceipts(key);
     const deliveries = [...(previous.deliveries ?? [])];
-    const states = previous.workerStates.filter(worker => {
-      if (worker.state !== 'unconfirmed') return true;
-      const proof = receipts.find(r => r.matterId === worker.matterId);
-      if (!proof?.completed || proof.scope !== this.workerScope() || worker.threadId && worker.threadId !== proof.threadId) return true;
-      if (!deliveries.some(d => d.matterId === worker.matterId)) deliveries.push({ matterId: worker.matterId, threadId: proof.threadId });
-      return false;
-    });
-    if (states.length === previous.workerStates.length) return;
+    const states = [...(previous.workerStates ?? [])];
+    let changed = false;
+
+    const remainingStates: NonNullable<SignalDisposition['workerStates']> = [];
+    for (const worker of states) {
+      if (worker.state === 'unconfirmed') {
+        const proof = receipts.find(r => r.matterId === worker.matterId);
+        if (proof?.completed && proof.scope === this.workerScope() && (!worker.threadId || worker.threadId === proof.threadId)) {
+          if (!deliveries.some(d => d.matterId === worker.matterId)) deliveries.push({ matterId: worker.matterId, threadId: proof.threadId });
+          changed = true;
+          continue;
+        }
+      }
+      remainingStates.push(worker);
+    }
+
+    const activeDeliveries: NonNullable<SignalDisposition['deliveries']> = [];
+    for (const delivery of deliveries) {
+      const proof = receipts.find(r => r.matterId === delivery.matterId);
+      if (proof && proof.state === 'started' && !proof.completed && proof.interrupted
+          && proof.threadId === delivery.threadId) {
+        if (!remainingStates.some(w => w.matterId === delivery.matterId)) {
+          remainingStates.push({ matterId: delivery.matterId, threadId: delivery.threadId, state: 'unconfirmed' });
+        }
+        changed = true;
+        continue;
+      }
+      activeDeliveries.push(delivery);
+    }
+
+    if (!changed) return;
     const routerHeld = needsRouterReview(previous);
-    this.store.updateSignalDisposition(key, { ...previous, deliveries, workerStates: states, threadId: routerHeld ? previous.threadId : deliveries[0].threadId,
-      threadIds: [...new Set(deliveries.map(d => d.threadId))],
-      outcome: routerHeld || states.some(w => w.state === 'unconfirmed') ? 'unconfirmed' : 'delivered' }, this.now().toISOString());
+    const hasUnconfirmed = remainingStates.some(w => w.state === 'unconfirmed');
+    const threadIds = [...new Set(activeDeliveries.map(d => d.threadId))];
+    this.store.updateSignalDisposition(key, {
+      ...previous,
+      deliveries: activeDeliveries.length ? activeDeliveries : undefined,
+      workerStates: remainingStates.length ? remainingStates : undefined,
+      threadId: routerHeld ? previous.threadId : activeDeliveries[0]?.threadId,
+      threadIds: threadIds.length ? threadIds : undefined,
+      outcome: routerHeld || hasUnconfirmed ? 'unconfirmed'
+        : activeDeliveries.length ? 'delivered'
+        : remainingStates.some(w => w.state === 'queued') ? 'queued'
+        : remainingStates.some(w => w.state === 'withdrawn') ? 'withdrawn'
+        : 'router',
+    }, this.now().toISOString());
     this.personal.manager.broadcastTodo();
   }
 
@@ -782,6 +823,7 @@ export class LarkChannel {
     let failure: string | null = null;
     try {
       await this.probe();
+      this.reconcileInterruptedDeliveries();
       if (!this.loggedIn) throw new Error(this.probeError ?? 'lark_not_logged_in');
       const settings = this.settings();
       const directory = this.personal.directory();

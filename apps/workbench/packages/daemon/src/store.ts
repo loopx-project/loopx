@@ -33,6 +33,7 @@ export interface WorkerSignal { key: string; matterId: string; threadId: string;
 export interface WorkerReceipt extends WorkerSignal {
   state: 'queued' | 'started' | 'withdrawn' | 'unconfirmed';
   completed: boolean;
+  interrupted?: boolean;
 }
 
 export interface SignalDisposition {
@@ -60,7 +61,7 @@ export function needsRouterReview(disposition: SignalDisposition): boolean {
     || !disposition.workerStates?.some(worker => worker.state === 'unconfirmed'));
 }
 type SignalRow = { key: string; at: string; payload: string; disposition: string; updated_at: string; material?: string | null };
-type SignalQuery = { matterId?: string; pending?: boolean; unconfirmed?: boolean;
+type SignalQuery = { matterId?: string; pending?: boolean; unconfirmed?: boolean; hasWorkerDeliveries?: boolean;
   after?: { at: string; key: string }; limit?: number; materialScope?: string };
 type MatterSignalCursor = { matterId: string; priority: number; at: string; key: string };
 const routerReviewFilter = `json_extract(s.disposition, '$.outcome') = 'unconfirmed' AND (
@@ -1416,11 +1417,13 @@ export class Store {
       SELECT s.*, ${priority} AS priority FROM signals s
       WHERE ($matter IS NULL OR EXISTS (SELECT 1 FROM json_each(s.disposition, '$.matterIds') WHERE value = $matter))
         AND ($pending = 0 OR json_extract(s.disposition, '$.pending') = 1)
+        AND ($deliveries = 0 OR json_array_length(json_extract(s.disposition, '$.deliveries')) > 0)
         ${options.unconfirmed ? 'AND ' + routerReviewFilter : ''}
       ) SELECT s.*, m.material FROM matching s LEFT JOIN signal_materials m ON m.signal_key = s.key AND m.scope = $scope
       ${after ? 'WHERE s.priority < $priority OR (s.priority = $priority AND (s.at < $at OR (s.at = $at AND s.key > $key)))' : reviewAfter ? 'WHERE (s.at, s.key) > ($at, $key)' : ''}
       ORDER BY ${prioritizeWorker ? 's.priority DESC,' : ''} s.at ${options.unconfirmed ? 'ASC' : 'DESC'}, s.key LIMIT $limit`).all({
         $scope: options.materialScope ?? null, $matter: options.matterId ?? null, $pending: options.pending ? 1 : 0,
+        $deliveries: options.hasWorkerDeliveries ? 1 : 0,
         ...(after ? { $priority: after.priority, $at: after.at, $key: after.key } : reviewAfter ? { $at: reviewAfter.at, $key: reviewAfter.key } : {}),
         $limit: Math.max(1, Math.min(options.limit ?? 100, 1000)),
       }) as Array<SignalRow & { priority: number }>;
@@ -1476,7 +1479,21 @@ export class Store {
     const finished = this.db.prepare(`SELECT 1 FROM events WHERE thread_id = ? AND turn_id = ? AND type IN ('turn.started', 'turn.done')
       AND (type = 'turn.started' OR json_extract(data, '$.stopReason') = 'end_turn')
       GROUP BY turn_id HAVING count(DISTINCT type) = 2`);
-    return rows.map(row => ({ ...row, completed: row.state === 'started' && Boolean(finished.get(row.threadId, row.turnId)) }));
+    const threadStmt = this.db.prepare('SELECT status FROM threads WHERE id = ?');
+    const endedBadly = this.db.prepare(`SELECT 1 FROM events WHERE thread_id = ? AND turn_id = ?
+      AND (type = 'turn.error' OR (type = 'turn.done' AND COALESCE(json_extract(data, '$.stopReason'), '') != 'end_turn')) LIMIT 1`);
+    return rows.map(row => {
+      const completed = row.state === 'started' && Boolean(finished.get(row.threadId, row.turnId));
+      const thread = row.state === 'started' && !completed
+        ? threadStmt.get(row.threadId) as { status: string } | undefined
+        : undefined;
+      const interrupted = row.state === 'started' && !completed && (
+        Boolean(endedBadly.get(row.threadId, row.turnId))
+        || !thread || thread.status !== 'running'
+        || this.openTurn(row.threadId) !== row.turnId
+      );
+      return { ...row, completed, interrupted };
+    });
   }
 
   /** Commit the bound attempt before the native call. A failed local turn commit leaves it for reconciliation. */

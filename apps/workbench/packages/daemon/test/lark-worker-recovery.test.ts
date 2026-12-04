@@ -207,3 +207,32 @@ for (const phase of ['new-subscription', 'new-association']) {
     assert.deepEqual(h.receipts(), ['worker-one/matter-one/' + a, 'worker-one/matter-one/' + b, 'worker-two/matter-two/' + b]);
   });
 }
+
+test('an archived delivered signal projects an interrupted original Worker turn as unconfirmed after restart', t => {
+  const h = fixture(t);
+  const key = 'lark-message:' + a;
+  h.run('delivered-exit', 76);
+  const atCut = h.calls();
+  assert.deepEqual(h.receipts(), ['worker-one/matter-one/' + a]);
+  assert.equal(h.outcome(a), 'delivered');
+
+  h.run('replay');
+  assert.deepEqual(h.calls(), atCut, 'reconciling an interrupted Worker does not re-dispatch Worker or Router');
+  const interrupted = h.db(db => {
+    const row = db.prepare('SELECT disposition FROM signals WHERE key = ?').get(key)!;
+    const error = db.prepare("SELECT 1 FROM events WHERE thread_id = ? AND type = 'turn.error' AND json_extract(data, '$.code') = 'interrupted'").get(workerOne);
+    return { disposition: JSON.parse(String(row.disposition)), error: Boolean(error) };
+  });
+  assert.equal(interrupted.error, true);
+  assert.equal(interrupted.disposition.outcome, 'unconfirmed');
+  assert.equal(interrupted.disposition.deliveries, undefined);
+  assert.deepEqual(interrupted.disposition.workerStates, [{ matterId: 'matter-one', threadId: workerOne, state: 'unconfirmed' }]);
+
+  // Control: normal Worker completion preserves delivered outcome on replay with zero unconfirmed items.
+  const ctrl = fixture(t);
+  ctrl.run('normal');
+  const ctrlCalls = ctrl.calls();
+  ctrl.run('replay');
+  assert.deepEqual(ctrl.calls(), ctrlCalls);
+  assert.equal(ctrl.outcome(a), 'delivered');
+});
