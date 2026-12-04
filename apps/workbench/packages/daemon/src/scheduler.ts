@@ -71,6 +71,8 @@ export class Scheduler {
   private readonly listeners = new Set<ChangeListener>();
   /** Turn endings that arrived before (or without) a run row, keyed by turn id. */
   private readonly outcomes = new Map<string, RunOutcome>();
+  /** Covers async thread setup before a durable running row exists. */
+  private readonly firing = new Set<string>();
 
   constructor(
     private readonly store: Store,
@@ -156,7 +158,7 @@ export class Scheduler {
     }
     const toCatchUp: ScheduleRecord[] = [];
     for (const s of this.store.listSchedules()) {
-      if (!s.enabled || !s.lastFiredAt) continue;
+      if (this.expired(s, now) || !s.enabled || !s.lastFiredAt) continue;
       let fields: CronFields;
       try {
         fields = parseCron(s.cron);
@@ -190,7 +192,7 @@ export class Scheduler {
   /** One pass of the clock. Awaiting fires is fine: a fire only starts a turn, it never waits for one. */
   async tick(now = new Date()): Promise<void> {
     for (const s of this.store.listSchedules()) {
-      if (!s.enabled) continue;
+      if (this.expired(s, now) || !s.enabled) continue;
       let fields: CronFields;
       try {
         fields = parseCron(s.cron);
@@ -344,7 +346,20 @@ export class Scheduler {
    * Sends the schedule's prompt: in its bound thread (`same`), or a fresh one (`new`). A previous
    * run still going means this one is skipped, not stacked — nothing piles up unattended.
    */
-  private async fire(s: ScheduleRecord, at: Date): Promise<{ status: 'running' | 'skipped' | 'error'; message?: string }> {
+  private async fire(s: ScheduleRecord, at: Date, manual = false): Promise<{ status: 'running' | 'skipped' | 'error'; message?: string }> {
+    if (this.firing.has(s.id)) return { status: 'skipped', message: '上一轮正在启动，这次跳过' };
+    this.firing.add(s.id);
+    try {
+      return await this.fireReady(s, at, manual);
+    } finally {
+      this.firing.delete(s.id);
+    }
+  }
+
+  private async fireReady(s: ScheduleRecord, at: Date, manual: boolean): Promise<{ status: 'running' | 'skipped' | 'error'; message?: string }> {
+    s = this.schedule(s.id);
+    if (this.expired(s, at)) return { status: 'skipped', message: '定时任务已到期或达到运行次数' };
+    if (!manual && (this.stopped || !s.enabled)) return { status: 'skipped' };
     const now = at.toISOString();
     const record = (status: 'skipped' | 'error', message: string, threadId: string | null = null): { status: 'skipped' | 'error'; message: string } => {
       this.store.insertScheduleRun({ id: randomUUID(), scheduleId: s.id, status, threadId, turnId: null, startedAt: now, finishedAt: now, message });
@@ -352,6 +367,7 @@ export class Scheduler {
     };
     if (this.store.runningScheduleRun(s.id)) return record('skipped', '上一轮还没有结束，这次跳过');
     let threadId: string;
+    let created = false;
     const bound = s.mode === 'same' && s.threadId ? this.store.getThread(s.threadId) : null;
     if (s.mode === 'same' && s.threadId && !bound) return record('error', '绑定的对话已删除', s.threadId);
     if (bound?.archivedAt) return record('error', '绑定的对话已归档，恢复它或换一个', bound.id);
@@ -367,6 +383,7 @@ export class Scheduler {
           schedule: { id: s.id, name: s.name },
         });
         threadId = thread.id;
+        created = true;
         if (s.mode === 'same') this.store.updateSchedule(s.id, { threadId: thread.id });
       } catch (err) {
         return record('error', err instanceof Error ? err.message : String(err));
@@ -374,35 +391,46 @@ export class Scheduler {
     }
     const text = s.prompt.replace(/\{\{date\}\}/g, localDate(at, s.timezone));
     try {
-      const started = await this.manager.startTurn(threadId, { text, scheduled: true });
-      if (!('turnId' in started)) return record('skipped', '对话里已有一轮在运行', threadId);
-      const run = this.store.insertScheduleRun({
-        id: randomUUID(),
-        scheduleId: s.id,
-        status: 'running',
-        threadId,
-        turnId: started.turnId,
-        startedAt: now,
-        finishedAt: null,
-        message: null,
+      const runId = randomUUID();
+      const started = await this.manager.startTurn(threadId, { text, scheduled: true }, undefined, false, undefined, turnId => {
+        // startTurn invokes this inside the same transaction as turn.started. A failed commit
+        // rolls back both the reservation and run row; errors after a committed start still count.
+        const current = this.schedule(s.id);
+        if (this.expired(current, new Date(Math.max(at.getTime(), Date.now())))) throw new HttpError(409, 'schedule expired');
+        if (!manual && (this.stopped || !current.enabled)) throw new HttpError(409, 'schedule disabled');
+        if (this.store.runningScheduleRun(s.id)) throw new HttpError(409, 'schedule already running');
+        const runCount = (current.runCount ?? 0) + 1;
+        this.store.updateSchedule(s.id, { runCount, ...(current.maxRuns != null && runCount >= current.maxRuns ? { enabled: false } : {}) });
+        this.store.insertScheduleRun({ id: runId, scheduleId: s.id, status: 'running', threadId,
+          turnId, startedAt: now, finishedAt: null, message: null });
       });
+      if (!('turnId' in started)) return record('skipped', '对话里已有一轮在运行', threadId);
       const outcome = this.outcomes.get(started.turnId);
       if (outcome) {
         this.outcomes.delete(started.turnId);
         if (outcome.status === 'quiet' && s.mode === 'new') { this.quietArchives.add(threadId); this.archiveQuiet(threadId); }
-        this.store.updateScheduleRun(run.id, { status: outcome.status, finishedAt: new Date().toISOString(), ...(outcome.message ? { message: outcome.message } : {}) });
+        this.store.updateScheduleRun(runId, { status: outcome.status, finishedAt: new Date().toISOString(), ...(outcome.message ? { message: outcome.message } : {}) });
       }
       return { status: 'running' };
     } catch (err) {
-      if (err instanceof HttpError && err.status === 409) return record('skipped', '对话里已有一轮在运行', threadId);
-      return record('error', err instanceof Error ? err.message : String(err), threadId);
+      // Discard only setup that never committed a turn; actual conversation history survives.
+      if (created && !this.store.listEventsOfType(threadId, 'turn.started').length) {
+        await this.manager.deleteThread(threadId).catch(() => undefined);
+        if (this.store.getSchedule(s.id)?.threadId === threadId) this.store.updateSchedule(s.id, { threadId: null });
+      }
+      const current = this.store.getSchedule(s.id);
+      if (!current) return { status: 'skipped', message: '定时任务已删除' };
+      // A rejected start rolled back the callback's write. Persist the stop gate outside it.
+      if (this.expired(current, new Date(Math.max(at.getTime(), Date.now())))) return { status: 'skipped', message: '定时任务已到期或达到运行次数' };
+      if (err instanceof HttpError && err.status === 409) return record('skipped', '对话里已有一轮在运行', created ? null : threadId);
+      return record('error', err instanceof Error ? err.message : String(err), created ? null : threadId);
     }
   }
 
   /** Fires now, whatever the clock says and whether the schedule is enabled. */
   async runNow(id: string): Promise<{ status: string; message?: string }> {
     const s = this.schedule(id);
-    const out = await this.fire(s, new Date());
+    const out = await this.fire(s, new Date(), true);
     this.changed();
     return out;
   }
@@ -424,11 +452,13 @@ export class Scheduler {
         if (!bound) problem ??= '绑定的对话已删除';
         else if (bound.archivedAt) problem ??= '绑定的对话已归档';
       }
-      const next = fields && s.enabled ? nextCron(fields, new Date(), s.timezone) : null;
+      const expired = this.expired(s, new Date());
+      const next = fields && s.enabled && !expired ? nextCron(fields, new Date(), s.timezone) : null;
       return {
         ...s,
+        enabled: s.enabled && !expired,
         description: fields ? describeCron(fields) : '',
-        nextRunAt: next ? next.toISOString() : null,
+        nextRunAt: next && (s.endAt == null || next.getTime() < Date.parse(s.endAt)) ? next.toISOString() : null,
         lastRun: latest.get(s.id) ?? null,
         problem,
       };
@@ -456,6 +486,7 @@ export class Scheduler {
   }
 
   async create(input: Record<string, unknown>): Promise<ScheduleView> {
+    this.rejectRunCount(input);
     const now = new Date().toISOString();
     const id = randomUUID();
     const fields = this.fields(input.cron);
@@ -480,6 +511,9 @@ export class Scheduler {
       enabled: input.enabled !== false,
       timezone,
       catchUp,
+      endAt: this.endAt(input.endAt),
+      maxRuns: this.maxRuns(input.maxRuns),
+      runCount: 0,
       lastFiredAt: null,
       createdAt: now,
       updatedAt: now,
@@ -490,6 +524,7 @@ export class Scheduler {
   }
 
   async update(id: string, input: Record<string, unknown>): Promise<ScheduleView> {
+    this.rejectRunCount(input);
     const current = this.schedule(id);
     const patch: Partial<ScheduleRecord> = {};
     if (input.name !== undefined || input.prompt !== undefined) {
@@ -506,6 +541,8 @@ export class Scheduler {
     }
     if (input.timezone !== undefined) patch.timezone = this.timezone(input.timezone);
     if (input.catchUp !== undefined) patch.catchUp = input.catchUp === true;
+    if (input.endAt !== undefined) patch.endAt = this.endAt(input.endAt);
+    if (input.maxRuns !== undefined) patch.maxRuns = this.maxRuns(input.maxRuns);
     if (input.mode !== undefined) {
       if (input.mode !== 'new' && input.mode !== 'same') throw new HttpError(400, "mode must be 'new' or 'same'");
       patch.mode = input.mode;
@@ -536,6 +573,33 @@ export class Scheduler {
   }
 
   // ---------- validation, shared by create and update ----------
+
+  private expired(schedule: ScheduleRecord, now: Date): boolean {
+    const expired = schedule.endAt != null && now.getTime() >= Date.parse(schedule.endAt)
+      || schedule.maxRuns != null && (schedule.runCount ?? 0) >= schedule.maxRuns;
+    if (expired && schedule.enabled) this.store.updateSchedule(schedule.id, { enabled: false });
+    return expired;
+  }
+
+  private endAt(value: unknown): string | null {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(value) || !Number.isFinite(Date.parse(value))) {
+      throw new HttpError(400, 'endAt must be an ISO timestamp');
+    }
+    const date = value.slice(0, 10);
+    if (new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10) !== date) throw new HttpError(400, 'endAt must be an ISO timestamp');
+    return new Date(value).toISOString();
+  }
+
+  private maxRuns(value: unknown): number | null {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new HttpError(400, 'maxRuns must be a positive integer');
+    return value;
+  }
+
+  private rejectRunCount(input: Record<string, unknown>): void {
+    if (Object.hasOwn(input, 'runCount')) throw new HttpError(400, 'runCount is maintained by the server');
+  }
 
   private schedule(id: string): ScheduleRecord {
     const s = this.store.getSchedule(id);

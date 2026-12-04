@@ -132,6 +132,11 @@ export interface ScheduleRecord {
   timezone: string | null;
   /** When true: if runs were missed while the daemon was down, fire once on restart. */
   catchUp: boolean;
+  /** No turn may start at or after this instant. Null or absent means no deadline. */
+  endAt?: string | null;
+  maxRuns?: number | null;
+  /** Server-owned count of committed turn starts, independent of retained run history. */
+  runCount?: number;
   /** When a scheduled fire last went out, for de-duplicating ticks in one minute. */
   lastFiredAt: string | null;
   createdAt: string;
@@ -277,6 +282,9 @@ interface ScheduleRow {
   enabled: number;
   timezone: string | null;
   catch_up: number;
+  end_at: string | null;
+  max_runs: number | null;
+  run_count: number;
   last_fired_at: string | null;
   created_at: string;
   updated_at: string;
@@ -308,6 +316,9 @@ const toSchedule = (r: ScheduleRow): ScheduleRecord => ({
   enabled: r.enabled === 1,
   timezone: r.timezone ?? null,
   catchUp: r.catch_up === 1,
+  endAt: r.end_at ?? null,
+  maxRuns: r.max_runs ?? null,
+  runCount: r.run_count ?? 0,
   lastFiredAt: r.last_fired_at,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
@@ -699,6 +710,11 @@ export class Store {
     if (!schedCols.some((c) => c.name === 'catch_up')) {
       this.db.exec('ALTER TABLE schedules ADD COLUMN catch_up INTEGER NOT NULL DEFAULT 0');
     }
+    this.transaction(() => {
+      if (!schedCols.some(c => c.name === 'end_at')) this.db.exec('ALTER TABLE schedules ADD COLUMN end_at TEXT');
+      if (!schedCols.some(c => c.name === 'max_runs')) this.db.exec('ALTER TABLE schedules ADD COLUMN max_runs INTEGER');
+      if (!schedCols.some(c => c.name === 'run_count')) this.db.exec('ALTER TABLE schedules ADD COLUMN run_count INTEGER NOT NULL DEFAULT 0');
+    });
     this.migrateLegacyHandovers();
     // What was said in each turn, whole: the user's words and the agent's. An answer is stored as
     // it streamed, a few characters an event, so nothing can be found in the log itself.
@@ -1955,9 +1971,9 @@ export class Store {
   createSchedule(s: ScheduleRecord): ScheduleRecord {
     this.db
       .prepare(
-        'INSERT INTO schedules (id, name, agent, cwd, prompt, cron, mode, thread_id, permission_mode, enabled, timezone, catch_up, last_fired_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO schedules (id, name, agent, cwd, prompt, cron, mode, thread_id, permission_mode, enabled, timezone, catch_up, last_fired_at, created_at, updated_at, end_at, max_runs, run_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
-      .run(s.id, s.name, s.agent, s.cwd, s.prompt, s.cron, s.mode, s.threadId, s.permissionMode, s.enabled ? 1 : 0, s.timezone, s.catchUp ? 1 : 0, s.lastFiredAt, s.createdAt, s.updatedAt);
+      .run(s.id, s.name, s.agent, s.cwd, s.prompt, s.cron, s.mode, s.threadId, s.permissionMode, s.enabled ? 1 : 0, s.timezone, s.catchUp ? 1 : 0, s.lastFiredAt, s.createdAt, s.updatedAt, s.endAt ?? null, s.maxRuns ?? null, s.runCount ?? 0);
     return this.getSchedule(s.id)!;
   }
 
@@ -1966,8 +1982,8 @@ export class Store {
     if (!current) return null;
     const next = { ...current, ...patch, updatedAt: new Date().toISOString() };
     this.db
-      .prepare('UPDATE schedules SET name = ?, agent = ?, cwd = ?, prompt = ?, cron = ?, mode = ?, thread_id = ?, permission_mode = ?, enabled = ?, timezone = ?, catch_up = ?, last_fired_at = ?, updated_at = ? WHERE id = ?')
-      .run(next.name, next.agent, next.cwd, next.prompt, next.cron, next.mode, next.threadId, next.permissionMode, next.enabled ? 1 : 0, next.timezone, next.catchUp ? 1 : 0, next.lastFiredAt, next.updatedAt, id);
+      .prepare('UPDATE schedules SET name = ?, agent = ?, cwd = ?, prompt = ?, cron = ?, mode = ?, thread_id = ?, permission_mode = ?, enabled = ?, timezone = ?, catch_up = ?, last_fired_at = ?, updated_at = ?, end_at = ?, max_runs = ?, run_count = ? WHERE id = ?')
+      .run(next.name, next.agent, next.cwd, next.prompt, next.cron, next.mode, next.threadId, next.permissionMode, next.enabled ? 1 : 0, next.timezone, next.catchUp ? 1 : 0, next.lastFiredAt, next.updatedAt, next.endAt ?? null, next.maxRuns ?? null, next.runCount ?? 0, id);
     return this.getSchedule(id);
   }
 

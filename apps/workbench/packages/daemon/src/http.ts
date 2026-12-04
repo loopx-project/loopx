@@ -34,9 +34,11 @@ import type { LoopxService } from './adapters/loopx/service.js';
 import { LinkTokens } from './link-tokens.js';
 import { todoStages } from './todo-stage.js';
 import { teamMessage } from './teams.js';
+import type { LoopDiscovery } from './loop-discovery.js';
 
 export interface HttpDeps {
   loopx?: LoopxService;
+  loopDiscovery?: LoopDiscovery;
   /** Optional explicit LoopX Core URL override (defaults to `loopx.coreEndpoint` when attached). */
   coreUrl?: URL;
   push?: PushService;
@@ -364,6 +366,25 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, { revoked });
     }
 
+
+    // Local, read-only discovery works even when LoopX Core is unavailable.
+    if (path === '/api/loopx/discover' || path === '/api/loopx/discover/dismiss') {
+      const discovery = deps.loopDiscovery ?? manager.loopDiscovery;
+      if (!discovery) throw new HttpError(503, 'discovery unavailable');
+      if (path === '/api/loopx/discover/dismiss' && method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 200, discovery.dismiss(body?.id));
+      }
+      if (path === '/api/loopx/discover' && method === 'GET') return sendJson(res, 200, discovery.get(url.searchParams.get('cwd')));
+      if (path === '/api/loopx/discover' && method === 'POST') {
+        const body = await readJson(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'invalid discovery body');
+        if (body.force !== undefined && typeof body.force !== 'boolean') throw new HttpError(400, 'force must be boolean');
+        const result = discovery.start(body.cwd, body.force === true);
+        return sendJson(res, result.statusCode, result.status);
+      }
+      throw new HttpError(405, 'method not allowed');
+    }
 
     // LoopX core (goals, todos, steward, status): forwarded behind this hub's auth and workdir guard.
     const core = corePath(path);

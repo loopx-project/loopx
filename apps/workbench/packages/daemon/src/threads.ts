@@ -7,6 +7,7 @@ import { PersonalBriefSchedule } from './personal-brief-schedule.js';
 import { changedFiles, mentionedFiles, checkMissingFiles, MAX_OUTPUT_ITEMS, type ThreadOutputs } from './outputs.js';
 import { LarkChannel } from './channels/lark.js';
 import { PersonalService } from './personal.js';
+import { LoopDiscovery } from './loop-discovery.js';
 import { AutoHandover, type AutoHandoverView, type HandoverTarget, type SettledOutcome } from './auto-handover.js';
 import { QuotaResume, type ResumeView } from './quota-resume.js';
 import type { VoiceTransport } from './voice-sessions.js';
@@ -440,6 +441,7 @@ export class ThreadManager {
     this.startQuotaWatch();
     this.quotaResume.start();
     this.personal = new PersonalService(store, this, adapters);
+    this.loopDiscovery = new LoopDiscovery(store, this);
     this.lark = new LarkChannel(store, this.personal);
     this.briefs = new PersonalBriefSchedule(store, () => this.personal.review.status().quietHours, () => todoStages(this, this.listTodos()));
     this.dirs.personalDirectory = () => this.personal.directory();
@@ -449,6 +451,7 @@ export class ThreadManager {
 
   /** Watches parked threads for their quota to reset, then continues them. Owned here so the HTTP layer can reach it. */
   readonly quotaResume: QuotaResume;
+  readonly loopDiscovery: LoopDiscovery;
 
   /** Marks the timeline: the quota came back and the daemon resent the failed turn by itself. */
   recordQuotaResume(id: string, resetsAt: string | null): void {
@@ -3459,6 +3462,7 @@ export class ThreadManager {
   /** Closes live agent processes. Threads and events stay in the store. */
   async shutdown(): Promise<void> {
     this.closing = true;
+    await this.loopDiscovery.dispose();
     await this.personal.explore.dispose();
     await this.lark.dispose();
     this.autoHandover.close();
