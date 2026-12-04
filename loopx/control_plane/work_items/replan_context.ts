@@ -12,8 +12,8 @@ import {normalizeGoalPathDelta} from "../goals/vision_checkpoint.ts";
 import {readQuotaSettlementSnapshot, settledTodoWritebackFromSnapshot, validateQuotaSettlementScope} from "../quota/settlement_readback.ts";
 import type {QuotaProjectionScope} from "../quota/source_admission.ts";
 import {LIVE_STRIDE_STRATEGY, normalizeRecordedStrideDecision, normalizeStrideStrategy, projectStrideExploreBasis, STRIDE_REVIEW_REFERENCE_LIMIT} from "./stride_policy.ts";
-import {hasMetaGoalVerificationValue, matchesQuestionYardstick, passesMetaGoalVerification, settledMetaGoalVerification, type MetaGoalMeasurementBasis,
-  type MetaGoalVerification} from "./meta_goal_measurements.ts";
+import {hasMetaGoalVerificationValue, matchesQuestionYardstick, passesMetaGoalVerification, settledMetaGoalVerification,
+  settledMetaGoalVerificationEvidence, type MetaGoalMeasurementBasis, type MetaGoalVerification} from "./meta_goal_measurements.ts";
 import {PROGRESS_RESULT_CLASSES} from "./replan_history.ts";
 import {MATERIAL_DELIVERY_OUTCOMES} from "./delivery_outcome.ts";
 import {EXPLORE_RESULT_ATTACHMENT_SCHEMA} from "../capabilities/explore_context_delivery.ts";
@@ -388,7 +388,7 @@ function* metaGoalWorkEvidence(
   }
 }
 
-/** A candidate result retains the position of its first qualified work receipt. */
+/** Equivalent verification evidence retains its first qualified work receipt. */
 function settledQuestionVerifications(
   recorded: MetaGoalDecision, scoped: JsonObject[],
   settled: SettledTodoWork | undefined,
@@ -398,13 +398,12 @@ function settledQuestionVerifications(
   if (recorded.goal.resolution || !question || !basis?.verification || !settled?.readExecutedMeasurements) return new Map();
   const byResult = new Map<string, MetaGoalWorkVerification>();
   for (const item of metaGoalWorkEvidence(scoped, recorded.goal.todo_id, question.row, settled)) {
-    const result = settledMetaGoalVerification(item.writeback, question.ref, basis, settled.readExecutedMeasurements);
-    if (!result) continue;
-    const key = JSON.stringify([result.candidate_ref, result.result_ref]);
-    // The iterator is newest first. Replacing a repeated result with the
-    // earlier receipt also moves it behind the independent retests we passed.
-    byResult.delete(key);
-    byResult.set(key, {item, result});
+    const verification = settledMetaGoalVerificationEvidence(item.writeback, question.ref, basis, settled.readExecutedMeasurements);
+    if (!verification) continue;
+    const {result, replayKey} = verification;
+    // The iterator is newest first. Put equivalent evidence back in its original position.
+    byResult.delete(replayKey);
+    byResult.set(replayKey, {item, result});
   }
   return new Map([...byResult.values()].map(verification => [verification.item.ref, verification]));
 }

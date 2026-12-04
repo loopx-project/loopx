@@ -128,9 +128,10 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
         if previous is None:
             assert latest is None and "latest_verification" not in page
             return
-        name, value = previous
+        name, value, *result_names = previous
+        result_name = result_names[0] if result_names else name
         result = latest["verification_result"]
-        assert result["result_ref"] == f"result:{name}" and result["value"] == value
+        assert result["result_ref"] == f"result:{result_name}" and result["value"] == value
         assert result["executed_method_id"] == "method:batch"
         assert result["result_ref"] in page and latest["evidence_ref"] in page
         exact = cli("history", "--goal-id", g, "--agent-id", a, "--evidence-ref", latest["evidence_ref"])["evidence"]
@@ -228,7 +229,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
                     reason="Confirm on independent input.", cost_bound="One bounded replay."), **labels)))
 
     def verified(turn, question_ref, samples, *, build=None, expected_reversal=None, previous_result=None, passing=None,
-                 expected_cue=None):
+                 expected_cue=None, result_name=None):
         # The executable identifies the candidate. Repeat runs can observe different samples.
         build = build or turn
         candidate = build_file(build)
@@ -237,7 +238,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
         assert bool(replay.returncode) == (not samples)
         peak = None if replay.returncode else int(replay.stdout)
         digest = sha256(candidate.read_bytes()).hexdigest()
-        result = f"result:{turn}"
+        result = f"result:{result_name or turn}"
         execution = dict(schema_version="explore_execution_observation_v0", input_revision="batch-v2",
             candidate_sha256=digest, planned_method_id="method:replay", executed_method_id="method:batch",
             change_reason="Read peak RSS from the batch.", elapsed_seconds=None, limit_seconds=None,
@@ -341,14 +342,15 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     assert retained["latest_verification"]["evidence_ref"] == earlier["evidence_ref"]
 
     cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "6", "--execute")
-    verified("failed-retest", question, [103, 114], build="retested-build", previous_result=("earlier-pass", 96))
+    verified("failed-retest", question, [103, 114], build="retested-build", previous_result=("earlier-pass", 96),
+             result_name="earlier-pass")
     for probe in range(3):
         verified(f"other-{probe}", "acceptance:different-question", [70 + probe])
     # A later, settled writeback can carry the exact old proof without executing the candidate.
     work("repeat-earlier-pass", earlier_proof)
     cli("configure-goal", "--goal-id", g, "--no-execution-yardstick-enabled", "--execute")
     verified("other-3", "acceptance:different-question", [73],
-             previous_result=("failed-retest", 114), passing=passed)
+             previous_result=("failed-retest", 114, "earlier-pass"), passing=passed)
     cli("configure-goal", "--goal-id", g, "--execution-yardstick-enabled", "--execute")
     packet, view, page = review("resolve")
     [entry] = view["todo_meta_goals"]
@@ -357,15 +359,15 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     assert repeated_readback["evidence"]["progress_observation"]["evidence_ids"] == ["check:repeat-earlier-pass"]
     assert "verification_result" not in repeated
     by_result = {row["verification_result"]["result_ref"]: row for row in entry["evidence"] if "verification_result" in row}
-    later = by_result["result:failed-retest"]
+    later = by_result["result:earlier-pass"]
     assert later["verification_result"]["candidate_ref"] == earlier["verification_result"]["candidate_ref"]
     assert later["verification_result"]["value"] == 114
     assert len(entry["evidence"]) == 6
-    assert list(by_result) == ["result:failed-retest", "result:qualifying-build"]
+    assert list(by_result) == ["result:earlier-pass", "result:qualifying-build"]
     carried = by_result["result:qualifying-build"]
     assert carried["evidence_ref"] == passed["evidence_ref"]
     assert carried["verification_result"] == passed["verification_result"]
-    assert "result:failed-retest" in page and "result:qualifying-build" in page
+    assert "result:earlier-pass" in page and "result:qualifying-build" in page
     current = detail()
     assert current["latest_verification"]["evidence_ref"] == later["evidence_ref"]
     assert [row["evidence_ref"] for row in current["subsequent_evidence"]] == [row["evidence_ref"] for row in entry["evidence"]]
