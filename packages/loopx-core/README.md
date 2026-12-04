@@ -204,7 +204,10 @@ new default, migration, automatic upgrade, PyPI publication or platform release.
 Use `loopx update check` and `loopx update plan` to read the active Python
 installation owner. To try a newer split release, install its matching package
 set in a separate environment and run `loopx doctor --installation-only --deep`
-from that environment before switching the executable.
+from that environment before switching the executable. Doctor checks every
+companion pinned by the installed split `loopx` metapackage. It reports missing
+pins and the matching versions to install. Standalone Core checks companions
+when they are installed.
 
 This is the first independently installable core-artifact slice of R1/M3 in the
 [small-kernel RFC](../../docs/architecture/rfcs/monorepo-distribution-split-v0.md).

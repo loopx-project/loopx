@@ -22,35 +22,47 @@ import shlex
 from typing import Any
 
 
-def installed_loopx_distribution(lookup: Callable[[str], Distribution]) -> Distribution:
-    """Select the runtime distribution recorded by the installation.
+@dataclass(frozen=True)
+class PythonRuntimeDistribution:
+    distribution: Distribution
+    matched_meta_requirements: frozenset[str] = frozenset()
 
-    A dependency-only loopx wheel delegates ownership to its exact Core
-    release. Callers still verify that the selected RECORD owns their files.
-    """
+
+def installed_loopx_distribution(lookup: Callable[[str], Distribution]) -> Distribution:
+    """Select the runtime distribution whose RECORD callers can verify."""
+    return resolve_loopx_distribution(lookup).distribution
+
+
+def resolve_loopx_distribution(lookup: Callable[[str], Distribution]) -> PythonRuntimeDistribution:
+    """Resolve the runtime owner and any matching dependency-only Meta requirements."""
     try:
         installed = lookup("loopx")
     except PackageNotFoundError:
-        return lookup("loopx-core")
+        return PythonRuntimeDistribution(lookup("loopx-core"))
 
     requirements = getattr(installed, "requires", None)
-    if not requirements or f"loopx-core=={installed.version}" not in requirements:
-        return installed
+    if not requirements:
+        return PythonRuntimeDistribution(installed)
+    version = installed.version
+    if f"loopx-core=={version}" not in requirements:
+        return PythonRuntimeDistribution(installed)
 
     records = distribution_recorded_files(installed)
     if not records:
-        return installed
-    metadata_dir = PurePosixPath(f"loopx-{installed.version}.dist-info")
+        return PythonRuntimeDistribution(installed)
+    metadata_dir = PurePosixPath(f"loopx-{version}.dist-info")
     for name, _ in records:
         path = PurePosixPath(name)
         if not path.is_relative_to(metadata_dir) or path == metadata_dir or ".." in path.parts:
-            return installed
+            return PythonRuntimeDistribution(installed)
 
     try:
         core = lookup("loopx-core")
     except PackageNotFoundError:
-        return installed
-    return core if core.version == installed.version else installed
+        return PythonRuntimeDistribution(installed)
+    if core.version != version:
+        return PythonRuntimeDistribution(installed)
+    return PythonRuntimeDistribution(core, frozenset(requirements))
 
 
 def distribution_record_path(item: PackagePath) -> Path:

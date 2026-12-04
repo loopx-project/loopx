@@ -388,10 +388,10 @@ def test_runtime_projection_diagnostics_bound_one_stalled_source_and_retry(
 
 
 def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import importlib.util
-    from types import SimpleNamespace
+    from importlib.metadata import PackageNotFoundError
 
     from loopx import release_candidate, release_manifest
     from loopx.capabilities.agent_turn_recall import catalog_entry as recall_catalog
@@ -407,11 +407,20 @@ def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
         "find_spec",
         lambda name, *args, **kwargs: None if name == "loopx.cli" else real_find_spec(name, *args, **kwargs),
     )
-    monkeypatch.setattr(
-        release_candidate,
-        "installed_loopx_distribution",
-        lambda _lookup: SimpleNamespace(name="loopx-core"),
+    core_metadata = tmp_path / "loopx_core-0.1.0.dist-info"
+    core_metadata.mkdir()
+    (core_metadata / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: loopx-core\nVersion: 0.1.0\n", encoding="utf-8",
     )
+    meta_metadata = tmp_path / "loopx-0.1.0.dist-info"
+
+    def installed_distribution(name: str) -> PathDistribution:
+        metadata = {"loopx-core": core_metadata, "loopx": meta_metadata}[name]
+        if not metadata.is_dir():
+            raise PackageNotFoundError(name)
+        return PathDistribution(metadata)
+
+    monkeypatch.setattr(release_candidate, "distribution", installed_distribution)
 
     def _stub(
         dist: str,
@@ -526,6 +535,32 @@ def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
     assert "loopx-capability-issue-fix==0.0.9" in checks_by_id["companion_distributions_compatible"]["detail"]
     assert "loopx.capabilities.issue_fix.workflow_plan" in checks_by_id["companion_distributions_compatible"]["detail"]
     assert fix == "Reinstall matching `loopx-capability-issue-fix==0.1.0` or uninstall `loopx-capability-issue-fix`."
+
+    # 4. A metadata-only Meta requires every companion named by its exact pins.
+    meta_metadata.mkdir()
+    (meta_metadata / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: loopx\nVersion: 0.1.0\n"
+        + "".join(
+            f"Requires-Dist: {dist}==0.1.0\n"
+            for dist in ("loopx-core", *release_manifest._CORE_COMPANION_DISTRIBUTIONS)
+        ),
+        encoding="utf-8",
+    )
+    (meta_metadata / "RECORD").write_text(
+        "".join(f"{meta_metadata.name}/{name},,\n" for name in ("METADATA", "RECORD")),
+        encoding="utf-8",
+    )
+    for dist in states:
+        states[dist] = _stub(dist, installed=True, ready=True, version="0.1.0")
+    states["loopx-workspace"] = _stub("loopx-workspace")
+
+    companions, checks, fix = release_candidate.collect_companion_distribution_diagnostics()
+    missing = next((item for item in companions if item["distribution"] == "loopx-workspace"), None)
+    assert missing is not None and not missing["installed"]
+    check = next(item for item in checks if item["id"] == "companion_distributions_compatible")
+    assert check["required"] and not check["ok"]
+    assert check["detail"] == "loopx-workspace==0.1.0: not_installed"
+    assert fix == "Install matching `loopx-workspace==0.1.0` to repair the split LoopX installation."
 
 
 @pytest.mark.parametrize(
