@@ -802,8 +802,12 @@ def test_native_projection_never_layers_host_projection(tmp_path, monkeypatch, n
         [fallback] = printed
         assert fallback["ok"] and "reference_file" not in fallback
         assert fallback["sha256"] == sha256((tmp_path / "delivery.json").read_bytes()).hexdigest()
+        reader = (
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", fallback["command"]]
+            if os.name == "nt" else shlex.split(fallback["command"])
+        )
         page = json.loads(subprocess.run(
-            shlex.split(fallback["command"]), capture_output=True, check=True, timeout=15,
+            reader, capture_output=True, check=True, timeout=15,
         ).stdout)
         assert page["ok"] and page["eof"] and page["sha256"] == fallback["sha256"]
         assert json.loads(page["content"]) == {"native_projection": original}
