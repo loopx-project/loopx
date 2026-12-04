@@ -709,6 +709,13 @@ loopback responses on the recorded Core revision. Independent reproduction
 still requires the full fixture inputs and portable runners. Product adapter
 acceptance remains open in the C3/C4 acceptance ledger.
 
+Four follow-up trials on the same pinned source recorded the counts
+immediately before and after replay. On File and SQLite, explicit adapter
+retry kept two Host attempts and headless recovery kept one. Each replay
+read back its original Turn with zero new Host invocations and quota spent
+unchanged at one. The follow-up rows in the same evidence file record the
+input and artifact digests, validation and counts for each trial.
+
 ### C1 same-session warm continuation
 
 Four File arms used the native Codex App server 0.172.0 with GPT-5.6-Sol at

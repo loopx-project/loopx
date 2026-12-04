@@ -143,5 +143,67 @@
       "native_processes": 5,
       "quota_after_validation": 0
     }
+  ],
+  "replay_accounting_followup": [
+    {
+      "scenario": "explicit_adapter_retry",
+      "provider": "file",
+      "input_sha256": "ad90082fd4c556cb4f21699b3a636ae83e970eb301d903670bd180a834f7bf46",
+      "original_turn": "76f5b81996bb2c7f8422ae6540d5a0679e920ba81e0a776aa9779fcf5653d623",
+      "replay_turn": "76f5b81996bb2c7f8422ae6540d5a0679e920ba81e0a776aa9779fcf5653d623",
+      "validation": "passed",
+      "artifact_sha256": "b1a480fc4e26d1df40cd2dd0563537ac2edcb51d5cdfab3ff509109901b92458",
+      "host_attempts_before_replay": 2,
+      "host_attempts_after_replay": 2,
+      "new_replay_host_invocations": 0,
+      "quota_before_replay": 1,
+      "quota_after_replay": 1,
+      "runner_sha256": "35542bce79c1dfeeba3a5fec45fde6f47928fef3308ac0a5fda32ddac936d79b"
+    },
+    {
+      "scenario": "explicit_adapter_retry",
+      "provider": "sqlite",
+      "input_sha256": "750433aae67508b36a3378d6cfb0cb7a17416307b4003aedd46c8c6e782abbc3",
+      "original_turn": "cf6055230b2df9bed2754df200b56ea93a29d482c27f26171c02b04471982f5b",
+      "replay_turn": "cf6055230b2df9bed2754df200b56ea93a29d482c27f26171c02b04471982f5b",
+      "validation": "passed",
+      "artifact_sha256": "b1a480fc4e26d1df40cd2dd0563537ac2edcb51d5cdfab3ff509109901b92458",
+      "host_attempts_before_replay": 2,
+      "host_attempts_after_replay": 2,
+      "new_replay_host_invocations": 0,
+      "quota_before_replay": 1,
+      "quota_after_replay": 1,
+      "runner_sha256": "35542bce79c1dfeeba3a5fec45fde6f47928fef3308ac0a5fda32ddac936d79b"
+    },
+    {
+      "scenario": "headless_recovery",
+      "provider": "file",
+      "input_sha256": "d411b38540e7f72b0a287d7e7dc42481f13ff0c6d510202695b0e13ef978cdfc",
+      "original_turn": "94660e4247377edfcff6257bd6f3d3f9c540e4e5975c5ac1ecd53ad97a17a954",
+      "replay_turn": "94660e4247377edfcff6257bd6f3d3f9c540e4e5975c5ac1ecd53ad97a17a954",
+      "validation": "passed",
+      "artifact_sha256": "b1a480fc4e26d1df40cd2dd0563537ac2edcb51d5cdfab3ff509109901b92458",
+      "host_attempts_before_replay": 1,
+      "host_attempts_after_replay": 1,
+      "new_replay_host_invocations": 0,
+      "quota_before_replay": 1,
+      "quota_after_replay": 1,
+      "runner_sha256": "5db147e255063b10f78365753803ed4317e69289a01032166a657f5f24017c4c"
+    },
+    {
+      "scenario": "headless_recovery",
+      "provider": "sqlite",
+      "input_sha256": "db7e4e454dc9869338886770f19042e9a5ec51706a77a9a283bce4d91c8d3272",
+      "original_turn": "a6f76cc68b0095bef08496a249ad99486a4e5b07409d971c849f6da2c9e0859d",
+      "replay_turn": "a6f76cc68b0095bef08496a249ad99486a4e5b07409d971c849f6da2c9e0859d",
+      "validation": "passed",
+      "artifact_sha256": "b1a480fc4e26d1df40cd2dd0563537ac2edcb51d5cdfab3ff509109901b92458",
+      "host_attempts_before_replay": 1,
+      "host_attempts_after_replay": 1,
+      "new_replay_host_invocations": 0,
+      "quota_before_replay": 1,
+      "quota_after_replay": 1,
+      "runner_sha256": "5db147e255063b10f78365753803ed4317e69289a01032166a657f5f24017c4c"
+    }
   ]
 }
