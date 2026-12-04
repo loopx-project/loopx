@@ -68,14 +68,14 @@ def test_turn_worker_passes_context_strategy_mode_and_guards_pending_turn(tmp_pa
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("explicit_env_off", [False, True])
-def test_benchmark_worker_off_overrides_goal_policy_auto_in_real_core(
+@pytest.mark.parametrize("trial_mode_choice", ["default_off", "explicit_off", "container_inherited_auto_overridden_by_off"])
+def test_benchmark_worker_off_overrides_goal_policy_and_container_auto_in_real_core(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
-    explicit_env_off: bool,
+    trial_mode_choice: str,
 ) -> None:
-    """Benchmark `off` (explicit or default) must suppress Core strategy prompt/schema even if Goal policy is `auto`."""
+    """Benchmark `off` (default or explicit) must suppress Core strategy prompt/schema even if Goal policy or base container env is `auto`."""
     import json
     import os
     import shlex
@@ -83,7 +83,7 @@ def test_benchmark_worker_off_overrides_goal_policy_auto_in_real_core(
     from benchmark.runtime.worker import run_once
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    case_root = tmp_path / f"{provider}-{explicit_env_off}"
+    case_root = tmp_path / f"{provider}-{trial_mode_choice}"
     project, runtime, registry = _write_live_fixture(case_root, provider=provider)
     reg_doc = json.loads(registry.read_text(encoding="utf-8"))
     for goal in reg_doc.get("goals", []):
@@ -122,6 +122,7 @@ for line in prompt.splitlines():
 Path({str(captured_path)!r}).write_text(json.dumps({{
     "has_strategy_prompt": "Autonomous context-strategy selection" in prompt,
     "has_proposal_schema_field": "context_strategy_proposal_json" in schema.get("properties", {{}}),
+    "has_strategy_contract": "context_strategy_contract" in prompt,
 }}), encoding="utf-8")
 
 out_path.write_text(json.dumps({{
@@ -156,10 +157,13 @@ print(json.dumps({{"type": "thread.started", "thread_id": "sess-bench-off-1"}}),
     codex_home = case_root / "codex-home"
     monkeypatch.setenv("HOME", str(case_root / "isolated-home"))
 
-    worker_env = {
+    base_container_env = {
         **os.environ,
         "HOME": str(case_root / "isolated-home"),
         "PYTHONPATH": str(src_root),
+        LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: "auto",
+    }
+    guest_launch_override = {
         "LOOPX_EXECUTION_MODE": "turn",
         "LOOPX_ITERATION_CONTEXT": "resume",
         "LOOPX_CODEX_SANDBOX": "workspace-write",
@@ -180,17 +184,170 @@ print(json.dumps({{"type": "thread.started", "thread_id": "sess-bench-off-1"}}),
         "OPENAI_API_KEY": "fixture",
         "LOOPX_USAGE_PING": "0",
     }
-    if explicit_env_off:
-        worker_env[LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV] = "off"
-    else:
+    if trial_mode_choice == "default_off":
+        worker_env = {**base_container_env, **guest_launch_override}
         worker_env.pop(LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV, None)
+    elif trial_mode_choice == "explicit_off":
+        worker_env = {
+            **base_container_env,
+            **guest_launch_override,
+            LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: "off",
+        }
+    else:
+        trial_exec = Execution(mode="turn", validation_command=("true",))
+        worker_env = {
+            **base_container_env,
+            **guest_launch_override,
+            LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: trial_exec.context_strategy_mode,
+        }
 
     receipt = run_once(worker_env)
     assert receipt["ok"] is True, receipt
     assert "context_strategy_mode" not in receipt
+    turn_exec = receipt.get("turn_execution") or {}
+    assert "context_strategy" not in turn_exec
+    assert not (runtime / "goals" / "loopx-turn-fixture" / "context-strategy").exists()
     captured = json.loads(captured_path.read_text(encoding="utf-8"))
     assert captured["has_strategy_prompt"] is False
     assert captured["has_proposal_schema_field"] is False
+    assert captured["has_strategy_contract"] is False
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("explicit_off", [False, True])
+def test_harbor_worker_env_overrides_container_inherited_auto_in_real_core(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    explicit_off: bool,
+) -> None:
+    """Real `BenchmarkCodex._worker_env` (default or explicit `off`) must override container-baked `auto` across `run_once` + Core."""
+    import importlib
+    import json
+    import os
+    import shlex
+    import sys
+    from typing import Any
+    from benchmark.runtime.worker import run_once
+    from tests.test_loopx_turn_driver import _write_live_fixture
+
+    pytest.importorskip("harbor")
+    BenchmarkCodex: Any = importlib.import_module("benchmark.runtime.harbor").BenchmarkCodex
+
+    case_root = tmp_path / f"harbor-{provider}-{explicit_off}"
+    project, runtime, registry = _write_live_fixture(case_root, provider=provider)
+    src_root = Path(__file__).resolve().parents[2]
+    cli_bin = case_root / "loopx-cli"
+    cli_bin.write_text(
+        "#!/bin/sh\n"
+        f"PYTHONPATH={shlex.quote(str(src_root))} exec {shlex.quote(sys.executable)} -m loopx.cli \"$@\"\n",
+        encoding="utf-8",
+    )
+    cli_bin.chmod(0o755)
+
+    captured_path = case_root / "captured_codex_request.json"
+    fake_codex = case_root / "fake-codex"
+    fake_codex.write_text(
+        f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+schema_path = Path(args[args.index("--output-schema") + 1])
+out_path = Path(args[args.index("--output-last-message") + 1])
+schema = json.loads(schema_path.read_text(encoding="utf-8"))
+
+turn_key = ""
+for line in prompt.splitlines():
+    if line.startswith('{{"'):
+        turn_key = json.loads(line).get("turn_key") or ""
+        break
+
+Path({str(captured_path)!r}).write_text(json.dumps({{
+    "has_strategy_prompt": "Autonomous context-strategy selection" in prompt,
+    "has_proposal_schema_field": "context_strategy_proposal_json" in schema.get("properties", {{}}),
+    "has_strategy_contract": "context_strategy_contract" in prompt,
+}}), encoding="utf-8")
+
+out_path.write_text(json.dumps({{
+    "schema_version": "loopx_turn_result_v0",
+    "turn_key": turn_key,
+    "result_kind": "validated_completion",
+    "completed_phases": ["host_execute", "typed_result"],
+    "classification": "done",
+    "recommended_action": "continue",
+    "next_action": "advance",
+    "delivery_batch_scale": "single_surface",
+    "delivery_outcome": "outcome_progress",
+    "vision_unchanged_reason": "aligned",
+    "path_delta_mode": "unchanged",
+    "agent_vision_json": "",
+    "progress_observation_json": "",
+    "replan_successor_json": "",
+    "summary": "completed",
+    "work_evidence": ["ok"],
+    "validation_evidence": ["ok"],
+}}), encoding="utf-8")
+print(json.dumps({{"type": "thread.started", "thread_id": "sess-harbor-off-1"}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o755)
+
+    skills_dir = case_root / "skills"
+    skills_dir.mkdir(parents=True)
+    wake_logs = case_root / "wakes"
+    wake_logs.mkdir(parents=True)
+    codex_home = case_root / "codex-home"
+    monkeypatch.setenv("HOME", str(case_root / "isolated-home"))
+
+    extra = {"context_strategy_mode": "off"} if explicit_off else {}
+    agent = BenchmarkCodex(
+        logs_dir=case_root / "harbor-logs",
+        model_name="openai/gpt-5.4",
+        execution_mode="turn",
+        validation_command=(sys.executable, "-c", "raise SystemExit(0)"),
+        **extra,
+    )
+    harbor_override = agent._worker_env(cwd=str(project))
+    assert harbor_override[LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV] == "off"
+    assert agent.execution.context_strategy_receipt() == {}
+
+    # Simulate Docker exec overlaying BenchmarkCodex._worker_env onto a container image with pre-configured auto.
+    container_inherited_env = {
+        **os.environ,
+        LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: "auto",
+    }
+    local_fixture_paths = {
+        "HOME": str(case_root / "isolated-home"),
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": str(src_root),
+        "LOOPX_CLI": str(cli_bin),
+        "LOOPX_REGISTRY": str(registry),
+        "LOOPX_RUNTIME_ROOT": str(runtime),
+        "LOOPX_PROJECT": str(project),
+        "LOOPX_GOAL_ID": "loopx-turn-fixture",
+        "LOOPX_AGENT_ID": "codex-fixture",
+        "LOOPX_CODEX_HOME": str(codex_home),
+        "LOOPX_SHARED_SKILLS": str(skills_dir),
+        "LOOPX_WAKE_LOG_DIR": str(wake_logs),
+        "LOOPX_CODEX_SANDBOX": "workspace-write",
+        "CODEX_BIN": str(fake_codex),
+        "OPENAI_BASE_URL": "http://127.0.0.1:1/v1",
+        "OPENAI_API_KEY": "fixture",
+        "LOOPX_USAGE_PING": "0",
+    }
+    effective_guest_env = container_inherited_env | harbor_override | local_fixture_paths
+    receipt = run_once(effective_guest_env)
+    assert receipt["ok"] is True, receipt
+    assert "context_strategy_mode" not in receipt
+    assert "context_strategy" not in (receipt.get("turn_execution") or {})
+    assert not (runtime / "goals" / "loopx-turn-fixture" / "context-strategy").exists()
+    captured = json.loads(captured_path.read_text(encoding="utf-8"))
+    assert captured["has_strategy_prompt"] is False
+    assert captured["has_proposal_schema_field"] is False
+    assert captured["has_strategy_contract"] is False
 
 
 def test_context_strategy_receipt_and_process_environment_isolation(tmp_path: Path) -> None:
@@ -248,13 +405,28 @@ def test_harbor_sforge_and_edgebench_cli_wire_context_strategy_mode(
             LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: "auto",
         },
     )
-    harbor_off = BenchmarkCodex(
-        logs_dir=tmp_path / "h-off",
+    harbor_default_off = BenchmarkCodex(
+        logs_dir=tmp_path / "h-off-default",
         model_name="openai/fixture",
         execution_mode="turn",
         validation_command=("python", "validator.py"),
     )
-    assert LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV not in harbor_off._worker_env(cwd="/task")
+    harbor_explicit_off = BenchmarkCodex(
+        logs_dir=tmp_path / "h-off-explicit",
+        model_name="openai/fixture",
+        execution_mode="turn",
+        validation_command=("python", "validator.py"),
+        context_strategy_mode="off",
+    )
+    container_inherited_env = {LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: "auto"}
+    assert (container_inherited_env | harbor_default_off._worker_env(cwd="/task"))[
+        LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV
+    ] == "off"
+    assert (container_inherited_env | harbor_explicit_off._worker_env(cwd="/task"))[
+        LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV
+    ] == "off"
+    assert harbor_default_off.execution.context_strategy_receipt() == {}
+    assert harbor_explicit_off.execution.context_strategy_receipt() == {}
     monkeypatch.undo()
 
     with pytest.raises(ValueError, match="context_strategy_mode=auto requires mode=turn"):
@@ -311,7 +483,10 @@ def test_harbor_sforge_and_edgebench_cli_wire_context_strategy_mode(
         validation_command=("python", "validator.py"),
     )
     worker_off.install_stop_hook(None, None, off_dir, None)
-    assert LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV not in worker_off.runtime._worker_env(cwd=str(off_dir))
+    assert (
+        {LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: "auto"}
+        | worker_off.runtime._worker_env(cwd=str(off_dir))
+    )[LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV] == "off"
     off_profile = json.loads((off_dir / "worker-profile.json").read_text(encoding="utf-8"))
     assert "context_strategy_mode" not in off_profile
 

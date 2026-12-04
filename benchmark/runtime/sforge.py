@@ -462,8 +462,7 @@ class SForgeWorker(CodexAgent):
                    if self.claim_ttl_seconds is not None else {}),
                 **({"semantic_unit_fold_json": self.execution.semantic_unit_fold_json}
                    if self.execution.semantic_unit_fold_json is not None else {}),
-                **({"context_strategy_mode": self.execution.context_strategy_mode}
-                   if self.execution.context_strategy_mode != "off" else {}),
+                context_strategy_mode=self.execution.context_strategy_mode,
             )
             asyncio.run(self.runtime.install(self.environment))
             if self.feedback == "native" and (self.execution_observation is not None
