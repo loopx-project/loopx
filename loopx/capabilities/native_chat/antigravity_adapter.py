@@ -288,6 +288,7 @@ class AntigravityAdapter:
         resumed: bool = False, idle_timeout_sec: float | None = None,
         hard_timeout_sec: float | None = None, max_cascade_steps: int | None = None,
         env: Mapping[str, str] | None = None,
+        workspace_instructions_loaded: bool = False,
     ) -> None:
         self.work_dir = work_dir.resolve()
         _check_positive_timeout(idle_timeout_sec, "idle")
@@ -315,6 +316,8 @@ class AntigravityAdapter:
             _max_cascade_steps() if max_cascade_steps is None else max_cascade_steps
         )
         self._system_primed = False
+        self.workspace_instructions_loaded = workspace_instructions_loaded
+        self._primed_turn_prompt_mode: str | None = None
         self._closed = False
         self.idle_timeout_sec = idle_timeout_sec
         self.hard_timeout_sec = hard_timeout_sec
@@ -394,7 +397,7 @@ class AntigravityAdapter:
         history: list[dict[str, str]] | None = None, runtime_profile: str = "restricted",
         team_plan_context: JsonDict | None = None, executor_model: JsonMap | None = None,
         env: Mapping[str, str] | None = None, idle_timeout_sec: float | None = None,
-        hard_timeout_sec: float | None = None,
+        hard_timeout_sec: float | None = None, workspace_instructions_loaded: bool = False,
     ) -> "AntigravityAdapter":
         if runtime_profile not in {"restricted", "trusted_owner"}:
             raise ValueError("unsupported Antigravity Chat runtime profile")
@@ -474,6 +477,7 @@ class AntigravityAdapter:
             team_plan_context=team_plan_context, initial_history=history, resumed=resumed,
             idle_timeout_sec=idle_timeout_sec, hard_timeout_sec=hard_timeout_sec,
             max_cascade_steps=max_steps, env=env,
+            workspace_instructions_loaded=workspace_instructions_loaded,
         )
 
     def _build_turn_prompt(self, message: str, *, isolated_cascade: bool = False, raw_prompt: bool = False) -> str:
@@ -491,10 +495,19 @@ class AntigravityAdapter:
                 "Previous visible Chat messages (JSON history; retain applicable constraints, "
                 "do not replay completed actions):\n" + json.dumps(history, ensure_ascii=False)
             )
+        effective_profile = "restricted" if self._read_only_review else self.runtime_profile
+        is_primed = (
+            not isolated_cascade
+            and not self._read_only_review
+            and self._system_primed
+            and self._primed_turn_prompt_mode == effective_profile
+        )
         parts.append(
             _turn_prompt(
                 message,
-                runtime_profile="restricted" if self._read_only_review else self.runtime_profile,
+                runtime_profile=effective_profile,
+                workspace_instructions_loaded=self.workspace_instructions_loaded and not self._read_only_review,
+                session_primed=is_primed,
             )
         )
         return "\n\n".join(parts)
@@ -624,6 +637,7 @@ class AntigravityAdapter:
                 self.upstream_thread_id = target_cascade_id
                 start_step_index = 0
                 self._system_primed = False
+                self._primed_turn_prompt_mode = None
                 self._pending_history = list(self._recent_history)
         full_prompt = self._build_turn_prompt(
             message, isolated_cascade=isolated_cascade, raw_prompt=raw_prompt,
@@ -950,6 +964,7 @@ class AntigravityAdapter:
             latest_response_text, work_dir=self.work_dir, team_plan_context=self.team_plan_context,
         )
         if not isolated_cascade and not self._read_only_review:
+            self._primed_turn_prompt_mode = self.runtime_profile
             self._recent_history = _rollover_history([
                 *self._recent_history,
                 {"role": "user", "content": message},
