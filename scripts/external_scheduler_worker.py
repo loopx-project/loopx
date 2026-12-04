@@ -49,7 +49,7 @@ from loopx.file_lock import try_exclusive_file_lock, write_json_atomic  # noqa: 
 from loopx.paths import global_registry_path  # noqa: E402
 from loopx.control_plane.goals.goal_ref_validation import exact_goal_ref  # noqa: E402
 from loopx.control_plane.quota.effective_action import EffectiveAction  # noqa: E402
-from loopx.control_plane.quota.effect_program import SettlementIdentity  # noqa: E402
+from loopx.control_plane.quota.effect_program import SettlementIdentity, settlement_result_payload  # noqa: E402
 from loopx.control_plane.quota.settlement import read_heartbeat_settlement  # noqa: E402
 from loopx.control_plane.todos.contract import (  # noqa: E402
     normalize_todo_claimed_by,
@@ -462,13 +462,14 @@ def _read_resolved_replan_attempts(
             readback = read_heartbeat_settlement(
                 Path(attempt["runtime_root"]), goal_id=original.goal_id, agent_id=original.agent_id, todo_id=None,
                 turn_instance_id=original.turn_instance_id, replan_obligation_id=original.replan_obligation_id,
-                resolve_original_binding=True, registry_path=Path(attempt["registry"]), goal_ref=attempt.get("goal_ref"))
+                resolve_original_binding=True, include_record_bodies=False,
+                registry_path=Path(attempt["registry"]), goal_ref=attempt.get("goal_ref"))
         except (OSError, RuntimeError, ValueError) as exc:
             raise ValueError("original settlement readback unavailable; preserve the attempt and repair its source") from exc
         if (readback is not None and readback.identity.failure is None
                 and readback.identity.value is not None and readback.identity.value.as_dict() == original.as_dict()
                 and readback.replay_phase == "settled" and readback.settlement.failure is None
-                and readback.settlement.value is not None):
+                and settlement_result_payload(readback.settlement).get("ok") is True):
             attempt.update(status="returned", recovery="original_settlement_verified")
             resolved.append(attempt)
     return resolved

@@ -126,7 +126,7 @@ if [ -f "$ENV_FILE" ]; then
 else
   run node "$APP_DIR/scripts/setup.mjs" --quiet --env "$ENV_FILE" \
     --set "LOOCHAT_DATA_DIR=$DATA_DIR" --set "LOOCHAT_WORKDIRS=$HOME" \
-    --set "LOOCHAT_LOOPX_CORE_URL=${LOOCHAT_LOOPX_CORE_URL:-http://127.0.0.1:8792}"
+    --set "LOOCHAT_LOOPX_CORE_URL=${LOOCHAT_LOOPX_CORE_URL:-http://127.0.0.1:8767}"
   [ "$DRY" = 1 ] || say "Created it: a random token, threads in $DATA_DIR, agents working in $HOME (LOOCHAT_WORKDIRS)."
 fi
 
@@ -174,7 +174,7 @@ say "Token: $(env_get TOKEN)"
 say "Open the address, choose Connect hub and paste the token. To reach it from a phone, see"
 say "  https://github.com/loopx-project/loopx/tree/main/apps/workbench#远程访问"
 say ""
-CORE_URL="$(env_get LOOPX_CORE_URL)"; CORE_URL="${CORE_URL:-http://127.0.0.1:8792}"
+CORE_URL="$(env_get LOOPX_CORE_URL)"; CORE_URL="${CORE_URL:-http://127.0.0.1:8767}"
 if node --input-type=module -e '
   try { const r = await fetch(new URL("/healthz", process.argv[1]), { signal: AbortSignal.timeout(3000) }); process.exit(r.ok ? 0 : 1); }
   catch { process.exit(1); }

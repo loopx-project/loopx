@@ -119,13 +119,13 @@ def context_delivery_activation(setting: str, *, runtime_profile: str | None = N
                     and context.execution_mode is ExecutionMode.INTERACTIVE
                     and benchmark_mode == "heartbeat"):
                 scenario = "codex_benchmark_heartbeat"
-            elif (context is not None and context.host_surface is HostSurface.ANTIGRAVITY_APP
-                    and context.scheduler_owner is SchedulerOwner.HOST_AUTOMATION
+            elif (context is not None and context.scheduler_owner is SchedulerOwner.HOST_AUTOMATION
                     and context.execution_mode is ExecutionMode.HOSTED_AUTOMATION and setting == "on"):
-                from ...hosts.agy import ANTIGRAVITY_APP_INSTALL_SURFACE
+                from ...hosts.capabilities import builtin_captured_file_host
 
-                scenario = HostSurface.ANTIGRAVITY_APP.value
-                captured_file_host = ANTIGRAVITY_APP_INSTALL_SURFACE
+                captured_file_host = builtin_captured_file_host(context.host_surface.value)
+                if captured_file_host is not None:
+                    scenario = context.host_surface.value
         if scenario is None and setting == "on":
             raise ValueError(
                 "--context-delivery on requires a supported declared run mode: "

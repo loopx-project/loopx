@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from loopx import global_registry
 from loopx.chat.lark_api import LarkChatRequestMixin
 from loopx.control_plane.quota.goal_boundary import goal_boundary
 from loopx.extensions.lark.goal_channel_contracts import (
@@ -1186,8 +1187,10 @@ def test_existing_member_readback_failure_does_not_claim_external_write(
 
 
 def test_connect_adds_a_missing_bot_and_retry_does_not_add_it_twice(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    synced_at = "2026-01-01T00:00:00+00:00"
+    monkeypatch.setattr(global_registry, "now_local", lambda: synced_at)
     state: dict[str, Any] = {}
     base_runner = _runner(state)
     bot_added = False
@@ -1226,10 +1229,11 @@ def test_connect_adds_a_missing_bot_and_retry_does_not_add_it_twice(
         "cli_bin": "fake-lark",
     }
     first = _connect_registered_agent(**kwargs)
+    synced_at = "2026-01-01T00:00:01+00:00"
     second = _connect_registered_agent(**kwargs)
 
     assert first["ok"] is True
-    assert second["ok"] is True
+    assert second["ok"] is True, second
     assert first["external_write_performed"] is True
     assert second["external_write_performed"] is False
     add_calls = [

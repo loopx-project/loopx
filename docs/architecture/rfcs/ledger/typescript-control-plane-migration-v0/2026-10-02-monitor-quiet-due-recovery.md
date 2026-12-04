@@ -3,7 +3,7 @@
 [中文镜像](2026-10-02-monitor-quiet-due-recovery.zh-CN.md)
 
 This checkpoint adds composition evidence for T2 and the
-[recovery verification RFC](../../composable-state-machines-recovery-verification-v0.md).
+[recovery verification RFC](../../verify-tree-v0.md).
 Base `e38b057b3` already
 contains the effect-identity repair from [#4335](https://github.com/loopx-project/loopx/pull/4335).
 An older installed runtime can still exhibit that repaired defect.
