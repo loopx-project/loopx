@@ -223,7 +223,29 @@ regression switches providers after settlement and replays the original
 lifecycle receipts while a later lease retains its own generation.
 [Linked lease recovery](../../../tests/control_plane/test_task_lease_argument_recovery.py)
 
-**Subtraction Gate compliance.** Mechanism convergence obeys the normative [Subtraction Gate & Anti-Context-Gravity Rules](controller-executor-unified-contract-v0.md#subtraction-gate) (and its [small-kernel companion](monorepo-distribution-split-v0.md#subtraction-gate)): convergence is incomplete while a unified facade coexists with unretired normal producers, `raw_quota_turn_view`-style `v0` compatibility adapters, or permanent off-mode switches (`--context-delivery off`), or while verification inflates through combinatorial old × new mode matrix tests and multi-thousand-line append-only ledgers (as measured on `main@f15ebdd16b` and PR `#8266`). Every transitional adapter or `legacy_fallback` path must name its active consumer and deletion milestone, and every refactoring slice must preserve LoopX's kernel invariants (exclusive leases/fencing, default-deny authority/ACL isolation, once-only idempotent settlement receipts, and same-origin counterfactual checkpoints) and failure-counterexample test corpus while deleting superseded producers and Python/TS wrappers.
+**Subtraction Gate compliance.** Follow the
+[Subtraction Gate & Anti-Context-Gravity Rules](controller-executor-unified-contract-v0.md#subtraction-gate)
+and the [small-kernel rules](monorepo-distribution-split-v0.md#subtraction-gate).
+Retire duplicate producers of normal work, including any `v0` projection
+that still creates decisions alongside its replacement, and consolidate
+duplicate Python/TypeScript wrappers in the same slice.
+[C9 planning](https://github.com/loopx-project/loopx/pull/10024) accepts the
+Complete Turn source alone on the current path. Saved attempts and supported
+rollback still use the historical envelope reader.
+
+`--context-delivery off` selects full inline presentation from the same
+decision source. Keep it for ordinary machine consumers and for
+[Codex recovery of an original prepared capture](../../../loopx/control_plane/turn_driver/codex_execution_preparation.py),
+which uses `quota context-project` with both delivery layers off.
+For each transitional adapter, mode, or `legacy_fallback` path, name its
+active consumer and retirement milestone. Use observed usage, replay and
+rollback evidence to qualify its replacement before removal.
+
+The verification matrix should share invariant checks across modes and keep
+ledgers bounded (see the audit of `main@f15ebdd16b` and PR `#8266`).
+Retirement must preserve exclusive leases and fencing, default-deny authority
+and ACL isolation, exactly-once settlement, same-origin counterfactual
+checkpoints, and the existing failure counterexamples.
 
 ### 5.6 Complete example: budget changes should change the method
 
