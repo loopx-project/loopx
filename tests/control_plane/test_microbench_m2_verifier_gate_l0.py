@@ -176,3 +176,50 @@ def test_microbench_m2_l0_turn2_readback_rejects_malformed_host_inputs(
     assert m2["source_attribution"]["production_hot_path_covered"] is False
     assert m2["head"]["behavior_constraint"]["passed"] is False
     assert m2["head"]["behavior_constraint"]["checks"]["production_verifier_gate_turn2_readback_folded"] is False
+
+
+@pytest.mark.parametrize(
+    "render_mutation",
+    [
+        "omit_turn2_observation_in_rendered_prompt",
+        "drop_parent_prefix_in_rendered_prompt",
+        "drop_fold_receipt_header_in_rendered_prompt",
+    ],
+)
+def test_microbench_m2_l0_turn2_readback_rejects_rendered_prompt_omissions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    render_mutation: str,
+) -> None:
+    """Renderer-only counterexamples: omitting current Turn 2 observation, prefix, or fold receipt header revokes coverage."""
+    orig_render = microbench_scenarios.render_host_candidate_prompt
+
+    def _mutated_render(authority: Any, **kwargs: Any) -> str:
+        rendered = orig_render(authority, **kwargs)
+        model_input = authority.get("_model_input") if isinstance(authority, dict) else None
+        if not (isinstance(model_input, dict) and isinstance(model_input.get("semantic_unit_fold"), dict)):
+            return rendered
+        if render_mutation == "omit_turn2_observation_in_rendered_prompt":
+            return rendered.replace("fresh todo2 note", "[omitted]")
+        if render_mutation == "drop_parent_prefix_in_rendered_prompt":
+            return rendered.replace(
+                "preserve Q while proving VerifierScopeReceipt fold",
+                "omitted-prefix",
+            )
+        if render_mutation == "drop_fold_receipt_header_in_rendered_prompt":
+            return rendered.replace("Todo Semantic-Unit Fold Receipt:\n", "")
+        return rendered
+
+    monkeypatch.setattr(microbench_scenarios, "render_host_candidate_prompt", _mutated_render)
+
+    head = run_m2_deterministic_arm(prepare_m2_fixture(tmp_path / render_mutation), arm="head")
+    assert head["behavior_constraint"].passed is False
+    assert head["production_settlement_readback_ok"] is False
+    assert head["behavior_constraint"].checks["production_verifier_gate_turn2_readback_folded"] is False
+
+    tier0 = run_tier0_differential(scenarios=("m2_epoch_prefetch_semantic_fold",))
+    assert tier0["passed"] is False
+    m2 = tier0["scenarios"][0]
+    assert m2["source_attribution"]["production_hot_path_covered"] is False
+    assert m2["head"]["behavior_constraint"]["passed"] is False
+    assert m2["head"]["behavior_constraint"]["checks"]["production_verifier_gate_turn2_readback_folded"] is False

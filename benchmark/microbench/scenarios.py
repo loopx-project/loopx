@@ -1367,6 +1367,70 @@ def run_m2_deterministic_arm(
     }
 
 
+def _extract_rendered_model_input(rendered_prompt: str) -> Mapping[str, Any] | None:
+    """Parse the serialized Turn request JSON block out of a rendered host prompt."""
+    marker = "Turn request:\n"
+    idx = rendered_prompt.find(marker)
+    if idx < 0:
+        return None
+    json_line = rendered_prompt[idx + len(marker) :].split("\n", 1)[0].strip()
+    if not json_line:
+        return None
+    try:
+        parsed = json.loads(json_line)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, Mapping) else None
+
+
+def _verify_m2_exploratory_context(
+    exploratory_context: Any,
+    *,
+    folded_todo_id: str,
+    expected_receipt_id: str,
+    expected_source_path: str,
+    expected_source_sha256: str,
+    expected_turn2_item: Mapping[str, Any],
+) -> bool:
+    """Verify exploratory_context holds Turn 1's exact folded marker (no raw output) and intact Turn 2 observation."""
+    if not isinstance(exploratory_context, list):
+        return False
+    folded_marker_found = False
+    for item in exploratory_context:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("todo_id") != folded_todo_id:
+            continue
+        if "output" in item:
+            return False
+        source_ref = _mapping(item.get("source_ref"))
+        if not (
+            item.get("replaced_by_semantic_unit_fold") is True
+            and item.get("completion_receipt_id") == expected_receipt_id
+            and source_ref.get("path") == expected_source_path
+            and source_ref.get("sha256") == expected_source_sha256
+        ):
+            return False
+        folded_marker_found = True
+    if not folded_marker_found:
+        return False
+
+    turn2_todo_id = expected_turn2_item["todo_id"]
+    turn2_entries = [
+        item
+        for item in exploratory_context
+        if isinstance(item, Mapping)
+        and item.get("todo_id") == turn2_todo_id
+        and item.get("replaced_by_semantic_unit_fold") is not True
+    ]
+    if not turn2_entries:
+        return False
+    return any(
+        all(key in item and item[key] == value for key, value in expected_turn2_item.items())
+        for item in turn2_entries
+    )
+
+
 def _verify_m2_prod_turn2_readback(
     *,
     prod_t2_meta: Mapping[str, Any] | None,
@@ -1435,59 +1499,58 @@ def _verify_m2_prod_turn2_readback(
         return False
 
     prod_t2_exp = prod_t2_req.get("exploratory_context")
-    if not isinstance(prod_t2_exp, list):
+    if not _verify_m2_exploratory_context(
+        prod_t2_exp,
+        folded_todo_id=folded_todo_id,
+        expected_receipt_id=expected_receipt_id,
+        expected_source_path=expected_source_path,
+        expected_source_sha256=expected_source_sha256,
+        expected_turn2_item=expected_turn2_item,
+    ):
         return False
 
     # Confirm no Turn 1 raw exploration text remains anywhere in the full Turn 2 request
     # (including semantic_unit_fold.replacement_text) OR in the actual production host prompt,
-    # and confirm the delivered host prompt is strictly smaller than the unfolded baseline prompt.
+    # confirm the delivered host prompt is strictly smaller than the unfolded baseline prompt,
+    # and independently parse the rendered model-input JSON block to verify parent_prefix,
+    # folded receipt identity, and the current Turn 2 observation survived prompt rendering.
     raw_marker = folded_raw_text.split()[0] if folded_raw_text.split() else folded_raw_text
     serialized_req = json.dumps(prod_t2_req, sort_keys=True, ensure_ascii=False)
     if folded_raw_text in serialized_req or (raw_marker and raw_marker in serialized_req):
         return False
     delivered_prompt = render_host_candidate_prompt({"_model_input": dict(prod_t2_req)})
     unfolded_prompt = render_host_candidate_prompt({"_model_input": dict(unfolded_turn2_req)})
+    if "Todo Semantic-Unit Fold Receipt:\n" not in delivered_prompt:
+        return False
     if folded_raw_text in delivered_prompt or (raw_marker and raw_marker in delivered_prompt):
         return False
     if len(delivered_prompt.encode("utf-8")) >= len(unfolded_prompt.encode("utf-8")):
         return False
 
-    # Every entry referencing folded_todo_id must be a valid folded replacement marker without raw output,
-    # matching Turn 1's exact readable source_ref path, digest, and receipt identity.
-    folded_marker_found = False
-    for item in prod_t2_exp:
-        if not isinstance(item, Mapping):
-            continue
-        if item.get("todo_id") != folded_todo_id:
-            continue
-        if "output" in item:
-            return False
-        source_ref = _mapping(item.get("source_ref"))
-        if not (
-            item.get("replaced_by_semantic_unit_fold") is True
-            and item.get("completion_receipt_id") == expected_receipt_id
-            and source_ref.get("path") == expected_source_path
-            and source_ref.get("sha256") == expected_source_sha256
-        ):
-            return False
-        folded_marker_found = True
-    if not folded_marker_found:
+    rendered_input = _extract_rendered_model_input(delivered_prompt)
+    if rendered_input is None:
         return False
-
-    # Confirm the current Turn 2 Todo entry retains all required fields and exact content intact.
-    turn2_todo_id = expected_turn2_item["todo_id"]
-    turn2_entries = [
-        item
-        for item in prod_t2_exp
-        if isinstance(item, Mapping)
-        and item.get("todo_id") == turn2_todo_id
-        and item.get("replaced_by_semantic_unit_fold") is not True
-    ]
-    if not turn2_entries:
+    rendered_prefix = rendered_input.get("parent_prefix")
+    if not isinstance(rendered_prefix, Mapping):
         return False
-    return any(
-        all(key in item and item[key] == value for key, value in expected_turn2_item.items())
-        for item in turn2_entries
+    if json.dumps(rendered_prefix, sort_keys=True, ensure_ascii=False) != expected_parent_prefix_canonical:
+        return False
+    rendered_fold = _mapping(rendered_input.get("semantic_unit_fold"))
+    if (
+        rendered_fold.get("operator") != "FoldToReceipt"
+        or rendered_fold.get("preserves_prefix_kv") is not True
+        or rendered_fold.get("todo_id") != folded_todo_id
+        or rendered_fold.get("prefix_digest") != expected_prefix_digest
+        or rendered_fold.get("receipt_sha256") != expected_receipt_sha256
+    ):
+        return False
+    return _verify_m2_exploratory_context(
+        rendered_input.get("exploratory_context"),
+        folded_todo_id=folded_todo_id,
+        expected_receipt_id=expected_receipt_id,
+        expected_source_path=expected_source_path,
+        expected_source_sha256=expected_source_sha256,
+        expected_turn2_item=expected_turn2_item,
     )
 
 
