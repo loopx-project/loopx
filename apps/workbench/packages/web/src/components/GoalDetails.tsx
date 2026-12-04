@@ -4,7 +4,7 @@ import { failureLabel, loopxFailureOf, type LoopxGoal } from '../loopx/status';
 import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
 import { statusWord } from '../loopx/launch';
-import { t } from '../i18n';
+import { formatDateTime, t } from '../i18n';
 import { GoalTasks } from './GoalTasks';
 import { GoalFiles } from './GoalFiles';
 import { GoalAcceptance } from './GoalAcceptance';
@@ -38,10 +38,24 @@ function GoalOverviewRead({ token, goalId, goal }: { token?: string; goalId: str
   if (read.error) return <p className="goal-failure" role="alert">{read.error} <button type="button" className="ghost" onClick={() => setRevision(value => value + 1)}>{t('common.retry')}</button></p>;
   if (!read.detail) return <p className="goal-empty" role="status">{t('common.loading')}</p>;
   const detail = read.detail;
+  const observation = detail.hostTurns;
+  const openTurns = observation?.threads.filter(row => row.state === 'turn_open').length ?? 0;
   return <div className="goal-detail-overview">
     <p>{statusWord(detail.status ?? goal?.status ?? 'unknown')}</p>
     {goal?.objective && <p className="goal-detail-objective">{goal.objective}</p>}
     <p>{t('loopx.overview.todoProgress', detail.userTodos.done + detail.agentTodos.done, detail.userTodos.total + detail.agentTodos.total)}</p>
+    {observation ? <details className="goal-host-turns">
+      <summary>{t('loopx.hostTurns.title')}
+        {(observation.complete || openTurns > 0) && <> · {t('loopx.hostTurns.open', openTurns)}</>}
+        {!observation.complete && <> · {t('loopx.hostTurns.partial')}</>}
+      </summary>
+      <p>{t('loopx.hostTurns.observed')} <time dateTime={observation.observedAt}>{formatDateTime(observation.observedAt)}</time></p>
+      <ul>{observation.threads.map((row, index) => <li key={index}>
+        {row.agent} · {row.host} · {t(`loopx.hostTurns.${row.state}`)}
+        {row.lastEventAt && <> · {t('loopx.hostTurns.lastEvent')} <time dateTime={row.lastEventAt}>{formatDateTime(row.lastEventAt)}</time></>}
+      </li>)}</ul>
+    </details> : <p>{t('loopx.hostTurns.unavailable')}</p>}
+    <button type="button" className="ghost" onClick={() => setRevision(value => value + 1)}>{t('loopx.goal.refresh')}</button>
     {detail.recommendedAction && <p>{detail.recommendedAction}</p>}
   </div>;
 }
