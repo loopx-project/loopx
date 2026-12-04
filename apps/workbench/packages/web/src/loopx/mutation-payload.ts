@@ -60,16 +60,19 @@ export function defaultTodoActorAgent(
   return todo.owner ?? todo.boundAgent ?? availableAgents[0] ?? '';
 }
 
-export type TodoScopeErrorKind = 'actor_scope' | 'owner_mismatch';
+export type TodoScopeErrorKind = 'actor_scope' | 'owner_mismatch' | 'lease_required';
 
 /** Classify canonical Todo owner/registration admission errors without weakening Core diagnostics. */
 export function classifyTodoScopeError(message: string | null | undefined): TodoScopeErrorKind | null {
   if (!message) return null;
-  if (/outside the actor's registered owner\/binding scope|requires a registered actor/i.test(message)) {
+  if (/outside the actor's registered owner\/binding scope|requires a registered actor|is not registered for this goal|Todo is bound to another agent|claiming agent is excluded/i.test(message)) {
     return 'actor_scope';
   }
-  if (/cannot edit another claim owner's work/i.test(message)) {
+  if (/cannot edit another claim owner's work|already claimed by another agent/i.test(message)) {
     return 'owner_mismatch';
+  }
+  if (/requires an active execution lease|handoff_mode_requires_lease/i.test(message)) {
+    return 'lease_required';
   }
   return null;
 }

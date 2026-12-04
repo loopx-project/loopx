@@ -3019,6 +3019,7 @@ export const ja: Messages = {
   'loopx.tasks.validation.ownerRequired': '担当するエージェント ID を入力してください。',
   'loopx.tasks.validation.actorRequired': '送信前に登録済みエージェント ID を選択してください。',
   'loopx.tasks.validation.noRegisteredAgents': 'この Goal には登録済みエージェントがまだありません。タスクを担当する前に Goal にエージェントを登録してください。',
+  'loopx.tasks.validation.leaseRequired': 'この hard_lease Goal では、この操作の前に実行者がタスクを取得して有効な実行リースを確保する必要があります。',
   'loopx.tasks.error.actorScope': (agents: string, boundAgent?: string) =>
     boundAgent
       ? `指定したエージェントはこのタスクのバインド範囲外です（バインド先: ${boundAgent}${agents ? `、登録済み: ${agents}` : ''}）。`

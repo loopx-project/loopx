@@ -277,6 +277,10 @@ test('parseGoalTasks prefers Goal coordination.registered_agents and honors agen
   assert.deepEqual(knownAgents(emptyRegistered), []);
 
   assert.equal(classifyTodoScopeError("Todo update is outside the actor's registered owner/binding scope. Resolve and retry."), 'actor_scope');
+  assert.equal(classifyTodoScopeError("claimed_by is not registered for this goal. Resolve and retry."), 'actor_scope');
+  assert.equal(classifyTodoScopeError("Todo is bound to another agent. Resolve and retry."), 'actor_scope');
   assert.equal(classifyTodoScopeError("Todo update cannot edit another claim owner's work"), 'owner_mismatch');
+  assert.equal(classifyTodoScopeError("Todo is already claimed by another agent"), 'owner_mismatch');
+  assert.equal(classifyTodoScopeError("Todo update requires an active execution lease for this hard_lease Goal"), 'lease_required');
   assert.equal(classifyTodoScopeError('network timeout'), null);
 });

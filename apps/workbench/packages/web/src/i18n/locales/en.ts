@@ -3023,6 +3023,7 @@ export const en: Messages = {
   'loopx.tasks.validation.ownerRequired': 'Enter an agent id to claim this task.',
   'loopx.tasks.validation.actorRequired': 'Select a registered agent id before submitting.',
   'loopx.tasks.validation.noRegisteredAgents': 'This Goal has no registered agents yet. Register an agent on the Goal before claiming tasks.',
+  'loopx.tasks.validation.leaseRequired': 'This hard_lease Goal requires claiming the task with an active execution lease for this operation.',
   'loopx.tasks.error.actorScope': (agents: string, boundAgent?: string) =>
     boundAgent
       ? `The selected agent is outside this task’s binding scope (must use bound agent ${boundAgent}${agents ? `; registered: ${agents}` : ''}).`

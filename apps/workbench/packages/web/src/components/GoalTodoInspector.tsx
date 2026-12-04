@@ -30,6 +30,9 @@ export function localizeTodoMutationError(
   if (kind === 'owner_mismatch') {
     return t('loopx.tasks.error.ownerMismatch', context.owner ?? undefined);
   }
+  if (kind === 'lease_required') {
+    return t('loopx.tasks.validation.leaseRequired');
+  }
   return message;
 }
 
