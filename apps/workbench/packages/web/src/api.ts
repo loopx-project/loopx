@@ -346,6 +346,67 @@ export interface StewardSupervisionGrant {
   updatedAt: string;
 }
 
+export interface StewardSupervisionEventRecord {
+  id: number;
+  kind: string;
+  taskId: string | null;
+  threadId: string | null;
+  turnId: string | null;
+  detail: string;
+  createdAt: string;
+}
+
+export interface StewardSupervisionStatus {
+  enabled: boolean;
+  intervalMs: number;
+  maxTransientRetries: number;
+  maxReviewReworkRounds: number;
+  noProgressThreshold: number;
+  activeGrants: StewardSupervisionGrant[];
+  activeAlerts: Array<{
+    id: string;
+    alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+    threadId: string;
+    threadTitle: string;
+    turnId: string | null;
+    summary: string;
+    detail: string | null;
+    retryCount: number;
+    detectedAt: string;
+  }>;
+  pendingQuestions: Array<{
+    id: string;
+    threadId: string;
+    threadTitle: string;
+    turnId: string;
+    question: string;
+    options: string[];
+    verbatimVerified: true;
+    detectedAt: string;
+  }>;
+  escalatedReviews: Array<{
+    id: string;
+    taskId: string;
+    threadId: string | null;
+    title: string;
+    reworkCount: number;
+    maxReworkRounds: number;
+    summary: string;
+    findings: StewardReviewFinding[];
+    doneWhen: string[];
+    updatedAt: string;
+  }>;
+  scheduledRetries: Array<{
+    threadId: string;
+    threadTitle: string;
+    turnId: string | null;
+    retryCount: number;
+    nextRetryAt: string;
+    lastError: string | null;
+  }>;
+  recentEvents?: StewardSupervisionEventRecord[];
+}
+
 export interface StewardSurfaceItem {
   id: string;
   kind: 'task' | 'thread';
@@ -1875,12 +1936,15 @@ export class Api {
   }
   stewardReviewTask(
     taskId: string,
-    body: { action?: 'accept' | 'rework'; feedback?: string } = {},
+    body: { action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
   ): Promise<unknown> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
   }
   stewardPromoteTask(taskId: string, body: StewardPromoteTaskInput): Promise<StewardPromoteTaskResult> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/promote-goal`, body);
+  }
+  stewardSupervisionStatus(signal?: AbortSignal): Promise<StewardSupervisionStatus> {
+    return this.request('GET', '/api/steward/supervision', undefined, { signal });
   }
   stewardSupervisionGrants(activeOnly = false): Promise<{ grants: StewardSupervisionGrant[] }> {
     return this.request('GET', `/api/steward/supervision/grants${activeOnly ? '?activeOnly=true' : ''}`);

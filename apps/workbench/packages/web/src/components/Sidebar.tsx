@@ -329,12 +329,15 @@ export function Sidebar({
     const agent = agentById.get(thread.agent)?.label ?? thread.agent;
     const source = origin === 'app' ? t('sessions.sourceApp', agent) : origin === 'cli' ? t('sessions.sourceCli', agent) : agent;
     const when = timeAgo(thread.updatedAt, Date.now());
+    const showGoalTitle = Boolean(info && (info.missing || info.goalTitle.trim() !== thread.title.trim()));
     return (
       <span className="thread-sub">
         {info && <>
           <span className="thread-sub-crab" aria-hidden="true"><IconCrab size={11} /></span>
-          <span className={`thread-sub-goal${info.missing ? ' gone' : ''}`} title={info.missing ? t('sidebar.loopxDeleted') : info.goalTitle}>{info.goalTitle}</span>
-          <span className="thread-sub-sep" aria-hidden="true">·</span>
+          {showGoalTitle && <>
+            <span className={`thread-sub-goal${info.missing ? ' gone' : ''}`} title={info.missing ? t('sidebar.loopxDeleted') : info.goalTitle}>{info.goalTitle}</span>
+            <span className="thread-sub-sep" aria-hidden="true">·</span>
+          </>}
         </>}
         <span className="thread-sub-source">{source}</span>
         {when && <><span className="thread-sub-sep" aria-hidden="true">·</span><span className="thread-sub-time">{when}</span></>}

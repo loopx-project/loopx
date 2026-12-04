@@ -118,7 +118,10 @@ import { ActivityPage } from './components/ActivityPage';
 import { LoopxGoalGroup } from './components/LoopxGoalGroup';
 import { drivenByApp } from './loopx/session';
 import { GoalConfirm, GoalPermissionPicker } from './components/LoopxGoal';
-import { MainConversationDock } from './components/MainConversationDock';
+import { MainConversationDock, type MainDockTab } from './components/MainConversationDock';
+import { LoopSupervisionBar } from './components/LoopSupervisionBar';
+import { LoopInlineTaskCards } from './components/LoopInlineTaskCards';
+import { parseLoopSupervisionIntent, useLoopMatterState } from './loopx/supervision';
 import { SendCancelled } from './drafts';
 import { defaultGoalPermission, fetchGoalCapabilities, goalOf, type GoalAgentCapability, type GoalPermission } from './loopx/launch';
 import { ExtensionsPage } from './components/ExtensionsPage';
@@ -2185,6 +2188,23 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   };
 
   const send = async (text: string, images: PreparedImage[], mentions?: AgentMention[], videos: PreparedVideo[] = [], onCreated?: (draftKey: string | null) => void, references: string[] = []) => {
+    // Explicit supervision commands in a Goal-backed loop share the exact same native supervision path
+    // (real task grants + GET /api/steward/supervision + tick) instead of letting a plain model reply fake activation.
+    if (
+      selectedId &&
+      selectedMainGoalIdRef.current &&
+      !api.demo &&
+      images.length === 0 &&
+      videos.length === 0 &&
+      (!mentions || mentions.length === 0) &&
+      references.length === 0
+    ) {
+      const supervisionIntent = parseLoopSupervisionIntent(text);
+      if (supervisionIntent) {
+        await loopMatterRef.current.runSupervision(supervisionIntent, 'chat_input');
+        return;
+      }
+    }
     // The terminal wrote to this session after the hub last did. Both sides writing the same session
     // interleaves turns, so ask before joining in again.
     // The composer keeps the draft and its pictures until this settles, so backing out loses nothing.
@@ -2953,6 +2973,20 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     }
     return null;
   }, [selected, api]);
+  const [mainDockTab, setMainDockTab] = useState<MainDockTab | null>(null);
+  const loopMatter = useLoopMatterState({
+    api: api && !api.demo ? api : null,
+    thread: selected && selectedMainGoalId ? selected : null,
+    goalId: selectedMainGoalId,
+    threads,
+    refreshTick: todosKey,
+    onChanged: goalsChanged,
+    onApprovalsNeeded: () => setMainDockTab('approvals'),
+  });
+  const loopMatterRef = useRef(loopMatter);
+  loopMatterRef.current = loopMatter;
+  const selectedMainGoalIdRef = useRef(selectedMainGoalId);
+  selectedMainGoalIdRef.current = selectedMainGoalId;
   // Where the thread runs, beside its title; a page or a team task names itself instead.
   const placeShown = Boolean(selected && !viewTitle && !(host && !hostUp) && !selected.coordination?.team && !atMember);
   const leadTitle = atMember ? threads.find((v) => v.id === selected!.coordination!.rootId)?.title ?? '' : '';
@@ -3001,7 +3035,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
 
   const settingsGroups: SettingsGroup[] = [
     { label: t('settings.preferences'), entries: [
-      ...(!demo ? [{ id: 'general', label: t('general.title'), icon: IconSettings, render: () => <GeneralSettingsDialog api={api} onSave={value => { setStartupSettings(value); setExternalNonce(n => n + 1); }} onClose={closeSettings} /> }] : []),
+      ...(!demo ? [{ id: 'general', label: t('general.title'), icon: IconSettings, render: () => <GeneralSettingsDialog api={api} onSave={value => { setStartupSettings(value); setExternalNonce(n => n + 1); setTodosKey(k => k + 1); goalsChanged(); }} onClose={closeSettings} /> }] : []),
       { id: 'appearance', label: t('appearance.title'), icon: IconPalette, render: () => <AppearancePanel appearance={appearance} theme={theme} onChange={setAppearance} onClose={closeSettings} /> },
       ...(!showcase ? [{ id: 'install', label: t('pwa.title'), icon: IconDownload, render: () => <PwaInstallSettings /> }] : []),
       { id: 'language', label: t('locale.menu'), icon: IconLanguage, render: () => <SettingsSection title={t('locale.menu')} hint={t('settings.automatic')}><div className="settings-options">
@@ -3387,6 +3421,15 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           )}
         </header>}
 
+        {!onPage && !(host && !hostUp) && selected && selectedMainGoalId && !voice.state.active && (
+          <LoopSupervisionBar
+            goalId={selectedMainGoalId}
+            state={loopMatter}
+            attention={loopxStatus?.attention.find((a) => a.goalId === selectedMainGoalId)}
+            onOpenGeneralSettings={() => openSettings('general')}
+            onOpenApprovals={() => setMainDockTab('approvals')}
+          />
+        )}
         {/* Rows that wait for a decision, in the flow of the page rather than over it: a newer
             build to load, a just-archived thread to bring back. */}
         {api && !api.demo && hostUp && !showcase && (onSteward || (view === 'thread' && !selectedId && !threadPending)) && (
@@ -3686,6 +3729,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               )}
             </div>
           )}
+          {selected && selectedMainGoalId && (
+            <LoopInlineTaskCards
+              tasks={loopMatter.classifiedTasks}
+              agents={agents}
+              onOpenThread={pick}
+              onOpenApprovals={() => setMainDockTab('approvals')}
+            />
+          )}
           {selected && <AutoHandoverNotice api={api} thread={selected} agents={agents} onOpenThread={openThreadById} />}
         </div>
         )}
@@ -3711,6 +3762,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             goal={loopxStatus?.goals.find((g) => g.goalId === selectedMainGoalId)}
             attention={loopxStatus?.attention.find((a) => a.goalId === selectedMainGoalId)}
             refreshTick={todosKey}
+            sharedState={loopMatter}
+            openTab={mainDockTab}
+            onOpenTabChange={setMainDockTab}
             onOpenThread={pick}
             onOpenGoal={(gid) => openGoal(gid)}
             onChanged={goalsChanged}

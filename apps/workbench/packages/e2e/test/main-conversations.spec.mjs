@@ -1,4 +1,4 @@
-// Real-browser Playwright E2E for Workbench Main Conversations (Goal-backed):
+// Real-browser Playwright E2E for Workbench loop (Goal-backed main conversations):
 // Uses real built Workbench daemon + real built React UI + real Chromium,
 // paired with clearly labeled test doubles: in-process synthetic LoopX Core HTTP server + fake ACP/Pi agents.
 import { test, before, after } from 'node:test';
@@ -7,25 +7,19 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { basename, join } from 'node:path';
-import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
+import { startDaemon, openUi, api, launchBrowser, repoRoot } from '../harness.mjs';
 
 function workspaceRef(root) {
   return `workspace-${createHash('sha256').update(root).digest('hex').slice(0, 12)}`;
 }
 
-/**
- * In-process synthetic LoopX Core test double implementing the exact HTTP contract used by
- * LoopxService (/api/chat/projects, /api/actions/preview, /api/actions/:id/apply, /api/actions),
- * GoalTasks (/api/loopx/status.json?goal_id=, /api/chat/todo/dry-run, /api/chat/todo/apply),
- * and useLoopxStatus (/status.json).
- */
 async function startFakeCore(grantedRoot) {
   const ref = workspaceRef(grantedRoot);
   const state = {
     simulateDown: false,
-    goals: new Map(), // goalId -> { goalId, title, objective, status, workspace, agentId, todos: { user: [], agent: [] } }
-    proposals: new Map(), // proposalId -> proposal
-    todoPreviews: new Map(), // previewId -> { goalId, role, text, priority, claimedBy }
+    goals: new Map(),
+    proposals: new Map(),
+    todoPreviews: new Map(),
     seq: 0,
   };
 
@@ -68,8 +62,8 @@ async function startFakeCore(grantedRoot) {
         status: g.status,
         waiting_on: null,
         severity: null,
-        recommended_action: `继续推进 ${g.title}`,
-        next_action: `继续推进 ${g.title}`,
+        recommended_action: `按当前授权推进 ${g.title}`,
+        next_action: `按当前授权推进 ${g.title}`,
         goal_channel_projection: { display_name: g.title },
         top_todo: g.todos.agent[0] ? { text: g.todos.agent[0].text, priority: g.todos.agent[0].priority, claimed_by: null, updated_at: g.updatedAt } : null,
         last_activity_at: g.updatedAt,
@@ -95,22 +89,15 @@ async function startFakeCore(grantedRoot) {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const path = url.pathname;
 
-    if (req.method === 'GET' && path === '/healthz') {
-      return json(200, { ok: true });
-    }
+    if (req.method === 'GET' && path === '/healthz') return json(200, { ok: true });
     if (req.method === 'GET' && path === '/api/chat/projects') {
       return json(200, { projects: [{ title: basename(grantedRoot), goal_workspace_ref: ref }] });
     }
-    if (req.method === 'GET' && path === '/api/attached-sessions') {
-      return json(200, { bindings: [] });
-    }
+    if (req.method === 'GET' && path === '/api/attached-sessions') return json(200, { bindings: [] });
     if (req.method === 'GET' && path === '/status.json') {
-      const goalFilter = url.searchParams.get('goal_id');
-      return json(200, buildStatusPayload(goalFilter));
+      return json(200, buildStatusPayload(url.searchParams.get('goal_id')));
     }
-    if (req.method === 'GET' && path === '/api/actions') {
-      return json(200, { proposals: [] });
-    }
+    if (req.method === 'GET' && path === '/api/actions') return json(200, { proposals: [] });
     const loadMatch = /^\/api\/actions\/([^/]+)$/.exec(path);
     if (req.method === 'GET' && loadMatch) {
       const proposal = state.proposals.get(decodeURIComponent(loadMatch[1]));
@@ -170,11 +157,7 @@ async function startFakeCore(grantedRoot) {
       proposal.updated_at = now;
       proposal.receipt = {
         outcome: 'goal_created',
-        resource_ids: {
-          goal_id: goalId,
-          managed_agent_id: null,
-          goal_instance_id: null,
-        },
+        resource_ids: { goal_id: goalId, managed_agent_id: null, goal_instance_id: null },
       };
       return json(200, { proposal, turn: null });
     }
@@ -236,11 +219,9 @@ let page;
 const shotDir = process.env.E2E_SHOT_DIR || '';
 
 before(async () => {
-  // Start daemon with a pre-created workdir so fakeCore grants that exact workdir.
   const workdir = join('/tmp', `loochat-main-e2e-${Date.now()}`);
   mkdirSync(workdir, { recursive: true });
   fakeCore = await startFakeCore(workdir);
-  // Provide a test-double loopx CLI shim backed by fakeCore so GoalState reads return real Goal status instead of goal_not_found.
   const fakeLoopxCli = join(workdir, '.fake-loopx-cli.mjs');
   writeFileSync(
     fakeLoopxCli,
@@ -256,10 +237,90 @@ process.stdout.write(text);
 `,
     { mode: 0o755 },
   );
+  const fakeAcpPath = join(repoRoot, 'daemon', 'test', 'fixtures', 'fake-acp.mjs');
+  // Natural-language test-double wrapper around real fake-acp.mjs so real ACP/socket/approval/supervision
+  // flows run unchanged while synthetic screenshots show realistic Chinese chat & task summaries instead of raw fixture echoes/UUIDs.
+  const naturalAcpShim = join(workdir, '.natural-acp-shim.mjs');
+  writeFileSync(
+    naturalAcpShim,
+    `#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+
+const child = spawn(process.execPath, [${JSON.stringify(fakeAcpPath)}, ...process.argv.slice(2)], {
+  stdio: ['pipe', 'pipe', 'inherit'],
+  env: process.env,
+});
+
+const rewritePrompt = (text) => {
+  if (typeof text !== 'string') return text;
+  if (text.includes('请帮我派一个子 Agent 做接口时延巡检')) {
+    return 'model-dispatch claude 接口时延巡检 | 检查支付接口时延与异常率';
+  }
+  if (text.includes('核对风控依赖安装') && !text.includes('approve')) {
+    return text + '\\napprove';
+  }
+  return text;
+};
+
+const rewriteReply = (text) => {
+  if (typeof text !== 'string') return text;
+  if (text.startsWith('dispatched:task_')) {
+    return '已为你派出「接口时延巡检」子任务，结果与审批会直接回到当前 loop。';
+  }
+  if (text === 'approved:allow') {
+    return '已按批准结果完成风控依赖安装与回归校验。';
+  }
+  if (text.startsWith('echo:开始推进 Goal')) {
+    return '已收到目标，先核对边界与现有待办，再拆分核查子任务并回报进展。';
+  }
+  if (text.startsWith('echo:汇总当前风控依赖与接口时延核查进展')) {
+    return '风控依赖安装已验收完成；接口时延巡检已完成首轮核查，正等待最终确认。';
+  }
+  if (text.startsWith('echo:')) {
+    return '已收到：' + text.slice(5);
+  }
+  return text;
+};
+
+const inRl = createInterface({ input: process.stdin });
+inRl.on('line', (line) => {
+  try {
+    const msg = JSON.parse(line);
+    if (msg?.method === 'session/prompt' && Array.isArray(msg?.params?.prompt)) {
+      msg.params.prompt = msg.params.prompt.map((part) =>
+        part?.type === 'text' ? { ...part, text: rewritePrompt(part.text) } : part,
+      );
+      child.stdin.write(JSON.stringify(msg) + '\\n');
+      return;
+    }
+  } catch {}
+  child.stdin.write(line + '\\n');
+});
+inRl.on('close', () => child.stdin.end());
+
+const outRl = createInterface({ input: child.stdout });
+outRl.on('line', (line) => {
+  try {
+    const msg = JSON.parse(line);
+    const update = msg?.params?.update;
+    if (update?.sessionUpdate === 'agent_message_chunk' && update?.content?.type === 'text') {
+      update.content.text = rewriteReply(update.content.text);
+      process.stdout.write(JSON.stringify(msg) + '\\n');
+      return;
+    }
+  } catch {}
+  process.stdout.write(line + '\\n');
+});
+child.on('exit', (code) => process.exit(code ?? 0));
+`,
+    { mode: 0o755 },
+  );
   daemon = await startDaemon(
     {
       LOOCHAT_LOOPX_CORE_URL: fakeCore.url,
       LOOCHAT_LOOPX_CMD: `${process.execPath} ${fakeLoopxCli}`,
+      LOOCHAT_CLAUDE_ACP_BIN: naturalAcpShim,
       FAKE_ACP_VISIBLE_ECHO: '1',
     },
     { workdir },
@@ -281,19 +342,31 @@ async function snap(name, targetPage = page) {
   await targetPage.screenshot({ path: join(shotDir, `${name}.png`), fullPage: false });
 }
 
-test('full Main Conversation journey: start Goal without toggle, Core failure guard, filter/reload, UI + model dispatch, child ActionSheet approval, Core todos, two-matter isolation', async () => {
+test('full loop journey: lowercase loop UI, scoped per-loop supervision (no global UI tick), clean readable cards, UI cleanup, approvals, dispatch, todos, A/B isolation', async () => {
+  // Track every UI-originated POST /api/steward/supervision/tick request to guarantee local UI NEVER triggers instance-wide tick!
+  let uiTickRequests = 0;
+  page.on('request', (req) => {
+    if (req.method() === 'POST' && req.url().includes('/api/steward/supervision/tick')) {
+      uiTickRequests += 1;
+    }
+  });
+
   await openUi(page, daemon);
   const sidebar = page.locator('.sidebar');
-  await sidebar.getByRole('button', { name: '开始一件事', exact: true }).waitFor({ timeout: 10_000 });
+  await sidebar.getByRole('button', { name: '新 loop', exact: true }).waitFor({ timeout: 10_000 });
 
-  // 1. Legacy entries intact; old manual <LoopxToggle> is completely retired.
+  // Requirement #6d: top-left LoopX brand icon is softened without altering other chrome.
+  const brandOpacity = await page.locator('.sidebar-top .brand .brand-icon.loo-light').evaluate((el) => Number(getComputedStyle(el).opacity));
+  assert.ok(brandOpacity > 0.5 && brandOpacity < 0.9, `expected softened top-left brand icon opacity, got ${brandOpacity}`);
+
+  // 1. Legacy entries intact; old manual <LoopxToggle> is retired.
   assert.equal(await sidebar.getByRole('button', { name: '新对话', exact: true }).isVisible(), true);
   assert.equal(await sidebar.getByRole('button', { name: 'LoopX 管家', exact: true }).isVisible(), true);
   assert.equal(await page.locator('.composer-loopx').count(), 0, 'manual LoopxToggle must be removed');
 
-  // 2. Click 「开始一件事」 and verify Core failure shows original error without silent downgrade.
-  await sidebar.getByRole('button', { name: '开始一件事', exact: true }).click();
-  await page.locator('.topbar-title').filter({ hasText: '开始一件事' }).waitFor({ timeout: 5_000 });
+  // 2. Click 「新 loop」 and verify Core failure shows original error without silent downgrade.
+  await sidebar.getByRole('button', { name: '新 loop', exact: true }).click();
+  await page.locator('.topbar-title').filter({ hasText: '新 loop' }).waitFor({ timeout: 5_000 });
   await page.locator('.composer-goal-permission').waitFor({ timeout: 5_000 });
 
   fakeCore.state.simulateDown = true;
@@ -308,8 +381,8 @@ test('full Main Conversation journey: start Goal without toggle, Core failure gu
   await confirmDialog.waitFor({ state: 'detached', timeout: 5_000 });
   fakeCore.state.simulateDown = false;
 
-  // 3. Create Matter A through real launch/preview -> GoalConfirm -> launch/apply.
-  await page.locator('.composer textarea').fill('Matter A 支付风控校验');
+  // 3. Create Loop A through real launch/preview -> GoalConfirm -> launch/apply.
+  await page.locator('.composer textarea').fill('支付风控校验');
   await page.locator('.composer textarea').press('Enter');
   await confirmDialog.waitFor({ timeout: 10_000 });
   await confirmDialog.locator('.goal-confirm-note.ok').waitFor({ timeout: 10_000 });
@@ -323,9 +396,21 @@ test('full Main Conversation journey: start Goal without toggle, Core failure gu
   assert.ok(goalIdA && threadIdA, `expected real goalIdA & threadIdA, got ${goalIdA} / ${threadIdA}`);
   assert.ok(fakeCore.state.goals.has(goalIdA), 'goalIdA must exist in Core');
 
-  // 4. Create Matter B via 「开始一件事」.
-  await sidebar.getByRole('button', { name: '开始一件事', exact: true }).click();
-  await page.locator('.composer textarea').fill('Matter B 周报指标核对');
+  // Verify sidebar deduplicates equal goalTitle subtitle under thread title!
+  const rowAGoalSubCount = await sidebar.locator(`[data-thread-id="${threadIdA}"] .thread-sub-goal`).count();
+  assert.equal(rowAGoalSubCount, 0, 'sidebar subtitle must not duplicate thread title when equal to goalTitle');
+
+  // Requirement #6c: duplicate title beside composer must NOT exist.
+  assert.equal(await page.locator('.main-dock-goal-tag').count(), 0, 'duplicate composer goal title must be removed');
+
+  // Requirement #5: top 「帮我督办」 bar is visible above the loop conversation and honestly reports global OFF.
+  const superviseBar = page.getByTestId('loop-supervise-bar');
+  await superviseBar.waitFor({ timeout: 5_000 });
+  assert.equal(await superviseBar.getAttribute('data-global-supervision'), 'off');
+
+  // 4. Create Loop B via 「新 loop」 AND dispatch one UNGRANTED task in Loop B to test strict A/B supervision isolation.
+  await sidebar.getByRole('button', { name: '新 loop', exact: true }).click();
+  await page.locator('.composer textarea').fill('周报指标核对');
   await page.locator('.composer textarea').press('Enter');
   await confirmDialog.waitFor({ timeout: 10_000 });
   await confirmDialog.locator('.goal-confirm-note.ok').waitFor({ timeout: 10_000 });
@@ -337,21 +422,35 @@ test('full Main Conversation journey: start Goal without toggle, Core failure gu
   assert.ok(goalIdB && goalIdB !== goalIdA);
   assert.ok(threadIdB && threadIdB !== threadIdA);
 
+  // Dispatch an ungranted subtask in Loop B (must NEVER be granted or forced by Loop A's supervision actions!).
+  await page.getByTestId('main-dock-tab-dispatch').click();
+  await page.getByTestId('main-dock-toggle-dispatch-form').click();
+  const dispatchTrayB = page.getByTestId('main-dock-tray-dispatch');
+  await dispatchTrayB.getByLabel('目标 Agent').selectOption('claude');
+  await dispatchTrayB.getByLabel('子任务权限').selectOption('auto_edit');
+  await dispatchTrayB.locator('.main-dock-input').fill('整理本周核心看板口径');
+  await dispatchTrayB.locator('.main-dock-submit').click();
+  const taskRowB = dispatchTrayB.locator('.main-dock-task-row').first();
+  await taskRowB.waitFor({ timeout: 10_000 });
+  const taskIdB = await taskRowB.getAttribute('data-task-id');
+  assert.ok(taskIdB, 'expected taskIdB in Loop B');
+  await page.locator('.main-dock-close').click();
+
   // 5. Create legacy ordinary conversation via 「新对话」.
   await sidebar.getByRole('button', { name: '新对话', exact: true }).click();
   await page.locator('.composer textarea').fill('普通会话兼容验证');
   await page.locator('.composer textarea').press('Enter');
-  await page.getByText('echo:普通会话兼容验证').waitFor({ timeout: 15_000 });
+  await page.getByText('已收到：普通会话兼容验证').waitFor({ timeout: 15_000 });
   assert.equal(await page.locator('.main-dock').count(), 0, 'ordinary thread must NOT mount MainConversationDock');
+  assert.equal(await page.getByTestId('loop-supervise-bar').count(), 0, 'ordinary thread must NOT mount LoopSupervisionBar');
 
-  // 6. Test 3-way sidebar filter (全部 / 主对话 / 普通) + reload persistence.
+  // 6. Test 3-way sidebar filter (全部 / loop / 普通) + reload persistence.
   const filterGroup = sidebar.locator('.sidebar-kind-filter');
-  await filterGroup.getByRole('button', { name: '主对话', exact: true }).click();
+  await filterGroup.getByRole('button', { name: 'loop', exact: true }).click();
   assert.equal(await sidebar.locator(`[data-thread-id="${threadIdA}"]`).count(), 1);
   assert.equal(await sidebar.locator(`[data-thread-id="${threadIdB}"]`).count(), 1);
   assert.equal(await sidebar.locator('.thread-title', { hasText: '普通会话兼容验证' }).count(), 0);
 
-  // Reload page while filter is on 「主对话」 -> filter and ownership stay stable.
   await page.reload();
   await sidebar.locator(`[data-thread-id="${threadIdA}"]`).waitFor({ timeout: 10_000 });
   assert.equal(await sidebar.locator('.thread-title', { hasText: '普通会话兼容验证' }).count(), 0);
@@ -363,103 +462,242 @@ test('full Main Conversation journey: start Goal without toggle, Core failure gu
   await filterGroup.getByRole('button', { name: '全部', exact: true }).click();
   await sidebar.locator(`[data-thread-id="${threadIdA}"]`).waitFor({ timeout: 5_000 });
 
-  // 7. Inside Matter A, dispatch a child Claude agent with ask permission + "approve install".
+  // 7. Inside Loop A, open 「进行中」 -> verify manual dispatch form is collapsed by default (Req #6b), expand & dispatch approval task.
   await sidebar.locator(`[data-thread-id="${threadIdA}"] button.thread-item`).click();
   await page.waitForFunction((g) => document.querySelector('.main-dock')?.getAttribute('data-goal-id') === g, goalIdA);
 
   await page.getByTestId('main-dock-tab-dispatch').click();
   const dispatchTray = page.getByTestId('main-dock-tray-dispatch');
   await dispatchTray.waitFor({ timeout: 5_000 });
+  assert.equal(await dispatchTray.getByTestId('main-dock-dispatch-form').count(), 0, 'manual dispatch form must be collapsed by default');
+
+  await page.getByTestId('main-dock-toggle-dispatch-form').click();
+  await dispatchTray.getByTestId('main-dock-dispatch-form').waitFor({ timeout: 5_000 });
   await dispatchTray.getByLabel('目标 Agent').selectOption('claude');
   await dispatchTray.getByLabel('子任务权限').selectOption('ask');
-  await dispatchTray.locator('.main-dock-input').fill('approve install');
+  await dispatchTray.locator('.main-dock-input').fill('核对风控依赖安装');
   await dispatchTray.locator('.main-dock-submit').click();
 
   const childRowA = dispatchTray.locator('.main-dock-task-row').first();
   await childRowA.waitFor({ timeout: 10_000 });
   const childThreadIdA = await childRowA.getAttribute('data-child-thread-id');
-  assert.ok(childThreadIdA, 'expected spawned childThreadIdA');
+  const taskIdA1 = await childRowA.getAttribute('data-task-id');
+  assert.ok(childThreadIdA && taskIdA1, 'expected spawned childThreadIdA & taskIdA1');
 
-  // Wait for child's permission request to surface in Matter A's dock (both badge & approval banner/status).
-  await page.getByTestId('main-dock-approval-banner').waitFor({ timeout: 15_000 });
-  await childRowA.locator('.main-dock-pill.is-waiting').waitFor({ timeout: 10_000 });
-  // Assert neither </loochat-loopx> protocol blocks nor goal_not_found errors appear in the visible conversation or Goal overview.
+  // Wait for child's permission request to surface in BOTH inline task card and single-button approval banner (Req #6a).
+  const banner = page.getByTestId('main-dock-approval-banner');
+  await banner.waitFor({ timeout: 15_000 });
+  assert.equal(await banner.locator('button').count(), 1, 'approval banner must have a single deduplicated button');
+  const inlineCardA = page.locator(`[data-testid="loop-inline-task-card"][data-child-thread-id="${childThreadIdA}"]`);
+  await inlineCardA.waitFor({ timeout: 10_000 });
+  await page.waitForFunction(
+    (tid) => document.querySelector(`[data-testid="loop-inline-task-card"][data-child-thread-id="${tid}"]`)?.getAttribute('data-task-state') === 'waiting',
+    childThreadIdA,
+    { timeout: 10_000 },
+  );
+
+  // Requirement #5: clicking top 「帮我督办」 while an approval is pending records grant ONLY for Loop A, pauses before approval, keeps global switch OFF, and NEVER calls global tick!
+  await page.getByTestId('loop-supervise-btn').click();
+  const supReceipt = page.getByTestId('loop-supervise-receipt');
+  await supReceipt.waitFor({ timeout: 10_000 });
+  assert.equal(await supReceipt.getAttribute('data-source'), 'top_bar');
+  assert.ok((await supReceipt.innerText()).includes('督办已停在审批前'));
+  assert.equal(uiTickRequests, 0, 'UI must NEVER call instance-wide POST /api/steward/supervision/tick');
+  const supStatusAfterClick = await (await api(daemon, '/api/steward/supervision')).json();
+  assert.equal(supStatusAfterClick.enabled, false, 'clicking top supervise must NEVER flip global switch');
+  assert.deepEqual(supStatusAfterClick.activeGrants.map((g) => g.taskId), [taskIdA1], 'grant must be strictly scoped to Loop A, never Loop B');
+
   const bodyText = await page.locator('main.main').innerText();
   assert.ok(!bodyText.includes('</loochat-loopx>'), 'visible conversation must not contain raw </loochat-loopx> protocol tags');
   assert.ok(!bodyText.includes('goal_not_found'), 'visible Goal card must not show goal_not_found when Core status is available');
-  await snap('01-desktop-light-matter-a-approval-dispatch');
 
-  // Capture dark-mode screenshot of the same populated Matter A view.
+  // Close open trays to capture clean populated desktop state (light & dark).
+  await page.getByTestId('loop-supervise-toggle').click();
+  await page.getByTestId('main-dock-tray-approvals').waitFor({ timeout: 5_000 });
+  await page.locator('.main-dock-close').click();
+  await banner.waitFor({ timeout: 5_000 });
+  await snap('01-desktop-light-loop-a-supervise-cards');
   await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
-  await snap('02-desktop-dark-matter-a-approval-dispatch');
+  await page.waitForTimeout(100);
+  await snap('02-desktop-dark-loop-a-supervise-cards');
   await page.evaluate(() => document.documentElement.removeAttribute('data-theme'));
 
-  // 8. Verify cross-matter isolation: Matter B sees ZERO approvals and ZERO dispatches from Matter A.
+  // 8. Verify cross-loop isolation: Loop B sees ZERO approvals, ZERO supervision grants/receipts from Loop A, and ONLY its own task!
   await sidebar.locator(`[data-thread-id="${threadIdB}"] button.thread-item`).click();
   await page.waitForFunction((g) => document.querySelector('.main-dock')?.getAttribute('data-goal-id') === g, goalIdB);
   await page.waitForTimeout(300);
-  assert.equal(await page.getByTestId('main-dock-approval-banner').count(), 0, 'Matter A approval must NOT leak to Matter B');
-  assert.equal(await page.getByTestId('main-dock-tray-dispatch').locator('.main-dock-task-row').count(), 0, 'Matter A dispatch must NOT leak to Matter B');
+  assert.equal(await page.getByTestId('main-dock-approval-banner').count(), 0, 'Loop A approval must NOT leak to Loop B');
+  assert.equal(await page.getByTestId('loop-supervise-receipt').count(), 0, 'Loop A supervision receipt must NOT leak to Loop B');
+  assert.equal(await page.locator(`[data-testid="loop-inline-task-card"][data-task-id="${taskIdA1}"]`).count(), 0, 'Loop A task must NOT leak to Loop B');
+  assert.equal(await page.locator(`[data-testid="loop-inline-task-card"][data-task-id="${taskIdB}"]`).count(), 1, 'Loop B keeps its own task');
 
-  // 9. Return to Matter A, click 「前往审核」 -> arrive on child thread's existing <ActionSheet> -> approve -> return to Matter A!
+  // 9. Return to Loop A -> click banner 「去处理」 -> child link -> child <ActionSheet> -> approve -> return via 「← loop · ...」!
   await sidebar.locator(`[data-thread-id="${threadIdA}"] button.thread-item`).click();
-  await page.getByTestId('main-dock-approval-banner').waitFor({ timeout: 10_000 });
-  await page.getByTestId('main-dock-approval-banner').getByRole('button', { name: '前往审核' }).click();
+  await banner.waitFor({ timeout: 10_000 });
+  await page.getByTestId('main-dock-banner-action').click();
+  await page.getByTestId('main-dock-tray-approvals').waitFor({ timeout: 5_000 });
+  await page.getByTestId('main-dock-open-approval-thread').first().click();
 
-  // Landed on child thread with existing ActionSheet and topbar back chip!
   await page.locator('.action-sheet').waitFor({ timeout: 10_000 });
   await page.getByTestId('back-to-main-conversation').waitFor({ timeout: 5_000 });
+  assert.ok((await page.getByTestId('back-to-main-conversation').innerText()).includes('loop ·'));
   await page.locator('.action-sheet button.primary').click();
-  await page.getByText('approved:allow').waitFor({ timeout: 15_000 });
+  await page.getByText('已按批准结果完成风控依赖安装与回归校验。').waitFor({ timeout: 15_000 });
 
-  // Jump back to Matter A and confirm approval prompt cleared & dispatch settled with result!
   await page.getByTestId('back-to-main-conversation').click();
   await page.waitForFunction((g) => document.querySelector('.main-dock')?.getAttribute('data-goal-id') === g, goalIdA);
   await page.waitForFunction(() => document.querySelectorAll('[data-testid="main-dock-approval-banner"]').length === 0, { timeout: 10_000 });
+
+  // Writable child task enters real 「待验收」(reviewing) under 「进行中」 rather than faking auto-accept!
   await page.getByTestId('main-dock-tab-dispatch').click();
-  await page.locator(`[data-child-thread-id="${childThreadIdA}"] .main-dock-task-summary`, { hasText: 'approved:allow' }).waitFor({ timeout: 10_000 });
+  const reviewRowA = page.locator(`[data-testid="main-dock-tray-dispatch"] [data-child-thread-id="${childThreadIdA}"]`);
+  await reviewRowA.locator('.main-dock-task-summary', { hasText: '已按批准结果完成风控依赖安装与回归校验。' }).waitFor({ timeout: 10_000 });
+  assert.equal(await reviewRowA.getAttribute('data-task-state'), 'reviewing');
 
-  // 10. Model-driven dispatch from Matter A via real LOOCHAT_MAIN_SOCKET + LOOCHAT_MAIN_TOKEN!
-  await page.locator('.composer textarea').fill('model-dispatch claude 模型自派指标巡检 | check latency metrics');
+  // Explicit owner acceptance via real POST /api/steward/tasks/:id/review moves it to 「已完成」.
+  await reviewRowA.getByTestId('main-dock-accept-review').click();
+  await page.getByTestId('main-dock-tab-done').click();
+  await page.locator(`[data-testid="main-dock-tray-done"] [data-child-thread-id="${childThreadIdA}"] .main-dock-task-summary`, { hasText: '已按批准结果完成风控依赖安装与回归校验。' }).waitFor({ timeout: 10_000 });
+  await page.locator('.main-dock-close').click();
+
+  // 10. Model-driven dispatch from Loop A via real LOOCHAT_MAIN_SOCKET + LOOCHAT_MAIN_TOKEN!
+  await page.locator('.composer textarea').fill('请帮我派一个子 Agent 做接口时延巡检');
   await page.locator('.composer textarea').press('Enter');
-  await page.getByText('dispatched:task_', { exact: false }).waitFor({ timeout: 15_000 });
-  const modelDispatchRow = page.getByTestId('main-dock-tray-dispatch').locator('.main-dock-task-row', { hasText: '模型自派指标巡检' });
-  await modelDispatchRow.waitFor({ timeout: 10_000 });
-  const childThreadIdModel = await modelDispatchRow.getAttribute('data-child-thread-id');
-  assert.ok(childThreadIdModel && childThreadIdModel !== childThreadIdA);
+  await page.getByText('已为你派出「接口时延巡检」子任务，结果与审批会直接回到当前 loop。').waitFor({ timeout: 15_000 });
+  const inlineModelCard = page.locator('[data-testid="loop-inline-task-card"]', { hasText: '接口时延巡检' });
+  await inlineModelCard.waitFor({ timeout: 10_000 });
+  const childThreadIdModel = await inlineModelCard.getAttribute('data-child-thread-id');
+  const taskIdModel = await inlineModelCard.getAttribute('data-task-id');
+  assert.ok(childThreadIdModel && taskIdModel && childThreadIdModel !== childThreadIdA);
 
-  // 11. Persistent Core Goal todos directly under Main Conversation + reload + two-matter isolation!
+  // If project memory carried the earlier approval title into the child prompt, approve inline cleanly.
+  await page.waitForTimeout(300);
+  const surfBeforeChatSup = await (await api(daemon, `/api/steward/surface?goalId=${encodeURIComponent(goalIdA)}&parentThreadId=${encodeURIComponent(threadIdA)}`)).json();
+  if ((surfBeforeChatSup.inlineCards ?? []).some((c) => c.kind === 'thread_approval')) {
+    if (await page.getByTestId('main-dock-tray-approvals').count() === 0) {
+      await page.getByTestId('main-dock-tab-approvals').click();
+    }
+    await page.getByTestId('main-dock-tray-approvals').getByRole('button', { name: 'Allow' }).first().click();
+    await page.waitForFunction(
+      async () => document.querySelectorAll('[data-testid="main-dock-tray-approvals"] [data-approval-id]').length === 0,
+      { timeout: 10_000 },
+    );
+    await page.locator('.main-dock-close').click();
+  }
+
+  // 11. Requirement #5 (chat input 「帮我督办」 + real global switch OFF -> General Settings -> global ON -> controlled scheduler tick verifies Loop A advances & Loop B untouched!):
+  const beforeChatSuperviseMessages = await page.locator('.msg.user').count();
+  await page.locator('.composer textarea').fill('帮我督办');
+  await page.locator('.composer textarea').press('Enter');
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="loop-supervise-receipt"]')?.getAttribute('data-source') === 'chat_input',
+    { timeout: 10_000 },
+  );
+  assert.equal(await page.locator('.msg.user').count(), beforeChatSuperviseMessages, 'chat 帮我督办 must NOT fake success with a plain chat turn');
+  assert.equal(uiTickRequests, 0, 'chat 帮我督办 must NEVER call global tick');
+  const chatReceiptText = await page.getByTestId('loop-supervise-receipt').innerText();
+  assert.ok(chatReceiptText.includes('全局自动督办未开启'), `unexpected chat receipt: ${chatReceiptText}`);
+  // Numerator and denominator must use the exact same eligible task set (1 / 1, NEVER 2 / 1)!
+  assert.ok((await page.getByTestId('loop-supervise-scope-summary').innerText()).includes('1 / 1'));
+
+  // Open real General Settings via panel link -> explicitly turn on 「管家自动督办」.
+  await page.getByTestId('loop-supervise-panel-settings').click();
+  await page.getByText('管家自动督办').waitFor({ timeout: 5_000 });
+  await page.getByRole('button', { name: '管家自动督办' }).click();
+  await page.getByRole('menuitemradio', { name: '开启' }).click();
+  await page.keyboard.press('Escape');
+  await page.locator('.settings-back, .close-settings, button[aria-label="返回"], button[aria-label="关闭"]').first().click().catch(() => {});
+  if (await page.getByTestId('loop-supervise-bar').count() === 0) {
+    await sidebar.locator(`[data-thread-id="${threadIdA}"] button.thread-item`).click();
+  }
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="loop-supervise-bar"]')?.getAttribute('data-global-supervision') === 'on',
+    { timeout: 10_000 },
+  );
+  // Once global ON + 1/1 eligible granted, top bar replaces generic 「帮我督办」 CTA with active 「督办已生效」 button!
+  await page.getByTestId('loop-supervise-active-btn').waitFor({ timeout: 5_000 });
+  assert.equal(await page.getByTestId('loop-supervise-btn').count(), 0, 'active loop should not keep generic 帮我督办 as primary CTA');
+
+  // Trigger chat 「帮我督办」 again (idempotent, still 0 UI global ticks!) -> confirms scoped active receipt.
+  await page.locator('.composer textarea').fill('帮我督办');
+  await page.locator('.composer textarea').press('Enter');
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="loop-supervise-receipt"]')?.textContent?.includes('1 / 1 项可督办子任务'),
+    { timeout: 10_000 },
+  );
+  assert.equal(uiTickRequests, 0, 'UI must STILL have 0 calls to global /api/steward/supervision/tick');
+
+  // Now simulate the native background scheduler via a test-controlled API tick:
+  // confirm ONLY Loop A's granted task (taskIdModel) is reviewed/tracked, while Loop B's ungranted task (taskIdB) has ZERO grants and ZERO forced supervision events!
+  const beforeTickStatus = await (await api(daemon, '/api/steward/supervision')).json();
+  assert.equal(beforeTickStatus.activeGrants.some((g) => g.taskId === taskIdB), false, 'Loop B must NEVER receive a grant from Loop A');
+  assert.equal(beforeTickStatus.activeGrants.some((g) => g.taskId === taskIdModel), true, 'Loop A task must hold active grant');
+
+  const controlledTick = await (await api(daemon, '/api/steward/supervision/tick', { method: 'POST', body: JSON.stringify({}) })).json();
+  assert.ok(controlledTick.reviewsRun >= 1, `expected controlled scheduler tick to review granted Loop A task, got ${JSON.stringify(controlledTick)}`);
+  const afterTickStatus = await (await api(daemon, '/api/steward/supervision')).json();
+  const loopAEvents = (afterTickStatus.recentEvents ?? []).filter((ev) => ev.taskId === taskIdModel);
+  const loopBEvents = (afterTickStatus.recentEvents ?? []).filter((ev) => ev.taskId === taskIdB);
+  assert.ok(loopAEvents.length > 0, 'expected per-task supervision events for Loop A granted task');
+  assert.equal(loopBEvents.length, 0, 'Loop B ungranted task must have ZERO supervision events after scheduler tick');
+
+  // Verify raw closeout template text NEVER leaks onto visible task cards!
+  await page.reload();
+  await sidebar.locator(`[data-thread-id="${threadIdA}"] button.thread-item`).click();
+  await page.waitForFunction((g) => document.querySelector('.main-dock')?.getAttribute('data-goal-id') === g, goalIdA);
+  await page.getByTestId('loop-supervise-active-btn').click();
+  await page.getByTestId('loop-supervise-panel').waitFor({ timeout: 5_000 });
+  const visibleCardsText = await page.getByTestId('loop-inline-tasks').innerText();
+  assert.ok(!visibleCardsText.includes('merged="yes|no|n/a"'), `closeout template leaked into inline cards: ${visibleCardsText}`);
+  assert.ok(!visibleCardsText.includes('dispatched:task_'), `raw dispatch UUID leaked into inline cards: ${visibleCardsText}`);
+  assert.ok((await page.getByTestId('loop-supervise-scope-summary').innerText()).includes('1 / 1'));
+  await snap('03-desktop-light-loop-a-supervision-active');
+
+  // Revoke Loop A grants via explicit 「撤销本 loop 授权」 and confirm Loop A grants clear while global switch stays unchanged.
+  await page.getByTestId('loop-supervise-revoke-btn').click();
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="loop-supervise-receipt"]')?.getAttribute('data-mode') === 'revoke',
+    { timeout: 10_000 },
+  );
+  const supStatusAfterRevoke = await (await api(daemon, '/api/steward/supervision')).json();
+  assert.equal(supStatusAfterRevoke.enabled, true, 'revoking loop grant must not alter global switch');
+  assert.equal(supStatusAfterRevoke.activeGrants.length, 0, 'Loop A grants must be revoked');
+
+  // 12. Persistent Core Goal todos directly under loop + reload + two-loop isolation!
   await page.getByTestId('main-dock-tab-todos').click();
   const todosTray = page.getByTestId('main-dock-tray-todos');
   await todosTray.waitFor({ timeout: 5_000 });
   await todosTray.getByRole('button', { name: '新建任务' }).click();
-  await todosTray.locator('textarea').fill('补齐 Matter A 支付风控单测');
+  await todosTray.locator('textarea').fill('补齐支付风控回归单测');
   await todosTray.getByRole('button', { name: '预览创建' }).click();
   await todosTray.getByRole('button', { name: '确认创建' }).click();
   await todosTray.getByRole('button', { name: '确认创建' }).waitFor({ state: 'detached', timeout: 10_000 });
-  await todosTray.getByText('补齐 Matter A 支付风控单测').first().waitFor({ timeout: 10_000 });
-  await snap('03-desktop-light-matter-a-todos');
+  await todosTray.getByText('补齐支付风控回归单测').first().waitFor({ timeout: 10_000 });
 
-  // Switch to Matter B, verify Matter A todo absent, add Matter B todo.
   await sidebar.locator(`[data-thread-id="${threadIdB}"] button.thread-item`).click();
   await page.waitForFunction((g) => document.querySelector('.main-dock')?.getAttribute('data-goal-id') === g, goalIdB);
   await todosTray.waitFor({ timeout: 5_000 });
   await page.waitForTimeout(300);
-  assert.equal(await todosTray.getByText('补齐 Matter A 支付风控单测').count(), 0);
+  assert.equal(await todosTray.getByText('补齐支付风控回归单测').count(), 0);
   await todosTray.getByRole('button', { name: '新建任务' }).click();
-  await todosTray.locator('textarea').fill('整理 Matter B 周报数据源');
+  await todosTray.locator('textarea').fill('核对周报指标数据源');
   await todosTray.getByRole('button', { name: '预览创建' }).click();
   await todosTray.getByRole('button', { name: '确认创建' }).click();
   await todosTray.getByRole('button', { name: '确认创建' }).waitFor({ state: 'detached', timeout: 10_000 });
-  await todosTray.getByText('整理 Matter B 周报数据源').first().waitFor({ timeout: 10_000 });
+  await todosTray.getByText('核对周报指标数据源').first().waitFor({ timeout: 10_000 });
 
-  // Reload browser and verify both Matter A & Matter B todos reopen with exact ownership!
   await page.reload();
   await sidebar.locator(`[data-thread-id="${threadIdA}"] button.thread-item`).click();
   await page.waitForFunction((g) => document.querySelector('.main-dock')?.getAttribute('data-goal-id') === g, goalIdA);
   await page.getByTestId('main-dock-tab-todos').click();
-  await page.getByTestId('main-dock-tray-todos').getByText('补齐 Matter A 支付风控单测').waitFor({ timeout: 10_000 });
-  assert.equal(await page.getByTestId('main-dock-tray-todos').getByText('整理 Matter B 周报数据源').count(), 0);
+  await page.getByTestId('main-dock-tray-todos').getByText('补齐支付风控回归单测').waitFor({ timeout: 10_000 });
+  assert.equal(await page.getByTestId('main-dock-tray-todos').getByText('核对周报指标数据源').count(), 0);
+
+  // Add a clean natural follow-up turn in Loop A so mobile screenshot shows natural synthetic chat + clean inline cards (zero raw dispatch UUIDs on screen!).
+  await page.locator('.main-dock-close').click();
+  await page.locator('.composer textarea').fill('汇总当前风控依赖与接口时延核查进展');
+  await page.locator('.composer textarea').press('Enter');
+  await page.getByText('风控依赖安装已验收完成；接口时延巡检已完成首轮核查，正等待最终确认。').waitFor({ timeout: 15_000 });
 
   // Mobile viewport (390x844) visual verification capture.
   if (shotDir) {
@@ -468,14 +706,21 @@ test('full Main Conversation journey: start Goal without toggle, Core failure gu
     await openUi(mobilePage, daemon);
     await mobilePage.locator('.menu-btn').click();
     await mobilePage.locator(`[data-thread-id="${threadIdA}"] button.thread-item`).waitFor({ timeout: 10_000 });
-    await mobilePage.waitForTimeout(400);
+    await mobilePage.waitForTimeout(350);
     await snap('04-mobile-light-sidebar', mobilePage);
     await mobilePage.locator(`[data-thread-id="${threadIdA}"] button.thread-item`).click();
     await mobilePage.locator('.main-dock').waitFor({ timeout: 10_000 });
-    await mobilePage.getByTestId('main-dock-tab-dispatch').click();
-    await mobilePage.getByTestId('main-dock-tray-dispatch').waitFor({ timeout: 5_000 });
+    await mobilePage.getByTestId('loop-supervise-bar').waitFor({ timeout: 5_000 });
+    await mobilePage.getByTestId('loop-inline-tasks').waitFor({ timeout: 5_000 });
+    await mobilePage.evaluate(() => {
+      const scroller = document.querySelector('.scroller');
+      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    });
     await mobilePage.waitForTimeout(250);
-    await snap('05-mobile-light-matter-a-dock', mobilePage);
+    // Assert <time> ("刚刚") sits on a single line (no vertical wrap) on 390px phone!
+    const timeLineHeight = await mobilePage.locator('.loop-inline-task-meta time').first().evaluate((el) => el.getBoundingClientRect().height);
+    assert.ok(timeLineHeight < 26, `expected single-line relative time on mobile, got height=${timeLineHeight}px`);
+    await snap('05-mobile-light-loop-a-cards', mobilePage);
     await mobileCtx.close();
   }
 
@@ -484,10 +729,16 @@ test('full Main Conversation journey: start Goal without toggle, Core failure gu
       e2eEvidence: {
         goalIdA,
         threadIdA,
+        taskIdA1,
         childThreadIdA,
+        taskIdModel,
         childThreadIdModel,
         goalIdB,
         threadIdB,
+        taskIdB,
+        uiTickRequests,
+        loopAEventsCount: loopAEvents.length,
+        loopBEventsCount: loopBEvents.length,
       },
     }),
   );

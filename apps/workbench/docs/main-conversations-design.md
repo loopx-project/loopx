@@ -7,14 +7,14 @@
 
 ### 1.1 主对话即真实 LoopX Goal 会话
 - **归属实体**：主对话不新建平行的 `conversation_kind` 线程表，而是直接绑定真实 LoopX Goal（`LoopxBindings` 的 `<dataDir>/loopx-threads.json` 与线程 `loopx` / `loopxInfo` 投影，携带稳定 `goalId`、`workspace` 与 `permission`）。
-- **免手选 LoopX**：
-  - 侧栏一级入口新增 **「开始一件事」**（`Sidebar.tsx`、`⌘K` 命令面板及折叠侧栏顶栏按钮同步提供），同时移除旧输入框上的手选 `<LoopxToggle>` 按钮。
-  - 点击「开始一件事」即进入 `draftMain` 状态：自动清理 `draftTeam` 与无项目 `scratch`、优先选中支持 Goal 的 Agent、在输入栏保留必要的 `<GoalPermissionPicker>`（`read_only` / `workspace_auto`）与 `<ProjectPicker>`（支持当前项目及既有「新建项目」流程）。
-  - 发送首条消息时，自动走既有 `POST /api/loopx/launch/preview` → `<GoalConfirm>` → `POST /api/loopx/launch/apply` 创建真实 LoopX Goal 并绑定主对话线程。
+- **免手选 LoopX（定名小写 `loop`）**：
+  - 侧栏一级入口提供 **「新 loop」**（`Sidebar.tsx`、`⌘K` 命令面板及折叠侧栏顶栏按钮同步提供），同时移除旧输入框上的手选 `<LoopxToggle>` 按钮；侧栏仅柔化左上角 LoopX 品牌图标，不改动其他图标。
+  - 点击「新 loop」即进入 `draftMain` 状态：自动清理 `draftTeam` 与无项目 `scratch`、优先选中支持 Goal 的 Agent、在输入栏保留必要的 `<GoalPermissionPicker>`（`read_only` / `workspace_auto`）与 `<ProjectPicker>`（支持当前项目及既有「新建项目」流程）。
+  - 发送首条消息时，自动走既有 `POST /api/loopx/launch/preview` → `<GoalConfirm>` → `POST /api/loopx/launch/apply` 创建真实 LoopX Goal 并绑定 `loop` 线程。
   - **失败显式呈现、绝不静默降级**：当 Core 不可达（`loopx_core_unavailable`）、项目未授权（`workspace_not_granted`）或当前 Agent 不支持 Goal 时，复用 `<GoalConfirm>` 原有错误态与引导，绝不静默降级为普通会话。
 - **既有入口与历史数据兼容**：
   - 保留「新对话」（普通会话）与「LoopX 管家」（全局 Steward 收件箱）入口，不破坏既有操作路径。
-  - 历史普通会话、历史 Goal 会话与扫描到的本机 Goal 会话直接通过 `isLoopxRow(thread)` 归类，侧栏支持 **全部 / 主对话 / 普通** 三态筛选（持久化在 `localStorage`），刷新、重开后归属稳定。
+  - 历史普通会话、历史 Goal 会话与扫描到的本机 Goal 会话直接通过 `isLoopxRow(thread)` 归类，侧栏支持 **全部 / loop / 普通** 三态筛选（持久化在 `localStorage`），刷新、重开后归属稳定。
 
 ## 2. 复用的既有服务与最小扩展边界
 
@@ -26,12 +26,24 @@
 | 权限审核汇聚与跳转 | `StewardInboxService.surface()`（`/api/steward/surface`）、`ThreadManager.listPendingApprovals()`、`POST /api/approvals/:id`、`<ActionSheet>`、`<CoreActionProposalCard>` | `surface({ goalId, parentThreadId })` 严格按所属 Goal、受管子任务与子线程集合过滤 `thread_approval`、`thread_input`、`plan_approval`、`core_action_proposal`；主对话横幅与审核抽屉支持一键 **「前往审核」** 抵达子线程既有 `<ActionSheet>`，并在子线程顶栏提供 **「← 主对话」** 返回入口；也支持内联裁决 |
 | 持久待办 | Core Goal Todos（`<GoalTasks>`、`/api/loopx/status.json?goal_id=`、`/api/loopx/api/chat/todo/{dry-run,apply}`、`/api/loopx/api/actions/*`） | 在主对话下方 Dock 的 **「待办」** 抽屉直接嵌入 `<GoalTasks key={goalId} />`，变更回调刷新主对话计数，不建第二套待办存储 |
 
-## 3. 交互结构（参考 Persona Dock）
+## 3. 交互结构（`loop` 顶部督办、内联任务卡与底部状态栏）
 
-主对话线程在输入框上方挂载 `<MainConversationDock>`（仅对真实 Goal 会话渲染）：
-1. **待审核提醒条**：当本事项存在子 Agent 权限请求、等待输入或 Core Action 提案时，以克制的琥珀态单行提示浮现，提供「前往审核」直达子线程 `<ActionSheet>` 或「查看审核」展开抽屉。
-2. **单行胶囊条**：`待审核 N`、`派工 N`、`待办 N` 三个 30px 单色胶囊 + 右侧当前 Goal 标识；同一时间仅展开一个可滚动抽屉，`Esc` 关闭抽屉且不中断正在进行的对话轮次。
-3. **侧栏折叠与返回**：由主对话派出的活跃子线程自动折叠在该主对话行下方（复用意图一致的并行子行抽屉）；子线程等待审核时父行同步亮起等待圆点；打开子线程后顶栏显示「← 主对话 · 标题」。
+`loop` 会话共用单一作用域状态（`useLoopMatterState`，按 `thread.id:goalId` 隔离），不重复请求、不串事项：
+1. **顶部「帮我督办」入口与聊天入口共享同一条原生督办路径**（`<LoopSupervisionBar>` + `loopx/supervision.ts`）：
+   - 点击当前 `loop` 顶部「帮我督办」或在输入框直接发送显式指令（如「帮我督办」/「停止督办」/ `/supervise` / `/unsupervise`）均执行同一个 `executeLoopSupervision()`，不以普通模型同意回复充当启用成功，也不做虚假语义猜测（带附加说明的多句对话按正常聊天发送）。
+   - 仅复用既有公开接口：`GET /api/steward/supervision`、`GET /api/steward/supervision/grants`、`POST /api/steward/tasks/:id/supervision/{grant,revoke}`；**绝不**从局部点击或输入触发作用于全实例的 `POST /api/steward/supervision/tick`，也不把全局巡检数字归因到单个 `loop`，而是仅登记本 `loop` 任务授权并由既有后台调度器自然推进、按本 `loop` 任务事件与实际状态验收。
+   - **真实状态与权限边界**：分子与分母严格同源（仅统计当前可督办子任务集合中的已授权数，`active <= eligible`）；全量授权且全局已开启时顶栏切为「督办已生效」状态按钮而不再重复突出「帮我督办」主按钮；明确区分全局「管家自动督办」开关（未开启时仅记录本 `loop` 子任务授权、不虚报自动巡检已运行，并提供「前往通用设置」引导，绝不静默改动全局开关影响其他项目）；只读子任务仅授予 `['retry', 'continue']` 不扩写权限；存在待审批/待确认项时停在审批前，绝不自动放行审批；连点去重、同授权幂等、切 `loop` 互不阻塞/不串回执；撤销仅撤销本 `loop` 任务授权。
+2. **对话流内联子任务卡**（`<LoopInlineTaskCards>`）：
+   - 直接在 `loop` 对话流中呈现真实 `StewardTaskRecord` 卡片（相对时间不折行、Agent 芯片、只读/已授权督办真实芯片、状态点与点击直达子会话 `↗`），通过 `cleanReadableSummary()` 过滤原始 closeout 模板与内部派工 UUID（无可读摘要时隐藏摘要片段），不伪造未知字段（后端未持久化新建/续接唤醒模式故不虚构该角标）：
+     - `waiting` / `awaiting_approval` → `需要你`（蓝点）
+     - `running` → `工作中`（琥珀点）；`queued_workspace` → `排队中`
+     - `idle` 且位于 `stewardReviewing` → `待验收`
+     - `failed` / `cancelled` → `已中断`（红 `!` + 真实错误信息）
+     - `user_intervened` → `已接管`；其余 `idle` / `completed` → `已完成`
+3. **底部精简状态筛选栏**（`<MainConversationDock>`）：
+   - 合并重复审批入口：提醒条仅保留单个「去处理」按钮打开「要你处理」抽屉，抽屉内每条审批提供真实裁决按钮 + 单个子会话跳转链接。
+   - 胶囊条改为手机友好的 **要你处理 N / 进行中 N / 已完成 N / 待办 N**，移除输入框旁重复的 Goal 标题芯片；手动派工表单默认收起在「进行中」抽屉右上角「手动派工」按钮后；派工在途状态、输入与错误按 `(thread.id, goalId)` 隔离（修复 PR #10072 评审意见 #1）；`Esc` 关闭抽屉且不中断正在进行的对话轮次。
+4. **侧栏折叠与返回**：由 `loop` 派出的活跃子线程自动折叠在该 `loop` 行下方；子线程等待审核时父行同步亮起等待圆点；打开子线程后顶栏显示「← loop · 标题」。
 
 ## 4. 归属、权限与并发边界
 
