@@ -3046,3 +3046,185 @@ def test_verifier_gate_same_ref_r1_to_r2_replay_and_projection_fail_closed(
         )
         assert res_neg["operator"] == "KeepRaw", label
         assert res_neg["fallback_reason"] == expected_reason, label
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verifier_gate_keeps_raw_when_summary_disappears_before_turn2_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Paired File & SQLite test: Turn 1 FoldToReceipt must fall back to KeepRaw in Turn 2 if summary file vanishes before delivery."""
+    from loopx.control_plane.turn_driver.todo_unit_settlement import (
+        commit_turn_semantic_unit_fold_after_settlement,
+        prepare_turn_semantic_unit_context,
+    )
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+
+    goal_id = "loopx-turn-fixture"
+    agent_id = "codex-fixture"
+    todo1 = "todo_fixture0001"
+    todo2 = "todo_fixture0002"
+    epoch_val = f"epoch-summary-readback-{provider}"
+    goal_state_root = tmp_path / f"summary-readback-{provider}"
+    journal_path = goal_state_root / "turns" / "turn-sr-1.json"
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    shared_prefix = {"goal_policy": "preserve Q while validating summary readability"}
+    bloat_suffix = " ".join(
+        f"verified-trace-{idx}-module-boundary-diagnostic-check" for idx in range(260)
+    )
+
+    ev_dir = tmp_path / f"ev-{provider}"
+    ev_dir.mkdir(parents=True)
+    receipt_file = ev_dir / "verifier-receipt.json"
+    oracle_file = ev_dir / "oracle-evidence.json"
+    summary_file = ev_dir / "summary.md"
+    for target, text in (
+        (receipt_file, '{"verdict":"passed"}\n'),
+        (oracle_file, '{"oracle":"passed"}\n'),
+        (summary_file, '# Compact Verified Summary\n- status: passed\n'),
+    ):
+        target.write_text(text, encoding="utf-8")
+    raw_source_file = ev_dir / "raw-exploration.json"
+    source_ref = _write_source_file(raw_source_file, '{"raw":"exploration"}\n')
+
+    identity = {
+        "goal_id": goal_id,
+        "todo_id": todo1,
+        "parent_epoch_ref": epoch_val,
+        "child_scope_ref": f"scope:sr:{provider}",
+        "candidate_sha": "sha256:" + "d" * 64,
+        "acceptance_digest": "a" * 64,
+        "verifier_version": "loopx-byoc-operator:0.1.0",
+    }
+    verifier_gate = {
+        "enabled": True,
+        "identity": identity,
+        "receipt_ref": receipt_file.as_uri(),
+        "overlap": "low",
+        "open_obligations": False,
+        "receipt": {
+            "identity": identity,
+            "oracle_evidence_ref": str(oracle_file),
+            "source_ref": str(raw_source_file),
+            "falsification_refs": [],
+            "verdict": "passed",
+            "summary_ref": str(summary_file),
+        },
+        "evidence_records": [
+            {"ref": str(oracle_file), "role": "oracle_evidence", "identity": identity},
+            {"ref": str(raw_source_file), "role": "source", "identity": identity},
+            {"ref": str(summary_file), "role": "summary", "identity": identity},
+        ],
+    }
+
+    plan_t1: dict[str, object] = {
+        "host": {"kind": "dsh", "supported_capabilities": ["in_tree_span_fold"]},
+        "session": {"action": "start_new", "context_epoch": epoch_val, "cwd": str(tmp_path)},
+    }
+    req_t1: dict[str, object] = {
+        "parent_prefix": shared_prefix,
+        "exploratory_context": [{"todo_id": todo1, "step": 1, "output": bloat_suffix}],
+    }
+    opts_t1: dict[str, object] = {
+        "host": "dsh",
+        "semantic_unit_fold": {
+            "enabled": True,
+            "todo_id": todo1,
+            "turn_instance_id": "turn-sr-1",
+            "context_epoch": epoch_val,
+            "parent_prefix": shared_prefix,
+            "baseline_text": bloat_suffix,
+            "surface_op": "replace",
+            "verifier_gate": verifier_gate,
+        },
+    }
+    prep1_meta, prep1_req = prepare_turn_semantic_unit_context(
+        request=req_t1,
+        plan=plan_t1,
+        journal_path=journal_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key="tk-sr-1",
+        settlement_lineage={"todo_id": todo1, "turn_instance_id": "turn-sr-1"},
+        options=opts_t1,
+        existing_journal=None,
+        needs_host=True,
+    )
+    assert prep1_meta is not None
+
+    settled = commit_turn_semantic_unit_fold_after_settlement(
+        settled={"ok": True, "status": "committed", "effects": {"quota_spent": True}},
+        result={"result_kind": "validated_completion", "summary": "done", "work_evidence": [], "validation_evidence": []},
+        journal={"request": prep1_req, "writeback": {"ok": True, "completion": {"event_id": "evt_sr_1"}}},
+        plan=plan_t1,
+        journal_path=journal_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key="tk-sr-1",
+        settlement_lineage={"todo_id": todo1, "turn_instance_id": "turn-sr-1"},
+        options=opts_t1,
+    )
+    assert settled is not None
+    assert settled["operator"] == "FoldToReceipt"
+    assert settled["verifier_gate"]["summary_ref"] == str(summary_file)
+    assert settled["receipt_mu"]["source_ref"] == source_ref or settled["verifier_gate"]["source_ref"] == str(raw_source_file)
+
+    raw_todo1_item = {"todo_id": todo1, "step": 1, "output": bloat_suffix}
+    req_t2_raw: dict[str, object] = {
+        "parent_prefix": shared_prefix,
+        "exploratory_context": [
+            raw_todo1_item,
+            {"todo_id": todo2, "step": 0, "output": "fresh todo2 note"},
+        ],
+    }
+    t2_options: dict[str, object] = {
+        "host": "dsh",
+        "host_input_renderer": lambda payload: json.dumps(payload, sort_keys=True),
+        "semantic_unit_fold": {
+            "enabled": True,
+            "todo_id": todo2,
+            "context_epoch": epoch_val,
+            "parent_prefix": shared_prefix,
+            "surface_op": "replace",
+            "verifier_gate": {"enabled": True},
+        },
+    }
+
+    # Control: when summary file is readable, Turn 2 projects FoldToReceipt and folds todo1 raw context.
+    meta_ok, req_ok = prepare_turn_semantic_unit_context(
+        request=req_t2_raw,
+        plan=plan_t1,
+        journal_path=journal_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key="tk-sr-2a",
+        settlement_lineage={"todo_id": todo2, "turn_instance_id": "turn-sr-2a"},
+        options=t2_options,
+        existing_journal=None,
+        needs_host=True,
+    )
+    assert meta_ok is not None
+    assert meta_ok["semantic_unit_fold"]["operator"] == "FoldToReceipt"
+    assert meta_ok["semantic_unit_fold"]["verifier_gate"]["summary_ref"] == str(summary_file)
+    assert raw_todo1_item not in req_ok["exploratory_context"]  # type: ignore[operator]
+
+    # Paired regression: remove ONLY summary_file while receipt, oracle, and raw exploration remain valid.
+    summary_file.unlink()
+    meta_missing, req_missing = prepare_turn_semantic_unit_context(
+        request=req_t2_raw,
+        plan=plan_t1,
+        journal_path=journal_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key="tk-sr-2b",
+        settlement_lineage={"todo_id": todo2, "turn_instance_id": "turn-sr-2b"},
+        options=t2_options,
+        existing_journal=None,
+        needs_host=True,
+    )
+    assert meta_missing is not None
+    assert meta_missing["semantic_unit_fold"]["operator"] == "KeepRaw"
+    assert meta_missing["semantic_unit_fold"]["fallback_reason"] == "missing_verifier_evidence"
+    assert meta_missing["semantic_unit_fold"]["verifier_gate"]["summary_ref"] is None
+    assert req_missing["exploratory_context"] == req_t2_raw["exploratory_context"]

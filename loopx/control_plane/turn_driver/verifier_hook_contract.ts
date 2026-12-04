@@ -1,5 +1,8 @@
 // Host-neutral contract and production close-gate owner for verifier Hooks.
 // The C1, working-set and capability-portfolio owners still admit every effect.
+import { closeSync, constants, fstatSync, openSync } from "node:fs";
+import { isAbsolute, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import type { JsonObject } from "../effect_program.ts";
 import type { QuotaGoalBoundaryReference } from "../quota/turn_envelope.ts";
@@ -472,15 +475,118 @@ function parseEvidenceMap(raw: unknown): Map<string, VerifiedScopeEvidence> {
   return map;
 }
 
+function resolveEvidenceFilePath(ref: string, baseDir?: string | null): string | null {
+  const trimmed = ref.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("file://")) {
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (isAbsolute(trimmed) || /^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith("\\\\")) {
+    return trimmed;
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]{1,}:/.test(trimmed)) {
+    return null;
+  }
+  if (
+    trimmed.startsWith("./")
+    || trimmed.startsWith("../")
+    || trimmed.startsWith(".\\")
+    || trimmed.startsWith("..\\")
+    || trimmed.includes("/")
+    || trimmed.includes("\\")
+  ) {
+    return hasReference(baseDir) ? resolve(baseDir.trim(), trimmed) : resolve(trimmed);
+  }
+  return null;
+}
+
+function isReadableEvidenceFile(filePath: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, constants.O_RDONLY);
+    return fstatSync(fd).isFile();
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Best-effort descriptor close.
+      }
+    }
+  }
+}
+
+function parseEvidencePaths(
+  rawGate: JsonObject | null,
+  rawEvidence: unknown,
+  baseDir?: string | null,
+): Map<string, string> {
+  const paths = new Map<string, string>();
+  const registerPath = (ref: unknown, rawPath: unknown): void => {
+    if (!hasReference(ref) || !hasReference(rawPath)) return;
+    const resolved = resolveEvidenceFilePath(rawPath, baseDir);
+    if (resolved !== null) paths.set(ref.trim(), resolved);
+  };
+  const explicitPaths = jsonObject(rawGate?.evidence_paths);
+  if (explicitPaths !== null) {
+    for (const [ref, rawPath] of Object.entries(explicitPaths)) {
+      registerPath(ref, rawPath);
+    }
+  }
+  const inspectRecord = (item: unknown): void => {
+    const obj = jsonObject(item);
+    if (obj === null || !hasReference(obj.ref)) return;
+    registerPath(obj.ref, obj.path ?? obj.file_path);
+  };
+  if (Array.isArray(rawEvidence)) {
+    for (const item of rawEvidence) inspectRecord(item);
+  } else {
+    const obj = jsonObject(rawEvidence);
+    if (obj !== null) {
+      for (const value of Object.values(obj)) inspectRecord(value);
+    }
+  }
+  return paths;
+}
+
+function isRefFileReadable(
+  ref: string | null | undefined,
+  pathMap: ReadonlyMap<string, string>,
+  baseDir?: string | null,
+): boolean {
+  if (!hasReference(ref)) return false;
+  const trimmed = ref.trim();
+  const resolvedPath = pathMap.get(trimmed) ?? resolveEvidenceFilePath(trimmed, baseDir);
+  if (resolvedPath === null) return true;
+  return isReadableEvidenceFile(resolvedPath);
+}
+
 function buildVerifierGateOutcome(params: {
   recommendation: VerifiedCloseRecommendation;
   verdict: "passed" | "failed" | "unknown" | null;
   fallbackReason: string | null;
   identity: VerifiedScopeIdentity | null;
   receiptRef: string | null;
+  oracleEvidenceRef?: string | null;
   falsificationRefs?: readonly string[];
+  evidencePaths?: ReadonlyMap<string, string>;
 }): JsonObject {
   const rec = params.recommendation;
+  const preservedPaths: Record<string, string> = {};
+  if (rec.action === "FoldToReceipt" && params.evidencePaths) {
+    for (const ref of [rec.receipt_ref, params.oracleEvidenceRef, rec.source_ref, rec.summary_ref]) {
+      if (hasReference(ref)) {
+        const mapped = params.evidencePaths.get(ref.trim());
+        if (mapped) preservedPaths[ref.trim()] = mapped;
+      }
+    }
+  }
   return {
     schema_version: VERIFIER_GATE_OUTCOME_SCHEMA_VERSION,
     enabled: true,
@@ -488,8 +594,12 @@ function buildVerifierGateOutcome(params: {
     verdict: params.verdict,
     fallback_reason: params.fallbackReason,
     receipt_ref: rec.action === "FoldToReceipt" ? rec.receipt_ref : params.receiptRef,
+    ...(rec.action === "FoldToReceipt" && hasReference(params.oracleEvidenceRef)
+      ? { oracle_evidence_ref: params.oracleEvidenceRef.trim() }
+      : {}),
     source_ref: rec.action === "FoldToReceipt" ? rec.source_ref : null,
     summary_ref: rec.action === "FoldToReceipt" ? rec.summary_ref : null,
+    ...(Object.keys(preservedPaths).length > 0 ? { evidence_paths: preservedPaths } : {}),
     counterexample_ref: rec.action === "KeepRaw" && rec.counterexample_ref ? rec.counterexample_ref : null,
     falsification_refs: params.falsificationRefs ? [...params.falsificationRefs] : [],
     identity: params.identity ? ({ ...params.identity } as unknown as JsonObject) : null,
@@ -530,9 +640,13 @@ export function evaluateSemanticUnitVerifierGate(
       : "unknown";
   const effectiveOpenObligations = rawReq.open_obligations !== false || context.has_open_obligations;
 
+  const baseDir = hasReference(gate.evidence_base_dir)
+    ? gate.evidence_base_dir.trim()
+    : (hasReference(rawReq.evidence_base_dir) ? rawReq.evidence_base_dir.trim() : null);
   let receiptRef: string | null = hasReference(rawReq.receipt_ref) ? rawReq.receipt_ref.trim() : null;
   let receipt: VerifierScopeReceipt | undefined;
   let evidenceMap = parseEvidenceMap(gate.evidence_records ?? gate.evidence);
+  const evidencePathMap = parseEvidencePaths(gate, gate.evidence_records ?? gate.evidence, baseDir);
   let normalizationReason: string | null = null;
 
   if (
@@ -617,8 +731,15 @@ export function evaluateSemanticUnitVerifierGate(
   }
 
   const reader: VerifiedCloseReader = {
-    readReceipt: (ref: string) => (receiptRef !== null && ref === receiptRef ? receipt : undefined),
-    readEvidence: (ref: string) => evidenceMap.get(ref),
+    readReceipt: (ref: string) => {
+      if (receiptRef === null || ref !== receiptRef || receipt === undefined) return undefined;
+      return isRefFileReadable(ref, evidencePathMap, baseDir) ? receipt : undefined;
+    },
+    readEvidence: (ref: string) => {
+      const record = evidenceMap.get(ref);
+      if (record === undefined) return undefined;
+      return isRefFileReadable(ref, evidencePathMap, baseDir) ? record : undefined;
+    },
   };
   const closeRequest: VerifiedCloseRequest = {
     identity,
@@ -640,13 +761,15 @@ export function evaluateSemanticUnitVerifierGate(
         fallbackReason: null,
         identity,
         receiptRef: recommendation.receipt_ref,
+        oracleEvidenceRef: receipt?.oracle_evidence_ref,
         falsificationRefs: receipt?.falsification_refs,
+        evidencePaths: evidencePathMap,
       }),
     };
   }
 
   let fallbackReason = "verifier_gate_keep_raw";
-  if (receiptRef === null || receipt === undefined) {
+  if (receiptRef === null || receipt === undefined || !isRefFileReadable(receiptRef, evidencePathMap, baseDir)) {
     fallbackReason = normalizationReason ?? "missing_verifier_receipt";
   } else if (!matchesScope(identity, receipt.identity)) {
     fallbackReason = "verifier_scope_mismatch";
@@ -682,7 +805,9 @@ export function evaluateSemanticUnitVerifierGate(
       fallbackReason,
       identity,
       receiptRef,
+      oracleEvidenceRef: receipt?.oracle_evidence_ref,
       falsificationRefs: receipt?.falsification_refs,
+      evidencePaths: evidencePathMap,
     }),
   };
 }
@@ -873,6 +998,77 @@ export function validateReplayedSemanticUnitVerifierGate(params: {
       valid: false,
       fallback_reason: "verifier_open_obligations",
       outcome: cachedVg,
+    };
+  }
+  const baseDir = hasReference(rawGateObj.evidence_base_dir)
+    ? rawGateObj.evidence_base_dir.trim()
+    : (hasReference(rawReq.evidence_base_dir) ? rawReq.evidence_base_dir.trim() : null);
+  const pathMap = new Map<string, string>();
+  for (const [ref, filePath] of parseEvidencePaths(cachedVg, undefined, baseDir).entries()) {
+    pathMap.set(ref, filePath);
+  }
+  for (const [ref, filePath] of parseEvidencePaths(
+    rawGateObj,
+    rawGateObj.evidence_records ?? rawGateObj.evidence,
+    baseDir,
+  ).entries()) {
+    pathMap.set(ref, filePath);
+  }
+  const receiptRef = (cachedVg.receipt_ref as string).trim();
+  const sourceRef = (cachedVg.source_ref as string).trim();
+  const summaryRef = (cachedVg.summary_ref as string).trim();
+  const oracleRef = hasReference(cachedVg.oracle_evidence_ref)
+    ? cachedVg.oracle_evidence_ref.trim()
+    : "__legacy_oracle__";
+  const liveReceipt: VerifierScopeReceipt = {
+    identity: cachedIdentity,
+    oracle_evidence_ref: oracleRef,
+    source_ref: sourceRef,
+    falsification_refs: cleanPublicRefs(cachedVg.falsification_refs),
+    verdict: "passed",
+    summary_ref: summaryRef,
+  };
+  const liveRoles = new Map<string, VerifiedScopeEvidence["role"]>([
+    [oracleRef, "oracle_evidence"],
+    [sourceRef, "source"],
+    [summaryRef, "summary"],
+  ]);
+  const liveReader: VerifiedCloseReader = {
+    readReceipt: (ref: string) => {
+      if (ref !== receiptRef) return undefined;
+      return isRefFileReadable(ref, pathMap, baseDir) ? liveReceipt : undefined;
+    },
+    readEvidence: (ref: string) => {
+      const role = liveRoles.get(ref);
+      if (role === undefined) return undefined;
+      if (ref !== "__legacy_oracle__" && !isRefFileReadable(ref, pathMap, baseDir)) return undefined;
+      return { ref, role, identity: cachedIdentity };
+    },
+  };
+  const liveDecision = recommendVerifiedClose(
+    {
+      identity: cachedIdentity,
+      receipt_ref: receiptRef,
+      overlap: "low",
+      open_obligations: false,
+    },
+    liveReader,
+  );
+  if (liveDecision.action !== "FoldToReceipt") {
+    const receiptReadable = isRefFileReadable(receiptRef, pathMap, baseDir);
+    const fallbackReason = receiptReadable ? "missing_verifier_evidence" : "missing_verifier_receipt";
+    return {
+      enabled: true,
+      valid: false,
+      fallback_reason: fallbackReason,
+      outcome: buildVerifierGateOutcome({
+        recommendation: liveDecision,
+        verdict: "passed",
+        fallbackReason,
+        identity: cachedIdentity,
+        receiptRef,
+        falsificationRefs: cleanPublicRefs(cachedVg.falsification_refs),
+      }),
     };
   }
   return {

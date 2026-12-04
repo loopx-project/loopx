@@ -6,9 +6,11 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 
 import {
+  evaluateSemanticUnitVerifierGate,
   negotiateVerifierHooks,
   normalizeExternalVerifierScopeReceipt,
   recommendVerifiedClose,
+  validateReplayedSemanticUnitVerifierGate,
   type VerifiedCloseReader,
   type VerifiedCloseRequest,
   type VerifiedScopeEvidence,
@@ -533,4 +535,93 @@ test("external domain operator verdict normalizes by VerifiedScopeIdentity with 
   });
   assert.equal(providerErr.verdict, "unknown");
   assert.equal(providerErr.reason, "provider_unavailable");
+});
+
+test("evaluate and validateReplayed enforce live file readability when summary disappears before delivery", () => {
+  const dir = mkdtempSync(join(tmpdir(), "loopx-vg-live-readback-"));
+  try {
+    const receiptPath = join(dir, "receipt.json");
+    const oraclePath = join(dir, "oracle.json");
+    const sourcePath = join(dir, "raw-source.json");
+    const summaryPath = join(dir, "summary.md");
+    for (const p of [receiptPath, oraclePath, sourcePath, summaryPath]) {
+      writeFileSync(p, "{\"ok\":true}\n", "utf8");
+    }
+    const id = {
+      goal_id: "goal_live_1",
+      todo_id: "todo_live_1",
+      parent_epoch_ref: "epoch-live-1",
+      child_scope_ref: "scope:live:1",
+      candidate_sha: "sha256:" + "d".repeat(64),
+      acceptance_digest: "a".repeat(64),
+      verifier_version: "verifier:live:v1",
+    };
+    const gate = {
+      enabled: true,
+      identity: id,
+      receipt_ref: receiptPath,
+      overlap: "low",
+      open_obligations: false,
+      receipt: {
+        identity: id,
+        oracle_evidence_ref: oraclePath,
+        source_ref: sourcePath,
+        falsification_refs: [],
+        verdict: "passed",
+        summary_ref: summaryPath,
+      },
+      evidence_records: [
+        { ref: oraclePath, role: "oracle_evidence", identity: id },
+        { ref: sourcePath, role: "source", identity: id },
+        { ref: summaryPath, role: "summary", identity: id },
+      ],
+    };
+
+    const evalOk = evaluateSemanticUnitVerifierGate(gate, {
+      todo_id: "todo_live_1",
+      context_epoch: "epoch-live-1",
+      goal_id: "goal_live_1",
+      has_open_obligations: false,
+    });
+    assert.equal(evalOk.passed, true);
+    assert.equal(evalOk.outcome?.action, "FoldToReceipt");
+
+    const cachedFold = {
+      operator: "FoldToReceipt",
+      todo_id: "todo_live_1",
+      context_epoch: "epoch-live-1",
+      verifier_gate: evalOk.outcome,
+    };
+    const beforeDelete = validateReplayedSemanticUnitVerifierGate({
+      cached_fold: cachedFold,
+      verifier_gate: { enabled: true },
+      context: {
+        todo_id: "todo_live_1",
+        context_epoch: "epoch-live-1",
+        goal_id: "goal_live_1",
+        has_open_obligations: false,
+      },
+      mode: "next_turn_projection",
+    });
+    assert.equal(beforeDelete.valid, true);
+
+    rmSync(summaryPath);
+    const afterDelete = validateReplayedSemanticUnitVerifierGate({
+      cached_fold: cachedFold,
+      verifier_gate: { enabled: true },
+      context: {
+        todo_id: "todo_live_1",
+        context_epoch: "epoch-live-1",
+        goal_id: "goal_live_1",
+        has_open_obligations: false,
+      },
+      mode: "next_turn_projection",
+    });
+    assert.equal(afterDelete.valid, false);
+    assert.equal(afterDelete.fallback_reason, "missing_verifier_evidence");
+    assert.equal(afterDelete.outcome?.action, "KeepRaw");
+    assert.equal(afterDelete.outcome?.summary_ref, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

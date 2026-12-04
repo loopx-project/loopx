@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import test from 'node:test';
 
 import {
@@ -1363,4 +1366,122 @@ test('buildSemanticUnitFoldSwap rejects missing, unreadable, and mismatched-scop
   });
   assert.equal(projDownstreamR2.decision, 'keep_raw');
   assert.equal((projDownstreamR2.fold_payload as Record<string, unknown>).fallback_reason, 'verifier_scope_mismatch');
+});
+
+test('planNextTurnSemanticUnitFoldProjection keeps raw exploration when logical summary file disappears before Turn 2 delivery', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-turn2-summary-missing-'));
+  try {
+    const receiptFile = join(dir, 'receipt.json');
+    const oracleFile = join(dir, 'oracle.json');
+    const sourceFile = join(dir, 'raw.json');
+    const summaryFile = join(dir, 'summary.md');
+    for (const filePath of [receiptFile, oracleFile, sourceFile, summaryFile]) {
+      writeFileSync(filePath, '{"ok":true}\n', 'utf8');
+    }
+    const prefixDigest = 'a'.repeat(64);
+    const id = {
+      goal_id: 'goal_file_1',
+      todo_id: 'todo_file_1',
+      parent_epoch_ref: 'epoch-file-1',
+      child_scope_ref: 'scope:file:1',
+      candidate_sha: 'sha256:' + 'c'.repeat(64),
+      acceptance_digest: '1'.repeat(64),
+      verifier_version: 'verifier:v1',
+    };
+    const anchor = recordSemanticUnitAnchor({
+      goal_id: 'goal_file_1',
+      todo_id: 'todo_file_1',
+      turn_instance_id: 'turn_file_1',
+      anchor_step_index: 1,
+      anchor_surface_seq: 2,
+      prefix_digest: prefixDigest,
+      context_epoch: 'epoch-file-1',
+    });
+    const committed = buildSemanticUnitFoldSwap({
+      enabled: true,
+      goal_id: 'goal_file_1',
+      anchor,
+      todo_id: 'todo_file_1',
+      turn_instance_id: 'turn_file_1',
+      context_epoch: 'epoch-file-1',
+      prefix_digest: prefixDigest,
+      now_step_index: 8,
+      now_surface_seq: 16,
+      completion_receipt: {
+        todo_id: 'todo_file_1',
+        completion_receipt_id: 'cqr_file_1',
+        exit_code: 0,
+        sha256: 'b'.repeat(64),
+        failure_facts: [],
+        open_obligations: [],
+        source_ref: {path: sourceFile, sha256: 'e'.repeat(64)},
+      },
+      baseline_tokens: 2000,
+      replacement_tokens: 220,
+      baseline_bytes: 8000,
+      min_net_savings_tokens: 64,
+      tokenizer_encoding: 'o200k_base',
+      tokenizer: {name: 'tiktoken', encoding: 'o200k_base'},
+      verifier_gate: {
+        enabled: true,
+        identity: id,
+        receipt_ref: 'verifier:logical:receipt:1',
+        evidence_paths: {'verifier:logical:receipt:1': receiptFile},
+        overlap: 'low',
+        open_obligations: false,
+        receipt: {
+          identity: id,
+          oracle_evidence_ref: 'verifier:logical:oracle:1',
+          source_ref: 'capture:logical:raw:1',
+          falsification_refs: [],
+          verdict: 'passed',
+          summary_ref: 'capture:logical:summary:1',
+        },
+        evidence_records: [
+          {ref: 'verifier:logical:oracle:1', role: 'oracle_evidence', identity: id, path: oracleFile},
+          {ref: 'capture:logical:raw:1', role: 'source', identity: id, path: sourceFile},
+          {ref: 'capture:logical:summary:1', role: 'summary', identity: id, path: summaryFile},
+        ],
+      },
+    });
+    assert.equal(committed.operator, 'FoldToReceipt');
+
+    const projReq = {
+      parent_prefix: {policy: 'keep'},
+      exploratory_context: [],
+    };
+    const projFoldCfg = {enabled: true, prefix_digest: prefixDigest, verifier_gate: {enabled: true}};
+    const readableProj = planNextTurnSemanticUnitFoldProjection({
+      request: projReq,
+      latest_fold: committed,
+      fold_cfg: projFoldCfg,
+      goal_id: 'goal_file_1',
+      agent_id: 'agent-1',
+      context_epoch: 'epoch-file-1',
+      host_id: 'dsh',
+      supported_capabilities: ['in_tree_span_fold'],
+      surface_op: 'replace',
+    });
+    assert.notEqual(readableProj.decision, 'keep_raw');
+
+    rmSync(summaryFile);
+    const missingSummaryProj = planNextTurnSemanticUnitFoldProjection({
+      request: projReq,
+      latest_fold: committed,
+      fold_cfg: projFoldCfg,
+      goal_id: 'goal_file_1',
+      agent_id: 'agent-1',
+      context_epoch: 'epoch-file-1',
+      host_id: 'dsh',
+      supported_capabilities: ['in_tree_span_fold'],
+      surface_op: 'replace',
+    });
+    assert.equal(missingSummaryProj.decision, 'keep_raw');
+    const foldPayload = missingSummaryProj.fold_payload as Record<string, unknown>;
+    assert.equal(foldPayload.operator, 'KeepRaw');
+    assert.equal(foldPayload.fallback_reason, 'missing_verifier_evidence');
+    assert.equal((foldPayload.verifier_gate as Record<string, unknown>).summary_ref, null);
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
+  }
 });
