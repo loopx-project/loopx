@@ -336,7 +336,13 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             kiro_cli_bin=self.kiro_cli_bin,
             runtime_root=self.store.root.parent,
         )
-        return [*builtins, *(endpoint.public_summary() for endpoint in self.endpoint_registry.list())]
+        registered = self.endpoint_registry.list()
+        registered_ids = {endpoint.agent_id for endpoint in registered}
+        # OAR discovery must not replace an existing owner-configured endpoint
+        # just because a same-named executable appears on PATH.
+        builtins = [row for row in builtins
+                    if row.get("source") != "builtin_oar" or row["agent_id"] not in registered_ids]
+        return [*builtins, *(endpoint.public_summary() for endpoint in registered)]
 
     def inspect_agent_model_options(self, agent_id: str, *, work_dir: Path, goal_id: str | None = None,
                                     agent_model_id: str | None = None) -> dict[str, Any]:

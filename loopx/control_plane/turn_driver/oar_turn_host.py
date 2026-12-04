@@ -18,7 +18,9 @@ from pathlib import Path
 import threading
 from typing import Any
 
+from ...hosts.capabilities import NativeSessionFile
 from ...hosts.oar_client import OarHostError, OarSessionClient, default_oar_client
+from ..quota.turn_envelope import turn_host_lineage
 from ..goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
     FirstPartyHostRuntimeRejected,
@@ -26,8 +28,14 @@ from ..goals.first_party_host_admission import (
 from .host_candidate import (
     assert_turn_host_request_version,
     build_result as build_host_result,
+    extract_turn_authority,
     parse_model_json,
     render_prompt,
+)
+from .codex_sessions import (
+    _select_codex_cli_session_snapshot,
+    _store_codex_cli_session,
+    codex_cli_session_binding,
 )
 from .host_failure import BuiltInHostError
 
@@ -79,28 +87,21 @@ def normalize_oar_turn_runtime_id(raw: str, *, allow_scripted: bool = False) -> 
     return resolved
 
 
-def _session_store_path(runtime_root: Path, *, goal_id: str, agent_id: str, todo_id: str, runtime_id: str) -> Path:
-    key = hashlib.sha256(f"{goal_id}\0{agent_id}\0{todo_id}\0{runtime_id}".encode("utf-8")).hexdigest()[:32]
-    return runtime_root / "oar_turn_sessions" / f"{key}.json"
+def oar_turn_session_file(runtime_id: str) -> NativeSessionFile:
+    resolved = normalize_oar_turn_runtime_id(runtime_id, allow_scripted=True)
+    return NativeSessionFile(f".oar-{resolved}.json", profile_host="oar")
 
 
-def _load_saved_session_id(path: Path) -> str | None:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    raw = payload.get("native_session_id") if isinstance(payload, dict) else None
-    return raw.strip() if isinstance(raw, str) and raw.strip() else None
-
-
-def _save_session_id(path: Path, *, native_session_id: str, runtime_id: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps({"runtime_id": runtime_id, "native_session_id": native_session_id}) + "\n",
-        encoding="utf-8",
+def oar_turn_session_binding(
+    runtime_root: Path, *, runtime_id: str, work_contract: Mapping[str, Any],
+    goal_admission: FirstPartyHostGoalAdmission | None = None,
+) -> dict[str, str] | None:
+    """Read OAR conversations through the existing identity and Goal lifetime owner."""
+    return codex_cli_session_binding(
+        runtime_root, work_contract=work_contract, host="oar",
+        goal_admission=goal_admission, session_file=oar_turn_session_file(runtime_id),
+        include_native_session_digest=True,
     )
-    tmp.replace(path)
 
 
 def run_oar_turn_host(
@@ -127,23 +128,35 @@ def run_oar_turn_host(
     if permission_mode not in {"read_only", "workspace_write"}:
         raise ValueError(f"Unsupported OAR turn permission_mode: {permission_mode}")
 
+    # Validate the original authority before launching a native process. The
+    # shared owner handles both complete v1 requests and historical envelopes.
+    authority = extract_turn_authority(request)
+    prompt_text = render_prompt(authority)
+    lineage = turn_host_lineage(request)
+    if not all(lineage.get(key) for key in ("goal_id", "agent_id", "todo_id")):
+        raise ValueError("OAR turn request has incomplete session lineage")
     client = oar_client or default_oar_client()
-    turn_envelope = request.get("turn_envelope")
-    envelope_map = turn_envelope if isinstance(turn_envelope, Mapping) else {}
-    goal_id = str(envelope_map.get("goal_id") or "")
-    agent_id = str(envelope_map.get("agent_id") or "")
-    action = envelope_map.get("action")
-    selected_todo = action.get("selected_todo") if isinstance(action, Mapping) else None
-    todo_id = str(selected_todo.get("todo_id") or "") if isinstance(selected_todo, Mapping) else ""
-    session_action = str((request.get("session") or {}).get("action") or "start")
-    store_path = _session_store_path(
-        runtime_root,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        todo_id=todo_id,
-        runtime_id=resolved_runtime,
+    session_action = str((request.get("session") or {}).get("action") or "start_new")
+    if session_action not in {"start_new", "resume"}:
+        raise ValueError("OAR turn requires an admitted start_new or resume session")
+    session_file = oar_turn_session_file(resolved_runtime)
+    original, binding = _select_codex_cli_session_snapshot(
+        runtime_root, lineage=lineage, host="oar", session_file=session_file,
+        goal_admission=goal_admission, fresh=session_action == "start_new",
     )
-    resume_id = _load_saved_session_id(store_path) if session_action == "resume" else None
+    profile_digest = hashlib.sha256(json.dumps({
+        "runtime_id": resolved_runtime, "cwd": str(project.resolve()),
+        "executable": executable_path, "model": model, "effort": reasoning_effort,
+        "permission_mode": permission_mode,
+    }, sort_keys=True).encode()).hexdigest()
+    if session_action == "resume" and (
+        binding is None or binding.get("session_profile_digest") != profile_digest
+    ):
+        raise BuiltInHostError(
+            "OAR session binding is missing or its profile changed; select a fresh iteration",
+            failure_kind="session_missing" if binding is None else "contract_rejected",
+        )
+    resume_id = str(binding["session_id"]) if binding is not None else None
 
     if goal_admission is not None:
         goal_admission.require_running(operation=f"oar_{resolved_runtime}_turn_open")
@@ -182,10 +195,25 @@ def run_oar_turn_host(
         ) from exc
 
     session_key = str(opened["session_key"])
-    native_session_id = str(opened.get("native_session_id") or session_key)
-    _save_session_id(store_path, native_session_id=native_session_id, runtime_id=resolved_runtime)
+    native_session_id = str(opened.get("native_session_id") or resume_id or "")
 
-    prompt_text = render_prompt(request)
+    def store_session(native_id: str) -> None:
+        nonlocal original
+        if not native_id:
+            return
+
+        def commit() -> None:
+            nonlocal original
+            original = _store_codex_cli_session(
+                runtime_root, lineage=lineage, host="oar", session_id=native_id,
+                goal_ref=request.get("goal_ref"), session_profile_digest=profile_digest,
+                session_file=session_file, expected_document=original,
+            )
+
+        if goal_admission is None:
+            commit()
+        else:
+            goal_admission.accept_result(commit)
     stop_watch = threading.Event()
     admission_error: list[BaseException] = []
 
@@ -213,6 +241,7 @@ def run_oar_turn_host(
         watcher.start()
 
     try:
+        store_session(native_session_id)
         prompt_result = client.prompt_stream(
             {
                 "sessionKey": session_key,
@@ -276,7 +305,7 @@ def run_oar_turn_host(
 
     final_native_id = str(prompt_result.get("native_session_id") or native_session_id)
     if final_native_id:
-        _save_session_id(store_path, native_session_id=final_native_id, runtime_id=resolved_runtime)
+        store_session(final_native_id)
 
     raw_text = str(prompt_result.get("text") or "")
     parsed = parse_model_json(raw_text)
@@ -290,10 +319,6 @@ def run_oar_turn_host(
         ),
         host_name=f"OAR ({resolved_runtime})",
     )
-    result["session"] = {
-        "session_id": final_native_id,
-        "runtime_id": resolved_runtime,
-    }
     return result
 
 
@@ -315,7 +340,7 @@ def build_oar_turn_host_runner(
     model = getattr(args, "oar_model", None)
     reasoning_effort = getattr(args, "oar_reasoning_effort", None)
     executable_path = getattr(args, "oar_executable", None)
-    timeout_seconds = float(getattr(args, "host_timeout_seconds", None) or 1800.0)
+    timeout_seconds = float(getattr(args, "timeout_seconds", None) or 1800.0)
     admission = goal_admission
     if admission is None and getattr(args, "goal_id", None):
         admission = FirstPartyHostGoalAdmission.for_plan(
