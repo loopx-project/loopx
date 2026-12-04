@@ -478,11 +478,9 @@ def test_material_lookup_reports_unavailable_when_bound_config_missing_and_recov
     ]
 
 
-def test_cli_material_read_uses_goal_runtime_root_without_flag_and_matches_chat_effect_ref(
+def _setup_goal_runtime_material_fixture(
     tmp_path: Path, monkeypatch: Any
-) -> None:
-    import argparse
-    from loopx.cli_commands import lark_inbox as cli
+) -> tuple[Path, Path, Path, Path]:
     from loopx.extensions.bundled import bundled_extension_manifest
     from loopx.extensions.lark.event_inbox import (
         ingest_lark_event_inbox,
@@ -573,6 +571,19 @@ def test_cli_material_read_uses_goal_runtime_root_without_flag_and_matches_chat_
         ),
         encoding="utf-8",
     )
+    return project, registry, inbox_cfg, other_runtime
+
+
+def test_cli_material_read_uses_goal_runtime_root_without_flag_and_matches_chat_effect_ref(
+    tmp_path: Path, monkeypatch: Any, capsys: Any
+) -> None:
+    import argparse
+    from loopx.cli import main as cli_main
+    from loopx.cli_commands import lark_inbox as cli
+
+    _project, registry, _inbox_cfg, other_runtime = _setup_goal_runtime_material_fixture(
+        tmp_path, monkeypatch
+    )
 
     chat_responses: list[dict[str, Any]] = []
 
@@ -625,6 +636,27 @@ def test_cli_material_read_uses_goal_runtime_root_without_flag_and_matches_chat_
     assert cli_payloads[0]["status"] == "committed"
     assert cli_payloads[0]["receipt"]["effect_ref"] == chat_effect_ref
 
+    capsys.readouterr()
+    default_exit = cli_main(
+        [
+            "--registry",
+            str(registry),
+            "lark-inbox",
+            "material-read",
+            "--goal-id",
+            "g-runtime",
+            "--agent-id",
+            "reviewer",
+            "--message-id",
+            "om_goal_runtime_read",
+        ]
+    )
+    default_out = capsys.readouterr().out
+    assert default_exit == 0
+    assert "# Lark material review" in default_out
+    assert "\ncommitted\n" in default_out
+    assert f"- effect_ref: {chat_effect_ref}" in default_out
+
     explicit_errors: list[dict[str, Any]] = []
     explicit_exit = cli.handle_lark_inbox_command(
         args,
@@ -635,6 +667,113 @@ def test_cli_material_read_uses_goal_runtime_root_without_flag_and_matches_chat_
     )
     assert explicit_exit == 1
     assert explicit_errors[0]["ok"] is False
+
+
+def test_cli_material_read_default_format_reports_invalid_message_id_reason(
+    tmp_path: Path, monkeypatch: Any, capsys: Any
+) -> None:
+    from loopx.cli import main as cli_main
+    from loopx.cli_commands import lark_inbox as cli
+
+    _project, registry, _inbox_cfg, _other_runtime = _setup_goal_runtime_material_fixture(
+        tmp_path, monkeypatch
+    )
+    capsys.readouterr()
+    exit_code = cli_main(
+        [
+            "--registry",
+            str(registry),
+            "lark-inbox",
+            "material-read",
+            "--goal-id",
+            "g-runtime",
+            "--agent-id",
+            "reviewer",
+            "--message-id",
+            "../bad id!",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert exit_code == 1
+    assert "# LoopX Lark Event Inbox Error" in out
+    assert "- ok: `False`" in out
+    assert "- error:" in out
+    assert "valid Lark message id" in out
+    assert "Lark inbox config" not in out
+    assert "enabled: None" not in out
+    assert "pending_count: None" not in out
+    assert "write_performed: None" not in out
+
+    rendered = cli._render(
+        {
+            "ok": False,
+            "schema_version": "lark_event_inbox_error_v0",
+            "status": "inbox_unavailable",
+            "error_code": "inbox_unavailable",
+            "error": "line1\n\x1bline2",
+        }
+    )
+    assert "- status: `inbox_unavailable`" in rendered
+    assert "- error_code: `inbox_unavailable`" in rendered
+    assert "- error: line1 line2" in rendered
+
+
+def test_cli_material_read_default_format_reports_missing_inbox_config_reason(
+    tmp_path: Path, monkeypatch: Any, capsys: Any
+) -> None:
+    from loopx.cli import main as cli_main
+
+    _project, registry, inbox_cfg, _other_runtime = _setup_goal_runtime_material_fixture(
+        tmp_path, monkeypatch
+    )
+    inbox_cfg.unlink()
+
+    capsys.readouterr()
+    exit_code = cli_main(
+        [
+            "--registry",
+            str(registry),
+            "lark-inbox",
+            "material-read",
+            "--goal-id",
+            "g-runtime",
+            "--agent-id",
+            "reviewer",
+            "--message-id",
+            "om_goal_runtime_read",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert exit_code == 1
+    assert "# LoopX Lark Event Inbox Error" in out
+    assert "- ok: `False`" in out
+    assert "- error: Lark inbox config must be readable inside the project" in out
+    assert "valid Lark message id" not in out
+    assert "enabled: None" not in out
+    assert "pending_count: None" not in out
+    assert "write_performed: None" not in out
+
+    json_exit = cli_main(
+        [
+            "--format",
+            "json",
+            "--registry",
+            str(registry),
+            "lark-inbox",
+            "material-read",
+            "--goal-id",
+            "g-runtime",
+            "--agent-id",
+            "reviewer",
+            "--message-id",
+            "om_goal_runtime_read",
+        ]
+    )
+    json_payload = json.loads(capsys.readouterr().out)
+    assert json_exit == 1
+    assert json_payload["ok"] is False
+    assert json_payload["schema_version"] == "lark_event_inbox_error_v0"
+    assert "Lark inbox config must be readable inside the project" in json_payload["error"]
 
 
 def test_lark_apps_reports_safe_missing_cli_diagnostic() -> None:

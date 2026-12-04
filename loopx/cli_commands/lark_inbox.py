@@ -551,7 +551,24 @@ def _disabled_inbox_projection() -> dict[str, object]:
     }
 
 
+def _safe_error_text(value: object) -> str:
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in str(value or ""))
+    return " ".join(cleaned.split()) or "unknown error"
+
+
 def _render(payload: dict[str, object]) -> str:
+    if payload.get("schema_version") == "lark_event_inbox_error_v0":
+        lines = [
+            "# LoopX Lark Event Inbox Error",
+            "",
+            f"- ok: `{payload.get('ok')}`",
+        ]
+        for key in ("status", "error_code"):
+            value = payload.get(key)
+            if isinstance(value, str) and value:
+                lines.append(f"- {key}: `{value}`")
+        lines.append(f"- error: {_safe_error_text(payload.get('error'))}")
+        return "\n".join(lines) + "\n"
     if payload.get("schema_version") == "lark_material_review_readback_v0":
         lines = ["# Lark material review", "", str(payload["status"])]
         receipt = payload.get("receipt")
