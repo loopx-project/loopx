@@ -3022,6 +3022,15 @@ export const en: Messages = {
   'loopx.tasks.validation.textRequired': 'Enter a task title or description.',
   'loopx.tasks.validation.ownerRequired': 'Enter an agent id to claim this task.',
   'loopx.tasks.validation.actorRequired': 'Select a registered agent id before submitting.',
+  'loopx.tasks.validation.noRegisteredAgents': 'This Goal has no registered agents yet. Register an agent on the Goal before claiming tasks.',
+  'loopx.tasks.error.actorScope': (agents: string, boundAgent?: string) =>
+    boundAgent
+      ? `The selected agent is outside this task’s binding scope (must use bound agent ${boundAgent}${agents ? `; registered: ${agents}` : ''}).`
+      : agents
+        ? `The entered agent id is not registered or outside scope for this Goal. Registered agents: ${agents}.`
+        : 'This Goal has no registered agents yet; register an agent before updating or claiming tasks.',
+  'loopx.tasks.error.ownerMismatch': (owner?: string) =>
+    owner ? `This task is already claimed by ${owner} and cannot be updated as another agent.` : 'Cannot update a task claimed by another agent.',
   'loopx.tasks.validation.reasonRequired': 'Enter a reason before blocking this task.',
   'loopx.tasks.validation.resumeWhenRequired': 'Enter a resume condition before deferring.',
   'loopx.tasks.inspector.title': 'Task details',

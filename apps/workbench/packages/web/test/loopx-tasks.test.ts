@@ -5,6 +5,7 @@ import {
   applyTodoMutation,
   buildFallbackWorkMap,
   buildTodoMutationPayload,
+  classifyTodoScopeError,
   DEFAULT_BROWSE,
   defaultTodoActorAgent,
   dryRunGoalTodo,
@@ -253,4 +254,29 @@ test('fallback work map computes topological depths and edges, and Core goal_map
   assert.equal(parsed.complete, true);
   assert.equal(parsed.nodes.length, 2);
   assert.equal(parsed.edges[0].fromNodeId, 'n2');
+});
+
+test('parseGoalTasks prefers Goal coordination.registered_agents and honors agent boundAgent', () => {
+  const withRegistered = parseGoalTasks({
+    ...payload([
+      todo('a1', { claimed_by: 'codex' }),
+      todo('a2', { claimed_by: null, bound_agent: 'worker-b' }),
+    ], []),
+    run_history: { goals: [{ id: 'g', coordination: { registered_agents: ['worker-a', 'worker-b'] } }] },
+  }, 'g');
+  assert.deepEqual(withRegistered.registeredAgents, ['worker-a', 'worker-b']);
+  assert.deepEqual(knownAgents(withRegistered), ['worker-a', 'worker-b']);
+  assert.equal(defaultTodoActorAgent({ role: 'agent', owner: null, boundAgent: 'worker-b' }, ['worker-a', 'worker-b']), 'worker-b');
+  assert.equal(defaultTodoActorAgent({ role: 'agent', owner: null, boundAgent: null }, ['worker-a', 'worker-b']), 'worker-a');
+
+  const emptyRegistered = parseGoalTasks({
+    ...payload([todo('a1', { claimed_by: 'codex' })], []),
+    run_history: { goals: [{ id: 'g', coordination: null }] },
+  }, 'g');
+  assert.deepEqual(emptyRegistered.registeredAgents, []);
+  assert.deepEqual(knownAgents(emptyRegistered), []);
+
+  assert.equal(classifyTodoScopeError("Todo update is outside the actor's registered owner/binding scope. Resolve and retry."), 'actor_scope');
+  assert.equal(classifyTodoScopeError("Todo update cannot edit another claim owner's work"), 'owner_mismatch');
+  assert.equal(classifyTodoScopeError('network timeout'), null);
 });

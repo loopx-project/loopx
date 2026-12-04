@@ -6,6 +6,7 @@
 import { LoopxStatusError } from './status';
 import {
   buildTodoMutationPayload,
+  classifyTodoScopeError,
   defaultTodoActorAgent,
   isUserGateTask,
   nextMorningResumeWhen,
@@ -17,6 +18,7 @@ import {
 
 export {
   buildTodoMutationPayload,
+  classifyTodoScopeError,
   defaultTodoActorAgent,
   isUserGateTask,
   nextMorningResumeWhen,
@@ -73,7 +75,14 @@ export interface TaskGroup {
   hiddenDone: number;
 }
 
-export interface GoalTasks { goalId: string; user: TaskGroup; agent: TaskGroup; observedAt: string }
+export interface GoalTasks {
+  goalId: string;
+  user: TaskGroup;
+  agent: TaskGroup;
+  observedAt: string;
+  /** Exact registered agents declared on this Goal when provided by status.json (`run_history.goals`). */
+  registeredAgents?: string[];
+}
 
 export interface TodoActionGate {
   kind: string | null;
@@ -182,7 +191,19 @@ export function parseGoalTasks(payload: unknown, goalId: string): GoalTasks {
   const rows = Array.isArray(rec(p.attention_queue).items) ? rec(p.attention_queue).items as unknown[] : [];
   const row = rows.map(rec).find(item => item.goal_id === goalId && item.status !== 'status_collection_failed');
   if (!row) throw new Error('this Goal is not in the attention queue');
-  return { goalId, user: parseGroup(row.user_todos, 'user'), agent: parseGroup(row.agent_todos, 'agent'), observedAt: str(p.served_at) ?? new Date().toISOString() };
+  const rawGoals = Array.isArray(rec(p.run_history).goals) ? rec(p.run_history).goals as unknown[] : [];
+  const goalRow = rawGoals.map(rec).find(g => g.id === goalId);
+  const rawCoord = goalRow ? rec(goalRow.coordination) : null;
+  const registeredAgents = goalRow
+    ? uniqueIds(strList(rawCoord?.registered_agents))
+    : undefined;
+  return {
+    goalId,
+    user: parseGroup(row.user_todos, 'user'),
+    agent: parseGroup(row.agent_todos, 'agent'),
+    observedAt: str(p.served_at) ?? new Date().toISOString(),
+    ...(registeredAgents !== undefined ? { registeredAgents } : {}),
+  };
 }
 
 export async function fetchGoalTasks(token: string | undefined, goalId: string, signal?: AbortSignal): Promise<GoalTasks> {
@@ -493,8 +514,9 @@ export async function fetchCompletedGoalTodos(
 
 // ---------------------------------------------------------------- todo mutations
 
-/** All known registered agent ids referenced by this Goal's tasks (claimed, bound or blocked). */
+/** Registered agent actors when provided by Goal status, otherwise inferred from task owners/bindings. */
 export function knownAgents(goal: GoalTasks): string[] {
+  if (goal.registeredAgents !== undefined) return [...goal.registeredAgents];
   const ids = new Set<string>();
   for (const task of [...goal.agent.tasks, ...goal.user.tasks]) {
     if (task.owner) ids.add(task.owner);

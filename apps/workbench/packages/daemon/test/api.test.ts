@@ -14,6 +14,7 @@ import { CodexAppServerAdapter } from '../src/adapters/codex.js';
 import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import { PiRpcAdapter } from '../src/adapters/pi.js';
 import type { AgentAdapter } from '../src/adapters/types.js';
+import { RpcError } from '../src/adapters/jsonrpc.js';
 import { AttachmentStore, sniffImageType, sniffSvg } from '../src/attachments.js';
 import { createHttpServer, tokenMatches } from '../src/http.js';
 import { LocalSessions } from '../src/local-sessions.js';
@@ -2769,6 +2770,40 @@ test('sync: threads without a session, or with an agent that cannot read history
   await post(`/api/threads/${agy.id}/turns`, { text: 'hi' });
   await untilIdle(agy.id);
   assert.equal((await api(`/api/threads/${agy.id}/sync`, { method: 'POST' })).status, 400);
+});
+
+test('sync: unknown upstream Codex thread returns 200 added=0 while real RPC failures stay 500', async () => {
+  // Fake Codex returns RpcError(-32602, "unknown thread") for non-hist session ids on thread/turns/list.
+  const adapter = new CodexAppServerAdapter([process.execPath, join(here, 'fixtures', 'fake-codex.mjs')], {});
+  const m = new ThreadManager(store, new Map([['codex', adapter]]), [workdir], new AttachmentStore(dataDir));
+  const srv = createHttpServer({ manager: m, token: TOKEN, webDir: null, version: 'test' });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const root = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  try {
+    const created = await fetch(`${root}/api/threads`, {
+      method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agent: 'codex', cwd: workdir }),
+    });
+    assert.equal(created.status, 201);
+    const thread = await created.json() as { id: string };
+    store.updateThread(thread.id, { agentSessionId: 'goal-synthetic-thread-1' });
+
+    const res = await fetch(`${root}/api/threads/${thread.id}/sync`, { method: 'POST', headers: auth });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { added: 0, terminalActivity: false });
+
+    const origLoadHistory = adapter.loadHistory.bind(adapter);
+    adapter.loadHistory = async () => { throw new RpcError('upstream internal error', -32603); };
+    try {
+      const failed = await fetch(`${root}/api/threads/${thread.id}/sync`, { method: 'POST', headers: auth });
+      assert.equal(failed.status, 500);
+    } finally {
+      adapter.loadHistory = origLoadHistory;
+    }
+  } finally {
+    await m.shutdown();
+    srv.close();
+  }
 });
 
 test('agents: instances beyond the built-ins are listed, and PATH discovery offers extras', async () => {

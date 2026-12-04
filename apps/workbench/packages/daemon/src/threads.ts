@@ -13,7 +13,8 @@ import type { VoiceTransport } from './voice-sessions.js';
 import { VoiceConversation } from './voice-conversation.js';
 import { turnOutcome } from './lifecycle.js';
 import { UserInputs, type InputSubmission } from './user-input.js';
-import type { LoginState, SystemPrompt, WorkMode } from './adapters/types.js';
+import type { HistoryTurn, LoginState, SystemPrompt, WorkMode } from './adapters/types.js';
+import { RpcError } from './adapters/jsonrpc.js';
 import { diagnosticFailure, modelLoginFailure } from './adapters/diagnostics.js';
 import { turnAnswer, type CoordinationManager, type CoordinationSetup } from './coordination.js';
 import { Injections, type InjectionGate } from './injections.js';
@@ -2535,6 +2536,12 @@ export class ThreadManager {
   /** How many hub-only turns may be skipped while matching the agent's history. See syncThread. */
   private static readonly SYNC_SKIP_TOLERANCE = 3;
 
+  private static isUnknownUpstreamSessionError(err: unknown): boolean {
+    return err instanceof RpcError
+      && err.code === -32602
+      && /\b(?:unknown thread|session not found|no such thread)\b/i.test(err.message);
+  }
+
   /**
    * Brings a thread up to date with what the terminal did to its session: the agent's history is
    * read (without touching the conversation), matched against the turns the hub knows, and the
@@ -2570,7 +2577,15 @@ export class ThreadManager {
       throw new HttpError(400, `this thread's session cannot be read back`);
     }
 
-    const agentTurns = await adapter.loadHistory(thread.agentSessionId, thread.cwd);
+    let agentTurns: HistoryTurn[];
+    try {
+      agentTurns = await adapter.loadHistory(thread.agentSessionId, thread.cwd);
+    } catch (err) {
+      if (ThreadManager.isUnknownUpstreamSessionError(err)) {
+        return { added: 0, terminalActivity: this.view(thread).terminalActivity };
+      }
+      throw err;
+    }
     // Reading the history takes a while. A turn the hub started meanwhile is already in the agent's
     // session, so the hub's turns are read after it, and a turn still running is left for later.
     if (this.running.has(id)) return { added: 0, terminalActivity: this.view(thread).terminalActivity };

@@ -31,7 +31,7 @@ import {
 import { failureLabel, loopxFailureOf, type LoopxStatusFailure } from '../loopx/status';
 import { Popover } from './Popover';
 import { IconCheck, IconChevron } from './icons';
-import { GoalTodoInspector } from './GoalTodoInspector';
+import { GoalTodoInspector, localizeTodoMutationError } from './GoalTodoInspector';
 import { GoalDeliveryWorkMap } from './GoalDeliveryWorkMap';
 
 const REFRESH_MS = 15000;
@@ -733,15 +733,21 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
     });
   };
 
+  const noRegisteredAgents = data?.registeredAgents !== undefined && data.registeredAgents.length === 0;
+
   const previewCardMutation = async () => {
     if (!cardMutation) return;
     const { task, kind, decision, agentId, note, resumeWhen } = cardMutation;
+    if (kind === 'claim' && noRegisteredAgents && !agentId.trim()) {
+      setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.noRegisteredAgents'), gate: null } : prev));
+      return;
+    }
     if (kind === 'claim' && !agentId.trim()) {
       setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.ownerRequired'), gate: null } : prev));
       return;
     }
     if (task.role === 'user' && kind !== 'archive' && !agentId.trim()) {
-      setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.actorRequired'), gate: null } : prev));
+      setCardMutation(prev => (prev ? { ...prev, error: noRegisteredAgents ? t('loopx.tasks.validation.noRegisteredAgents') : t('loopx.tasks.validation.actorRequired'), gate: null } : prev));
       return;
     }
     if (kind === 'block' && !note.trim()) {
@@ -753,6 +759,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
       return;
     }
     setCardMutation(prev => (prev ? { ...prev, busy: true, error: null, gate: null } : prev));
+    const errorCtx = { availableAgents: actorAgents, boundAgent: task.boundAgent, owner: task.owner };
     try {
       const proposal = await previewTodoMutation(token, {
         goalId,
@@ -766,11 +773,18 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
         note: note.trim() || undefined,
         resumeWhen: resumeWhen.trim() || undefined,
       });
-      setCardMutation(prev => (prev ? { ...prev, proposal, busy: false, error: proposal.error, gate: null } : prev));
+      const failed = Boolean(proposal.error) || proposal.status === 'failed';
+      setCardMutation(prev => (prev ? {
+        ...prev,
+        proposal: failed ? null : proposal,
+        busy: false,
+        error: localizeTodoMutationError(proposal.error, errorCtx),
+        gate: null,
+      } : prev));
     } catch (cause) {
       const gate = cause instanceof TodoApiError ? cause.gate : null;
-      const message = cause instanceof Error ? cause.message : String(cause);
-      setCardMutation(prev => (prev ? { ...prev, busy: false, error: gate ? null : message, gate } : prev));
+      const raw = cause instanceof Error ? cause.message : String(cause);
+      setCardMutation(prev => (prev ? { ...prev, busy: false, error: gate ? null : localizeTodoMutationError(raw, errorCtx), gate } : prev));
     }
   };
 
@@ -964,6 +978,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
         role={inspected.role}
         readOnly={readOnly}
         availableAgents={actorAgents}
+        hasExplicitRegisteredAgents={data?.registeredAgents !== undefined}
         knownTaskIds={knownTaskIds}
         onClose={() => setInspected(null)}
         onMutated={triggerReload}
