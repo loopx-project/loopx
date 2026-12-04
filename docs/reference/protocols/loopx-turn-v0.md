@@ -776,10 +776,13 @@ neither USD nor an extra Goal ledger entry. Replaying a saved result leaves the
 original observations intact.
 
 For an admitted Codex app-server Turn, the same receipt uses the original
-session's pinned store and the `turn/start` acknowledgement. The bound Turn's
-new requests must reconcile with its thread-total notification. The receipt
-records the Turn's request counts and remains available when independent
-validation rejects its result.
+session's pinned store and the `turn/start` acknowledgement. Each distinct
+request record in the bound Turn must have a matching native `token_count`
+checkpoint, and the final cumulative total must match the thread-total
+notification. An unmatched or ambiguous checkpoint leaves the attempt
+unobserved. The receipt retains verified reported counters when independent
+validation rejects the result. Provider activity outside the native records has
+unknown usage.
 
 `host_attempt_usage` 按实际记录的 Host 尝试编号回读 token 用量。原生 Codex CLI
 需要一轮完整执行和有效计数。输入 token 包含缓存命中部分。新会话显式指定模型时，沿用
@@ -792,8 +795,9 @@ validation rejects its result.
 回放保留原有观测。
 
 Codex app-server 的已准入回合沿用同一回执。以原会话绑定的存储和 `turn/start`
-返回的回合 ID 为准，核对逐请求记录与该回合的会话累计通知。回执保存本轮请求用量，
-独立验收拒绝结果时仍可回读。
+返回的回合 ID 为准。每条唯一的请求记录须对应原生 `token_count` 计数快照，末尾累计值须
+与会话累计通知一致。快照无法对应或出现歧义时，该尝试记为未观测。独立验收拒绝结果时，
+仍可回读已核对的上报计数。原生记录之外的服务方用量仍未知。
 
 The inspector and journal writer share the original TS prepared-intent contract:
 one supported step, object shape, `prepared` status, exact settlement effect ref,

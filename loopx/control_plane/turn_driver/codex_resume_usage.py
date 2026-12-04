@@ -161,15 +161,17 @@ def _attempt_usage(
     raw: bytes, session: str, prompt: str, terminal: Mapping[str, int], *, model: str | None = None,
     expected_turn_id: str | None = None,
 ) -> dict[str, Any] | None:
-    turn = _one_completed_turn(raw, prompt, model)
+    require_response_checkpoints = expected_turn_id is not None
+    turn = _one_completed_turn(raw, prompt, model, read_response_checkpoints=require_response_checkpoints)
     if turn is None or "cache_tokens" not in terminal:
         return None
-    turn_id, root_id, observed_model, requests = turn
+    turn_id, root_id, observed_model, observations = turn
     if expected_turn_id is not None and turn_id != expected_turn_id:
         return None
     counters = _reconcile_requests(
-        requests, session=session, turn_id=turn_id, root_id=root_id,
+        observations, session=session, turn_id=turn_id, root_id=root_id,
         terminal={key: terminal[key] for key in _COUNTER_FIELDS},
+        require_response_checkpoints=require_response_checkpoints,
     )
     return {**counters, "model": observed_model} if counters is not None else None
 
@@ -187,10 +189,10 @@ def _prompt_matches(payload: Mapping[str, Any], prompt: str) -> bool:
 
 
 def _one_completed_turn(
-    raw: bytes, prompt: str, model: str | None,
-) -> tuple[str, str, str, list[dict[str, Any]]] | None:
+    raw: bytes, prompt: str, model: str | None, *, read_response_checkpoints: bool,
+) -> tuple[str, str, str, list[tuple[str, dict[str, Any]]]] | None:
     marks = []
-    requests = []
+    observations = []
     matching_inputs = 0
     observed_model: str | None = None
     with BytesIO(raw) as stream:
@@ -205,9 +207,11 @@ def _one_completed_turn(
             if record_type == "token_usage_record":
                 if len(marks) != 1:
                     return None
-                requests.append(payload)
+                observations.append(("token_usage_record", payload))
             if len(marks) != 1:
                 continue
+            if read_response_checkpoints and record_type == "event_msg" and payload.get("type") == "token_count":
+                observations.append(("token_count", payload))
             if record_type == "response_item" and _prompt_matches(payload, prompt):
                 matching_inputs += 1
             elif record_type == "turn_context":
@@ -227,16 +231,29 @@ def _one_completed_turn(
             or end.get("turn_id") != turn_id or end.get("root_turn_id") != root_id
             or end.get("error")):
         return None
-    return turn_id, root_id, observed_model, requests
+    return turn_id, root_id, observed_model, observations
 
 
 def _reconcile_requests(
-    requests: list[dict[str, Any]], *, session: str, turn_id: str, root_id: str, terminal: dict[str, int],
+    observations: list[tuple[str, dict[str, Any]]], *, session: str, turn_id: str, root_id: str,
+    terminal: dict[str, int], require_response_checkpoints: bool,
 ) -> dict[str, int] | None:
     seen: dict[str, tuple[dict[str, int], ...]] = {}
     total = dict.fromkeys(_COUNTER_FIELDS, 0)
     thread: dict[str, int] | None = None
-    for row in requests:
+    last_usage: dict[str, int] | None = None
+    checkpointed_responses = 0
+    for kind, row in observations:
+        if kind == "token_count":
+            # The App host can emit a cumulative snapshot after a response
+            # without usage. A repeated total alone cannot account for it.
+            info = row.get("info")
+            if (len(seen) != checkpointed_responses + 1 or not isinstance(info, Mapping)
+                    or codex_usage_counts(info.get("total_token_usage")) != thread
+                    or codex_usage_counts(info.get("last_token_usage")) != last_usage):
+                return None
+            checkpointed_responses = len(seen)
+            continue
         response = row.get("response_id")
         if (
             not isinstance(response, str) or not response
@@ -263,6 +280,9 @@ def _reconcile_requests(
             return None
         seen[response] = measurement
         thread = observed_thread
+        last_usage = own
+    if require_response_checkpoints and checkpointed_responses != len(seen):
+        return None
     if thread == terminal and (total["input_tokens"] or total["output_tokens"]):
         return total
     return None

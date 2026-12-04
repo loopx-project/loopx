@@ -40,6 +40,12 @@ def _request(response, usage, turn, thread):
     })
 
 
+def _checkpoint(total, last):
+    return _event("token_count", info={
+        "total_token_usage": _tokens(*total), "last_token_usage": _tokens(*last),
+    })
+
+
 def _attempt():
     second = _request("r2", (90, 48, 6), (450, 240, 32), (1650, 540, 112))
     return [
@@ -130,8 +136,11 @@ def test_default_model_on_resume_requires_one_consistent_turn_context(tmp_path, 
 def test_app_thread_total_only_qualifies_the_acknowledged_turn(tmp_path, indexed_rollout):
     capture = CodexResumeUsageCapture.before_launch(tmp_path, SESSION, home=tmp_path)
     assert capture is not None
+    rows = _attempt()
+    rows.insert(4, _checkpoint((1560, 492, 106), (360, 192, 26)))
+    rows.insert(-1, _checkpoint((1650, 540, 112), (90, 48, 6)))
     with indexed_rollout.open("ab") as stream:
-        stream.write(_encoded(_attempt()))
+        stream.write(_encoded(rows))
     terminal = codex_app_thread_usage({"tokenUsage": {
         "last": {"inputTokens": 90, "cachedInputTokens": 48, "outputTokens": 6},
         "total": {"inputTokens": 1650, "cachedInputTokens": 540, "outputTokens": 112},
@@ -141,6 +150,27 @@ def test_app_thread_total_only_qualifies_the_acknowledged_turn(tmp_path, indexed
     assert capture.read_attempt(PROMPT, terminal, expected_turn_id=TURN) == {
         "input_tokens": 450, "cache_tokens": 240, "output_tokens": 32, "model": "fixture-model",
     }
+
+
+@pytest.mark.parametrize("missing_first", [True, False], ids=["missing-first", "missing-last"])
+def test_app_rejects_usage_when_a_completed_request_has_no_counter_record(tmp_path, indexed_rollout, missing_first):
+    capture = CodexResumeUsageCapture.before_launch(tmp_path, SESSION, home=tmp_path)
+    assert capture is not None
+    original = _attempt()
+    if missing_first:
+        rows = [
+            _checkpoint((1200, 300, 80), (10, 2, 1)),
+            _request("r2", (90, 48, 6), (90, 48, 6), (1290, 348, 86)),
+            _checkpoint((1290, 348, 86), (90, 48, 6)),
+        ]
+        terminal = {"input_tokens": 1290, "cache_tokens": 348, "output_tokens": 86}
+    else:
+        checkpoint = _checkpoint((1560, 492, 106), (360, 192, 26))
+        rows = [original[3], checkpoint, checkpoint]
+        terminal = {"input_tokens": 1560, "cache_tokens": 492, "output_tokens": 106}
+    with indexed_rollout.open("ab") as stream:
+        stream.write(_encoded([*original[:3], *rows, original[-1]]))
+    assert capture.read_attempt(PROMPT, terminal, expected_turn_id=TURN) is None
 
 
 @pytest.mark.parametrize("changed", [None, "foreign_workspace", "foreign_source", "other_prompt", "old_thread_total"])
