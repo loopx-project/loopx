@@ -76,9 +76,8 @@ export function GoalConfirm({ token, agent: draftAgent, agentLabel, cwd: draftCw
     fetchGoalCapabilities(token, controller.signal).then(setAgents, () => undefined);
     fetchGoalWorkspaces(token, controller.signal).then((list) => {
       setWorkspaces(list);
-      // A directory the core has not granted cannot hold a Goal: start from the first one it has.
       const here = list.filter((w) => w.path);
-      if (here.length && !here.some((w) => w.path === draftCwd)) setCwd(here[0].path!);
+      if (!draftCwd && here.length) setCwd(here[0].path!);
     }, () => undefined);
     return () => controller.abort();
   }, [token, draftCwd]);

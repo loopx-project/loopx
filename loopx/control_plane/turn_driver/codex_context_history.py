@@ -103,6 +103,7 @@ def _snapshot(
                 "0.166.0-alpha.5.1",
                 "0.167.0-alpha.3.2",
                 "0.169.0-alpha.11.1",
+                "0.171.0-alpha.13",
             )
             or not event.get("model")
             or not event.get("permission_mode")

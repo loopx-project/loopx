@@ -1067,11 +1067,16 @@ def test_old_vision_ack_does_not_cover_later_gap(delta_kind: str) -> None:
     assert obligation is not None, "later evidence must rearm even after a vision-patch ACK"
 
 
-def test_vision_ack_and_gap_from_same_durable_run_do_not_rearm() -> None:
+def test_same_run_ack_covers_ordinary_vision_evidence_but_not_stage_succession() -> None:
     from loopx.control_plane.goals.goal_frontier import _vision_gap_acknowledged
 
     timestamp = "2026-08-13T09:00:00+08:00"
-    assert _vision_gap_acknowledged(_vision_gap_with_generated_at(timestamp), _ack(timestamp))
+    successor, = _vision_gap_with_generated_at(timestamp)
+    ordinary = {**successor, "kind": "vision_acceptance_gap"}
+    ack = _ack(timestamp)
+    assert _vision_gap_acknowledged([ordinary], ack)
+    assert not _vision_gap_acknowledged([successor], ack)
+    assert not _vision_gap_acknowledged([ordinary, successor], ack)
 
 
 def test_lifecycle_review_identity_binds_todo_and_original_completion_not_display_text() -> None:
