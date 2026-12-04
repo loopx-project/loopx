@@ -267,15 +267,15 @@ the adapter, use a v0-compatible adapter and omit the declaration or pass
 `loopx_turn_host_request_v0`. Recovery with a saved typed result continues
 without launching an adapter.
 
-New generic and built-in Codex CLI v1 Turns on POSIX bind the original
-capture's byte digest in
+New generic, built-in Codex CLI, and managed Codex App Server v1 Turns on
+POSIX bind the original capture's byte digest in
 `detail_ref.captured_decision.sha256`. The shared model renderer exposes
 `detail_ref.context_read` for details needed during the Turn. Add one
 `--select '<pointer>'` per known field in the same command. If a pointer is
 rejected, use `recovery_command` to locate it in the same capture and correct
 the selection. Follow `next_command` through the remaining pages when needed.
-In a restricted built-in Codex CLI session, the shell uses the existing local
-stdio transport for the reader and its continuation commands.
+Restricted built-in Codex CLI sessions and managed App Server shells use the
+existing local stdio transport for the reader and its continuation commands.
 The reader checks the digest on every read. If the capture is missing or its
 digest differs, restore the original before dependent work. The v1 adapter
 still receives its complete inline `work_contract`, and
@@ -283,11 +283,12 @@ still receives its complete inline `work_contract`, and
 For a journal-bound `cat` reader, the Windows Host prompt uses a literal
 PowerShell read of that same UTF-8 file.
 
-POSIX 上新建的 generic 与内置 Codex CLI v1 Turn 会在 `detail_ref.captured_decision.sha256` 里
-绑定原始快照的字节摘要。共享模型呈现通过 `detail_ref.context_read` 补读本轮所需
+POSIX 上新建的 generic、内置 Codex CLI 与受管理 Codex App Server v1 Turn 会在
+`detail_ref.captured_decision.sha256` 里绑定原始快照的字节摘要。共享模型呈现通过 `detail_ref.context_read` 补读本轮所需
 细节。在同一命令中为每个已知字段加一个 `--select '<pointer>'`。路径定位失败时，
 按 `recovery_command` 在同一份捕获中查找并修正选择。必要时沿 `next_command`
-读取余页。受沙箱限制的内置 Codex CLI shell 用现有的本地 stdio 传输运行读命令和续读命令。
+读取余页。受沙箱限制的内置 Codex CLI 会话和受管理 App Server shell 都用现有的本地 stdio
+传输运行读命令和续读命令。
 读入口逐页校验摘要。快照丢失或摘要不符时，先恢复原始快照，再推进依赖它的工作。
 v1 适配器继续接收完整的内联 `work_contract`，现有调用方也可通过
 `detail_ref.full_decision` 读取原始 JSON。
