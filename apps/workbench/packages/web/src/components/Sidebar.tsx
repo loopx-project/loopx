@@ -9,14 +9,14 @@ import { clockLabel } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { attentionCount, threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, externalThreadRow, filterThreadsByKind, locateThreadInSidebar, markTerms, navOverflow, projectDir, SEARCH_MIN, snoozed, snoozeTimeLabel, taggedAgents, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, externalThreadRow, filterThreadsByKind, isLoopxRow, locateThreadInSidebar, markTerms, navOverflow, partitionSidebarStatusGroups, projectDir, SEARCH_MIN, snoozed, snoozeTimeLabel, taggedAgents, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { deliveredPreview } from '../timeline';
 import { HostSwitcher } from './Hosts';
 import { Menu } from './Menu';
 import type { HostIconName } from '@calli/extension-api';
 import { HostIcon } from '../extensions/ui';
-import { AgentMark, IconAgents, IconBell, IconCheck, IconChevron, IconCrab, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconFolder, IconList, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSideChat, IconSparkle, IconServer, LooMark } from './icons';
+import { AgentMark, IconAgents, IconBell, IconCheck, IconChevron, IconCrab, IconClock, IconClose, IconDesktop, IconEdit, IconFilter, IconFork, IconHandover, IconFolder, IconList, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSideChat, IconSparkle, IconServer, LooMark } from './icons';
 import { t } from '../i18n';
 import './fork-subchat.css';
 
@@ -230,6 +230,8 @@ export function Sidebar({
   const [searching, setSearching] = useState(false);
   // Where the nav's "more" pages menu opened from; null when closed.
   const [pagesMenu, setPagesMenu] = useState<[number, number] | null>(null);
+  // Where the unified top-bar "New" menu opened from; null when closed.
+  const [newMenu, setNewMenu] = useState<[number, number] | null>(null);
   const closeSearch = () => {
     setSearch('');
     setSearching(false);
@@ -251,23 +253,55 @@ export function Sidebar({
       return 'all';
     }
   });
+  const [filterOpen, setFilterOpen] = useState(false);
+  const filterBtnRef = useRef<HTMLButtonElement>(null);
   const chooseKindFilter = (next: SidebarKindFilter) => {
     setKindFilter(next);
+    if (next === 'all') setFilterOpen(false);
     try { localStorage.setItem(`${storagePrefix}.kindFilter`, next); } catch { /* ignore storage errors */ }
   };
+  useEffect(() => {
+    if (!filterOpen || newMenu !== null || pagesMenu !== null || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (typeof document !== 'undefined' && document.querySelector('.menu-float, [role="dialog"][aria-modal="true"], .pop-panel:not(.overview-dock)')) return;
+      e.stopPropagation();
+      setFilterOpen(false);
+      filterBtnRef.current?.focus({ preventScroll: true });
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [filterOpen, newMenu, pagesMenu]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const pendingRevealRef = useRef<string | null>(null);
   const doneFoldOpen = () => Boolean(search.trim()) || doneOpen;
   // This machine's sessions that are not threads yet mix into the list by their time; every
   // machine's own list (the merged view) shows threads only.
   const everyRow = merged ? threads : withExternalSessions(threads, external);
+  const displayedKindRows = merged
+    ? merged.flatMap((source) => {
+        const ids = new Set(source.threads.map((item) => item.id));
+        return source.threads.filter(
+          (item) => !item.coordination || item.coordination.rootId === item.id || !ids.has(item.coordination.rootId),
+        );
+      })
+    : everyRow;
+  const kindCounts = {
+    all: displayedKindRows.length,
+    main: displayedKindRows.filter(isLoopxRow).length,
+    ordinary: displayedKindRows.filter((thread) => !isLoopxRow(thread)).length,
+  };
   const withExternal = filterThreadsByKind(everyRow, kindFilter);
   const filteredMerged = merged
     ? merged.map((source) => ({ ...source, threads: filterThreadsByKind(source.threads, kindFilter) }))
     : null;
-  const model = buildSidebar(withExternal, sections, search);
   const mergedModel = filteredMerged ? buildMerged(filteredMerged, search, new Date(), selectedId) : null;
   const activity = byActivity && !mergedModel ? buildActivity(withExternal, search, new Date(), selectedId) : null;
+  const statusPartition = !mergedModel && !activity && !search.trim()
+    ? partitionSidebarStatusGroups(withExternal, { selectedId, needsYouGoals, dispatchedChildren, members })
+    : null;
+  const model = buildSidebar(statusPartition ? statusPartition.rest : withExternal, sections, search);
+  const totalVisibleInDefault = model.count + (statusPartition ? statusPartition.need.length + statusPartition.working.length : 0);
   // Out of their project groups, rows say where they are and what was asked last.
   const flat = byActivity || Boolean(mergedModel);
   // The machine on screen being down hides its list, unless every machine is listed.
@@ -285,9 +319,16 @@ export function Sidebar({
   const toggleActivity = () => {
     const next = !byActivity;
     if (!next && !mergedModel && selectedId) {
-      const loc = locateThreadInSidebar(model, selectedId, members, forks, dispatchedChildren);
+      const loc = locateThreadInSidebar(model, selectedId, members, forks, dispatchedChildren, statusPartition);
       if (loc) {
         if (loc.groupKey && collapsed.has(loc.groupKey)) toggle(loc.groupKey);
+        if (
+          loc.groupKey &&
+          (loc.groupKey.startsWith('section:') || loc.groupKey.startsWith('project:') || loc.groupKey === 'scratch') &&
+          collapsed.has('status:recent')
+        ) {
+          toggle('status:recent');
+        }
         if (loc.parallelParentId && teamOpen.get(loc.parallelParentId) === false) {
           setTeamOpen((old) => new Map(old).set(loc.parallelParentId!, true));
         }
@@ -607,6 +648,26 @@ export function Sidebar({
 
   const groupedRows = (list: Thread[]) => list.map((thread) => entry(thread));
 
+  const statusGroup = (key: 'need' | 'working', label: string, list: Thread[]) => {
+    if (!list.length) return null;
+    const storageKey = `status:${key}`;
+    const open = isOpen(storageKey);
+    return (
+      <section key={storageKey} className="thread-group sidebar-status-group" data-status-group={key} aria-label={label}>
+        <div className="group-head-row">
+          <button className="group-head sidebar-status-head" aria-expanded={open} onClick={() => toggle(storageKey)}>
+            <span className="group-chevron">
+              <IconChevron size={13} open={open} />
+            </span>
+            <span className="group-status-name">{label}</span>
+            <span className={`group-status-count is-${key}`}>{list.length}</span>
+          </button>
+        </div>
+        {open && groupedRows(list)}
+      </section>
+    );
+  };
+
   const group = (key: string, head: React.ReactNode, list: Thread[], extra?: React.ReactNode, emptyHint?: string) => (
     <section key={key} className="thread-group">
       <div className="group-head-row">
@@ -709,72 +770,109 @@ export function Sidebar({
       ))}
       {doneFold(activity.done.length, groupedRows(doneShown(activity.done)))}
     </nav>
-  ) : (
-    <nav className="thread-groups" aria-label={t('sidebar.threads')}>
-      {model.count === 0 && empty}
-
-      {model.pinned.length > 0 &&
-        group(
-          'pinned',
-          <>
-            <IconPin size={13} />
-            <span className="group-name">{t('sidebar.pinned')}</span>
-          </>,
-          model.pinned,
-        )}
-
-      {(model.sections.length > 0 || (showEmptySections && !search.trim())) && (
-        <div className="group-label-row">
-          <span className="group-label">{t('sidebar.sections')}</span>
-          <button className="group-add" aria-label={t('sidebar.newSection')} title={t('sidebar.newSection')} onClick={onNewSection}>
-            <IconPlus size={14} />
-          </button>
-        </div>
-      )}
-      {model.sections.map(({ section, threads: list }) =>
-        group(
-          `section:${section.id}`,
-          <span className="group-name">{section.name}</span>,
-          list,
-          <span className="group-head-actions">
-            <GroupAdd label={t('sidebar.newInSection', section.name)} onClick={() => onNewIn({ sectionId: section.id })} />
-            <button
-              className="row-more"
-              aria-label={t('sidebar.sectionMore', section.name)}
-              onClick={(e) => onSectionMenu(section, ...below(e))}
-            >
-              <IconMore size={16} />
+  ) : (() => {
+    const recentCount =
+      model.sections.reduce((acc, s) => acc + s.threads.length, 0) +
+      model.projects.reduce((acc, p) => acc + p.threads.length, 0) +
+      model.scratch.length;
+    const recentOpen = isOpen('status:recent');
+    const renderFiledGroups = (showProjectsHeading: boolean) => (
+      <>
+        {model.sections.length > 0 && (
+          <div className="group-label-row">
+            <span className="group-label">{t('sidebar.sections')}</span>
+            <button className="group-add" aria-label={t('sidebar.newSection')} title={t('sidebar.newSection')} onClick={onNewSection}>
+              <IconPlus size={14} />
             </button>
-          </span>,
-          compact ? t('sidebar.sectionHintPhone') : t('sidebar.sectionHint'),
-        ),
-      )}
-      {showEmptySections && model.sections.length === 0 && !search.trim() && <p className="group-empty">{t('sidebar.noSections')}</p>}
-
-      {model.projects.length > 0 && <div className="group-label">{t('sidebar.projects')}</div>}
-      {model.projects.map((p) =>
-        group(
-          `project:${p.key}`,
-          <>
-            <IconFolder size={13} />
-            <span className="group-name" title={p.cwd}>
-              {p.key === personalDirectory ? t('personal.private') : p.name}
-            </span>
-          </>,
-          p.threads,
-          <GroupAdd label={t('sidebar.newInProject', p.name)} onClick={() => onNewIn({ cwd: p.cwd })} />,
-        ),
-      )}
-      {model.scratch.length > 0 &&
-        group(
-          'scratch',
-          <span className="group-name">{t('projects.none')}</span>,
-          model.scratch,
-          <GroupAdd label={t('sidebar.newScratch')} onClick={() => onNewIn({ scratch: true })} />,
+          </div>
         )}
-      {doneFold(model.done.length, groupedRows(doneShown(model.done)))}
-    </nav>
-  );
+        {model.sections.map(({ section, threads: list }) =>
+          group(
+            `section:${section.id}`,
+            <span className="group-name">{section.name}</span>,
+            list,
+            <span className="group-head-actions">
+              <GroupAdd label={t('sidebar.newInSection', section.name)} onClick={() => onNewIn({ sectionId: section.id })} />
+              <button
+                className="row-more"
+                aria-label={t('sidebar.sectionMore', section.name)}
+                onClick={(e) => onSectionMenu(section, ...below(e))}
+              >
+                <IconMore size={16} />
+              </button>
+            </span>,
+            compact ? t('sidebar.sectionHintPhone') : t('sidebar.sectionHint'),
+          ),
+        )}
+
+        {showProjectsHeading && model.projects.length > 0 && <div className="group-label">{t('sidebar.projects')}</div>}
+        {model.projects.map((p) =>
+          group(
+            `project:${p.key}`,
+            <>
+              <IconFolder size={13} />
+              <span className="group-name" title={p.cwd}>
+                {p.key === personalDirectory ? t('personal.private') : p.name}
+              </span>
+            </>,
+            p.threads,
+            <GroupAdd label={t('sidebar.newInProject', p.name)} onClick={() => onNewIn({ cwd: p.cwd })} />,
+          ),
+        )}
+        {model.scratch.length > 0 &&
+          group(
+            'scratch',
+            <span className="group-name">{t('projects.none')}</span>,
+            model.scratch,
+            <GroupAdd label={t('sidebar.newScratch')} onClick={() => onNewIn({ scratch: true })} />,
+          )}
+      </>
+    );
+
+    return (
+      <nav className="thread-groups" aria-label={t('sidebar.threads')}>
+        {totalVisibleInDefault === 0 && empty}
+
+        {statusPartition && statusGroup('need', t('sidebar.statusGroup.need'), statusPartition.need)}
+        {statusPartition && statusGroup('working', t('sidebar.statusGroup.working'), statusPartition.working)}
+
+        {model.pinned.length > 0 &&
+          group(
+            'pinned',
+            <>
+              <IconPin size={13} />
+              <span className="group-name">{t('sidebar.pinned')}</span>
+            </>,
+            model.pinned,
+          )}
+
+        {statusPartition ? (
+          recentCount > 0 ? (
+            <section className="sidebar-status-group sidebar-recent-group" data-status-group="recent">
+              <div className="group-head-row">
+                <button
+                  className="group-head sidebar-status-head"
+                  aria-expanded={recentOpen}
+                  onClick={() => toggle('status:recent')}
+                >
+                  <span className="group-status-name">{t('sidebar.statusGroup.recent')}</span>
+                  <span className="group-status-count is-recent">{recentCount}</span>
+                  <span className="group-chevron"><IconChevron size={13} open={recentOpen} /></span>
+                </button>
+              </div>
+              {recentOpen && <div className="sidebar-recent-body">{renderFiledGroups(false)}</div>}
+            </section>
+          ) : (
+            model.sections.length > 0 && renderFiledGroups(false)
+          )
+        ) : (
+          renderFiledGroups(true)
+        )}
+
+        {doneFold(model.done.length, groupedRows(doneShown(model.done)))}
+      </nav>
+    );
+  })();
 
   // The pages after "Plans" and the pinned views: behind a "more" button, except the one on screen or one with a state to keep an eye on.
   const pages: NavPage[] = [
@@ -824,7 +922,6 @@ export function Sidebar({
             <span className="brand"><img className="brand-icon loo-light" src={brandIconLight} alt="" width="32" height="32" />
               <img className="brand-icon loo-dark" src={brandIconDark} alt="" width="32" height="32" /><span>{t('app.name')}</span></span>
             <span className="sidebar-top-actions">
-              {!inTitlebar && hideButton}
               <button
                 className={`round-btn activity-btn${byActivity ? ' on' : ''}`}
                 aria-label={t('sidebar.byActivity')}
@@ -832,13 +929,55 @@ export function Sidebar({
                 title={byActivity ? t('sidebar.byProject') : waitingOnYou > 0 ? t('sidebar.byActivityUrgent', waitingOnYou) : wanted > 0 ? t('sidebar.byActivityCount', wanted) : t('sidebar.byActivity')}
                 onClick={toggleActivity}
               >
-                <IconBell size={compact ? 20 : 16} />
+                <IconBell size={compact ? 19 : 16} />
                 {waitingOnYou > 0 && <span className="bell-dot" aria-hidden="true" />}
               </button>
               <button className="round-btn" aria-label={t('sidebar.search')} title={t('sidebar.search')} onClick={() => setSearching(true)}>
-                <IconSearch size={compact ? 20 : 16} />
+                <IconSearch size={compact ? 19 : 16} />
               </button>
+              {!down && (
+                <button
+                  type="button"
+                  className={`round-btn sidebar-new-btn${newMenu !== null || mainDraftActive ? ' on' : ''}`}
+                  data-testid="sidebar-new-btn"
+                  aria-label={t('sidebar.new')}
+                  title={t('sidebar.new')}
+                  aria-haspopup={onNewMain ? 'menu' : undefined}
+                  aria-expanded={onNewMain ? newMenu !== null : undefined}
+                  onMouseDown={(e) => {
+                    if (newMenu !== null) e.stopPropagation();
+                  }}
+                  onClick={(e) => {
+                    if (!onNewMain) {
+                      onNew();
+                      return;
+                    }
+                    if (newMenu !== null) {
+                      setNewMenu(null);
+                      return;
+                    }
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setNewMenu([rect.right, rect.bottom + 6]);
+                  }}
+                >
+                  <IconEdit size={compact ? 19 : 16} />
+                </button>
+              )}
+              {!inTitlebar && hideButton}
             </span>
+            {newMenu && onNewMain && (
+              <Menu
+                label={t('sidebar.new')}
+                x={newMenu[0]}
+                y={newMenu[1]}
+                corner="top-right"
+                items={[
+                  { id: 'new-loop', label: t('sidebar.newMain'), icon: LooMark, onSelect: onNewMain },
+                  { id: 'new-thread', label: t('sidebar.newThread'), icon: IconEdit, onSelect: onNew },
+                ]}
+                onClose={() => setNewMenu(null)}
+              />
+            )}
           </>
         )}
       </div>
@@ -850,75 +989,133 @@ export function Sidebar({
         {!down && !search.trim() && (
           <div className="side-nav">
             {(() => {
-              const links = [
-                onNewMain && (
-                  <button key="new-main" className={`side-link${mainDraftActive ? ' active' : ''}`} aria-current={mainDraftActive ? 'page' : undefined} onClick={onNewMain}>
-                    <LooMark size={compact ? 20 : 17} /> {t('sidebar.newMain')}
+              const modeItems = [
+                onOpenSteward && (
+                  <button
+                    key="steward"
+                    className={`side-link side-mode-btn${stewardActive ? ' active' : ''}`}
+                    aria-current={stewardActive ? 'page' : undefined}
+                    onClick={onOpenSteward}
+                  >
+                    <IconSparkle size={compact ? 16 : 14} />
+                    <span>{t('sidebar.steward')}</span>
+                    {waitingOnYou > 0 && <span className="side-mode-dot" aria-hidden="true" />}
                   </button>
                 ),
-                // On a wide screen a new thread is the first row, like Codex; a phone keeps the floating button by the thumb.
-                !compact && (
-                  <button key="new" className="side-link" onClick={onNew}>
-                    <IconEdit size={17} /> {t('sidebar.newThread')}
-                  </button>
-                ),
-                onOpenSteward && <button key="steward" className={`side-link${stewardActive ? ' active' : ''}`} aria-current={stewardActive ? 'page' : undefined} onClick={onOpenSteward}>
-                  <IconSparkle size={compact ? 21 : 17} /> {t('sidebar.steward')}
-                </button>,
-                // Views an extension pins (the board) keep a row of their own; the machines wait behind "more".
                 ...extensionNav.map((entry) => (
-                  <button key={entry.key} className={`side-link${entry.active ? ' active' : ''}`} aria-current={entry.active ? 'page' : undefined} onClick={entry.onOpen}>
-                    <HostIcon name={entry.icon} size={compact ? 21 : 17} /> {entry.label}
-                  </button>
-                )),
-                ...pagesShown.map((page) => (
-                  <button key={page.key} className={`side-link${page.active ? ' active' : ''}`} aria-current={page.active ? 'page' : undefined} title={page.live ? page.liveLabel : undefined} onClick={page.onOpen}>
-                    <page.icon size={compact ? 21 : 17} /> {page.label}
-                    {page.live && <span className="side-desktop-live" role="img" aria-label={page.liveLabel} />}
+                  <button
+                    key={entry.key}
+                    className={`side-link side-mode-btn${entry.active ? ' active' : ''}`}
+                    aria-current={entry.active ? 'page' : undefined}
+                    onClick={entry.onOpen}
+                  >
+                    <HostIcon name={entry.icon} size={compact ? 16 : 14} />
+                    <span>{entry.label}</span>
                   </button>
                 )),
               ].filter(Boolean);
-              if (!pagesHidden.length) return links;
-              const more = (
-                <button
-                  key="more"
-                  className="side-link side-more"
-                  aria-label={t('sidebar.morePages')}
-                  title={t('sidebar.morePages')}
-                  aria-haspopup="menu"
-                  aria-expanded={pagesMenu !== null}
-                  onClick={(e) => setPagesMenu(below(e))}
-                >
-                  <IconMore size={compact ? 20 : 17} />
-                </button>
+              const overflowItems = [
+                ...pagesHidden.map((page) => ({ id: page.key, label: page.label, icon: page.icon, onSelect: page.onOpen })),
+                ...(showEmptySections && model.sections.length === 0
+                  ? [{ id: 'new-section', label: t('sidebar.newSection'), icon: IconPlus, onSelect: onNewSection }]
+                  : []),
+              ];
+              return (
+                <>
+                  {(modeItems.length > 0 || overflowItems.length > 0) && (
+                    <div className="side-modes-row">
+                      {modeItems}
+                      {overflowItems.length > 0 && (
+                        <button
+                          key="more"
+                          className="side-link side-more side-mode-more"
+                          aria-label={t('sidebar.morePages')}
+                          title={t('sidebar.morePages')}
+                          aria-haspopup="menu"
+                          aria-expanded={pagesMenu !== null}
+                          onClick={(e) => setPagesMenu(below(e))}
+                        >
+                          <IconMore size={compact ? 18 : 15} />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {pagesShown.map((page) => (
+                    <button
+                      key={page.key}
+                      className={`side-link${page.active ? ' active' : ''}`}
+                      aria-current={page.active ? 'page' : undefined}
+                      title={page.live ? page.liveLabel : undefined}
+                      onClick={page.onOpen}
+                    >
+                      <page.icon size={compact ? 18 : 15} /> {page.label}
+                      {page.live && <span className="side-desktop-live" role="img" aria-label={page.liveLabel} />}
+                    </button>
+                  ))}
+                  {pagesMenu && overflowItems.length > 0 && (
+                    <Menu
+                      label={t('sidebar.morePages')}
+                      x={pagesMenu[0]}
+                      y={pagesMenu[1]}
+                      items={overflowItems}
+                      onClose={() => setPagesMenu(null)}
+                    />
+                  )}
+                </>
               );
-              // The "more" button shares the last row instead of taking one of its own.
-              return [...links.slice(0, -1), <div key="last" className="side-nav-row">{links.at(-1)}{more}</div>];
             })()}
-            {pagesMenu && (
-              <Menu
-                label={t('sidebar.morePages')}
-                x={pagesMenu[0]}
-                y={pagesMenu[1]}
-                items={pagesHidden.map((page) => ({ id: page.key, label: page.label, icon: page.icon, onSelect: page.onOpen }))}
-                onClose={() => setPagesMenu(null)}
-              />
-            )}
           </div>
         )}
         {!down && !search.trim() && (
-          <div className="sidebar-kind-filter" role="group" aria-label={t('sidebar.kindFilter.label')}>
-            {(['all', 'main', 'ordinary'] as const).map((kind) => (
+          <div className="sidebar-filter-wrap">
+            <div className="sidebar-filter-bar">
+              <div className="sidebar-filter-left">
+                {!filterOpen && kindFilter !== 'all' ? (
+                  <button
+                    type="button"
+                    className="sidebar-kind-active-chip"
+                    data-testid="sidebar-kind-active-chip"
+                    aria-label={t('sidebar.filterClear', t(`sidebar.kindFilter.${kindFilter}`))}
+                    onClick={() => chooseKindFilter('all')}
+                  >
+                    <span>{t('sidebar.filterOnly', t(`sidebar.kindFilter.${kindFilter}`))}</span>
+                    <span aria-hidden="true">×</span>
+                  </button>
+                ) : (
+                  <span className="sidebar-scope-label">
+                    {filterOpen ? t('sidebar.kindFilter.label') : byActivity ? t('sidebar.byActivity') : t('sidebar.viewStatus')}
+                  </span>
+                )}
+              </div>
               <button
-                key={kind}
+                ref={filterBtnRef}
                 type="button"
-                className={`sidebar-kind-pill${kindFilter === kind ? ' active' : ''}`}
-                aria-pressed={kindFilter === kind}
-                onClick={() => chooseKindFilter(kind)}
+                className={`sidebar-filter-toggle${kindFilter !== 'all' ? ' has-filter' : ''}`}
+                data-testid="sidebar-kind-filter-toggle"
+                aria-expanded={filterOpen}
+                aria-label={t('sidebar.kindFilter.label')}
+                onClick={() => setFilterOpen((open) => !open)}
               >
-                {t(`sidebar.kindFilter.${kind}`)}
+                <IconFilter size={13} />
+                <span>{filterOpen ? t('sidebar.filterCollapse') : t('sidebar.filter')}</span>
               </button>
-            ))}
+            </div>
+            {filterOpen && (
+              <div className="sidebar-kind-filter" role="group" aria-label={t('sidebar.kindFilter.label')}>
+                {(['all', 'main', 'ordinary'] as const).map((kind) => (
+                  <button
+                    key={kind}
+                    type="button"
+                    className={`sidebar-kind-pill${kindFilter === kind ? ' active' : ''}`}
+                    aria-pressed={kindFilter === kind}
+                    onClick={() => chooseKindFilter(kind)}
+                  >
+                    <span>{t(`sidebar.kindFilter.${kind}`)}</span>
+                    <span className="sidebar-kind-count">{kindCounts[kind]}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
         {!down && groups}
@@ -973,11 +1170,6 @@ export function Sidebar({
         {/* Standing business that must not scroll away with the sessions: the login-link notice.
             It sits above the buttons, on the float's own fade. */}
         {footerNotice}
-        {compact && !down && (
-          <button className="new-thread" onClick={onNew}>
-            <IconEdit size={19} /> {t('sidebar.newThread')}
-          </button>
-        )}
         {/* The look, the archive, importing and signing out are not everyday things: they live behind this. */}
         <button
           className="round-btn"

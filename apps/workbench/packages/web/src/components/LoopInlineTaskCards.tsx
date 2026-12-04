@@ -39,6 +39,10 @@ export function LoopInlineTaskCards({
             : task.resultSummary;
         const detail = cleanReadableSummary(rawDetail);
         const canOpenThread = Boolean(task.threadId);
+        const sourceText = [agentLabel, task.readonly ? t('mainConv.inlineTasks.readOnly') : '']
+          .filter(Boolean)
+          .join(' · ');
+
         return (
           <button
             key={task.id}
@@ -53,32 +57,27 @@ export function LoopInlineTaskCards({
               else onOpenApprovals();
             }}
           >
-            <span className="loop-inline-task-branch" aria-hidden="true">↳</span>
+            <span className="loop-inline-task-dot-col" aria-hidden="true">
+              {tone === 'error' ? (
+                <span className="loop-inline-task-alert-mark">!</span>
+              ) : (
+                <span className={`loop-inline-task-dot is-${tone}`} />
+              )}
+            </span>
             <span className="loop-inline-task-body">
               <span className="loop-inline-task-head">
                 <span className="loop-inline-task-title">{task.title}</span>
-                <span className="loop-inline-task-chips">
-                  <span className="loop-inline-task-chip">{agentLabel}</span>
-                  {task.readonly && (
-                    <span className="loop-inline-task-chip is-muted">{t('mainConv.inlineTasks.readOnly')}</span>
-                  )}
-                  {activeGrant && (
-                    <span className="loop-inline-task-chip is-supervised">{t('mainConv.inlineTasks.supervised')}</span>
-                  )}
-                </span>
+                {sourceText && <span className="loop-inline-task-src">{sourceText}</span>}
               </span>
               <span className="loop-inline-task-meta">
-                <time dateTime={task.updatedAt}>{timeAgo(task.updatedAt, now)}</time>
-                <span aria-hidden="true">·</span>
                 <span className={`loop-inline-task-status is-${tone}`}>
-                  {tone === 'error' ? (
-                    <span className="loop-inline-task-alert-mark" aria-hidden="true">!</span>
-                  ) : (
-                    <span className="loop-inline-task-dot" aria-hidden="true" />
-                  )}
-                  <span>{statusTextFor(item)}</span>
+                  {statusTextFor(item)}
                 </span>
-                {detail && <span className="loop-inline-task-detail">· {detail}</span>}
+                {activeGrant && (
+                  <span className="loop-inline-task-sup-note">· {t('mainConv.inlineTasks.supervised')}</span>
+                )}
+                <time dateTime={task.updatedAt}>{timeAgo(task.updatedAt, now)}</time>
+                {detail && <span className="loop-inline-task-detail">{detail}</span>}
               </span>
             </span>
             <span className="loop-inline-task-arrow" aria-hidden="true">

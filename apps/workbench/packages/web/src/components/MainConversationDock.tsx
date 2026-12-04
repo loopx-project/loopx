@@ -20,7 +20,7 @@ import {
 } from '../loopx/supervision';
 import { GoalTasks } from './GoalTasks';
 import { CoreActionProposalCard } from './StewardInlineCards';
-import { IconAgents, IconCheck, IconClose, IconList, IconPlus, IconShield } from './icons';
+import { IconClose, IconPlus } from './icons';
 
 export { filterMainDockApprovalCards };
 
@@ -47,6 +47,8 @@ export interface MainConversationDockProps {
 interface ScopedDispatchState {
   formOpen: boolean;
   text: string;
+  agent: string | null;
+  perm: StewardTaskPermissionMode;
   busy: boolean;
   error: string | null;
 }
@@ -60,6 +62,8 @@ interface ScopedApprovalState {
 const EMPTY_DISPATCH_STATE: ScopedDispatchState = {
   formOpen: false,
   text: '',
+  agent: null,
+  perm: 'auto_edit',
   busy: false,
   error: null,
 };
@@ -158,16 +162,19 @@ export function MainConversationDock({
     return other?.id ?? fallbackAgents[0]?.id ?? thread.agent;
   }, [fallbackAgents, thread.agent]);
 
-  const [dispatchAgent, setDispatchAgent] = useState(defaultAgentId);
-  const [dispatchPerm, setDispatchPerm] = useState<StewardTaskPermissionMode>('auto_edit');
-
-  // Scope dispatch and approval in-flight state, errors, and notices strictly by (thread.id, goalId)
+  // Scope dispatch and approval in-flight state, selections, errors, and notices strictly by (thread.id, goalId)
   // so switching loops mid-request never disables another loop's controls or leaks errors across loops.
   const [dispatchByScope, setDispatchByScope] = useState<Record<string, ScopedDispatchState>>({});
   const [approvalByScope, setApprovalByScope] = useState<Record<string, ScopedApprovalState>>({});
   const pendingRequestByScopeRef = useRef<Map<string, { key: string; id: string }>>(new Map());
+  const tabRefs = useRef<Partial<Record<MainDockTab, HTMLButtonElement | null>>>({});
+  const lastTabRef = useRef<MainDockTab | null>(null);
 
   const currentDispatch = dispatchByScope[scopeKey] ?? EMPTY_DISPATCH_STATE;
+  const dispatchAgent = currentDispatch.agent && fallbackAgents.some((a) => a.id === currentDispatch.agent)
+    ? currentDispatch.agent
+    : defaultAgentId;
+  const dispatchPerm = currentDispatch.perm;
   const currentApproval = approvalByScope[scopeKey] ?? EMPTY_APPROVAL_STATE;
   const approvalBusySet = useMemo(() => new Set(currentApproval.busyIds), [currentApproval.busyIds]);
 
@@ -185,19 +192,15 @@ export function MainConversationDock({
     }));
   };
 
-  useEffect(() => {
-    if (!fallbackAgents.some((a) => a.id === dispatchAgent)) {
-      setDispatchAgent(defaultAgentId);
-    }
-  }, [fallbackAgents, dispatchAgent, defaultAgentId]);
-
-  // Esc closes the open dock tray without stopping an active turn in the composer.
+  // Esc closes the open dock tray without stopping an active turn in the composer and returns focus to the trigger tab.
   useEffect(() => {
     if (!openTab || typeof window === 'undefined') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
         setOpenTab(null);
+        const returnTab = lastTabRef.current ?? openTab;
+        tabRefs.current[returnTab]?.focus({ preventScroll: true });
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
@@ -240,6 +243,7 @@ export function MainConversationDock({
   }, [firstApprovalCard]);
 
   const toggleTab = (tab: MainDockTab) => {
+    lastTabRef.current = tab;
     updateApprovalScope(scopeKey, (prev) => ({ ...prev, notice: null, error: null }));
     updateDispatchScope(scopeKey, (prev) => ({ ...prev, error: null }));
     setOpenTab((cur) => (cur === tab ? null : tab));
@@ -257,6 +261,7 @@ export function MainConversationDock({
     try {
       await action();
       if (scopeRef.current === originScope) reloadNow();
+      else onChanged();
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         updateApprovalScope(originScope, (prev) => ({
@@ -264,6 +269,7 @@ export function MainConversationDock({
           notice: t('mainConv.dock.alreadyHandled'),
         }));
         if (scopeRef.current === originScope) reloadNow();
+        else onChanged();
       } else {
         const message = err instanceof Error ? err.message : String(err);
         updateApprovalScope(originScope, (prev) => ({ ...prev, error: message }));
@@ -323,6 +329,7 @@ export function MainConversationDock({
         formOpen: false,
       }));
       if (scopeRef.current === originScope) reloadNow();
+      else onChanged();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       updateDispatchScope(originScope, (prev) => ({
@@ -694,7 +701,11 @@ export function MainConversationDock({
                             token={token}
                             onChanged={reloadNow}
                             onOpenGoal={onOpenGoal}
-                            onDismiss={(proposalId) => api.stewardDismissCoreAction(proposalId).then(() => reloadNow())}
+                            onDismiss={(proposalId) =>
+                              runScopedApprovalAction(`proposal:${proposalId}`, () =>
+                                api.stewardDismissCoreAction(proposalId),
+                              )
+                            }
                           />
                         );
                       }
@@ -718,7 +729,9 @@ export function MainConversationDock({
                         className="main-dock-select"
                         aria-label={t('mainConv.dock.dispatchAgent')}
                         value={dispatchAgent}
-                        onChange={(e) => setDispatchAgent(e.target.value)}
+                        onChange={(e) =>
+                          updateDispatchScope(scopeKey, (prev) => ({ ...prev, agent: e.target.value }))
+                        }
                         disabled={currentDispatch.busy}
                       >
                         {fallbackAgents.map((agent) => (
@@ -729,7 +742,12 @@ export function MainConversationDock({
                         className="main-dock-select"
                         aria-label={t('mainConv.dock.dispatchPermission')}
                         value={dispatchPerm}
-                        onChange={(e) => setDispatchPerm(e.target.value as StewardTaskPermissionMode)}
+                        onChange={(e) =>
+                          updateDispatchScope(scopeKey, (prev) => ({
+                            ...prev,
+                            perm: e.target.value as StewardTaskPermissionMode,
+                          }))
+                        }
                         disabled={currentDispatch.busy}
                       >
                         <option value="auto_edit">{t('mainConv.dock.permAutoEdit')}</option>
@@ -810,6 +828,7 @@ export function MainConversationDock({
       <div className="main-dock-strip">
         <div className="main-dock-capsules" role="tablist" aria-label={t('mainConv.dock.label')}>
           <button
+            ref={(el) => { tabRefs.current.approvals = el; }}
             type="button"
             role="tab"
             aria-selected={openTab === 'approvals'}
@@ -817,7 +836,10 @@ export function MainConversationDock({
             data-testid="main-dock-tab-approvals"
             onClick={() => toggleTab('approvals')}
           >
-            <IconShield size={13} />
+            <span
+              className={`main-dock-cap-dot ${approvalCards.length > 0 ? 'is-att' : 'is-idle'}`}
+              aria-hidden="true"
+            />
             <span>{t('mainConv.dock.approvals')}</span>
             {approvalCards.length > 0 && (
               <span className="main-dock-count is-attention">{approvalCards.length}</span>
@@ -825,6 +847,7 @@ export function MainConversationDock({
           </button>
 
           <button
+            ref={(el) => { tabRefs.current.dispatch = el; }}
             type="button"
             role="tab"
             aria-selected={openTab === 'dispatch'}
@@ -832,7 +855,11 @@ export function MainConversationDock({
             data-testid="main-dock-tab-dispatch"
             onClick={() => toggleTab('dispatch')}
           >
-            <IconAgents size={13} />
+            {inProgressTasks.length > 0 && (
+              <svg className="main-dock-cap-arc" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M2.2 6.6A4 4 0 0 0 6.8 9.8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+              </svg>
+            )}
             <span>{t('mainConv.dock.inProgress')}</span>
             {inProgressTasks.length > 0 && (
               <span className="main-dock-count is-live">{inProgressTasks.length}</span>
@@ -840,6 +867,7 @@ export function MainConversationDock({
           </button>
 
           <button
+            ref={(el) => { tabRefs.current.done = el; }}
             type="button"
             role="tab"
             aria-selected={openTab === 'done'}
@@ -847,12 +875,15 @@ export function MainConversationDock({
             data-testid="main-dock-tab-done"
             onClick={() => toggleTab('done')}
           >
-            <IconCheck size={13} />
+            {doneTasks.length > 0 && (
+              <span className="main-dock-cap-dot is-moss" aria-hidden="true" />
+            )}
             <span>{t('mainConv.dock.done')}</span>
             {doneTasks.length > 0 && <span className="main-dock-count">{doneTasks.length}</span>}
           </button>
 
           <button
+            ref={(el) => { tabRefs.current.todos = el; }}
             type="button"
             role="tab"
             aria-selected={openTab === 'todos'}
@@ -860,9 +891,10 @@ export function MainConversationDock({
             data-testid="main-dock-tab-todos"
             onClick={() => toggleTab('todos')}
           >
-            <IconList size={13} />
             <span>{t('mainConv.dock.todos')}</span>
-            {openTodosCount !== null && <span className="main-dock-count">{openTodosCount}</span>}
+            {openTodosCount !== null && openTodosCount > 0 && (
+              <span className="main-dock-count">{openTodosCount}</span>
+            )}
           </button>
         </div>
       </div>

@@ -138,6 +138,68 @@ export function filterThreadsByKind(threads: Thread[], filter: SidebarKindFilter
   return threads;
 }
 
+export interface SidebarStatusPartition {
+  need: Thread[];
+  working: Thread[];
+  rest: Thread[];
+}
+
+/**
+ * Splits active (non-done) threads into real-data urgent status buckets ("needs you" / "in progress")
+ * and settled threads (which remain grouped under pins, sections, projects, scratch and done).
+ * Empty buckets are omitted by the sidebar renderer.
+ */
+export function partitionSidebarStatusGroups(
+  threads: Thread[],
+  opts: {
+    selectedId: string | null;
+    needsYouGoals?: ReadonlySet<string>;
+    dispatchedChildren?: ReadonlyMap<string, Thread[]>;
+    members?: ReadonlyMap<string, Thread[]>;
+  },
+): SidebarStatusPartition {
+  const need: Thread[] = [];
+  const working: Thread[] = [];
+  const rest: Thread[] = [];
+
+  for (const thread of threads) {
+    if (thread.doneAt || thread.external) {
+      rest.push(thread);
+      continue;
+    }
+    const goalId = thread.loopxInfo?.goalId ?? goalOf(thread)?.goalId ?? null;
+    const dispatched = opts.dispatchedChildren?.get(thread.id) ?? [];
+    const team = opts.members?.get(thread.id) ?? [];
+    const childWaiting = dispatched.some((c) => c.waiting) || team.some((c) => c.waiting);
+    const goalWaiting = Boolean(goalId && opts.needsYouGoals?.has(goalId));
+    const unreadError = thread.status === 'error' && thread.unread && thread.id !== opts.selectedId;
+
+    if (thread.waiting || childWaiting || goalWaiting || unreadError) {
+      need.push(thread);
+      continue;
+    }
+
+    const childRunning = dispatched.some((c) => c.status === 'running') || team.some((c) => c.status === 'running');
+    if (thread.status === 'running' || childRunning) {
+      working.push(thread);
+      continue;
+    }
+
+    rest.push(thread);
+  }
+
+  const byRecentActivity = (a: Thread, b: Thread) => {
+    const ta = a.updatedAt || a.createdAt || '';
+    const tb = b.updatedAt || b.createdAt || '';
+    return tb > ta ? 1 : tb < ta ? -1 : 0;
+  };
+  need.sort(byRecentActivity);
+  working.sort(byRecentActivity);
+  rest.sort(byRecentActivity);
+
+  return { need, working, rest };
+}
+
 /** A thread appears exactly once: under "pinned" if pinned, else under its section if it has one,
  * else under its project (working directory). Threads keep the order they arrive in.
  *
@@ -204,6 +266,7 @@ export function locateThreadInSidebar(
   members?: Map<string, Thread[]>,
   forks?: Map<string, ForkSubchatItem[]>,
   dispatched?: Map<string, Thread[]>,
+  urgent?: Pick<SidebarStatusPartition, 'need' | 'working'> | null,
 ): SidebarLocation | null {
   if (!selectedId) return null;
   const matchIn = (list: Thread[]): { parallelParentId: string | null } | null => {
@@ -216,6 +279,12 @@ export function locateThreadInSidebar(
     }
     return null;
   };
+  if (urgent) {
+    const needHit = matchIn(urgent.need);
+    if (needHit) return { groupKey: 'status:need', ...needHit, inDone: false };
+    const workingHit = matchIn(urgent.working);
+    if (workingHit) return { groupKey: 'status:working', ...workingHit, inDone: false };
+  }
   const pinned = matchIn(model.pinned);
   if (pinned) return { groupKey: 'pinned', ...pinned, inDone: false };
   for (const { section, threads } of model.sections) {

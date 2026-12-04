@@ -487,11 +487,20 @@ export function useLoopMatterState(params: {
   const onApprovalsNeededRef = useRef(onApprovalsNeeded);
   onApprovalsNeededRef.current = onApprovalsNeeded;
 
-  const [surface, setSurface] = useState<StewardSurfaceSnapshot | null>(null);
-  const [tasks, setTasks] = useState<StewardTaskRecord[]>([]);
+  const [snapshot, setSnapshot] = useState<{
+    scopeKey: string;
+    surface: StewardSurfaceSnapshot | null;
+    tasks: StewardTaskRecord[];
+    grants: StewardSupervisionGrant[];
+    loaded: boolean;
+  }>({
+    scopeKey: '',
+    surface: null,
+    tasks: [],
+    grants: [],
+    loaded: false,
+  });
   const [supervisionStatus, setSupervisionStatus] = useState<StewardSupervisionStatus | null>(null);
-  const [grants, setGrants] = useState<StewardSupervisionGrant[]>([]);
-  const [loadedScopeKey, setLoadedScopeKey] = useState('');
   const [localReload, setLocalReload] = useState(0);
   const [supervisionByScope, setSupervisionByScope] = useState<Record<string, ScopedSupervisionUiState>>({});
   const [standingIntentByScope, setStandingIntentByScope] = useState<Record<string, LoopStandingSupervisionIntent | null>>({});
@@ -499,14 +508,23 @@ export function useLoopMatterState(params: {
   standingIntentByScopeRef.current = standingIntentByScope;
 
   const inFlightSupervisionRef = useRef<Map<string, Promise<LoopSupervisionOutcome | null>>>(new Map());
+  const opSeqByScopeRef = useRef<Map<string, number>>(new Map());
   const attemptedAutoGrantsRef = useRef<Map<string, Set<string>>>(new Map());
   const reconcilingRef = useRef<Set<string>>(new Set());
 
+  // Synchronously project only data fetched for the active scopeKey so switching loops
+  // never flashes another loop's approvals, tasks, grants, or recent events for even one render frame.
+  const surface = snapshot.scopeKey === scopeKey ? snapshot.surface : null;
+  const tasks = snapshot.scopeKey === scopeKey ? snapshot.tasks : [];
+  const grants = snapshot.scopeKey === scopeKey ? snapshot.grants : [];
+  const loadedForScope = Boolean(scopeKey) && snapshot.scopeKey === scopeKey && snapshot.loaded;
+
   useEffect(() => {
-    setSurface(null);
-    setTasks([]);
-    setGrants([]);
-    setLoadedScopeKey('');
+    setSnapshot((prev) =>
+      prev.scopeKey === scopeKey
+        ? prev
+        : { scopeKey, surface: null, tasks: [], grants: [], loaded: false },
+    );
     if (scopeKey && !(scopeKey in standingIntentByScopeRef.current)) {
       const saved = readLoopStandingIntent(scopeKey);
       setStandingIntentByScope((prev) => (scopeKey in prev ? prev : { ...prev, [scopeKey]: saved }));
@@ -528,12 +546,17 @@ export function useLoopMatterState(params: {
         : Promise.resolve(null),
     ]).then(([nextSurface, nextTasks, nextSup, nextGrants]) => {
       if (ctrl.signal.aborted || scopeRef.current !== expectedScope) return;
-      if (nextSurface) setSurface(nextSurface);
-      if (nextTasks) setTasks(nextTasks.tasks);
       if (nextSup) setSupervisionStatus(nextSup);
-      if (nextGrants) setGrants(nextGrants.grants);
-      else if (nextSup) setGrants(nextSup.activeGrants);
-      setLoadedScopeKey(expectedScope);
+      setSnapshot((prev) => {
+        const same = prev.scopeKey === expectedScope;
+        return {
+          scopeKey: expectedScope,
+          surface: nextSurface ?? (same ? prev.surface : null),
+          tasks: nextTasks ? nextTasks.tasks : (same ? prev.tasks : []),
+          grants: nextGrants ? nextGrants.grants : nextSup ? nextSup.activeGrants : (same ? prev.grants : []),
+          loaded: true,
+        };
+      });
     });
     return () => ctrl.abort();
   }, [active, api, goalId, thread?.id, scopeKey, refreshTick, localReload]);
@@ -549,7 +572,7 @@ export function useLoopMatterState(params: {
 
   // Bridge newly spawned tasks in THIS loop when a per-loop standing intent is armed while this loop is open/reopened.
   useEffect(() => {
-    if (!active || !api || !scopeKey || loadedScopeKey !== scopeKey || !standingIntent) return;
+    if (!active || !api || !scopeKey || !loadedForScope || !standingIntent) return;
     if (typeof api.stewardGrantTaskSupervision !== 'function') return;
     if (reconcilingRef.current.has(scopeKey)) return;
     if (
@@ -599,12 +622,13 @@ export function useLoopMatterState(params: {
             },
           }));
           if (scopeRef.current === originScope) reloadNow();
+          else onChangedRef.current();
         }
       } finally {
         reconcilingRef.current.delete(originScope);
       }
     })();
-  }, [active, api, scopeKey, loadedScopeKey, standingIntent, tasks, grants, reloadNow]);
+  }, [active, api, scopeKey, loadedForScope, standingIntent, tasks, grants, reloadNow]);
 
   const approvalCards = useMemo(() => filterMainDockApprovalCards(surface), [surface]);
   const approvalThreadIds = useMemo(() => {
@@ -691,6 +715,9 @@ export function useLoopMatterState(params: {
         return existing;
       }
 
+      const opSeq = (opSeqByScopeRef.current.get(originScope) ?? 0) + 1;
+      opSeqByScopeRef.current.set(originScope, opSeq);
+
       const hadStandingIntent = Boolean(
         standingIntentByScopeRef.current[originScope] ?? readLoopStandingIntent(originScope),
       );
@@ -722,6 +749,11 @@ export function useLoopMatterState(params: {
               ? { ...rawOutcome, clearedStandingIntent: hadStandingIntent }
               : rawOutcome;
 
+          // Ignore stale out-of-order resolution if a newer supervise/revoke superseded this one in the same loop.
+          if (opSeqByScopeRef.current.get(originScope) !== opSeq) {
+            return outcome;
+          }
+
           if (mode === 'supervise') {
             const nextIntent: LoopStandingSupervisionIntent = {
               armedAt: outcome.executedAt,
@@ -744,10 +776,15 @@ export function useLoopMatterState(params: {
           if (scopeRef.current === originScope) {
             reloadNow();
             if (outcome.stoppedForApproval) onApprovalsNeededRef.current?.();
+          } else {
+            onChangedRef.current();
           }
           return outcome;
         })
         .catch((err) => {
+          if (opSeqByScopeRef.current.get(originScope) !== opSeq) {
+            return null;
+          }
           const message = err instanceof Error ? err.message : String(err);
           setSupervisionByScope((prev) => ({
             ...prev,

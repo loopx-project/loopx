@@ -8,13 +8,13 @@
 ### 1.1 主对话即真实 LoopX Goal 会话
 - **归属实体**：主对话不新建平行的 `conversation_kind` 线程表，而是直接绑定真实 LoopX Goal（`LoopxBindings` 的 `<dataDir>/loopx-threads.json` 与线程 `loopx` / `loopxInfo` 投影，携带稳定 `goalId`、`workspace` 与 `permission`）。
 - **免手选 LoopX（定名小写 `loop`）**：
-  - 侧栏一级入口提供 **「新 loop」**（`Sidebar.tsx`、`⌘K` 命令面板及折叠侧栏顶栏按钮同步提供），同时移除旧输入框上的手选 `<LoopxToggle>` 按钮；侧栏仅柔化左上角 LoopX 品牌图标，不改动其他图标。
+  - 侧栏顶栏统一为单个可访问名称为 **「新建」** 的入口（`Sidebar.tsx`，复用 `<Menu>` 展开 **「新 loop」** 与 **「新对话」**，单模式直达「新对话」，同时移除侧栏常驻创建按钮与手机底部悬浮「新对话」胶囊；`⌘K` 命令面板及折叠侧栏顶栏按钮同步提供）；仅柔化左上角 LoopX 品牌图标（浅色/深色均降低饱和与对比），不改动其他图标。
   - 点击「新 loop」即进入 `draftMain` 状态：自动清理 `draftTeam` 与无项目 `scratch`、优先选中支持 Goal 的 Agent、在输入栏保留必要的 `<GoalPermissionPicker>`（`read_only` / `workspace_auto`）与 `<ProjectPicker>`（支持当前项目及既有「新建项目」流程）。
   - 发送首条消息时，自动走既有 `POST /api/loopx/launch/preview` → `<GoalConfirm>` → `POST /api/loopx/launch/apply` 创建真实 LoopX Goal 并绑定 `loop` 线程。
   - **失败显式呈现、绝不静默降级**：当 Core 不可达（`loopx_core_unavailable`）、项目未授权（`workspace_not_granted`）或当前 Agent 不支持 Goal 时，复用 `<GoalConfirm>` 原有错误态与引导，绝不静默降级为普通会话。
 - **既有入口与历史数据兼容**：
   - 保留「新对话」（普通会话）与「LoopX 管家」（全局 Steward 收件箱）入口，不破坏既有操作路径。
-  - 历史普通会话、历史 Goal 会话与扫描到的本机 Goal 会话直接通过 `isLoopxRow(thread)` 归类，侧栏支持 **全部 / loop / 普通** 三态筛选（持久化在 `localStorage`），刷新、重开后归属稳定。
+  - 历史普通会话、历史 Goal 会话与扫描到的本机 Goal 会话直接通过 `isLoopxRow(thread)` 归类；侧栏按需在「筛选」后展开 **全部 / loop / 普通** 三态筛选（按实际展示会话集含多机聚合计算计数，持久化在 `localStorage`，收起态保留一键清除芯片）。默认状态视图按真实数据分为 **要你处理 / 进行中 / 最近**（空组自动收起不占位），其中 **置顶** 维持原语义，**最近** 组内按最近活动顺序保留真实分区、项目名称及 `+` / 菜单等既有操作，同时保留「LoopX 管家」「看板」与溢出入口可达。
 
 ## 2. 复用的既有服务与最小扩展边界
 
@@ -38,15 +38,15 @@
      - **关闭页面 / 跨设备边界**：已补授成功并落入 SQLite 的按任务授权在关闭页面后仍由后台调度器持续跟进；但关闭页面期间或跨设备在该 `loop` 下新派出的子任务，后端不会在无人打开本浏览器时自动继承，须待本浏览器重开该 `loop` 后自动补授（或未来后端新增服务端 per-loop 授权）。撤销授权或说「停止督办」时同步清除该 `loop` 意图并撤销该 `loop` 全部生效任务授权。
    - **真实状态与权限边界**：分子与分母严格同源（仅统计当前可督办子任务集合中的已授权数，`active <= eligible`）；全量授权或零任务已登记且全局已开启时顶栏切为状态按钮而不再重复突出「帮我督办」主按钮；明确区分全局「管家自动督办」开关（未开启时仅记录本 `loop` 子任务授权、不虚报自动巡检已运行，并提供「前往通用设置」引导，绝不静默改动全局开关影响其他项目）；只读子任务仅授予 `['retry', 'continue']` 不扩写权限；存在待审批/待确认项时停在审批前，绝不自动放行审批；连点去重、同授权幂等、切 `loop` 互不阻塞/不串回执；撤销仅撤销本 `loop` 任务授权。
 2. **对话流内联子任务卡**（`<LoopInlineTaskCards>`）：
-   - 直接在 `loop` 对话流中呈现真实 `StewardTaskRecord` 卡片（相对时间不折行、Agent 芯片、只读/已授权督办真实芯片、状态点与点击直达子会话 `↗`），通过 `cleanReadableSummary()` 过滤原始 closeout 模板与内部派工 UUID（无可读摘要时隐藏摘要片段），不伪造未知字段（后端未持久化新建/续接唤醒模式故不虚构该角标）：
-     - `waiting` / `awaiting_approval` → `需要你`（蓝点）
-     - `running` → `工作中`（琥珀点）；`queued_workspace` → `排队中`
-     - `idle` 且位于 `stewardReviewing` → `待验收`
-     - `failed` / `cancelled` → `已中断`（红 `!` + 真实错误信息）
+   - 直接在 `loop` 对话流中以无外框轻量任务行呈现真实 `StewardTaskRecord`（相对时间不折行、语义状态圆点、内联 Agent/只读来源文字、已授权督办提示与直达子会话 `↗`），通过 `cleanReadableSummary()` 过滤原始 closeout 模板与内部派工 UUID（无可读摘要时隐藏摘要片段），不伪造未知字段（后端未持久化新建/续接唤醒模式故不虚构该角标）：
+     - `waiting` / `awaiting_approval` → `需要你`（`--warn`）
+     - `running` → `工作中`（`--positive`）；`queued_workspace` → `排队中`
+     - `idle` 且位于 `stewardReviewing` → `待验收`（`--loopx-blue`）
+     - `failed` / `cancelled` → `已中断`（`--danger` + 真实错误信息）
      - `user_intervened` → `已接管`；其余 `idle` / `completed` → `已完成`
-3. **底部精简状态筛选栏**（`<MainConversationDock>`）：
+3. **底部雾蓝（Neon 方案 A）无框状态胶囊栏**（`<MainConversationDock>`）：
    - 合并重复审批入口：提醒条仅保留单个「去处理」按钮打开「要你处理」抽屉，抽屉内每条审批提供真实裁决按钮 + 单个子会话跳转链接。
-   - 胶囊条改为手机友好的 **要你处理 N / 进行中 N / 已完成 N / 待办 N**，移除输入框旁重复的 Goal 标题芯片；手动派工表单默认收起在「进行中」抽屉右上角「手动派工」按钮后；派工在途状态、输入与错误按 `(thread.id, goalId)` 隔离（修复 PR #10072 评审意见 #1）；`Esc` 关闭抽屉且不中断正在进行的对话轮次。
+   - 采用用户选定的 **雾蓝（Mist Blue，Neon 方案 A）** 底部胶囊：**要你处理 N / 进行中 N / 已完成 N / 待办 N**；移除底部细灰分割线（`border-top: 0`）与胶囊常驻描边（`border: 0`），用浅雾蓝/深雾蓝区分待处理与选中态、用独立中性 `:focus-visible` 聚焦环将键盘焦点与状态文字语义分离，手机 390px 单行排布且按钮高度 `>= 34px`；移除输入框旁重复的 Goal 标题芯片；手动派工表单默认收起在「进行中」抽屉右上角「手动派工」按钮后；派工在途状态、Agent/权限选择、输入与错误及审批动作均按 `(thread.id, goalId)` 隔离；`Esc` 关闭抽屉并将焦点还回触发胶囊，且不中断正在进行的对话轮次。
 4. **侧栏折叠与返回**：由 `loop` 派出的活跃子线程自动折叠在该 `loop` 行下方；子线程等待审核时父行同步亮起等待圆点；打开子线程后顶栏显示「← loop · 标题」。
 
 ## 4. 归属、权限与并发边界
@@ -54,7 +54,7 @@
 - **跨事项严格隔离与过滤顺序**：
   - 后端：`resolveMainScope({ goalId, parentThreadId })` 统一校验归属合法性，拒绝不存在的父线程（`404 parent_thread_not_found`）、未绑定 Goal 的普通线程（`409 parent_thread_not_bound_to_goal`）以及 `goalId` 与父绑定错配（`409 parent_goal_mismatch`）。
   - 过滤先于截断：`scopeThreadIds` / `scopeTaskIds` 无 `LIMIT` 查询所属子会话，并联合 `loopx.bindings.threadsOf(goalId)` 涵盖被绑定 Goal 线程本身与全部合法子会话；`StewardInboxService` 的 `listConcerns` / `listFollowups` / `countDueFollowups` 与 `StewardDispatchService.listTasks` 均在 SQL `WHERE` 归属过滤后再 `LIMIT` 截断，其他事项或历史普通线程数据绝不串入或挤占。
-  - 前端：`MainConversationDock` 在 `thread.id` / `goalId` 切换时立即清空旧态并使用 `AbortController` + 作用域 ref 丢弃过期响应；`<GoalTasks key={goalId} />` 强制重建。
+  - 前端：`useLoopMatterState` 以 `(thread.id, goalId)` 为键同步投影作用域快照（切换 `loop` 当帧即刻清零旧事项数据，避免 1 帧跨事项闪现），并对 `supervise`/`revoke` 引入按作用域单调序号防乱序回写覆盖；`MainConversationDock` 使用 `AbortController` + 作用域 ref 丢弃过期响应并将派工选项与提案忽略动作纳入作用域隔离；`<GoalTasks key={goalId} />` 强制重建。
 - **权限边界与服务端 Binding 权威**：
   - 主对话 model-side dispatch 经 `LOOCHAT_MAIN_TOKEN` 访问 `stewardServer` 时，**完全由服务端 `LoopxBinding` 决定** `parentThreadId`、`goalId`、`workspace` 边界与父权限上限：
     - 忽略客户端自报的 `returnRoute` / `repo`；`cwd` 必须落在 `binding.workspace` 目录树内，越界返回 `403 cwd_outside_goal_workspace`。

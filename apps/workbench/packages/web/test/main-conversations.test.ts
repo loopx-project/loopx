@@ -16,7 +16,8 @@ registerHooks({
   },
 });
 
-const { filterThreadsByKind, isLoopxRow } = await import('../src/sidebar.js');
+const { filterThreadsByKind, isLoopxRow, partitionSidebarStatusGroups } = await import('../src/sidebar.js');
+const { Sidebar } = await import('../src/components/Sidebar.js');
 const { MainConversationDock, filterMainDockApprovalCards } = await import('../src/components/MainConversationDock.js');
 const { LoopSupervisionBar } = await import('../src/components/LoopSupervisionBar.js');
 const { LoopInlineTaskCards } = await import('../src/components/LoopInlineTaskCards.js');
@@ -977,6 +978,365 @@ test('zero-subtask standing intent bridges subsequent same-loop tasks (respectin
       await tick();
     });
     assert.deepEqual(grantedCalls, [{ taskId: 'ta-ro', actions: ['retry', 'continue'] }]);
+    renderer.unmount();
+  } finally {
+    if (prevStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
+    }
+  }
+});
+
+test('partitionSidebarStatusGroups groups real waiting/running threads and keeps empty buckets empty', () => {
+  const waitingLoop = makeThread({ id: 'th-wait', title: 'Waiting loop', loopxInfo: { goalId: 'g-wait', goalTitle: 'Waiting loop', basis: 'workbench', source: 'launch' } });
+  const runningLoop = makeThread({ id: 'th-run', title: 'Running loop', status: 'running', loopxInfo: { goalId: 'g-run', goalTitle: 'Running loop', basis: 'workbench', source: 'launch' } });
+  const parentWithWaitingChild = makeThread({ id: 'th-parent', title: 'Parent loop', loopxInfo: { goalId: 'g-p', goalTitle: 'Parent loop', basis: 'workbench', source: 'launch' } });
+  const waitingChild = makeThread({ id: 'th-child', title: 'Child wait', waiting: true });
+  const quietChat = makeThread({ id: 'th-quiet', title: 'Quiet chat' });
+  const doneLoop = makeThread({ id: 'th-done', title: 'Done loop', doneAt: '2026-12-04T09:00:00Z', waiting: true });
+
+  const partitioned = partitionSidebarStatusGroups(
+    [waitingLoop, runningLoop, parentWithWaitingChild, quietChat, doneLoop],
+    {
+      selectedId: null,
+      needsYouGoals: new Set(['g-wait']),
+      dispatchedChildren: new Map([['th-parent', [waitingChild]]]),
+    },
+  );
+  assert.deepEqual(partitioned.need.map((t) => t.id), ['th-wait', 'th-parent']);
+  assert.deepEqual(partitioned.working.map((t) => t.id), ['th-run']);
+  assert.deepEqual(partitioned.rest.map((t) => t.id), ['th-quiet', 'th-done']);
+
+  const allQuiet = partitionSidebarStatusGroups([quietChat], { selectedId: null });
+  assert.equal(allQuiet.need.length, 0);
+  assert.equal(allQuiet.working.length, 0);
+  assert.deepEqual(allQuiet.rest.map((t) => t.id), ['th-quiet']);
+});
+
+test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when both) and counts displayed multi-host sessions accurately', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const storageMap = new Map<string, string>();
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      innerWidth: 1280,
+      innerHeight: 800,
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { storageMap.set(k, v); },
+      removeItem: (k: string) => { storageMap.delete(k); },
+    },
+  });
+
+  try {
+    let directNewClicks = 0;
+    const localLoop = makeThread({ id: 'local-loop', title: 'Local loop', loopxInfo: { goalId: 'g-1', goalTitle: 'Local loop', basis: 'workbench', source: 'launch' } });
+    const remoteChat = makeThread({ id: 'remote-chat', title: 'Remote chat' });
+    const remoteTeamLead = makeThread({ id: 'remote-lead', title: 'Remote lead', coordination: { rootId: 'remote-lead', children: 1, paused: false, retired: false } });
+    const remoteTeamMember = makeThread({ id: 'remote-member', title: 'Remote member', coordination: { rootId: 'remote-lead', children: 0, paused: false, retired: false } });
+
+    // Single-mode (no onNewMain): clicking 新建 invokes onNew directly without aria-haspopup="menu".
+    let singleRenderer!: ReactTestRenderer;
+    await act(async () => {
+      singleRenderer = create(
+        createElement(Sidebar, {
+          threads: [localLoop],
+          sections: [],
+          agents: [],
+          selectedId: null,
+          onSelect() {},
+          onNew: () => { directNewClicks += 1; },
+          onNewIn() {},
+          onThreadMenu() {},
+          onSectionMenu() {},
+          onNewSection() {},
+          onOpenSettings() {},
+        }),
+      );
+      await tick();
+    });
+    const singleBtn = singleRenderer.root.findByProps({ 'data-testid': 'sidebar-new-btn' });
+    assert.equal(singleBtn.props['aria-haspopup'], undefined);
+    await act(async () => {
+      singleBtn.props.onClick({ currentTarget: { getBoundingClientRect: () => ({ right: 200, bottom: 40 }) } });
+      await tick();
+    });
+    assert.equal(directNewClicks, 1);
+    singleRenderer.unmount();
+
+    // Dual-mode + merged multi-host view: counts reflect displayed merged rows (excluding folded team member).
+    let mergedRenderer!: ReactTestRenderer;
+    await act(async () => {
+      mergedRenderer = create(
+        createElement(Sidebar, {
+          threads: [localLoop],
+          merged: [
+            { hostId: null, label: 'Local', state: 'live', at: '2026-12-04T10:00:00Z', threads: [localLoop] },
+            { hostId: 'host-2', label: 'Remote', state: 'live', at: '2026-12-04T10:00:00Z', threads: [remoteChat, remoteTeamLead, remoteTeamMember] },
+          ],
+          sections: [],
+          agents: [],
+          selectedId: null,
+          onSelect() {},
+          onNew() {},
+          onNewMain() {},
+          onNewIn() {},
+          onThreadMenu() {},
+          onSectionMenu() {},
+          onNewSection() {},
+          onOpenSettings() {},
+        }),
+      );
+      await tick();
+    });
+    const dualBtn = mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-new-btn' });
+    assert.equal(dualBtn.props['aria-haspopup'], 'menu');
+    // Filter bar starts collapsed; clicking toggle opens pills with exact displayed counts (All=3, loop=1, Chat=2).
+    assert.equal(mergedRenderer.root.findAllByProps({ className: 'sidebar-kind-filter' }).length, 0);
+    await act(async () => {
+      mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-kind-filter-toggle' }).props.onClick();
+      await tick();
+    });
+    const counts = mergedRenderer.root
+      .findAllByProps({ className: 'sidebar-kind-count' })
+      .map((node) => node.children.join(''));
+    assert.deepEqual(counts, ['3', '1', '2']);
+    mergedRenderer.unmount();
+
+    // Default Sidebar groups: need + working + pinned (original semantics) + recent (with projects/sections/+ preserved in recent-activity order), omitting empty groups.
+    const needThread = makeThread({ id: 'th-need', title: 'Needs you', waiting: true, updatedAt: '2026-12-04T10:05:00Z' });
+    const workingThread = makeThread({ id: 'th-work', title: 'Working', status: 'running', updatedAt: '2026-12-04T10:04:00Z' });
+    const pinnedThread = makeThread({ id: 'th-pin', title: 'Pinned', pinned: true, updatedAt: '2026-12-04T10:03:00Z' });
+    const recentOlder = makeThread({ id: 'th-old', title: 'Older recent', cwd: '/work/alpha', cwdReal: '/work/alpha', updatedAt: '2026-12-04T09:00:00Z' });
+    const recentNewer = makeThread({ id: 'th-new', title: 'Newer recent', cwd: '/work/beta', cwdReal: '/work/beta', updatedAt: '2026-12-04T10:02:00Z' });
+    const recentSection = makeThread({ id: 'th-sec', title: 'Section thread', sectionId: 'sec-1', updatedAt: '2026-12-04T10:01:00Z' });
+
+    let groupedRenderer!: ReactTestRenderer;
+    await act(async () => {
+      groupedRenderer = create(
+        createElement(Sidebar, {
+          threads: [recentOlder, needThread, workingThread, pinnedThread, recentSection, recentNewer],
+          sections: [{ id: 'sec-1', name: '专题', position: 1 }],
+          agents: [],
+          selectedId: null,
+          onSelect() {},
+          onNew() {},
+          onNewMain() {},
+          onNewIn() {},
+          onThreadMenu() {},
+          onSectionMenu() {},
+          onNewSection() {},
+          onOpenSettings() {},
+        }),
+      );
+      await tick();
+    });
+    const needGroup = groupedRenderer.root.findByProps({ 'data-status-group': 'need' });
+    const workingGroup = groupedRenderer.root.findByProps({ 'data-status-group': 'working' });
+    const recentGroup = groupedRenderer.root.findByProps({ 'data-status-group': 'recent' });
+    assert.equal(needGroup.findAllByProps({ 'data-thread-id': 'th-need' }).length, 1);
+    assert.equal(workingGroup.findAllByProps({ 'data-thread-id': 'th-work' }).length, 1);
+    // Pinned stays in its own top-level group, not inside Recent.
+    assert.equal(recentGroup.findAllByProps({ 'data-thread-id': 'th-pin' }).length, 0);
+    assert.equal(groupedRenderer.root.findAllByProps({ 'data-thread-id': 'th-pin' }).length, 1);
+    // Recent preserves sections + projects + their "+" actions, ordered by most recent activity (beta before alpha).
+    assert.equal(recentGroup.findByProps({ className: 'group-status-count is-recent' }).children.join(''), '3');
+    const recentProjectNames = recentGroup
+      .findAllByProps({ className: 'group-name' })
+      .map((n) => n.children.join(''));
+    assert.deepEqual(recentProjectNames, ['专题', 'beta', 'alpha']);
+    assert.ok(recentGroup.findAllByProps({ className: 'group-add' }).length >= 3);
+    groupedRenderer.unmount();
+
+    // Empty thread list must NOT render empty need/working/recent group headers.
+    let emptyRenderer!: ReactTestRenderer;
+    await act(async () => {
+      emptyRenderer = create(
+        createElement(Sidebar, {
+          threads: [],
+          sections: [],
+          agents: [],
+          selectedId: null,
+          onSelect() {},
+          onNew() {},
+          onNewMain() {},
+          onNewIn() {},
+          onThreadMenu() {},
+          onSectionMenu() {},
+          onNewSection() {},
+          onOpenSettings() {},
+        }),
+      );
+      await tick();
+    });
+    assert.equal(emptyRenderer.root.findAllByProps({ 'data-status-group': 'need' }).length, 0);
+    assert.equal(emptyRenderer.root.findAllByProps({ 'data-status-group': 'working' }).length, 0);
+    assert.equal(emptyRenderer.root.findAllByProps({ 'data-status-group': 'recent' }).length, 0);
+    emptyRenderer.unmount();
+  } finally {
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (prevStorage) Object.defineProperty(globalThis, 'localStorage', prevStorage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  }
+});
+
+test('useLoopMatterState synchronously isolates data on scope switch and drops stale out-of-order supervise resolution after revoke', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  const storageMap = new Map<string, string>();
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { storageMap.set(k, v); },
+      removeItem: (k: string) => { storageMap.delete(k); },
+    },
+  });
+
+  try {
+    const threadA = makeThread({ id: 'th-a', title: 'Loop A' });
+    const threadB = makeThread({ id: 'th-b', title: 'Loop B' });
+    const taskA = makeTask({ id: 'ta-1', title: 'Loop A task', status: 'running' });
+
+    let resolveSlowGrant: ((g: StewardSupervisionGrant) => void) | null = null;
+    const observedOnRender: Array<{ goalId: string; taskCount: number; approvalCount: number }> = [];
+    let latestState: ReturnType<typeof useLoopMatterState> | null = null;
+
+    const fakeApi = {
+      demo: false,
+      stewardSurface: async (opts?: { goalId?: string }) =>
+        opts?.goalId === 'goal-a'
+          ? emptySurface({
+              supervisionEnabled: true,
+              inlineCards: [
+                {
+                  id: 'approval:ap-a',
+                  kind: 'thread_approval',
+                  approvalId: 'ap-a',
+                  threadId: 'child-ta-1',
+                  threadTitle: 'Loop A task',
+                  title: 'Run cmd',
+                  options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+                },
+              ],
+            })
+          : emptySurface({ supervisionEnabled: true }),
+      stewardTasks: async (opts?: { goalId?: string }) => ({
+        tasks: opts?.goalId === 'goal-a' ? [taskA] : [],
+      }),
+      stewardSupervisionStatus: async (): Promise<StewardSupervisionStatus> => ({
+        enabled: true,
+        intervalMs: 30_000,
+        maxTransientRetries: 1,
+        maxReviewReworkRounds: 1,
+        noProgressThreshold: 3,
+        activeGrants: [],
+        activeAlerts: [],
+        pendingQuestions: [],
+        escalatedReviews: [],
+        scheduledRetries: [],
+        recentEvents: [],
+      }),
+      stewardSupervisionGrants: async () => ({ grants: [] }),
+      stewardGrantTaskSupervision: () =>
+        new Promise<StewardSupervisionGrant>((resolve) => {
+          resolveSlowGrant = resolve;
+        }),
+      stewardRevokeTaskSupervision: async (taskId: string) => ({ ok: true, taskId, grant: null }),
+    } as unknown as Api;
+
+    function Probe(props: { thread: Thread; goalId: string }) {
+      const state = useLoopMatterState({
+        api: fakeApi,
+        thread: props.thread,
+        goalId: props.goalId,
+        threads: [threadA, threadB],
+        refreshTick: 0,
+        onChanged: () => {},
+      });
+      latestState = state;
+      observedOnRender.push({
+        goalId: props.goalId,
+        taskCount: state.tasks.length,
+        approvalCount: state.approvalCards.length,
+      });
+      return null;
+    }
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(createElement(Probe, { thread: threadA, goalId: 'goal-a' }));
+      await tick();
+      await tick();
+    });
+    assert.equal(latestState!.tasks.length, 1);
+    assert.equal(latestState!.approvalCards.length, 1);
+
+    // Switching directly from Loop A to Loop B must NEVER render Loop A's tasks/approvals under goal-b, even on the first synchronous render frame!
+    observedOnRender.length = 0;
+    await act(async () => {
+      renderer.update(createElement(Probe, { thread: threadB, goalId: 'goal-b' }));
+      await tick();
+      await tick();
+    });
+    assert.ok(observedOnRender.length > 0);
+    for (const snap of observedOnRender) {
+      assert.equal(snap.goalId, 'goal-b');
+      assert.equal(snap.taskCount, 0, 'Loop A tasks must never flash on Loop B render frame');
+      assert.equal(snap.approvalCount, 0, 'Loop A approvals must never flash on Loop B render frame');
+    }
+
+    // Switch back to Loop A, start slow supervise, then issue revoke BEFORE supervise finishes:
+    // the late supervise resolution must NOT re-arm standingIntent or overwrite the revoke receipt!
+    await act(async () => {
+      renderer.update(createElement(Probe, { thread: threadA, goalId: 'goal-a' }));
+      await tick();
+      await tick();
+    });
+    let slowSupervisePromise!: Promise<unknown>;
+    await act(async () => {
+      slowSupervisePromise = latestState!.runSupervision('supervise', 'top_bar');
+      await tick();
+    });
+    assert.ok(resolveSlowGrant, 'slow supervise grant should be in flight');
+
+    await act(async () => {
+      await latestState!.runSupervision('revoke', 'chat_input');
+      await tick();
+    });
+    assert.equal(latestState!.standingIntent, null);
+    assert.equal(latestState!.supervisionUi.receipt?.mode, 'revoke');
+
+    await act(async () => {
+      resolveSlowGrant!({
+        taskId: 'ta-1',
+        threadId: 'child-ta-1',
+        scopeCwd: '/tmp/proj',
+        scopeRevision: 'r1',
+        actions: ['retry', 'continue', 'review', 'rework'],
+        grantedAt: '2026-12-04T10:00:00Z',
+        revokedAt: null,
+        revokedReason: null,
+        updatedAt: '2026-12-04T10:00:00Z',
+      });
+      await slowSupervisePromise;
+      await tick();
+    });
+    assert.equal(latestState!.standingIntent, null, 'stale supervise completion must not re-arm standingIntent after revoke');
+    assert.equal(latestState!.supervisionUi.receipt?.mode, 'revoke', 'stale supervise completion must not overwrite newer revoke receipt');
     renderer.unmount();
   } finally {
     if (prevStorage === undefined) {

@@ -260,6 +260,9 @@ const rewritePrompt = (text) => {
   if (text.includes('Task: 核对风控依赖安装') && !text.includes('approve')) {
     return text + '\\napprove';
   }
+  if (text.includes('Task: 整理本周核心看板口径') && !text.includes('slow')) {
+    return text + '\\nslow';
+  }
   return text;
 };
 
@@ -342,6 +345,12 @@ async function snap(name, targetPage = page) {
   await targetPage.screenshot({ path: join(shotDir, `${name}.png`), fullPage: false });
 }
 
+async function pickFromNewMenu(targetPage, sidebar, label) {
+  await sidebar.getByRole('button', { name: '新建', exact: true }).click();
+  await targetPage.getByRole('menuitem', { name: label, exact: true }).waitFor({ timeout: 5_000 });
+  await targetPage.getByRole('menuitem', { name: label, exact: true }).click();
+}
+
 test('full loop journey: lowercase loop UI, scoped per-loop supervision (no global UI tick), clean readable cards, UI cleanup, approvals, dispatch, todos, A/B isolation', async () => {
   // Track every UI-originated POST /api/steward/supervision/tick request to guarantee local UI NEVER triggers instance-wide tick!
   let uiTickRequests = 0;
@@ -353,19 +362,34 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
 
   await openUi(page, daemon);
   const sidebar = page.locator('.sidebar');
-  await sidebar.getByRole('button', { name: '新 loop', exact: true }).waitFor({ timeout: 10_000 });
+  const newBtn = sidebar.getByRole('button', { name: '新建', exact: true });
+  await newBtn.waitFor({ timeout: 10_000 });
 
   // Requirement #6d: top-left LoopX brand icon is softened without altering other chrome.
   const brandOpacity = await page.locator('.sidebar-top .brand .brand-icon.loo-light').evaluate((el) => Number(getComputedStyle(el).opacity));
   assert.ok(brandOpacity > 0.5 && brandOpacity < 0.9, `expected softened top-left brand icon opacity, got ${brandOpacity}`);
 
-  // 1. Legacy entries intact; old manual <LoopxToggle> is retired.
-  assert.equal(await sidebar.getByRole('button', { name: '新对话', exact: true }).isVisible(), true);
+  // 1. Unified single top-bar 新建 entry (menu keyboard & close check), legacy LoopX 管家 intact, old <LoopxToggle> retired, empty sections placeholder omitted.
   assert.equal(await sidebar.getByRole('button', { name: 'LoopX 管家', exact: true }).isVisible(), true);
+  assert.equal(await sidebar.locator('.side-nav').getByRole('button', { name: '新 loop', exact: true }).count(), 0, 'no permanent 新 loop row in side-nav');
+  assert.equal(await sidebar.locator('.side-nav').getByRole('button', { name: '新对话', exact: true }).count(), 0, 'no permanent 新对话 row in side-nav');
+  assert.equal(await sidebar.getByText('还没有分区。').count(), 0, 'empty sections placeholder must be collapsed/omitted');
   assert.equal(await page.locator('.composer-loopx').count(), 0, 'manual LoopxToggle must be removed');
 
-  // 2. Click 「新 loop」 and verify Core failure shows original error without silent downgrade.
-  await sidebar.getByRole('button', { name: '新 loop', exact: true }).click();
+  // Verify unified 新建 menu opens with both items, ArrowDown moves focus, Escape closes menu & restores focus to 新建!
+  await newBtn.click();
+  await page.getByRole('menuitem', { name: '新 loop', exact: true }).waitFor({ timeout: 5_000 });
+  await page.getByRole('menuitem', { name: '新对话', exact: true }).waitFor({ timeout: 5_000 });
+  await page.keyboard.press('ArrowDown');
+  const focusedMenuLabel = await page.evaluate(() => document.activeElement?.textContent?.trim() ?? '');
+  assert.equal(focusedMenuLabel, '新对话', 'ArrowDown must move focus to second create item');
+  await page.keyboard.press('Escape');
+  await page.getByRole('menu', { name: '新建' }).waitFor({ state: 'detached', timeout: 5_000 });
+  const restoredFocusLabel = await page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? '');
+  assert.equal(restoredFocusLabel, '新建', 'Escape must close create menu and restore focus to 新建');
+
+  // 2. Open 「新 loop」 via unified 新建 menu and verify Core failure shows original error without silent downgrade.
+  await pickFromNewMenu(page, sidebar, '新 loop');
   await page.locator('.topbar-title').filter({ hasText: '新 loop' }).waitFor({ timeout: 5_000 });
   await page.locator('.composer-goal-permission').waitFor({ timeout: 5_000 });
 
@@ -408,8 +432,8 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
   await superviseBar.waitFor({ timeout: 5_000 });
   assert.equal(await superviseBar.getAttribute('data-global-supervision'), 'off');
 
-  // 4. Create Loop B via 「新 loop」 AND dispatch one UNGRANTED task in Loop B to test strict A/B supervision isolation.
-  await sidebar.getByRole('button', { name: '新 loop', exact: true }).click();
+  // 4. Create Loop B via unified 新建 -> 「新 loop」 AND dispatch one UNGRANTED task in Loop B to test strict A/B supervision isolation.
+  await pickFromNewMenu(page, sidebar, '新 loop');
   await page.locator('.composer textarea').fill('周报指标核对');
   await page.locator('.composer textarea').press('Enter');
   await confirmDialog.waitFor({ timeout: 10_000 });
@@ -427,7 +451,7 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
   await page.getByTestId('main-dock-toggle-dispatch-form').click();
   const dispatchTrayB = page.getByTestId('main-dock-tray-dispatch');
   await dispatchTrayB.getByLabel('目标 Agent').selectOption('claude');
-  await dispatchTrayB.getByLabel('子任务权限').selectOption('auto_edit');
+  await dispatchTrayB.getByLabel('子任务权限').selectOption('read_only');
   await dispatchTrayB.locator('.main-dock-input').fill('整理本周核心看板口径');
   await dispatchTrayB.locator('.main-dock-submit').click();
   const taskRowB = dispatchTrayB.locator('.main-dock-task-row').first();
@@ -436,31 +460,41 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
   assert.ok(taskIdB, 'expected taskIdB in Loop B');
   await page.locator('.main-dock-close').click();
 
-  // 5. Create legacy ordinary conversation via 「新对话」.
-  await sidebar.getByRole('button', { name: '新对话', exact: true }).click();
+  // 5. Create legacy ordinary conversation via unified 新建 -> 「新对话」.
+  await pickFromNewMenu(page, sidebar, '新对话');
   await page.locator('.composer textarea').fill('普通会话兼容验证');
   await page.locator('.composer textarea').press('Enter');
   await page.getByText('已收到：普通会话兼容验证').waitFor({ timeout: 15_000 });
   assert.equal(await page.locator('.main-dock').count(), 0, 'ordinary thread must NOT mount MainConversationDock');
   assert.equal(await page.getByTestId('loop-supervise-bar').count(), 0, 'ordinary thread must NOT mount LoopSupervisionBar');
 
-  // 6. Test 3-way sidebar filter (全部 / loop / 普通) + reload persistence.
+  // 6. Test on-demand 3-way sidebar filter (全部 / loop / 普通) + active clear chip + reload persistence.
+  const filterToggle = sidebar.getByTestId('sidebar-kind-filter-toggle');
   const filterGroup = sidebar.locator('.sidebar-kind-filter');
-  await filterGroup.getByRole('button', { name: 'loop', exact: true }).click();
+  assert.equal(await filterGroup.count(), 0, 'kind filter pills must be collapsed by default');
+  await filterToggle.click();
+  await filterGroup.waitFor({ timeout: 5_000 });
+  await filterGroup.locator('.sidebar-kind-pill', { hasText: 'loop' }).click();
   assert.equal(await sidebar.locator(`[data-thread-id="${threadIdA}"]`).count(), 1);
   assert.equal(await sidebar.locator(`[data-thread-id="${threadIdB}"]`).count(), 1);
   assert.equal(await sidebar.locator('.thread-title', { hasText: '普通会话兼容验证' }).count(), 0);
+  // Collapsing filter bar while filtered retains one-click clear chip 「仅 loop ×」.
+  await filterToggle.click();
+  await sidebar.getByTestId('sidebar-kind-active-chip').waitFor({ timeout: 5_000 });
 
   await page.reload();
   await sidebar.locator(`[data-thread-id="${threadIdA}"]`).waitFor({ timeout: 10_000 });
   assert.equal(await sidebar.locator('.thread-title', { hasText: '普通会话兼容验证' }).count(), 0);
+  await sidebar.getByTestId('sidebar-kind-active-chip').waitFor({ timeout: 5_000 });
 
-  await filterGroup.getByRole('button', { name: '普通', exact: true }).click();
+  await filterToggle.click();
+  await filterGroup.locator('.sidebar-kind-pill', { hasText: '普通' }).click();
   await sidebar.locator('.thread-title', { hasText: '普通会话兼容验证' }).waitFor({ timeout: 5_000 });
   assert.equal(await sidebar.locator(`[data-thread-id="${threadIdA}"]`).count(), 0);
 
-  await filterGroup.getByRole('button', { name: '全部', exact: true }).click();
+  await filterGroup.locator('.sidebar-kind-pill', { hasText: '全部' }).click();
   await sidebar.locator(`[data-thread-id="${threadIdA}"]`).waitFor({ timeout: 5_000 });
+  assert.equal(await filterGroup.count(), 0, 'choosing 全部 collapses the on-demand filter bar');
 
   // 7. Inside Loop A, open 「进行中」 -> verify manual dispatch form is collapsed by default (Req #6b), expand & dispatch approval task.
   await sidebar.locator(`[data-thread-id="${threadIdA}"] button.thread-item`).click();
@@ -511,11 +545,38 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
   assert.ok(!bodyText.includes('</loochat-loopx>'), 'visible conversation must not contain raw </loochat-loopx> protocol tags');
   assert.ok(!bodyText.includes('goal_not_found'), 'visible Goal card must not show goal_not_found when Core status is available');
 
-  // Close open trays to capture clean populated desktop state (light & dark) and assert exact computed semantic colors.
+  // Real-data sidebar status grouping: ALL THREE groups visible simultaneously in a real populated state:
+  // 要你处理 (Loop A waiting approval) + 进行中 (Loop B running read-only subtask) + 最近 (ordinary chat under its real project with "+")!
+  await sidebar.locator('[data-status-group="need"]').locator(`[data-thread-id="${threadIdA}"]`).waitFor({ timeout: 10_000 });
+  await sidebar.locator('[data-status-group="working"]').locator(`[data-thread-id="${threadIdB}"]`).waitFor({ timeout: 10_000 });
+  const recentGroup = sidebar.locator('[data-status-group="recent"]');
+  await recentGroup.locator('.thread-title', { hasText: '普通会话兼容验证' }).waitFor({ timeout: 10_000 });
+  assert.ok(await recentGroup.locator('.group-name').count() >= 1, 'Recent group must preserve real project name');
+  assert.ok(await recentGroup.locator('.group-add').count() >= 1, 'Recent group must preserve project + action');
+  // Verify empty-group omission dynamically via kind filter: loop-only hides empty 最近, ordinary-only hides empty 要你处理 & 进行中.
+  await filterToggle.click();
+  await filterGroup.locator('.sidebar-kind-pill', { hasText: 'loop' }).click();
+  assert.equal(await sidebar.locator('[data-status-group="recent"]').count(), 0, 'empty 最近 group must be omitted when only urgent loops match');
+  await filterGroup.locator('.sidebar-kind-pill', { hasText: '普通' }).click();
+  assert.equal(await sidebar.locator('[data-status-group="need"]').count(), 0, 'empty 要你处理 group must be omitted when only recent chats match');
+  assert.equal(await sidebar.locator('[data-status-group="working"]').count(), 0, 'empty 进行中 group must be omitted when only recent chats match');
+  assert.equal(await sidebar.locator('[data-status-group="recent"]').count(), 1, '最近 group remains visible for ordinary chat');
+  await filterGroup.locator('.sidebar-kind-pill', { hasText: '全部' }).click();
+  await sidebar.locator('[data-status-group="need"]').waitFor({ timeout: 5_000 });
+  await sidebar.locator('[data-status-group="working"]').waitFor({ timeout: 5_000 });
+  await sidebar.locator('[data-status-group="recent"]').waitFor({ timeout: 5_000 });
+  // Verify LoopX 管家 label in .side-modes-row is not truncated even with the orange attention dot on desktop.
+  const modesNotTruncated = await sidebar.locator('.side-mode-btn span:not(.side-mode-dot)').evaluateAll((els) =>
+    els.every((el) => el.scrollWidth <= el.clientWidth + 1),
+  );
+  assert.equal(modesNotTruncated, true, 'sidebar mode labels (LoopX 管家 / 看板) must not truncate on desktop');
+
+  // Close open trays to capture clean populated desktop state (light & dark) and assert Neon Plan A Mist Blue + zero borders/hairlines + semantic colors.
   await page.getByTestId('loop-supervise-toggle').click();
   await page.getByTestId('main-dock-tray-approvals').waitFor({ timeout: 5_000 });
   await page.locator('.main-dock-close').click();
   await banner.waitFor({ timeout: 5_000 });
+  await page.waitForTimeout(220);
   const lightColors = await page.evaluate(() => {
     const probe = (expr) => {
       const el = document.createElement('span');
@@ -525,22 +586,141 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
       el.remove();
       return val;
     };
+    const capsules = [...document.querySelectorAll('.main-dock-capsule')];
+    const attCap = document.querySelector('[data-testid="main-dock-tab-approvals"]');
+    const inlineCard = document.querySelector('.loop-inline-task-card');
     return {
       warnToken: probe('var(--warn)'),
-      surfaceToken: probe('var(--surface)'),
+      mistBgToken: probe('var(--loop-pill-mist-bg)'),
+      mistFgToken: probe('var(--loop-pill-mist-fg)'),
+      dockBorderTop: getComputedStyle(document.querySelector('.main-dock')).borderTopWidth,
+      stripBorderTop: getComputedStyle(document.querySelector('.main-dock-strip')).borderTopWidth,
+      capsBorderTop: getComputedStyle(document.querySelector('.main-dock-capsules')).borderTopWidth,
+      anyCapsuleBorder: capsules.some((el) => getComputedStyle(el).borderTopWidth !== '0px' || getComputedStyle(el).borderLeftWidth !== '0px'),
+      attCapBg: getComputedStyle(attCap).backgroundColor,
+      attCapFg: getComputedStyle(attCap).color,
+      inlineCardBorder: getComputedStyle(inlineCard).borderTopWidth,
       superviseWaitingDot: getComputedStyle(document.querySelector('.loop-supervise-dot.is-waiting')).backgroundColor,
       inlineWaitingText: getComputedStyle(document.querySelector('.loop-inline-task-status.is-waiting')).color,
       dockAlertDot: getComputedStyle(document.querySelector('.main-dock-alert-dot')).backgroundColor,
-      inlineCardBg: getComputedStyle(document.querySelector('.loop-inline-task-card')).backgroundColor,
+      inlineCardBg: getComputedStyle(inlineCard).backgroundColor,
     };
   });
+  assert.equal(lightColors.dockBorderTop, '0px', 'bottom dock must have no top hairline');
+  assert.equal(lightColors.stripBorderTop, '0px', 'dock strip must have no top hairline');
+  assert.equal(lightColors.capsBorderTop, '0px', 'dock capsules must have no top hairline');
+  assert.equal(lightColors.anyCapsuleBorder, false, 'dock capsules must have no persistent border');
+  assert.equal(lightColors.attCapBg, lightColors.mistBgToken, 'light attention capsule must use Mist Blue bg');
+  assert.equal(lightColors.attCapFg, lightColors.mistFgToken, 'light attention capsule must use Mist Blue fg');
+  assert.equal(lightColors.inlineCardBorder, '0px', 'inline task row must be frameless');
   assert.equal(lightColors.superviseWaitingDot, lightColors.warnToken, 'top bar waiting dot must resolve to --warn');
   assert.equal(lightColors.inlineWaitingText, lightColors.superviseWaitingDot, 'inline waiting status must match top bar --warn');
   assert.equal(lightColors.dockAlertDot, lightColors.superviseWaitingDot, 'dock alert dot must match top bar --warn');
-  assert.equal(lightColors.inlineCardBg, lightColors.surfaceToken, 'light inline card must resolve to --surface');
   await snap('01-desktop-light-loop-a-supervise-cards');
+
+  // Verify Mist Blue selected capsule + separate keyboard focus ring (status text & focus separated).
+  await page.getByTestId('main-dock-tab-approvals').click();
+  await page.getByTestId('main-dock-tray-approvals').waitFor({ timeout: 5_000 });
+  await page.getByTestId('main-dock-tab-dispatch').focus();
+  await page.waitForTimeout(220);
+  const focusCheck = await page.evaluate(() => {
+    const probe = (expr) => {
+      const el = document.createElement('span');
+      el.style.color = expr;
+      document.body.appendChild(el);
+      const val = getComputedStyle(el).color;
+      el.remove();
+      return val;
+    };
+    const activeCap = document.querySelector('[data-testid="main-dock-tab-approvals"]');
+    return {
+      mistOnBgToken: probe('var(--loop-pill-mist-on-bg)'),
+      mistOnFgToken: probe('var(--loop-pill-mist-on-fg)'),
+      kbdFocusToken: probe('var(--loop-kbd-focus)'),
+      activeCapBg: getComputedStyle(activeCap).backgroundColor,
+      activeCapFg: getComputedStyle(activeCap).color,
+      activeCapBorder: getComputedStyle(activeCap).borderTopWidth,
+    };
+  });
+  assert.equal(focusCheck.activeCapBg, focusCheck.mistOnBgToken, 'selected capsule must use deeper Mist Blue');
+  assert.equal(focusCheck.activeCapFg, focusCheck.mistOnFgToken, 'selected capsule text must use Mist Blue on-fg');
+  assert.equal(focusCheck.activeCapBorder, '0px', 'selected capsule must remain borderless');
+  assert.notEqual(focusCheck.kbdFocusToken, focusCheck.mistOnBgToken, 'keyboard focus ring token must stay independent of Mist Blue fill');
+  await page.keyboard.press('Escape');
+  await page.getByTestId('main-dock-tray-approvals').waitFor({ state: 'detached', timeout: 5_000 });
+
+  // Capture desktop unified 新建 menu + on-demand filter visual state before dark check,
+  // and verify Escape closes ONLY the topmost 新建 menu without collapsing the open filter bar.
+  await filterToggle.click();
+  await filterGroup.waitFor({ timeout: 5_000 });
+  await newBtn.click();
+  await page.getByRole('menuitem', { name: '新 loop', exact: true }).waitFor({ timeout: 5_000 });
+  await snap('01b-desktop-light-sidebar-menu-filter');
+  await page.keyboard.press('Escape');
+  await page.getByRole('menuitem', { name: '新 loop', exact: true }).waitFor({ state: 'detached', timeout: 5_000 });
+  assert.equal(await filterGroup.count(), 1, 'Escape on 新建 menu must not simultaneously collapse the open filter bar');
+  await page.keyboard.press('Escape');
+  await filterGroup.waitFor({ state: 'detached', timeout: 5_000 });
+
+  // Capture mobile light (390x844) while Loop A has real waiting approval (Mist Blue attention + selected capsule) and sidebar shows all 3 groups!
+  if (shotDir) {
+    const mobileMistCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const mobileMistPage = await mobileMistCtx.newPage();
+    try {
+      await openUi(mobileMistPage, daemon);
+      await mobileMistPage.locator('.menu-btn').click();
+      await mobileMistPage.locator('[data-status-group="need"]').locator(`[data-thread-id="${threadIdA}"]`).waitFor({ timeout: 10_000 });
+      await mobileMistPage.locator('[data-status-group="working"]').locator(`[data-thread-id="${threadIdB}"]`).waitFor({ timeout: 10_000 });
+      await mobileMistPage.locator('[data-status-group="recent"]').waitFor({ timeout: 10_000 });
+      await mobileMistPage.waitForTimeout(300);
+      await snap('04a-mobile-light-sidebar-3groups', mobileMistPage);
+
+      await mobileMistPage.locator(`[data-thread-id="${threadIdA}"] button.thread-item`).click();
+      await mobileMistPage.getByTestId('main-dock-approval-banner').waitFor({ timeout: 10_000 });
+      await mobileMistPage.getByTestId('loop-inline-tasks').waitFor({ timeout: 5_000 });
+      await mobileMistPage.evaluate(() => {
+        const scroller = document.querySelector('.scroller');
+        if (scroller) scroller.scrollTop = scroller.scrollHeight;
+      });
+      await mobileMistPage.waitForTimeout(260);
+      const mobileMistColors = await mobileMistPage.evaluate(() => {
+        const probe = (expr) => {
+          const el = document.createElement('span');
+          el.style.color = expr;
+          document.body.appendChild(el);
+          const val = getComputedStyle(el).color;
+          el.remove();
+          return val;
+        };
+        const attCap = document.querySelector('[data-testid="main-dock-tab-approvals"]');
+        const caps = [...document.querySelectorAll('.main-dock-capsule')];
+        const ys = caps.map((el) => Math.round(el.getBoundingClientRect().top));
+        return {
+          mistBgToken: probe('var(--loop-pill-mist-bg)'),
+          attCapBg: getComputedStyle(attCap).backgroundColor,
+          sameRow: ys.length === 4 && Math.max(...ys) - Math.min(...ys) <= 2,
+          anyBorder: caps.some((el) => getComputedStyle(el).borderTopWidth !== '0px'),
+          dockBorderTop: getComputedStyle(document.querySelector('.main-dock')).borderTopWidth,
+        };
+      });
+      assert.equal(mobileMistColors.attCapBg, mobileMistColors.mistBgToken, 'mobile light waiting capsule must use Mist Blue bg');
+      assert.equal(mobileMistColors.sameRow, true, 'mobile waiting capsules must sit on one row');
+      assert.equal(mobileMistColors.anyBorder, false, 'mobile waiting capsules must remain borderless');
+      assert.equal(mobileMistColors.dockBorderTop, '0px', 'mobile waiting dock must have no top hairline');
+      await snap('05a-mobile-light-loop-a-mist-attention', mobileMistPage);
+
+      // Tap 「要你处理 1」 to verify selected deeper Mist Blue capsule on mobile too.
+      await mobileMistPage.getByTestId('main-dock-tab-approvals').click();
+      await mobileMistPage.getByTestId('main-dock-tray-approvals').waitFor({ timeout: 5_000 });
+      await mobileMistPage.waitForTimeout(220);
+      await snap('05b-mobile-light-loop-a-mist-selected', mobileMistPage);
+    } finally {
+      await mobileMistCtx.close();
+    }
+  }
+
   await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
-  await page.waitForTimeout(100);
+  await page.waitForTimeout(220);
   const darkColors = await page.evaluate(() => {
     const probe = (expr) => {
       const el = document.createElement('span');
@@ -550,23 +730,32 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
       el.remove();
       return val;
     };
+    const capsules = [...document.querySelectorAll('.main-dock-capsule')];
+    const attCap = document.querySelector('[data-testid="main-dock-tab-approvals"]');
+    const inlineCard = document.querySelector('.loop-inline-task-card');
     return {
       warnToken: probe('var(--warn)'),
-      surfaceToken: probe('var(--surface)'),
+      mistBgToken: probe('var(--loop-pill-mist-bg)'),
+      mistFgToken: probe('var(--loop-pill-mist-fg)'),
       dangerToken: probe('var(--danger)'),
       positiveToken: probe('var(--positive)'),
       loopxBlueToken: probe('var(--loopx-blue)'),
+      anyCapsuleBorder: capsules.some((el) => getComputedStyle(el).borderTopWidth !== '0px'),
+      attCapBg: getComputedStyle(attCap).backgroundColor,
+      attCapFg: getComputedStyle(attCap).color,
       superviseWaitingDot: getComputedStyle(document.querySelector('.loop-supervise-dot.is-waiting')).backgroundColor,
       inlineWaitingText: getComputedStyle(document.querySelector('.loop-inline-task-status.is-waiting')).color,
       dockAlertDot: getComputedStyle(document.querySelector('.main-dock-alert-dot')).backgroundColor,
-      inlineCardBg: getComputedStyle(document.querySelector('.loop-inline-task-card')).backgroundColor,
+      inlineCardBg: getComputedStyle(inlineCard).backgroundColor,
     };
   });
+  assert.equal(darkColors.anyCapsuleBorder, false, 'dark dock capsules must remain borderless');
+  assert.equal(darkColors.attCapBg, darkColors.mistBgToken, 'dark attention capsule must use dark Mist Blue bg');
+  assert.equal(darkColors.attCapFg, darkColors.mistFgToken, 'dark attention capsule must use dark Mist Blue fg');
   assert.equal(darkColors.superviseWaitingDot, darkColors.warnToken, 'dark top bar waiting dot must resolve to dark --warn');
   assert.equal(darkColors.inlineWaitingText, darkColors.superviseWaitingDot, 'dark inline waiting must match dark --warn');
   assert.equal(darkColors.dockAlertDot, darkColors.superviseWaitingDot, 'dark dock alert dot must match dark --warn');
-  assert.equal(darkColors.inlineCardBg, darkColors.surfaceToken, 'dark inline card must resolve to dark --surface (zero white flash)');
-  assert.notEqual(darkColors.inlineCardBg, lightColors.inlineCardBg, 'dark inline card surface must differ from light surface');
+  assert.notEqual(darkColors.inlineCardBg, lightColors.inlineCardBg, 'dark inline card tint must differ from light tint');
   assert.equal(darkColors.dangerToken, 'rgb(249, 112, 102)');
   assert.equal(darkColors.positiveToken, 'rgb(63, 154, 114)');
   assert.equal(darkColors.loopxBlueToken, 'rgb(123, 151, 242)');
@@ -756,30 +945,54 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
   await page.locator('.composer textarea').press('Enter');
   await page.getByText('风控依赖安装已验收完成；接口时延巡检已完成首轮核查，正等待最终确认。').waitFor({ timeout: 15_000 });
 
-  // Mobile viewport (390x844) visual verification capture.
-  if (shotDir) {
-    const mobileCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
-    const mobilePage = await mobileCtx.newPage();
-    await openUi(mobilePage, daemon);
-    await mobilePage.locator('.menu-btn').click();
-    await mobilePage.locator(`[data-thread-id="${threadIdA}"] button.thread-item`).waitFor({ timeout: 10_000 });
-    await mobilePage.waitForTimeout(350);
-    await snap('04-mobile-light-sidebar', mobilePage);
-    await mobilePage.locator(`[data-thread-id="${threadIdA}"] button.thread-item`).click();
-    await mobilePage.locator('.main-dock').waitFor({ timeout: 10_000 });
-    await mobilePage.getByTestId('loop-supervise-bar').waitFor({ timeout: 5_000 });
-    await mobilePage.getByTestId('loop-inline-tasks').waitFor({ timeout: 5_000 });
-    await mobilePage.evaluate(() => {
-      const scroller = document.querySelector('.scroller');
-      if (scroller) scroller.scrollTop = scroller.scrollHeight;
-    });
-    await mobilePage.waitForTimeout(250);
-    // Assert <time> ("刚刚") sits on a single line (no vertical wrap) on 390px phone!
-    const timeLineHeight = await mobilePage.locator('.loop-inline-task-meta time').first().evaluate((el) => el.getBoundingClientRect().height);
-    assert.ok(timeLineHeight < 26, `expected single-line relative time on mobile, got height=${timeLineHeight}px`);
-    await snap('05-mobile-light-loop-a-cards', mobilePage);
-    await mobileCtx.close();
-  }
+  // Mobile viewport (390x844) visual & layout verification (single top-bar 新建, zero bottom hairline, borderless 4 pills on one row).
+  const mobileCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const mobilePage = await mobileCtx.newPage();
+  await openUi(mobilePage, daemon);
+  await mobilePage.locator('.menu-btn').click();
+  await mobilePage.locator(`[data-thread-id="${threadIdA}"] button.thread-item`).waitFor({ timeout: 10_000 });
+  await mobilePage.waitForTimeout(350);
+  // Mobile sidebar uses the same single top-bar 新建 entry (no floating bottom 新对话 pill!).
+  assert.equal(await mobilePage.locator('.sidebar .sidebar-float .new-thread').count(), 0, 'mobile must not keep floating bottom 新对话 pill');
+  await mobilePage.locator('.sidebar').getByRole('button', { name: '新建', exact: true }).waitFor({ timeout: 5_000 });
+  await snap('04-mobile-light-sidebar', mobilePage);
+  await mobilePage.locator(`[data-thread-id="${threadIdA}"] button.thread-item`).click();
+  await mobilePage.locator('.main-dock').waitFor({ timeout: 10_000 });
+  await mobilePage.getByTestId('loop-supervise-bar').waitFor({ timeout: 5_000 });
+  await mobilePage.getByTestId('loop-inline-tasks').waitFor({ timeout: 5_000 });
+  await mobilePage.evaluate(() => {
+    const scroller = document.querySelector('.scroller');
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  });
+  await mobilePage.waitForTimeout(250);
+  // Assert <time> ("刚刚") sits on a single line AND all 4 Mist Blue capsules fit one row (>= 34px, 0px borders, 0px top hairline, zero clipping)!
+  const mobileMetrics = await mobilePage.evaluate(() => {
+    const timeEl = document.querySelector('.loop-inline-task-meta time');
+    const capsWrap = document.querySelector('.main-dock-capsules');
+    const caps = [...document.querySelectorAll('.main-dock-capsule')];
+    const rects = caps.map((el) => el.getBoundingClientRect());
+    return {
+      timeHeight: timeEl ? timeEl.getBoundingClientRect().height : 0,
+      dockBorderTop: getComputedStyle(document.querySelector('.main-dock')).borderTopWidth,
+      capsOverflow: capsWrap ? capsWrap.scrollWidth - capsWrap.clientWidth : 0,
+      capsuleCount: caps.length,
+      minHeight: Math.min(...rects.map((r) => r.height)),
+      sameRow: rects.every((r) => Math.abs(r.top - rects[0].top) <= 2),
+      anyBorder: caps.some((el) => getComputedStyle(el).borderTopWidth !== '0px'),
+    };
+  });
+  assert.ok(mobileMetrics.timeHeight < 26, `expected single-line relative time on mobile, got height=${mobileMetrics.timeHeight}px`);
+  assert.equal(mobileMetrics.dockBorderTop, '0px', 'mobile dock must have no bottom gray hairline');
+  assert.equal(mobileMetrics.capsuleCount, 4);
+  assert.equal(mobileMetrics.sameRow, true, 'all 4 mobile capsules must sit on one single row');
+  assert.ok(mobileMetrics.minHeight >= 33.5, `mobile capsules must be >= 34px tall, got ${mobileMetrics.minHeight}`);
+  assert.ok(mobileMetrics.capsOverflow <= 1, `mobile capsules must not clip horizontally, overflow=${mobileMetrics.capsOverflow}px`);
+  assert.equal(mobileMetrics.anyBorder, false, 'mobile capsules must have no persistent border');
+  await snap('05-mobile-light-loop-a-cards', mobilePage);
+  await mobilePage.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+  await mobilePage.waitForTimeout(100);
+  await snap('06-mobile-dark-loop-a-cards', mobilePage);
+  await mobileCtx.close();
 
   console.log(
     JSON.stringify({
@@ -833,7 +1046,7 @@ test('zero-subtask supervision lifecycle: arm at 0 tasks -> same-loop bridging (
     const dock2 = page2.locator('.main-dock');
 
     // Create Loop C (starts with 0 subtasks).
-    await sidebar2.getByRole('button', { name: '新 loop', exact: true }).click();
+    await pickFromNewMenu(page2, sidebar2, '新 loop');
     await page2.locator('.composer textarea').fill('零子任务督办验证');
     await page2.locator('.composer textarea').press('Enter');
     await confirmDialog2.waitFor({ timeout: 10_000 });
@@ -846,7 +1059,7 @@ test('zero-subtask supervision lifecycle: arm at 0 tasks -> same-loop bridging (
     assert.ok(goalIdC && threadIdC, 'expected goalIdC & threadIdC');
 
     // Create Loop D (isolated control loop, also starts with 0 subtasks).
-    await sidebar2.getByRole('button', { name: '新 loop', exact: true }).click();
+    await pickFromNewMenu(page2, sidebar2, '新 loop');
     await page2.locator('.composer textarea').fill('隔离对照事项');
     await page2.locator('.composer textarea').press('Enter');
     await confirmDialog2.waitFor({ timeout: 10_000 });
