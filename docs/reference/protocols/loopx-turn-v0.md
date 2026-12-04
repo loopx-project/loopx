@@ -576,6 +576,8 @@ Worker sequence and operation ID. A queued receipt acknowledges storage.
 The authenticated Workbench read or `inspect-journal` with the original
 Controller match returns the answer once observed. A reserved input whose
 native outcome is unknown retains its operation ID for reconciliation.
+An observed executor loss closes intake for new inputs. Retrying an accepted
+input with the same operation ID and content returns its original receipt.
 
 `--codex-controller-worker-preview <subdir>` 是显式选择的隔离源码预览。通过现有
 `turn run-once --host codex-cli` 入口，使用 isolated-headless、fresh、workspace-write、
@@ -609,6 +611,7 @@ native outcome is unknown retains its operation ID for reconciliation.
 Agent、Turn、Controller 会话、Worker 调用序号和操作 ID。入队回执确认内容已保存。
 经认证的 Workbench 回读，或匹配原 Controller 的 `inspect-journal`，可读到已观测的
 回应。已保留但原生结果未知的输入保留原操作 ID，供后续对账。
+观测到执行进程失联后关闭新输入准入。用同一操作 ID 和相同内容重试已接受的输入时，返回原回执。
 
 The repository includes an opt-in end-to-end qualification that creates an
 ephemeral LoopX project and workspace. Its default mode uses a no-model Codex

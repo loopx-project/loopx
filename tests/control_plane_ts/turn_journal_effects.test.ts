@@ -293,7 +293,9 @@ test("original Controller inbox preserves legacy, ordering, capacity and exactly
       worker_sequence: 1, operation_id: "input-id", text: "Use revision three", received_at: "2026-12-03T00:00:00Z"});
     await writeFile(inputPath, legacy);
     const execution = {journal_path: path, turn_key: turnKey, worker_sequence: 1};
-    assert.equal((await queueControllerInput(submit)).replayed, true);
+    const lost = {...submit, controller_execution_lost: true};
+    await assert.rejects(queueControllerInput({...lost, operation_id: "after-executor-loss"}), /Worker call changed/);
+    assert.equal((await queueControllerInput(lost)).replayed, true);
     assert.equal(await readFile(inputPath, "utf8"), legacy);
     const next = Array.from({length: 4}, (_, index) => ({...submit,
       operation_id: `question-${index}`, text: `Question ${index}`}));

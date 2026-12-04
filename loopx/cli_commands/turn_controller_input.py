@@ -46,6 +46,7 @@ def handle_controller_input(
             result = effect_runtime_result("turn_journal.controller_input", {
                 **subject, "runtime_root": str(runtime_root.resolve()),
                 "controller_session_id": args.match_codex_controller_session,
+                "controller_execution_lost": inspection.get("controller_execution_lost") is True,
                 "worker_sequence": args.worker_sequence, "operation_id": args.operation_id, "text": text,
             })
     except (OSError, ValueError, RuntimeError) as exc:

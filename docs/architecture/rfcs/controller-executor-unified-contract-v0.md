@@ -1134,8 +1134,10 @@ clears that draft. An undelivered draft can be retried with the same operation
 ID while its original Turn and Worker call can still accept input. If the first
 read is unavailable, the composer retains the draft and offers retry. When
 Core's command catalog confirms it lacks Controller
-session readback, the ordinary Codex composer remains available. A lost
-executor leaves the outcome unconfirmed. The conversation's
+session readback, the ordinary Codex composer remains available. An observed
+executor loss leaves the outcome unconfirmed and closes intake for new inputs.
+Core can still return an accepted input's receipt for the same operation ID
+and content. The conversation's
 Stop Goal uses the existing owner lifecycle action and binds its confirmation
 to the Goal source observed by the original Turn. It stops advancement for
 that Goal and requests interruption of active work. The conversation shows

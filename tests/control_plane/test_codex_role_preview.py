@@ -328,6 +328,16 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
 
     (probe / "armed").touch()
     invoker = [sys.executable, "-m", "loopx.entrypoint"]
+
+    def controller_command(action, turn_key, *options, text=None):
+        return subprocess.run([*invoker, *prefix, "turn", action, "--goal-id", goal,
+            "--agent-id", agent, "--turn-key", turn_key, "--match-codex-controller-session",
+            "controller-session", *options], input=text, text=True, capture_output=True, timeout=18)
+
+    def submit_followup(turn_key, operation):
+        return controller_command("submit-controller-input", turn_key, "--worker-sequence", "1",
+            "--operation-id", operation, "--execute", text="Read the draft status")
+
     with subprocess.Popen([*invoker, *arguments("continued-role-pair", "resume", *continuation,
             "--codex-controller-input")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
         try:
@@ -343,10 +353,8 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
 
             wait_for(lambda: role_observation().get("sessions", {}).get("worker") == "worker-session",
                 "The original Worker identity was unavailable")
-            submit = subprocess.run([*invoker, *prefix, "turn", "submit-controller-input", "--goal-id", goal,
-                "--agent-id", agent, "--turn-key", turn_key, "--match-codex-controller-session", "controller-session",
-                "--worker-sequence", "1", "--operation-id", "original-user-followup", "--execute"],
-                input="Read the draft status", text=True, capture_output=True, timeout=18)
+            pending_journal = current.read_bytes()
+            submit = submit_followup(turn_key, "original-user-followup")
             assert submit.returncode == 0, submit.stdout
             wait_for((probe / "reply-started").exists, "The original Controller never started its reply")
             (probe / "release-worker").touch()
@@ -369,3 +377,24 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
     code, stale = run("stale-role-pair", "resume", *continuation)
     assert code == 1 and "latest completion" in stale["error"]
     assert activity.read_bytes() == before and smoke["_quota_spend_count"](runtime) == 2
+
+    # Reuse the real pending snapshot in this isolated fixture after its
+    # executor has released the lock. The original inbox is still durable.
+    settled_journal = current.read_bytes()
+    inbox = current.parent / "controller-input" / current.name
+    retained_input = inbox.read_bytes()
+    try:
+        current.write_bytes(pending_journal)
+        inspection = controller_command("inspect-journal", turn_key)
+        assert inspection.returncode == 0, inspection.stdout
+        assert json.loads(inspection.stdout)["controller_execution_lost"] is True
+        replay = submit_followup(turn_key, "original-user-followup")
+        assert replay.returncode == 0 and json.loads(replay.stdout)["replayed"] is True, replay.stdout
+        refused = submit_followup(turn_key, "new-after-executor-exit")
+        assert refused.returncode == 1, refused.stdout
+        assert json.loads(refused.stdout)["error_code"] == "controller_input_worker_changed", refused.stdout
+        assert inbox.read_bytes() == retained_input
+        assert current.read_bytes() == pending_journal
+        assert activity.read_bytes() == before and smoke["_quota_spend_count"](runtime) == 2
+    finally:
+        current.write_bytes(settled_journal)

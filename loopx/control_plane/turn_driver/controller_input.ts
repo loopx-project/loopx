@@ -123,7 +123,8 @@ export async function queueControllerInput(params: JsonObject): Promise<JsonObje
     }
     const calls = jsonObject(observation.native_calls);
     const worker = jsonObject(calls?.worker);
-    if (inspected.journal_status !== "in_progress" || inspected.completed_phases.length !== 0
+    if (params.controller_execution_lost === true
+      || inspected.journal_status !== "in_progress" || inspected.completed_phases.length !== 0
       || worker?.sequence !== sequence || worker.returned !== false
       || typeof jsonObject(observation.sessions)?.worker !== "string") {
       throw new EffectRuntimeConflictError("Original Worker call changed", "controller_input_worker_changed");
