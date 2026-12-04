@@ -79,24 +79,41 @@ def _host_export(name: str) -> Callable[..., Any]:
     return getattr(sys.modules[__name__], name)
 
 
-def _inbox_context(
+def _inbox_context_and_runtime(
     args: argparse.Namespace, registry_path: Path
-) -> tuple[Path, str | None]:
+) -> tuple[Path, str | None, str | None]:
     if getattr(args, "config", None):
-        return Path(getattr(args, "project", None) or ".").expanduser(), str(
-            args.config
+        return (
+            Path(getattr(args, "project", None) or ".").expanduser(),
+            str(args.config),
+            None,
         )
     if getattr(args, "goal_id", None):
-        goal, project, _ = resolve_goal_project_route(
+        goal, project, route = resolve_goal_project_route(
             registry_path=registry_path,
             goal_id=str(args.goal_id),
             project_override=getattr(args, "project", None),
         )
-        return project, _goal_inbox_config(
-            goal,
-            agent_id=str(getattr(args, "agent_id", None) or "").strip() or None,
+        runtime_root = str(route.get("source_runtime_root") or "").strip() or None
+        return (
+            project,
+            _goal_inbox_config(
+                goal,
+                agent_id=str(getattr(args, "agent_id", None) or "").strip() or None,
+            ),
+            runtime_root,
         )
     raise ValueError("lark inbox requires --config or --goal-id")
+
+
+def _inbox_context(
+    args: argparse.Namespace, registry_path: Path
+) -> tuple[Path, str | None]:
+    project, config_path, _ = _inbox_context_and_runtime(args, registry_path)
+    return project, config_path
+
+
+_DEFAULT_INBOX_CONTEXT = _inbox_context
 
 
 def register_lark_inbox_commands(
@@ -609,10 +626,16 @@ def handle_lark_inbox_command(
             "ingest",
             "history-catch-up",
         }
+        goal_runtime_root: str | None = None
         project: Path | None = None
         config_path: str | None = None
         if args.lark_inbox_command in inbox_commands:
-            project, config_path = _inbox_context(args, registry_path)
+            if _inbox_context is _DEFAULT_INBOX_CONTEXT:
+                project, config_path, goal_runtime_root = _inbox_context_and_runtime(
+                    args, registry_path
+                )
+            else:
+                project, config_path = _inbox_context(args, registry_path)
             if config_path is None:
                 if args.lark_inbox_command != "drain":
                     raise ValueError("goal does not configure a Lark event inbox")
@@ -622,7 +645,9 @@ def handle_lark_inbox_command(
 
         activation = _resolve_lark_activation(
             args.lark_inbox_command,
-            runtime_root_arg=runtime_root_arg,
+            runtime_root_arg=(
+                runtime_root_arg if runtime_root_arg is not None else goal_runtime_root
+            ),
         )
         if args.lark_inbox_command == "drain":
             payload = _host_export("inspect_routed_lark_event_inbox")(

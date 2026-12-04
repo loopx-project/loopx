@@ -478,6 +478,165 @@ def test_material_lookup_reports_unavailable_when_bound_config_missing_and_recov
     ]
 
 
+def test_cli_material_read_uses_goal_runtime_root_without_flag_and_matches_chat_effect_ref(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import argparse
+    from loopx.cli_commands import lark_inbox as cli
+    from loopx.extensions.bundled import bundled_extension_manifest
+    from loopx.extensions.lark.event_inbox import (
+        ingest_lark_event_inbox,
+        settle_lark_event_inbox_material_review,
+    )
+    from loopx.extensions.runtime import (
+        default_extension_state_file,
+        doctor_installed_extension,
+        install_extension,
+    )
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "active.md").write_text("# active\n", encoding="utf-8")
+    goal_runtime = tmp_path / "goal-runtime"
+    default_runtime = tmp_path / "default-runtime"
+    other_runtime = tmp_path / "other-runtime"
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("LOOPX_RUNTIME_ROOT", str(default_runtime))
+
+    state_file = default_extension_state_file(goal_runtime)
+    install_extension(
+        bundled_extension_manifest("loopx-lark"),
+        state_file=state_file,
+        execute=True,
+    )
+    assert doctor_installed_extension("loopx-lark", state_file=state_file, execute=True)["verified"] is True
+
+    inbox_rel = ".loopx/config/lark/inbox.json"
+    inbox_cfg = project / inbox_rel
+    inbox_cfg.parent.mkdir(parents=True, exist_ok=True)
+    inbox_cfg.write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_inbox_config_v0",
+                "enabled": True,
+                "inbox_dir": ".loopx/inbox/lark",
+                "capture_scope": "configured_chat_all",
+                "material_review": {"enabled": True},
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_cfg,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "message_id": "om_goal_runtime_read",
+                "content": "Material: goal runtime read",
+                "sender_type": "user",
+            }
+        ],
+        execute=True,
+    )
+    settle_lark_event_inbox_material_review(
+        project=project,
+        config_path=inbox_cfg,
+        message_id="om_goal_runtime_read",
+        no_follow_up_reason="Settled for parity check.",
+        execute=True,
+    )
+
+    registry = project / ".loopx/registry.json"
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "common_runtime_root": str(goal_runtime),
+                "goals": [
+                    {
+                        "id": "g-runtime",
+                        "repo": str(project),
+                        "state_file": str(project / "active.md"),
+                        "source_registry": str(registry),
+                        "control_plane": {
+                            "lark_event_inboxes": {
+                                "reviewer": {"enabled": True, "config_path": inbox_rel}
+                            }
+                        },
+                    }
+                ],
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+    chat_responses: list[dict[str, Any]] = []
+
+    class Handler(LarkChatRequestMixin):
+        server = SimpleNamespace(
+            server_address=("127.0.0.1", 0),
+            registry_path=registry,
+            runtime_root_override=None,
+        )
+
+        def _read_json(self) -> dict[str, str]:
+            return {
+                "goal_id": "g-runtime",
+                "agent_id": "reviewer",
+                "message_id": "om_goal_runtime_read",
+            }
+
+        def _send_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
+            assert status == 200
+            chat_responses.append(payload)
+
+        def _send_error(self, message: str, *, status: int, error_code: str) -> None:
+            raise AssertionError(f"unexpected chat error {status} {error_code}: {message}")
+
+    Handler()._lark_material_read()
+    assert len(chat_responses) == 1
+    assert chat_responses[0]["status"] == "committed"
+    chat_effect_ref = chat_responses[0]["receipt"]["effect_ref"]
+
+    cli_payloads: list[dict[str, Any]] = []
+    args = argparse.Namespace(
+        command="lark-inbox",
+        lark_inbox_command="material-read",
+        goal_id="g-runtime",
+        agent_id="reviewer",
+        message_id="om_goal_runtime_read",
+        route_key=None,
+        config=None,
+        project=None,
+    )
+    exit_code = cli.handle_lark_inbox_command(
+        args,
+        registry_path=registry,
+        runtime_root_arg=None,
+        output_format=lambda _a: "json",
+        print_payload=lambda payload, _fmt, _render: cli_payloads.append(payload),
+    )
+    assert exit_code == 0
+    assert len(cli_payloads) == 1
+    assert cli_payloads[0]["status"] == "committed"
+    assert cli_payloads[0]["receipt"]["effect_ref"] == chat_effect_ref
+
+    explicit_errors: list[dict[str, Any]] = []
+    explicit_exit = cli.handle_lark_inbox_command(
+        args,
+        registry_path=registry,
+        runtime_root_arg=str(other_runtime),
+        output_format=lambda _a: "json",
+        print_payload=lambda payload, _fmt, _render: explicit_errors.append(payload),
+    )
+    assert explicit_exit == 1
+    assert explicit_errors[0]["ok"] is False
+
+
 def test_lark_apps_reports_safe_missing_cli_diagnostic() -> None:
     responses: list[dict[str, Any]] = []
 
