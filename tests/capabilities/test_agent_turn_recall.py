@@ -517,6 +517,18 @@ def test_same_turn_receipt_round_trip_reuses_private_context(tmp_path: Path) -> 
     assert deduplicated["provider_call_count"] == 0
     assert deduplicated["same_turn_receipt_reused"] is True
 
+    # A retry replays the stored guidance but re-projects the diagnostic from
+    # the current packet: `freshness_detail` is excluded from the fingerprint,
+    # so it can legitimately differ between two callers of the same Turn.
+    current = _stale_situation(_stale_decision_warning())
+    reprojected = _deduplicated_payload(
+        loaded or {}, goal_id="goal", agent_id="pilot", situation=current
+    )
+    assert reprojected is not None
+    assert reprojected["context"]["guidance"] == [{"content_summary": "Use the scoped workflow."}]
+    assert reprojected["context"]["situation"] == current
+    assert reprojected["turn_recall_id"] == deduplicated["turn_recall_id"]
+
 
 def test_recall_receipt_identity_includes_goal_and_agent(tmp_path: Path) -> None:
     first = agent_turn_recall_receipt_path(
@@ -603,6 +615,52 @@ def test_configured_turn_recall_injects_content_and_deduplicates(
     assert second["context"] == first["context"]
     assert second["provider_call_count"] == 0
     assert provider.calls == 1
+
+    # A same-Turn retry can be blocked on a different stale decision. The
+    # diagnostic is re-projected from the new packet; identity, guidance and
+    # the stored receipt stay as they were.
+    first_kind = _stale_decision_warning()
+    first_kind["items"][0]["decision_kind"] = "human_reward"
+    blocked = quota_decision()
+    blocked["decision_freshness_warning"] = first_kind
+    initial = run_configured_agent_turn_recall(
+        registry_path=tmp_path / "registry.json",
+        goal_id="goal",
+        agent_id="pilot",
+        quota_decision=blocked,
+        turn_instance_id="turn-blocked",
+        observed_at="2026-08-02T10:05:00+00:00",
+        execute=True,
+        provider=provider,
+    )
+    # A blocked turn still records a receipt so its retry cannot call the
+    # provider again.
+    assert initial["status"] == "not_available"
+    assert initial["context"]["situation"]["conflict_state"] == "unresolved"
+    calls_after_initial = provider.calls
+
+    switched = _stale_decision_warning()
+    switched["items"][0]["decision_kind"] = "operator_gate"
+    switched["items"][0]["reason"] = "operator gate changed after the sampled decision"
+    blocked_again = quota_decision()
+    blocked_again["decision_freshness_warning"] = switched
+    retried = run_configured_agent_turn_recall(
+        registry_path=tmp_path / "registry.json",
+        goal_id="goal",
+        agent_id="pilot",
+        quota_decision=blocked_again,
+        turn_instance_id="turn-blocked",
+        observed_at="2026-08-02T10:06:00+00:00",
+        execute=True,
+        provider=provider,
+    )
+    assert retried["status"] == "deduplicated"
+    assert retried["provider_call_count"] == 0 and provider.calls == calls_after_initial
+    assert retried["turn_recall_id"] == initial["turn_recall_id"]
+    assert retried["context"]["guidance"] == initial["context"]["guidance"]
+    retried_item = retried["context"]["situation"]["freshness_detail"]["items"][0]
+    assert retried_item["decision_kind"] == "operator_gate"
+    assert "operator gate changed" in retried_item["reason"]
 
 
 def test_checkpoint_transport_failure_preserves_turn_and_recovers(
