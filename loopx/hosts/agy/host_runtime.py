@@ -898,15 +898,11 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
     )
     with _state(args) as state:
         locked_now = time.time()
-        if inbox_digest is not None:
-            locked_probe = _probe_pending_inbox_attention(args, route)
-            locked_inbox_digest = (
-                str(locked_probe.digest)
-                if getattr(locked_probe, "status", None) == "pending" and locked_probe.digest
-                else None
-            )
-            if locked_inbox_digest is not None:
-                locked_signal_keys = _wake_signal_keys(getattr(locked_probe, "signal_keys", None))
+        # Mail can arrive while the scheduler admits an otherwise eligible restart wake.
+        locked_probe = _probe_pending_inbox_attention(args, route)
+        if locked_probe.status == "pending" and locked_probe.digest:
+            locked_inbox_digest = locked_probe.digest
+            locked_signal_keys = _wake_signal_keys(getattr(locked_probe, "signal_keys", None))
         if _watchdog_route(args) != route:
             return {"ok": True, "action": "skipped", "reason": "conversation_changed", "status": status}
         reserved_reason = _wake_reason(

@@ -54,7 +54,7 @@ A 的 outbox 与 B 的 inbox 共享一条请求，B 的 outbox 与 A 的 inbox �
 
 已绑定并启用 Antigravity watchdog 的会话在空闲时检查目标 Agent 的 mailbox，唤醒前向 Core 请求调度准入。有待处理邮件时，Language Server 重启与收件唤醒使用同一份持久化保留记录。同一会话同时只保留一次在途尝试。发送成功或 Host 提供精确回执时，将结果记在原 Goal 和 Agent 名下。响应丢失或损坏、Host 轨迹为空、待处理集合变化时，原尝试保持待核验。连接在请求抵达 Host 前被拒绝时，释放保留记录，后续可重新申请准入。重连后仍可通过普通 Inbox 读取邮件。[Antigravity watchdog](../../../loopx/hosts/agy/host_runtime.py)
 
-Watchdog 与 CLI 使用同一套 registry 和 runtime 解析规则，支持 `@host-global`。读取项目注册表时沿用 Core 协作的读取逻辑，包括 `source_session_v1`。新唤醒都要求会话当前仍绑定到已注册 Agent，且 Goal 允许继续，包括重启和长时间空闲的恢复。预留发送前再次核对作用域。绑定变更后，已经在途的尝试仍可按保存的原作用域核对回执。
+Watchdog 与 CLI 使用同一套 registry 和 runtime 解析规则，支持 `@host-global`。读取项目注册表时沿用 Core 协作的读取逻辑，包括 `source_session_v1`。新唤醒都要求会话当前仍绑定到已注册 Agent，且 Goal 允许继续，包括重启和长时间空闲的恢复。准入后在会话唤醒锁下重读 Inbox，并在预留发送前重新核对绑定。准入期间到达的待处理邮件纳入同一次预留。绑定变更后，已经在途的尝试仍可按保存的原作用域核对回执。
 
 调度观察失败或无法解析时，邮件保留在 Inbox，当前轮不预留唤醒。后续轮次可对同一 Inbox 重新申请准入。`source_session_v1` 注册表支持生命周期读回，通用调度入口仍拒绝该配置的受控执行。
 

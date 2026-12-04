@@ -923,6 +923,84 @@ def test_watchdog_requires_current_authorized_route_for_restart_wake(
     assert host_runtime._read_state(args) == {}
 
 
+def test_restart_wake_reserves_peer_mail_arriving_during_admission(tmp_path, monkeypatch):
+    from loopx.control_plane.collaboration.peers import request
+
+    _isolate_env(tmp_path, monkeypatch)
+    registry = tmp_path / "registry.json"
+    runtime = tmp_path / "runtime"
+    goal, sender, receiver, conversation = "review", "requester", "reviewer", "fixture-thread"
+    registry.write_text(json.dumps({"goals": [{"id": goal, "repo": str(tmp_path), "status": "active",
+        "coordination": {"registered_agents": [sender, receiver], "thread_agent_bindings": [
+            {"host_surface": "agy", "thread_id": conversation, "agent_id": receiver},
+        ]}}]}), encoding="utf-8")
+    args = Namespace(cli_bin="loopx", registry=str(registry), runtime_root=str(runtime),
+                     goal_id=goal, agent_id=receiver, conversation_id=conversation,
+                     state_dir=str(tmp_path / "watchdog"))
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Review a change",
+             "context": "Verify the original facts", "constraints": [], "inputs": [],
+             "acceptance": ["Check the change"], "return_requirement": "Report a finding"}
+    sent: list[str] = []
+    visible: list[dict[str, Any]] = []
+
+    class LanguageServer(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = self.path.rsplit("/", 1)[-1]
+            if method == "SendUserCascadeMessage":
+                sent.append(payload["items"][0]["text"])
+                body = b"{"
+            elif method == "GetCascadeTrajectory":
+                body = json.dumps({"numTotalSteps": len(visible), "trajectory": {"cascadeId": conversation}}).encode()
+            elif method == "GetCascadeTrajectorySteps":
+                body = json.dumps({"steps": visible}).encode()
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    def admit(_args):
+        assert pending_inbox_attention_digest(runtime_root=runtime, registry_path=registry,
+                                             goal_id=goal, agent_id=receiver) is None
+        request(runtime, registry, goal, sender, receiver, "during-admission", brief)
+        return True
+
+    last_turn = time.time() - 120
+    monkeypatch.setattr(host_runtime, "_probe_cascade_summary", lambda *_: ("CASCADE_RUN_STATUS_IDLE", last_turn))
+    monkeypatch.setattr(host_runtime, "_process_start_epoch", lambda _: last_turn + 60)
+    monkeypatch.setattr(host_runtime, "_admitted", admit)
+    with ThreadingHTTPServer(("127.0.0.1", 0), LanguageServer) as server:
+        runner = Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        monkeypatch.setattr(host_runtime, "_discover_endpoint",
+                            lambda: (f"http://127.0.0.1:{server.server_port}", "fixture", 9001))
+        try:
+            first = host_runtime.heartbeat_tick(args)
+            assert first["action"] == "send_failed" and first["reason"] == "ls_restarted_since_last_turn"
+            reserved = host_runtime._read_state(args).get("inflight_inbox_wake")
+            monkeypatch.setattr(host_runtime, "_admitted", lambda _: True)
+            second = host_runtime.heartbeat_tick(args)
+            assert sent and len(sent) == 1
+            assert second["reason"] == "ambiguous_wake_unverified"
+            assert reserved["state"] == "ambiguous" and reserved["signal_keys"]
+            visible.append({"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"userResponse": sent[0]},
+                            "metadata": {"createdAt": datetime.now(timezone.utc).isoformat()}})
+            assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+            state = host_runtime._read_state(args)
+            assert "inflight_inbox_wake" not in state
+            assert state["last_woken_inbox_digest"] == reserved["digest"]
+            assert len(state["confirmed_deliveries"]) == len(sent) == 1
+        finally:
+            server.shutdown()
+            runner.join(timeout=5)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="native context delivery requires POSIX")
 @pytest.mark.parametrize("backend", ["file", "sqlite"])
 def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
