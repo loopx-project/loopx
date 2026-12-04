@@ -740,6 +740,7 @@ cd packages/dsh-loopx-plugin
 DSH_BIN="$(command -v dsh)" ./install.sh
 dsh --profile web --dump-config
 ```
+On macOS and Linux, choose a `DSH_HOME` without a literal backslash. Node cannot resolve the installed package exports from such a path.
 The installer rejects an incompatible host before changing its profile. A
 successful profile contains `loopx-goalbar`, `loopx-init-command`, `loopx-driver`,
 and the passive `loopx-shadow-observer` in that order. The installer retains the local

@@ -5,13 +5,13 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const manifest = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8'))
 const dshBin = (process.env.DSH_BIN || join(packageRoot, 'node_modules', '.bin', 'dsh'))
-  .replaceAll('\\', '/')
+  .split(sep).join('/')
 const verifier = join(packageRoot, 'scripts', 'verify-installed.mjs')
 const args = process.argv.slice(2)
 assert(args.length === 0 || (args.length === 2 && args[0] === '--previous-tarball'),
@@ -41,6 +41,19 @@ function runDsh(argv) {
 }
 
 try {
+  if (sep === '/') {
+    const unusualHome = join(temp, 'dsh\\home')
+    const otherProfile = join(temp, 'dsh', 'home', 'profiles', 'web')
+    await mkdir(otherProfile, { recursive: true })
+    const refused = run('bash', [join(packageRoot, 'install.sh')], { ...env, DSH_HOME: unusualHome })
+    assert.ifError(refused.error)
+    assert.equal(refused.status, 2, refused.stdout + refused.stderr)
+    assert.match(refused.stderr, /select a DSH_HOME without a literal backslash/u)
+    for (const profile of [join(unusualHome, 'profiles', 'web'), otherProfile]) {
+      await assert.rejects(stat(join(profile, '.loopx-archives')), { code: 'ENOENT' })
+      await assert.rejects(stat(join(profile, 'node_modules', manifest.name)), { code: 'ENOENT' })
+    }
+  }
   const installedDriver = join(dirname(installedManifest), 'lib', 'driver.js')
   let previousDriver
   if (previousTarball) {
@@ -120,7 +133,7 @@ try {
   await writeFile(unsupported, `#!/bin/sh\nif [ "$1" = '--version' ]; then\n  printf '%s\\n' '0.2.1-alpha.1'\nelse\n  touch "$LOOPX_INSTALLER_SMOKE_MARKER"\n  exit 1\nfi\n`)
   await chmod(unsupported, 0o755)
   const rejected = run('bash', [join(packageRoot, 'install.sh')], {
-    ...env, DSH_BIN: unsupported.replaceAll('\\', '/'), LOOPX_INSTALLER_SMOKE_MARKER: marker,
+    ...env, DSH_BIN: unsupported.split(sep).join('/'), LOOPX_INSTALLER_SMOKE_MARKER: marker,
   })
   assert.ifError(rejected.error)
   assert.equal(rejected.status, 2)

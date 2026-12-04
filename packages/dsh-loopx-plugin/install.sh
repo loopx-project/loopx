@@ -101,10 +101,14 @@ NODE
 
 # pnpm 10 includes the profile-relative tarball path in an index filename.
 # Keeping the archive beside the profile also lets it outlive the checkout.
-profile_root="$("$dsh_bin" plugin --profile "$PROFILE_NAME" exec node -e '
-  console.log("loopx-profile-root=" + process.cwd().replaceAll("\\", "/"))
-' | sed -n 's/^loopx-profile-root=//p' | tr -d '\r')"
+profile_probe='console.log("loopx-profile-root=" + process.cwd().split(require("node:path").sep).join("/"))'
+profile_root="$("$dsh_bin" plugin --profile "$PROFILE_NAME" exec node -e "$profile_probe" | sed -n 's/^loopx-profile-root=//p' | tr -d '\r')"
 [[ -n "$profile_root" && -d "$profile_root" ]] || { echo "install: unable to locate DSH profile" >&2; exit 1; }
+# Node package exports cannot resolve a POSIX profile containing a literal backslash.
+if [[ "$profile_root" == *'\'* ]]; then
+  echo 'install: Node cannot load plugin exports from this profile path; select a DSH_HOME without a literal backslash' >&2
+  exit 2
+fi
 output_dir="$profile_root/.loopx-archives"
 mkdir -p "$output_dir"
 pack_dir="$(mktemp -d "$output_dir/.pack.XXXXXXXX")"
