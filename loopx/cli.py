@@ -13,6 +13,7 @@ from .cli_commands.automation_cadence import (
     register_automation_cadence_command, handle_automation_cadence_command,
 )
 
+import argparse
 from pathlib import Path
 import sys
 
