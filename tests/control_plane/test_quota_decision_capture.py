@@ -478,13 +478,11 @@ def test_real_guard_saved_before_envelope_and_read_without_reexecution(tmp_path,
 
 
 def test_full_display_is_unchanged_by_capture_location():
-    from loopx.cli_commands.quota import _project_quota_cli_payload
+    from loopx.cli_commands.quota_presentation import project_saved_quota_initial_view
     from tests.test_turn_envelope import _full_decision
-    args = argparse.Namespace(turn_envelope=False, quota_command='should-run')
     source = _full_decision()
-    baseline = _project_quota_cli_payload(source, args, frozenset(), None)
-    captured = _project_quota_cli_payload(source, args, frozenset(), None,
-                                         captured_decision_path='/tmp/observation/decision.json')
+    baseline = project_saved_quota_initial_view(source, frozenset(), captured_decision_path='/first/decision.json')
+    captured = project_saved_quota_initial_view(source, frozenset(), captured_decision_path='/other/decision.json')
     assert captured == baseline
 
 
@@ -891,11 +889,15 @@ def test_composed_guard_refusal_keeps_turn_envelope_markdown():
 
 
 @pytest.mark.parametrize('provider', ['file', 'sqlite'])
-@pytest.mark.parametrize(('delivery', 'output_format'), [('off', 'json'), ('off', 'markdown'), ('on', 'json')])
+@pytest.mark.parametrize(('delivery', 'output_format', 'fault_kind'), [
+    ('off', 'json', 'unavailable'), ('off', 'markdown', 'unavailable'), ('on', 'json', 'unavailable'),
+    ('off', 'json', 'missing_contract'),
+])
 def test_failed_complete_composition_captures_only_recovery_evidence(
-    tmp_path, monkeypatch, capsys, provider, delivery, output_format,
+    tmp_path, monkeypatch, capsys, provider, delivery, output_format, fault_kind,
 ):
     from loopx.cli import main
+    from loopx.cli_commands import quota_result_delivery
     from loopx.control_plane.effect_runtime import EffectRuntimeStartupError
     from loopx.control_plane.quota import turn_envelope
     from loopx.control_plane.turn_driver import codex_context
@@ -922,14 +924,23 @@ def test_failed_complete_composition_captures_only_recovery_evidence(
     binding = ['--goal-id', GOAL_ID, '--agent-id', AGENT_ID, '--turn-instance-id', TURN_ID]
     captured = []
     run_typed = turn_envelope._turn_envelope_result
+    compose = quota_result_delivery.compose_quota_work_contract
+
+    def compose_without_contract(payload, *args, **kwargs):
+        unsigned = {**payload}
+        del unsigned['interaction_contract']
+        return compose(unsigned, *args, **kwargs)
 
     def interrupt_compose(action, **kwargs):
         if action == 'compose_complete':
             captured.append(kwargs['payload'])
-            raise EffectRuntimeStartupError('fixture composition unavailable', diagnostic_code='fixture_unavailable')
+            if fault_kind == 'unavailable':
+                raise EffectRuntimeStartupError('fixture composition unavailable', diagnostic_code='fixture_unavailable')
         return run_typed(action, **kwargs)
 
     with monkeypatch.context() as fault:
+        if fault_kind == 'missing_contract':
+            fault.setattr(quota_result_delivery, 'compose_quota_work_contract', compose_without_contract)
         fault.setattr(turn_envelope, '_turn_envelope_result', interrupt_compose)
         code = main(['--registry', str(registry), '--runtime-root', str(runtime), '--format', output_format,
             'quota', 'should-run', *binding, '--todo-id', TODO_ID, *delivery_args, '--decision-output-dir', str(capture)])
