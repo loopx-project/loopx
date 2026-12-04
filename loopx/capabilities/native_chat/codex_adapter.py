@@ -29,6 +29,9 @@ from ...chat_agent import (
 )
 from ...chat.codex_goal import CodexGoalDriver
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
+from ...control_plane.turn_driver.native_context_profile import (
+    NATIVE_CONTEXT_TRANSPORT_ENV, private_capture_supported,
+)
 from ...hosts.codex_capabilities import (
     CODEX_APP_SERVER_HOST_CAPABILITIES as CODEX_APP_SERVER_HOST_CAPABILITIES,
 )
@@ -1035,6 +1038,7 @@ class CodexAppServerAdapter:
         dynamic_tools: list[JsonDict] | None = None, account_runtime_root: Path | None = None,
         account_consumer: str = "worker", history_check: Callable[[], None] | None = None,
         working_continuation: NativeWorkingContinuation | None = None,
+        managed_context_reader: bool = False,
     ) -> CodexAppServerAdapter:
         if working_continuation is not None:
             if resume_thread_id or history is not None or history_check is None:
@@ -1049,6 +1053,13 @@ class CodexAppServerAdapter:
             if text.strip():
                 history_items.append({"type": "message", "role": role,
                                       "content": [{"type": "output_text" if role == "assistant" else "input_text", "text": text}]})
+        host_config: JsonDict = {"service_tier": service_tier} if service_tier else {}
+        if managed_context_reader and private_capture_supported():
+            # Use the local pipe for the original reader and its continuations
+            # inside this native shell, including networkless Task sandboxes.
+            host_config["shell_environment_policy"] = {
+                "set": {NATIVE_CONTEXT_TRANSPORT_ENV: "stdio"},
+            }
         retry_timeout = bool(resume_thread_id) and working_continuation is None
         while True:
             try:
@@ -1063,7 +1074,7 @@ class CodexAppServerAdapter:
                     metadata_review_context=metadata_review_context, answer_review_context=answer_review_context,
                     answer_review_host_read=answer_review_host_read, resume_thread_id=resume_thread_id,
                     codex_home=codex_home, model=model, reasoning_effort=reasoning_effort,
-                    host_config={"service_tier": service_tier} if service_tier else None,
+                    host_config=host_config or None,
                     dynamic_tools=dynamic_tools, account_runtime_root=account_runtime_root, account_consumer=account_consumer,
                     expected_native_provider=working_continuation.provider if working_continuation is not None else None,
                     fork_thread_id=(working_continuation.thread_id
@@ -1309,9 +1320,9 @@ def start_runtime_adapter(controller: ChatRuntimeController, *, work_dir: Path, 
     from ..manager_context.inspection import CONTEXT_READ_TOOL, READ_TOOL, STEWARD_LEDGER_TOOLS, STEWARD_WORKBENCH_TOOLS
 
     review_context = metadata_review_context or answer_review_context
+    raw_scope = manager_profile.get("conversation_scope") if manager_profile is not None else None
     dynamic_tools: list[JsonDict] | None = None
     if answer_review_context or (not execution_mode and not read_only_review and goal_id == MANAGER_AGENT_GOAL_ID):
-        raw_scope = manager_profile.get("conversation_scope") if manager_profile is not None else None
         private_global_scope = (
             not answer_review_context
             and isinstance(raw_scope, Mapping)
@@ -1350,6 +1361,9 @@ def start_runtime_adapter(controller: ChatRuntimeController, *, work_dir: Path, 
                                      and manager_profile["runtime_profile"] == "trusted_owner"),
         model=model_config.get("model"), reasoning_effort=model_config.get("reasoning_effort"),
         service_tier=model_config.get("service_tier"), dynamic_tools=dynamic_tools,
+        managed_context_reader=not review_context and (
+            managed_read_default or isinstance(raw_scope, Mapping) and raw_scope.get("bound_steward") is True
+        ),
     )
     if managed_read_default:
         adapter.session._managed_goal_read_default = True

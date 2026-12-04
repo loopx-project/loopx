@@ -168,7 +168,8 @@ def stage_turn_decision_capture(
     host_kind = host.get("kind") if isinstance(host, Mapping) else None
     reader_admitted = current and (
         host_kind == "generic-cli"
-        or (host_kind == "codex-cli" and host_supports_capability(host_kind, "local_file_pointer_read"))
+        or (host_kind in ("codex-cli", "codex-app-server")
+            and host_supports_capability(host_kind, "local_file_pointer_read"))
     )
     expected_byte_digest = None
     text = read_turn_observation_text(path) if existed else None
