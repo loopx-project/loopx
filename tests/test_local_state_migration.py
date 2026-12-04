@@ -1320,11 +1320,11 @@ def test_windows_junction_goal_source_never_reads_or_moves_outside_project(
     original_digest = migration._digest
     original_copy = migration._copy
 
-    def reject_external_read(path: Path) -> str:
+    def reject_external_read(path: Path, **options) -> str:
         resolved = path.resolve()
         if resolved == external_root or external_root in resolved.parents:
             raise AssertionError("migration read external Goal source bytes")
-        return original_digest(path)
+        return original_digest(path, **options)
 
     def reject_external_copy(original: Path, copied: Path) -> None:
         resolved = original.resolve()
