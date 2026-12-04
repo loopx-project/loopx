@@ -1,11 +1,12 @@
 """CI ownership, background cadence and PR/publication concurrency contracts."""
 from __future__ import annotations
 
-import re
 import json
+import re
 import shlex
 import subprocess
 from functools import cache
+from itertools import dropwhile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -414,17 +415,21 @@ def test_package_smoke_prepares_each_distribution_output_once_before_workspace()
     steps = jobs["core-companions"]["steps"] if "core-companions" in dependencies else core["steps"]
     prepare_outputs: list[str] = []
     distributions: set[str] = set()
-    python_prefix = ["uv", "run", "--extra", "test", "python"]
+    assignment = re.compile(r"[a-zA-Z_]\w*=")
     prepare_script = (ROOT / "packages/loopx-core/prepare.py").resolve()
     for step in steps:
         normalized = re.sub(r"\\\n\s*", " ", str(step.get("run", "")))
         for line in normalized.splitlines():
-            if not re.match(r"^\s*uv\s+run(?:\s|$)", line):
+            if not re.search(r"\buv\s+run\b", line):
                 continue
-            command = shlex.split(line)
-            if command[:5] != python_prefix or len(command) <= len(python_prefix):
+            words = list(dropwhile(assignment.match, shlex.split(line, comments=True)))
+            if words[:4] == ["uv", "run", "--extra", "test"]:
+                command = words[4:]
+            elif words[:3] == ["uv", "run", "--extra=test"]:
+                command = words[3:]
+            else:
                 continue
-            if (ROOT / command[len(python_prefix)]).resolve() != prepare_script:
+            if len(command) < 2 or command[0] != "python" or (ROOT / command[1]).resolve() != prepare_script:
                 continue
             distribution = (
                 command[command.index("--distribution") + 1] if "--distribution" in command else "loopx-core"
