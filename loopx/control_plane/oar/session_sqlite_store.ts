@@ -16,6 +16,7 @@ import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { sqliteAuthorityRuntime } from "../coordination/sqlite_runtime.ts";
 
 export const OAR_SESSIONS_SQLITE_SCHEMA = "loopx_oar_sessions_sqlite_v1";
+const CHAT_SESSION_STATE_SCHEMA = "loopx_chat_session_state_v1";
 const LEGACY_CHAT_SESSION_SCHEMA = "loopx_chat_session_v1";
 
 export interface PersistedOarSession {
@@ -409,6 +410,32 @@ export class OarSessionSqliteStore {
     for (const row of rows) yield JSON.parse(row.record_json as string) as RawEvent;
   }
 
+  readLegacySessionMetadata(sessionKey: string, legacyRoot: string): {
+    readonly upstreamThreadId: string | null;
+    readonly session: Record<string, unknown>;
+  } | null {
+    if (!safeOpaqueSessionId(sessionKey)) {
+      return null;
+    }
+    const sessionPath = path.join(legacyRoot, sessionKey, "session.json");
+    let parsed: Record<string, unknown>;
+    try {
+      const raw = JSON.parse(readFileSync(sessionPath, "utf8")) as unknown;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      parsed = raw as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+    if (parsed.schema_version !== CHAT_SESSION_STATE_SCHEMA && parsed.schema_version !== LEGACY_CHAT_SESSION_SCHEMA) {
+      return null;
+    }
+    const upstreamThreadId =
+      typeof parsed.upstream_thread_id === "string" && parsed.upstream_thread_id.trim()
+        ? parsed.upstream_thread_id.trim()
+        : null;
+    return { upstreamThreadId, session: parsed };
+  }
+
   /**
    * Dual-Read helper: reads from `sessions.sqlite` first; when absent and a
    * matching legacy `~/.loopx/chat/sessions/<sessionKey>/session.json` exists,
@@ -439,38 +466,17 @@ export class OarSessionSqliteStore {
       };
     }
 
-    if (!legacyRoot || !safeOpaqueSessionId(sessionKey)) {
-      return null;
-    }
-    const legacyDir = path.join(legacyRoot, sessionKey);
-    const sessionPath = path.join(legacyDir, "session.json");
-    if (!existsSync(sessionPath)) {
-      return null;
-    }
-    let parsed: Record<string, unknown>;
-    try {
-      const raw = JSON.parse(readFileSync(sessionPath, "utf8")) as unknown;
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-      parsed = raw as Record<string, unknown>;
-    } catch {
-      return null;
-    }
-    if (parsed.schema_version !== LEGACY_CHAT_SESSION_SCHEMA) {
-      return null;
-    }
-    const messages = readLegacyJsonlFile(path.join(legacyDir, "messages.jsonl"));
-    const upstreamThreadId =
-      typeof parsed.upstream_thread_id === "string" && parsed.upstream_thread_id.trim()
-        ? parsed.upstream_thread_id.trim()
-        : null;
+    if (!legacyRoot) return null;
+    const legacy = this.readLegacySessionMetadata(sessionKey, legacyRoot);
+    if (!legacy) return null;
     return {
       schema_version: OAR_SESSIONS_SQLITE_SCHEMA,
       source: "legacy_jsonl",
       session_key: sessionKey,
-      resumable_thread_id: upstreamThreadId,
-      session: parsed,
+      resumable_thread_id: legacy.upstreamThreadId,
+      session: legacy.session,
       records: [],
-      legacy_messages: messages,
+      legacy_messages: readLegacyJsonlFile(path.join(legacyRoot, sessionKey, "messages.jsonl")),
     };
   }
 
@@ -487,13 +493,11 @@ export class OarSessionSqliteStore {
       readonly permissionMode?: string;
     },
   ): PersistedOarSession | null {
-    const legacy = this.readSessionWithLegacyFallback(sessionKey, {
-      legacyChatSessionsDir: options.legacyChatSessionsDir,
-    });
-    if (!legacy || legacy.source !== "legacy_jsonl") {
-      return this.getSession(sessionKey);
-    }
-    const nativeSessionId = legacy.resumable_thread_id ?? sessionKey;
+    const saved = this.getSession(sessionKey);
+    if (saved) return saved;
+    const legacy = this.readLegacySessionMetadata(sessionKey, options.legacyChatSessionsDir);
+    if (!legacy?.upstreamThreadId) return null;
+    const nativeSessionId = legacy.upstreamThreadId;
     const model =
       typeof legacy.session.agent_model_id === "string" && legacy.session.agent_model_id.trim()
         ? legacy.session.agent_model_id.trim()

@@ -30,7 +30,7 @@ class ResultClient:
         self.closed = []
         self.aborted = []
         self.guarded_dispatch = False
-        self.read_timeout = None
+        self.read_timeout = ...
         self.idle_timeout = None
 
     def open_session(self, params, **_kwargs):
@@ -48,7 +48,7 @@ class ResultClient:
         if isinstance(self.result, Exception):
             raise self.result
         if on_event and self.result.get("text"):
-            on_event({"kind": "text_delta", "text": self.result["text"]})
+            on_event({"sessionId": "fixture-native", "agentPath": [], "kind": "text_delta", "text": self.result["text"]})
         return self.result
 
     def close_session(self, key):
@@ -213,6 +213,56 @@ def test_chat_never_finalizes_noncompleted_oar_output(tmp_path, adapter_kind, te
     assert "answer.final" not in events
     if adapter_kind == "dsh":
         assert adapter.history == []
+
+
+@pytest.mark.parametrize("adapter_kind", ["dsh", "acp", "claude"])
+def test_chat_streams_only_text_from_the_current_root_session(tmp_path, adapter_kind):
+    class MixedSessionClient(ResultClient):
+        def prompt_stream(self, _params, *, on_event, timeout, idle_timeout=None):
+            self.read_timeout = timeout
+            for lane in [
+                {"sessionId": "other", "agentPath": []},
+                {"sessionId": "fixture-native", "agentPath": ["worker"]},
+                {},
+            ]:
+                on_event({**lane, "kind": "text_delta", "text": "Unrelated output."})
+            on_event({"sessionId": "fixture-native", "agentPath": [], "kind": "text_delta", "text": "Root answer."})
+            return self.result
+
+    client = MixedSessionClient({"kind": "ended", "outcome": {"kind": "completed"}, "text": "Root answer."})
+    if adapter_kind == "dsh":
+        adapter = dsh.DshChatAdapter(objective="Status", work_dir=tmp_path, provider="deepseek-official",
+                                     model="fixture-model", reasoning_effort="high", oar_client=client)
+    elif adapter_kind == "acp":
+        adapter = acp.ACPStdioAdapter(process=None, messages=queue.Queue(), session_id="fixture-native",
+                                     work_dir=tmp_path, agent_work_dir=tmp_path, agent_capabilities={},
+                                     _oar_client=client, _oar_session_key="fixture-handle")
+    else:
+        adapter = providers.ClaudeCodeAdapter(claude_bin="fixture-claude", work_dir=tmp_path,
+                                              session_id="fixture-native", oar_client=client)
+    deltas = []
+    def record_delta(kind, data):
+        if kind == "answer.delta":
+            deltas.append(data["text"])
+
+    response = adapter.start_turn("Status", record_delta)
+    assert response["message"] == "Root answer."
+    assert "".join(deltas) == "Root answer."
+    if adapter_kind == "acp":
+        assert client.read_timeout is None
+
+
+@pytest.mark.parametrize(("timeout", "read_timeout"), [(None, None), (2.0, 17.0)])
+def test_dsh_oar_uses_the_configured_turn_deadline(tmp_path, monkeypatch, timeout, read_timeout):
+    client = ResultClient({"kind": "ended", "outcome": {"kind": "completed"}, "text": ANSWER})
+    monkeypatch.setattr(turn_host_adapter, "default_oar_client", lambda: client)
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+    result = turn_host_adapter.run_dsh_host(
+        _signed_request(),
+        config=turn_host_adapter.DshHostConfig(workspace=tmp_path, request_timeout_seconds=timeout),
+    )
+    assert result["result_kind"] == "wait"
+    assert client.read_timeout == read_timeout
 
 
 @pytest.mark.parametrize("terminal", INCOMPLETE)

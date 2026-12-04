@@ -500,7 +500,7 @@ def test_oar_chat_healthcheck_detects_a_removed_native_session(tmp_path: Path) -
 
 
 @pytest.mark.parametrize(("code", "can_reuse"), [
-    ("runtime_exited", False), ("session_released", False), ("disposed", False), ("busy", True),
+    ("runtime_exited", False), ("session_released", False), ("session_not_found", False), ("disposed", False), ("busy", True),
 ])
 def test_oar_chat_terminal_rejection_prevents_reuse(tmp_path: Path, code: str, can_reuse: bool) -> None:
     class RejectedClient:
@@ -582,3 +582,32 @@ def test_oar_daemon_windows_job_object_containment_lifecycle() -> None:
     # Readiness snapshot reports active platform containment mode.
     readiness = collect_oar_runtime_readiness()
     assert readiness["process_containment"] in {"windows_job_object", "posix_process_group"}
+
+
+def test_chat_stream_keeps_child_text_out_of_parent_answer(tmp_path: Path) -> None:
+    class ChatClient:
+        def open_session(self, *_args, **_kwargs):
+            return {"session_key": "fixture-key", "native_session_id": "root"}
+
+        def prompt_stream(self, *_args, on_event, **_kwargs):
+            for session_id, path, text in (
+                ("child", [], "Child session reply. "),
+                ("root", ["worker"], "Nested agent reply. "),
+                ("root", [], "Root answer."),
+            ):
+                on_event({"kind": "text_delta", "sessionId": session_id, "agentPath": path, "text": text})
+            return {"kind": "ended", "outcome": {"kind": "completed"}, "text": "Root answer."}
+
+        def close_session(self, _key):
+            pass
+
+    adapter = OarChatAdapter.start(
+        runtime_id="scripted", display_name="Fixture", work_dir=tmp_path, oar_client=ChatClient(),
+    )
+    events = []
+    try:
+        response = adapter.start_turn("Status", lambda kind, data: events.append((kind, data)))
+        assert response["message"] == "Root answer."
+        assert "".join(data["text"] for kind, data in events if kind == "answer.delta") == "Root answer."
+    finally:
+        adapter.close_session()

@@ -161,6 +161,18 @@ test("OarSessionSqliteStore persists sessions, records, steering reservations, a
   assert.deepEqual(afterUpgrade.legacy_messages, dualRead.legacy_messages);
   assert.deepEqual(afterUpgrade.records, [nextRecord]);
 
+  const unbound = "chat-without-upstream";
+  await mkdir(path.join(legacyDir, unbound));
+  await writeFile(path.join(legacyDir, unbound, "session.json"), JSON.stringify({
+    schema_version: "loopx_chat_session_state_v1", session_id: unbound,
+  }));
+  assert.equal(store.importLegacySessionMetadata(unbound, {
+    legacyChatSessionsDir: legacyDir, runtimeId: "codex", cwd: dir,
+  }), null);
+  assert.equal(store.readSessionWithLegacyFallback(unbound, {
+    legacyChatSessionsDir: legacyDir,
+  })?.resumable_thread_id, null);
+
   // Path traversal session key is strictly rejected on legacy fallback.
   assert.equal(
     store.readSessionWithLegacyFallback("../escape", { legacyChatSessionsDir: legacyDir }),
@@ -230,11 +242,32 @@ test("OarSessionHub persists records and steering reservations to sessions.sqlit
   assert.equal(coldRecords.source, "sqlite");
   assert.equal(coldRecords.status, "closed");
   assert.ok(Array.isArray(coldRecords.records) && coldRecords.records.length > 0);
-  assert.ok(coldRecords.view && typeof coldRecords.view === "object");
+  assert.equal((coldRecords.view as SessionView).exited?.code, 0);
 
   const persisted = hub2.readPersistedSession("persist-1");
   assert.equal(persisted.source, "sqlite");
   assert.equal(persisted.session_key, "persist-1");
+});
+
+test("live cursor pages retain persisted records evicted from the memory buffer", async t => {
+  const dir = await tempDir(t);
+  const store = new OarSessionSqliteStore(path.join(dir, "sessions.sqlite"));
+  const runtime = scriptedRuntime({ turn: turn => {
+    for (let i = 0; i < 80; i++) turn.say(String(i));
+  } });
+  const hub = new OarSessionHub({ sessionStore: store, runtimeResolver: async () => runtime, maxBufferedRecords: 64 });
+  t.after(async () => { await hub.disposeAll(); store.close(); });
+  const sessionKey = "long-live-session";
+  await hub.openSession({ sessionKey, runtimeId: runtime.id, cwd: dir });
+  await hub.sendPrompt({ sessionKey, input: "count" });
+  const { records, lastSeq } = store.readRecords(sessionKey);
+  assert.ok(records.length > 64);
+  const firstBufferedSeq = records.at(-64)!.seq;
+  for (const afterSeq of [-1, firstBufferedSeq - 2, firstBufferedSeq]) {
+    const page = hub.readRecords({ sessionKey, afterSeq, limit: 4 });
+    assert.deepEqual(page.records, records.filter(record => record.seq > afterSeq).slice(0, 4));
+    assert.equal(page.last_seq, lastSeq);
+  }
 });
 
 test("persisted session keys keep their original transcript across new opens and resumes", async t => {

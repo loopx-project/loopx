@@ -850,9 +850,12 @@ export type AgentModelDiscovery = {
   reasoning_effort?: { id: string; label: string; selected: string | null; options: AgentModelOption[] } | null;
 };
 
-export function discoverAgentModelOptions(agentId: string, signal?: AbortSignal, goalId?: string, modelId?: string) {
+export function discoverAgentModelOptions(
+  agentId: string, signal?: AbortSignal, context: { goalId?: string; projectRef?: string; modelId?: string } = {},
+) {
   return requestJson<AgentModelDiscovery>("/api/chat/agent-model-options", {
-    method: "POST", signal, body: JSON.stringify({agent_id: agentId, ...(goalId ? {goal_id: goalId} : {}), ...(modelId ? {agent_model_id: modelId} : {})}),
+    method: "POST", signal, body: JSON.stringify({agent_id: agentId, ...(context.projectRef ? {project_ref: context.projectRef} : {}),
+      ...(context.goalId ? {goal_id: context.goalId} : {}), ...(context.modelId ? {agent_model_id: context.modelId} : {})}),
   });
 }
 

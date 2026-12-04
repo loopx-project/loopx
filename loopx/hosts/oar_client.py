@@ -13,7 +13,7 @@ Deep fusion of LoopX x OAR (@botiverse/oar@0.142.0):
 from __future__ import annotations
 
 import atexit
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 import errno
@@ -48,6 +48,7 @@ from ..control_plane.runtime.private_permissions import (
 from ..file_lock import exclusive_file_lock
 
 OAR_HOST_INFO_SCHEMA = "loopx_oar_session_host_info_v0"
+OAR_TERMINAL_SESSION_REJECTIONS = frozenset({"runtime_exited", "session_released", "session_not_found", "disposed", "exited"})
 OAR_EXECUTION_ENGINE_ENV = "LOOPX_EXECUTION_ENGINE"
 DEFAULT_RPC_TIMEOUT_SECONDS = 30.0
 STARTUP_WAIT_SECONDS = 15.0
@@ -81,6 +82,15 @@ class OarHostEndpoint:
     pid: int
     fingerprint: str
     info_path: Path
+
+
+def is_oar_root_event(event: Mapping[str, object], native_session_id: str | None) -> bool:
+    """Match the root event lane used by OAR's promptAndWait result."""
+    return (
+        bool(native_session_id)
+        and event.get("sessionId") == native_session_id
+        and event.get("agentPath") == []
+    )
 
 
 def oar_execution_engine_selected(environ: dict[str, str] | None = None) -> bool:
@@ -1014,7 +1024,7 @@ class OarSessionClient:
         return self._call_control("oar.sync_goal", params)
 
     def close_session(self, session_key: str) -> dict[str, object]:
-        return self.call("oar.close_session", {"session_key": session_key})
+        return self._call_control("oar.close_session", {"session_key": session_key})
 
     def shutdown(self) -> dict[str, object]:
         try:

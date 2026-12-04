@@ -15,6 +15,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import type { RawEvent } from "@botiverse/oar";
+import { turnEndAfter } from "@botiverse/oar/observe";
+
 import { withFileMutationLock } from "../effect_runtime_io.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { OarSessionHub, type OpenOarSessionParams } from "./session_hub.ts";
@@ -496,76 +499,39 @@ export function createGoalQuotaProbe(options: {
   };
 }
 
-type InFlightReconciliation = "completed" | "not_executed" | "uncertain";
+type InFlightReconciliation = "completed" | "handled" | "not_executed" | "uncertain";
 
 function reconcileInFlightDispatchFromRecords(
   hub: OarSessionHub,
   sessionKey: string,
   inFlight: GoalWorkerInFlightDispatch,
 ): InFlightReconciliation {
-  if (typeof hub.readRecords !== "function") {
-    return "uncertain";
-  }
-  let snapshot: Record<string, unknown>;
+  const records: RawEvent[] = [];
+  let afterSeq = -1;
   try {
-    snapshot = hub.readRecords({
-      sessionKey,
-      afterSeq: -1,
-      limit: 2_000,
-      includeConversation: true,
-    });
+    while (true) {
+      const page = hub.readRecords({ sessionKey, afterSeq, limit: 2_000 });
+      if (page.native_session_id !== inFlight.sessionId) return "uncertain";
+      records.push(...page.records);
+      const lastRead = page.records.at(-1)?.seq;
+      if (lastRead === undefined || lastRead >= page.last_seq) break;
+      if (lastRead <= afterSeq) return "uncertain";
+      afterSeq = lastRead;
+    }
   } catch {
     return "uncertain";
   }
-  const records = Array.isArray(snapshot.records)
-    ? (snapshot.records as Record<string, unknown>[])
-    : [];
-  const matchingRequestIds = new Set<string>();
-  let sawMatchingRequest = false;
-  let sawCompletedTurnAfterRequest = false;
-  for (const record of records) {
-    const kind = record.kind;
-    const body =
-      record.body && typeof record.body === "object"
-        ? (record.body as Record<string, unknown>)
-        : null;
-    if (!body) continue;
-    if (kind === "request" && body.inputId === inFlight.inputId) {
-      sawMatchingRequest = true;
-      if (typeof record.id === "string") {
-        matchingRequestIds.add(record.id);
-      }
-      continue;
-    }
-    if (
-      kind === "response" &&
-      typeof record.requestId === "string" &&
-      matchingRequestIds.has(record.requestId) &&
-      body.kind === "rejected"
-    ) {
-      return "not_executed";
-    }
-    if (kind === "frame" && Array.isArray(body.events)) {
-      for (const ev of body.events as Record<string, unknown>[]) {
-        if (ev?.kind === "user_message" && ev.inputId === inFlight.inputId) {
-          sawMatchingRequest = true;
-        }
-        if (sawMatchingRequest && ev?.kind === "turn_ended") {
-          const outcome =
-            ev.outcome && typeof ev.outcome === "object"
-              ? (ev.outcome as Record<string, unknown>)
-              : null;
-          if (!outcome || outcome.kind === "completed") {
-            sawCompletedTurnAfterRequest = true;
-          }
-        }
-      }
-    }
-  }
-  if (sawCompletedTurnAfterRequest) {
-    return "completed";
-  }
-  return "uncertain";
+  const root = records.filter((record) => record.sessionId === inFlight.sessionId && record.agentPath.length === 0);
+  const request = root.find((record) => record.kind === "request" && record.direction === "toRuntime"
+    && record.body.kind === "prompt" && record.body.inputId === inFlight.inputId);
+  if (request?.kind !== "request") return "uncertain";
+  if (root.some((record) => record.kind === "response" && record.requestId === request.id
+    && record.body.kind === "rejected")) return "not_executed";
+
+  // Use the same input, queue and turn-end correlation as the live prompt.
+  const outcome = turnEndAfter(root, request.seq, inFlight.sessionId, inFlight.inputId);
+  if (outcome?.kind === "handled") return "handled";
+  return outcome?.kind === "completed" ? "completed" : "uncertain";
 }
 
 export async function runOarGoalWorker(
@@ -746,6 +712,22 @@ export async function runOarGoalWorker(
     }
     await store.write(state.goalId, state);
 
+    const pauseAfterNativeHandling = async (): Promise<RunOarGoalWorkerResult> => {
+      // A native handler took ownership. Replaying this input may repeat its side effects.
+      if (state.inFlightDispatch?.isInitialTask) {
+        state.initialTaskDelivered = true;
+        state.pendingTaskBody = null;
+      }
+      state.inFlightDispatch = null;
+      state.paused = true;
+      state.pausedReason = "prompt_handled_without_turn";
+      await store.write(state.goalId, state);
+      return {
+        kind: "paused", runtimeId: resolvedRuntime, goalId: state.goalId,
+        sessionId: state.nativeSessionId, turns: state.turns, reason: state.pausedReason, lastText,
+      };
+    };
+
     let cycles = 0;
     while (true) {
       if (leaseLost) {
@@ -868,6 +850,7 @@ export async function runOarGoalWorker(
             openSessionKey,
             state.inFlightDispatch,
           );
+          if (reconciled === "handled") return await pauseAfterNativeHandling();
           if (reconciled === "completed") {
             state.turns += 1;
             if (state.inFlightDispatch.isInitialTask) {
@@ -957,7 +940,7 @@ export async function runOarGoalWorker(
             kind: "dispatch_rejected",
             message: `OAR host rejected goal turn (${rejectionCode}): ${rejectionReason}`,
           });
-          if (rejectionCode === "exited" || rejectionCode === "disposed") {
+          if (["runtime_exited", "session_released", "session_not_found", "disposed", "exited"].includes(rejectionCode)) {
             await hub.closeSession(openSessionKey).catch(() => {});
             openSessionKey = null;
           }
@@ -988,14 +971,7 @@ export async function runOarGoalWorker(
         }
 
         if (resultKind === "handled") {
-          state.inFlightDispatch = null;
-          const retry = computeGoalRetryPlan(state);
-          state.probeRetryCount = retry.probeRetryCount;
-          await store.write(state.goalId, state);
-          if (!(await sleepWithLeaseWatch(retry.minutes * 60_000))) {
-            return leaseLostResult(state);
-          }
-          continue;
+          return await pauseAfterNativeHandling();
         }
 
         if (resultKind === "interrupted" || outcomeKind === "failed" || outcomeKind === "aborted") {

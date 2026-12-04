@@ -4,10 +4,12 @@ legacy JSONL chat sessions).
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
-from loopx.hosts.oar_client import OarSessionClient
+import pytest
+
+from loopx.chat_store import ChatSessionStore
+from loopx.hosts.oar_client import OarHostError, OarSessionClient
 
 
 def test_oar_client_persists_records_across_daemon_restart_and_dual_reads_legacy(
@@ -15,25 +17,18 @@ def test_oar_client_persists_records_across_daemon_restart_and_dual_reads_legacy
 ) -> None:
     runtime_dir = tmp_path / "oar-host"
     sessions_db = tmp_path / "state" / "sessions.sqlite"
-    legacy_dir = tmp_path / "legacy-chat"
-
-    legacy_session = legacy_dir / "legacy-chat-001"
-    legacy_session.mkdir(parents=True)
-    (legacy_session / "session.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "loopx_chat_session_v1",
-                "session_id": "legacy-chat-001",
-                "upstream_thread_id": "thr_legacy_abc",
-                "agent_model_id": "gpt-5.4",
-            }
-        ),
-        encoding="utf-8",
+    chat = ChatSessionStore(tmp_path / "legacy-runtime")
+    legacy_dir = chat.sessions_root
+    session_id = "legacy-chat-001"
+    chat.create_session(
+        session_id=session_id,
+        goal_id="storage-test",
+        agent_id="codex",
+        adapter_kind="codex",
+        upstream_thread_id="thr_legacy_abc",
+        agent_model_id="gpt-5.4",
     )
-    (legacy_session / "messages.jsonl").write_text(
-        json.dumps({"role": "user", "text": "legacy hello"}) + "\n",
-        encoding="utf-8",
-    )
+    legacy_message = chat.append_message(session_id, role="user", text="legacy hello")
 
     client1 = OarSessionClient(
         runtime_dir=runtime_dir,
@@ -120,6 +115,24 @@ def test_oar_client_persists_records_across_daemon_restart_and_dual_reads_legacy
         legacy = client2.read_persisted_session("legacy-chat-001")
         assert legacy["source"] == "legacy_jsonl"
         assert legacy["resumable_thread_id"] == "thr_legacy_abc"
-        assert len(legacy["legacy_messages"]) == 1  # type: ignore[arg-type]
+        assert legacy["legacy_messages"] == [legacy_message]
+
+        resume = {
+            "sessionKey": session_id, "runtimeId": "scripted", "cwd": str(tmp_path),
+            "permissionMode": "read_only", "scriptedTurns": [{"text": "continued"}],
+        }
+        with pytest.raises(OarHostError) as collision:
+            client2.open_session({**resume, "resume": "unrelated-thread"})
+        assert collision.value.code == "oar_session_exists"
+        assert client2.read_persisted_session(session_id) == legacy
+
+        client2.open_session({**resume, "resume": "thr_legacy_abc"})
+        assert client2.prompt({"session_key": session_id, "input": "continue"})["text"] == "continued"
+        client2.close_session(session_id)
+        migrated = client2.read_persisted_session(session_id)
+        assert migrated["source"] == "sqlite"
+        assert migrated["resumable_thread_id"] == "thr_legacy_abc"
+        assert migrated["legacy_messages"] == [legacy_message]
+        assert migrated["records"]
     finally:
         client2.shutdown()

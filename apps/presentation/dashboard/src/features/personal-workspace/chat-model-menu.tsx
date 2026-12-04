@@ -10,8 +10,8 @@ import { WorkspaceSelect } from "./workspace-select";
 import { useComposerMenuSpace } from "./use-composer-menu-space";
 
 /** Reported models stay visible; missing observations belong in the settings disclosure. */
-export function ChatModelMenu({ agentId, goalId, sessionId, ordinary, model = "", effort, readback, onModel, onEffort, onOpenDefaults }: {
-  agentId: string; goalId?: string; sessionId?: string; ordinary: boolean; model?: string; effort?: string;
+export function ChatModelMenu({ agentId, goalId, projectRef, sessionId, ordinary, model = "", effort, readback, onModel, onEffort, onOpenDefaults }: {
+  agentId: string; goalId?: string; projectRef?: string; sessionId?: string; ordinary: boolean; model?: string; effort?: string;
   readback?: ChatSessionSummary; onModel?: (value: string) => void | Promise<void>; onEffort?: (value: string) => void | Promise<void>;
   onOpenDefaults?: () => void;
 }) {
@@ -31,7 +31,7 @@ export function ChatModelMenu({ agentId, goalId, sessionId, ordinary, model = ""
   const editable = ordinary && readback?.model_settings_supported !== false;
   useEffect(() => {
     saveAttempt.current += 1; retrySave.current = null; setSaveError(null); setSaving(false);
-  }, [agentId, goalId, readback?.session_id]);
+  }, [agentId, goalId, projectRef, readback?.session_id]);
   async function save(change: () => void | Promise<void>) {
     const attempt = ++saveAttempt.current;
     retrySave.current = change;
@@ -44,13 +44,13 @@ export function ChatModelMenu({ agentId, goalId, sessionId, ordinary, model = ""
     if (!open || !editable) return;
     const controller = new AbortController();
     setDiscovery(null); setLoading(true); setError(null);
-    void discoverAgentModelOptions(agentId, controller.signal, goalId, model)
+    void discoverAgentModelOptions(agentId, controller.signal, {goalId, projectRef, modelId: model})
       .then(result => { if (!controller.signal.aborted) { setDiscovery(result); setLoading(false); } })
       .catch(cause => { if (!controller.signal.aborted) {
         setError(cause instanceof Error ? cause.message : (zh ? "配置读取失败" : "Settings unavailable")); setLoading(false);
       } });
     return () => controller.abort();
-  }, [open, editable, agentId, goalId, model, retry, zh]);
+  }, [open, editable, agentId, goalId, projectRef, model, retry, zh]);
   useEffect(() => {
     const close = (event: PointerEvent | KeyboardEvent) => {
       if (!root.current?.open) return;

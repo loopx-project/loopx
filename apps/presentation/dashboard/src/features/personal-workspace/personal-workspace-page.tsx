@@ -3444,7 +3444,8 @@ export function PersonalWorkspacePage({
                 {(selectedGoal || selectedWorkspaceRef || originalConversation) ? <ComposerRuntimeControls
                   key={`${conversationKey}:${selectedAgentId}`} agents={agents} agentId={selectedAgentId}
                   sessionId={!readOnly && !workspaceConversations?.entryGate ? conversationSessionId : undefined}
-                  goalId={selectedGoal?.goalId} original={Boolean(originalConversation || managedWorkActive)}
+                  goalId={selectedWorkspaceRef ? undefined : selectedGoal?.goalId} projectRef={selectedWorkspaceRef ?? undefined}
+                  original={Boolean(originalConversation || managedWorkActive)}
                   model={selectedAgentModelId} effort={selectedAgentReasoningEffort} readback={selectedAgentModelReadback}
                   onAgent={selectAgent} onModel={model => saveModelSettings(() => callbacks.onSelectAgentModel?.(selectedAgentId, model))}
                   onEffort={effort => saveModelSettings(() => callbacks.onSelectAgentReasoningEffort?.(selectedAgentId, effort))}

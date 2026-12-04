@@ -18,7 +18,13 @@ import uuid
 
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
 from ..chat_agent import CodexChatAgentError, _host_tool_gate
-from ..hosts.oar_client import OarHostError, OarSessionClient, default_oar_client
+from ..hosts.oar_client import (
+    OAR_TERMINAL_SESSION_REJECTIONS,
+    OarHostError,
+    OarSessionClient,
+    default_oar_client,
+    is_oar_root_event,
+)
 
 EventSink = Callable[[str, dict[str, Any]], None]
 
@@ -226,7 +232,7 @@ class OarChatAdapter:
                 event_sink("agent.phase", {"label": f"{self.display_name} 正在调用工具"})
             elif kind == "reasoning":
                 event_sink("agent.phase", {"label": f"{self.display_name} 正在思考"})
-            elif kind == "text_delta":
+            elif kind == "text_delta" and is_oar_root_event(event, self.session_id):
                 chunk = str(event.get("text") or "")
                 parts.append(chunk)
                 visible = display_filter.feed(chunk)
@@ -261,7 +267,7 @@ class OarChatAdapter:
         outcome_kind = str(outcome.get("kind") or "")
         if run_kind == "rejected":
             code = str(prompt_result.get("code") or "")
-            if code in {"runtime_exited", "session_released", "disposed", "exited"}:
+            if code in OAR_TERMINAL_SESSION_REJECTIONS:
                 with self.lock:
                     if self._oar_session_key == session_key:
                         self._unhealthy = True

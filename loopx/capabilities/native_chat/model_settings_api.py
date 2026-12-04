@@ -11,14 +11,20 @@ class ChatModelSettingsRequestMixin:
         from ...chat_server import _compact_text, _goal_public_context
         try:
             body = self._read_json()
-            if "agent_id" not in body or set(body) - {"agent_id", "goal_id", "agent_model_id"}:
+            if "agent_id" not in body or set(body) - {"agent_id", "goal_id", "project_ref", "agent_model_id"}:
                 raise ValueError("agent_id is required")
             agent_id = _compact_text(body.get("agent_id"), limit=80)
             if not agent_id:
                 raise ValueError("agent_id is required")
             goal_id = _compact_text(body.get("goal_id"), limit=160) or None
+            project_ref = _compact_text(body.get("project_ref"), limit=80) or None
             work_dir = Path.cwd()
-            if goal_id:
+            if project_ref:
+                if goal_id:
+                    raise ValueError("ordinary project conversations cannot carry a Goal")
+                selected = self.server.runtime_controller.project_contexts.resolve(project_ref)
+                work_dir = Path(selected["context"]["workspace_path"])
+            elif goal_id:
                 registry, goal = self._registry_and_goal(goal_id)
                 if agent_id == "grok":
                     work_dir = _goal_public_context(registry, goal)["project"]

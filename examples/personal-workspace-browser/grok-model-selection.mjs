@@ -8,19 +8,24 @@ export const grokModelSelectionScenario = {
   async run({browser, collectCoverage, url}) {
     const creations = [];
     const observedSessions = [];
+    const project = {project_ref: "a8c302bde619", title: "Catalog workspace", grant: "workspace_read"};
+    const catalogRequests = [];
     let catalog = "signed-out";
     const agent = {agent_id: "grok", display_name: "Grok Build", adapter_kind: "oar_runtime", oar_runtime_id: "grok",
       available: true, streaming: true, resume: true, interrupt: true};
     const context = await openWorkspacePage(browser, url, {
       apiOptions: {runtimeAgents: [agent]}, collectCoverage,
       beforeGoto: async (_api, page) => {
+        await page.route("**/api/chat/projects", route => route.fulfill({json: {ok: true, projects: [project]}}));
         await page.route("**/api/chat/sessions/*/oar-status", route => {
           const sessionId = new URL(route.request().url()).pathname.split("/")[4];
           observedSessions.push(sessionId);
           return route.fulfill({json: {ok: true, session_id: sessionId, observation: {kind: "idle"}}});
         });
         await page.route("**/api/chat/agent-model-options", route => {
-          assert.equal(route.request().postDataJSON().agent_id, agent.agent_id);
+          const request = route.request().postDataJSON();
+          assert.equal(request.agent_id, agent.agent_id);
+          catalogRequests.push(request);
           if (catalog === "signed-out") {
             return route.fulfill({status: 424, json: {ok: false, error_code: "authentication_required",
               error: "Sign in to the local Grok CLI and retry."}});
@@ -98,6 +103,19 @@ export const grokModelSelectionScenario = {
       const status = menu.getByRole("region", {name: "OAR 会话状态"});
       await status.getByText("空闲", {exact: true}).waitFor();
       assert.deepEqual([...new Set(observedSessions)], ["grok-creation-session"]);
+      assert.ok(catalogRequests.length > 0);
+      assert.ok(catalogRequests.every(request => request.goal_id === creations[0].goal_id && !request.project_ref));
+
+      await page.locator(".personal-manager-link").click();
+      await page.getByRole("navigation", {name: "管家视图"}).getByRole("button", {name: /^(Chat|对话)$/}).click();
+      await page.getByRole("combobox", {name: "范围", exact: true}).click();
+      await page.getByRole("option", {name: project.title, exact: true}).click();
+      await page.getByRole("combobox", {name: "选择聊天 Runtime"}).click();
+      await page.getByRole("option", {name: "Grok Build", exact: true}).click();
+      if (!(await menu.evaluate(node => node.open))) await summary.click();
+      await model.waitFor();
+      assert.equal(catalogRequests.at(-1).project_ref, project.project_ref);
+      assert.ok(!catalogRequests.at(-1).goal_id);
       return {coverageEntries: context.coverageEntries,
         note: "Ordinary Grok Chat preserves unavailable and empty discovery, creation choices, and independent native Session readback."};
     } finally {
