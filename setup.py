@@ -1,6 +1,7 @@
 """Require qualified assets in distributions, while editable source setup stays cheap."""
 
 from pathlib import Path
+from contextlib import contextmanager
 import importlib.util
 import shutil
 import sys
@@ -24,6 +25,21 @@ def verify_frontend():
     module.validate_bundle(root / "loopx/web/chat", source_root=root)
 
 
+@contextmanager
+def oar_dependencies():
+    root = Path(__file__).parent
+    if not (root / "loopx/control_plane/oar/session_host_server.ts").is_file():
+        yield lambda _destination: None
+        return
+    spec = importlib.util.spec_from_file_location(
+        "oar_distribution", root / "loopx/hosts/oar_distribution.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    with module.prepared_oar_bundle(root) as bundle:
+        yield lambda destination: module.copy_oar_bundle(bundle, Path(destination))
+
+
 def clear_built_package(directory):
     stale = Path(directory) / "loopx"
     source = (Path(__file__).parent / "loopx").resolve()
@@ -36,12 +52,16 @@ def clear_built_package(directory):
 
 class BuildWithFrontend(build_py):
     def run(self):
-        if not self.editable_mode:
-            verify_frontend()
+        if self.editable_mode:
+            super().run()
+            return
+        verify_frontend()
+        with oar_dependencies() as copy_dependencies:
             # setuptools copies changed files but does not remove deleted modules or
             # package data. Rebuild only our package, including qualified asset history.
             clear_built_package(self.build_lib)
-        super().run()
+            super().run()
+            copy_dependencies(self.build_lib)
 
 
 class WheelWithFrontend(bdist_wheel):
@@ -59,6 +79,11 @@ class SourceWithFrontend(sdist):
     def run(self):
         verify_frontend()
         super().run()
+
+    def make_release_tree(self, base_dir, files):
+        with oar_dependencies() as copy_dependencies:
+            super().make_release_tree(base_dir, files)
+            copy_dependencies(base_dir)
 
 
 setup(
