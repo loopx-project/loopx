@@ -148,6 +148,27 @@ def test_manager_discovery_projection_ships_with_its_skill(checkout, tmp_path):
         assert packaged[name] == (ROOT / name).read_bytes()
 
 
+def test_oar_session_host_sources_ship_with_the_python_client(checkout, tmp_path):
+    """A wheel must retain the daemon entrypoint and its sibling modules."""
+    package = "loopx.control_plane.oar"
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["setuptools"]["package-data"]
+    with (checkout / "pyproject.toml").open("a") as configuration:
+        configuration.write(f'"{package}"={json.dumps(data.get(package, []))}\n')
+    resources = [
+        Path("loopx/hosts/oar_client.py"),
+        *(path.relative_to(ROOT) for path in (ROOT / "loopx/control_plane/oar").glob("*.ts")),
+    ]
+    assert Path("loopx/control_plane/oar/session_host_server.ts") in resources
+    for name in resources:
+        target = checkout / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / name, target)
+    packaged = wheel(checkout, tmp_path / "oar-wheel")
+    for name in resources:
+        assert name.as_posix() in packaged, f"installed OAR runtime dependency missing: {name}"
+        assert packaged[name.as_posix()] == (ROOT / name).read_bytes()
+
+
 @pytest.mark.parametrize("keep_temp", [False, True])
 def test_reused_build_removes_deleted_sources_and_keeps_current_resources(
     checkout, tmp_path, keep_temp
