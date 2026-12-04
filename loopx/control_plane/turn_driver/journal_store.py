@@ -89,6 +89,35 @@ def find_controller_turn(runtime_root: Path, session_id: str) -> dict[str, str] 
     return record
 
 
+def discover_controller_turn(
+    registry_path: Path, runtime_root_override: str | None, session_id: str,
+) -> dict[str, str] | None:
+    """Follow declared Goal sources from a global registry to the native session's locator."""
+    from ...paths import global_registry_path, resolve_runtime_root
+    from ..projects.registry_codec import load_registry
+    from ..runtime.runtime_projection_route import registered_goal_source_runtimes
+
+    registry = load_registry(registry_path)
+    runtime_root = resolve_runtime_root(registry, runtime_root_override, registry_path=registry_path).resolve()
+    if runtime_root_override or (
+        registry.get("registry_role") != "global-local" and registry_path.resolve() != global_registry_path(runtime_root)
+    ):
+        return find_controller_turn(runtime_root, session_id)
+
+    runtimes, unavailable = registered_goal_source_runtimes(
+        registry_path=registry_path, runtime_root=runtime_root, registry=registry,
+    )
+    original = None
+    for source_runtime, goal_ids in runtimes.items():
+        if goal_ids and (record := find_controller_turn(source_runtime, session_id)) and record["goal_id"] in goal_ids:
+            if original is not None:
+                raise ValueError("The original Controller session matches more than one registered Goal source")
+            original = record
+    if original is None and unavailable:
+        raise ValueError("A registered Goal source is unavailable; the original Controller session could not be determined")
+    return original
+
+
 def _host_attempt_usage_row(
     turn_key: str, attempt: int, measurement: Mapping[str, Any],
 ) -> dict[str, Any] | None:

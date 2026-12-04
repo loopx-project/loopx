@@ -254,6 +254,15 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
         "--objective", "Preserve the original native role pair", "--write-scope", "work/**", "--no-global-sync")
     assert created["storage_selection"]["provider"] == provider
     setup("configure-goal", "--goal-id", goal, "--registered-agent", agent, "--agent-model", "peer_v1", "--execute")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared_registry = shared / "registry.global.json"
+    source = json.loads(registry.read_bytes())
+    assert Path(source["common_runtime_root"]) == runtime
+    shared_registry.write_text(json.dumps({
+        **source, "registry_role": "global-local", "common_runtime_root": str(shared),
+        "goals": [{**row, "source_registry": str(registry)} for row in source["goals"]],
+    }))
     setup("todo", "add", "--goal-id", goal, "--role", "agent", "--claimed-by", agent,
         "--text", "Independently check the shared artifact", "--task-class", "advancement_task",
         "--required-write-scope", "work/**", "--operation-id", "native-role-work")
@@ -347,6 +356,12 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
         return controller_command("submit-controller-input", turn_key, "--worker-sequence", "1",
             "--operation-id", operation, "--execute", text="Read the draft status")
 
+    def read_by_session(session, entry_registry=shared_registry):
+        return smoke["_run_cli"]([
+            "--registry", str(entry_registry), "--format", "json", "turn", "inspect-journal",
+            "--match-codex-controller-session", session,
+        ])
+
     with subprocess.Popen([*invoker, *arguments("continued-role-pair", "resume", *continuation,
             "--codex-controller-input")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
         try:
@@ -362,6 +377,13 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
 
             wait_for(lambda: role_observation().get("sessions", {}).get("worker") == "worker-session",
                 "The original Worker identity was unavailable")
+            code, discovered = read_by_session("controller-session")
+            assert code == 0, discovered
+            assert discovered["controller_turn"] == {"goal_id": goal, "agent_id": agent, "turn_key": turn_key}
+            assert discovered["controller_goal_activation"]["state"] == "active"
+            code, worker_readback = read_by_session("worker-session")
+            assert code == 0 and worker_readback["controller_turn"] is None, worker_readback
+            assert not (shared / "controller-sessions").exists()
             pending_journal = current.read_bytes()
             submit = submit_followup(turn_key, "original-user-followup")
             assert submit.returncode == 0, submit.stdout
@@ -382,6 +404,15 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
     assert observed == [["controller-session", True], ["worker-session", True],
         ["controller-session", True], ["controller-session", True]]
     assert original.read_bytes() == snapshot and smoke["_quota_spend_count"](runtime) == 2
+    disconnected = shared / "disconnected.json"
+    missing = json.loads(shared_registry.read_bytes())
+    missing["goals"][0]["source_registry"] = str(tmp_path / "unavailable.json")
+    disconnected.write_text(json.dumps(missing))
+    code, unavailable = read_by_session("controller-session", disconnected)
+    assert code == 1 and "source is unavailable" in unavailable["error"], unavailable
+    code, restored = read_by_session("controller-session")
+    assert code == 0 and restored["controller_turn"]["turn_key"] == turn_key, restored
+    assert restored["journal_status"] == "committed"
     before = activity.read_bytes()
     code, stale = run("stale-role-pair", "resume", *continuation)
     assert code == 1 and "latest completion" in stale["error"]
