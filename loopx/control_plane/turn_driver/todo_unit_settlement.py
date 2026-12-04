@@ -24,7 +24,6 @@ from ..quota.turn_envelope import (
 )
 from .epoch_prefetch import (
     DEFAULT_TOKENIZER_ENCODING,
-    _HOST_WIRE_EXCLUDED_PREFETCH_FIELDS,
     _adjudicate_candidate_prompt_gate,
     _apply_prompt_gate_audit_fields,
 )
@@ -487,7 +486,7 @@ def prepare_turn_semantic_unit_context(
                 agent_id=agent_id,
                 context_epoch=context_epoch,
                 conflict_reason=conflict_reason,
-                options_host=options_host,
+                options_host=host,
                 renderer=renderer,
             )
             metadata["semantic_unit_fold"] = projected_fold
