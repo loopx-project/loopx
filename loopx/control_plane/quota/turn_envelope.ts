@@ -449,7 +449,8 @@ function actionProjection(payload: JsonObject, deferSettlement = true, precision
   const settlementPlan = jsonObject(cliChannel.settlement_plan) ?? {};
   const hasSettlementPlan = Object.keys(settlementPlan).length > 0;
   const recovery = object(payload.unsettled_host_turn_recovery);
-  const receiptBoundSettlementOnly = recovery.scope === "current_turn" && recovery.repair === "quota_spend";
+  const receiptBoundSettlementOnly = recovery.scope === "current_turn" &&
+    (recovery.repair === "quota_spend" || recovery.repair === "durable_writeback");
   let preserveBoundReplanCommands = replanSettlementOnly;
   if (replanPacket && !replanSettlementOnly) {
     const writebackContract = object(object(payload.replan_action_packet).writeback_contract);
