@@ -397,7 +397,7 @@ def test_oar_refuses_missing_or_replaced_native_session_before_prompt(tmp_path, 
 
         def prompt(self, params, *, timeout):
             self.prompts.append(params["sessionKey"])
-            return {"text": "{}"}
+            return {"kind": "ended", "outcome": {"kind": "completed"}, "text": "{}"}
 
         def close_session(self, key):
             self.closed.append(key)

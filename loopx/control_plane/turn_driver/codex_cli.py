@@ -1037,9 +1037,9 @@ class _CodexExecUsageObservation:
             and self.starts == self.completions == session_count == 1
             and self.terminal_usage is not None
         ):
-            usage = self.terminal_usage
+            usage: dict[str, Any] | None = self.terminal_usage
             if self.resumed:
-                usage = self.source.read_attempt(prompt, usage) if self.source is not None and prompt is not None else None
+                usage = self.source.read_attempt(prompt, self.terminal_usage) if self.source is not None and prompt is not None else None
             if usage is not None:
                 self.record(usage)
 
@@ -1057,6 +1057,19 @@ def _require_codex_session_identity(
         raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
     if session_id and any(candidate != session_id for candidate in observed_session):
         raise BuiltInHostError("codex_cli_resume_session_identity_changed")
+
+
+def _codex_cli_planned_session_id(
+    action: str, binding: Mapping[str, Any] | None,
+) -> str | None:
+    """Require the planned start/resume action to match the selected binding."""
+    if action == "resume" and binding is None:
+        raise RuntimeError("Codex CLI resume binding disappeared after planning")
+    if action == "start_new" and binding is not None:
+        raise RuntimeError("Codex CLI session binding changed after planning")
+    if action not in {"resume", "start_new"}:
+        raise ValueError("Codex CLI host request has no executable session action")
+    return str(binding.get("session_id")) if binding else None
 
 
 def run_codex_cli_host(
@@ -1135,13 +1148,7 @@ def run_codex_cli_host(
         )
         if not approved_write_resume:
             require_codex_session_profile(binding, profile_digest)
-    if planned_action == "resume" and binding is None:
-        raise RuntimeError("Codex CLI resume binding disappeared after planning")
-    if planned_action == "start_new" and binding is not None:
-        raise RuntimeError("Codex CLI session binding changed after planning")
-    if planned_action not in {"resume", "start_new"}:
-        raise ValueError("Codex CLI host request has no executable session action")
-    session_id = str(binding.get("session_id")) if binding else None
+    session_id = _codex_cli_planned_session_id(planned_action, binding)
     request = bind_recovery_native_session(request, session_id)
     if binding and binding.get("operation_transport"):
         raise ValueError(
