@@ -7,10 +7,10 @@ import os
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import nullcontext
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from time import time_ns
-from typing import Any, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 from ...control_plane.work_items.operator_inbox import (
     CAPTURE_SCOPES,
@@ -745,6 +745,103 @@ class LarkTopicInboxIntake:
             path.unlink(missing_ok=True)
 
 
+_FORMATTED_CREATE_TIME_PATTERN = re.compile(
+    r"^(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})"
+    r"[T ](?P<hour>\d{2}):(?P<minute>\d{2})"
+    r"(?::(?P<second>\d{2})(?:\.(?P<fraction>\d{1,6}))?)?"
+    r"(?P<tz>Z|[+-]\d{2}:?\d{2})?$"
+)
+_TIME_PRECISION_RANK = {"minute": 0, "second": 1, "millisecond": 2}
+_CreateTimePrecision = Literal["minute", "second", "millisecond"]
+
+
+def _parse_create_time(value: object) -> tuple[datetime, _CreateTimePrecision] | None:
+    """Parse provider epoch or formatted timestamps together with their comparison precision."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        raw = str(value)
+    elif isinstance(value, str):
+        raw = value.strip()
+    else:
+        return None
+    if not raw:
+        return None
+    if raw.isascii() and raw.isdigit():
+        if len(raw) <= 10:
+            seconds, ms = int(raw), 0
+            precision: _CreateTimePrecision = "second"
+        elif len(raw) <= 14:
+            seconds, ms = divmod(int(raw), 1000)
+            precision = "millisecond"
+        else:
+            return None
+        try:
+            parsed = datetime.fromtimestamp(seconds, tz=UTC) + timedelta(milliseconds=ms)
+        except (OverflowError, OSError, ValueError):
+            return None
+        return parsed, precision
+
+    match = _FORMATTED_CREATE_TIME_PATTERN.fullmatch(raw)
+    if match is None:
+        return None
+    tz_raw = match.group("tz")
+    tzinfo: timezone | None = None
+    if tz_raw == "Z":
+        tzinfo = UTC
+    elif tz_raw:
+        sign = 1 if tz_raw[0] == "+" else -1
+        digits = tz_raw[1:].replace(":", "")
+        hours, mins = int(digits[:2]), int(digits[2:4])
+        if hours > 23 or mins > 59:
+            return None
+        tzinfo = timezone(sign * timedelta(hours=hours, minutes=mins))
+    fraction = match.group("fraction")
+    microsecond = int(fraction.ljust(6, "0")) if fraction else 0
+    second = int(match.group("second")) if match.group("second") is not None else 0
+    try:
+        dt = datetime(
+            int(match.group("year")),
+            int(match.group("month")),
+            int(match.group("day")),
+            int(match.group("hour")),
+            int(match.group("minute")),
+            second,
+            microsecond,
+            tzinfo=tzinfo,
+        )
+        utc_dt = dt.astimezone(UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+    if fraction:
+        return utc_dt, "millisecond"
+    if match.group("second") is not None:
+        return utc_dt, "second"
+    return utc_dt, "minute"
+
+
+def _truncate_create_time(dt: datetime, precision: _CreateTimePrecision) -> datetime:
+    if precision == "minute":
+        return dt.replace(second=0, microsecond=0)
+    if precision == "second":
+        return dt.replace(microsecond=0)
+    return dt.replace(microsecond=(dt.microsecond // 1000) * 1000)
+
+
+def _equivalent_create_time(saved_value: object, event_value: object) -> bool:
+    """Compare timestamps at their shared precision while rejecting genuine mismatches."""
+    if saved_value == event_value:
+        return True
+    parsed_saved = _parse_create_time(saved_value)
+    parsed_event = _parse_create_time(event_value)
+    if parsed_saved is None or parsed_event is None:
+        return False
+    dt_saved, prec_saved = parsed_saved
+    dt_event, prec_event = parsed_event
+    shared_precision = prec_saved if _TIME_PRECISION_RANK[prec_saved] <= _TIME_PRECISION_RANK[prec_event] else prec_event
+    return _truncate_create_time(dt_saved, shared_precision) == _truncate_create_time(dt_event, shared_precision)
+
+
 def _recover_history_parent(path: Path, event: Mapping[str, Any]) -> bool:
     """Fill a missing parent only on a matching route-bound historical capture."""
     if not path.is_file():
@@ -757,7 +854,9 @@ def _recover_history_parent(path: Path, event: Mapping[str, Any]) -> bool:
             or saved.get("schema_version") != EVENT_SCHEMA_VERSION
             or any(saved.get(key) != event.get(key) for key in ("message_id", "route_key", "content"))
             or any(saved.get(key) and event.get(key) and saved[key] != event[key]
-                   for key in ("root_id", "thread_id", "sender_type", "create_time"))):
+                   for key in ("root_id", "thread_id", "sender_type"))
+            or (saved.get("create_time") and event.get("create_time")
+                and not _equivalent_create_time(saved["create_time"], event["create_time"]))):
         return False
     write_private_json_atomic(path, {**saved, "parent_id": event["parent_id"]})
     return True

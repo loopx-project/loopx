@@ -1013,6 +1013,135 @@ def test_legacy_parent_recovery_requires_same_capture(tmp_path: Path, retained_c
     assert archive.read_bytes() == original
 
 
+@pytest.mark.parametrize(
+    ("saved_time", "history_time"),
+    [
+        ("1733312445123", "2024-12-04 19:40"),
+        ("1733312445123", "2024-12-04T19:40+08:00"),
+        ("1733312445123", "2024-12-04T11:40:45Z"),
+        ("2024-12-04 19:40", "1733312445123"),
+    ],
+)
+def test_history_parent_recovery_reconciles_live_epoch_and_formatted_history_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved_time: str, history_time: str
+) -> None:
+    import time
+
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    if hasattr(time, "tzset"):
+        time.tzset()
+    try:
+        project, config = _project(tmp_path)
+        live_msg = {
+            **_message("om_child", "Live first, formatted history replay."),
+            "chat_id": "oc_fixture_a",
+            "create_time": saved_time,
+            "sender_type": "user",
+            "sender_id": "ou_live_app",
+        }
+        ingest = ingest_routed_lark_event_inbox(
+            project=project,
+            config_path=config,
+            events=[{**live_msg, "schema_version": "lark_event_inbox_event_v0"}],
+            execute=True,
+        )
+        assert ingest["accepted_count"] == 1
+        archive = project / ".loopx/inbox/requirements-a/om_child.json"
+        before = json.loads(archive.read_bytes())
+
+        runner = PageRunner(
+            [
+                {
+                    "messages": [
+                        {
+                            "message_id": "om_child",
+                            "chat_id": "oc_fixture_a",
+                            "content": "Live first, formatted history replay.",
+                            "create_time": history_time,
+                            "reply_to": "om_parent",
+                            "sender": {"sender_type": "user", "id": "ou_history_app"},
+                        }
+                    ],
+                    "has_more": False,
+                }
+            ]
+        )
+        receipt = _catch_up(project, config, runner, execute=True)
+        assert receipt["ok"] is True
+        assert receipt["status"] == "history_complete"
+        assert receipt["cursor_state_mutated"] is True
+        assert receipt["inbox_state_mutated"] is True
+        after = json.loads(archive.read_bytes())
+        assert after == {**before, "parent_id": "om_parent"}
+        assert after["create_time"] == saved_time
+        assert after["sender_id"] == before["sender_id"]
+    finally:
+        monkeypatch.undo()
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+
+@pytest.mark.parametrize(
+    ("saved_time", "history_time"),
+    [
+        ("1733312445123", "2024-12-04 19:41"),
+        ("1733312445123", "2024-12-04T11:40:46Z"),
+        ("1733312445123", "unparseable-ts"),
+    ],
+)
+def test_history_parent_recovery_rejects_conflicting_timestamps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved_time: str, history_time: str
+) -> None:
+    import time
+
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    if hasattr(time, "tzset"):
+        time.tzset()
+    try:
+        project, config = _project(tmp_path)
+        live_msg = {
+            **_message("om_child", "Conflicting timestamp must hold cursor."),
+            "chat_id": "oc_fixture_a",
+            "create_time": saved_time,
+            "sender_type": "user",
+            "sender_id": "ou_live_app",
+        }
+        ingest_routed_lark_event_inbox(
+            project=project,
+            config_path=config,
+            events=[{**live_msg, "schema_version": "lark_event_inbox_event_v0"}],
+            execute=True,
+        )
+        archive = project / ".loopx/inbox/requirements-a/om_child.json"
+        original = archive.read_bytes()
+
+        runner = PageRunner(
+            [
+                {
+                    "messages": [
+                        {
+                            "message_id": "om_child",
+                            "chat_id": "oc_fixture_a",
+                            "content": "Conflicting timestamp must hold cursor.",
+                            "create_time": history_time,
+                            "reply_to": "om_parent",
+                            "sender": {"sender_type": "user", "id": "ou_history_app"},
+                        }
+                    ],
+                    "has_more": False,
+                }
+            ]
+        )
+        receipt = _catch_up(project, config, runner, execute=True)
+        assert receipt["status"] == "group_history_inbox_readback_failed"
+        assert receipt["cursor_state_mutated"] is False
+        assert archive.read_bytes() == original
+    finally:
+        monkeypatch.undo()
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+
 def test_history_ingests_expanded_thread_replies_with_own_identity(
     tmp_path: Path,
 ) -> None:
