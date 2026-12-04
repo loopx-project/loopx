@@ -863,6 +863,9 @@ candidate, result, evaluator and original comparison conditions. Reviews and Tod
 details return the measured value and the executed method. Ordinary work receives
 the newest settled verification since the question opened in
 `work_context.stride_meta_goal.latest_verification`, including a failing retest.
+When it fails, ordinary work additionally carries the newest candidate whose own
+latest verification passes under `current_passing_verification`. Its evidence
+reference opens that candidate's exact settlement.
 The Todo detail shows the same result even after a review that carries the question
 forward without citing it. Its evidence reference opens the exact work record.
 This read works with Yardstick off. Within the six-row preview, the review
@@ -896,7 +899,9 @@ Explore 可用时，Stride 写回契约通过 `meta_goal_measurement` 提供首�
 同时引用原问题或共享验收来源以及结果。执行记录把结果绑定到候选摘要，测量记录使用同一候选、
 结果、验证评估器和原工况。复盘和 Todo 详情可回读实测值和实际方法。普通工作轮通过
 `work_context.stride_meta_goal.latest_verification` 收到本次提问以来最近一次已结算核验，
-包括失败的复测。中间复盘沿用问题但未再次引用核验时，Todo 详情仍显示同一结果，
+包括失败的复测。最近核验失败时，普通执行也会在 `current_passing_verification` 提供
+仍达标候选中最近的一份核验，证据引用可回读该候选的确切结算。中间复盘沿用问题但未再次
+引用核验时，Todo 详情仍显示同一结果，
 可用证据引用回读原工作记录。关闭 Yardstick 时同样交付。六条预览中保留本次提问以来最近
 一次适用核验，以及仍然达标的候选中最近的一次核验。其余位置展示上次决定后的已结算工作。
 收口须引用某个候选在原验收条件下最近一次已结算的达标核验。该候选在同一验收条件下

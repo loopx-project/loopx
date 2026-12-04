@@ -555,10 +555,15 @@ function todoMetaGoal(
     const showVerification = request.include_evidence === "latest_verification" || request.include_evidence === true;
     if (showVerification && !previous.goal.resolution && previous.question && basis?.verification) {
       if (!settled) current.evidence_unavailable = true;
-      for (const {ref, writeback} of metaGoalWorkEvidence(scoped, todoId, previous.question.row, settled)) {
-        const result = settledMetaGoalVerification(writeback, previous.question.ref, basis, settled?.readExecutedMeasurements);
-        if (result) {
-          current.latest_verification = {evidence_ref: ref, verification_result: result};
+      const work = metaGoalWorkEvidence(scoped, todoId, previous.question.row, settled);
+      for (const {item, result} of currentCandidateVerifications(work, previous.question.ref, basis, settled)) {
+        const verification = {evidence_ref: item.ref, verification_result: result};
+        const passing = passesMetaGoalVerification(result, basis);
+        if (current.latest_verification === undefined) {
+          current.latest_verification = verification;
+          if (request.include_evidence === true || passing) break;
+        } else if (passing) {
+          current.current_passing_verification = verification;
           break;
         }
       }
