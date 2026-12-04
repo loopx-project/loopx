@@ -1,11 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError } from '../../errors.js';
 import type { AgentAdapter, ApprovalRequest } from '../types.js';
 import { isWithinWorkdirs, type Workdirs } from '../../workdirs.js';
-import type { ThreadManager } from '../../threads.js';
+import type { ThreadManager, ThreadView } from '../../threads.js';
 import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding, type LoopxPermission } from './binding.js';
 import { goalContextBlock } from './context.js';
 import { applyProposal, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
@@ -26,6 +27,8 @@ export interface LoopxHooks {
   binding(threadId: string): LoopxBinding | null;
   /** The block that rides with a Goal conversation's message; empty for an ordinary one. */
   context(threadId: string): Promise<string>;
+  /** A C1 Controller session accepts input through its original Turn entrypoint. */
+  requireOrdinaryTurn(thread: Pick<ThreadView, 'agent' | 'agentSessionId' | 'cwd'>): Promise<void>;
   /** What marks this thread as a Goal conversation in a list: its binding, or what the scan read from its session. */
   info(threadId: string, scanned?: SessionLoopx): SessionLoopx | null;
   /** A Goal conversation never asks the person: its boundary is the sandbox, not a prompt. */
@@ -876,6 +879,22 @@ export class LoopxService implements LoopxHooks {
     const observedAt = new Date().toISOString();
     try { return { binding, state: await this.states.get(binding.goalId, refresh), freshness: 'fresh', observedAt }; }
     catch (err) { return { binding, state: null, freshness: 'unavailable', observedAt, error: err instanceof Error ? err.message : String(err) }; }
+  }
+
+  async requireOrdinaryTurn(thread: Pick<ThreadView, 'agent' | 'agentSessionId' | 'cwd'>): Promise<void> {
+    const adapter = this.deps.adapters.get(thread.agent);
+    if (adapter?.id !== 'codex' || !thread.agentSessionId) return;
+    const location = await adapter.sessionLocation?.(null, thread.cwd);
+    if (!location) return;
+    // A locator is enough to fence ordinary dispatch. Core validates the original journal for C1 input.
+    const key = createHash('sha256').update(thread.agentSessionId).digest('hex');
+    try {
+      await lstat(join(location.configDir, 'loopx', 'controller-sessions', `${key}.json`));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw new HttpError(503, 'Original Controller session could not be checked', { code: 'controller_input_unavailable' });
+    }
+    throw new HttpError(409, 'Send input through the original Controller Turn', { code: 'controller_input_required' });
   }
 
   private async controllerTurn(threadId: string, query: URLSearchParams, input?: { workerSequence: number; operationId: string; text: string }) {

@@ -1,6 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
@@ -11,6 +12,7 @@ import { gunzipSync } from 'node:zlib';
 import { AgentRegistry, defaultInstances } from '../src/agents.js';
 import { AgyAdapter } from '../src/adapters/agy.js';
 import { CodexAppServerAdapter } from '../src/adapters/codex.js';
+import { LoopxService } from '../src/adapters/loopx/service.js';
 import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import { PiRpcAdapter } from '../src/adapters/pi.js';
 import type { AgentAdapter } from '../src/adapters/types.js';
@@ -1046,6 +1048,64 @@ test('import: Codex reads just the chosen session and rechecks its directory and
     srv.close();
     await m.shutdown();
     rmSync(elsewhere, { recursive: true, force: true });
+  }
+});
+
+test('Workbench admits ordinary sends while keeping original C1 Controller sends on the Core entrypoint', async () => {
+  const fixture = mkdtempSync(join(tmpdir(), 'loochat-test-c1-entry-'));
+  const profile = join(fixture, 'native');
+  const transportLog = join(fixture, 'rpc.jsonl');
+  const sessions = join(fixture, 'sessions.json');
+  writeFileSync(sessions, JSON.stringify([
+    { id: 'hist-controller', cwd: workdir, name: 'Original Controller' },
+    { id: 'hist-ordinary', cwd: workdir, name: 'Ordinary session' },
+  ]));
+  const locatorDir = join(profile, 'loopx', 'controller-sessions');
+  mkdirSync(locatorDir, { recursive: true });
+  writeFileSync(join(locatorDir, `${createHash('sha256').update('hist-controller').digest('hex')}.json`),
+    JSON.stringify({ goal_id: 'fixture-goal', agent_id: 'codex', turn_key: 'sha256:' + 'a'.repeat(64) }));
+
+  const adapter = new CodexAppServerAdapter([process.execPath, join(here, 'fixtures', 'fake-codex.mjs')], {
+    CODEX_HOME: profile, FAKE_CODEX_SESSIONS_FILE: sessions, FAKE_CODEX_RPC_LOG: transportLog,
+  });
+  const adapters = new Map([['codex', adapter]]);
+  const localStore = new Store(fixture);
+  const dirs = new Workdirs([workdir], join(fixture, 'workdirs.json'));
+  const m = new ThreadManager(localStore, adapters, dirs, new AttachmentStore(fixture));
+  // The ordinary entrypoint has to distinguish the native session even without a running Core.
+  m.loopx = new LoopxService({ dataDir: fixture, adapters, dirs, cli: { command: [], registry: join(fixture, 'unavailable.json') } });
+  const srv = createHttpServer({ manager: m, token: TOKEN, webDir: null, version: 'test' });
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const endpoint = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const send = (id: string, queue: boolean) => fetch(`${endpoint}/api/threads/${id}/turns`, {
+    method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'Fixture follow-up', queue }),
+  });
+  const starts = () => readFileSync(transportLog, 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line)).filter(call => call.method === 'turn/start');
+  try {
+    const controller = await m.importSession({ agent: 'codex', sessionId: 'hist-controller' });
+    const ordinary = await m.importSession({ agent: 'codex', sessionId: 'hist-ordinary' });
+    const originalEvents = m.listEventsSince(controller.id, 0);
+    for (const queue of [false, true]) {
+      const rejected = await send(controller.id, queue);
+      assert.equal(rejected.status, 409);
+      assert.equal((await rejected.json()).code, 'controller_input_required');
+    }
+    assert.deepEqual(m.listEventsSince(controller.id, 0), originalEvents);
+    assert.equal(starts().length, 0);
+
+    const accepted = await send(ordinary.id, false);
+    assert.equal(accepted.status, 202);
+    const { turnId } = await accepted.json();
+    await waitFor(async () => m.listEventsSince(ordinary.id, 0)
+      .find(event => event.turnId === turnId && event.type === 'turn.done'));
+    assert.equal(starts().length, 1);
+  } finally {
+    srv.close();
+    await m.shutdown();
+    localStore.close();
+    rmSync(fixture, { recursive: true, force: true });
   }
 });
 
