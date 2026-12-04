@@ -431,6 +431,15 @@ test('spawn replay binds normalized acceptance criteria over HTTP and preserves 
     const conflict = await post({ ...input, doneWhen: ['Include the appendix'] });
     assert.equal(conflict.status, 409);
     assert.match(JSON.stringify(await conflict.json()), /client_request_id_conflict/);
+    for (const mutated of [
+      { ...input, title: 'Different title' },
+      { ...input, ownerStep: 'irreversible' },
+      { ...input, model: 'claude-sonnet-other' },
+    ]) {
+      const res = await post(mutated);
+      assert.equal(res.status, 409);
+      assert.match(JSON.stringify(await res.json()), /client_request_id_conflict/);
+    }
     const fresh = await post({ ...input, clientRequestId: 'new-acceptance', doneWhen: ['Include the appendix'] });
     assert.equal(fresh.status, 200);
     const changed = await fresh.json();
@@ -571,6 +580,26 @@ test('Hardening 2: concurrent clientRequestId runs once, succeeded continue retr
     assert.equal(contRetry.reused, true);
     assert.equal(contRetry.task.id, cont1.task.id);
     assert.equal(contRetry.threadId, childThreadId);
+
+    for (const mutated of [
+      { doneWhen: ['Different continue acceptance'] },
+      { readonly: true },
+      { ownerStep: 'outward' as const },
+    ]) {
+      await assert.rejects(
+        () => h.ledger.dispatch.sessionHandoff({
+          mode: 'continue',
+          targetKind: 'workbench_thread',
+          targetId: childThreadId,
+          message: 'Follow up step',
+          expectedLastTurnId: turnBeforeContinue,
+          clientRequestId: 'req-cont-1',
+          returnRoute: route,
+          ...mutated,
+        }),
+        /client_request_id_conflict/,
+      );
+    }
 
     // 2c-i. Initial launch failure BEFORE any thread is created (`threadId === null`):
     // returns honest retryable 503 error and releases clientRequestId so retrying with the exact same key succeeds cleanly.

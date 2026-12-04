@@ -1903,6 +1903,8 @@ export class StewardDispatchService {
       if (!objective) throw new HttpError(400, 'task_objective_required');
       if (!title) throw new HttpError(400, 'task_title_required');
     }
+    const ownerStep = normalizeOwnerStep(input.ownerStep);
+    const permissionMode = normalizeTaskPermissionMode(input.permissionMode, readonly);
     const spawnDoneWhen = input.mode === 'spawn'
       ? normalizeDoneWhen(
           input.doneWhen !== undefined
@@ -1911,12 +1913,14 @@ export class StewardDispatchService {
           readonly,
         )
       : undefined;
+    const continueDoneWhen = input.mode === 'continue'
+      ? (input.doneWhen !== undefined ? normalizeDoneWhen(input.doneWhen, true) : [])
+      : undefined;
 
     const run = async (): Promise<StewardSessionHandoffResult> => {
       if (input.mode === 'spawn') {
         const resolvedCwd = this.resolveCwd({ cwd: input.cwd, repo: input.repo });
         const resolvedAgent = await this.resolveAgent(input.agent);
-        const permissionMode = normalizeTaskPermissionMode(input.permissionMode, readonly);
         // Validate adapter permission compatibility up front before creating any row or checking retries.
         this.permissionModeFor(resolvedAgent, readonly, permissionMode);
 
@@ -1930,19 +1934,27 @@ export class StewardDispatchService {
                 mode: 'spawn',
                 agent: existing.agent,
                 cwd: canonicalPath(existing.sourceCwd),
+                title: existing.title,
                 objective: existing.objective,
                 doneWhen: existing.doneWhen,
                 readonly: existing.readonly,
                 permissionMode: existing.permissionMode ?? null,
+                ownerStep: existing.ownerStep ?? null,
+                model: existing.model ?? null,
+                effort: existing.effort ?? null,
               });
               const currentFp = JSON.stringify({
                 mode: 'spawn',
                 agent: resolvedAgent,
                 cwd: canonicalPath(resolvedCwd),
+                title,
                 objective,
                 doneWhen: spawnDoneWhen,
                 readonly,
                 permissionMode: permissionMode ?? null,
+                ownerStep: ownerStep ?? null,
+                model: input.model ?? null,
+                effort: input.effort ?? null,
               });
               if (existingFp !== currentFp) {
                 throw new HttpError(409, 'client_request_id_conflict', {
@@ -2006,9 +2018,7 @@ export class StewardDispatchService {
       }
       if (!targetId) throw new HttpError(400, 'missing_target_id');
 
-      const ownerStep = normalizeOwnerStep(input.ownerStep);
-      const permissionMode = normalizeTaskPermissionMode(input.permissionMode, readonly);
-      const doneWhen = input.doneWhen ? normalizeDoneWhen(input.doneWhen, true) : [];
+      const doneWhen = continueDoneWhen ?? [];
 
       let thread: ThreadView;
       let imported = false;
@@ -2056,7 +2066,15 @@ export class StewardDispatchService {
               existing.expectedLastTurnId === undefined
                 ? input.expectedLastTurnId === undefined
                 : existing.expectedLastTurnId === input.expectedLastTurnId;
-            if (existing.threadId !== thread.id || existing.objective !== message || !sameExpected) {
+            if (
+              existing.threadId !== thread.id ||
+              existing.objective !== message ||
+              !sameExpected ||
+              JSON.stringify(existing.doneWhen) !== JSON.stringify(doneWhen) ||
+              existing.readonly !== readonly ||
+              (existing.permissionMode ?? null) !== (permissionMode ?? null) ||
+              (existing.ownerStep ?? null) !== (ownerStep ?? null)
+            ) {
               throw new HttpError(409, 'client_request_id_conflict', {
                 code: 'client_request_id_conflict',
                 existingTaskId: existing.id,
@@ -2162,10 +2180,14 @@ export class StewardDispatchService {
         agent: (input.agent ?? '').trim(),
         cwd: (input.cwd ?? '').trim(),
         repo: (input.repo ?? '').trim(),
+        title: input.mode === 'spawn' ? title : (input.title ?? '').trim(),
         objective: (input.objective ?? input.message ?? '').trim(),
-        ...(input.mode === 'spawn' ? { doneWhen: spawnDoneWhen } : {}),
-        readonly: input.readonly === true || input.permissionMode === 'read_only',
-        permissionMode: input.permissionMode ?? null,
+        doneWhen: input.mode === 'spawn' ? spawnDoneWhen : continueDoneWhen,
+        readonly,
+        permissionMode: permissionMode ?? null,
+        ownerStep: ownerStep ?? null,
+        model: input.model ?? null,
+        effort: input.effort ?? null,
         targetKind: input.targetKind ?? null,
         targetId: (input.targetId ?? '').trim(),
         expectedLastTurnId: input.expectedLastTurnId === undefined ? '__omitted__' : input.expectedLastTurnId,
