@@ -1,0 +1,460 @@
+/**
+ * Independent WAL SQLite store (`sessions.sqlite`) for OAR session metadata,
+ * redacted `RecordEnvelope` streams, steering reservations, and dual-read
+ * compatibility with legacy `~/.loopx/chat/sessions/` JSONL transcripts.
+ *
+ * Strictly isolated from `authority-*.sqlite` so SQLite Authority v2 commit
+ * proof chains and migrations remain 100% untouched.
+ */
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import type { RawEvent } from "@botiverse/oar";
+
+import { sqliteAuthorityRuntime } from "../coordination/sqlite_runtime.ts";
+
+export const OAR_SESSIONS_SQLITE_SCHEMA = "loopx_oar_sessions_sqlite_v1";
+const LEGACY_CHAT_SESSION_SCHEMA = "loopx_chat_session_v1";
+
+export interface PersistedOarSession {
+  readonly session_key: string;
+  readonly runtime_id: string;
+  readonly native_session_id: string;
+  readonly cwd: string;
+  readonly permission_mode: string;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly service_tier: string | null;
+  readonly status: "open" | "closed";
+  readonly opened_at_ms: number;
+  readonly updated_at_ms: number;
+  readonly closed_at_ms: number | null;
+  readonly legacy_session_id: string | null;
+}
+
+export interface PersistedSteeringReservation {
+  readonly reservation_id: string;
+  readonly session_key: string;
+  readonly input_id: string | null;
+  readonly expected_turn_id: string | null;
+  readonly status: "pending" | "steered" | "queued" | "rejected";
+  readonly created_at_ms: number;
+  readonly settled_at_ms: number | null;
+}
+
+export interface DualReadSessionResult {
+  readonly schema_version: typeof OAR_SESSIONS_SQLITE_SCHEMA;
+  readonly source: "sqlite" | "legacy_jsonl";
+  readonly session_key: string;
+  readonly resumable_thread_id: string | null;
+  readonly session: Record<string, unknown>;
+  readonly records: readonly RawEvent[];
+  readonly legacy_messages: readonly Record<string, unknown>[];
+}
+
+const SCHEMA_DDL = `
+CREATE TABLE IF NOT EXISTS oar_sessions (
+  session_key TEXT PRIMARY KEY,
+  runtime_id TEXT NOT NULL,
+  native_session_id TEXT NOT NULL,
+  cwd TEXT NOT NULL,
+  permission_mode TEXT NOT NULL,
+  model TEXT,
+  effort TEXT,
+  service_tier TEXT,
+  status TEXT NOT NULL CHECK(status IN ('open', 'closed')),
+  opened_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  closed_at_ms INTEGER,
+  legacy_session_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_oar_sessions_updated ON oar_sessions(updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_oar_sessions_native ON oar_sessions(native_session_id);
+
+CREATE TABLE IF NOT EXISTS oar_records (
+  session_key TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  native_session_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  record_json TEXT NOT NULL,
+  recorded_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (session_key, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_oar_records_session_seq ON oar_records(session_key, seq);
+
+CREATE TABLE IF NOT EXISTS oar_steering_reservations (
+  reservation_id TEXT PRIMARY KEY,
+  session_key TEXT NOT NULL,
+  input_id TEXT,
+  expected_turn_id TEXT,
+  status TEXT NOT NULL CHECK(status IN ('pending', 'steered', 'queued', 'rejected')),
+  created_at_ms INTEGER NOT NULL,
+  settled_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_oar_steering_session ON oar_steering_reservations(session_key, created_at_ms DESC);
+`;
+
+function safeOpaqueSessionId(sessionKey: string): boolean {
+  return /^[A-Za-z0-9._-]{1,160}$/u.test(sessionKey);
+}
+
+function readLegacyJsonlFile(filePath: string): Record<string, unknown>[] {
+  if (!existsSync(filePath)) return [];
+  try {
+    const raw = readFileSync(filePath, "utf8");
+    const rows: Record<string, unknown>[] = [];
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          rows.push(parsed as Record<string, unknown>);
+        }
+      } catch {
+        // Skip partial trailing JSONL lines cleanly in read-only legacy fallback.
+      }
+    }
+    return rows;
+  } catch {
+    return [];
+  }
+}
+
+export class OarSessionSqliteStore {
+  readonly dbPath: string;
+  private db: DatabaseSync | null = null;
+
+  constructor(dbPath: string) {
+    this.dbPath = path.resolve(dbPath);
+  }
+
+  private ensureOpen(): DatabaseSync {
+    if (this.db !== null) return this.db;
+    const dir = path.dirname(this.dbPath);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const { driver } = sqliteAuthorityRuntime();
+    const db = new driver.DatabaseSync(this.dbPath);
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA synchronous = NORMAL;");
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec("PRAGMA foreign_keys = ON;");
+    db.exec(SCHEMA_DDL);
+    db.exec("PRAGMA user_version = 1;");
+    if (process.platform !== "win32") {
+      try {
+        chmodSync(this.dbPath, 0o600);
+      } catch {
+        // Best-effort private permissions on POSIX.
+      }
+    }
+    this.db = db;
+    return db;
+  }
+
+  close(): void {
+    if (this.db !== null) {
+      const target = this.db;
+      this.db = null;
+      target.close();
+    }
+  }
+
+  upsertSession(params: {
+    readonly sessionKey: string;
+    readonly runtimeId: string;
+    readonly nativeSessionId: string;
+    readonly cwd: string;
+    readonly permissionMode: string;
+    readonly model?: string | null;
+    readonly effort?: string | null;
+    readonly serviceTier?: string | null;
+    readonly openedAtMs?: number;
+    readonly legacySessionId?: string | null;
+  }): void {
+    const db = this.ensureOpen();
+    const now = Date.now();
+    const opened = params.openedAtMs ?? now;
+    db.prepare(
+      `INSERT INTO oar_sessions (
+        session_key, runtime_id, native_session_id, cwd, permission_mode,
+        model, effort, service_tier, status, opened_at_ms, updated_at_ms, closed_at_ms, legacy_session_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, NULL, ?)
+      ON CONFLICT(session_key) DO UPDATE SET
+        runtime_id = excluded.runtime_id,
+        native_session_id = excluded.native_session_id,
+        cwd = excluded.cwd,
+        permission_mode = excluded.permission_mode,
+        model = COALESCE(excluded.model, oar_sessions.model),
+        effort = COALESCE(excluded.effort, oar_sessions.effort),
+        service_tier = COALESCE(excluded.service_tier, oar_sessions.service_tier),
+        status = 'open',
+        updated_at_ms = excluded.updated_at_ms,
+        closed_at_ms = NULL,
+        legacy_session_id = COALESCE(excluded.legacy_session_id, oar_sessions.legacy_session_id)`,
+    ).run(
+      params.sessionKey,
+      params.runtimeId,
+      params.nativeSessionId,
+      params.cwd,
+      params.permissionMode,
+      params.model ?? null,
+      params.effort ?? null,
+      params.serviceTier ?? null,
+      opened,
+      now,
+      params.legacySessionId ?? null,
+    );
+  }
+
+  markSessionClosed(sessionKey: string, closedAtMs = Date.now()): void {
+    const db = this.ensureOpen();
+    db.prepare(
+      `UPDATE oar_sessions
+       SET status = 'closed', updated_at_ms = ?, closed_at_ms = ?
+       WHERE session_key = ?`,
+    ).run(closedAtMs, closedAtMs, sessionKey);
+  }
+
+  appendRecord(sessionKey: string, nativeSessionId: string, record: RawEvent): void {
+    const db = this.ensureOpen();
+    const now = Date.now();
+    db.prepare(
+      `INSERT OR REPLACE INTO oar_records (
+        session_key, seq, native_session_id, kind, record_json, recorded_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(
+      sessionKey,
+      record.seq,
+      nativeSessionId,
+      String(record.kind ?? "unknown"),
+      JSON.stringify(record),
+      now,
+    );
+    db.prepare(`UPDATE oar_sessions SET updated_at_ms = ? WHERE session_key = ?`).run(
+      now,
+      sessionKey,
+    );
+  }
+
+  createSteeringReservation(params: {
+    readonly sessionKey: string;
+    readonly inputId?: string | null;
+    readonly expectedTurnId?: string | null;
+  }): string {
+    const db = this.ensureOpen();
+    const reservationId = `steer_${randomUUID().replaceAll("-", "")}`;
+    db.prepare(
+      `INSERT INTO oar_steering_reservations (
+        reservation_id, session_key, input_id, expected_turn_id, status, created_at_ms, settled_at_ms
+      ) VALUES (?, ?, ?, ?, 'pending', ?, NULL)`,
+    ).run(
+      reservationId,
+      params.sessionKey,
+      params.inputId ?? null,
+      params.expectedTurnId ?? null,
+      Date.now(),
+    );
+    return reservationId;
+  }
+
+  settleSteeringReservation(
+    reservationId: string,
+    status: "steered" | "queued" | "rejected",
+  ): void {
+    const db = this.ensureOpen();
+    db.prepare(
+      `UPDATE oar_steering_reservations
+       SET status = ?, settled_at_ms = ?
+       WHERE reservation_id = ?`,
+    ).run(status, Date.now(), reservationId);
+  }
+
+  listSteeringReservations(sessionKey: string, limit = 100): readonly PersistedSteeringReservation[] {
+    const db = this.ensureOpen();
+    const bounded = Math.max(1, Math.min(500, limit));
+    const rows = db
+      .prepare(
+        `SELECT reservation_id, session_key, input_id, expected_turn_id, status, created_at_ms, settled_at_ms
+         FROM oar_steering_reservations
+         WHERE session_key = ?
+         ORDER BY created_at_ms DESC
+         LIMIT ?`,
+      )
+      .all(sessionKey, bounded) as unknown as PersistedSteeringReservation[];
+    return rows;
+  }
+
+  getSession(sessionKey: string): PersistedOarSession | null {
+    const db = this.ensureOpen();
+    const row = db
+      .prepare(
+        `SELECT session_key, runtime_id, native_session_id, cwd, permission_mode,
+                model, effort, service_tier, status, opened_at_ms, updated_at_ms, closed_at_ms, legacy_session_id
+         FROM oar_sessions
+         WHERE session_key = ?`,
+      )
+      .get(sessionKey) as PersistedOarSession | undefined;
+    return row ?? null;
+  }
+
+  listSessions(options: { readonly limit?: number; readonly status?: "open" | "closed" } = {}): readonly PersistedOarSession[] {
+    const db = this.ensureOpen();
+    const bounded = Math.max(1, Math.min(500, options.limit ?? 100));
+    if (options.status) {
+      return db
+        .prepare(
+          `SELECT session_key, runtime_id, native_session_id, cwd, permission_mode,
+                  model, effort, service_tier, status, opened_at_ms, updated_at_ms, closed_at_ms, legacy_session_id
+           FROM oar_sessions
+           WHERE status = ?
+           ORDER BY updated_at_ms DESC
+           LIMIT ?`,
+        )
+        .all(options.status, bounded) as unknown as PersistedOarSession[];
+    }
+    return db
+      .prepare(
+        `SELECT session_key, runtime_id, native_session_id, cwd, permission_mode,
+                model, effort, service_tier, status, opened_at_ms, updated_at_ms, closed_at_ms, legacy_session_id
+         FROM oar_sessions
+         ORDER BY updated_at_ms DESC
+         LIMIT ?`,
+      )
+      .all(bounded) as unknown as PersistedOarSession[];
+  }
+
+  readRecords(
+    sessionKey: string,
+    options: { readonly afterSeq?: number; readonly limit?: number } = {},
+  ): { readonly records: readonly RawEvent[]; readonly lastSeq: number } {
+    const db = this.ensureOpen();
+    const afterSeq = options.afterSeq ?? -1;
+    const bounded = Math.max(1, Math.min(2_000, options.limit ?? 500));
+    const rows = db
+      .prepare(
+        `SELECT seq, record_json
+         FROM oar_records
+         WHERE session_key = ? AND seq > ?
+         ORDER BY seq ASC
+         LIMIT ?`,
+      )
+      .all(sessionKey, afterSeq, bounded) as unknown as { readonly seq: number; readonly record_json: string }[];
+    const lastRow = db
+      .prepare(`SELECT MAX(seq) AS max_seq FROM oar_records WHERE session_key = ?`)
+      .get(sessionKey) as { readonly max_seq?: number | null } | undefined;
+    const records: RawEvent[] = [];
+    for (const row of rows) {
+      records.push(JSON.parse(row.record_json) as RawEvent);
+    }
+    return {
+      records,
+      lastSeq: typeof lastRow?.max_seq === "number" ? lastRow.max_seq : -1,
+    };
+  }
+
+  /**
+   * Dual-Read helper: reads from `sessions.sqlite` first; when absent and a
+   * matching legacy `~/.loopx/chat/sessions/<sessionKey>/session.json` exists,
+   * returns a read-only projection so historical JSONL conversations remain
+   * readable and resumable without migration downtime.
+   */
+  readSessionWithLegacyFallback(
+    sessionKey: string,
+    options: { readonly legacyChatSessionsDir?: string; readonly afterSeq?: number; readonly limit?: number } = {},
+  ): DualReadSessionResult | null {
+    const sqliteSession = this.getSession(sessionKey);
+    if (sqliteSession) {
+      const { records } = this.readRecords(sessionKey, {
+        afterSeq: options.afterSeq,
+        limit: options.limit,
+      });
+      return {
+        schema_version: OAR_SESSIONS_SQLITE_SCHEMA,
+        source: "sqlite",
+        session_key: sqliteSession.session_key,
+        resumable_thread_id: sqliteSession.native_session_id,
+        session: { ...sqliteSession },
+        records,
+        legacy_messages: [],
+      };
+    }
+
+    const legacyRoot = options.legacyChatSessionsDir;
+    if (!legacyRoot || !safeOpaqueSessionId(sessionKey)) {
+      return null;
+    }
+    const legacyDir = path.join(legacyRoot, sessionKey);
+    const sessionPath = path.join(legacyDir, "session.json");
+    if (!existsSync(sessionPath)) {
+      return null;
+    }
+    let parsed: Record<string, unknown>;
+    try {
+      const raw = JSON.parse(readFileSync(sessionPath, "utf8")) as unknown;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      parsed = raw as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+    if (parsed.schema_version !== LEGACY_CHAT_SESSION_SCHEMA) {
+      return null;
+    }
+    const messages = readLegacyJsonlFile(path.join(legacyDir, "messages.jsonl"));
+    const upstreamThreadId =
+      typeof parsed.upstream_thread_id === "string" && parsed.upstream_thread_id.trim()
+        ? parsed.upstream_thread_id.trim()
+        : null;
+    return {
+      schema_version: OAR_SESSIONS_SQLITE_SCHEMA,
+      source: "legacy_jsonl",
+      session_key: sessionKey,
+      resumable_thread_id: upstreamThreadId,
+      session: parsed,
+      records: [],
+      legacy_messages: messages,
+    };
+  }
+
+  /**
+   * Single-Write upgrade: import metadata from a legacy JSONL chat session into
+   * `sessions.sqlite` when resuming so subsequent turns write exclusively to SQLite.
+   */
+  importLegacySessionMetadata(
+    sessionKey: string,
+    options: {
+      readonly legacyChatSessionsDir: string;
+      readonly runtimeId: string;
+      readonly cwd: string;
+      readonly permissionMode?: string;
+    },
+  ): PersistedOarSession | null {
+    const legacy = this.readSessionWithLegacyFallback(sessionKey, {
+      legacyChatSessionsDir: options.legacyChatSessionsDir,
+    });
+    if (!legacy || legacy.source !== "legacy_jsonl") {
+      return this.getSession(sessionKey);
+    }
+    const nativeSessionId = legacy.resumable_thread_id ?? sessionKey;
+    const model =
+      typeof legacy.session.agent_model_id === "string" && legacy.session.agent_model_id.trim()
+        ? legacy.session.agent_model_id.trim()
+        : null;
+    const effort =
+      typeof legacy.session.agent_reasoning_effort === "string" && legacy.session.agent_reasoning_effort.trim()
+        ? legacy.session.agent_reasoning_effort.trim()
+        : null;
+    this.upsertSession({
+      sessionKey,
+      runtimeId: options.runtimeId,
+      nativeSessionId,
+      cwd: options.cwd,
+      permissionMode: options.permissionMode ?? "read_only",
+      model,
+      effort,
+      legacySessionId: sessionKey,
+    });
+    return this.getSession(sessionKey);
+  }
+}
