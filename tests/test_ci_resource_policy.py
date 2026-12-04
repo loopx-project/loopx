@@ -1,10 +1,12 @@
 """CI ownership, background cadence and PR/publication concurrency contracts."""
 from __future__ import annotations
 
-import re
 import json
+import re
+import shlex
 import subprocess
 from functools import cache
+from itertools import dropwhile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -412,13 +414,30 @@ def test_package_smoke_prepares_each_distribution_output_once_before_workspace()
     # The combined gate can delegate companion installation to a required job.
     steps = jobs["core-companions"]["steps"] if "core-companions" in dependencies else core["steps"]
     prepare_outputs: list[str] = []
+    distributions: set[str] = set()
+    assignment = re.compile(r"[a-zA-Z_]\w*=")
+    prepare_script = (ROOT / "packages/loopx-core/prepare.py").resolve()
     for step in steps:
         normalized = re.sub(r"\\\n\s*", " ", str(step.get("run", "")))
         for line in normalized.splitlines():
-            if "packages/loopx-core/prepare.py" in line:
-                match = re.search(r'--output\s+"([^"]+)"|--output\s+(\S+)', line)
-                assert match is not None, line
-                prepare_outputs.append(match.group(1) or match.group(2))
+            if not re.search(r"\buv\s+run\b", line):
+                continue
+            words = list(dropwhile(assignment.match, shlex.split(line, comments=True)))
+            if words[:4] == ["uv", "run", "--extra", "test"]:
+                command = words[4:]
+            elif words[:3] == ["uv", "run", "--extra=test"]:
+                command = words[3:]
+            else:
+                continue
+            if len(command) < 2 or command[0] != "python" or (ROOT / command[1]).resolve() != prepare_script:
+                continue
+            distribution = (
+                command[command.index("--distribution") + 1] if "--distribution" in command else "loopx-core"
+            )
+            assert distribution not in distributions, distribution
+            distributions.add(distribution)
+            assert "--output" in command, command
+            prepare_outputs.append(command[command.index("--output") + 1])
     assert len(prepare_outputs) == len(set(prepare_outputs)), prepare_outputs
     benchmark_output = "$RUNNER_TEMP/benchmark-source"
     workspace_output = "$RUNNER_TEMP/workspace-source"
