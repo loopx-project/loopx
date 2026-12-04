@@ -93,10 +93,10 @@ def status_server(tmp_path):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
 
-    def get(query):
+    def get(query, path="/status.json"):
         connection = http.client.HTTPConnection(*server.server_address, timeout=5)
         try:
-            connection.request("GET", "/status.json" + query)
+            connection.request("GET", path + query)
             response = connection.getresponse()
             return response.status, json.loads(response.read())
         finally:
@@ -163,3 +163,37 @@ def test_lifecycle_registry_discovery_does_not_grant_status_execution(monkeypatc
     code, refused = get("?goal_id=alpha")
     assert code >= 400 and not refused["ok"]
     assert collected == []
+
+
+def test_agent_decision_projects_only_the_exact_registered_lane(monkeypatch, status_server):
+    server, get = status_server
+    server.selected_goal_id = "alpha"
+    server.runtime_controller = SimpleNamespace(close=lambda: None)
+    server.registry_path.write_text(json.dumps({
+        "schema_version": 1,
+        "goals": [{"id": "alpha", "coordination": {"registered_agents": ["writer", "reader"]}}],
+    }))
+    returned = {"goal_id": "alpha", "agent_identity": {"agent_id": "writer"},
+                "effective_action": "autonomous_replan_required", "recommended_action": "Unrelated prior task", "reason": "Requirements need review",
+                "runtime_root": "/private-source", "heartbeat_receipt": {"private": True}}
+    calls = []
+
+    def observe(controller, args):
+        assert controller is server.runtime_controller
+        calls.append(args)
+        return returned
+
+    monkeypatch.setattr("loopx.capabilities.native_chat.steward_commands.native_command", observe)
+    path = "/api/chat/agent-decision"
+    select = "?goal_id=alpha&agent_id=writer"
+    status, body = get(select, path)
+    assert status == 200 and body == {"goal_id": "alpha", "agent_id": "writer",
+                                     "effective_action": "autonomous_replan_required", "description": "Requirements need review"}
+    assert calls == [["quota", "should-run", "--dry-run", "--scheduler-observation", "--goal-id=alpha", "--agent-id=writer"]]
+    for query, expected in [(select + "&agent_id=reader", 400), (select + "&execute=true", 400),
+                            ("?goal_id=alpha&agent_id=absent", 404), ("?goal_id=other&agent_id=writer", 404)]:
+        assert get(query, path)[0] == expected
+    assert len(calls) == 1
+    assert get("?goal_id=alpha&agent_id=reader", path)[0] == 409
+    returned["goal_id"] = "other"
+    assert get(select, path)[0] == 409
