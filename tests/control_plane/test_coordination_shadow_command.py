@@ -143,6 +143,14 @@ def test_coordination_shadow_inspect_is_read_only_and_compact(
     assert payload["decision_read_from_shadow"] is False
 
 
+def _matched_shadow():
+    return {
+        "status": "matched",
+        "parity_matches": True,
+        "decision_read_from_shadow": False,
+    }
+
+
 def test_coordination_shadow_bootstrap_requires_execute_and_reads_back_parity(
     monkeypatch,
     tmp_path: Path,
@@ -154,11 +162,7 @@ def test_coordination_shadow_bootstrap_requires_execute_and_reads_back_parity(
                 "bootstrap_required": True,
                 "decision_read_from_shadow": False,
             },
-            {
-                "status": "matched",
-                "parity_matches": True,
-                "decision_read_from_shadow": False,
-            },
+            _matched_shadow(),
         ]
     )
     monkeypatch.setattr(
@@ -211,11 +215,7 @@ def test_coordination_shadow_bootstrap_uses_source_session_goal_ref(
     monkeypatch.setattr(
         observation,
         "inspect_coordination_runtime_shadow",
-        lambda **_kwargs: {
-            "status": "matched",
-            "parity_matches": True,
-            "decision_read_from_shadow": False,
-        },
+        lambda **_kwargs: _matched_shadow(),
     )
 
     def bootstrap(**kwargs) -> dict[str, object]:
@@ -329,11 +329,7 @@ def test_coordination_shadow_reads_parity_matched_todo_candidate(
     monkeypatch.setattr(
         observation,
         "inspect_coordination_runtime_shadow",
-        lambda **_kwargs: {
-            "status": "matched",
-            "parity_matches": True,
-            "decision_read_from_shadow": False,
-        },
+        lambda **_kwargs: _matched_shadow(),
     )
     request: dict[str, object] = {}
 
@@ -377,11 +373,7 @@ def test_coordination_shadow_qualify_applies_coverage_policy(
     monkeypatch.setattr(
         observation,
         "inspect_coordination_runtime_shadow",
-        lambda **_kwargs: {
-            "status": "matched",
-            "parity_matches": True,
-            "decision_read_from_shadow": False,
-        },
+        lambda **_kwargs: _matched_shadow(),
     )
     request: dict[str, object] = {}
 
@@ -420,11 +412,7 @@ def test_coordination_shadow_promote_previews_and_applies_only_through_review_ow
     monkeypatch.setattr(
         observation,
         "inspect_coordination_runtime_shadow",
-        lambda **_kwargs: {
-            "status": "matched",
-            "parity_matches": True,
-            "decision_read_from_shadow": False,
-        },
+        lambda **_kwargs: _matched_shadow(),
     )
     requests: list[dict[str, object]] = []
 

@@ -36,6 +36,7 @@ from .result_log import (
 )
 
 
+@effect_runtime_request_scope()
 def normalize_result_attachment(
     attachment, *, other_attachment=..., vision_packet=None, scope_context=None
 ):
@@ -454,6 +455,7 @@ def _committed_finding_feedback(*, registry_path, runtime_root, goal_id, agent_i
     ))
 
 
+@effect_runtime_request_scope()
 def record_work_finding(attachment, *, registry_path, runtime_root, goal_id, agent_id,
                         todo_id, turn_instance_id):
     """Record a finding on an open owned Todo without committing a Turn."""
@@ -540,6 +542,7 @@ def _record_work_finding_scoped(attachment, *, registry_path, runtime_root, goal
     return result
 
 
+@effect_runtime_request_scope()
 def deliver_result_attachment(
     *,
     payload,

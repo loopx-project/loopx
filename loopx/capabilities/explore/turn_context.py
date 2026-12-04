@@ -119,6 +119,11 @@ def explore_turn_context(
     )
     from ..todo_replan_cadence.machine_defaults import work_yardstick_enabled
     yardstick = work_yardstick_enabled(goal, runtime_root)
+    research_ready = True
+    if graph or gate["enabled"]:
+        from ..deep_research.catalog_entry import research_workflows_installed
+
+        research_ready = research_workflows_installed()
     projection, focus, todos = {}, {}, {}
     plan: Mapping[str, object] = {}
     page_tasks = {row["todo_id"] for row in review_pages
@@ -146,20 +151,17 @@ def explore_turn_context(
             runtime_root_arg=str(runtime_root),
             include_acceptance=False,
         )
-    if gate["enabled"]:
-        try:
-            from .todo_branch_plan import build_explore_todo_branch_plan
-        except ModuleNotFoundError:
-            plan = {}
-        else:
-            plan = build_explore_todo_branch_plan(
-                goal_id=goal_id,
-                agent_id=agent_id,
-                todos=todos.get("todos") or [],
-                projection=projection,
-                orchestration=goal.get("spawn_policy"),
-                width=3,
-            )
+    if gate["enabled"] and research_ready:
+        from .todo_branch_plan import build_explore_todo_branch_plan
+
+        plan = build_explore_todo_branch_plan(
+            goal_id=goal_id,
+            agent_id=agent_id,
+            todos=todos.get("todos") or [],
+            projection=projection,
+            orchestration=goal.get("spawn_policy"),
+            width=3,
+        )
     # Transport only the existing identity/link fields consumed by the typed
     # reader, not task descriptions, notes or unrelated acceptance material.
     scopes = {row["todo_id"]: {key: row[key] for key in (
@@ -175,6 +177,18 @@ def explore_turn_context(
         for row in todos.get("todos", [])] if yardstick else []
     sources = []
     if yardstick and graph:
+        if todo_id is not None and result_node is None and preferred_yardstick_todo_id is None:
+            from ...control_plane.work_items.replan_context_codec import todo_stride_meta_goal_index
+
+            # Carry binding facts only for a task with a question source. The
+            # opening matches the actual question from its captured decision.
+            try:
+                question_index = todo_stride_meta_goal_index(
+                    runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id, agent_id=agent_id, goal_ref=goal)
+            except OSError:
+                question_index = None
+            if question_index is not None:
+                preferred_yardstick_todo_id = todo_id
         sources = project_work_yardstick_sources(events=events, projection=projection,
             goal_id=goal_id, agent_id=agent_id, work_todos=work_todos, enabled=yardstick,
             todo_id=todo_id, result_node=result_node, preferred_yardstick_todo_id=preferred_yardstick_todo_id)
@@ -187,6 +201,7 @@ def explore_turn_context(
             "harness_gate": gate,
             "projection": projection,
             "plan": plan,
+            **({"research_workflows_ready": False} if not research_ready else {}),
             **({"yardstick_enabled": True, "work_todos": work_todos, "yardstick_sources": sources,
                 "preferred_yardstick_todo_id": preferred_yardstick_todo_id} if yardstick else {}),
             **focus,

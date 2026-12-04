@@ -129,8 +129,10 @@ def acceptance_gaps_from_agent_vision(
                         "remains active; establish a successor vision before continuing"
                     ),
                     "acceptance_summary": (
-                        "Write the next bounded agent vision, or explicitly retire, "
-                        "supersede, or close the lane with no_followup."
+                        "Write the next bounded agent vision. For a continuing goal, "
+                        "consider independent authorized work while a dependency is pending. "
+                        "Retire, supersede, or close the lane with no_followup only "
+                        "when that disposition covers the lane."
                     ),
                     "advancement_policy": "repeat_until_closed",
                     "generated_at": agent_vision.get("generated_at"),

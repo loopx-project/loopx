@@ -75,6 +75,7 @@ SUPPORT_CONTROL_COMMANDS = {
     "backup-state",
     "chat",
     "chat-endpoint",
+    "lark-bridge",
     "dashboard",
     "workbench",
     "dsh-launch",
@@ -96,6 +97,8 @@ def register_support_control_commands(
     add_subcommand_format: AddFormat,
 ) -> None:
     from .automation_prompts import register_automation_prompts
+    from .lark_bridge import register_lark_bridge_command
+    register_lark_bridge_command(subparsers, add_subcommand_format)
     register_automation_prompts(subparsers, add_subcommand_format)
     register_backup_state_command(subparsers, add_subcommand_format)
     from .research_checkpoint import register_research_checkpoint
@@ -214,6 +217,10 @@ def handle_support_control_command(
             registry_path=registry_path,
             print_payload=print_payload,
         )
+
+    if args.command == "lark-bridge":
+        from .lark_bridge import handle_lark_bridge_command
+        return handle_lark_bridge_command(args, print_payload=print_payload, output_format=output_format)
 
     if args.command == "workbench":
         from .workbench import handle_workbench_command

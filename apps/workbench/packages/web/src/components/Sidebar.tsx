@@ -1,6 +1,6 @@
 import brandIconLight from '../assets/loo-icon-paper.svg';
 import brandIconDark from '../assets/loo-icon-dark.svg';
-import { Fragment, useEffect, useState, type MouseEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 
 const EMPTY_SET: Set<string> = new Set();
 import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../api';
@@ -9,14 +9,14 @@ import { clockLabel } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { attentionCount, threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, externalThreadRow, handoverGroups, markTerms, navOverflow, projectDir, SEARCH_MIN, snoozed, snoozeTimeLabel, taggedAgents, withExternalSessions, type ForkSubchatItem, type HostSource } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, externalThreadRow, locateThreadInSidebar, markTerms, navOverflow, projectDir, SEARCH_MIN, snoozed, snoozeTimeLabel, taggedAgents, withExternalSessions, type ForkSubchatItem, type HostSource } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { deliveredPreview } from '../timeline';
 import { HostSwitcher } from './Hosts';
 import { Menu } from './Menu';
 import type { HostIconName } from '@calli/extension-api';
 import { HostIcon } from '../extensions/ui';
-import { AgentMark, IconAgents, IconBell, IconCheck, IconChevron, IconCrab, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconFolder, IconList, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSparkle, IconServer } from './icons';
+import { AgentMark, IconAgents, IconBell, IconCheck, IconChevron, IconCrab, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconFolder, IconList, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSideChat, IconSparkle, IconServer } from './icons';
 import { t } from '../i18n';
 import './fork-subchat.css';
 
@@ -216,7 +216,6 @@ export function Sidebar({
     return () => { stale = true; clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query]);
-  const [expandedHandovers, setExpandedHandovers] = useState<Set<string>>(new Set());
   // A team is open on its own while a member works or waits, or is the one on screen; a click overrides that.
   const [teamOpen, setTeamOpen] = useState<Map<string, boolean>>(new Map());
   // The search field is put away behind a button until it is asked for.
@@ -236,6 +235,8 @@ export function Sidebar({
   // Finished work folds away closed on arrival — it is storage, not news — the count still saying
   // how much is in there, and the choice sticking per device. Like T3's Settled shelf.
   const [doneOpen, setDoneOpen] = useStoredFlag(`${storagePrefix}.doneOpen`);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const pendingRevealRef = useRef<string | null>(null);
   const doneFoldOpen = () => Boolean(search.trim()) || doneOpen;
   // This machine's sessions that are not threads yet mix into the list by their time; every
   // machine's own list (the merged view) shows threads only.
@@ -253,6 +254,39 @@ export function Sidebar({
   const waitingOnYou = threads.filter((thread) => thread.waiting).length + needsYouGoals.size;
   // While searching, everything is expanded so matches are never hidden inside a closed group.
   const isOpen = (key: string) => Boolean(search.trim()) || !collapsed.has(key);
+
+  // Leaving activity view reveals the currently viewed thread in its project/section group, like Codex.
+  const toggleActivity = () => {
+    const next = !byActivity;
+    if (!next && !mergedModel && selectedId) {
+      const loc = locateThreadInSidebar(model, selectedId, members, forks);
+      if (loc) {
+        if (loc.groupKey && collapsed.has(loc.groupKey)) toggle(loc.groupKey);
+        if (loc.parallelParentId && teamOpen.get(loc.parallelParentId) === false) {
+          setTeamOpen((old) => new Map(old).set(loc.parallelParentId!, true));
+        }
+        if (loc.inDone && !doneOpen) setDoneOpen(true);
+        pendingRevealRef.current = selectedId;
+      }
+    }
+    setByActivity(next);
+  };
+
+  useLayoutEffect(() => {
+    const targetId = pendingRevealRef.current;
+    if (!targetId || byActivity) return;
+    pendingRevealRef.current = null;
+    const container = scrollRef.current;
+    if (!container) return;
+    const target = [...container.querySelectorAll<HTMLElement>('[data-thread-id]')].find(
+      (el) => el.dataset.threadId === targetId,
+    );
+    if (!target) return;
+    const cRect = container.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    const top = container.scrollTop + (tRect.top - cRect.top) - (cRect.height - tRect.height) / 2;
+    container.scrollTop = Math.max(0, Math.min(container.scrollHeight - container.clientHeight, top));
+  }, [byActivity, doneOpen, collapsed, teamOpen]);
 
   const MARK_LABELS = { waiting: t('notices.unknown.label'), running: t('status.running'), error: t('status.error'), unread: t('sidebar.unread'), draft: t('sidebar.draft') } as const;
   const hasDraft = (threadId: string, onHost: string | null = hostId) => Boolean(draftKeys?.has(onHost ? `host:${onHost}:${threadId}` : threadId));
@@ -283,11 +317,10 @@ export function Sidebar({
   };
 
   /**
-   * `chain`: the handover chain this row stands for, newest first, as `handoverGroups` gives it.
    * `on`: in the merged list, the other machine the thread is on (named on the row), and how to open
    * it there. The host routes menu actions to that same machine.
    */
-  const row = (thread: Thread, title = thread.title, preview = thread.preview, chain?: Thread[], on?: Elsewhere) => {
+  const row = (thread: Thread, title = thread.title, preview = thread.preview, on?: Elsewhere) => {
     const open = on?.open;
     const mark = threadMark(thread, thread.id === selectedId, hasDraft(thread.id, on ? (on.hostId ?? null) : hostId));
     const offline = on?.offline ?? (!on && hostDown ? t('sidebar.hostDown') : undefined);
@@ -297,10 +330,7 @@ export function Sidebar({
     const byId = theirs ? on.agents ?? new Map<string, AgentMarkInfo>() : agentById;
     const tags = theirs ? taggedAgents([...byId.values()]) : tagged;
     const agent = byId.get(thread.agent);
-    // The agents the task passed through, first to last, and the one it came from.
-    const passed = chain ? [...chain].reverse().map((m) => byId.get(m.agent)?.label ?? m.agent).join(' → ') : thread.handover ? `${byId.get(thread.handover.agent)?.label ?? thread.handover.agent} → ${agent?.label ?? thread.agent}` : null;
-    const hint = [agent && tags.has(agent.id) ? agent.label : null, thread.worktree ? t('sidebar.inWorktree', thread.worktree.branch) : null, thread.forkedFrom ? t('sidebar.fork') : null, passed ? t('sidebar.handover', passed) : null, thread.schedule ? t('sidebar.scheduleRun', thread.schedule.name) : null].filter(Boolean).join(' · ');
-    const from = chain ? byId.get(chain.find((m) => m.id === thread.handover?.sourceId)?.agent ?? thread.handover?.agent ?? '') : undefined;
+    const hint = [agent && tags.has(agent.id) ? agent.label : null, thread.worktree ? t('sidebar.inWorktree', thread.worktree.branch) : null, thread.forkedFrom ? t('sidebar.fork') : null, thread.schedule ? t('sidebar.scheduleRun', thread.schedule.name) : null].filter(Boolean).join(' · ');
     // Filed by project, the list is for scanning: a title per row, as in Codex. The latest ask
     // shows where it helps finding something, by activity and in a search. A thread that needs a
     // hand says so in every view; one told to come back later says when.
@@ -310,6 +340,7 @@ export function Sidebar({
     return (
     <div
       key={thread.id}
+      data-thread-id={thread.id}
       className={`thread-row${thread.id === selectedId ? ' active' : ''}${mark === 'unread' || mark === 'waiting' ? ' attention' : ''}`}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -333,13 +364,7 @@ export function Sidebar({
           {detail && <span className="thread-preview">{detail}</span>}
         </span>
         <span className="thread-meta">
-          {/* A handover chain: the agent now on it in front, the one before it tucked behind. */}
-          {agent?.icon && from?.icon ? (
-            <span className="agent-stack" role="img" aria-label={agent.label} title={passed ?? undefined}>
-              <AgentMark path={from.icon} size={compact ? 12 : 11} />
-              <AgentMark path={agent.icon} size={compact ? 14 : 12} />
-            </span>
-          ) : agent?.icon ? (
+          {agent?.icon ? (
             <span className="agent-mark" role="img" aria-label={agent.label} title={agent.label}>
               <AgentMark path={agent.icon} size={compact ? 13 : 12} />
             </span>
@@ -449,7 +474,7 @@ export function Sidebar({
     const open = parallelOpenFor(keyThread.id, sorted);
     const working = sorted.filter((m) => m.status === 'running').length;
     const waiting = sorted.filter((m) => m.waiting).length;
-    const stack = forkItems.length === 0 ? stackLine(sorted) : null;
+    const stack = stackLine(sorted);
     const label = forkItems.length > 0 ? t('sidebar.parallel', sorted.length) : t('sidebar.agents', sorted.length);
     return <button className={`handover-toggle${inline ? ' inline' : ''}`} aria-expanded={open} onClick={() => { if (!open) onOpen?.(); setTeamOpen((old) => new Map(old).set(keyThread.id, !open)); }}
       aria-label={[label, waiting ? t('sidebar.waitingCount', waiting) : working ? t('team.running', working) : null, open ? t('sidebar.collapseTeam', keyThread.title) : t('sidebar.expandTeam', keyThread.title)].filter(Boolean).join(' · ')}>
@@ -469,23 +494,35 @@ export function Sidebar({
   const parallelList = (keyThread: Thread, forkItems: ForkSubchatItem[], team: Thread[]) => {
     const allThreads = [...forkItems.map((f) => f.thread), ...team];
     if (!parallelOpenFor(keyThread.id, allThreads)) return null;
+    const sortedForks = [...forkItems].sort((a, b) => Number(Boolean(a.thread.doneAt)) - Number(Boolean(b.thread.doneAt)));
     const sortedTeam = [...team].sort(teamOrder);
+    const askPrefix = t('sideChat.threadTitle', '');
     return <div className="handover-members">
-      {forkItems.map(({ thread: f, handedOver }) => {
+      {sortedForks.map(({ thread: f }) => {
         const mark = threadMark(f, f.id === selectedId, hasDraft(f.id));
+        const kind = f.forkKind ?? (f.agentSessionId && f.forkedFrom ? 'fork' : 'handoff');
+        const kindLabel = kind === 'handoff' ? t('sidebar.kind.handoff') : kind === 'ask' ? t('sidebar.kind.ask') : t('sidebar.kind.fork');
+        const displayTitle = kind === 'ask' && askPrefix && f.title.startsWith(askPrefix)
+          ? f.title.slice(askPrefix.length) || f.title
+          : f.title;
         return <button
           key={f.id}
-          className={`handover-member${f.id === selectedId ? ' active' : ''}`}
+          data-thread-id={f.id}
+          className={`handover-member${f.id === selectedId ? ' active' : ''}${f.doneAt ? ' is-done' : ''}`}
           aria-current={f.id === selectedId ? 'true' : undefined}
-          title={f.forkTag ? `${f.forkTag} · ${f.title}` : f.title}
+          title={f.forkTag ? `${kindLabel} · ${f.forkTag} · ${f.title}` : `${kindLabel} · ${f.title}`}
           onClick={() => onSelect(f.id)}
           onContextMenu={(e) => { e.preventDefault(); onThreadMenu(f, e.clientX, e.clientY); }}
           {...longPress(f)}
         >
-          <span className={`dot ${mark ?? 'idle'}`} role="img" aria-label={mark === 'waiting' ? waitingLabel(f) : mark ? MARK_LABELS[mark] : t('status.idle')} />
+          {f.doneAt
+            ? <span className="fork-done-mark" role="img" aria-label={t('sidebar.done')} title={t('sidebar.done')}><IconCheck size={12} /></span>
+            : <span className={`dot ${mark ?? 'idle'}`} role="img" aria-label={mark === 'waiting' ? waitingLabel(f) : mark ? MARK_LABELS[mark] : t('status.idle')} />}
+          <span className="fork-kind-ico" role="img" aria-label={kindLabel} title={kindLabel}>
+            {kind === 'handoff' ? <IconHandover size={12} /> : kind === 'ask' ? <IconSideChat size={12} /> : <IconFork size={12} />}
+          </span>
           {f.forkTag ? <span className="fork-tag-pill">{f.forkTag}</span> : null}
-          {(!f.forkTag || f.title !== f.forkTag) ? <span className="handover-member-name">{f.title}</span> : <span className="handover-member-name" />}
-          {handedOver ? <span className="fork-handed-mark" title={t('sidebar.forkHandedOver')} aria-label={t('sidebar.forkHandedOver')}><IconHandover size={12} /></span> : null}
+          {(!f.forkTag || displayTitle !== f.forkTag) ? <span className="handover-member-name">{displayTitle}</span> : <span className="handover-member-name" />}
           <time className="handover-member-time" dateTime={f.updatedAt}>{timeAgo(f.updatedAt, now)}</time>
         </button>;
       })}
@@ -494,6 +531,7 @@ export function Sidebar({
         const mark = threadMark(m, m.id === selectedId, hasDraft(m.id));
         return <button
           key={m.id}
+          data-thread-id={m.id}
           className={`handover-member${m.id === selectedId ? ' active' : ''}`}
           aria-current={m.id === selectedId ? 'true' : undefined}
           title={m.title}
@@ -502,6 +540,7 @@ export function Sidebar({
           {...longPress(m)}
         >
           <span className={`dot ${mark ?? 'idle'}`} role="img" aria-label={mark === 'waiting' ? waitingLabel(m) : mark ? MARK_LABELS[mark] : t('status.idle')} />
+          <span className="fork-kind-ico" role="img" aria-label={t('sidebar.kind.team')} title={t('sidebar.kind.team')}><IconAgents size={12} /></span>
           {agent?.icon ? <span className="agent-mark" role="img" aria-label={agent.label}><AgentMark path={agent.icon} size={compact ? 14 : 13} /></span> : null}
           <span className="handover-member-name team-member-text">{deliveredPreview(m.coordination?.doing ?? '') || m.title}</span>
           <time className="handover-member-time" dateTime={m.updatedAt}>{timeAgo(m.updatedAt, now)}</time>
@@ -515,86 +554,22 @@ export function Sidebar({
       )}
     </div>;
   };
-  // Like Orca's agents under a task: the lead's row, then one line per parallel conversation or member.
+  // Like Orca's agents under a task: the topic's row, then one line per forked conversation or member.
   const entry = (thread: Thread, on?: Elsewhere) => {
     if (thread.external) return externalRow(thread);
     const team = teamOf(thread) ?? [];
     const forkItems = on?.open ? [] : forksOf([thread], team);
     const allParallel = [...forkItems.map((f) => f.thread), ...team];
-    if (!allParallel.length || on?.open) return row(thread, thread.title, thread.preview, undefined, on);
+    if (!allParallel.length || on?.open) return row(thread, thread.title, thread.preview, on);
     const current = thread.id === selectedId || allParallel.some((m) => m.id === selectedId);
     return <div key={thread.id} className={`handover-group team-group${parallelOpenFor(thread.id, allParallel) ? ' open' : ''}${current ? ' selected' : ''}`}>
-      {row(thread, thread.title, thread.preview, undefined, on)}
+      {row(thread, thread.title, thread.preview, on)}
       {parallelToggle(thread, forkItems, team)}
       {parallelList(thread, forkItems, team)}
     </div>;
   };
 
-  const groupedRows = (list: Thread[], keepOrder = false) => handoverGroups(list, keepOrder).map(({ key, latest, members }) => {
-    if (members.length === 1) return entry(latest);
-    const storageKey = `${hostId ?? 'local'}:${key}`;
-    const expanded = Boolean(search.trim()) || expandedHandovers.has(storageKey);
-    const marks = [...new Set(members.filter((thread) => thread.id !== latest.id).map((thread) => threadMark(thread, thread.id === selectedId, hasDraft(thread.id))).filter(Boolean))] as ThreadMark[];
-    const chainStack = stackLine(members, false);
-    const chainDot = (['waiting', 'error', 'unread', 'running', 'draft'] as const).find((m) => marks.includes(m));
-    // The team and grouped forks move along with a handover, so any segment on the chain carries them.
-    const lead = members.find((thread) => teamOf(thread)?.length) ?? latest;
-    const team = teamOf(lead) ?? [];
-    const forkItems = forksOf(members, team);
-    const allParallel = [...forkItems.map((f) => f.thread), ...team];
-    const hasParallel = allParallel.length > 0;
-    const current = members.some((thread) => thread.id === selectedId) || allParallel.some((m) => m.id === selectedId);
-    // Two orthogonal axes: vertical handover chain + horizontal parallel drawer (forks & team members).
-    return <div key={key} className={`handover-group${expanded || (hasParallel && parallelOpenFor(latest.id, allParallel)) ? ' open' : ''}${current ? ' selected' : ''}`}>
-      {row(latest, latest.title.replace(/(?:（接手）)+$/, ''), latest.preview, members)}
-      {(() => {
-        const toggleChain = () => {
-          if (!expanded && hasParallel) setTeamOpen((old) => new Map(old).set(latest.id, false));
-          setExpandedHandovers((old) => {
-            const next = new Set(old);
-            if (next.has(storageKey)) next.delete(storageKey); else next.add(storageKey);
-            return next;
-          });
-        };
-        const chainButton = <button className={`handover-toggle${hasParallel ? ' inline' : ''}`} aria-expanded={expanded} onClick={toggleChain}
-          aria-label={[t('sidebar.sessions', members.length), expanded ? t('sidebar.collapseHandover', latest.title) : t('sidebar.expandHandover', latest.title)].join(' · ')}>
-          {hasParallel && <span className="handover-toggle-kind"><IconHandover size={13} /></span>}
-          {chainStack ? <>
-            {chainDot && <span className={`dot ${chainDot}`} role="img" aria-label={t('sidebar.otherHandover', MARK_LABELS[chainDot])} title={t('sidebar.otherHandover', MARK_LABELS[chainDot])} />}
-            {chainStack}
-          </> : <span>{t('sidebar.sessions', members.length)}</span>}
-          {!hasParallel && <IconChevron size={13} open={expanded} />}
-        </button>;
-        if (!hasParallel) return chainButton;
-        // Chain and parallel drawer share one row: each side opens its own list, one at a time.
-        const closeChain = () => setExpandedHandovers((old) => { const next = new Set(old); next.delete(storageKey); return next; });
-        return <div className="handover-toggles">
-          {chainButton}
-          {parallelToggle(latest, forkItems, team, true, closeChain)}
-          <span className="handover-toggles-chevron" aria-hidden="true"><IconChevron size={13} open={expanded || parallelOpenFor(latest.id, allParallel)} /></span>
-        </div>;
-      })()}
-      {expanded && <div className="handover-members handover-chain">{members.map((thread) => {
-        const agent = agentById.get(thread.agent);
-        const mark = threadMark(thread, thread.id === selectedId, hasDraft(thread.id));
-        return <button
-          key={thread.id}
-          className={`handover-member${thread.id === selectedId ? ' active' : ''}`}
-          aria-current={thread.id === selectedId ? 'true' : undefined}
-          onClick={() => onSelect(thread.id)}
-          onContextMenu={(e) => { e.preventDefault(); onThreadMenu(thread, e.clientX, e.clientY); }}
-          {...longPress(thread)}
-        >
-          <span className={`dot ${mark ?? 'idle'}`} role="img" aria-label={mark === 'waiting' ? waitingLabel(thread) : mark ? MARK_LABELS[mark] : t('status.idle')} />
-          {agent?.icon ? <span className="agent-mark"><AgentMark path={agent.icon} size={compact ? 14 : 13} /></span> : null}
-          <span className="handover-member-name">{agent?.label ?? thread.agent}</span>
-          <span className="handover-member-role">{thread.handover ? t('sidebar.successor') : t('sidebar.original')}</span>
-          <time className="handover-member-time" dateTime={thread.updatedAt}>{timeAgo(thread.updatedAt, now)}</time>
-        </button>;
-      })}</div>}
-      {hasParallel ? parallelList(latest, forkItems, team) : null}
-    </div>;
-  });
+  const groupedRows = (list: Thread[]) => list.map((thread) => entry(thread));
 
   const group = (key: string, head: React.ReactNode, list: Thread[], extra?: React.ReactNode, emptyHint?: string) => (
     <section key={key} className="thread-group">
@@ -693,10 +668,10 @@ export function Sidebar({
       {activity.groups.map((g) => (
         <section key={g.key} className="thread-group" aria-label={g.label}>
           <div className="group-label">{g.label}</div>
-          {groupedRows(g.threads, true)}
+          {groupedRows(g.threads)}
         </section>
       ))}
-      {doneFold(activity.done.length, groupedRows(doneShown(activity.done), true))}
+      {doneFold(activity.done.length, groupedRows(doneShown(activity.done)))}
     </nav>
   ) : (
     <nav className="thread-groups" aria-label={t('sidebar.threads')}>
@@ -819,7 +794,7 @@ export function Sidebar({
                 aria-label={t('sidebar.byActivity')}
                 aria-pressed={byActivity}
                 title={byActivity ? t('sidebar.byProject') : waitingOnYou > 0 ? t('sidebar.byActivityUrgent', waitingOnYou) : wanted > 0 ? t('sidebar.byActivityCount', wanted) : t('sidebar.byActivity')}
-                onClick={() => setByActivity(!byActivity)}
+                onClick={toggleActivity}
               >
                 <IconBell size={compact ? 20 : 16} />
                 {waitingOnYou > 0 && <span className="bell-dot" aria-hidden="true" />}
@@ -833,7 +808,7 @@ export function Sidebar({
       </div>
 
       {notice}
-      <div className="sidebar-scroll">
+      <div ref={scrollRef} className="sidebar-scroll">
         {onHost && !search.trim() && <HostSwitcher hosts={hosts} current={hostId} onPick={onHost} all={Boolean(mergedModel)} onAll={onAll} />}
         {down && <p className="group-empty top">{t('sidebar.hostDown')}</p>}
         {!down && !search.trim() && (

@@ -81,8 +81,10 @@ def test_public_cli_native_monitor_settles_with_independent_successor(tmp_path, 
     assert successor["continuation_policy"] == "independent_handoff"
     readback = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID)
     assert readback["source_authority"] == ("sqlite_v0" if provider == "sqlite" else "file_v0")
-    assert len(readback["todos"]) == 2
-    assert state.exists()
+    by_id = {row["todo_id"]: row for row in readback["todos"]}
+    assert set(by_id) == {monitor["todo_id"], successor["todo_id"]}
+    assert by_id[monitor["todo_id"]]["result_hash"] == "revision-a"
+    assert by_id[successor["todo_id"]]["unblocks_todo_id"] == monitor["todo_id"]
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

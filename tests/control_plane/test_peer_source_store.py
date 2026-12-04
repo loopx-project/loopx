@@ -66,7 +66,7 @@ def source_request(tmp_path, monkeypatch, *, provider="file", colocated=False):
                      message=turn["message"], source_id="lark:fixture-source")
     # The host authorization scope is a separate boundary; recipient/source
     # grants and all collaboration admission below use the real typed owner.
-    monkeypatch.setattr("loopx.chat_manager_context.manager_authorization_scope_is_current",
+    monkeypatch.setattr("loopx.chat.manager_context.manager_authorization_scope_is_current",
                         lambda *args, **kwargs: True)
     controller = SimpleNamespace(store=store, coordination_runtime_root=root,
                                  registry_path=registry, manager_scope_resolver=None)

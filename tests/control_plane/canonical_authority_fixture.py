@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import atexit
 from collections import deque
-from contextlib import suppress
+from contextlib import contextmanager, redirect_stdout, suppress
+import io
 import json
 import os
 from datetime import datetime
@@ -19,6 +20,7 @@ import subprocess
 import tempfile
 import threading
 from time import monotonic
+from typing import Any
 
 import loopx
 
@@ -331,6 +333,70 @@ def isolate_sqlite_runtime(tmp_path, monkeypatch):
     for variable in ("TMPDIR", "TEMP", "TMP"):
         monkeypatch.setenv(variable, str(tmp_path))
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+
+@contextmanager
+def managed_module_sqlite_runtime(tmp_path_factory, prefix: str):
+    """Share one disposable SQLite/Effect runtime across a test module and tear it down cleanly."""
+    import pytest
+    from tests.managed_effect_runtime_fixture import (
+        capture_disposable_effect_runtimes,
+        stop_disposable_effect_runtimes,
+    )
+
+    runtime_tmp = tmp_path_factory.mktemp(prefix)
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(runtime_tmp, mp)
+    try:
+        yield runtime_tmp
+    finally:
+        captured = capture_disposable_effect_runtimes(runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(runtime_tmp, captured)
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def run_json_cli_inprocess(
+    *args: str,
+    registry_path: Path,
+    runtime_root: Path | None = None,
+    cwd: Path | None = None,
+    env_overrides: dict[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Run loopx.cli.main in-process with cwd/env restoration and uniform SystemExit handling."""
+    from loopx.cli import main as cli_main
+
+    argv = ["--registry", str(registry_path), "--format", "json", *args]
+    if runtime_root is not None:
+        argv[2:2] = ["--runtime-root", str(runtime_root)]
+    buffer = io.StringIO()
+    target_cwd = _REPO_ROOT if cwd is None else cwd
+    previous_cwd = Path.cwd()
+    previous_env: dict[str, str | None] = {}
+    if env_overrides:
+        for key, value in env_overrides.items():
+            previous_env[key] = os.environ.get(key)
+            os.environ[key] = value
+    os.chdir(target_cwd)
+    try:
+        with redirect_stdout(buffer):
+            try:
+                rc = cli_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                rc = code if isinstance(code, int) else (0 if code is None else 1)
+    finally:
+        os.chdir(previous_cwd)
+        for key, old_value in previous_env.items():
+            if old_value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old_value
+    payload = json.loads(buffer.getvalue())
+    assert isinstance(payload, dict)
+    return rc, payload
 
 
 def single_snapshot_page(result: dict, goal_id: str = "goal-a") -> dict:

@@ -174,3 +174,65 @@ test("her conversation is reached through her, not listed again among the thread
   assert.equal(await page.locator('.chat-composer textarea').getAttribute('placeholder'), '跟助手说…');
   assert.equal(await sidebar.locator('.side-link.active', { hasText: '助手' }).count(), 1, 'her row stands for her conversation too');
 });
+
+test('leaving activity view (bell off) expands collapsed project/branch and scrolls to the currently viewed thread', async () => {
+  const { mkdirSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const topDir = join(daemon.workdir, 'proj-top');
+  const lowerDir = join(daemon.workdir, 'proj-target');
+  mkdirSync(topDir, { recursive: true });
+  mkdirSync(lowerDir, { recursive: true });
+
+  // Create target parent + grouped forked child in lowerDir first (older), then enough threads in topDir so lowerDir sits below the fold.
+  const lead = await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: lowerDir, title: '主线目标会话' }) })).json();
+  const child = await (await api(daemon, `/api/threads/${lead.id}/fork`, {
+    method: 'POST',
+    body: JSON.stringify({ grouped: true, lightweight: true, forkKind: 'handoff', forkTag: '子分支接力', firstMessage: '子分支第一句' }),
+  })).json();
+  for (let i = 0; i < 18; i++) {
+    await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: topDir, title: `顶部占位会话 ${i}` }) });
+  }
+
+  // Use a compact height so .sidebar-scroll genuinely overflows.
+  await page.setViewportSize({ width: 1280, height: 640 });
+  await openUi(page, daemon);
+  const sidebar = page.locator('.sidebar');
+  const targetGroup = sidebar.locator('.thread-group', { has: page.locator('.group-name', { hasText: 'proj-target' }) });
+  await targetGroup.waitFor({ timeout: 10_000 });
+
+  // Collapse the target project folder in project view, then switch to bell (activity) view and select the grouped forked child.
+  await targetGroup.locator('.group-head').click();
+  assert.equal(await targetGroup.locator('.group-head').getAttribute('aria-expanded'), 'false');
+
+  const bell = sidebar.getByRole('button', { name: '按活动查看' });
+  await bell.click();
+  assert.equal(await bell.getAttribute('aria-pressed'), 'true');
+  const childToggle = sidebar.locator('.handover-group', { hasText: '主线目标会话' }).locator('.handover-toggle');
+  if (await childToggle.getAttribute('aria-expanded') === 'false') await childToggle.click();
+  const childInActivity = sidebar.locator(`.handover-member[data-thread-id="${child.id}"]`);
+  await childInActivity.waitFor({ timeout: 10_000 });
+  await childInActivity.click();
+
+  // Manually fold the branch drawer too, scroll sidebar back to top, then turn the bell OFF.
+  await childToggle.click();
+  assert.equal(await childToggle.getAttribute('aria-expanded'), 'false');
+  await sidebar.locator('.sidebar-scroll').evaluate((el) => { el.scrollTop = 0; });
+  await bell.click();
+  assert.equal(await bell.getAttribute('aria-pressed'), 'false');
+
+  // Both the collapsed project folder and the manually folded branch drawer auto-expand, and the active branch is scrolled into view.
+  assert.equal(await targetGroup.locator('.group-head').getAttribute('aria-expanded'), 'true');
+  const revealed = sidebar.locator(`.handover-member.active[data-thread-id="${child.id}"]`);
+  await revealed.waitFor({ state: 'visible', timeout: 10_000 });
+  const pos = await page.evaluate((id) => {
+    const scroller = document.querySelector('.sidebar-scroll');
+    const el = scroller?.querySelector(`[data-thread-id="${id}"]`);
+    if (!scroller || !el) return null;
+    const s = scroller.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    return { scrollTop: scroller.scrollTop, sTop: s.top, sBottom: s.bottom, rTop: r.top, rBottom: r.bottom };
+  }, child.id);
+  assert.ok(pos, 'revealed thread element must be mounted inside .sidebar-scroll');
+  assert.ok(pos.scrollTop > 0, `expected sidebar to scroll down, got scrollTop=${pos.scrollTop}`);
+  assert.ok(pos.rTop >= pos.sTop - 1 && pos.rBottom <= pos.sBottom + 1, `expected active branch in viewport, got ${JSON.stringify(pos)}`);
+});

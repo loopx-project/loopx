@@ -1,9 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync, mkdirSync, writeFileSync, unlinkSync, existsSync } from 'node:fs';
+import { appendFileSync, readFileSync, mkdirSync, writeFileSync, unlinkSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 let router = false;
 /** A portable coding agent needs only shell execution, its scoped env and the prompt. */
 export function personalFixture(text) {
+  if (process.env.FAKE_PI_INBOUND_RECEIPTS && /^<loochat-lark-signals>$/m.test(text)) {
+    if (process.env.FAKE_PI_HOLD_INBOUND === '1') return '__hold__';
+    text = text.slice(text.indexOf('<loochat-lark-signals>'));
+    router = true;
+  }
   const context = text.match(/^<loochat-context>\n([\s\S]*?)\n<\/loochat-context>\n\n/);
   const command = text.slice(context?.[0].length ?? 0).split('\n')[0];
   if (text.includes('<loochat-personal-router>')) router = true;
@@ -34,7 +39,8 @@ export function personalFixture(text) {
   const explore = command === '由 LoopX 发起的一键配置探索。';
   const clarification = process.env.FAKE_PERSONAL_DELEGATE_CLARIFY === '1' && command.startsWith('这是一件新交给你的事，不是交接');
   const review = process.env.FAKE_PERSONAL_REVIEW && (command === '由 LoopX 发起的私人事项盘点。' || command.startsWith('开始 '));
-  if (!router && !review && !clarification && !proactive && !explore && !['personal-ui', 'personal-start', 'personal-notify', 'personal-quiet', 'personal-wish', '由 LoopX 发起的事项跟进。', '由 LoopX 发起的近期总结。', '# 交接信息', '# 接手'].includes(command)) return null;
+  const forkContinue = command === '接着上面的事情继续做' && text.includes('<loochat-todo>');
+  if (!router && !review && !clarification && !proactive && !explore && !forkContinue && !['personal-ui', 'personal-start', 'personal-notify', 'personal-quiet', 'personal-wish', '由 LoopX 发起的事项跟进。', '由 LoopX 发起的近期总结。', '# 交接信息', '# 接手'].includes(command)) return null;
   // A handover first turn, in the old coordinate format or the clean brief, carrying open todos.
   if ((command === '# 交接信息' || command === '# 接手') && !text.includes('## 关联事项与接续说明')) return null;
   if (explore) {
@@ -115,12 +121,31 @@ export function personalFixture(text) {
         try {
           const roleReason = signal.senderRole === 'boss' ? '老板提的' : signal.senderRole === 'pm' ? 'PM 提的' : null;
           const importance = roleReason || signal.source.type === 'lark-task' ? 'high' : 'normal';
-          const todo = cli(['todo', 'add', '--owner', 'me', '--lane', 'you', '--importance', importance, '--source-file', file,
-            ...(signal.dueAt ? ['--due', signal.dueAt] : []), ...(signal.urgentUntil ? ['--urgent-until', signal.urgentUntil] : []), '--text-file', '-'], signal.summary);
+          const args = ['todo', 'add', '--owner', 'me', '--lane', 'you', '--importance', importance, '--source-file', file,
+            ...(signal.dueAt ? ['--due', signal.dueAt] : []), ...(signal.urgentUntil ? ['--urgent-until', signal.urgentUntil] : []), '--text-file', '-'];
+          const add = title => {
+            const log = process.env.FAKE_PI_INBOUND_RECEIPTS;
+            const record = reply => { if (log) appendFileSync(log + '.actions', JSON.stringify({ ref:signal.source.ref, title, ...reply }) + '\n'); };
+            record({ phase:'request' });
+            try {
+              const item = cli(args, title);
+              record({ phase:'response', id:item.id });
+              return item;
+            } catch (error) { record({ phase:'rejected' }); throw error; }
+          };
+          const todo = add(signal.summary);
+          if (process.env.FAKE_PI_REPEAT_PROPOSAL === 'repeat') add(signal.summary);
+          if (process.env.FAKE_PI_REPEAT_PROPOSAL === 'changed-intent') {
+            try { add('different fixture proposal'); }
+            catch (err) {
+              if (!String(err.stderr).includes('original signal proposal')) throw err;
+            }
+          }
           cli(['todo', 'update', todo.id, '--rev', String(todo.rev), '--note-file', '-'], `## 下一步\n请确认是否跟踪。\n## 轻重理由\n${roleReason ?? signal.reason ?? '分给你的任务，需要你确认。'}`);
           count++;
         } finally { unlinkSync(file); }
       }
+      if (process.env.FAKE_PI_HOLD_AFTER_PROPOSAL === '1') return '__hold__';
       return `发现 ${count} 件与你有关的事，已放进新发现，等你决定。`;
     }
     if (command === 'router-fixture-long') return '鱼'.repeat(350);
@@ -199,6 +224,7 @@ export function personalFixture(text) {
   if (command === 'personal-wish') { cli(['wish', '--text-file', '-'], 'Optional idea'); cli(['quiet']); return 'Saved an optional idea.'; }
   const list = cli(['todo']);
   const id = list.find(item => text.includes(item.id))?.id;
+  if (forkContinue && !id) return null;
   const todo = cli(['todo', 'show', id]);
   if (command === '由 LoopX 发起的事项跟进。' && process.env.FAKE_PERSONAL_FOLLOW_UP_MODE_FILE) {
     const mode = readFileSync(process.env.FAKE_PERSONAL_FOLLOW_UP_MODE_FILE, 'utf8').trim();

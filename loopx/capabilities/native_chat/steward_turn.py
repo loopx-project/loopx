@@ -52,7 +52,6 @@ from .steward_turn_common import (
     as_mapping,
     as_optional_dict,
     as_optional_str,
-    iso_timestamp_seconds,
     is_zero_effect_replan_selection_deferral as _is_zero_effect_replan_selection_deferral,
     monitor_store_for,
     native_steward_client_id as native_steward_client_id,
@@ -89,7 +88,6 @@ from .steward_turn_recovery import (
     stopped_report_candidate_recovery,
 )
 
-_iso_timestamp_seconds = iso_timestamp_seconds
 _append_bounded_ellipsis = append_bounded_ellipsis
 _split_bounded_evidence_items = split_bounded_evidence_items
 _split_evidence_text_chunks = split_evidence_text_chunks
@@ -252,7 +250,7 @@ class StewardTurnHost:
         scope: dict[str, str] | None = None
         observed_scope_id: str | None = None
         if turn is not None:
-            from ...chat_manager_context import manager_authorization_scope_id_for_registry
+            from ...chat.manager_context import manager_authorization_scope_id_for_registry
 
             goal_ids = self.bindings.steward_scope(session)
             if goal_ids is None:
@@ -358,20 +356,30 @@ class StewardTurnHost:
         self, original: Mapping[str, object], window: dict[str, object], *, generation_locked: bool = False
     ) -> bool:
         """Query live provider history first; fall back to retained proof only if unavailable."""
+        from .steward_commands import native_goal_source
+
+        _, root = native_goal_source(self.controller, str(window["goal_id"]))
         return bool(
             verify_report_window_failure(
-                self.controller, self.store, original, window, generation_locked=generation_locked
+                self.controller, self.store, original, window,
+                generation_locked=generation_locked, runtime_root=root,
             )
         )
 
     def report_failure_contradicted(self, original: Mapping[str, object], window: dict[str, object]) -> bool:
         """Return True when a prior live observation contradicted this Turn's failure proof."""
-        return bool(is_report_failure_contradicted(self.controller.coordination_runtime_root, original, window))
+        from .steward_commands import native_goal_source
+
+        _, root = native_goal_source(self.controller, str(window["goal_id"]))
+        return bool(is_report_failure_contradicted(root, original, window))
 
     def report_quota_request(
         self, original: Mapping[str, object], *, report_window: dict[str, object] | None = None
     ) -> dict[str, object] | None:
         """Observe quota recovery, never resume or rewrite the failed native Turn."""
+        from .steward_commands import native_goal_source
+
+        root = native_goal_source(self.controller, str(report_window["goal_id"]))[1] if report_window is not None else None
         fallback = (
             None
             if getattr(self.report_failure_observation, "__func__", None) is _DEFAULT_REPORT_FAILURE_OBSERVATION
@@ -379,7 +387,8 @@ class StewardTurnHost:
         )
         return as_optional_dict(
             build_report_quota_request(
-                self.controller, self.store, original, report_window=report_window, fallback_observe_fn=fallback
+                self.controller, self.store, original, report_window=report_window,
+                fallback_observe_fn=fallback, runtime_root=root,
             )
         )
 
@@ -418,7 +427,7 @@ class StewardTurnHost:
                     or window["subscription_revision"] != request["report_subscription_revision"]
                 ):
                     raise ValueError("the original report window changed")
-                validate_private_generation(attempt_directory(reports.root, window))
+                validate_private_generation(attempt_directory(reports.goal_runtime_root(str(window["goal_id"])), window))
                 if not reports.delivery_current(owner_key, window):
                     raise ValueError("the original report authorization changed")
             except (OSError, ValueError, RuntimeError):

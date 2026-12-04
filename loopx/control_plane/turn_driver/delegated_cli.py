@@ -24,4 +24,4 @@ if __name__ == "__main__":
         os.environ[HOST_PROCESS_PARENT_ENV] = "leased"
         del sys.argv[1:3]
     signal.signal(signal.SIGTERM, _cancel)
-    runpy.run_module("loopx.cli", run_name="__main__")
+    runpy.run_module("loopx.entrypoint", run_name="__main__")

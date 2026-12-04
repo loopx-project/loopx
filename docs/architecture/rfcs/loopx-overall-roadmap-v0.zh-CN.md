@@ -142,6 +142,10 @@ LoopX 的权威与决策基座（`AuthorityStore`、`CAS`、`claim/lease`、`Tur
   `HostHarnessCapabilities` 契约声明事实能力（循环驱动归属、原生 goal/automation/cron/subagent-scope
   原语、支持 `EpochReset` 还是 `FoldAndPrefetch`、stdio/编码边界以及 stop/pause
   围栏保真度），绝不伪造宿主无法执行的自治承诺或预算强约束。
+  V1 独立声明本地指针读取、会话身份绑定、已捕获文件增量与生命周期 Hook 增量。
+  分支折叠、进程内区间折叠和轨迹大小观测须分别取得宿主证据。既有 v0 描述符仍可读取。
+  对已知的可见宿主，`loopx host-mode-plan --host-identity` 返回已登记的描述符和操作者
+  提供的就绪条件。
 - **把 `loopx/*_goal_mode/` 收敛至 `loopx/hosts/`：** 按
   [统一契约的退役门禁](controller-executor-unified-contract-v0.zh-CN.md#3-具名退役清单与棘轮规则)与
   [`top_level_module_budget.json`](../../../tests/architecture/top_level_module_budget.json)，将
@@ -527,7 +531,7 @@ Muse 设计页在浏览器超时，其文章通过网页检索读取。本次调
 | RFC | 工作流 | 当前边界 | 下一切片 / 验收要求 |
 | --- | --- | --- | --- |
 | [完整状态恢复与受控重新激活 v0](complete-state-recovery-v0.zh-CN.md) | S2/S10 | 已接受；备份创建、仅配置的隔离恢复，以及有界 M1 `backup-state verify` + 打包 Settings/Capability Center 只读 File/SQLite 审计（`execution_authority_granted=false`，v0 仍保持 hold）已存在；M2 捕获一致性与 M3 受控重新激活尚不存在 | M2：捕获一致性及字节流／静默 checkpoint 不变量；M3：恢复一个 packaged local 文件／SQLite Goal、继续未完成工作，并记录找回／丢失工作、人工成本、hold、owner 复用及零受保护重复 operation |
-| [可组合状态机与恢复验证 v0](composable-state-machines-recovery-verification-v0.zh-CN.md) | S2/S3/S10 | 仅设计；复用局部 conformance 证据 | P1：一条 typed 边界，再验 ownership/writeback/settlement 故障序列与有条件推进；真实入口及后端证据 |
+| [Verify Tree：面向语义状态机与系统演化的分层验证（v0）](verify-tree-v0.zh-CN.md) | S2/S3/S10 | 仅设计；复用局部 conformance 证据 | P1：一条 typed 边界，再验 ownership/writeback/settlement 故障序列与有条件推进；真实入口及后端证据 |
 | [Agent Loop Effect Interpreter](agent-loop-effect-interpreter-v0.zh-CN.md) | S2 | Accepted；核心已实现，继续采用 | P0：复用 effect/recovery，先补 R1 部分提交反例，保持 replan ACK domain-local |
 | [Controller / Executor 与统一工作契约](controller-executor-unified-contract-v0.zh-CN.md) | S2/S4/S6/S7/S11 | 仅设计；schema cutover 与双会话未实现 | P1：C1–C9 收敛统一契约、精确差分、角色绑定、共享生命周期与 benchmark/App 采用；独立成果和完整成本先于默认提升 |
 | [可回读历史工作集与上下文策略扩展 v0](history-working-set-context-policy-v0.zh-CN.md) | S2/S4/S6/S8/S11 | 仅提案；#8450 细化 T02，尚未交付历史策略或插件端口 | 与在审 C1 协调；先验证一个最终模型输入消费者与同 capture 恢复，再验证来源绑定的可选历史视图、扩展生命周期及含控制面税在内的可比成果/完整成本，之后才评审推广 |

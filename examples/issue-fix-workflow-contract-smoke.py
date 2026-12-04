@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import json
-import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from examples.fixture_support import assert_public_safe_payload  # noqa: E402
 from loopx.capabilities.issue_fix.acceptance_loop import (  # noqa: E402
     ISSUE_FIX_CALLER_REPO_BRANCH_PACKET_SCHEMA_VERSION,
     ISSUE_FIX_VALIDATED_FIX_ARTIFACT_SCHEMA_VERSION,
@@ -35,15 +34,6 @@ DOC = ROOT / "loopx/capabilities/issue_fix/docs/protocols/issue-fix-workflow-con
 README = ROOT / "loopx/capabilities/issue_fix/README.md"
 LOOPX_GOAL_COMMAND = ROOT / "docs" / "reference" / "protocols" / "loopx-goal-command-v0.md"
 
-PRIVATE_PATTERNS = [
-    re.compile(r"/Users/[A-Za-z0-9._-]+/"),
-    re.compile(r"/home/[A-Za-z0-9._-]+/"),
-    re.compile(r"/private/"),
-    re.compile(r"[A-Za-z]:\\\\Users\\\\"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._-]+"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-]
-
 FORBIDDEN_VALUES = [
     "raw issue body text that must stay gated",
     "full issue comment text that must stay gated",
@@ -55,16 +45,7 @@ FORBIDDEN_VALUES = [
 
 
 def assert_public_safe(payload: dict[str, Any] | str) -> None:
-    text = (
-        payload
-        if isinstance(payload, str)
-        else json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    )
-    for pattern in PRIVATE_PATTERNS:
-        if pattern.search(text):
-            raise AssertionError(f"payload matched private pattern {pattern.pattern!r}")
-    leaked = [value for value in FORBIDDEN_VALUES if value in text]
-    assert not leaked, leaked
+    assert_public_safe_payload(payload, FORBIDDEN_VALUES)
 
 
 def assert_ordered(text: str, markers: list[str]) -> None:

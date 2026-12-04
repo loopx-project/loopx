@@ -1,4 +1,5 @@
 """Status observes real native files/queue without creating model work."""
+from contextlib import closing
 import time
 
 import pytest
@@ -12,7 +13,7 @@ from loopx.chat_agent import CodexChatAgentError
 
 def test_help_and_empty_steward_status_do_not_open_sessions_or_borrow_scope(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         transport.admit("notes-app", provider.event("notes-app", "help", "/help"))
         assert transport.reconcile() == 1
         message = provider.writes[-1][1]
@@ -31,8 +32,6 @@ def test_help_and_empty_steward_status_do_not_open_sessions_or_borrow_scope(ordi
         assert "仍需验收" in provider.writes[-1][1]
         assert store.list_sessions() == []
         assert all(row["turn_id"] is None for row in transport.core.pending())
-    finally:
-        runtime.close()
 
 
 def test_unselected_project_status_does_not_read_or_expose_agent_cadence(  # noqa: F811
@@ -49,7 +48,7 @@ def test_unselected_project_status_does_not_read_or_expose_agent_cadence(  # noq
         return actual(method, params, **kwargs)
 
     monkeypatch.setattr(effect_runtime, "effect_runtime_result", observe)
-    try:
+    with closing(runtime):
         transport.admit(
             "notes-app", provider.event("notes-app", "project-status", "/status")
         )
@@ -60,13 +59,11 @@ def test_unselected_project_status_does_not_read_or_expose_agent_cadence(  # noq
         assert transport.reconcile() == 1
         assert "自动执行" not in provider.writes[-1][1]
         assert store.list_sessions() == []
-    finally:
-        runtime.close()
 
 
 def test_pending_status_readback_recovers_from_files_without_resending(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         provider.verify_replies = False
         transport.admit("notes-app", provider.event("notes-app", "status", "/status"))
         snapshot = transport.core.pending()[0]["status_snapshot"]
@@ -82,8 +79,6 @@ def test_pending_status_readback_recovers_from_files_without_resending(ordinary)
         assert len(provider.writes) == 1
         assert restarted.core.pending()[0]["status_snapshot"] == snapshot
         assert store.list_sessions() == []
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("resume_error", [False, True])
@@ -142,7 +137,7 @@ def test_status_and_help_observe_original_session_after_actual_upstream_resume(o
 
 def test_status_after_new_observes_closed_original_without_reopening_it(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         transport.admit("notes-app", provider.event("notes-app", "initial", "initial"))
         first = transport.core.pending()[0]
         runtime.wait_for_turn(session_id=first["session_id"], turn_id=first["turn_id"], timeout_sec=10)
@@ -157,13 +152,11 @@ def test_status_after_new_observes_closed_original_without_reopening_it(ordinary
         second = next(row for row in transport.core.pending() if row["message"] == "next")
         assert second["session_id"] != first["session_id"]
         runtime.wait_for_turn(session_id=second["session_id"], turn_id=second["turn_id"], timeout_sec=10)
-    finally:
-        runtime.close()
 
 
 def test_busy_status_reads_durable_queue_and_duplicate_retains_original_snapshot(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         transport.admit("notes-app", provider.event("notes-app", "slow", "wait for interrupt"))
         first = transport.core.pending()[0]
         sid = first["session_id"]
@@ -194,8 +187,6 @@ def test_busy_status_reads_durable_queue_and_duplicate_retains_original_snapshot
         assert len(store.list_sessions()) == 1
         assert store.load_session(sid)["goal_id"] is None
         assert not any("source_ref" in text or "operator_ref" in text for _, text in provider.writes)
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("unknown", ["session", "turn", "missing"])
@@ -211,7 +202,7 @@ def test_unavailable_execution_evidence_is_not_presented_as_ready(unknown):
 
 def test_explicit_write_status_matches_binding_without_opening_a_model_session(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         runtime.project_contexts.workspace_grant = "workspace_write"
         transport.bindings.configure(transport_ref="notes-app", project_ref=runtime.project_contexts.available()[0]["project_ref"],
             executor_endpoint_id="codex", project_grant="workspace_write")
@@ -221,5 +212,3 @@ def test_explicit_write_status_matches_binding_without_opening_a_model_session(o
         assert "只读授权" not in provider.writes[-1][1]
         assert "项目规则和 skills" in provider.writes[-1][1]
         assert store.list_sessions() == []
-    finally:
-        runtime.close()

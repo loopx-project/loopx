@@ -7,14 +7,33 @@ existing TS owner still owns episode eligibility, analysis identity and judgment
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import wraps
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+from typing import ParamSpec, TypeVar
 
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
-from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ...control_plane.effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ...file_lock import exclusive_file_lock
 from .trajectory_assessment import _digest, _write, execute, read_job, request_cancel
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _scoped_effect_runtime(func: Callable[_P, _R]) -> Callable[_P, _R]:
+    @wraps(func)
+    def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with effect_runtime_request_scope():
+            return func(*args, **kwargs)
+
+    return wrapped
 
 DEFAULT_CONFIG = {"model": "gpt-6.1-sol", "effort": "max", "service_tier": "fast", "output_schema_revision": 2, "research_synthesis": True,
                   "research_synthesis_revision": 2}
@@ -408,6 +427,7 @@ def _summary(record: dict, reason: str | None, prepared: dict | None = None) -> 
     }
 
 
+@_scoped_effect_runtime
 def register_pack(
     *,
     runtime_root: Path,
@@ -546,6 +566,7 @@ def register_pack(
     return {"ok": True, **_summary(record, None)}
 
 
+@_scoped_effect_runtime
 def discover(*, runtime_root: Path, owner_goal_id: str, output_language: str | None = None) -> dict:
     owner = _owner(runtime_root, owner_goal_id)
     index = _index(owner)
@@ -606,6 +627,7 @@ def _public_job(job: dict) -> dict:
     return result
 
 
+@_scoped_effect_runtime
 def inspect_pack(
     *, runtime_root: Path, owner_goal_id: str, pack_id: str | None = None,
     output_language: str | None = None,
@@ -753,6 +775,7 @@ def _continuation(runtime_root, owner_goal_id, record, prepared, result, languag
     }, prior if projection["can_reuse"] else None
 
 
+@_scoped_effect_runtime
 def execute_pack(
     *,
     runtime_root: Path,

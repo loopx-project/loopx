@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
@@ -152,11 +152,20 @@ export class PersonalService {
     if (!info?.available) throw new HttpError(409, 'agent is not available');
     if (thread && thread.agent !== agent) {
       if (busy()) throw new HttpError(409, 'the assistant is answering; switch after this turn');
-      const successor = await this.manager.takeOver(thread.id, agent, model, undefined);
-      this.router.adopt(successor.id);
+      const adapter = this.adapters.get(agent)!;
+      const hasTurns = this.store.listTurns(thread.id).length > 0;
+      const fresh = await this.manager.createThread({
+        agent,
+        cwd: thread.cwd,
+        title: '助手',
+        permissionMode: adapter.capabilities.defaultPermissionMode,
+        ...(model ? { model } : {}),
+        ...(hasTurns ? { forkedFrom: thread.id } : {}),
+      });
+      this.router.adopt(fresh.id);
       // The setting matches the thread exactly, or the Router would replace it on the next message.
-      this.putSettings({ agent, model: successor.model ?? null });
-      return { threadId: successor.id, settings: this.settings() };
+      this.putSettings({ agent, model: fresh.model ?? null });
+      return { threadId: fresh.id, settings: this.settings() };
     }
     this.putSettings({ agent, model: model ?? null });
     return { threadId: current, settings: this.settings() };
@@ -484,22 +493,45 @@ export class PersonalService {
       if (parent.parentId) throw new HttpError(400, 'only one level of sub-items is allowed');
       parentId = parent.id;
     }
+    const source = patch.source;
+    const routerKey = actor && !parentId && (patch.owner ?? 'me') === 'me' && source &&
+      (source.type === 'lark-message' || source.type === 'lark-flag') && this.router.status().threadId === actor
+      ? 'lark-message:' + source.ref : null;
+    let replay = false;
     const todo = this.store.transaction(() => {
+      const receipt = routerKey ? this.store.routerSignals.read(routerKey) : undefined;
+      const originalDelivery = receipt?.state === 'started' && receipt.threadId === actor &&
+        this.manager.activeTurnId(actor!) === receipt.turnId;
+      const intent = originalDelivery ? createHash('sha256').update(JSON.stringify([
+        text, patch.horizon, patch.lane, patch.importance, patch.dueAt, patch.urgentUntil,
+        patch.subscriptions?.map(s => [s.kind, s.ref]).sort(), [...links].sort(),
+      ])).digest('hex') : null;
+      if (originalDelivery && receipt.todoId) {
+        const existing = this.store.getTodo(receipt.todoId);
+        if (receipt.todoWithdrawn || receipt.todoIntent !== intent || !existing || existing.source?.ref !== source?.ref ||
+            !this.store.todoProposals(receipt.todoId).some(p => p.kind === 'add' && p.threadId === actor))
+          throw new HttpError(409, 'the original signal proposal was removed or changed; review its receipt');
+        replay = true;
+        return existing;
+      }
       // An agent's "me" item is a suggestion, unless it records existing threads or the person asked
       // for it through the plan page's summary: then it describes work that happened.
       // External provenance never inherits the summary/recorded-thread acceptance shortcuts.
       const recorded = !signal && (links.some(id => id !== actor) || Boolean(actor && this.store.summaryThreadIds().has(actor)));
       const proposed = Boolean(signal || (actor && (patch.owner ?? 'me') === 'me' && !recorded));
       const todo = this.store.createTodo(randomUUID(), text, parentId, { horizon: patch.horizon, owner: patch.owner, dueAt: patch.dueAt, lane: patch.lane, importance: patch.importance, urgentUntil: patch.urgentUntil, source: patch.source, subscriptions: patch.subscriptions, proposed });
+      if (intent && routerKey) this.store.routerSignals.saveProposal(routerKey, todo.id, intent);
       if (this.recordsSelf(actor, links)) this.store.linkTodoThread(todo.id, actor!);
       for (const id of links) this.store.linkTodoThread(todo.id, id);
       // Provenance lands in the archive's matter links; the source alone is not a delivery.
       if (signal) this.store.associateSignal(signal.key, todo.id);
+      else if (originalDelivery && routerKey) this.store.associateSignal(routerKey, todo.id);
       // Work the person already marked done in every one of its threads is recorded as done.
       if (recorded && links.length && links.every(id => this.store.getThread(id)?.doneAt)) return this.store.updateTodo(todo.id, { done: true });
       if (proposed) this.store.saveTodoProposal({ id: randomUUID(), todoId: todo.id, kind: 'add', evidence: '', threadId: actor!, createdAt: new Date().toISOString(), state: 'open' });
       return todo;
     });
+    if (replay) return todo;
     this.manager.broadcastTodo();
     if (todo.proposed) this.manager.notice(actor!, `待你确认：${todo.text}`, true);
     this.mirror(todo.id);

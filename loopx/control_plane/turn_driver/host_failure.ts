@@ -39,10 +39,12 @@ export function hostFailureRecordRequest(params: JsonObject): JsonObject {
  * never a Turn completion, scheduler ACK or settlement authorization.
  */
 export function hostFailureObservationRequest(params: JsonObject): JsonObject {
+  const attempt = params.expected_attempt_id;
+  const sameAttempt = typeof attempt === "string" && attempt.length > 0 && params.receipt_attempt_id === attempt;
   const session = typeof params.session_id === "string" ? params.session_id : null;
   const prior = typeof params.prior_session_id === "string" ? params.prior_session_id : null;
   const sameSession = prior === null || prior === session;
-  const transported = params.transport_ok === true && params.timed_out === false && params.error_kind === false;
+  const transported = sameAttempt && params.transport_ok === true && params.timed_out === false && params.error_kind === false;
   if (transported && params.exit_zero === true && params.ok === true &&
       params.has_host_failure === false && session && sameSession) {
     return {failure: null, session_id: session};
@@ -58,7 +60,7 @@ export function hostFailureObservationRequest(params: JsonObject): JsonObject {
     }
   }
   return {failure: hostFailureRecordRequest({kind, attempt_text: params.attempt_text}),
-    session_id: prior ?? session};
+    session_id: prior ?? (sameAttempt ? session : null)};
 }
 
 export function normalizeHostFailure(value: unknown, integerAttempt?: string | null): JsonObject {

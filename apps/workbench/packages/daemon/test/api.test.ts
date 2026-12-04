@@ -153,18 +153,19 @@ test('general settings default to a new thread and persist across clients and st
   const path = '/api/general-settings';
   assert.equal((await api(path, {}, false)).status, 401);
   assert.equal((await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'recent-thread' }) }, false)).status, 401);
-  assert.deepEqual(await (await api(path)).json(), { startupPage: 'new-thread', autoArchiveDays: null, autoImportLocal: true });
+  assert.deepEqual(await (await api(path)).json(), { startupPage: 'new-thread', autoArchiveDays: null, autoImportLocal: true, ledgerCapture: true, supervisionEnabled: false });
   for (const value of [null, {}, { startupPage: 'unknown', autoArchiveDays: null }, { startupPage: true, autoArchiveDays: null }, { startupPage: 'new-thread', autoArchiveDays: 2 }, { startupPage: 'new-thread', autoArchiveDays: '7' }]) {
     assert.equal((await api(path, { method: 'PUT', body: JSON.stringify(value) })).status, 400);
   }
-  const saved = await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'recent-thread', autoArchiveDays: 7 }) });
+  const savedSettings = { startupPage: 'recent-thread', autoArchiveDays: 7, autoImportLocal: true, ledgerCapture: false, supervisionEnabled: true };
+  const saved = await api(path, { method: 'PUT', body: JSON.stringify(savedSettings) });
   assert.equal(saved.status, 200);
-  assert.deepEqual(await saved.json(), { startupPage: 'recent-thread', autoArchiveDays: 7, autoImportLocal: true });
-  assert.deepEqual(await (await api(path)).json(), { startupPage: 'recent-thread', autoArchiveDays: 7, autoImportLocal: true });
+  assert.deepEqual(await saved.json(), savedSettings);
+  assert.deepEqual(await (await api(path)).json(), savedSettings);
   const reopened = new Store(dataDir);
-  try { assert.deepEqual(reopened.hubSetting('general.settings', null), { startupPage: 'recent-thread', autoArchiveDays: 7, autoImportLocal: true }); }
+  try { assert.deepEqual(reopened.hubSetting('general.settings', null), savedSettings); }
   finally { reopened.close(); }
-  assert.deepEqual(await (await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'new-thread', autoArchiveDays: null }) })).json(), { startupPage: 'new-thread', autoArchiveDays: null, autoImportLocal: true });
+  assert.deepEqual(await (await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'new-thread', autoArchiveDays: null }) })).json(), { ...savedSettings, startupPage: 'new-thread', autoArchiveDays: null });
   // The local-session switch is its own field: a save that leaves it out keeps it, a non-boolean is refused.
   const off = await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'new-thread', autoImportLocal: false }) });
   assert.equal((await off.json()).autoImportLocal, false);
@@ -3181,49 +3182,28 @@ test('a page of history collapses a tool call\'s update burst, and the payload t
   assert.equal(unzipped.filter((e) => e.type === 'tool.update').length, 0);
 });
 
-test('handover: the agent writes the summary; the log stands in when it cannot', async () => {
+test('handover GET builds a 0-token brief from the log without running an agent turn', async () => {
   const thread = (await (await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: workdir }) })).json()) as { id: string };
   await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'hello' }) });
   await untilIdle(thread.id);
 
-  // A successor must exist and cannot be the thread's own agent.
-  assert.equal((await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'pi' }) })).status, 400);
-  assert.equal((await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'nobody' }) })).status, 404);
+  // Legacy POST /handover summary turn endpoint is removed.
+  assert.equal((await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'agy' }) })).status, 404);
 
-  // The handover turn runs like any other; the fake pi echoes the prompt back.
-  const started = (await (await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'agy' }) })).json()) as { turnId: string };
-  const written = await waitFor(async () => {
-    const r = (await (await api(`/api/threads/${thread.id}/handover?turn=${started.turnId}&target=agy`)).json()) as
-      | { pending: true }
-      | { summary: string; source: string };
-    return 'summary' in r ? r : null;
-  }, 15_000);
-  assert.equal(written.source, 'agent');
-  assert.match(written.summary, /hi there/);
-  assert.match(written.summary, /Antigravity/, 'the prompt names the successor by its label');
-
-  // Without the turn: the hub synthesizes from the log, the brief carrying the last real ask.
-  const synthesized = (await (await api(`/api/threads/${thread.id}/handover?turn=&target=agy`)).json()) as { summary: string; source: string };
+  const synthesized = (await (await api(`/api/threads/${thread.id}/handover`)).json()) as { summary: string; source: string };
   assert.equal(synthesized.source, 'log');
   assert.match(synthesized.summary, /最近的要求：hello/);
-  // The hub-injected handover turn is not one of the asks.
-  assert.doesNotMatch(synthesized.summary, /请写一份交接摘要/);
+  assert.ok(synthesized.summary.includes(`loochat history ${thread.id}`));
 });
 
-test('the sidebar preview line: the newest ask, not a hub-injected handover turn', async () => {
+test('the sidebar preview line shows the newest user ask', async () => {
   const thread = (await (await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: workdir }) })).json()) as { id: string; preview: string | null };
   assert.equal(thread.preview, null);
   await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: '第一个问题' }) });
   await untilIdle(thread.id);
   await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: '第二个问题' }) });
   await untilIdle(thread.id);
-  let listed = (await (await api('/api/threads')).json()) as Array<{ id: string; preview: string | null }>;
-  assert.equal(listed.find((t) => t.id === thread.id)?.preview, '第二个问题');
-
-  // The handover prompt is the hub asking, not the user: the preview stays on the last real ask.
-  await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'agy' }) });
-  await untilIdle(thread.id);
-  listed = (await (await api('/api/threads')).json()) as Array<{ id: string; preview: string | null }>;
+  const listed = (await (await api('/api/threads')).json()) as Array<{ id: string; preview: string | null }>;
   assert.equal(listed.find((t) => t.id === thread.id)?.preview, '第二个问题');
 });
 

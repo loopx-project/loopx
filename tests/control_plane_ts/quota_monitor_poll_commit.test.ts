@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { linkSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -15,6 +16,7 @@ import {
 import { EffectRuntimeRequestError } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import { resolveTestPython } from "../../scripts/test-python.mjs";
 import { monitorPollRequestHash } from "../../loopx/control_plane/coordination/todo_monitor_poll.ts";
+import { sha256 } from "../../loopx/control_plane/quota/monitor_poll_codec.ts";
 import { settlementIdentity } from "../../loopx/control_plane/effect_program.ts";
 import type { QuotaAccountingOwner } from "../../loopx/control_plane/quota/source_admission.ts";
 import { parseExactGoalRef } from "../../loopx/control_plane/goals/goal_instance_identity.ts";
@@ -948,6 +950,35 @@ test("Todo commit rejects injected defaults in the material successor route", as
   }
 });
 
+test("scoped successor settlement only accepts the historical default on provider replay", async (t) => {
+  const runtimeRoot = await tempRuntime(t);
+  const todoId = "todo_public_monitor";
+  const effectId = "quota-monitor-poll:scoped-successor-binding";
+  const resultHash = "approved-default";
+  const scope = "case-a/run-1";
+  const todoText = "[P1] Advance the approved release.";
+  const params = request({phase: "preflight", runtime_root: runtimeRoot, execute: true, effect_id: effectId,
+    observation: observation({todo_id: todoId, result_hash: resultHash, material_change: true,
+      material_change_scope: scope, next_agent_todo: todoText, next_action_kind: "advance_release"})});
+  assert.equal((await evaluateQuotaMonitorPollCommit(params)).status, "provider_required");
+  const historicalTarget = `monitor-successor:${todoId}:${createHash("sha256").update(resultHash).digest("hex").slice(0, 16)}`;
+  const settle = (target_key: string, provider_replayed: boolean) => {
+    const successor = {todo_id: "todo_successor002", priority: "P1", role: "agent", task_class: "advancement_task",
+      action_kind: "advance_release", continuation_policy: "independent_handoff", unblocks_todo_id: todoId, target_key};
+    return evaluateQuotaMonitorPollCommit({...params, phase: "commit", provider_receipt: {
+      schema_version: "monitor_poll_todo_writeback_v0", monitor_effect_id: effectId, dry_run: false,
+      goal_id: goalId, todo_id: todoId, target_key: null, result_hash: resultHash, material_change: true,
+      material_change_scope: scope, material_change_generation: 1, consecutive_no_change: 0,
+      last_checked_at: "2026-08-27T12:00:00+08:00", next_due_at: null, cadence: null, todo_update: {},
+      next_todos: [{...successor, todo: todoText}], successor_receipts: [successor], provider_replayed,
+    }});
+  };
+  await assert.rejects(() => settle(historicalTarget, false), /agent successor target_key must match provider plan/);
+  await assert.rejects(() => settle("unrelated-target", true), /agent successor target_key must match provider plan/);
+  const written = await settle(historicalTarget, true);
+  assert.equal(written.status, "written");
+});
+
 test("native commit serializes same-effect replay and distinct-effect CAS", async (t) => {
   const runtimeRoot = await tempRuntime(t);
   const same = request({
@@ -1457,4 +1488,42 @@ test("monitor-poll receipt replay follows a copied runtime and rejects unsafe pa
   );
   assert.deepEqual(await readFile(originalJson), originalBytes);
   await assert.rejects(() => readFile(join(copiedRoot, "outside-monitor.json")), { code: "ENOENT" });
+});
+
+test("monitor-poll commit does not append through a hard-linked run index", async (t) => {
+  const runtimeRoot = await tempRuntime(t);
+  const runs = join(runtimeRoot, "goals", goalId, "runs");
+  await mkdir(runs, { recursive: true });
+  const outside = join(runtimeRoot, "outside-index.jsonl");
+  const sentinel = '{"sentinel":"outside-history"}\n';
+  await writeFile(outside, sentinel, "utf8");
+  const indexPath = join(runs, "index.jsonl");
+  try {
+    linkSync(outside, indexPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "EXDEV" || code === "ENOSYS") {
+      t.skip(`hard links are unavailable on this platform (${code})`);
+    }
+    throw error;
+  }
+  const digest = sha256(await readFile(outside));
+  await assert.rejects(
+    () => evaluateQuotaMonitorPollCommit(request({
+      phase: "commit",
+      runtime_root: runtimeRoot,
+      execute: true,
+      effect_id: "quota-monitor-poll:hardlink-index",
+      turn_instance_id: "hardlink-turn",
+      expected_index_digest: digest,
+    })),
+    (error: unknown) => {
+      assert.ok(error instanceof EffectRuntimeRequestError);
+      assert.equal(error.code, "jsonl_append_not_exclusive");
+      assert.match(error.message, /hard link/);
+      return true;
+    },
+  );
+  assert.equal(await readFile(outside, "utf8"), sentinel);
+  assert.equal(await readFile(indexPath, "utf8"), sentinel);
 });

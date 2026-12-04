@@ -14,6 +14,7 @@ from typing import Any
 from ...control_plane.todos.list_readback import list_goal_todos
 from ...control_plane.todos.mutation_api import add_goal_todo, complete_goal_todo, update_goal_todo
 from ..coordination.coordination_state_contract_generated import COORDINATION_STATE_CONTRACT
+from ..effect_runtime import effect_runtime_request_scope
 from ..runtime.public_safety import validate_public_safe_value
 from ..content_digest import ENVELOPED_SHA256_PATTERN
 from ..todos.contract import (
@@ -560,6 +561,7 @@ def _complete_monitor(
     }
 
 
+@effect_runtime_request_scope()
 def settle_governed_transition_proposals(
     *,
     registry_path: str | Path,

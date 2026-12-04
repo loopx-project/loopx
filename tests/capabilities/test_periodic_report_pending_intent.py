@@ -811,6 +811,16 @@ def test_pending_intent_projects_a_ts_validated_governed_action(tmp_path: Path) 
     assert gated["interaction_contract"]["agent_channel"]["must_attempt"] is True
 
 
+def _consume_pending_intent(registry, runtime):
+    return consume_pending_periodic_report_intent(
+        registry_path=registry,
+        runtime_root=runtime,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        execute=True,
+    )
+
+
 def test_disabling_subscription_revokes_pending_automatic_delivery(
     tmp_path: Path,
 ) -> None:
@@ -832,13 +842,7 @@ def test_disabling_subscription_revokes_pending_automatic_delivery(
             )
         ]
     )
-    consumed = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    consumed = _consume_pending_intent(registry, runtime)
 
     assert "pending_capability_intent" not in dispatch["projections"]
     assert consumed["status"] == "subscription_disabled"
@@ -852,13 +856,7 @@ def test_consumption_queues_authorized_delivery_and_exact_replay_does_not_duplic
 ) -> None:
     registry, runtime = _fixture(tmp_path)
 
-    required = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    required = _consume_pending_intent(registry, runtime)
     assert required["status"] == "editorial_required"
     assert Path(required["editorial_request_path"]).is_file()
     assert not Path(required["editorial_response_path"]).exists()
@@ -867,20 +865,8 @@ def test_consumption_queues_authorized_delivery_and_exact_replay_does_not_duplic
     )
     assert "approve_periodic_report_payload" not in state_before
     _write_editorial_response(required)
-    first = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
-    replay = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    first = _consume_pending_intent(registry, runtime)
+    replay = _consume_pending_intent(registry, runtime)
 
     assert first["status"] == "delivery_ready"
     assert first["external_delivery_authorized"] is True
@@ -976,6 +962,27 @@ def test_consumption_queues_authorized_delivery_and_exact_replay_does_not_duplic
     assert quota["user_todo_summary"]["open_count"] == 0
 
 
+def _record_forwarded_request(registry, runtime, source_ref, *, request_ports, source_adapter_id):
+    return record_periodic_report_request(
+        registry_path=registry,
+        runtime_root=runtime,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        source_ref=source_ref,
+        request_ports=request_ports,
+        source_adapter_id=source_adapter_id,
+        execute=True,
+    )
+
+
+def _goal_report_intents(runtime):
+    return periodic_report_request_intents(
+        runtime_root=runtime,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+    )
+
+
 def test_agent_typed_request_is_replay_safe_and_settlement_only_retry_deduplicates(
     tmp_path: Path,
 ) -> None:
@@ -1067,35 +1074,19 @@ def test_agent_typed_request_is_replay_safe_and_settlement_only_retry_deduplicat
         }
     )
 
-    accepted = record_periodic_report_request(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        source_ref=source_ref,
+    accepted = _record_forwarded_request(
+        registry,
+        runtime,
+        source_ref,
         request_ports=ports_forward,
         source_adapter_id=owner_adapter.adapter_id,
-        execute=True,
     )
-    replay = record_periodic_report_request(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        source_ref=source_ref,
-        request_ports=ports_reverse,
-        source_adapter_id=None,
-        execute=True,
-    )
+    replay = _record_forwarded_request(registry, runtime, source_ref, request_ports=ports_reverse, source_adapter_id=None)
 
     assert accepted["status"] == "accepted"
     assert replay["status"] == "already_requested"
     assert bind_calls == [source_ref]
-    intents = periodic_report_request_intents(
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    intents = _goal_report_intents(runtime)
     assert len(intents) == 1
     assert source_ref not in json.dumps(intents[0], ensure_ascii=False)
     mismatch = settle_periodic_report_request(
@@ -1113,22 +1104,12 @@ def test_agent_typed_request_is_replay_safe_and_settlement_only_retry_deduplicat
     assert other_settlement_calls == []
     assert (
         len(
-            periodic_report_request_intents(
-                runtime_root=runtime,
-                goal_id=GOAL_ID,
-                agent_id=AGENT_ID,
-            )
+            _goal_report_intents(runtime)
         )
         == 1
     )
 
-    editorial_required = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    editorial_required = _consume_pending_intent(registry, runtime)
     assert editorial_required["status"] == "editorial_required"
     _write_editorial_response(editorial_required)
 
@@ -1164,11 +1145,7 @@ def test_agent_typed_request_is_replay_safe_and_settlement_only_retry_deduplicat
     state = (registry.parent / "ACTIVE_GOAL_STATE.md").read_text(encoding="utf-8")
     assert state.count("action_kind=deliver_periodic_report_goal_channel") == 1
     assert (
-        periodic_report_request_intents(
-            runtime_root=runtime,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-        )
+        _goal_report_intents(runtime)
         == []
     )
 
@@ -1244,15 +1221,12 @@ def test_typed_request_namespaces_equal_source_refs_by_adapter_under_concurrency
         adapter: PeriodicReportRequestAdapter,
         ports: PeriodicReportRequestPorts,
     ) -> dict[str, object]:
-        return record_periodic_report_request(
-            registry_path=registry,
-            runtime_root=runtime,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-            source_ref=source_ref,
+        return _record_forwarded_request(
+            registry,
+            runtime,
+            source_ref,
             request_ports=ports,
             source_adapter_id=adapter.adapter_id,
-            execute=True,
         )
 
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -1266,35 +1240,19 @@ def test_typed_request_namespaces_equal_source_refs_by_adapter_under_concurrency
     assert sorted(bind_calls) == [adapter_a.adapter_id, adapter_b.adapter_id]
     assert record(adapter_a, ports_reverse)["status"] == "already_requested"
     assert (
-        record_periodic_report_request(
-            registry_path=registry,
-            runtime_root=runtime,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-            source_ref=source_ref,
+        _record_forwarded_request(
+            registry,
+            runtime,
+            source_ref,
             request_ports=None,
             source_adapter_id=adapter_b.adapter_id,
-            execute=True,
         )["status"]
         == "already_requested"
     )
     with pytest.raises(ValueError, match="source adapter is ambiguous"):
-        record_periodic_report_request(
-            registry_path=registry,
-            runtime_root=runtime,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-            source_ref=source_ref,
-            request_ports=ports_forward,
-            source_adapter_id=None,
-            execute=True,
-        )
+        _record_forwarded_request(registry, runtime, source_ref, request_ports=ports_forward, source_adapter_id=None)
 
-    intents = periodic_report_request_intents(
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    intents = _goal_report_intents(runtime)
     assert {intent["source_receipt_id"] for intent in intents} == {
         accepted_a["request_id"],
         accepted_b["request_id"],
@@ -1383,21 +1341,8 @@ def test_terminal_source_settlement_is_durable_and_not_retried(
         settle_source=settle_source,
     )
     ports = PeriodicReportRequestPorts(adapters={adapter.adapter_id: adapter})
-    accepted = record_periodic_report_request(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        source_ref=source_ref,
-        request_ports=ports,
-        source_adapter_id=None,
-        execute=True,
-    )
-    intents = periodic_report_request_intents(
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    accepted = _record_forwarded_request(registry, runtime, source_ref, request_ports=ports, source_adapter_id=None)
+    intents = _goal_report_intents(runtime)
 
     settlement = settle_periodic_report_request(
         registry_path=registry,
@@ -1422,32 +1367,16 @@ def test_terminal_source_settlement_is_durable_and_not_retried(
     journal = json.loads(request_path.read_text(encoding="utf-8"))
     assert journal["status"] == "settlement_failed"
     assert journal["settlement"]["failure_code"] == "source_receipt_drift"
-    assert periodic_report_request_intents(
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    ) == []
+    assert _goal_report_intents(runtime) == []
     assert settlement_calls == [True]
 
 
 def test_report_artifacts_leave_no_temp_residue(tmp_path: Path) -> None:
     registry, runtime = _fixture(tmp_path)
 
-    required = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    required = _consume_pending_intent(registry, runtime)
     _write_editorial_response(required)
-    first = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    first = _consume_pending_intent(registry, runtime)
 
     assert first["status"] == "delivery_ready"
     artifact_dir = Path(first["artifacts"]["markdown_path"]).parent
@@ -1489,13 +1418,7 @@ def test_report_markdown_not_left_behind_when_rename_is_interrupted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     registry, runtime = _fixture(tmp_path)
-    required = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    required = _consume_pending_intent(registry, runtime)
     _write_editorial_response(required)
 
     real_replace = os.replace
@@ -1510,13 +1433,7 @@ def test_report_markdown_not_left_behind_when_rename_is_interrupted(
         _interrupt_at_report_md,
     )
     with pytest.raises(OSError, match="before report.md rename"):
-        consume_pending_periodic_report_intent(
-            registry_path=registry,
-            runtime_root=runtime,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-            execute=True,
-        )
+        _consume_pending_intent(registry, runtime)
 
     assert list(runtime.rglob("report.md")) == []
 
@@ -1525,13 +1442,7 @@ def test_report_html_not_left_behind_when_rename_is_interrupted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     registry, runtime = _fixture(tmp_path)
-    required = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    required = _consume_pending_intent(registry, runtime)
     _write_editorial_response(required)
 
     real_replace = os.replace
@@ -1546,13 +1457,7 @@ def test_report_html_not_left_behind_when_rename_is_interrupted(
         _interrupt_at_report_html,
     )
     with pytest.raises(OSError, match="before report.html rename"):
-        consume_pending_periodic_report_intent(
-            registry_path=registry,
-            runtime_root=runtime,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-            execute=True,
-        )
+        _consume_pending_intent(registry, runtime)
 
     assert list(runtime.rglob("report.html")) == []
     assert not [item for item in runtime.rglob("*") if item.name.endswith(".tmp")]
@@ -1660,13 +1565,7 @@ def test_consumption_uses_the_stage_progress_snapshot(tmp_path: Path) -> None:
         agent_id=AGENT_ID,
     )
 
-    result = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    result = _consume_pending_intent(registry, runtime)
     assert result["status"] == "editorial_required"
     request = json.loads(
         Path(result["editorial_request_path"]).read_text(encoding="utf-8")
@@ -1699,13 +1598,7 @@ def test_consumption_skips_done_todos_without_valid_completion_timestamps(
         encoding="utf-8",
     )
 
-    result = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    result = _consume_pending_intent(registry, runtime)
     assert result["status"] == "editorial_required"
     request = json.loads(
         Path(result["editorial_request_path"]).read_text(encoding="utf-8")
@@ -1770,13 +1663,7 @@ def test_publication_candidate_keeps_the_trigger_snapshot_baseline(
     }
     sidecar.write_text(json.dumps(payload), encoding="utf-8")
 
-    required = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    required = _consume_pending_intent(registry, runtime)
     competing_candidate = build_periodic_report_publication_candidate(
         goal_id=GOAL_ID,
         agent_id=AGENT_ID,
@@ -1802,13 +1689,7 @@ def test_publication_candidate_keeps_the_trigger_snapshot_baseline(
     )
     _write_editorial_response(required)
 
-    result = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    result = _consume_pending_intent(registry, runtime)
     frozen_candidate = json.loads(
         Path(result["artifacts"]["publication_candidate_path"]).read_text(
             encoding="utf-8"
@@ -1857,13 +1738,7 @@ def test_consumption_rejects_snapshot_outcome_after_stage_completion(
     sidecar.write_text(json.dumps(payload), encoding="utf-8")
 
     with pytest.raises(ValueError, match="snapshot timestamp is invalid"):
-        consume_pending_periodic_report_intent(
-            registry_path=registry,
-            runtime_root=runtime,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-            execute=True,
-        )
+        _consume_pending_intent(registry, runtime)
 
 
 def test_consumption_recovers_when_delivery_todo_precedes_receipt_write(
@@ -1871,31 +1746,13 @@ def test_consumption_recovers_when_delivery_todo_precedes_receipt_write(
 ) -> None:
     registry, runtime = _fixture(tmp_path)
 
-    required = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    required = _consume_pending_intent(registry, runtime)
     _write_editorial_response(required)
-    first = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    first = _consume_pending_intent(registry, runtime)
     receipt_path = Path(first["artifacts"]["html_path"]).parent / "receipt.json"
     receipt_path.unlink()
 
-    recovered = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    recovered = _consume_pending_intent(registry, runtime)
 
     assert recovered["status"] == "delivery_ready"
     assert recovered["generation_receipt"] == first["generation_receipt"]
@@ -1908,13 +1765,7 @@ def test_consumption_rejects_english_or_flat_editorial_response(
     tmp_path: Path,
 ) -> None:
     registry, runtime = _fixture(tmp_path)
-    required = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    required = _consume_pending_intent(registry, runtime)
     _write_editorial_response(required)
     response_path = Path(required["editorial_response_path"])
     response = json.loads(response_path.read_text(encoding="utf-8"))
@@ -1922,26 +1773,14 @@ def test_consumption_rejects_english_or_flat_editorial_response(
     response_path.write_text(json.dumps(response), encoding="utf-8")
 
     with pytest.raises(ValueError, match="title must be Chinese-first"):
-        consume_pending_periodic_report_intent(
-            registry_path=registry,
-            runtime_root=runtime,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-            execute=True,
-        )
+        _consume_pending_intent(registry, runtime)
 
     _write_editorial_response(required)
     response = json.loads(response_path.read_text(encoding="utf-8"))
     response["period_label"] = "2026-08-23 — 2026-08-30"
     response_path.write_text(json.dumps(response, ensure_ascii=False), encoding="utf-8")
     with pytest.raises(ValueError, match="must match the actual work window"):
-        consume_pending_periodic_report_intent(
-            registry_path=registry,
-            runtime_root=runtime,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-            execute=True,
-        )
+        _consume_pending_intent(registry, runtime)
 
     _write_editorial_response(required)
     response = json.loads(response_path.read_text(encoding="utf-8"))
@@ -1949,50 +1788,26 @@ def test_consumption_rejects_english_or_flat_editorial_response(
     response["sections"] = response["sections"][::-1]
     response_path.write_text(json.dumps(response, ensure_ascii=False), encoding="utf-8")
     with pytest.raises(ValueError, match="overview-to-depth contract"):
-        consume_pending_periodic_report_intent(
-            registry_path=registry,
-            runtime_root=runtime,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-            execute=True,
-        )
+        _consume_pending_intent(registry, runtime)
 
     _write_editorial_response(required)
     response = json.loads(response_path.read_text(encoding="utf-8"))
     response["sections"][0]["items"][0]["item_id"] = "authored_id"
     response_path.write_text(json.dumps(response, ensure_ascii=False), encoding="utf-8")
     with pytest.raises(ValueError, match="item_id is assigned by the consumer"):
-        consume_pending_periodic_report_intent(
-            registry_path=registry,
-            runtime_root=runtime,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-            execute=True,
-        )
+        _consume_pending_intent(registry, runtime)
 
     _write_editorial_response(required)
     response = json.loads(response_path.read_text(encoding="utf-8"))
     response["raw_content"] = "must not enter a frozen report"
     response_path.write_text(json.dumps(response, ensure_ascii=False), encoding="utf-8")
     with pytest.raises(ValueError, match="forbidden raw/private field"):
-        consume_pending_periodic_report_intent(
-            registry_path=registry,
-            runtime_root=runtime,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-            execute=True,
-        )
+        _consume_pending_intent(registry, runtime)
 
 
 def test_consumption_reuses_the_exact_frozen_fact_request(tmp_path: Path) -> None:
     registry, runtime = _fixture(tmp_path)
-    required = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    required = _consume_pending_intent(registry, runtime)
     request_path = Path(required["editorial_request_path"])
     original = request_path.read_text(encoding="utf-8")
     state_path = registry.parent / "ACTIVE_GOAL_STATE.md"
@@ -2003,13 +1818,7 @@ def test_consumption_reuses_the_exact_frozen_fact_request(tmp_path: Path) -> Non
         encoding="utf-8",
     )
 
-    replay = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    replay = _consume_pending_intent(registry, runtime)
 
     assert replay["status"] == "editorial_required"
     assert request_path.read_text(encoding="utf-8") == original
@@ -2022,13 +1831,7 @@ def test_consumption_derives_the_period_from_actual_report_facts(
         tmp_path, finished_updated_at="2026-08-29T22:42:26+08:00"
     )
 
-    required = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    required = _consume_pending_intent(registry, runtime)
     request = json.loads(
         Path(required["editorial_request_path"]).read_text(encoding="utf-8")
     )
@@ -2151,13 +1954,7 @@ def test_consumption_prefers_real_agent_run_start_over_completion_timestamps(
         encoding="utf-8",
     )
 
-    required = consume_pending_periodic_report_intent(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        execute=True,
-    )
+    required = _consume_pending_intent(registry, runtime)
     request = json.loads(
         Path(required["editorial_request_path"]).read_text(encoding="utf-8")
     )

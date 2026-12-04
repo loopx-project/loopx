@@ -24,6 +24,11 @@ from loopx.control_plane.coordination.canonical_snapshot import read_canonical_s
 
 def canonical_context(env: dict[str, str], *, deadline: float) -> dict:
     """Retain the complete revision-bound read, without the execution leases."""
+    with effect_runtime_request_scope():
+        return _canonical_context_scoped(env, deadline=deadline)
+
+
+def _canonical_context_scoped(env: dict[str, str], *, deadline: float) -> dict:
     def rpc(method, payload, **kwargs):
         remaining = deadline - time.time()
         if remaining <= 0:
@@ -239,6 +244,7 @@ def adopt_todo_context(env: dict[str, str], unit: Path, digest: str, *, source_t
 def _adopt_todo_context_scoped(env: dict[str, str], unit: Path, digest: str, *, source_todo_id: str,
                                todo_id: str, operation_id: str, expected_revision: str,
                                lease_key: str, lease_version: int, deadline: float | None = None) -> dict:
+    """Execute retained-context adoption inside the active request scope."""
     from loopx.control_plane.turn_driver.codex_sessions import select_codex_cli_session
     from loopx.control_plane.todos.provider_projection import (
         settle_canonical_todo_projection, projection_delivery_requires_ack,
@@ -578,6 +584,18 @@ def capture_research_checkpoint(env: dict[str, str], request: dict, *,
     immutable byte witnesses are reread; this is not disaster reactivation.
     Domain providers add their own participants through the same artifact owner.
     """
+    with effect_runtime_request_scope():
+        return _capture_research_checkpoint_scoped(
+            env,
+            request,
+            turn_instance_id=turn_instance_id,
+            timeout=timeout,
+        )
+
+
+def _capture_research_checkpoint_scoped(env: dict[str, str], request: dict, *,
+                                        turn_instance_id: str, timeout: float = 30) -> dict:
+    """Capture a quiescent Goal boundary inside the active request scope."""
     import math
     import tempfile
     from loopx.control_plane.quota.settlement import read_heartbeat_settlement

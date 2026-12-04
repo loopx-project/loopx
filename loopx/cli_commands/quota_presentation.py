@@ -39,15 +39,17 @@ def compose_quota_work_contract(payload: dict[str, object], args: argparse.Names
 
     cli_registry = _anchor_existing_path(payload.get("registry"))
     cli_runtime_root = _anchor_existing_path(payload.get("runtime_root"))
+    explicit_vision_detail = "vision" in detail_sections
     try:
         return compose_turn_decision(
             payload,
             scheduler_execution_context=scheduler_context,
             composed_settlement=True,
             include_vision_detail=(
-                "vision" in detail_sections
+                explicit_vision_detail
                 or getattr(args, "context_delivery", None) == "off"
             ),
+            explicit_vision_detail=explicit_vision_detail,
             include_goal_acceptance_detail=(
                 "goal_acceptance" in detail_sections
                 or getattr(args, "context_delivery", None) == "off"

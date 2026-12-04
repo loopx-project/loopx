@@ -44,7 +44,8 @@ export function rehypeArticleMarks(): (tree: HastNode) => void {
 }
 
 function walk(node: HastNode): void {
-  if (!node.children || node.tagName === 'pre' || node.tagName === 'code') return;
+  if (!node.children || node.tagName === 'pre' || node.tagName === 'code' || node.tagName === 'math') return;
+  if (Array.isArray(node.properties?.className) && node.properties.className.includes('katex')) return;
   const out: HastNode[] = [];
   for (const child of node.children) {
     if (child.type === 'text' && child.value?.includes('【')) out.push(...splitTodo(child.value));

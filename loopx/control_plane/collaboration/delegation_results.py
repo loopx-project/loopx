@@ -14,9 +14,13 @@ import stat
 import time
 from collections import deque
 
-from .inbox import _entry, _read, _write
-from .peers import input_readiness, require_operation_id
-from ..effect_runtime import effect_runtime_result, EffectRuntimeRemoteError
+from .inbox import _entry, _read, _root, _write
+from .peers import input_readiness, require_operation_id, return_result
+from ..effect_runtime import (
+    EffectRuntimeRemoteError,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ...file_lock import exclusive_file_lock
 
 
@@ -45,16 +49,32 @@ def _artifacts(binding):
 
 
 def accepted_result(service, binding):
-    before = _artifacts(binding)
-    validation = service._validate(binding)  # Executes the current canonical rules.
-    after = _artifacts(binding)
-    observation = effect_runtime_result("collaboration.delegation.checked_artifacts", {
-        "binding": binding, "plan": validation["plan"],
-        "before": [{"ref": row["ref"], "sha256": row["sha256"]} for row in before],
-        "after": [{"ref": row["ref"], "sha256": row["sha256"]} for row in after],
-        "checked_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-    })
-    return {"artifacts": after, "validation": observation}
+    with effect_runtime_request_scope():
+        before = _artifacts(binding)
+        validation = service._validate(binding)  # Executes the current canonical rules.
+        after = _artifacts(binding)
+        observation = effect_runtime_result("collaboration.delegation.checked_artifacts", {
+            "binding": binding, "plan": validation["plan"],
+            "before": [{"ref": row["ref"], "sha256": row["sha256"]} for row in before],
+            "after": [{"ref": row["ref"], "sha256": row["sha256"]} for row in after],
+            "checked_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        })
+        return {"artifacts": after, "validation": observation}
+
+
+def publish_accepted_conclusion(service, binding, request_id, artifacts):
+    conclusion = _root(service.root) / "replies" / request_id / "conclusion.json"
+    try:
+        _read(conclusion)
+    except FileNotFoundError:
+        return_result(
+            service.root, service.goal_id, binding["agent_id"], request_id,
+            json.dumps({
+                "todo_id": binding["todo_id"], "status": "accepted",
+                "artifacts": [{k: v for k, v in item.items() if k != "text"} for item in artifacts],
+            }),
+            registry=service.registry, caller_goal_ref=service._caller_goal_ref(),
+        )
 
 
 def operation_brief(service, row):
@@ -131,21 +151,22 @@ class _ResultUseRead:
 def _dependency_observation(service, binding, brief):
     if not any("delegation" in item for item in brief["inputs"]):
         return [], None  # Ordinary reads preserve their existing wire shape.
-    current = _ResultUseRead(service)
-    roots = current.inputs(binding, brief)
-    current.collect(roots)
-    links = []
-    for item in roots:
-        decision = current.qualify([item])
-        links.append({key: value for key, value in item.items() if key != "input_available"}
-                     | {"state": decision["state"]})
-    # Account for time spent qualifying links before the admission decision.
-    current.truncated |= time.monotonic() >= current.deadline
-    aggregate = current.qualify(roots)
-    if current.truncated:
-        for link in links:
-            link["state"] = aggregate["state"]
-    return links, aggregate
+    with effect_runtime_request_scope():
+        current = _ResultUseRead(service)
+        roots = current.inputs(binding, brief)
+        current.collect(roots)
+        links = []
+        for item in roots:
+            decision = current.qualify([item])
+            links.append({key: value for key, value in item.items() if key != "input_available"}
+                         | {"state": decision["state"]})
+        # Account for time spent qualifying links before the admission decision.
+        current.truncated |= time.monotonic() >= current.deadline
+        aggregate = current.qualify(roots)
+        if current.truncated:
+            for link in links:
+                link["state"] = aggregate["state"]
+        return links, aggregate
 
 
 def require_dependencies(service, binding, brief):

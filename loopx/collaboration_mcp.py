@@ -60,7 +60,7 @@ from .control_plane.collaboration.inbox import (
 )
 from .control_plane.collaboration.peers import (
     InboxReadResponseAmbiguous, _goal, consume_return, read_inbox,
-    read_turn_peer_returns, request, require_operation_id, return_result,
+    read_turn_peer_returns, request, require_operation_id,
 )
 from .control_plane.collaboration.source_grant_observation import (
     read_delegation_source_execution, verify_delegation_source_execution,
@@ -1213,7 +1213,7 @@ class Delegations:
             environment[HOST_PROCESS_RECORD_ENV] = str(host_record)
         if delegated_lease is None:
             completed = subprocess.run(
-                [*_python_module_command("loopx.cli"), *arguments],
+                [*_python_module_command("loopx.entrypoint"), *arguments],
                 cwd=binding["workspace"], capture_output=True, text=True, encoding="utf-8",
                 # Requests are entirely in argv; never inherit the caller's MCP/HTTP pipe.
                 stdin=subprocess.DEVNULL, timeout=timeout, env=environment,
@@ -1463,7 +1463,7 @@ class Delegations:
         lease = row.get("task_lease", {})
         if lease.get("required") is not True:
             return None
-        prefix = [*_python_module_command("loopx.cli"), *self._cli_arguments()]
+        prefix = [*_python_module_command("loopx.entrypoint"), *self._cli_arguments()]
         selected = ["--goal-id", self.goal_id, "--todo-id", binding["todo_id"]]
         return {
             "lease": lease["lease"], "ttl_seconds": lease["lease"].get("acquire_ttl_seconds"),
@@ -1636,15 +1636,7 @@ class Delegations:
                     self._bound(row, require_active=True, policy_locked=source_request_id is not None)
                     delegation_results.require_dependencies(self, binding, delegation_results.operation_brief(self, row))
                 row["artifacts"] = self._accepted(binding)["artifacts"]
-                if not (_root(self.root) / "replies" / request_id / "conclusion.json").exists():
-                    return_result(
-                        self.root, self.goal_id, binding["agent_id"], request_id,
-                        json.dumps({
-                            "todo_id": binding["todo_id"], "status": "accepted",
-                            "artifacts": [{k: v for k, v in item.items() if k != "text"} for item in row["artifacts"]],
-                        }),
-                        registry=self.registry, caller_goal_ref=self._caller_goal_ref(),
-                    )
+                delegation_results.publish_accepted_conclusion(self, binding, request_id, row["artifacts"])
                 self._observe(
                     path, row, "accepted", already_locked=True,
                     canonical_done=binding["todo_id"] is not None, request_validated=binding["todo_id"] is None,

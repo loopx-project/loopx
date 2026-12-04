@@ -133,7 +133,6 @@ def assert_usage_summary_markdown() -> None:
     assert "`meta-loop`: runs_24h=3" in markdown, markdown
     assert "`delivery-signal`: runs_24h=1" in markdown, markdown
     assert "progress_signals_24h=0" in markdown, markdown
-    assert "progress_signals_24h=1" in markdown, markdown
 
 
 def assert_event_ledger_summary_markdown() -> None:

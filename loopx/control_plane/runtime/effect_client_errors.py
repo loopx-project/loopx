@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from .node_probe import HOST_PERMISSION_RECOMMENDATION
+from .node_probe import HOST_PERMISSION_RECOMMENDATION, node_probe_remediation
 
 
 class EffectRuntimeRemoteError(RuntimeError):
@@ -139,6 +139,17 @@ class EffectRuntimeHostPermissionError(EffectRuntimeStartupError):
 
 class EffectRuntimeNodeProbeError(EffectRuntimeStartupError):
     """A pre-dispatch toolchain observation requires caller recovery."""
+
+
+def node_probe_diagnostic_fields(error: BaseException) -> dict[str, str]:
+    """Project a local Node prerequisite failure into CLI readback."""
+    if not isinstance(error, EffectRuntimeNodeProbeError):
+        return {}
+    diagnostic = {"diagnostic_code": error.diagnostic_code}
+    remediation = node_probe_remediation(error.diagnostic_code)
+    if remediation is not None:
+        diagnostic["recommended_action"] = remediation
+    return diagnostic
 
 
 class EffectRuntimeResponseAmbiguous(EffectRuntimeStartupError):

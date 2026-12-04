@@ -20,6 +20,7 @@ from ...rollout_event_log import RolloutAppendPreconditionChanged
 from ..effect_runtime import (
     EffectRuntimeRejected,
     EffectRuntimeResponseAmbiguous,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from ..scheduler.arbitration import SchedulerArbitration
@@ -302,35 +303,36 @@ def recovery_admission_append_precondition(
 
     # The append owns the rollout lock. Acquire any source-lifetime locks
     # first, as quota settlement does, and reuse those locks for the read.
-    with quota_accounting_admission(
-        runtime_root=runtime_root,
-        registry_path=registry_path,
-        goal_id=goal_id,
-        goal_ref=goal_ref,
-        operation="recovery_admission_append",
-        lock_legacy_index=False,
-    ) as source_admission:
-        def check() -> None:
-            goal = load_goal_from_registry(registry_path, goal_id)
-            if goal is None or goal_is_stopped(goal):
-                raise RolloutAppendPreconditionChanged("The Goal is unavailable or stopped before recovery admission.")
-            current = _read_prior_closeout_preflight(
-                runtime_root=runtime_root,
-                goal_id=goal_id,
-                agent_id=agent_id,
-                current_turn_instance_id=turn_instance_id,
-                goal_ref=goal_ref,
-                owner_action_id=goal_owner_resume_id(goal),
-                source_admission=source_admission,
-                borrow_source_admission=source_admission is not None,
-                inspect_current_execution_loss=(recovery.get("repair") == "execution_loss_closeout"
-                    and recovery.get("prior_turn_instance_id") == turn_instance_id),
-            )
-            if (current is None or current[3]["checkpoint"] != recovery["admission_checkpoint"]
-                    or current[3]["count"] != recovery["admissions_without_progress"]):
-                raise RolloutAppendPreconditionChanged("The recovery admission basis changed before append.")
+    with effect_runtime_request_scope():
+        with quota_accounting_admission(
+            runtime_root=runtime_root,
+            registry_path=registry_path,
+            goal_id=goal_id,
+            goal_ref=goal_ref,
+            operation="recovery_admission_append",
+            lock_legacy_index=False,
+        ) as source_admission:
+            def check() -> None:
+                goal = load_goal_from_registry(registry_path, goal_id)
+                if goal is None or goal_is_stopped(goal):
+                    raise RolloutAppendPreconditionChanged("The Goal is unavailable or stopped before recovery admission.")
+                current = _read_prior_closeout_preflight(
+                    runtime_root=runtime_root,
+                    goal_id=goal_id,
+                    agent_id=agent_id,
+                    current_turn_instance_id=turn_instance_id,
+                    goal_ref=goal_ref,
+                    owner_action_id=goal_owner_resume_id(goal),
+                    source_admission=source_admission,
+                    borrow_source_admission=source_admission is not None,
+                    inspect_current_execution_loss=(recovery.get("repair") == "execution_loss_closeout"
+                        and recovery.get("prior_turn_instance_id") == turn_instance_id),
+                )
+                if (current is None or current[3]["checkpoint"] != recovery["admission_checkpoint"]
+                        or current[3]["count"] != recovery["admissions_without_progress"]):
+                    raise RolloutAppendPreconditionChanged("The recovery admission basis changed before append.")
 
-        yield check
+            yield check
 
 
 def _unsettled_host_turn_recovery(
@@ -431,29 +433,31 @@ def apply_unsettled_host_turn_recovery_if_required(
     if quota_item_is_paused(payload):
         return False
 
-    verdict = _unsettled_host_turn_recovery(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        current_turn_instance_id=current_turn_instance_id,
-        goal_ref=goal_ref,
-        owner_action_id=owner_action_id,
-        inspect_current_execution_loss=inspect_current_execution_loss,
-    )
-    if verdict is None:
-        return False
-    arbitration = _apply_recovery_projection(
-        payload, verdict=verdict, registry_path=registry_path, runtime_root=runtime_root,
-        current_turn_instance_id=current_turn_instance_id, available_capabilities=available_capabilities,
-        scheduler_execution_context=scheduler_execution_context,
-    )
-    # Refresh scheduler_hint for both recovery_required and attention_required so
-    # an earlier wait or terminal stop hint never overrides recovery arbitration.
-    payload["scheduler_hint"] = project_scheduler_hint(payload, arbitration=arbitration)
-    return True
+    with effect_runtime_request_scope():
+        verdict = _unsettled_host_turn_recovery(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            current_turn_instance_id=current_turn_instance_id,
+            goal_ref=goal_ref,
+            owner_action_id=owner_action_id,
+            inspect_current_execution_loss=inspect_current_execution_loss,
+        )
+        if verdict is None:
+            return False
+        arbitration = _apply_recovery_projection(
+            payload, verdict=verdict, registry_path=registry_path, runtime_root=runtime_root,
+            current_turn_instance_id=current_turn_instance_id, available_capabilities=available_capabilities,
+            scheduler_execution_context=scheduler_execution_context,
+        )
+        # Refresh scheduler_hint for both recovery_required and attention_required so
+        # an earlier wait or terminal stop hint never overrides recovery arbitration.
+        payload["scheduler_hint"] = project_scheduler_hint(payload, arbitration=arbitration)
+        return True
 
 
+@effect_runtime_request_scope()
 def apply_receipt_bound_wait_recovery(
     payload: dict[str, Any], *, registry_path: Path, runtime_root: Path,
     goal_id: str, agent_id: str, todo_id: str, turn_instance_id: str,

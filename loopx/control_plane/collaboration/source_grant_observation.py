@@ -15,7 +15,11 @@ from ..projects.registry_codec import (
 from . import conversation_scope
 from .inbox import _hash, _read, _root
 from .source_policy_fence import source_policy_fence
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 
 POLICY_SCHEMA = "loopx_manager_context_policy_v1"
 
@@ -162,6 +166,16 @@ def source_execution_bindings(
     *, required_binding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Observe one compatible registry; TS owns sender and exact binding grants."""
+    with effect_runtime_request_scope():
+        return _source_execution_bindings_scoped(
+            runtime_root, registry_path, session, turn, required_binding=required_binding,
+        )
+
+
+def _source_execution_bindings_scoped(
+    runtime_root: Path, registry_path: Path | None, session: dict[str, Any], turn: dict[str, Any],
+    *, required_binding: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if conversation_scope(session, origin=turn.get("origin", "unknown"))["kind"] != "external_audience":
         if required_binding is not None:
             raise ValueError("original source execution grant requires verified external provenance")
@@ -184,6 +198,18 @@ def require_delegation_source_execution(runtime_root: Path, registry_path: Path,
     A return address only locates frozen evidence. It never grants execution,
     and observing it must not recover or mutate the original Chat store.
     """
+    with effect_runtime_request_scope():
+        return _require_delegation_source_execution_scoped(
+            runtime_root, registry_path, goal_id=goal_id,
+            requester_agent_id=requester_agent_id, source_request_id=source_request_id,
+            binding=binding, caller_goal_ref=caller_goal_ref, policy_locked=policy_locked,
+        )
+
+
+def _require_delegation_source_execution_scoped(runtime_root: Path, registry_path: Path, *,
+        goal_id: str, requester_agent_id: str, source_request_id: str,
+        binding: dict[str, Any], caller_goal_ref: dict[str, Any] | None,
+        policy_locked: bool = False) -> dict[str, str]:
     from .goal_instance_scope import collaboration_goal_scope
     from .inbox import _entry
     from .source_chat_observation import observe_source_chat
@@ -224,6 +250,17 @@ def verify_delegation_source_execution(service, binding_id: str, operation_id: s
     This performs no request publication, worker submission or result adoption.
     Legacy sources retain their legacy lifetime profile; they are not promoted.
     """
+    with effect_runtime_request_scope():
+        _verify_delegation_source_execution_scoped(
+            service, binding_id, operation_id,
+            source_request_id=source_request_id, brief=brief, conversation=conversation,
+            policy_locked=policy_locked,
+        )
+
+
+def _verify_delegation_source_execution_scoped(service, binding_id: str, operation_id: str, *,
+        source_request_id: str, brief: dict, conversation: dict,
+        policy_locked: bool = False) -> None:
     from .goal_instance_scope import collaboration_goal_scope, decide_collaboration_lifecycle
     from .inbox import _entry
     from .peers import _operation_address, require_operation_id
@@ -259,9 +296,10 @@ def verify_delegation_source_execution(service, binding_id: str, operation_id: s
 
 def read_delegation_source_execution(service, binding_id: str, operation_id: str, *,
         source_request_id: str, brief: dict, conversation: dict) -> dict:
-    verify_delegation_source_execution(service, binding_id, operation_id,
-        source_request_id=source_request_id, brief=brief, conversation=conversation)
-    return service.read(operation_id)
+    with effect_runtime_request_scope():
+        verify_delegation_source_execution(service, binding_id, operation_id,
+            source_request_id=source_request_id, brief=brief, conversation=conversation)
+        return service.read(operation_id)
 
 
 def source_context_authority(

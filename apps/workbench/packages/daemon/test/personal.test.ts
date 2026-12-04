@@ -692,7 +692,7 @@ test('startup catches one overdue follow-up, agent revisions are mandatory, dism
   } finally { resumed?.dispose(); await h.close(); }
 });
 
-for (const automatic of [false, true]) test(`${automatic ? 'automatic' : 'manual'} handover transfers personal work from ACP to Pi and follow-ups stay with the successor`, async () => {
+for (const automatic of [false, true]) test(`${automatic ? 'automatic' : 'manual'} continuation fork transfers personal work from ACP to Pi and follow-ups stay with the successor`, async () => {
   const h = await setup(); try {
     await h.manager.startTurn(h.thread.id, { text: 'personal-start' });
     await wait(() => h.store.getThread(h.thread.id)?.status !== 'running');
@@ -701,16 +701,13 @@ for (const automatic of [false, true]) test(`${automatic ? 'automatic' : 'manual
     const beforeModel = h.store.getTodo(created.id)!;
     await h.manager.updateThread(h.thread.id, { model: 'small' });
     assert.deepEqual(h.store.getTodo(created.id), beforeModel, 'changing models does not change todo state or its follow-up');
-    const summary = await h.manager.handoverSummary(h.thread.id, null, 'pi');
-    assert.ok('summary' in summary); if (!('summary' in summary)) return;
+    const summary = await h.manager.handoverSummary(h.thread.id);
     assert.match(summary.summary, /关联事项与接续说明/); assert.match(summary.summary, /Draft ready/);
     let successor: string;
     if (automatic) {
-      await h.manager.executeAutoHandover(h.thread.id, { agent: 'pi' }, summary.summary, null);
-      successor = h.manager.listThreads().find(t => t.handover?.sourceId === h.thread.id)!.id;
+      successor = (await h.manager.executeAutoFork(h.thread.id, { agent: 'pi' })).id;
     } else {
-      successor = (await h.manager.createHandoverThread(h.thread.id, 'pi')).id;
-      await h.manager.startTurn(successor, { text: summary.summary });
+      successor = (await h.manager.forkThread(h.thread.id, { agent: 'pi', grouped: true, lightweight: true, continueFromSource: true, forkKind: 'handoff', firstMessage: summary.summary, awaitStart: true })).id;
     }
     assert.equal(h.store.todoThreadIds(created.id)[0], successor);
     await wait(() => h.store.getThread(successor)?.status !== 'running');

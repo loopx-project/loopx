@@ -282,28 +282,34 @@ Controller 停止或恢复均沿用该记录。对已启用的 Goal 再次恢复
 重新判定。未绑定的等待 Turn 在恢复后取得资格时，在同一把锁内追加首次准入回执，
 后续重放复用该回执。
 
-If the canonical File or SQLite lease has replaced the original prepared
-generation and neither writeback nor debit has started, recovery reports
-`execution_loss_closeout` for the original Turn. A retry of `quota should-run`
-with the original Turn ID can discover this directly, including when the Todo
-is inferred from its receipt. Read the current Todo lease
+When the prepared lease generation changes in canonical File or SQLite before
+writeback or debit starts, retry `quota should-run` with the original Turn ID.
+The guard can recover the Todo ID from the original receipt. The Agent holding
+the new generation can resume that Turn only when the current lease proof and
+original binding qualify for [lease takeover](reference/protocols/turn-envelope-v0.md).
+The new preparation retains the original settlement identity and requires
+current validation before spend.
+
+When recovery projects `execution_loss_closeout`, read the current Todo lease
 and use the projected `refresh-state --execution-loss-closeout --dry-run` with
 the original Goal, Agent, Todo and Turn plus the current control-writer proof.
 The preview checks the same fences as commit. Execute the same command without
 `--dry-run` after the preview qualifies, then read back
 `typed_blocked_writeback_no_spend`. The original work admission stays intact
 and the Todo remains open for a separately admitted Turn. An absent or
-foreign control-writer proof holds settlement. A replacement lease cannot
-authorize business delivery for the old Turn.
+foreign control-writer proof holds settlement.
 
-原准入租约已被 File 或 SQLite 权威确认换代，且原 Turn 的写回与扣额都尚未开始时，
-用原 Turn ID 重试 `quota should-run` 即可发现该 Turn 的 `execution_loss_closeout`。
-省略 Todo ID 时，系统从原回执读取绑定的 Todo。先读当前 Todo 租约，用原
-Goal、Agent、Todo 与 Turn 身份及当前控制写入凭据运行投影的
+原 Turn 尚未开始写回或扣额，且 File 或 SQLite 权威源确认准入租约已换代时，
+用原 Turn ID 重试 `quota should-run`。省略 Todo ID 时，系统从原回执读取绑定的 Todo。
+持有新一代租约的 Agent 必须通过[租约接续校验](reference/protocols/turn-envelope-v0.md)，
+由当前租约凭据和原绑定共同确认有权恢复该 Turn。新准入准备沿用原结算身份，
+扣额前须通过当前验证。
+
+恢复投影返回 `execution_loss_closeout` 时，先读当前 Todo 租约，用原 Goal、Agent、
+Todo 与 Turn 身份及当前控制写入凭据运行投影的
 `refresh-state --execution-loss-closeout --dry-run`。预览通过后再去掉
 `--dry-run` 提交，读回 `typed_blocked_writeback_no_spend`。原准入回执保留，
-Todo 仍可由新 Turn 依法接续。当前控制写入凭据缺失或归属其他 Agent 时保持等待，
-新租约不授予旧 Turn 的业务交付权。
+Todo 仍可由新 Turn 依法接续。当前控制写入凭据缺失或归属其他 Agent 时保持等待。
 
 An admitted advancement Todo can also become persistently `blocked` through
 its ordinary owner-authorized lifecycle. Its original Turn then offers the
@@ -1227,11 +1233,16 @@ repairs remain fail-closed and are not hidden by this wait path.
 
 An ordinary blocked advancement Todo without a qualified resume condition
 holds its own execution. It does not satisfy an ongoing Vision's acceptance
-gap when the recorded policy is `repeat_until_closed` or unspecified. With no
-selectable work and no covering exact wait or declared blocker, the existing
-scoped Vision-gap replan lets the Agent review the actual blocker and find
-independent work. An explicit `as_needed` Vision can still wait on its blocked
-frontier. Background monitors keep their clocks and no-spend policy.
+gap when the recorded policy is `repeat_until_closed` or unspecified. Likewise,
+`pr_merged` conditions and `todo_done` successors pointing at an unclaimed or
+same-agent `blocked` advancement Todo hold only those specific items rather
+than entering `blocked_successor_items` or covering `vision_acceptance_gap`,
+preventing an active Goal lane from spinning idly on open PRs or self-owned
+blocked prerequisites. With no selectable work and no covering exact wait or
+declared blocker, the existing scoped Vision-gap replan lets the Agent review
+the actual blocker and find independent work. An explicit `as_needed` Vision
+can still wait on its blocked frontier. Background monitors keep their clocks
+and no-spend policy.
 
 For a single exact scheduled successor, the interaction contract allows a
 quiet no-op while the canonical `resume_at` condition has positive runtime-clock

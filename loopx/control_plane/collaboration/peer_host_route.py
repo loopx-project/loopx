@@ -24,10 +24,15 @@ from ...control_plane.agents.host_thread_activity import (
     MAX_OBSERVED_THREADS_PER_GOAL,
 )
 from ...control_plane.runtime.public_safety import validate_public_safe_value
+from ...hosts.agy.thread_activity import (
+    antigravity_thread_observers,
+    observe_antigravity_thread_execution_identity,
+)
 from ...registry import find_registry_goal
 from ...thread_agent_binding import (
+    ANTIGRAVITY_THREAD_HOST_SURFACES,
     CODEX_THREAD_HOST_SURFACES,
-    codex_thread_deep_link_locator,
+    host_thread_deep_link_locator,
     resolve_registry_thread_agent_binding,
     summarize_agent_binding_routes,
 )
@@ -61,13 +66,17 @@ def _unavailable_registry(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def _matching_bindings(
-    candidates: list[dict[str, str]], *, thread_id: str | None, host_surface: str | None,
+    candidates: list[dict[str, str]],
+    *,
+    thread_id: str | None,
+    host_surface: str | None,
+    link_surfaces: frozenset[str] = CODEX_THREAD_HOST_SURFACES,
 ) -> list[dict[str, str]]:
     return [
         item for item in candidates
         if (host_surface is None or item["host_surface"] == host_surface)
         and (thread_id is None or (
-            item["thread_id"] == thread_id and item["host_surface"] in CODEX_THREAD_HOST_SURFACES
+            item["thread_id"] == thread_id and item["host_surface"] in link_surfaces
         ))
     ]
 
@@ -170,13 +179,22 @@ def resolve_peer_host_route(
         result["withheld_candidate_count"] = withheld
 
     thread_id = None
+    link_surfaces = CODEX_THREAD_HOST_SURFACES
     if thread_link is not None:
         try:
-            thread_id = codex_thread_deep_link_locator(thread_link)["thread_id"]
+            locator = host_thread_deep_link_locator(thread_link)
+            thread_id = locator["thread_id"]
+            if locator["host_family"] == "antigravity":
+                link_surfaces = ANTIGRAVITY_THREAD_HOST_SURFACES
         except ValueError:
             result["reason"] = "invalid_thread_link"
             return result
-    matching = _matching_bindings(candidates, thread_id=thread_id, host_surface=host_surface)
+    matching = _matching_bindings(
+        candidates,
+        thread_id=thread_id,
+        host_surface=host_surface,
+        link_surfaces=link_surfaces,
+    )
     if thread_link is not None and not matching:
         result.update(status="not_authorized", reason="thread_not_bound_to_peer")
         return result
@@ -189,7 +207,11 @@ def resolve_peer_host_route(
     if len(matching) == 1 and matching[0] not in visible:
         result["reason"] = "route_candidate_withheld"
         return result
-    available_observers = codex_thread_observers() if observers is None else observers
+    available_observers = (
+        {**antigravity_thread_observers(), **codex_thread_observers()}
+        if observers is None
+        else observers
+    )
     facts, activity = _observe_bindings(matching, visible, available_observers)
     if len(activity) == 1 and activity[0] is not None:
         result["host_observation"] = activity[0].to_payload()
@@ -199,11 +221,16 @@ def resolve_peer_host_route(
         return result
     index = selection["selected_index"]
     selected = matching[index]
-    execution_identity = (
-        observe_codex_thread_execution_identity(selected["thread_id"])
-        if observers is None and selected["host_surface"] in CODEX_THREAD_HOST_SURFACES
-        else None
-    )
+    execution_identity = None
+    if observers is None:
+        if selected["host_surface"] in CODEX_THREAD_HOST_SURFACES:
+            execution_identity = observe_codex_thread_execution_identity(
+                selected["thread_id"]
+            )
+        elif selected["host_surface"] in ANTIGRAVITY_THREAD_HOST_SURFACES:
+            execution_identity = observe_antigravity_thread_execution_identity(
+                selected["thread_id"], activity=activity[index]
+            )
     # Host I/O must not hide a newly bound alternative or a revoked registration.
     try:
         latest_registry = _read_route_registry(registry_path)
@@ -215,7 +242,9 @@ def resolve_peer_host_route(
         return result
     latest = _matching_bindings(
         summarize_agent_binding_routes([latest_goal], agent_id=agent_id)["candidates"],
-        thread_id=thread_id, host_surface=host_surface,
+        thread_id=thread_id,
+        host_surface=host_surface,
+        link_surfaces=link_surfaces,
     )
     if {(item["host_surface"], item["thread_id"]) for item in latest} != {
         (item["host_surface"], item["thread_id"]) for item in matching

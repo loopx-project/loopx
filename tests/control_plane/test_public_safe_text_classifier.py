@@ -82,7 +82,7 @@ _TOKEN_WORD = "tok" + "en"
 # The two spellings both owners must share, assembled for the same reason as the
 # words above so this file carries no literal credential label.
 SHARED_CONNECTOR = (
-    r"(?:\s*[,;-]\s*|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s+)\s*"
+    r"(?:\s*[,;-]|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s)\s*"
 )
 SHARED_LABELS = "(?:" + "Bear" + "er|tok" + "en|pass" + "word|sec" + "ret)"
 

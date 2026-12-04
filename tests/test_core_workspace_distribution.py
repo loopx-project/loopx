@@ -56,6 +56,12 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
         assert all(sha256(workspace_zip.read(prefix + name)).hexdigest() == digest
                    for name, digest in manifest["files"].items())
         assert "loopx/chat_server.py" in workspace_zip.namelist()
+        assert "loopx/chat/manager_context.py" in workspace_zip.namelist()
+        assert "loopx/chat/loopx_mode.py" in workspace_zip.namelist()
+        assert "loopx/chat_loopx_mode.py" not in workspace_zip.namelist()
+        assert "loopx/chat_loopx_mode.py" not in core_zip.namelist()
+        assert "loopx/chat_manager_context.py" not in workspace_zip.namelist()
+        assert "loopx/chat_manager_context.py" not in core_zip.namelist()
         assert "loopx/chat_store.py" not in core_zip.namelist()
         assert "loopx/chat_action_store.py" in core_zip.namelist()
         assert "loopx/dashboard_launcher.py" in workspace_zip.namelist()
@@ -236,6 +242,22 @@ def _running_workspace(python, cwd, arguments, log_path, port):
 
 def test_workspace_reads_the_original_task_and_core_replays_after_removal(core_python, task, wheels, tmp_path):
     workspace, runtime, registry, arguments = task
+
+    def manager_view(view, *, expected=0):
+        return json.loads(_run(core_python, [
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "goal-portfolio", "--goal-id", GOAL, "--manager-view", view,
+        ], workspace, expected=expected).stdout)
+
+    agents = manager_view("agents")
+    assert [(row["goal_id"], row["agent_id"]) for row in agents["rows"]] == [(GOAL, AGENT)]
+    workspace_views = ("portfolio", "todos", "deliveries")
+    for view in workspace_views:
+        denied = manager_view(view, expected=1)
+        assert denied["error"] == "workspace_unavailable"
+        assert denied["reason"] == "not_installed" and denied["rows"] == []
+        assert "loopx-workspace" in denied["next_action"]
+
     before = _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY)
     assert before["package_fingerprint"]
     absent = _run(core_python, ["dashboard"], workspace, expected=2)
@@ -249,6 +271,10 @@ def test_workspace_reads_the_original_task_and_core_replays_after_removal(core_p
 
     subprocess.run(["uv", "pip", "install", "--offline", "--python", core_python, str(wheels[1])],
                    check=True, timeout=45)
+    assert manager_view("agents") == agents
+    for view in workspace_views:
+        assert manager_view(view)["ok"]
+
     installed = _python_json(core_python, workspace, """import contextlib, importlib.metadata as m, importlib.util as u
 import io, json, sys
 from pathlib import Path
@@ -268,6 +294,7 @@ analysis = "loopx/capabilities/benchmark_toolkit/trajectory_assessment_store.py"
 print(json.dumps({
     "module": str(Path(owner.locate_file("loopx/dashboard_launcher.py"))),
     "chat_store": str(Path(owner.locate_file("loopx/chat_store.py"))),
+    "loopx_mode": str(Path(owner.locate_file("loopx/chat/loopx_mode.py"))),
     "bundle_manifest": str(Path(owner.locate_file("loopx/web/chat/bundle-manifest.json"))),
     "has_analysis": any(p.as_posix() == analysis for p in core.files),
 }))
@@ -279,7 +306,11 @@ print(json.dumps({
     endpoint_help = _run(core_python, ["chat-endpoint", "--help"], workspace).stdout
     assert "chat-endpoint" in endpoint_help
 
-    for label, suffix in (("chat_store", ".py.missing"), ("bundle_manifest", ".json.missing")):
+    for label, suffix in (
+        ("chat_store", ".py.missing"),
+        ("loopx_mode", ".py.missing"),
+        ("bundle_manifest", ".json.missing"),
+    ):
         target = Path(installed[label])
         backup = target.with_name(target.name + suffix)
         target.rename(backup)
@@ -295,6 +326,8 @@ print(json.dumps({
             assert not (listed_names & {"chat", "chat-endpoint", "dashboard"})
             partial_identity = _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY)
             assert "package_fingerprint" not in partial_identity
+            assert manager_view("agents") == agents
+            assert manager_view("portfolio", expected=1)["reason"] == "missing_files"
             for blocked in (["dashboard", "--help"], ["dashboard"], ["chat-endpoint", "--help"], ["chat"]):
                 denied = _run(core_python, blocked, workspace, expected=2)
                 assert "install the matching loopx-workspace wheel" in denied.stderr
@@ -365,6 +398,10 @@ print(json.dumps([row["quota"]["spent_slots"] for group in status["groups"].valu
 
     subprocess.run(["uv", "pip", "uninstall", "--python", core_python, "loopx-workspace"],
                    check=True, timeout=45)
+    assert manager_view("agents") == agents
+    for view in workspace_views:
+        assert manager_view(view, expected=1)["error"] == "workspace_unavailable"
+
     assert _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY) == before
     assert "loopx dashboard" not in _run(core_python, ["--help"], workspace).stdout
     _run(core_python, ["dashboard"], workspace, expected=2)

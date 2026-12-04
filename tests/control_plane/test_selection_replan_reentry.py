@@ -1,5 +1,7 @@
 """A deferred selection must expose a runnable recovery before settlement."""
+import contextlib
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
@@ -15,9 +17,84 @@ from test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, SELECTED_REPLAN_TODO_ID, TODO_ID,
     _configure_autonomous_replan_fixture, _configure_selected_todo_replan_fixture,
     _configure_selectable_alternative, _heartbeat_receipt_count,
-    _initialize_fixture_authority, _initialize_git_checkout, _projected_cli_args, _run_cli, _run_generated_cli,
+    _initialize_fixture_authority, _initialize_git_checkout, _projected_cli_args,
     _spend_run_count, _write_fixture,
 )
+
+
+def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = entrypoint_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+def _run_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path | None = None,
+    raw_guard: bool = True,
+    via_subprocess: bool = False,
+) -> tuple[int, dict]:
+    if via_subprocess:
+        import test_quota_settlement_cli as quota_cli
+
+        kwargs = {"raw_guard": raw_guard}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        return quota_cli._run_cli(registry_path, runtime, *args, **kwargs)
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    code, stdout, _stderr = _invoke_loopx_entrypoint(
+        ["--registry", str(registry_path), "--runtime-root", str(runtime), "--format", "json", *args],
+        cwd=cwd,
+    )
+    return code, json.loads(stdout)
+
+
+def _run_generated_cli(
+    command: str,
+    *,
+    registry_path: Path,
+    cwd: Path | None = None,
+    via_subprocess: bool = False,
+) -> tuple[int, dict]:
+    if via_subprocess:
+        import test_quota_settlement_cli as quota_cli
+
+        kwargs: dict[str, object] = {"registry_path": registry_path}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        return quota_cli._run_generated_cli(command, **kwargs)
+    from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+    argv = shlex.split(command)
+    assert argv[0] in {"loopx", str(Path(sys.executable).parent / "loopx")}
+    if "--registry" not in argv:
+        argv[1:1] = ["--registry", str(registry_path)]
+    code, stdout, _stderr = _invoke_loopx_entrypoint(argv[1:], cwd=cwd)
+    return code, read_cli_policy_payload(stdout, returncode=code)
 
 
 def _advance_frontier(project, runtime, operation_id):
@@ -38,10 +115,11 @@ def test_replan_selection_recovers_inline_or_refuses_ineligible_choice_and_settl
     if initial_replan:
         _configure_selected_todo_replan_fixture(project, registry)
     _initialize_fixture_authority(project, runtime, provider="sqlite")
+    use_subprocess = binding == "autonomous_replan" and not initial_replan
     turn = "turn-selection-preempted"
     guard = ("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
              "--agent-id", AGENT_ID, "--turn-instance-id", turn, )
-    rc, first = _run_cli(registry, runtime, *guard)
+    rc, first = _run_cli(registry, runtime, *guard, via_subprocess=use_subprocess)
     assert rc == 0, first
     assert first["decision"] == ("autonomous_replan_required" if initial_replan else "run")
     assert first["interaction_contract"]["cli_channel"]["selection_required"]
@@ -60,7 +138,7 @@ def test_replan_selection_recovers_inline_or_refuses_ineligible_choice_and_settl
         _configure_autonomous_replan_fixture(project, runtime, registry)
         selected_id = TODO_ID
     _advance_frontier(project, runtime, "fixture-frontier-after-selection")
-    rc, selected = _run_cli(registry, runtime, *guard, "--todo-id", selected_id)
+    rc, selected = _run_cli(registry, runtime, *guard, "--todo-id", selected_id, via_subprocess=use_subprocess)
     selection_deferred = binding == "todo"
     expected_before_resume = 2 if selection_deferred else 1
     if selection_deferred:
@@ -84,7 +162,9 @@ def test_replan_selection_recovers_inline_or_refuses_ineligible_choice_and_settl
         assert "--todo-id" not in argv and "--replan-obligation-id" not in argv
         assert _heartbeat_receipt_count(runtime, turn) == 1
         rc, resumed = _run_generated_cli(
-            shlex.join([*argv, "--context-delivery", "off"]), registry_path=registry,
+            shlex.join([*argv, "--context-delivery", "off"]),
+            registry_path=registry,
+            via_subprocess=use_subprocess,
         )
         assert rc == 0, resumed
     receipt = resumed["heartbeat_receipt"]
@@ -169,24 +249,24 @@ def test_replan_selection_recovers_inline_or_refuses_ineligible_choice_and_settl
                        "<surface-id>": "accepted-artifact", "<hypothesis-id>": "adoption",
                        "<probe-kind>": "acceptance", "<evidence-id>": "evidence:readback"}.items():
         refresh = refresh.replace(key, value)
-    rc, result = _run_cli(registry, runtime, *_projected_cli_args(refresh, turn_instance_id=turn), cwd=project)
+    rc, result = _run_cli(registry, runtime, *_projected_cli_args(refresh, turn_instance_id=turn), cwd=project, via_subprocess=use_subprocess)
     assert rc == 0, result
     assert result["settlement_result"]["ok"]
     spend = next(c for c in cli["next_cli_actions"] if "spend-slot" in c)
     spend_args = _projected_cli_args(spend, turn_instance_id=turn)
     for replay in (False, True):
-        rc, result = _run_cli(registry, runtime, *spend_args,  cwd=project)
+        rc, result = _run_cli(registry, runtime, *spend_args, cwd=project, via_subprocess=use_subprocess)
         assert rc == 0, result
         assert result["settlement_result"]["ok"]
         if replay:
             assert result["idempotent_replay"] and not result["appended"]
     assert _spend_run_count(runtime) == 1
-    rc, settled = _run_cli(registry, runtime, *guard)
+    rc, settled = _run_cli(registry, runtime, *guard, via_subprocess=use_subprocess)
     assert rc == 0
     if binding == "autonomous_replan":
         assert settled["effective_action"] == "heartbeat_settled_skip"
     assert settled["heartbeat_receipt"]["settlement_identity"] == identity
-    rc, conflict = _run_cli(registry, runtime, *guard, "--todo-id", "todo_another_selection")
+    rc, conflict = _run_cli(registry, runtime, *guard, "--todo-id", "todo_another_selection", via_subprocess=use_subprocess)
     assert rc == 1 and conflict["ok"] is False
     if binding == "autonomous_replan":
         facts = conflict["action_selection_conflict"]
@@ -496,7 +576,7 @@ def test_first_reentry_does_not_overwrite_concurrently_created_receipt(tmp_path,
     def concurrent_receipt(*args, **kwargs):
         result = original(*args, **kwargs)
         assert result.rejected and result.receipt is None
-        rc, competing = _run_cli(registry, runtime, *guard)
+        rc, competing = _run_cli(registry, runtime, *guard, via_subprocess=True)
         assert rc == 0 and competing["heartbeat_receipt"]["status"] == "committed"
         return result
 
@@ -793,7 +873,7 @@ def test_native_first_selection_publishes_only_final_bound_capture(tmp_path, mon
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--turn-instance-id", turn,
         "--todo-id", "todo_chain_000000000001", "--context-delivery", "on",
         "--codex-context-dir", str(native), "--decision-output-dir", str(capture),
-        "--max-page-output-bytes", "4096")
+        "--max-page-output-bytes", "4096", via_subprocess=True)
     assert rc == 0 and presented["ok"], presented
     assert len(json.dumps(presented, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= 4096
     original = json.loads((capture / "decision.json").read_text())
@@ -866,7 +946,10 @@ def test_captured_direct_replan_command_composes_semantic_writeback_once(tmp_pat
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--turn-instance-id", turn,
         "--todo-id", retained, "--context-delivery", "on", "--codex-context-dir", str(native),
         "--max-page-output-bytes", "64000")
-    rc, shown = _run_cli(registry, runtime, *guard, "--decision-output-dir", str(capture), cwd=project)
+    rc, shown = _run_cli(
+        registry, runtime, *guard, "--decision-output-dir", str(capture), cwd=project,
+        via_subprocess=not peer_goal,
+    )
     assert rc == 0 and shown["ok"], shown
     if peer_goal:
         # Emulate a historical guard that carried a selected Todo's workspace
@@ -879,7 +962,10 @@ def test_captured_direct_replan_command_composes_semantic_writeback_once(tmp_pat
         event["details"].update(delivery_workspace_causality_event_fields(causality))
         log.write_text("".join(json.dumps(row) + "\n" for row in events))
         capture = tmp_path / "captured-history"
-        rc, shown = _run_cli(registry, runtime, *guard, "--decision-output-dir", str(capture), cwd=project)
+        rc, shown = _run_cli(
+        registry, runtime, *guard, "--decision-output-dir", str(capture), cwd=project,
+        via_subprocess=not peer_goal,
+    )
         assert rc == 0 and shown["ok"], shown
     path = capture / "decision.json"
     raw = path.read_bytes()

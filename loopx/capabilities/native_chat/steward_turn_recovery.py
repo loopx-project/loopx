@@ -8,6 +8,7 @@ from pathlib import Path
 import time
 from typing import Protocol, cast
 
+from ...control_plane.runtime.time import timestamp_age_at_least
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, exclusive_file_lock
 from .steward_monitor import (
     actor_steward_binding_id,
@@ -16,6 +17,7 @@ from .steward_monitor import (
 )
 from .steward_turn_common import (
     MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS,
+    SAVED_REPORT_CANDIDATE_SUFFIX,
     MonitorRestartCarrier,
     StewardStoreProtocol,
     StewardTurnHostProtocol,
@@ -26,7 +28,6 @@ from .steward_turn_common import (
     as_mapping,
     as_optional_dict,
     as_optional_str,
-    iso_timestamp_seconds,
     monitor_store_for,
     native_steward_client_id,
     steward_monitor_for,
@@ -39,9 +40,6 @@ _MONITOR_PRE_POLL_ERROR = (
 
 
 class _ReportServiceProtocol(Protocol):
-    @property
-    def root(self) -> Path: ...
-
     def current_window(self, owner_key: str) -> tuple[dict[str, object] | None, dict[str, object] | None]: ...
 
     def freeze(self, request: Mapping[str, object], candidate: Mapping[str, object]) -> object: ...
@@ -198,12 +196,8 @@ def monitor_restart_request(
                 or (isinstance(msg, str) and _FILE_LOCK_TIMEOUT_ERROR_RE.fullmatch(msg) is not None)
             )
         )
-        completed_ts = iso_timestamp_seconds(original.get("completed_at"))
-        current_ts = time.time() if now is None else now
-        if (
-            not post_context_error
-            or completed_ts is None
-            or current_ts - completed_ts < MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS
+        if not post_context_error or not timestamp_age_at_least(
+            original.get("completed_at"), MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS, now=now,
         ):
             return None
     return {**prior, "monitor_restart_recovery": {"original_turn_id": original["turn_id"]}}
@@ -257,13 +251,15 @@ def report_continuation_basis(
     result = as_mapping(as_mapping((original or {}).get("response")).get("native_loopx"))
     reports, owner = report_service(host.controller, dict(actor))
     _, window = reports.current_window(owner)
-    folder = attempt_directory(reports.root, window) if window else None
+    goal_id = str(actor["goal_id"])
+    root = reports.goal_runtime_root(goal_id)
+    folder = attempt_directory(root, window) if window else None
     return {
         basis_key: {
             "original": original,
             "inspection": inspect_loopx_turn_journal(
-                reports.root,
-                goal_id=actor["goal_id"],
+                root,
+                goal_id=goal_id,
                 agent_id=actor["agent_id"],
                 turn_key=result["resume_turn_key"],
             ),
@@ -332,11 +328,13 @@ def report_selection_recovery(
     actor = as_mapping(request["actor"])
     reports, owner = report_service(host.controller, dict(actor))
     _, window = reports.current_window(owner)
+    goal_id = str(actor["goal_id"])
+    root = reports.goal_runtime_root(goal_id)
     proof: dict[str, object] = {
         "original": original,
         "generation_present": window is None
         or window["window_id"] != request["report_window_id"]
-        or (attempt_directory(reports.root, window) / "private-generation.json").exists(),
+        or (attempt_directory(root, window) / "private-generation.json").exists(),
     }
     if probe_turn is not None:
         from ...control_plane.effect_runtime import source_number_tokens
@@ -353,9 +351,8 @@ def report_selection_recovery(
         key_obj = keys.pop()
         if not isinstance(key_obj, str):
             return None
-        goal_id = str(actor["goal_id"])
         agent_id = str(actor["agent_id"])
-        journal = as_optional_dict(load_turn_journal(turn_journal_path(reports.root, goal_id=goal_id, turn_key=key_obj)))
+        journal = as_optional_dict(load_turn_journal(turn_journal_path(root, goal_id=goal_id, turn_key=key_obj)))
         if journal is None:
             return None
         current_guard: dict[str, object] | None = None
@@ -373,7 +370,7 @@ def report_selection_recovery(
         # Transport canonical observations to the shared typed admission owner.
         proof["probe"] = {
             "turn": probe_turn,
-            "inspection": inspect_loopx_turn_journal(reports.root, goal_id=goal_id, agent_id=agent_id, turn_key=key_obj),
+            "inspection": inspect_loopx_turn_journal(root, goal_id=goal_id, agent_id=agent_id, turn_key=key_obj),
             "journal": journal,
             "source_number_tokens": source_number_tokens(as_mapping(journal.get("plan")).get("work_contract")),
             **({"current_guard": current_guard} if current_guard is not None else {}),
@@ -600,21 +597,22 @@ def has_recoverable_stopped_report(
     from .steward_reports import report_service
 
     reports, _ = report_service(host.controller, dict(actor))
-    folder = attempt_directory(reports.root, dict(window))
     goal_id = str(actor["goal_id"])
+    root = reports.goal_runtime_root(goal_id)
+    folder = attempt_directory(root, dict(window))
     agent_id = str(actor["agent_id"])
     todo_id = str(todo["todo_id"])
     saved_key = find_loopx_turn_key_by_settlement_identity(
-        reports.root,
+        root,
         goal_id=goal_id,
         agent_id=agent_id,
         todo_id=todo_id,
-        turn_instance_id=turn_instance_id + ".saved-candidate",
+        turn_instance_id=turn_instance_id + SAVED_REPORT_CANDIDATE_SUFFIX,
     )
     if saved_key is not None and (folder / "private-generation.json").exists():
         return True
     key = find_loopx_turn_key_by_settlement_identity(
-        reports.root,
+        root,
         goal_id=goal_id,
         agent_id=agent_id,
         todo_id=todo_id,
@@ -628,7 +626,7 @@ def has_recoverable_stopped_report(
             original,
             key=str(key),
             folder=folder,
-            root=reports.root,
+            root=root,
         )
         is not None
     )
@@ -675,13 +673,15 @@ def settle_stopped_report_candidate(
     from ...cli_commands.turn import handle_turn_command
     from ...control_plane.turn_driver import inspect_loopx_turn_journal
     from ..periodic_report.private_generation import validate_private_generation
+    from .steward_commands import native_goal_source
 
     typed_reports = cast(_ReportServiceProtocol, reports)
     goal_id = str(actor["goal_id"])
     agent_id = str(actor["agent_id"])
+    registry_path, root = native_goal_source(host.controller, goal_id)
     inspection = as_dict(
         inspect_loopx_turn_journal(
-            typed_reports.root,
+            root,
             goal_id=goal_id,
             agent_id=agent_id,
             turn_key=original_key,
@@ -701,7 +701,7 @@ def settle_stopped_report_candidate(
         raise ValueError("the recovered candidate digest does not match the frozen report")
     if not typed_reports.delivery_current(owner_key, window):
         raise ValueError("the original report authorization changed before settlement recovery")
-    saved_instance_id = str(request["turn_instance_id"]) + ".saved-candidate"
+    saved_instance_id = str(request["turn_instance_id"]) + SAVED_REPORT_CANDIDATE_SUFFIX
     argv = [
         "turn",
         "run-once",
@@ -728,8 +728,8 @@ def settle_stopped_report_candidate(
     with host._task_execution_lease(request, str(original["turn_id"]), recovery=True) as lease:
         handle_turn_command(
             args,
-            registry_path=cast(Path, host.controller.registry_path),
-            runtime_root_arg=str(typed_reports.root),
+            registry_path=registry_path,
+            runtime_root_arg=str(root),
             output_format=lambda *_a, **_kw: "json",
             print_payload=lambda value, *_a: result.update(as_mapping(value)),
             native_host_runner=host_runner,
@@ -758,6 +758,7 @@ def recover_report_settlement(
     from ...control_plane.turn_driver import inspect_loopx_turn_journal
     from ...control_plane.turn_driver.journal_store import find_loopx_turn_key_by_settlement_identity
     from ..periodic_report.private_generation import attempt_directory, validate_private_generation
+    from .steward_commands import native_goal_source
     from .steward_reports import report_service
 
     observed = host._observe(actor)
@@ -782,17 +783,18 @@ def recover_report_settlement(
         ):
             return
         reports, owner_key = report_service(host.controller, actor)
-        folder = attempt_directory(reports.root, window)
+        registry_path, root = native_goal_source(host.controller, goal_id)
+        folder = attempt_directory(root, window)
         turn_instance_id = str(request["turn_instance_id"])
         saved_key = find_loopx_turn_key_by_settlement_identity(
-            reports.root,
+            root,
             goal_id=goal_id,
             agent_id=agent_id,
             todo_id=str(todo["todo_id"]),
-            turn_instance_id=turn_instance_id + ".saved-candidate",
+            turn_instance_id=turn_instance_id + SAVED_REPORT_CANDIDATE_SUFFIX,
         )
         key = saved_key or find_loopx_turn_key_by_settlement_identity(
-            reports.root,
+            root,
             goal_id=goal_id,
             agent_id=agent_id,
             todo_id=str(todo["todo_id"]),
@@ -807,7 +809,7 @@ def recover_report_settlement(
                 original,
                 key=str(key),
                 folder=folder,
-                root=reports.root,
+                root=root,
             )
             if stopped_recovery is not None:
                 stopped_result = host._settle_stopped_report_candidate(
@@ -830,7 +832,7 @@ def recover_report_settlement(
         if not reports.delivery_current(owner_key, window):
             raise ValueError("the original report authorization changed before settlement recovery")
         inspection = as_dict(
-            inspect_loopx_turn_journal(reports.root, goal_id=goal_id, agent_id=agent_id, turn_key=str(key), retry_failed=True)
+            inspect_loopx_turn_journal(root, goal_id=goal_id, agent_id=agent_id, turn_key=str(key), retry_failed=True)
         )
         contract_recovery = (
             host._frozen_report_contract_recovery(
@@ -839,7 +841,7 @@ def recover_report_settlement(
                 original,
                 key=str(key),
                 generation=generation,
-                root=reports.root,
+                root=root,
             )
             if as_mapping(inspection.get("recovery_decision")).get("reinvoke_host") is True
             else None
@@ -884,8 +886,8 @@ def recover_report_settlement(
         ) as lease:
             handle_turn_command(
                 args,
-                registry_path=cast(Path, host.controller.registry_path),
-                runtime_root_arg=str(reports.root),
+                registry_path=registry_path,
+                runtime_root_arg=str(root),
                 output_format=lambda *_a, **_kw: "json",
                 print_payload=lambda value, *_a: result.update(as_mapping(value)),
                 native_host_runner=host_runner,

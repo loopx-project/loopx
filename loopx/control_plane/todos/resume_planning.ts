@@ -7,7 +7,7 @@ import {
 } from "../runtime_decode.ts";
 import {
   diagnoseTodoResumeCondition, type ResumeConditionDiagnosis,
-  evaluateTodoResumeConditions, TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION,
+  evaluateTodoResumeConditions, todoResumeClockDeadline, TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION,
   resumeConditionHasKnownPendingTarget,
 } from "./resume_condition.ts";
 
@@ -178,9 +178,16 @@ function successorWaits(resumeBlocked: readonly Item[], deferredItems: readonly 
     .filter((entry) => {
       const lane = claimLane(entry, agent);
       const condition = jsonObject(entry.payload.resume_condition);
+      const targetClaim = readAgent(condition?.target_claimed_by);
+      const selfBlockedAdvancementTarget = entry.diagnosis?.kind === "todo_done" &&
+        (condition?.target_status ?? entry.targetStatus) === "blocked" &&
+        (condition?.target_task_class ?? entry.targetClass) === "advancement_task" &&
+        (targetClaim === null || targetClaim === agent);
       return entry.payload.task_class === "advancement_task" &&
         (lane === "current_agent" || lane === "unclaimed") && entry.resume !== null &&
         condition?.satisfied === false && entry.diagnosis?.state === "pending" &&
+        entry.diagnosis.kind !== "pr_merged" &&
+        !selfBlockedAdvancementTarget &&
         (entry.diagnosis.kind !== "monitor_changed" ||
           resumeConditionHasKnownPendingTarget(condition, entry.payload));
     }).map((entry) => ({ ...entry, payload: {
@@ -338,10 +345,7 @@ function blockedVisibility(resumeBlocked: Item[], monitorItems: Item[], options:
   } : {};
 }
 
-/** One read-only decision for quota lanes, replan candidates and exact waits.
- * No mutation, claim, lease grant, monitor poll, or recovery effect is emitted. */
-export function projectTodoResumePlanning(value: unknown): JsonObject {
-  const request = requireJsonObject(value, "resume planning request");
+function planningSources(request: JsonObject) {
   if (request.schema_version !== RESUME_PLANNING_REQUEST &&
       request.schema_version !== REFERENCED_RESUME_PLANNING_REQUEST) {
     throw new EffectRuntimeRequestError("resume planning schema mismatch");
@@ -354,7 +358,30 @@ export function projectTodoResumePlanning(value: unknown): JsonObject {
       return request.records.map(item);
     })()
     : null;
-  const sources = decodeSources(request.sources, records);
+  return decodeSources(request.sources, records);
+}
+
+/** Read candidates from the compact history snapshot, including deadlines now due. */
+export function blockedSuccessorDeadlines(request: JsonObject, agent: string) {
+  const sources = planningSources(request);
+  return unique([...sources.items, ...sources.backlog_items, ...sources.first_open_items,
+    ...sources.resume_blocked_items]).flatMap(entry => {
+    const lane = claimLane(entry, agent);
+    const todoId = id(entry.id);
+    if (!todoId || !entry.resume || entry.status !== "blocked" || entry.done ||
+        entry.payload.task_class !== "advancement_task" ||
+        (entry.payload.archive_state != null && entry.payload.archive_state !== "active") ||
+        (lane !== "current_agent" && lane !== "unclaimed")) return [];
+    const deadline = todoResumeClockDeadline({...entry.payload, resume_when: entry.resume});
+    return deadline === null ? [] : [{todoId, resumeWhen: entry.resume, deadline}];
+  });
+}
+
+/** One read-only decision for quota lanes, replan candidates and exact waits.
+ * No mutation, claim, lease grant, monitor poll, or recovery effect is emitted. */
+export function projectTodoResumePlanning(value: unknown): JsonObject {
+  const request = requireJsonObject(value, "resume planning request");
+  const sources = planningSources(request);
   diagnoseSources(sources);
   const display: DisplayOptions = {
     agent: optionalNonEmptyString(request.agent_id, "agent_id"),

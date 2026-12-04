@@ -254,6 +254,14 @@ def _evaluate_semantic_unit_fold(
 
     replacement_tokens = _opt_int(fold_req.get("replacement_tokens"))
     raw_receipt = fold_req.get("completion_receipt")
+    raw_caps = fold_req.get("supported_capabilities")
+    supported_caps = _as_str_list(raw_caps) if isinstance(raw_caps, (list, tuple)) else None
+    raw_host_id = fold_req.get("host_id")
+    raw_iter = fold_req.get("iteration_context")
+    raw_action = fold_req.get("session_action")
+    raw_forced = fold_req.get("forced_session_mode")
+    raw_surface = fold_req.get("surface_op")
+
     def call_fold(
         *,
         rep_tokens: int | None,
@@ -284,6 +292,12 @@ def _evaluate_semantic_unit_fold(
             quiescent_boundary=quiescent,
             failure_facts=_as_str_list(fold_req.get("failure_facts")),
             open_obligations=_as_str_list(fold_req.get("open_obligations")),
+            host_id=str(raw_host_id) if isinstance(raw_host_id, str) and raw_host_id else None,
+            supported_capabilities=supported_caps,
+            iteration_context=str(raw_iter) if isinstance(raw_iter, str) and raw_iter else None,
+            session_action=str(raw_action) if isinstance(raw_action, str) and raw_action else None,
+            forced_session_mode=str(raw_forced) if isinstance(raw_forced, str) and raw_forced else None,
+            surface_op=str(raw_surface) if isinstance(raw_surface, str) and raw_surface else None,
         )
 
     if replacement_tokens is None and baseline_tokens is not None and tokenizer_meta is not None:

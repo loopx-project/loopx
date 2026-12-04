@@ -1042,38 +1042,3 @@ test('a queued human turn goes before wake letters and a batch does not echo bac
     }
   } finally { await h.close(); }
 });
-
-test('manual handover moves collaboration and pending member returns, with an explicit opt-out', async () => {
-  const h = await setup();
-  try {
-    await h.team.enable(h.root.id);
-    await h.team.command(h.root.id, spawn('worker', 'claude', 'LOOCHAT_PROGRESS_WORK'));
-    await wait(() => h.team.view(h.root.id)!.messages.some(d => d.kind === 'result'));
-    const key = h.team.environment(h.root.id)!.LOOCHAT_TEAM_KEY;
-    const response = await h.api(`/api/threads/${h.root.id}/handover-thread`, { agent: 'pi' });
-    assert.equal(response.status, 201);
-    const next = await response.json() as { id: string };
-    assert.equal(h.team.metadata(h.root.id)?.retired, true);
-    assert.equal(h.team.metadata(next.id)?.rootId, next.id);
-    assert.ok(h.team.view(next.id)!.messages.some(d => d.to === next.id && d.kind === 'result' && d.state === 'queued'));
-    assert.throws(() => h.team.caller(key), (e: unknown) => e instanceof HttpError && e.status === 409 && e.message.includes(next.id.slice(0, 8)));
-    const separate = await h.api(`/api/threads/${next.id}/handover-thread`, { agent: 'pi', takeTeam: false });
-    assert.equal(separate.status, 201);
-    assert.equal(h.team.metadata((await separate.json() as { id: string }).id), undefined);
-    assert.equal(h.team.metadata(next.id)?.retired, undefined);
-  } finally { await h.close(); }
-});
-
-
-test('manual handover cannot retire a collaboration seat while its turn is running', async () => {
-  const h = await setup();
-  try {
-    await h.team.enable(h.root.id);
-    await h.manager.startTurn(h.root.id, { text: 'slow' });
-    const before = h.manager.listThreads().length;
-    const response = await h.api(`/api/threads/${h.root.id}/handover-thread`, { agent: 'pi' });
-    assert.equal(response.status, 409);
-    assert.equal(h.team.metadata(h.root.id)?.retired, undefined);
-    assert.equal(h.manager.listThreads().length, before);
-  } finally { await h.close(); }
-});

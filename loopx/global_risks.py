@@ -10,6 +10,9 @@ from importlib import import_module
 from pathlib import Path
 from typing import Any, Protocol, cast
 
+from .control_plane.presentation.global_manager_contract import (
+    GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION,
+)
 from .control_plane.effect_runtime import effect_runtime_result
 from .control_plane.projection_envelope_facts import render_projection_envelope_markdown
 
@@ -166,7 +169,7 @@ def build_global_risks_error(
     except Exception:
         # Node failure cannot render its own error; retain the public wire codec.
         return {
-            "ok": False, "schema_version": "global_manager_command_response_v0",
+            "ok": False, "schema_version": GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION,
             "generated_at": observed_at, "request": _transport_error_request(time_range),
             "error_code": _redact_text(error_code, limit=120), "error": _redact_text(error),
             "omissions": ["Raw/private failure details and local paths were intentionally omitted."],

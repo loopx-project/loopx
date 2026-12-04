@@ -1,7 +1,7 @@
 /** Missing-checkpoint commit. Index/source claims survive the requesting CLI;
  * the real provider fence lasts through the synchronous durable append. */
 import {createHash} from "node:crypto";
-import {closeSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, writeFileSync} from "node:fs";
+import {closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, writeFileSync} from "node:fs";
 import {basename, dirname, extname, isAbsolute, join, relative, resolve, sep} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
 import {settlementIdentity, settlementIdentityPayload} from "../effect_program.ts";
@@ -39,8 +39,35 @@ function isExclusiveRegularFile(stats: { isFile(): boolean; nlink: number }): bo
   return stats.isFile() && stats.nlink === 1;
 }
 
+function readExclusiveHistory(path: string, label: string): Buffer {
+  let linked: ReturnType<typeof lstatSync> | null = null;
+  try { linked = lstatSync(path); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  if (linked?.isSymbolicLink()) unknown(`${label} must not be a symbolic link`);
+  if (linked && !isExclusiveRegularFile(linked)) {
+    unknown(linked.isFile() ? `${label} must not be a hard link` : `${label} is not a regular file`);
+  }
+  let descriptor: number;
+  try { descriptor = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ELOOP") unknown(`${label} must not be a symbolic link`);
+    throw error;
+  }
+  try {
+    const opened = fstatSync(descriptor);
+    if (!isExclusiveRegularFile(opened)) {
+      unknown(opened.isFile() ? `${label} must not be a hard link` : `${label} is not a regular file`);
+    }
+    if (
+      linked && (linked.dev !== 0 || linked.ino !== 0) &&
+      (opened.dev !== linked.dev || opened.ino !== linked.ino)
+    ) unknown(`${label} changed before it was read`);
+    return readFileSync(descriptor);
+  } finally { closeSync(descriptor); }
+}
+
 function indexBytes(path: string): Buffer {
-  const bytes = readFileSync(path);
+  const bytes = readExclusiveHistory(path, "checkpoint index");
   // The ordinary history reader tolerates damaged rows. A commit cannot infer
   // absence from that reader or append behind a torn (even JSON-valid) tail.
   if (bytes.length && bytes[bytes.length - 1] !== 10) unknown("checkpoint index has an incomplete tail");

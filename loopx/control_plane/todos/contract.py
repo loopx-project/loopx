@@ -911,7 +911,10 @@ _TODO_METADATA_FIELD_SCHEMA = (
     ),
     *(
         _TodoMetadataField(key, _nonempty_metadata_text, write_normalizer=_truthy_value)
-        for key in ("note", "evidence", "reason", "completed_at", "updated_at", "completion_turn_key", "completion_receipt_id")
+        for key in (
+            "note", "evidence", "reason", "created_at", "completed_at", "updated_at",
+            "completion_turn_key", "completion_receipt_id",
+        )
     ),
     # The declaration digest includes exact command arguments and label text.
     # Percent encoding keeps these values within one Markdown comment line.
@@ -1091,6 +1094,7 @@ def format_todo_metadata_line(
     validation_label: str | None = None,
     validation_timeout_seconds: str | None = None,
     reason: str | None = None,
+    created_at: str | None = None,
     completed_at: str | None = None,
     updated_at: str | None = None,
     superseded_by: str | None = None,

@@ -1,6 +1,8 @@
 """Real local CLI: reread only the decision after a relevant source changes."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -9,9 +11,58 @@ import sys
 
 import pytest
 
+from loopx.control_plane.effect_runtime import restart_effect_runtime
+from loopx.entrypoint import main as entrypoint_main
 from tests.control_plane.test_quota_settlement_cli import (
-    AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, REPO_ROOT, _run_cli, _write_fixture, _spend_run_count,
+    AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, REPO_ROOT, _run_cli as _orig_run_cli,
+    _write_fixture, _spend_run_count,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _run_cli_in_process(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path = REPO_ROOT,
+    raw_guard: bool = True,
+) -> tuple[int, dict]:
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    argv = [
+        "--registry", str(registry_path),
+        "--runtime-root", str(runtime),
+        "--format", "json",
+        *args,
+    ]
+    out, err = io.StringIO(), io.StringIO()
+    prev_cwd = os.getcwd()
+    try:
+        os.chdir(cwd)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = entrypoint_main(argv)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+    finally:
+        os.chdir(prev_cwd)
+    return rc, json.loads(out.getvalue())
+
+
+@pytest.fixture(autouse=True)
+def _in_process_quota_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tests.control_plane.test_quota_settlement_cli as settlement_cli
+
+    monkeypatch.setattr(settlement_cli, "_run_cli", _run_cli_in_process)
+    monkeypatch.setitem(globals(), "_run_cli", _run_cli_in_process)
+
+
+_run_cli = _orig_run_cli
 
 
 def _missing(root: Path, *, provider: str = "sqlite"):
@@ -37,10 +88,10 @@ def test_checkpoint_recovery_is_not_a_fresh_turn_preflight(tmp_path):
     project, runtime, registry = _write_fixture(tmp_path, provider="sqlite")
     binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
                "--todo-id", TODO_ID, "--turn-instance-id", TURN_ID)
-    rc, admitted = _run_cli(registry, runtime, "quota", "should-run",
-                            "--codex-app", *binding,  cwd=project)
+    rc, admitted = _orig_run_cli(registry, runtime, "quota", "should-run",
+                                  "--codex-app", *binding, cwd=project)
     assert rc == 0, admitted
-    rc, recovery = _run_cli(registry, runtime, "checkpoint-context", *binding, cwd=project)
+    rc, recovery = _orig_run_cli(registry, runtime, "checkpoint-context", *binding, cwd=project)
     assert rc == 1, recovery
     assert recovery["error"] == "checkpoint-context requires the original committed Turn writeback"
     assert _spend_run_count(runtime) == 0

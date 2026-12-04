@@ -245,10 +245,8 @@ benchmark 机制与管家路由继续独立可选。这选定 R2 的目标，现
 已有 TypeScript 进程监督器的原始 stdio relay。公开 `loopx.file_lock` API
 继续负责 provider 私有状态的锁与原子写入。两种 import 都不授予工作权限。
 
-MemT 只使用这两个公开模块，不能直接 import executor 或其他内核私有模块。
-这是明确的接入接缝，不是任意包到内核 import 的许可；import ratchet 钉住这两条
-边。Ark/JEV 的既有私有边仍是迁移积压，不新增豁免。facade 只转发现有行为，
-不能复制候选、验收、进程生命周期或文件锁决策。
+Ark 和 MemT 通过这两个公开模块接入，import ratchet 分别记录两条依赖。Finance 和 JEV
+仍有已记录的私有依赖待迁移。候选构造、验收、进程生命周期和文件锁由各自现有的 owner 负责。
 
 独立安装的 Codex provider-routing host 通过
 `loopx.extensions.chat_service_guard` 接入其已有、已获授权的托管 Chat consumer
@@ -266,6 +264,22 @@ Turn，而该栅栏也不读取入口收据账本。于是只有一条待处理�
 stdio relay 在父进程 EOF、SIGTERM 或 SIGINT 时取消所持进程组，并等待已有
 监督器完成回收再退出。POSIX 进程组行为与 Windows 尽力而为的进程树回收仍沿用
 原资格边界。这是进程监督，不是沙箱；操作者选择的工具只保有原先获准的效果。
+
+已配置的本地调用方可以通过 `start-goal --execute` 在新项目中提交一句目标并运行首个受验收任务。
+选择 `--host codex-cli` 后，入口直接使用 PATH 上已安装的 Codex CLI，默认工具只读。
+显式传入 `--write-dir` 时，将项目内的一个目录绑定为 Goal 和 Task 的写范围。原生适配器使用
+仅对本次运行生效的 Codex 权限配置，把文件写入限制在该目录。检查器及验证规则放在目录外。
+通用入口接受调用方批准的适配器。两条路径都使用调用方提供的独立检查，并沿原执行器恢复。
+首次注册时会检查所选的 Codex 可执行文件。对于适配器和检查命令，POSIX 按任务工作目录
+解析路径，Windows 检查显式的绝对路径。程序不可用时，在创建本地 Goal 状态或派发任务前提示调用方修正
+启动配置并重试。即使 Effect daemon 已在运行，首次注册也会检查调用端的 Node。
+缺失或版本过低时返回 `node_unavailable`，提示准备运行时后重试原命令。
+入口复用既有 Goal、Todo、租约和 Turn 的 owner，运行状态默认保存在项目内。
+注册先记录原始操作和存储目标，再写入初始状态。
+中断后，原请求可以在权威 owner 仍需要初始状态时补写缺失的文件，并续接原任务和 Turn。
+原生入口的操作身份记录所选宿主及批准的目录，已有通用入口继续沿原身份恢复。
+已结算的工作沿原记录回读，即使原程序已移除。
+交互式宿主和已连接项目继续使用现有的引导入口。
 
 ### 职责与安装验收
 
@@ -490,10 +504,10 @@ parsing、global options、输出、错误与 exit code 合格；不兼容版本
 | --- | --- | --- | --- |
 | 顶层模块数量不增长 | `tests/architecture/test_top_level_module_budget.py` | `len(loopx/*.py) > max_top_level_modules` 时失败 | 不评判模块质量 |
 | 迁移后旧 import 仍可用 | 对每个迁移公开名字的 import 测试 | 通过并发出一次 `DeprecationWarning` | 仅一个 minor 版本 |
-| 无 Node 的仅内核安装 | 无 Node 的 runner 上 package-smoke：`pip install loopx-core && loopx --help && loopx status --format json` | 退出码 0 | 不含有副作用命令 |
-| 无 Node 的有副作用命令类型化失败 | 同一 runner：`loopx heartbeat-prompt ...` | `node_unavailable` 诊断，非零退出 | — |
+| 无 Node 的仅内核安装 | 只安装 Core wheel。Node 不可用且无运行中的 Effect runtime 时，在新项目和有效空 registry 下执行 `loopx --help` 和 `loopx status --format json` | 退出码 0，报告零个 Goal，并提示投影签封不可用 | 完整 Goal 状态和投影缓存操作仍需 Effect runtime |
+| 无 Node 的有副作用命令类型化失败 | 在同样的运行时条件下，对干净项目运行 `loopx --format json connect --project . --no-global-sync` | 返回 `node_unavailable` 诊断，非零退出，且未创建 registry | 只生成提示词的命令可以在无需 Effect runtime 的情况下完成 |
 | 缺失 capability 包 = off state | 仅安装 `loopx-core`；`loopx capability list` | capability 报告不可用，核心命令不受影响 | — |
-| 无内核真相重复 | import 边界测试 + 审查 `packages/*/src` 是否 import 内核私有模块；过渡守卫：`tests/architecture/test_package_kernel_import_ratchet.py` 钉住每一个 `loopx.*` import，未经评审的新边失败，退役的边必须在同一 PR 降低 pin | 零内核私有违规 | 仅静态 import。Ark、Finance、JEV 的 13 条既有边仍作为迁移积压跟踪，与 MemT 的 2 条受支持公开接入边区分。守卫变绿不消除积压，也不满足本行；受支持的公开边不要求消失 |
+| 无内核真相重复 | import 边界测试 + 审查 `packages/*/src` 是否 import 内核私有模块；过渡守卫：`tests/architecture/test_package_kernel_import_ratchet.py` 钉住每一个 `loopx.*` import，未经评审的新边失败，退役的边必须在同一 PR 降低 pin | 零内核私有违规 | 仅静态 import。Ark 和 MemT 使用受支持的公开宿主接口。Finance 和 JEV 仍有已记录的迁移积压。验收要求清理私有依赖，并通过 import ratchet |
 | meta-package 一致性 | `pip install loopx` 后跑现有完整 smoke | 与拆分前 smoke 一致 | — |
 
 以上七条结构性验收继续约束对应迁移/打包里程碑。运行时与旅程资格增加以下条目。
