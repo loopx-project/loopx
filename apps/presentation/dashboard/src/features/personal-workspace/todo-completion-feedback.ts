@@ -45,6 +45,10 @@ export function completedActionFeedback(
   if (proposal.actionKind === "todo.create") {
     return t(proposal.reviewPlan?.taskExecution ? "feedback.taskStartRequested" : "feedback.taskCreated");
   }
+  if ((proposal.actionKind === "monitor.create" || proposal.actionKind === "monitor.update")
+    && proposal.reviewPlan?.monitorSignalScope?.status === "preserved_current") {
+    return t("feedback.monitorScopePreserved", { title: proposal.title });
+  }
   return proposal.actionKind === "todo.update" && proposal.todoOperation === "complete"
     ? t("feedback.todoMarkedComplete")
     : t("feedback.completed", { title: proposal.title });

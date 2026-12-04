@@ -9,14 +9,14 @@ export class CoreError extends Error {
   constructor(readonly status: number, message: string, readonly code?: string, readonly body?: unknown) { super(message); }
 }
 
-export async function coreJson<T = any>(path: string, init: { method?: string; body?: unknown } = {}, core: URL = coreUrl()): Promise<T> {
+export async function coreJson<T = any>(path: string, init: { method?: string; body?: unknown; timeoutMs?: number } = {}, core: URL = coreUrl()): Promise<T> {
   let res: Response;
   try {
     res = await fetch(new URL(path, core), {
       method: init.method ?? (init.body === undefined ? 'GET' : 'POST'),
       headers: init.body === undefined ? undefined : { 'Content-Type': 'application/json' },
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
-      signal: AbortSignal.timeout(60000),
+      signal: AbortSignal.timeout(init.timeoutMs ?? 60000),
     });
   } catch (err) {
     throw new CoreError(502, `LoopX 核心不可用（${core.origin}）：${err instanceof Error ? err.message : err}`, 'loopx_core_unavailable');
@@ -66,6 +66,8 @@ export interface GoalDraft {
   boundary: string;
   goalAgentId: string;
   workspaceRef: string;
+  /** Verified absolute directory inside LOOCHAT_WORKDIRS, passed when the Core has not pre-granted it via --scan-path. */
+  workspacePath?: string;
   /** In the core's words (see corePermission). */
   permission: string;
   operationId: string;
@@ -101,6 +103,7 @@ export function goalCreateRequest(d: GoalDraft) {
       agent_id: d.goalAgentId,
       permission: d.permission,
       workspace_ref: d.workspaceRef,
+      ...(d.workspacePath ? { workspace_path: d.workspacePath } : {}),
       heartbeat: { enabled: false, cadence: '1d', timezone: 'Asia/Shanghai' },
       stop_condition: 'goal_complete',
       open_session: false,

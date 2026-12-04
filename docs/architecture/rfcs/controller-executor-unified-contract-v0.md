@@ -1014,6 +1014,11 @@ comparison and cannot explain away a C1 regression.
 The [shared mechanism RFC checkpoint](mechanism-convergence-and-learning-loop-v0.md#9-composition-validation-and-acceptance)
 records the installed File and SQLite checks for saved and new Turn readback
 across removal and reinstallation of the matching Research wheel.
+Use the mechanism RFC's [matched local engineering workflows](mechanism-convergence-and-learning-loop-v0.md#local-matched-acceptance-for-engineering-workflows)
+for this delivery. Their conclusions apply to the measured cases and observed
+costs. The Lark checks cover the local adapter's receipt validation and recovery
+of the original event after a lost response. Live Lark delivery and provider
+recovery remain unverified. Default adoption still requires the qualification below.
 
 Local File and SQLite checks cover Worker adoption, independent validation and
 return to the original conversation after settlement recovery. The candidate
@@ -1606,34 +1611,36 @@ in [the small-kernel RFC](monorepo-distribution-split-v0.md).
 All C1–C9 and related convergence PRs enforce the following gates (paired with
 [the small-kernel subtraction gate](monorepo-distribution-split-v0.md#subtraction-gate)):
 
-1. **Retire pre-Turn pilot CLI subcommands and top-level modules.** Delete the
-   superseded pre-Turn `codex-cli-*` pilot/proof subcommands (`15` pilot/proof
-   commands superseded by `loopx turn` via `turn_driver/codex_cli.py`,
-   `start-goal`, and `codex_app` heartbeat — `14` with zero non-pilot production
-   callers plus `codex-cli-session-probe` referenced only as a prompt hint in
-   `loopx/project_prompt.py`), the `4` top-level `loopx/codex_cli_*.py` modules
-   (`3,767` LOC), and their `6` `loopx/cli_commands/starter_*.py` wrappers (`859`
-   LOC), keeping live `codex-cli-bootstrap-message` and `turn_driver/codex_cli.py`.
-2. **Consolidate remaining top-level packages and ratchet strictly downward.**
-   Migrate the remaining `20` top-level `loopx/chat_*.py` modules (`20,562` LOC)
-   into `loopx/chat/` and `9` `loopx/*_goal_mode/` packages (`59` files /
-   `17,655` lines; `33` `.py` / `7,062` LOC) into `loopx/hosts/`, decrementing
-   `max_top_level_modules` in [`top_level_module_budget.json`](../../../tests/architecture/top_level_module_budget.json)
-   (currently `127`) in the same PR as every deleted or moved top-level module.
-3. **Prune unreferenced `examples/` and source-text-pinning smokes.** Remove
-   unreferenced scripts under `examples/` (`200` unreferenced `.py` scripts /
-   `45,504` LOC; `209` scripts / `47,325` LOC across `.py/.sh/.mjs/.js/.ts` on
-   `main@f15ebdd16b`) and retire the `14` source-text-pinning
-   `examples/cli-*-command-modularization-smoke.py` checks that assert internal
-   Python names instead of shipped CLI behavior per [good-smokes](../../development/good-smokes.md).
+1. **Pre-Turn Codex pilot retirement landed.** [#8884](https://github.com/loopx-project/loopx/pull/8884)
+   removed the pilot subcommands, their top-level `loopx/codex_cli_*.py` modules
+   and their pilot wrappers. Keep `codex-cli-bootstrap-message`, its registration
+   and `turn_driver/codex_cli.py` for onboarding and ordinary Turns.
+2. **Consolidate the remaining top-level owners.** At `main@dc0505ea3a`, eight
+   `loopx/chat_*.py` modules and five `loopx/*_goal_mode/` directories remain.
+   Antigravity and DSH already use `loopx/hosts/` for ordinary execution. Their
+   top-level packages still serve old imports and entrypoints.
+   [#9495](https://github.com/loopx-project/loopx/pull/9495) ·
+   [#9510](https://github.com/loopx-project/loopx/pull/9510).
+   For each removed or moved top-level Python module, decrement
+   [`max_top_level_modules`](../../../tests/architecture/top_level_module_budget.json)
+   in the same PR. The audited limit is `111`.
+3. **Audit remaining examples by consumer and assertion.**
+   [#9073](https://github.com/loopx-project/loopx/pull/9073) already removed
+   source-name assertions from the version, control-plane and worker-bridge
+   smokes. Preserve their remaining CLI behavior checks or equivalent coverage
+   before deleting scripts. Check current references and required failure
+   cases for other candidates under [good-smokes](../../development/good-smokes.md).
 4. **Bound RFC and ledger growth.** Record changes as compact normative
    boundary, invariant, retirement, and evidence tables rather than
    multi-thousand-line chronological diaries.
-5. **Exit-gate every compatibility view.** Any transitional `v0` projection
-   (`loopx_turn_envelope_v0`, `raw_quota_turn_view`), `legacy_fallback` path, or
-   off-mode flag (`--context-delivery off`) MUST name its active consumer,
-   observability counter, and deletion milestone. C1/C9 convergence is incomplete
-   until duplicate normal producers and combinatorial flags are deleted.
+5. **Exit-gate every compatibility view.** Saved Turn journals still use the
+   historical envelope decoder in `turn_driver/driver.py` and
+   `turn_driver/settlement.py`. The explicit `--context-delivery off` control
+   still selects full inline presentation for ordinary quota callers. Keep
+   both paths while saved attempts or supported rollback depend on them. Each
+   removal needs a named consumer, an observable usage count and a retirement
+   milestone backed by historical replay and rollback. C1/C9 convergence
+   requires retiring duplicate normal producers and combinatorial flags.
 
 ## 12. Open decisions
 
