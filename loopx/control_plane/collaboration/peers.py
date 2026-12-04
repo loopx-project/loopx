@@ -761,13 +761,13 @@ def read_inbox(
         child_result["acknowledge_command"] = render_host_cli_command(command)
 
     if not snapshot.get("completed"):
-        work = receiver_work_observations(root, registry, result["items"])
         # Input hashing remains outside Goal lifetime admission.
         for item in result["items"]:
             if item.get("brief"):
                 item["input_readiness"] = _input_readiness_for_goal(
                     registry, goal_id, observed_goal, item["brief"], workspace=workspace,
                 )
+        work = receiver_work_observations(root, registry, result["items"])
         with collaboration_goal_scope(
             registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=observed_goal_ref,
         ) as goal_scope:
