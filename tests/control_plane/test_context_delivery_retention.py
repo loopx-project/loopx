@@ -497,6 +497,9 @@ def test_failsafe_on_missing_root_permission_error_and_concurrent_deletion_race(
 def test_callsite_integration_and_dry_run_preservation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from loopx.cli_commands import quota_result_delivery
+
+    monkeypatch.setattr(quota_result_delivery, "compose_quota_work_contract", lambda payload, *args, **kwargs: payload)
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY_MIN_AGE_SECONDS", "60")
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY_KEEP_RECENT", "1")
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS", "0")

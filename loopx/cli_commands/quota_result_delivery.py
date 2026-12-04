@@ -451,16 +451,6 @@ def _publish_quota_result(
             }
             if additions:
                 payload = attach_complete_turn_context(payload, additions)
-        else:
-            attach_reward_memory_recall_after_should_run(
-                payload,
-                quota_command=args.quota_command,
-                heartbeat_turn_id=heartbeat_turn_id,
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-                decision=pre_contract_decision,
-            )
     captured_digest = capture_decision(
         capture_directory,
         payload,
@@ -530,11 +520,6 @@ def _publish_quota_result(
         args,
         detail_sections,
         scheduler_context,
-        captured_decision_path=(
-            str(capture_directory / "decision.json")
-            if capture_directory is not None
-            else None
-        ),
     )
     succeeded = bool(payload.get("ok"))
     # Handoff releases the immutable original before any presentation. Native
