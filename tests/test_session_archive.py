@@ -1,0 +1,281 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import time
+
+import pytest
+
+from loopx.capabilities.native_chat.session_archive import (
+    CHAT_SESSION_ARCHIVE_MANIFEST_SCHEMA_VERSION,
+)
+from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
+
+
+def _make_store(tmp_path: Path) -> ChatSessionStore:
+    return ChatSessionStore(tmp_path / "runtime", startup_maintenance=False)
+
+
+def _create_steward_session(store: ChatSessionStore) -> dict[str, object]:
+    session = store.create_session(
+        goal_id="steward-test-goal",
+        agent_id="codex",
+        adapter_kind="codex",
+        upstream_thread_id="thread-archive-test-001",
+        channel_id="manager.archive-test",
+    )
+    session_path = store._session_path(str(session["session_id"]))
+    payload = json.loads(session_path.read_text(encoding="utf-8"))
+    payload["steward_context"] = {"binding_id": "binding-test-001"}
+    payload["native_working_checkpoint"] = {
+        "thread_id": "thread-archive-test-001",
+        "turn_id": "turn-0001",
+    }
+    payload["answer_review"] = False
+    session_path.write_text(json.dumps(payload), encoding="utf-8")
+    return payload
+
+
+def _seed_terminal_turn(
+    store: ChatSessionStore,
+    session_id: str,
+    turn_id: str,
+    *,
+    status: str = "completed",
+    completed_at: str,
+    with_events: bool = True,
+    with_stale_locks: bool = True,
+) -> None:
+    turns_dir = store._session_dir(session_id) / "turns"
+    turns_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": CHAT_TURN_SCHEMA_VERSION,
+        "session_id": session_id,
+        "turn_id": turn_id,
+        "client_turn_id": f"client-{turn_id}",
+        "status": status,
+        "created_at": completed_at,
+        "completed_at": completed_at,
+        "last_activity_at": completed_at,
+    }
+    (turns_dir / f"{turn_id}.json").write_text(json.dumps(payload), encoding="utf-8")
+    if with_events:
+        (turns_dir / f"{turn_id}.events.jsonl").write_text(
+            json.dumps({"event_id": f"ev-{turn_id}", "kind": "turn.completed"}) + "\n",
+            encoding="utf-8",
+        )
+    if with_stale_locks:
+        for suffix in (".json.lock", ".events.jsonl.lock", ".execution.lock"):
+            (turns_dir / f"{turn_id}{suffix}").write_text("stale", encoding="utf-8")
+
+
+@pytest.mark.parametrize("blocking_mode", ["active_turn_id", "running_turn", "queued_turn", "starting_turn"])
+def test_archive_refuses_when_active_or_queued_turns_exist(tmp_path: Path, blocking_mode: str) -> None:
+    store = _make_store(tmp_path)
+    session = _create_steward_session(store)
+    session_id = str(session["session_id"])
+
+    for idx in range(6):
+        turn_id = f"turn-{idx:04d}"
+        _seed_terminal_turn(store, session_id, turn_id, completed_at=f"2026-12-01T00:0{idx}:00Z")
+        store.append_message(session_id, role="user", text=f"msg {idx}", turn_id=turn_id)
+
+    messages_path = store._session_dir(session_id) / "messages.jsonl"
+    before_bytes = messages_path.read_bytes()
+    turns_before = sorted(p.name for p in (store._session_dir(session_id) / "turns").iterdir())
+
+    if blocking_mode == "active_turn_id":
+        session_path = store._session_path(session_id)
+        data = json.loads(session_path.read_text(encoding="utf-8"))
+        data["active_turn_id"] = "turn-0005"
+        session_path.write_text(json.dumps(data), encoding="utf-8")
+    else:
+        status = blocking_mode.removesuffix("_turn")
+        _seed_terminal_turn(
+            store,
+            session_id,
+            "turn-blocking",
+            status=status,
+            completed_at="2026-12-01T00:10:00Z",
+            with_events=False,
+            with_stale_locks=False,
+        )
+        turns_before = sorted(p.name for p in (store._session_dir(session_id) / "turns").iterdir())
+
+    with pytest.raises(ValueError, match="active_turn_id|non-terminal"):
+        store.archive_session_history(session_id, retain_messages=2, retain_turns=2)
+
+    assert messages_path.read_bytes() == before_bytes
+    assert sorted(p.name for p in (store._session_dir(session_id) / "turns").iterdir()) == turns_before
+    assert not (store._session_dir(session_id) / "archives").exists()
+
+
+def test_archive_is_lossless_and_preserves_referenced_turns_and_session_identity(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    session = _create_steward_session(store)
+    session_id = str(session["session_id"])
+
+    # Seed 10 old-to-new turns; turn-0001 is referenced by native_working_checkpoint,
+    # and turn-0002 is referenced by a retained message even though both are older than retain_turns=3.
+    for idx in range(1, 11):
+        turn_id = f"turn-{idx:04d}"
+        _seed_terminal_turn(
+            store,
+            session_id,
+            turn_id,
+            status="completed" if idx % 2 else "failed",
+            completed_at=f"2026-12-01T00:{idx:02d}:00Z",
+        )
+
+    for idx in range(1, 9):
+        store.append_message(session_id, role="user", text=f"old message {idx}", turn_id=f"turn-{idx:04d}")
+    store.append_message(session_id, role="agent", text="recent reply referencing turn-0002", turn_id="turn-0002")
+    store.append_message(session_id, role="agent", text="latest reply", turn_id="turn-0010")
+
+    session_dir = store._session_dir(session_id)
+    session_file_before = (session_dir / "session.json").read_bytes()
+    messages_path = session_dir / "messages.jsonl"
+    original_bytes = messages_path.read_bytes()
+    original_messages = store.messages(session_id, strict=True)
+    assert len(original_messages) == 10
+
+    result = store.archive_session_history(
+        session_id,
+        retain_messages=3,
+        retain_turns=3,
+        archive_id="archive-test-run-1",
+    )
+
+    assert result["ok"] is True
+    assert result["archived"] is True
+    assert result["before_message_count"] == 10
+    assert result["archived_message_count"] == 7
+    assert result["after_message_count"] == 3
+    assert result["before_turn_count"] == 10
+    # Retained turns: newest 3 (turn-0008, turn-0009, turn-0010) + turn-0001 (checkpoint) + turn-0002 (retained message)
+    assert result["after_turn_count"] == 5
+    assert result["archived_turn_count"] == 5
+
+    # session.json must remain byte-for-byte identical.
+    assert (session_dir / "session.json").read_bytes() == session_file_before
+
+    # Byte-exact lossless concatenation check.
+    archived_path = Path(str(result["messages_archived_path"]))
+    archived_bytes = archived_path.read_bytes()
+    retained_bytes = messages_path.read_bytes()
+    assert archived_bytes + retained_bytes == original_bytes
+    assert hashlib.sha256(archived_bytes).hexdigest() == result["messages_archived_sha256"]
+
+    # Manifest verification.
+    manifest = json.loads(Path(str(result["manifest_path"])).read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == CHAT_SESSION_ARCHIVE_MANIFEST_SCHEMA_VERSION
+    assert manifest["session_id"] == session_id
+    assert manifest["messages_archived_sha256"] == hashlib.sha256(archived_bytes).hexdigest()
+    assert manifest["retained_message_count"] == 3
+    assert manifest["retained_turn_count"] == 5
+    assert manifest["before_message_bytes"] == len(original_bytes)
+    assert manifest["archived_message_bytes"] + manifest["retained_message_bytes"] == len(original_bytes)
+    assert "rollback" in manifest
+
+    # Verify turns/ retention & archived turn bundle layout.
+    turns_dir = session_dir / "turns"
+    archive_turns_dir = Path(str(result["archive_dir"])) / "turns"
+    retained_turn_jsons = sorted(p.stem for p in turns_dir.glob("*.json"))
+    archived_turn_jsons = sorted(p.stem for p in archive_turns_dir.glob("*.json"))
+    assert retained_turn_jsons == ["turn-0001", "turn-0002", "turn-0008", "turn-0009", "turn-0010"]
+    assert archived_turn_jsons == ["turn-0003", "turn-0004", "turn-0005", "turn-0006", "turn-0007"]
+    for archived_id in archived_turn_jsons:
+        assert (archive_turns_dir / f"{archived_id}.events.jsonl").exists()
+        for suffix in (".json.lock", ".events.jsonl.lock", ".execution.lock"):
+            assert not (turns_dir / f"{archived_id}{suffix}").exists()
+    # Retained turn lock files remain untouched.
+    assert (turns_dir / "turn-0010.json.lock").exists()
+
+    # Readback through ChatSessionStore only sees retained messages and ignores archives/.
+    snapshot = store.session_snapshot(session_id, strict_messages=True)
+    assert [m["message_id"] for m in snapshot["messages"]] == [m["message_id"] for m in original_messages[-3:]]
+    assert store.queued_turns(session_id) == []
+    turn, created = store.create_turn(session_id, client_turn_id="post-archive-client", message="hello")
+    assert created is True
+    assert turn["status"] == "queued"
+
+
+def test_archive_noop_when_within_retention_limits(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    session = _create_steward_session(store)
+    session_id = str(session["session_id"])
+
+    _seed_terminal_turn(store, session_id, "turn-0001", completed_at="2026-12-01T00:01:00Z")
+    store.append_message(session_id, role="user", text="only message", turn_id="turn-0001")
+
+    res = store.archive_session_history(session_id, retain_messages=10, retain_turns=10)
+    assert res["ok"] is True
+    assert res["archived"] is False
+    assert res["reason"] == "within_retention_limits"
+    assert not (store._session_dir(session_id) / "archives").exists()
+
+
+def test_archive_scales_readback_latency_after_rotation(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    session = _create_steward_session(store)
+    session_id = str(session["session_id"])
+
+    payload_text = "x" * 2048
+    for idx in range(400):
+        turn_id = f"turn-{idx:04d}"
+        _seed_terminal_turn(
+            store,
+            session_id,
+            turn_id,
+            completed_at=f"2026-12-01T{idx // 60:02d}:{idx % 60:02d}:00Z",
+            with_events=False,
+        )
+        store.append_message(session_id, role="agent", text=f"{idx}:{payload_text}", turn_id=turn_id)
+
+    t0 = time.perf_counter()
+    res = store.archive_session_history(session_id, retain_messages=20, retain_turns=10)
+    assert res["archived"] is True
+    assert res["after_message_count"] == 20
+    # 20 retained messages reference distinct turns plus turn-0001 from native_working_checkpoint.
+    assert res["after_turn_count"] == 21
+
+    t1 = time.perf_counter()
+    snap = store.session_snapshot(session_id, strict_messages=True)
+    read_ms = (time.perf_counter() - t1) * 1000
+    assert len(snap["messages"]) == 20
+    assert read_ms < 500.0
+    assert (t1 - t0) < 5.0
+
+
+def test_archive_preserves_parked_and_rejects_invalid_limits(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    session = _create_steward_session(store)
+    session_id = str(session["session_id"])
+
+    session_path = store._session_path(session_id)
+    payload = json.loads(session_path.read_text(encoding="utf-8"))
+    payload["parked_native_working"] = {"turn_id": "turn-0002"}
+    session_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    for idx in range(1, 6):
+        turn_id = f"turn-{idx:04d}"
+        _seed_terminal_turn(
+            store,
+            session_id,
+            turn_id,
+            completed_at=f"2026-12-01T00:0{idx}:00Z",
+            with_events=False,
+            with_stale_locks=False,
+        )
+        store.append_message(session_id, role="user", text=f"m{idx}", turn_id=turn_id)
+
+    with pytest.raises(ValueError, match="retain_messages"):
+        store.archive_session_history(session_id, retain_messages=-1)
+    with pytest.raises(ValueError, match="retain_turns"):
+        store.archive_session_history(session_id, retain_turns=True)
+
+    res = store.archive_session_history(session_id, retain_messages=1, retain_turns=1)
+    assert res["archived"] is True
+    retained_turns = sorted(p.stem for p in (store._session_dir(session_id) / "turns").glob("*.json"))
+    assert retained_turns == ["turn-0001", "turn-0002", "turn-0005"]

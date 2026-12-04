@@ -1766,3 +1766,35 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             ),
             "active_turn": public_chat_turn(active_turn),
         }
+
+    def invalidate_session_caches(
+        self,
+        session_id: str,
+        *,
+        archived_turn_ids: tuple[str, ...] = (),
+    ) -> None:
+        """Drop in-memory transcript/event caches after external or archive mutation."""
+        session_token = _opaque_id(session_id, field="session_id")
+        with self._paged_history_lock:
+            self._paged_history.pop(session_token, None)
+        for turn_id in archived_turn_ids:
+            self._event_cache.drop((session_token, turn_id))
+
+    def archive_session_history(
+        self,
+        session_id: str,
+        *,
+        retain_messages: int = 200,
+        retain_turns: int = 80,
+        archive_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Archive older messages and terminal turns cleanly outside ``turns/``."""
+        from .capabilities.native_chat.session_archive import archive_session_history
+
+        return archive_session_history(
+            self,
+            session_id,
+            retain_messages=retain_messages,
+            retain_turns=retain_turns,
+            archive_id=archive_id,
+        )
