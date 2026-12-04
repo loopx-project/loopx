@@ -903,7 +903,7 @@ def _run_codex_via_oar(
             prompt_result = oar_client.prompt_stream(
                 prompt_payload,
                 on_event=_on_oar_event if child_observer is not None else None,
-                timeout=(timeout_seconds + 15.0) if timeout_seconds is not None else 600.0,
+                timeout=(timeout_seconds + 15.0) if timeout_seconds is not None else None,
                 launch_guard=launch_guard,
             )
             if child_observer is not None and observed_child_count == 0:

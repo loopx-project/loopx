@@ -31,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import EllipsisType
 import uuid
 from typing import Protocol
 
@@ -694,7 +695,7 @@ class OarSessionClient:
         params: dict[str, object],
         *,
         on_event: StreamEventCallback | None = None,
-        timeout: float | None = None,
+        timeout: float | None | EllipsisType = ...,
         idle_timeout: float | None = None,
         launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> dict[str, object]:
@@ -703,8 +704,11 @@ class OarSessionClient:
 
         When ``idle_timeout`` is supplied, it is enforced against the timestamp of
         the most recent streamed event (inactivity timeout) independently of the
-        absolute ``timeout`` limit.
+        absolute ``timeout`` limit. Explicit None disables the absolute limit.
+        An omitted timeout uses the client default when there is no idle limit.
         """
+        if isinstance(timeout, EllipsisType):
+            timeout = self._timeout if idle_timeout is None else None
         connect_timeout = self._timeout if timeout is None else max(1.0, timeout)
         endpoint, sock = self._open_dedicated_socket(connect_timeout)
         buf = bytearray()
@@ -721,11 +725,7 @@ class OarSessionClient:
             with launch_guard() if launch_guard is not None else nullcontext():
                 sock.sendall(wire)
             now = time.monotonic()
-            hard_deadline = (
-                (now + timeout)
-                if timeout is not None
-                else (now + self._timeout if idle_timeout is None else None)
-            )
+            hard_deadline = now + timeout if timeout is not None else None
             idle_deadline = (now + idle_timeout) if idle_timeout is not None else None
             while True:
                 nl = buf.find(b"\n")

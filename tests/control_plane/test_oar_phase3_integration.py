@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 import sys
@@ -258,6 +258,7 @@ def test_opencode2_goal_worker_cli_routes_oar_engine_while_keeping_api_default(
         ("host_config", {"features": {"apps": False}}),
         ("execution_mode", True),
         ("has_history_import", True),
+        ("requires_native_turn_options", True),
     ],
 )
 def test_codex_chat_oar_eligibility_fails_closed_for_every_isolation_flag(
@@ -388,11 +389,17 @@ def _write_fake_direct_codex_app_server(tmp_path: Path, log_path: Path) -> Path:
         "        result = {'userAgent': 'fake-codex/0.120.0'}\n"
         "    elif method == 'thread/start':\n"
         "        result = {'thread': {'id': 'direct-thread-1'}, 'model': 'gpt-5.4', 'reasoningEffort': 'medium'}\n"
+        "    elif method == 'turn/start':\n"
+        "        result = {'turn': {'id': 'direct-turn-1'}}\n"
         "    elif method in {'thread/name/set', 'thread/inject_items'}:\n"
         "        result = {}\n"
         "    else:\n"
         "        result = {}\n"
         "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': req_id, 'result': result}) + '\\n')\n"
+        "    if method == 'turn/start':\n"
+        "        for method, params in [('item/agentMessage/delta', {'delta': 'Ready.'}),\n"
+        "                               ('turn/completed', {'turn': {'status': 'completed'}})]:\n"
+        "            print(json.dumps({'method': method, 'params': params}))\n"
         "    sys.stdout.flush()\n",
         encoding="utf-8",
     )
@@ -481,6 +488,45 @@ def test_codex_app_server_adapter_start_oar_empty_history_and_direct_fallback_fo
         injected = next(row for row in recorded if row["method"] == "thread/inject_items")
         assert len(injected["params"]["items"]) == 2
     finally:
+        client.shutdown()
+        client.close_transport()
+
+
+def test_managed_native_turn_options_reach_the_direct_codex_host(tmp_path: Path) -> None:
+    rpc_log = tmp_path / "native.jsonl"
+    adapter = CodexAppServerAdapter.start(
+        codex_bin=str(_write_fake_direct_codex_app_server(tmp_path, rpc_log)),
+        work_dir=tmp_path, goal_id="managed", objective="Read the source",
+        requires_native_turn_options=True, oar_client=object(), hard_timeout_sec=5,
+    )
+    policy = {"type": "readOnly", "networkAccess": False}
+    try:
+        adapter.session._launch_guard = nullcontext
+        reply = adapter.start_native_task_turn("Read the source.", lambda *_: None, policy)
+        assert reply["message"] == "Ready."
+        calls = [json.loads(line) for line in rpc_log.read_text().splitlines()]
+        turn = next(call["params"] for call in calls if call["method"] == "turn/start")
+        assert turn["sandboxPolicy"] == policy
+    finally:
+        adapter.close_session()
+
+
+def test_ordinary_oar_chat_rejects_unsupported_turn_options_before_publication(tmp_path: Path) -> None:
+    client = _scripted_client(tmp_path)
+    adapter = CodexAppServerAdapter.start(
+        codex_bin="codex", work_dir=tmp_path, goal_id="ordinary", objective="Read the source",
+        oar_client=client, oar_runtime_id="scripted", oar_scripted_turns=[{"text": "Ready."}],
+    )
+    events = []
+    try:
+        with pytest.raises(CodexChatAgentError) as exc:
+            adapter.session.send("Read the source.", sandbox_policy={"type": "readOnly", "networkAccess": False},
+                                 on_event=lambda kind, _payload: events.append(kind))
+        assert exc.value.error_code == "unsupported_configuration"
+        assert events == []
+        assert adapter.start_turn("Continue.", lambda *_: None)["message"] == "Ready."
+    finally:
+        adapter.close_session()
         client.shutdown()
         client.close_transport()
 
@@ -577,6 +623,38 @@ def test_codex_oar_model_confirmation_requires_observed_settings(
             with pytest.raises(CodexChatAgentError) as exc_info:
                 observed_model_settings(adapter, requested_model="selected-model", requested_effort="high")
             assert exc_info.value.error_code == "unsupported_configuration"
+    finally:
+        adapter.close_session()
+
+
+@pytest.mark.parametrize("terminal", [
+    {"kind": "handled", "disposition": {}},
+    {"kind": "ended"},
+])
+def test_codex_chat_oar_requires_a_completed_turn_before_publishing(
+    tmp_path: Path, terminal: dict[str, object],
+) -> None:
+    class IncompleteClient:
+        def open_session(self, *_args, **_kwargs):
+            return {"session_key": "fixture-key", "native_session_id": "fixture-thread"}
+
+        def prompt_stream(self, *_args, on_event, **_kwargs):
+            on_event({"kind": "text_delta", "text": "Partial reply."})
+            return terminal
+
+        def close_session(self, _key):
+            pass
+
+    adapter = CodexAppServerAdapter.start(
+        codex_bin="codex", work_dir=tmp_path, goal_id="fixture", objective="Check completion",
+        oar_client=IncompleteClient(),
+    )
+    events = []
+    try:
+        with pytest.raises(CodexChatAgentError) as exc:
+            adapter.start_turn("Status", lambda kind, _payload: events.append(kind))
+        assert exc.value.error_code == "protocol_error"
+        assert "answer.final" not in events
     finally:
         adapter.close_session()
 

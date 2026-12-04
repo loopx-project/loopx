@@ -230,8 +230,10 @@ class OarChatAdapter:
         outcome_kind = str(outcome.get("kind") or "")
         if run_kind == "rejected":
             code = str(prompt_result.get("code") or "")
-            if code in {"exited", "disposed"}:
-                self._unhealthy = True
+            if code in {"runtime_exited", "session_released", "disposed", "exited"}:
+                with self.lock:
+                    if self._oar_session_key == session_key:
+                        self._unhealthy = True
             reason = str(prompt_result.get("reason") or code or "prompt rejected")
             raise _oar_chat_error(
                 self.display_name,

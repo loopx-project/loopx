@@ -673,6 +673,8 @@ def test_windows_installer_promotes_release_and_runs_doctor(tmp_path: Path) -> N
     assert json.loads(launcher_pointer.read_text(encoding="utf-8")) == pointer
     release_root = Path(pointer["release_root"])
     assert release_root.is_dir()
+    subprocess.run(["node", "--input-type=module", "--eval", "await import('@botiverse/oar/brands')"],
+                   cwd=release_root / "loopx/control_plane/oar", check=True)
     expected_skills = {
         "loopx",
         *PACKAGED_HOST_SKILL_IDS,

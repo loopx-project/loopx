@@ -170,17 +170,18 @@ def test_oar_turn_rejects_unsigned_authority_before_starting(tmp_path: Path) -> 
         )
 
 
-def test_oar_runner_preserves_the_cli_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("deadline", [None, 0.125, 3.0])
+def test_oar_runner_preserves_the_cli_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deadline) -> None:
     from loopx.control_plane.turn_driver import oar_turn_host
 
     calls = []
     monkeypatch.setattr(oar_turn_host, "run_oar_turn_host", lambda request, **kwargs: calls.append(kwargs) or {})
     runner = oar_turn_host.build_oar_turn_host_runner(
-        argparse.Namespace(oar_runtime="kimi", timeout_seconds=3.0),
+        argparse.Namespace(oar_runtime="kimi", timeout_seconds=deadline),
         runtime_root=tmp_path, registry_path=tmp_path / "registry.json", project=tmp_path,
     )
     runner({})
-    assert calls[0]["timeout_seconds"] == 3.0
+    assert calls[0]["timeout_seconds"] == deadline
 
 
 def test_oar_complete_turn_resumes_through_the_public_plan(
@@ -326,6 +327,9 @@ def test_run_oar_turn_host_executes_resumes_and_enforces_goal_admission(tmp_path
                 from contextlib import nullcontext
 
                 return nullcontext()
+
+            def select_state(self, *, read_state, goal_ref_of):
+                return read_state()
 
             def require_current(self) -> None:
                 pass
@@ -493,6 +497,27 @@ def test_oar_chat_healthcheck_detects_a_removed_native_session(tmp_path: Path) -
         adapter.close_session()
         client.shutdown()
         client.close_transport()
+
+
+@pytest.mark.parametrize(("code", "can_reuse"), [
+    ("runtime_exited", False), ("session_released", False), ("disposed", False), ("busy", True),
+])
+def test_oar_chat_terminal_rejection_prevents_reuse(tmp_path: Path, code: str, can_reuse: bool) -> None:
+    class RejectedClient:
+        def open_session(self, _params):
+            return {"session_key": "known", "native_session_id": "native"}
+
+        def prompt_stream(self, *_args, **_kwargs):
+            return {"kind": "rejected", "code": code}
+
+        def call(self, _method, **_kwargs):
+            return {"sessions": [{"session_key": "known", "status": {"kind": "idle"}}]}
+
+    adapter = OarChatAdapter.start(runtime_id="scripted", display_name="Fixture", work_dir=tmp_path,
+                                   oar_client=RejectedClient())
+    with pytest.raises(CodexChatAgentError, match="rejected prompt"):
+        adapter.start_turn("Hello", lambda *_: None)
+    assert adapter.healthcheck() is can_reuse
 
 
 @pytest.mark.parametrize(("status", "exited", "expected"), [
