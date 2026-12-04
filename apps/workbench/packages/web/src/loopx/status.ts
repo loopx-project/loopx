@@ -19,6 +19,8 @@ export interface LoopxGoal {
   updatedAt: string | null;
   /** The agents the core says may work this Goal, when it says any. */
   agents: string[];
+  /** Registration in Core, independent of host eligibility. */
+  registeredAgents?: string[];
   /** The core's read-only acceptance observation: gaps, guards, next action. Null when it sent none. */
   acceptance?: Observation | null;
 }
@@ -156,6 +158,7 @@ interface RawGoal {
   activation_state?: string;
   lifecycle_phase?: string;
   updated_at?: string;
+  coordination?: { registered_agents?: unknown } | null;
   zcode_goal_eligible_agent_ids?: unknown;
   acceptance_observation?: unknown;
 }
@@ -212,6 +215,8 @@ export function parseLoopxStatus(payload: unknown): LoopxStatus {
     activationState: String(goal.activation_state ?? 'unknown'),
     lifecyclePhase: text(goal.lifecycle_phase),
     updatedAt: text(goal.updated_at),
+    ...(Array.isArray(goal.coordination?.registered_agents) && goal.coordination.registered_agents.every((id): id is string => typeof id === 'string' && !!id)
+      ? { registeredAgents: goal.coordination.registered_agents } : {}),
     agents: Array.isArray(goal.zcode_goal_eligible_agent_ids)
       ? goal.zcode_goal_eligible_agent_ids.filter((id): id is string => typeof id === 'string' && id.trim() !== '')
       : [],
