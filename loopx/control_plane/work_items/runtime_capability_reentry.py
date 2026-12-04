@@ -6,6 +6,7 @@ import shlex
 from collections.abc import Mapping
 
 from ..agents.capability_gate import runtime_capabilities_for_cli_projection
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..scheduler.execution_context import (
     SchedulerExecutionContextResolution,
     render_scheduler_execution_args,
@@ -79,21 +80,20 @@ def build_runtime_capability_reentry_packet(
         base_args.extend(["--agent-id", agent_id])
     if turn_instance_id:
         base_args.extend(["--turn-instance-id", turn_instance_id])
-    from ..effect_runtime import effect_runtime_result
-
     receipt = payload.get("heartbeat_receipt") or {}
     identity = receipt.get("settlement_identity") or {}
-    response = effect_runtime_result("agent.capability_gate.evaluate", {
-        "schema_version": "capability_gate_request_v0",
-        "operation": "reentry",
-        "gate": dict(capability_gate),
-        "available": runtime_capabilities_for_cli_projection(available_capabilities),
-        "selection_required": action_portfolio_requires_explicit_selection(payload),
-        "selected_todo_id": normalize_todo_id(selected_todo.get("todo_id")),
-        "receipt_todo_id": normalize_todo_id(identity.get("todo_id")),
-        "command_prefix": base_args,
-        "scheduler_args": scheduler_args,
-    })
+    with effect_runtime_request_scope():
+        response = effect_runtime_result("agent.capability_gate.evaluate", {
+            "schema_version": "capability_gate_request_v0",
+            "operation": "reentry",
+            "gate": dict(capability_gate),
+            "available": runtime_capabilities_for_cli_projection(available_capabilities),
+            "selection_required": action_portfolio_requires_explicit_selection(payload),
+            "selected_todo_id": normalize_todo_id(selected_todo.get("todo_id")),
+            "receipt_todo_id": normalize_todo_id(identity.get("todo_id")),
+            "command_prefix": base_args,
+            "scheduler_args": scheduler_args,
+        })
     if not isinstance(response, dict) or response.get("schema_version") != "capability_gate_result_v0":
         raise TypeError("invalid typed capability re-entry result")
     result = response["result"]

@@ -172,3 +172,38 @@ def test_python_facade_rejects_malformed_todo_lifecycle_reentry(
             lifecycle_actor_args=[],
             quota_scoped_args=[],
         )
+
+
+def test_replan_settlement_entrypoints_enter_effect_runtime_request_scope(monkeypatch) -> None:
+    seen: list[tuple[str, object]] = []
+
+    def _fake_eval(method: str, _params: dict) -> dict:
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        if method == "work_item.replan_settlement.project":
+            return _contract()
+        return _reentry()
+
+    monkeypatch.setattr(replan_settlement, "effect_runtime_result", _fake_eval)
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    contract = replan_settlement.project_replan_settlement_contract(
+        selected_todo_id="todo_current001",
+        semantic_replan_obligation_id="replan-0000000000000001",
+    )
+    assert contract["schema_version"] == replan_settlement.REPLAN_SETTLEMENT_CONTRACT_SCHEMA
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    reentry = replan_settlement.project_todo_lifecycle_settlement_reentry(
+        goal_id="goal-example",
+        runtime_root="/tmp/loopx runtime",
+        triggers=list(_reentry()["triggers"]),
+        lifecycle_actor_args=[],
+        quota_scoped_args=[],
+    )
+    assert reentry["schema_version"] == replan_settlement.TODO_LIFECYCLE_REENTRY_SCHEMA
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert [method for method, _ in seen] == [
+        "work_item.replan_settlement.project",
+        "work_item.replan_settlement.reentry",
+    ]
+    assert all(rev is not None for _, rev in seen)

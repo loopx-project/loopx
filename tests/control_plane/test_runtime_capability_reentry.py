@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from loopx.control_plane.quota.cli_projection import (
     compact_quota_should_run_cli_payload,
 )
@@ -309,3 +311,40 @@ def test_quota_cli_omits_reentry_projection_when_not_requested() -> None:
     )
 
     assert "runtime_capability_reentry" not in projected
+
+
+def test_build_runtime_capability_reentry_enters_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.work_items import runtime_capability_reentry as rcr_mod
+
+    seen: list[object] = []
+    original = rcr_mod.effect_runtime_result
+
+    def _spy(method: str, payload: dict, **kw: object) -> object:
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(method, payload, **kw)
+
+    monkeypatch.setattr(rcr_mod, "effect_runtime_result", _spy)
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert (
+        rcr_mod.build_runtime_capability_reentry_packet(
+            _blocked_payload(missing=[]),
+            available_capabilities=[],
+            scheduler_execution_context=MANAGED_AGENT_CONTEXT,
+        )
+        is None
+    )
+    assert seen == []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    reentry = rcr_mod.build_runtime_capability_reentry_packet(
+        _blocked_payload(missing=["network"]),
+        available_capabilities=[],
+        scheduler_execution_context=MANAGED_AGENT_CONTEXT,
+    )
+    assert reentry is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert len(seen) == 1 and seen[0] is not None
