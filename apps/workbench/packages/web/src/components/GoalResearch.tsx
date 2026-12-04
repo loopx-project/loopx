@@ -1,0 +1,536 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { formatDateTime, t } from '../i18n';
+import { ActionError } from '../loopx/actions';
+import {
+  fetchExploreHistoryPage,
+  mergeExploreHistoryEvents,
+  projectExploreComparison,
+  type ExploreComparisonGroup,
+  type ExploreFindingEntry,
+  type ExploreHistoryEvent,
+  type ExploreNodeEntry,
+} from '../loopx/explore';
+
+type ResearchSubview = 'comparison' | 'findings';
+
+interface ResearchLoadState {
+  events: ExploreHistoryEvent[];
+  total: number;
+  nextCursor: string | null;
+  loaded: boolean;
+  loading: boolean;
+  loadingMore: boolean;
+  error: { kind: 'conflict' | 'unavailable'; message: string } | null;
+}
+
+const INITIAL_STATE: ResearchLoadState = {
+  events: [],
+  total: 0,
+  nextCursor: null,
+  loaded: false,
+  loading: true,
+  loadingMore: false,
+  error: null,
+};
+
+function formatNumeric(value: number): string {
+  if (Object.is(value, -0) || value === 0) return '0';
+  return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(4)));
+}
+
+function formatMeasurementValue(value: number | null, unit: string): string {
+  if (value === null) return t('loopx.research.unmeasured');
+  const formatted = formatNumeric(value);
+  return unit ? `${formatted} ${unit}` : formatted;
+}
+
+function formatDeltaValue(delta: number | null, unit: string): string {
+  if (delta === null) return '—';
+  const normalized = Object.is(delta, -0) || delta === 0 ? 0 : delta;
+  const formatted = formatNumeric(normalized);
+  const signed = normalized > 0 ? `+${formatted}` : formatted;
+  return unit ? `${signed} ${unit}` : signed;
+}
+
+function formatConfidence(confidence: number | null): string | null {
+  if (confidence === null || !Number.isFinite(confidence)) return null;
+  const pct = confidence <= 1 && confidence >= 0 ? Math.round(confidence * 100) : Math.round(confidence);
+  return t('loopx.research.confidenceLabel', pct);
+}
+
+function toResearchError(cause: unknown): { kind: 'conflict' | 'unavailable'; message: string } {
+  if (cause instanceof ActionError && cause.status === 409) {
+    return { kind: 'conflict', message: t('loopx.research.errorConflict') };
+  }
+  const detail = cause instanceof Error ? cause.message : String(cause);
+  return { kind: 'unavailable', message: t('loopx.research.errorUnavailable', detail) };
+}
+
+function ComparisonGroupCard({
+  group,
+  selectedCandidate,
+}: {
+  group: ExploreComparisonGroup;
+  selectedCandidate: string | null;
+}) {
+  const visibleArms = useMemo(
+    () => (selectedCandidate ? group.arms.filter(arm => arm.candidateRef === selectedCandidate) : group.arms),
+    [group.arms, selectedCandidate],
+  );
+  if (visibleArms.length === 0) return null;
+
+  const provenanceArms = visibleArms.filter(arm => arm.evidenceRef);
+  return (
+    <article className="goal-research-group" data-comparison-key={group.key}>
+      <header className="goal-research-group-head">
+        <div className="goal-research-group-title">
+          <span>{group.metric}</span>
+          {group.unit && <span className="goal-research-badge">{group.unit}</span>}
+          <span className="goal-research-badge">
+            {group.higherIsBetter ? t('loopx.research.higherIsBetter') : t('loopx.research.lowerIsBetter')}
+          </span>
+          {group.hasTie && <span className="goal-research-badge is-leader">{t('loopx.research.tieBadge')}</span>}
+        </div>
+        <div className="goal-research-group-meta">
+          {group.bestValue !== null && (
+            <span>
+              {t('loopx.research.bestLabel')}: {formatMeasurementValue(group.bestValue, group.unit)}
+            </span>
+          )}
+          {group.comparisonScope && <span>{group.comparisonScope}</span>}
+          {group.inputRevision && <span>{group.inputRevision}</span>}
+        </div>
+      </header>
+
+      <div className="goal-research-table-wrap">
+        <table className="goal-research-table">
+          <thead>
+            <tr>
+              <th scope="col">{t('loopx.research.colCandidate')}</th>
+              <th scope="col">{t('loopx.research.colValue')}</th>
+              <th scope="col">{t('loopx.research.colDelta')}</th>
+              <th scope="col">{t('loopx.research.colFinding')}</th>
+              <th scope="col">{t('loopx.research.colRecorded')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {visibleArms.map(arm => {
+              const rowClass = [
+                arm.isLeader ? 'is-leader' : '',
+                arm.superseded ? 'is-superseded' : '',
+              ].filter(Boolean).join(' ');
+              const isBlocked = arm.status === 'blocked' || Boolean(arm.blockedReason);
+              return (
+                <tr key={arm.armId} className={rowClass || undefined}>
+                  <td>
+                    <div className="goal-research-arm-cell">
+                      <strong>{arm.candidateRef}</strong>
+                      {arm.isTiedLeader && (
+                        <span className="goal-research-badge is-leader">{t('loopx.research.tiedLeader')}</span>
+                      )}
+                      {arm.isLeader && !arm.isTiedLeader && (
+                        <span className="goal-research-badge is-leader">{t('loopx.research.leader')}</span>
+                      )}
+                      {arm.superseded && (
+                        <span className="goal-research-badge">{t('loopx.research.superseded')}</span>
+                      )}
+                      {isBlocked && (
+                        <span className="goal-research-badge is-blocked">{arm.status || 'blocked'}</span>
+                      )}
+                    </div>
+                  </td>
+                  <td className="goal-research-num">{formatMeasurementValue(arm.value, arm.unit)}</td>
+                  <td className="goal-research-num">{formatDeltaValue(arm.deltaFromBest, arm.unit)}</td>
+                  <td>
+                    <span>{arm.findingTitle}</span>
+                    {arm.status && arm.status !== 'completed' && !isBlocked && (
+                      <> · <small>{arm.status}</small></>
+                    )}
+                    {arm.blockedReason && (
+                      <> · <small>{arm.blockedReason}</small></>
+                    )}
+                  </td>
+                  <td>
+                    {arm.recordedAt ? <time dateTime={arm.recordedAt}>{formatDateTime(arm.recordedAt)}</time> : '—'}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      <details className="goal-research-provenance">
+        <summary>{t('loopx.research.provenanceToggle')}</summary>
+        <dl className="goal-research-provenance-grid">
+          {group.comparisonScope && (
+            <div>
+              <dt>{t('loopx.research.scopeLabel')}</dt>
+              <dd>{group.comparisonScope}</dd>
+            </div>
+          )}
+          {group.inputRevision && (
+            <div>
+              <dt>{t('loopx.research.inputLabel')}</dt>
+              <dd>{group.inputRevision}</dd>
+            </div>
+          )}
+          {group.evaluationRef && (
+            <div>
+              <dt>{t('loopx.research.evaluationLabel')}</dt>
+              <dd>{group.evaluationRef}</dd>
+            </div>
+          )}
+          {provenanceArms.length > 0 && (
+            <div>
+              <dt>{t('loopx.research.evidenceLabel')}</dt>
+              <dd>
+                <ul className="goal-research-evidence-list">
+                  {provenanceArms.map(arm => (
+                    <li key={`${arm.armId}-ev`}>{arm.candidateRef}: {arm.evidenceRef}</li>
+                  ))}
+                </ul>
+              </dd>
+            </div>
+          )}
+        </dl>
+      </details>
+    </article>
+  );
+}
+
+function FindingCard({ finding }: { finding: ExploreFindingEntry }) {
+  const confidence = formatConfidence(finding.confidence);
+  const earlierRevisions = finding.revisions.filter(rev => rev.eventId !== finding.eventId);
+  return (
+    <article className={`goal-research-card${finding.superseded ? ' is-superseded' : ''}`}>
+      <header className="goal-research-card-head">
+        <strong>{finding.title}</strong>
+        <div className="goal-research-card-meta">
+          {finding.status && (
+            <span className={`goal-research-badge${finding.status === 'blocked' ? ' is-blocked' : ''}`}>
+              {finding.status}
+            </span>
+          )}
+          {finding.superseded && <span className="goal-research-badge">{t('loopx.research.superseded')}</span>}
+          {finding.agentId && <span>{t('loopx.research.agentLabel')}: {finding.agentId}</span>}
+          {confidence && <span>{confidence}</span>}
+          {finding.recordedAt && <time dateTime={finding.recordedAt}>{formatDateTime(finding.recordedAt)}</time>}
+        </div>
+      </header>
+      {finding.summary && <p className="goal-research-card-summary">{finding.summary}</p>}
+      {finding.blockedReason && (
+        <p className="goal-research-blocked">{t('loopx.research.blockedLabel')}: {finding.blockedReason}</p>
+      )}
+      {finding.evidenceRefs.length > 0 && (
+        <details className="goal-research-provenance">
+          <summary>{t('loopx.research.evidenceLabel')} ({finding.evidenceRefs.length})</summary>
+          <ul className="goal-research-evidence-list">
+            {finding.evidenceRefs.map((ref, idx) => <li key={`${finding.eventId}-ev-${idx}`}>{ref}</li>)}
+          </ul>
+        </details>
+      )}
+      {earlierRevisions.length > 0 && (
+        <details className="goal-research-provenance">
+          <summary>{t('loopx.research.revisionsSummary', earlierRevisions.length)}</summary>
+          <div className="goal-research-revisions">
+            {earlierRevisions.map(rev => (
+              <div key={rev.eventId} className="goal-research-card is-superseded">
+                <header className="goal-research-card-head">
+                  <strong>{rev.title || rev.resultId || rev.eventId}</strong>
+                  <div className="goal-research-card-meta">
+                    {rev.status && <span className="goal-research-badge">{rev.status}</span>}
+                    <span className="goal-research-badge">{t('loopx.research.superseded')}</span>
+                    {rev.recordedAt && <time dateTime={rev.recordedAt}>{formatDateTime(rev.recordedAt)}</time>}
+                  </div>
+                </header>
+                {rev.summary && <p className="goal-research-card-summary">{rev.summary}</p>}
+                {rev.blockedReason && (
+                  <p className="goal-research-blocked">{t('loopx.research.blockedLabel')}: {rev.blockedReason}</p>
+                )}
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+    </article>
+  );
+}
+
+function NodeProgressionList({ nodes }: { nodes: ExploreNodeEntry[] }) {
+  if (nodes.length === 0) return null;
+  return (
+    <section className="goal-research-nodes" aria-label={t('loopx.research.nodesTitle')}>
+      <h3>{t('loopx.research.nodesTitle')}</h3>
+      <ul className="goal-research-node-list">
+        {nodes.map(node => {
+          const earlier = node.revisions.filter(rev => rev.eventId !== node.eventId);
+          return (
+            <li key={node.eventId} className="goal-research-node-item">
+              <div className="goal-research-card-head">
+                <strong>{node.title}</strong>
+                <div className="goal-research-card-meta">
+                  {node.nodeKind && <span className="goal-research-badge">{node.nodeKind}</span>}
+                  {node.status && (
+                    <span className={`goal-research-badge${node.status === 'blocked' ? ' is-blocked' : ''}`}>
+                      {node.status}
+                    </span>
+                  )}
+                  {node.agentId && <span>{node.agentId}</span>}
+                  {node.recordedAt && <time dateTime={node.recordedAt}>{formatDateTime(node.recordedAt)}</time>}
+                </div>
+              </div>
+              {node.summary && <p className="goal-research-card-summary">{node.summary}</p>}
+              {node.blockedReason && (
+                <p className="goal-research-blocked">{t('loopx.research.blockedLabel')}: {node.blockedReason}</p>
+              )}
+              {earlier.length > 0 && (
+                <details className="goal-research-provenance">
+                  <summary>{t('loopx.research.revisionsSummary', earlier.length)}</summary>
+                  <div className="goal-research-revisions">
+                    {earlier.map(rev => (
+                      <div key={rev.eventId} className="goal-research-node-item">
+                        <div className="goal-research-card-head">
+                          <strong>{rev.title}</strong>
+                          <span className="goal-research-badge">{t('loopx.research.superseded')}</span>
+                        </div>
+                        {rev.summary && <p className="goal-research-card-summary">{rev.summary}</p>}
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+/** Read-only Explore research & multi-arm benchmark comparison section inside GoalDetails. */
+export function GoalResearch({ token, goalId }: { token?: string; goalId: string }) {
+  const [state, setState] = useState<ResearchLoadState>(INITIAL_STATE);
+  const [subview, setSubview] = useState<ResearchSubview>('comparison');
+  const [selectedCandidate, setSelectedCandidate] = useState<string | null>(null);
+  const generation = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const loadInitial = useCallback(async () => {
+    const current = ++generation.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setSelectedCandidate(null);
+    setState({ ...INITIAL_STATE, loading: true });
+    try {
+      const page = await fetchExploreHistoryPage(token, goalId, null, controller.signal);
+      if (current !== generation.current) return;
+      const merged = mergeExploreHistoryEvents([], page.items, goalId);
+      setState({
+        events: merged,
+        total: page.total,
+        nextCursor: page.nextCursor,
+        loaded: true,
+        loading: false,
+        loadingMore: false,
+        error: null,
+      });
+    } catch (cause) {
+      if (current !== generation.current || controller.signal.aborted) return;
+      setState({
+        events: [],
+        total: 0,
+        nextCursor: null,
+        loaded: false,
+        loading: false,
+        loadingMore: false,
+        error: toResearchError(cause),
+      });
+    }
+  }, [token, goalId]);
+
+  const loadMore = useCallback(async () => {
+    if (!state.nextCursor || state.loadingMore) return;
+    const current = generation.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setState(prev => ({ ...prev, loadingMore: true, error: null }));
+    try {
+      const page = await fetchExploreHistoryPage(token, goalId, state.nextCursor, controller.signal);
+      if (current !== generation.current) return;
+      setState(prev => ({
+        events: mergeExploreHistoryEvents(prev.events, page.items, goalId),
+        total: page.total,
+        nextCursor: page.nextCursor,
+        loaded: true,
+        loading: false,
+        loadingMore: false,
+        error: null,
+      }));
+    } catch (cause) {
+      if (current !== generation.current || controller.signal.aborted) return;
+      setState(prev => ({
+        ...prev,
+        loadingMore: false,
+        error: toResearchError(cause),
+      }));
+    }
+  }, [token, goalId, state.nextCursor, state.loadingMore]);
+
+  useEffect(() => {
+    void loadInitial();
+    return () => {
+      generation.current++;
+      abortRef.current?.abort();
+    };
+  }, [loadInitial]);
+
+  const projection = useMemo(
+    () => (state.loaded ? projectExploreComparison(state.events, goalId, state.total) : null),
+    [state.loaded, state.events, goalId, state.total],
+  );
+
+  if (state.loading && !state.loaded) {
+    return <p className="goal-empty" role="status">{t('common.loading')}</p>;
+  }
+
+  if (state.error && !state.loaded) {
+    return (
+      <div className="goal-research" aria-busy="false">
+        <p className="goal-failure" role="alert">
+          {state.error.message}{' '}
+          <button type="button" className="ghost" onClick={() => void loadInitial()}>{t('common.retry')}</button>
+        </p>
+      </div>
+    );
+  }
+
+  if (!projection) return null;
+
+  const hasAnyContent =
+    projection.comparisonGroups.length > 0 ||
+    projection.findings.length > 0 ||
+    projection.nodes.length > 0;
+
+  if (!hasAnyContent) {
+    return (
+      <div className="goal-research">
+        <div className="goal-research-toolbar">
+          <span className="goal-empty">{t('loopx.research.empty')}</span>
+          <button type="button" className="ghost" onClick={() => void loadInitial()}>{t('loopx.research.refresh')}</button>
+        </div>
+      </div>
+    );
+  }
+
+  const hasComparison = projection.comparisonGroups.length > 0;
+  const activeSubview: ResearchSubview = hasComparison ? subview : 'findings';
+  const showPartialBanner = state.nextCursor !== null || !projection.complete;
+
+  return (
+    <div className="goal-research" aria-busy={state.loading || state.loadingMore}>
+      <div className="goal-research-toolbar">
+        <div className="goal-research-controls">
+          {hasComparison && (
+            <div className="goal-tasks-view-toggle" role="group" aria-label={t('loopx.tabResearch')}>
+              <button
+                type="button"
+                aria-pressed={activeSubview === 'comparison'}
+                onClick={() => setSubview('comparison')}
+              >
+                {t('loopx.research.subviewComparison')}
+              </button>
+              <button
+                type="button"
+                aria-pressed={activeSubview === 'findings'}
+                onClick={() => setSubview('findings')}
+              >
+                {t('loopx.research.subviewFindings')}
+              </button>
+            </div>
+          )}
+        </div>
+        <button type="button" className="ghost" onClick={() => void loadInitial()}>
+          {t('loopx.research.refresh')}
+        </button>
+      </div>
+
+      {state.error && (
+        <p className="goal-failure" role="alert">
+          {state.error.message}{' '}
+          <button type="button" className="ghost" onClick={() => void loadInitial()}>{t('common.retry')}</button>
+        </p>
+      )}
+
+      {showPartialBanner && (
+        <div className="goal-research-banner" role="status">
+          <span>{t('loopx.research.partialBanner', projection.loadedEvents, projection.totalEvents)}</span>
+          {state.nextCursor !== null && (
+            <button
+              type="button"
+              className="ghost"
+              disabled={state.loadingMore}
+              onClick={() => void loadMore()}
+            >
+              {state.loadingMore ? t('common.loading') : t('loopx.research.loadMore')}
+            </button>
+          )}
+        </div>
+      )}
+
+      {activeSubview === 'comparison' ? (
+        <>
+          {projection.candidateRefs.length > 1 && (
+            <div
+              className="goal-research-filters"
+              role="group"
+              aria-label={t('loopx.research.candidateFilterLabel')}
+            >
+              <button
+                type="button"
+                className="steward-tier-filter"
+                aria-pressed={selectedCandidate === null}
+                onClick={() => setSelectedCandidate(null)}
+              >
+                {t('loopx.research.filterAllCandidates', projection.candidateRefs.length)}
+              </button>
+              {projection.candidateRefs.map(candidate => (
+                <button
+                  key={candidate}
+                  type="button"
+                  className="steward-tier-filter"
+                  aria-pressed={selectedCandidate === candidate}
+                  onClick={() => setSelectedCandidate(prev => (prev === candidate ? null : candidate))}
+                >
+                  {candidate}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="goal-research-groups">
+            {projection.comparisonGroups.map(group => (
+              <ComparisonGroupCard key={group.key} group={group} selectedCandidate={selectedCandidate} />
+            ))}
+          </div>
+
+          <p className="goal-research-footnote">{t('loopx.research.comparisonFootnote')}</p>
+        </>
+      ) : (
+        <>
+          {!hasComparison && (
+            <p className="goal-research-footnote">{t('loopx.research.noMeasurements')}</p>
+          )}
+          <section className="goal-research-findings" aria-label={t('loopx.research.findingsTitle')}>
+            <h3>{t('loopx.research.findingsTitle')}</h3>
+            {projection.findings.length > 0
+              ? projection.findings.map(finding => <FindingCard key={finding.eventId} finding={finding} />)
+              : <p className="goal-empty">{t('loopx.research.noFindings')}</p>}
+          </section>
+          <NodeProgressionList nodes={projection.nodes} />
+        </>
+      )}
+    </div>
+  );
+}

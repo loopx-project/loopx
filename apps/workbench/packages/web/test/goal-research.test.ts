@@ -1,0 +1,277 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import * as React from 'react';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { GoalDetails } from '../src/components/GoalDetails';
+import { GoalResearch } from '../src/components/GoalResearch';
+import type { LoopxGoal } from '../src/loopx/status';
+import { t } from '../src/i18n';
+import { EXPLORE_EVENT_SCHEMA_VERSION, type ExploreHistoryEvent } from '../src/loopx/explore';
+
+(globalThis as unknown as { React: typeof React }).React = React;
+const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+
+const goal: LoopxGoal = {
+  goalId: 'g-res',
+  title: 'Research Goal',
+  status: 'connected_without_run',
+  activationState: 'active',
+  objective: 'Compare candidate arms',
+  parentId: null,
+  agents: ['researcher'],
+  lifecyclePhase: null,
+  updatedAt: null,
+};
+
+function makeFinding(patch: Partial<ExploreHistoryEvent>): ExploreHistoryEvent {
+  return {
+    schema_version: EXPLORE_EVENT_SCHEMA_VERSION,
+    event_id: 'evt-1',
+    goal_id: 'g-res',
+    event_kind: 'finding',
+    result_id: 'res-1',
+    recorded_at: '2026-12-05T02:00:00Z',
+    title: 'Arm A',
+    summary: 'Summary text',
+    status: 'completed',
+    node_kind: 'experiment',
+    blocked_reason: '',
+    parent_id: '',
+    node_id: 'node-1',
+    from_node: '',
+    to_node: '',
+    edge_type: '',
+    agent_id: 'researcher',
+    run_id: 'run-1',
+    evidence_refs: ['ev://a'],
+    supersedes: '',
+    confidence: 0.9,
+    ...patch,
+  };
+}
+
+test('GoalDetails deep-link section=research opens and reads only Explore history', async () => {
+  const saved = globalThis.fetch;
+  const requests: { url: string; method: string }[] = [];
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async (input, init) => {
+    requests.push({ url: String(input), method: init?.method ?? 'GET' });
+    return Response.json({ ok: true, goal_id: 'g-res', items: [], total: 0, next_cursor: null });
+  };
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g-res',
+        goal,
+        threads: [],
+        section: 'research',
+        onBrowseFiles() {},
+      }));
+      await tick();
+    });
+    const toggles = renderer!.root.findAllByProps({ className: 'goal-detail-toggle' });
+    assert.deepEqual(toggles.map(button => button.props['aria-expanded']), [false, false, false, false, false, true]);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].method, 'GET');
+    assert.ok(requests[0].url.includes('explore-results?goal_id=g-res&view=history'));
+    assert.match(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.research.empty')));
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalResearch renders multi-arm comparison, ties, unmeasured vs zero, candidate filter, load more, and subview switch', async () => {
+  const saved = globalThis.fetch;
+  const calls: string[] = [];
+  let renderer: ReactTestRenderer | undefined;
+
+  const page1Items: ExploreHistoryEvent[] = [
+    makeFinding({
+      event_id: 'e1',
+      result_id: 'r1',
+      title: 'Arm Alpha',
+      measurements: [{
+        metric: 'accuracy',
+        value: 0.92,
+        unit: 'ratio',
+        higher_is_better: true,
+        comparison_scope: 'benchmark-a',
+        input_revision: 'rev-1',
+        evaluation_ref: 'eval://main',
+        candidate_ref: 'arm-alpha',
+        evidence_ref: 'ev://alpha',
+      }],
+    }),
+    makeFinding({
+      event_id: 'e2',
+      result_id: 'r2',
+      title: 'Arm Beta (tied)',
+      measurements: [{
+        metric: 'accuracy',
+        value: 0.92,
+        unit: 'ratio',
+        higher_is_better: true,
+        comparison_scope: 'benchmark-a',
+        input_revision: 'rev-1',
+        evaluation_ref: 'eval://main',
+        candidate_ref: 'arm-beta',
+        evidence_ref: 'ev://beta',
+      }],
+    }),
+    makeFinding({
+      event_id: 'e3',
+      result_id: 'r3',
+      title: 'Arm Gamma (zero)',
+      status: 'blocked',
+      blocked_reason: 'Timeout on verifier',
+      measurements: [{
+        metric: 'accuracy',
+        value: 0,
+        unit: 'ratio',
+        higher_is_better: true,
+        comparison_scope: 'benchmark-a',
+        input_revision: 'rev-1',
+        evaluation_ref: 'eval://main',
+        candidate_ref: 'arm-gamma',
+        evidence_ref: 'ev://gamma',
+      }],
+    }),
+  ];
+
+  const page2Items: ExploreHistoryEvent[] = [
+    makeFinding({
+      event_id: 'e4',
+      result_id: 'r4',
+      title: 'Arm Delta (unmeasured)',
+      measurements: [{
+        metric: 'accuracy',
+        value: null,
+        unit: 'ratio',
+        higher_is_better: true,
+        comparison_scope: 'benchmark-a',
+        input_revision: 'rev-1',
+        evaluation_ref: 'eval://main',
+        candidate_ref: 'arm-delta',
+        evidence_ref: 'ev://delta',
+      }],
+    }),
+    makeFinding({
+      event_id: 'e5',
+      result_id: 'r5',
+      title: 'Different scope arm',
+      measurements: [{
+        metric: 'accuracy',
+        value: 0.99,
+        unit: 'ratio',
+        higher_is_better: true,
+        comparison_scope: 'benchmark-b',
+        input_revision: 'rev-1',
+        evaluation_ref: 'eval://main',
+        candidate_ref: 'arm-alpha',
+        evidence_ref: 'ev://alpha-b',
+      }],
+    }),
+  ];
+
+  globalThis.fetch = async input => {
+    const url = String(input);
+    calls.push(url);
+    if (url.includes('cursor=c2')) {
+      return Response.json({ ok: true, goal_id: 'g-res', items: page2Items, total: 5, next_cursor: null });
+    }
+    return Response.json({ ok: true, goal_id: 'g-res', items: page1Items, total: 5, next_cursor: 'c2' });
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+
+    const html1 = JSON.stringify(renderer!.toJSON());
+    assert.match(html1, /arm-alpha/);
+    assert.match(html1, /arm-beta/);
+    assert.match(html1, /arm-gamma/);
+    assert.match(html1, new RegExp(t('loopx.research.tiedLeader')));
+    assert.match(html1, new RegExp(t('loopx.research.comparisonFootnote')));
+    assert.equal(renderer!.root.findAllByProps({ className: 'goal-research-banner' }).length, 1);
+
+    const loadMore = renderer!.root.findAll(node => node.type === 'button' && node.children.includes(t('loopx.research.loadMore')))[0];
+    await act(async () => {
+      loadMore.props.onClick();
+      await tick();
+    });
+
+    assert.equal(calls.length, 2);
+    assert.equal(renderer!.root.findAllByProps({ className: 'goal-research-banner' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ className: 'goal-research-group' }).length, 2, 'incompatible scopes keep separate groups');
+
+    const html2 = JSON.stringify(renderer!.toJSON());
+    assert.match(html2, new RegExp(t('loopx.research.unmeasured')));
+    assert.match(html2, /0 ratio/);
+
+    const filterGamma = renderer!.root.findAll(node => node.type === 'button' && node.children.includes('arm-gamma'))[0];
+    await act(async () => {
+      filterGamma.props.onClick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ className: 'goal-research-group' }).length, 1, 'benchmark-b group has no arm-gamma so hides cleanly');
+
+    const findingsTab = renderer!.root.findAll(node => node.type === 'button' && node.children.includes(t('loopx.research.subviewFindings')))[0];
+    await act(async () => {
+      findingsTab.props.onClick();
+      await tick();
+    });
+    assert.match(JSON.stringify(renderer!.toJSON()), /Timeout on verifier/);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalResearch surfaces 409/503 failures honestly with retry recovery', async () => {
+  const saved = globalThis.fetch;
+  let mode: 'conflict' | 'unavailable' | 'ok' = 'conflict';
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async () => {
+    if (mode === 'conflict') return Response.json({ error: 'cursor expired', error_code: 'cursor_expired' }, { status: 409 });
+    if (mode === 'unavailable') return Response.json({ error: 'backend down', error_code: 'service_unavailable' }, { status: 503 });
+    return Response.json({
+      ok: true,
+      goal_id: 'g-res',
+      items: [makeFinding({ event_id: 'node-1', event_kind: 'node', title: 'Exploration Node 1', summary: 'First step' })],
+      total: 1,
+      next_cursor: null,
+    });
+  };
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1);
+    assert.match(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.research.errorConflict')));
+    assert.doesNotMatch(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.research.empty')));
+
+    mode = 'unavailable';
+    const retry1 = renderer!.root.findAll(node => node.type === 'button' && node.children.includes(t('common.retry')))[0];
+    await act(async () => {
+      retry1.props.onClick();
+      await tick();
+    });
+    assert.match(JSON.stringify(renderer!.toJSON()), /backend down/);
+
+    mode = 'ok';
+    const retry2 = renderer!.root.findAll(node => node.type === 'button' && node.children.includes(t('common.retry')))[0];
+    await act(async () => {
+      retry2.props.onClick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 0);
+    assert.match(JSON.stringify(renderer!.toJSON()), /Exploration Node 1/);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});

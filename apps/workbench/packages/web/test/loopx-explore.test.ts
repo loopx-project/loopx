@@ -1,0 +1,227 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  EXPLORE_EVENT_SCHEMA_VERSION,
+  fetchExploreHistoryPage,
+  mergeExploreHistoryEvents,
+  parseExploreHistoryPage,
+  projectExploreComparison,
+  type ExploreHistoryEvent,
+  type RawExploreMeasurement,
+} from '../src/loopx/explore';
+
+function makeMeasurement(patch: Partial<RawExploreMeasurement> = {}): RawExploreMeasurement {
+  return {
+    metric: 'pass_rate',
+    value: 0.75,
+    unit: 'ratio',
+    higher_is_better: true,
+    comparison_scope: 'smoke-suite',
+    input_revision: 'rev-1',
+    evaluation_ref: 'eval://v1',
+    candidate_ref: 'arm-a',
+    evidence_ref: 'ev://arm-a',
+    ...patch,
+  };
+}
+
+function makeEvent(patch: Partial<ExploreHistoryEvent> = {}): ExploreHistoryEvent {
+  return {
+    schema_version: EXPLORE_EVENT_SCHEMA_VERSION,
+    event_id: 'evt-1',
+    goal_id: 'goal-1',
+    event_kind: 'finding',
+    result_id: 'res-1',
+    recorded_at: '2026-12-05T01:00:00Z',
+    title: 'Arm A finding',
+    summary: 'Summary A',
+    status: 'completed',
+    node_kind: 'experiment',
+    blocked_reason: '',
+    parent_id: '',
+    node_id: 'node-1',
+    from_node: '',
+    to_node: '',
+    edge_type: '',
+    agent_id: 'researcher',
+    run_id: 'run-1',
+    evidence_refs: ['ev://arm-a'],
+    supersedes: '',
+    confidence: 0.85,
+    ...patch,
+  };
+}
+
+test('parseExploreHistoryPage fails closed on goal mismatch, schema mismatch, or invalid totals', () => {
+  assert.throws(() => parseExploreHistoryPage({ ok: false, goal_id: 'goal-1', items: [], total: 0, next_cursor: null }, 'goal-1'));
+  assert.throws(() => parseExploreHistoryPage({ ok: true, goal_id: 'other-goal', items: [], total: 0, next_cursor: null }, 'goal-1'));
+  assert.throws(() => parseExploreHistoryPage({ ok: true, goal_id: 'goal-1', items: [], total: -1, next_cursor: null }, 'goal-1'));
+  assert.throws(() => parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [makeEvent({ schema_version: 'unexpected_v9' })],
+    total: 1,
+    next_cursor: null,
+  }, 'goal-1'));
+  assert.throws(() => parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [makeEvent({ goal_id: 'wrong-goal' })],
+    total: 1,
+    next_cursor: null,
+  }, 'goal-1'));
+});
+
+test('mergeExploreHistoryEvents deduplicates identical events and rejects conflicting replay', () => {
+  const first = makeEvent({ event_id: 'evt-1', title: 'Original' });
+  const duplicate = makeEvent({ event_id: 'evt-1', title: 'Original' });
+  const conflict = makeEvent({ event_id: 'evt-1', title: 'Mutated' });
+
+  const merged = mergeExploreHistoryEvents([first], [duplicate], 'goal-1');
+  assert.equal(merged.length, 1);
+  assert.throws(() => mergeExploreHistoryEvents([first], [conflict], 'goal-1'));
+});
+
+test('projectExploreComparison keeps incompatible scopes separate, preserves ties, distinguishes null from zero, and attaches superseded revisions', () => {
+  const events: ExploreHistoryEvent[] = [
+    makeEvent({
+      event_id: 'evt-a',
+      result_id: 'res-a',
+      title: 'Arm A',
+      measurements: [makeMeasurement({ candidate_ref: 'arm-a', value: 0.9 })],
+    }),
+    makeEvent({
+      event_id: 'evt-b',
+      result_id: 'res-b',
+      title: 'Arm B (tied)',
+      measurements: [makeMeasurement({ candidate_ref: 'arm-b', value: 0.9, evidence_ref: 'ev://arm-b' })],
+    }),
+    makeEvent({
+      event_id: 'evt-c',
+      result_id: 'res-c',
+      title: 'Arm C (zero score)',
+      status: 'blocked',
+      blocked_reason: 'Regression on corner cases',
+      measurements: [makeMeasurement({ candidate_ref: 'arm-c', value: 0, evidence_ref: 'ev://arm-c' })],
+    }),
+    makeEvent({
+      event_id: 'evt-d',
+      result_id: 'res-d',
+      title: 'Arm D (unmeasured)',
+      measurements: [makeMeasurement({ candidate_ref: 'arm-d', value: null, evidence_ref: 'ev://arm-d' })],
+    }),
+    makeEvent({
+      event_id: 'evt-scope-2',
+      result_id: 'res-scope-2',
+      title: 'Arm A on rev-2',
+      measurements: [makeMeasurement({
+        candidate_ref: 'arm-a',
+        input_revision: 'rev-2',
+        value: 0.95,
+        evidence_ref: 'ev://arm-a-rev2',
+      })],
+    }),
+    makeEvent({
+      event_id: 'evt-lower-1',
+      result_id: 'res-lat-1',
+      title: 'Latency v1 (superseded)',
+      measurements: [makeMeasurement({
+        metric: 'p95_latency',
+        unit: 'ms',
+        higher_is_better: false,
+        candidate_ref: 'arm-a',
+        value: 180,
+        evidence_ref: 'ev://lat-1',
+      })],
+    }),
+    makeEvent({
+      event_id: 'evt-lower-2',
+      result_id: 'res-lat-2',
+      supersedes: 'res-lat-1',
+      title: 'Latency v2 (revised)',
+      measurements: [makeMeasurement({
+        metric: 'p95_latency',
+        unit: 'ms',
+        higher_is_better: false,
+        candidate_ref: 'arm-b',
+        value: 120,
+        evidence_ref: 'ev://lat-2',
+      })],
+    }),
+  ];
+
+  const projection = projectExploreComparison(events, 'goal-1', 8);
+  assert.equal(projection.complete, false);
+  assert.equal(projection.loadedEvents, 7);
+  assert.equal(projection.totalEvents, 8);
+  assert.equal(projection.historicalBestNotAccepted, true);
+  assert.equal(projection.comparisonGroups.length, 3, 'rev-1, rev-2, and p95_latency stay in 3 distinct groups');
+
+  const rev1 = projection.comparisonGroups.find(g => g.metric === 'pass_rate' && g.inputRevision === 'rev-1')!;
+  assert.equal(rev1.hasTie, true);
+  assert.equal(rev1.leaderCount, 2);
+  assert.equal(rev1.bestValue, 0.9);
+  assert.equal(rev1.measuredCount, 3);
+  assert.equal(rev1.unmeasuredCount, 1);
+
+  const armA = rev1.arms.find(a => a.candidateRef === 'arm-a')!;
+  const armB = rev1.arms.find(a => a.candidateRef === 'arm-b')!;
+  const armC = rev1.arms.find(a => a.candidateRef === 'arm-c')!;
+  const armD = rev1.arms.find(a => a.candidateRef === 'arm-d')!;
+  assert.equal(armA.isLeader, true);
+  assert.equal(armA.isTiedLeader, true);
+  assert.equal(armB.isLeader, true);
+  assert.equal(armB.isTiedLeader, true);
+  assert.equal(armC.value, 0);
+  assert.ok(Math.abs((armC.deltaFromBest ?? 0) - (-0.9)) < 1e-9);
+  assert.equal(armD.value, null);
+  assert.equal(armD.deltaFromBest, null);
+
+  const lat = projection.comparisonGroups.find(g => g.metric === 'p95_latency')!;
+  assert.equal(lat.bestValue, 120);
+  const latV1 = lat.arms.find(a => a.findingId === 'res-lat-1')!;
+  const latV2 = lat.arms.find(a => a.findingId === 'res-lat-2')!;
+  assert.equal(latV1.superseded, true);
+  assert.equal(latV1.deltaFromBest, -60);
+  assert.equal(latV2.isLeader, true);
+  assert.equal(latV2.deltaFromBest, 0);
+
+  const latFinding = projection.findings.find(f => f.resultId === 'res-lat-2')!;
+  assert.equal(latFinding.revisions.length, 2, 'superseded revision remains inline under its head finding');
+  assert.equal(latFinding.revisions[0].resultId, 'res-lat-1');
+  assert.equal(latFinding.revisions[0].superseded, true);
+});
+
+test('fetchExploreHistoryPage sends GET only and surfaces cursor/409 errors', async () => {
+  const saved = globalThis.fetch;
+  const calls: { url: string; method: string; auth?: string }[] = [];
+  globalThis.fetch = async (input, init) => {
+    calls.push({
+      url: String(input),
+      method: init?.method ?? 'GET',
+      auth: (init?.headers as Record<string, string> | undefined)?.Authorization,
+    });
+    if (String(input).includes('cursor=expired')) {
+      return Response.json({ error: 'cursor expired', error_code: 'cursor_expired' }, { status: 409 });
+    }
+    return Response.json({
+      ok: true,
+      goal_id: 'goal-1',
+      items: [makeEvent()],
+      total: 2,
+      next_cursor: 'page-2',
+    });
+  };
+  try {
+    const page = await fetchExploreHistoryPage('tok-1', 'goal-1', null);
+    assert.equal(calls[0].method, 'GET');
+    assert.equal(calls[0].auth, 'Bearer tok-1');
+    assert.ok(calls[0].url.includes('/api/loopx/api/chat/explore-results?goal_id=goal-1&view=history'));
+    assert.equal(page.nextCursor, 'page-2');
+    assert.equal(page.total, 2);
+
+    await assert.rejects(() => fetchExploreHistoryPage('tok-1', 'goal-1', 'expired'));
+  } finally {
+    globalThis.fetch = saved;
+  }
+});

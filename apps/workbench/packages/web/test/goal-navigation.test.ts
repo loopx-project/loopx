@@ -43,6 +43,8 @@ test('bookmarks select a bound conversation, an unbound Core Goal reader, or the
   const moved = goalOverviewHash(files.goalId, files.section);
   assert.equal(moved, '#/steward?goal=core%20goal%2F8&section=files');
   assert.deepEqual(goalOverviewRequest(moved), { goalId: 'core goal/8', section: 'files' });
+  assert.deepEqual(goalOverviewRequest('#/goals/core%20goal%2F8/research'), { goalId: 'core goal/8', section: 'research' });
+  assert.deepEqual(goalOverviewRequest(goalOverviewHash('core goal/8', 'research')), { goalId: 'core goal/8', section: 'research' });
   assert.deepEqual(goalOverviewRequest('#/steward?goal=g&section=nonsense'), { goalId: 'g', section: null });
   assert.deepEqual(goalOverviewRequest('#/goals'), { goalId: null });
   assert.equal(goalOverviewHash(null), '#/steward?goals');
