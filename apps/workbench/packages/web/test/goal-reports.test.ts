@@ -1,0 +1,230 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import * as React from 'react';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { GoalDetails } from '../src/components/GoalDetails';
+import { GoalReports } from '../src/components/GoalReports';
+import type { LoopxGoal } from '../src/loopx/status';
+import type { Thread } from '../src/api';
+import { t } from '../src/i18n';
+
+(globalThis as unknown as { React: typeof React }).React = React;
+const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+const flush = async () => { for (let i = 0; i < 6; i++) await tick(); };
+
+const SHA = 'c'.repeat(64);
+
+test('GoalReports viewing stays strictly passive, falls back to Markdown on 503, and requires explicit confirmation for reject & accept', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let status: 'open' | 'done' = 'open';
+  let note: string | null = null;
+  let preview503 = false;
+  const requests: { url: string; method: string; body?: Record<string, unknown> }[] = [];
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+    requests.push({ url, method, body });
+
+    if (url.includes('/api/loopx/api/chat/report-reviews/todo_rep1?goal_id=g')) {
+      return Response.json({
+        ok: true,
+        goal_id: 'g',
+        review: {
+          todo_id: 'todo_rep1',
+          bundle_sha256: SHA,
+          title: '周度交付战报',
+          status,
+          created_by: 'analyst',
+          bound_agent: 'analyst',
+          updated_at: '2026-12-04T12:00:00Z',
+        },
+        todo: { todo_id: 'todo_rep1', status, note },
+        artifacts: [
+          { artifact_id: 'html', renderer_id: 'html_artifact_v0', renderer_kind: 'html', content: '<!doctype html><h1>Report</h1>' },
+          { artifact_id: 'md', renderer_id: 'markdown_v0', renderer_kind: 'markdown', content: '# Report Markdown' },
+        ],
+        generation_id: 'report_generation:abc',
+      });
+    }
+    if (url.includes('/api/loopx/api/chat/report-reviews?goal_id=g')) {
+      return Response.json({
+        ok: true,
+        items: [{
+          todo_id: 'todo_rep1',
+          bundle_sha256: SHA,
+          title: '周度交付战报',
+          status,
+          created_by: 'analyst',
+          bound_agent: 'analyst',
+          updated_at: '2026-12-04T12:00:00Z',
+        }],
+        total: 1,
+        next_cursor: null,
+      });
+    }
+    if (url.includes('/api/loopx/report-preview-link?goal_id=g&todo_id=todo_rep1')) {
+      if (preview503) return Response.json({ error: 'no preview port' }, { status: 503 });
+      return Response.json({ url: 'http://127.0.0.1:4174/api/loopx/report-preview/g/todo_rep1' });
+    }
+    if (url.endsWith('/api/loopx/api/actions/preview')) {
+      const params = body?.normalized_parameters as Record<string, unknown>;
+      return Response.json({
+        proposal: {
+          proposal_id: params.operation === 'complete' ? 'prop-accept' : 'prop-reject',
+          action_kind: 'todo.update',
+          summary: String(body?.summary ?? ''),
+          status: 'preview_ready',
+          validation_evidence: ['Canonical dry-run validated.'],
+        },
+      }, { status: 201 });
+    }
+    if (url.endsWith('/api/loopx/api/actions/prop-reject/apply')) {
+      note = '[打回修改] 请补充回滚方案';
+      status = 'open';
+      return Response.json({ proposal: { proposal_id: 'prop-reject', action_kind: 'todo.update', summary: 'Rejected', status: 'applied' } });
+    }
+    if (url.endsWith('/api/loopx/api/actions/prop-accept/apply')) {
+      status = 'done';
+      return Response.json({ proposal: { proposal_id: 'prop-accept', action_kind: 'todo.update', summary: 'Accepted', status: 'applied' } });
+    }
+    throw new Error(`Unexpected fetch: ${method} ${url}`);
+  };
+
+  try {
+    let changedCount = 0;
+    await act(async () => {
+      renderer = create(React.createElement(GoalReports, {
+        token: 'tok',
+        goalId: 'g',
+        availableAgents: ['analyst'],
+        onChanged: () => { changedCount += 1; },
+      }));
+      await tick();
+    });
+
+    // 1. Passive open renders sandboxed iframe, marks local "本次已查看 · 未变更验收状态", and issues zero writes.
+    const rowBtn = renderer!.root.findByProps({ 'data-report-row': 'todo_rep1' });
+    await act(async () => { rowBtn.props.onClick(); await flush(); });
+    const iframe = renderer!.root.findByType('iframe');
+    assert.equal(iframe.props.sandbox, 'allow-scripts allow-same-origin');
+    assert.equal(iframe.props.src, 'http://127.0.0.1:4174/api/loopx/report-preview/g/todo_rep1');
+    assert.equal(renderer!.root.findByProps({ 'data-report-status': 'open' }).children[0], t('loopx.reports.status.pending'));
+    assert.equal(renderer!.root.findByProps({ 'data-report-viewed': 'true' }).children[0], t('loopx.reports.status.viewed'));
+    assert.equal(requests.filter(r => r.method !== 'GET').length, 0, 'opening report must never mutate Core');
+
+    // 2. Reject requires non-empty feedback, previews edit with [打回修改], confirms, and reloads open + note.
+    const rejectBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.action.reject')))[0];
+    await act(async () => { rejectBtn.props.onClick(); });
+    assert.match(JSON.stringify(renderer!.root.findByProps({ role: 'alert' }).children), new RegExp(t('loopx.reports.feedbackRequired')));
+
+    const textarea = renderer!.root.findByType('textarea');
+    await act(async () => { textarea.props.onChange({ target: { value: '请补充回滚方案' } }); });
+    await act(async () => { rejectBtn.props.onClick(); await flush(); });
+    const previewRejectReq = requests.find(r => r.url.endsWith('/actions/preview'));
+    assert.equal((previewRejectReq?.body?.normalized_parameters as Record<string, unknown>).note, '[打回修改] 请补充回滚方案');
+    assert.equal((previewRejectReq?.body?.normalized_parameters as Record<string, unknown>).operation, 'edit');
+
+    const confirmRejectBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.confirmRejectBtn')))[0];
+    await act(async () => { confirmRejectBtn.props.onClick(); await flush(); });
+    assert.equal(changedCount, 1);
+    assert.equal(renderer!.root.findByProps({ 'data-report-status': 'open' }).children[0], t('loopx.reports.status.pending'));
+    assert.ok(renderer!.root.findByProps({ 'data-report-note': 'true' }));
+    assert.match(JSON.stringify(renderer!.toJSON()), /请补充回滚方案/);
+
+    // 3. Accept previews complete, confirms, and readback reflects status === 'done'.
+    const acceptBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.action.accept')))[0];
+    await act(async () => { acceptBtn.props.onClick(); await flush(); });
+    const confirmAcceptBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.confirmAcceptBtn')))[0];
+    await act(async () => { confirmAcceptBtn.props.onClick(); await flush(); });
+    assert.equal(changedCount, 2);
+    assert.equal(renderer!.root.findByProps({ 'data-report-status': 'done' }).children[0], t('loopx.reports.status.accepted'));
+    assert.equal(renderer!.root.findAllByProps({ 'data-report-actions': 'true' }).length, 0);
+
+    // 4. When previewPort is disabled (503), GoalReports falls back automatically to Markdown rendering.
+    preview503 = true;
+    const backBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.back')))[0];
+    await act(async () => { backBtn.props.onClick(); });
+    await act(async () => { renderer!.root.findByProps({ 'data-report-row': 'todo_rep1' }).props.onClick(); await flush(); });
+    assert.equal(renderer!.root.findAllByType('iframe').length, 0);
+    assert.match(JSON.stringify(renderer!.toJSON()), /Report Markdown/);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalTasks review_periodic_report button opens GoalReports directly on that report', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('status.json')) {
+      return Response.json({
+        goal_filter: 'g',
+        attention_queue: {
+          items: [{
+            goal_id: 'g',
+            user_todos: {
+              items: [{
+                todo_id: 'todo_rep1',
+                text: '审阅周报',
+                status: 'open',
+                task_class: 'user_action',
+                action_kind: 'review_periodic_report',
+                bound_agent: 'analyst',
+              }],
+              total_count: 1,
+              open_count: 1,
+              done_count: 0,
+            },
+            agent_todos: { items: [], total_count: 0, open_count: 0, done_count: 0 },
+          }],
+        },
+        run_history: { goals: [{ id: 'g', coordination: { registered_agents: ['analyst'] } }] },
+      });
+    }
+    if (url.includes('/api/chat/report-reviews/todo_rep1')) {
+      return Response.json({
+        ok: true,
+        goal_id: 'g',
+        review: { todo_id: 'todo_rep1', bundle_sha256: SHA, title: '审阅周报', status: 'open', created_by: 'analyst', bound_agent: 'analyst' },
+        todo: { todo_id: 'todo_rep1', status: 'open' },
+        artifacts: [{ artifact_id: 'md', renderer_id: 'markdown_v0', renderer_kind: 'markdown', content: '# Deep linked markdown' }],
+      });
+    }
+    if (url.includes('/api/chat/report-reviews?goal_id=g')) {
+      return Response.json({
+        ok: true,
+        items: [{ todo_id: 'todo_rep1', bundle_sha256: SHA, title: '审阅周报', status: 'open', created_by: 'analyst', bound_agent: 'analyst' }],
+        total: 1,
+        next_cursor: null,
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+  try {
+    const goal: LoopxGoal = { goalId: 'g', title: 'Report Goal', status: 'active', activationState: 'active', objective: null, parentId: null, agents: ['analyst'], registeredAgents: ['analyst'], lifecyclePhase: null, updatedAt: null };
+    const thread = { id: 't1', status: 'idle', loopxInfo: { goalId: 'g', goalTitle: 'Report Goal' } } as Thread;
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        token: 'tok',
+        goalId: 'g',
+        goal,
+        threads: [thread],
+        section: 'tasks',
+        onBrowseFiles() {},
+      }));
+      await tick();
+    });
+    const openBtn = renderer!.root.findByProps({ 'data-open-report': 'todo_rep1' });
+    await act(async () => { openBtn.props.onClick(); await flush(); });
+    assert.ok(renderer!.root.findByProps({ 'data-report-id': 'todo_rep1' }));
+    assert.match(JSON.stringify(renderer!.toJSON()), /Deep linked markdown/);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});

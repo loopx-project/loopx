@@ -19,7 +19,18 @@ import { HttpError } from './errors.js';
 import type { ExtensionHost } from './extension-host.js';
 import type { HostRegistry } from './hosts.js';
 import { PREVIEW_PICKER } from './preview-picker.js';
-import { checkGrant, cookieValue, LEGACY_PREVIEW_COOKIE, makeGrant, PREVIEW_COOKIE, readPreviewFile } from './preview.js';
+import {
+  PREVIEW_COOKIE,
+  LEGACY_PREVIEW_COOKIE,
+  REPORT_PREVIEW_CSP,
+  checkGrant,
+  cookieValue,
+  extractReportHtmlArtifact,
+  isValidReportSegmentId,
+  makeGrant,
+  readPreviewFile,
+  reportPreviewScope,
+} from './preview.js';
 import type { Scheduler } from './scheduler.js';
 import type { TerminalEvent, TerminalManager } from './terminals.js';
 import type { ThreadManager } from './threads.js';
@@ -29,7 +40,8 @@ import { MAX_FILE_BYTES, MAX_VIDEO_BYTES } from './videos.js';
 import type { VoiceService } from './voice-service.js';
 import { sendToolArtifact } from './borrowing-server.js';
 import { PetService } from './pets.js';
-import { corePath, proxyToCore } from './adapters/loopx/proxy.js';
+import { CoreError, coreJson } from './adapters/loopx/core.js';
+import { corePath, coreUrl, proxyToCore } from './adapters/loopx/proxy.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { LinkTokens } from './link-tokens.js';
 import { todoStages } from './todo-stage.js';
@@ -327,6 +339,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     // send headers, so it opens with a short-lived signature verified inside the route. A download
     // signed for a `<video>` tag or a save link loses the header the same way and verifies the same.
     const signedFileRoute = /^\/api\/threads\/[^/]+\/files\//.test(path);
+    const signedReportPreviewRoute = method === 'GET' && /^\/api\/loopx\/report-preview\/[^/]+\/[^/]+$/.test(path);
     const signedDownloadRoute = /^\/api\/threads\/[^/]+\/download$/.test(path) && url.searchParams.has('sig');
     // A link token (`wl_…`, see LinkTokens) opens the same Workbench the hub's own token does. It
     // never grants more: the routes that manage links or reveal the login state check the permanent
@@ -334,7 +347,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     // an expired link from a mistyped token.
     const link = deps.linkTokens?.check(bearer) ?? null;
     const authed = tokenMatches(bearer, token) || (link !== null && link.ok);
-    if (!trusted && !signedFileRoute && !signedDownloadRoute && !authed) {
+    if (!trusted && !signedFileRoute && !signedReportPreviewRoute && !signedDownloadRoute && !authed) {
       const body: Record<string, string> = { error: 'unauthorized' };
       if (link !== null && !link.ok) body.auth_error = `link_${link.reason}`;
       return sendJson(res, 401, body);
@@ -364,6 +377,73 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, { revoked });
     }
 
+
+    // App-port report preview grant: Bearer-authenticated, zero Core mutation, issues a path-scoped
+    // cookie for the isolated preview origin.
+    if (method === 'GET' && path === '/api/loopx/report-preview-link') {
+      const goalId = url.searchParams.get('goal_id');
+      const todoId = url.searchParams.get('todo_id');
+      if (!isValidReportSegmentId(goalId) || !isValidReportSegmentId(todoId)) {
+        throw new HttpError(400, 'invalid goal_id or todo_id');
+      }
+      if (!deps.previewPort) throw new HttpError(503, 'the preview port is not available on this daemon');
+      const host = (req.headers.host ?? '').replace(/:\d+$/, '');
+      if (!host) throw new HttpError(400, 'the request names no host');
+      const encGoal = encodeURIComponent(goalId);
+      const encTodo = encodeURIComponent(todoId);
+      const grant = makeGrant(token, reportPreviewScope(goalId, todoId));
+      res.setHeader(
+        'Set-Cookie',
+        `${PREVIEW_COOKIE}=${grant.value}; Path=/api/loopx/report-preview/${encGoal}/${encTodo}; Max-Age=${grant.maxAge}; HttpOnly; SameSite=Lax`,
+      );
+      return sendJson(res, 200, { url: `http://${host}:${deps.previewPort}/api/loopx/report-preview/${encGoal}/${encTodo}` });
+    }
+
+    // Isolated-origin report HTML sandbox: validate signed cookie BEFORE touching Core, enforce
+    // strict CSP + size limit, and never inject preview-bridge.js.
+    if (signedReportPreviewRoute) {
+      const segments = path.split('/').filter(Boolean); // ['api', 'loopx', 'report-preview', goalId, todoId]
+      let goalId: string;
+      let todoId: string;
+      try {
+        goalId = decodeURIComponent(segments[3] ?? '');
+        todoId = decodeURIComponent(segments[4] ?? '');
+      } catch {
+        throw new HttpError(400, 'invalid report preview path');
+      }
+      if (!isValidReportSegmentId(goalId) || !isValidReportSegmentId(todoId)) {
+        throw new HttpError(400, 'invalid goal_id or todo_id');
+      }
+      checkGrant(
+        token,
+        reportPreviewScope(goalId, todoId),
+        cookieValue(req.headers.cookie, PREVIEW_COOKIE) ?? cookieValue(req.headers.cookie, LEGACY_PREVIEW_COOKIE),
+      );
+      const targetCore = deps.coreUrl ?? deps.loopx?.coreEndpoint ?? coreUrl();
+      let payload: unknown;
+      try {
+        payload = await coreJson(
+          `/api/chat/report-reviews/${encodeURIComponent(todoId)}?goal_id=${encodeURIComponent(goalId)}`,
+          {},
+          targetCore,
+        );
+      } catch (err) {
+        if (err instanceof CoreError) {
+          throw new HttpError(err.status, err.message, err.code ? { error_code: err.code } : undefined);
+        }
+        throw err;
+      }
+      const body = extractReportHtmlArtifact(payload);
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': REPORT_PREVIEW_CSP,
+        'Content-Length': body.length,
+      });
+      res.end(body);
+      return;
+    }
 
     // LoopX core (goals, todos, steward, status): forwarded behind this hub's auth and workdir guard.
     const core = corePath(path);

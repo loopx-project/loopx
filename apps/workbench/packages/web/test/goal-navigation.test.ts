@@ -49,6 +49,20 @@ test('bookmarks select a bound conversation, an unbound Core Goal reader, or the
   assert.deepEqual(goalOverviewRequest(goalOverviewHash(null)), { goalId: null });
   assert.equal(goalOverviewRequest('#/steward'), null, 'ordinary steward entry preserves its original behavior');
   assert.equal(goalOverviewRequest('#/board'), null);
+
+  // Report center deep links preserve both section=reports and report=<todoId>.
+  const reportHash = goalOverviewHash('core goal/8', 'reports', 'todo_rep 1');
+  assert.equal(reportHash, '#/steward?goal=core%20goal%2F8&section=reports&report=todo_rep%201');
+  assert.deepEqual(goalOverviewRequest(reportHash), {
+    goalId: 'core goal/8',
+    section: 'reports',
+    reportId: 'todo_rep 1',
+  });
+  assert.deepEqual(goalOverviewRequest('#/steward?goal=g&report=todo_r2'), {
+    goalId: 'g',
+    section: 'reports',
+    reportId: 'todo_r2',
+  });
 });
 
 test('the board shortcut exists only when a Core Goal has a card in the shared projection', () => {
