@@ -783,6 +783,20 @@ unknown. A saved Host attempt precedes launch confirmation; a `prepared` writeba
 or spend is not a commit receipt. Inconsistent/foreign identity or phase lineage
 supplies only unknown effect facts. A scheduler phase does not imply host acknowledgement.
 
+`host_attempt_runtime` reports the LoopX release identity captured with each
+Host reservation. Join its `identities` to `host_attempt_usage` using the attempt
+number from the same Turn. A verified installed snapshot can have an identity
+before launch and even when usage is unavailable. Earlier or unqualified
+reservations count as `unidentified_attempts` when the section is present. The
+section is absent when no identities were captured. Inspection and replay use
+only the saved identities. A retry records its own runtime release.
+
+`host_attempt_runtime` 随 Host 尝试预留记录当时运行的 LoopX 发布标识。通过同一 Turn
+的尝试编号，可将 `identities` 与 `host_attempt_usage` 关联。来自已核验安装快照的标识
+可先于启动落盘，也可在用量缺失时回读。该字段出现时，旧尝试或来源无法核验的尝试计入
+`unidentified_attempts`。没有采集到发布标识时省略该字段。检查和回放使用已保存的标识，
+重试记录自己的运行版本。
+
 `host_attempt_usage` reports the numbered Host attempts with observed token
 counts. The Codex CLI path requires an explicit model and one complete Turn with
 valid counters. Input includes cached input. A fresh session uses its completion

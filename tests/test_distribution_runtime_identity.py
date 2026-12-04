@@ -451,3 +451,30 @@ def test_core_research_companion_extends_and_fences_runtime_identity(
     research_dist.read_text = lambda _name: None
     core_dist.files.append(research_item)
     assert "package_fingerprint" not in manifest.release_runtime_identity()
+
+
+@pytest.mark.parametrize("origin", ["archive", "dirty", "missing_digest", "checkout", "foreign"])
+def test_attempt_source_identity_requires_bound_installed_snapshot(tmp_path, monkeypatch, origin):
+    root = tmp_path / "fixture-release"
+    root.mkdir()
+    (root / "release.json").write_text(json.dumps({
+        "schema_version": "loopx_release_manifest_v0",
+        "release_id": root.name,
+        "package": {"version": manifest.__version__},
+        "source": {"kind": "github_archive", "git_commit": "a" * 40,
+                   "git_dirty": True if origin == "dirty" else None,
+                   "archive_sha256": None if origin == "missing_digest" else "b" * 64},
+    }), encoding="utf-8")
+    loaded_root = tmp_path / "different-root" if origin == "foreign" else root
+    if origin == "checkout":
+        (root / ".git").mkdir()
+    monkeypatch.setattr(manifest, "__file__", str(loaded_root / "loopx" / "release_manifest.py"))
+    monkeypatch.setenv("LOOPX_RELEASE_ROOT", str(root))
+    identity = manifest.installed_source_runtime_identity()
+    if origin == "archive":
+        assert identity == {
+            "schema_version": "loopx_runtime_identity_v1", "release_id": root.name,
+            "package_version": manifest.__version__, "source_revision": "a" * 40,
+        }
+    else:
+        assert identity is None

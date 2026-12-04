@@ -13,7 +13,12 @@ from ...file_lock import LOCK_HOLDER_DEAD, LOCK_HOLDER_RELEASED, lock_holder_liv
 from ...runtime import validate_goal_id_path_segment
 from .decision_capture import stage_turn_decision_capture
 from .execution_readback import project_codex_role_observation
-from .journal_store import load_turn_journal, project_host_attempt_usage, turn_journal_path
+from .journal_store import (
+    load_turn_journal,
+    project_host_attempt_runtime,
+    project_host_attempt_usage,
+    turn_journal_path,
+)
 from .replan_successor import is_todoless_autonomous_replan_plan
 from .session_recovery import (
     SessionBindingResolver,
@@ -234,6 +239,9 @@ def inspect_loopx_turn_journal(
             host_usage = project_host_attempt_usage(journal)
             if host_usage is not None:
                 inspected["host_attempt_usage"] = host_usage
+            host_runtime = project_host_attempt_runtime(journal)
+            if host_runtime is not None:
+                inspected["host_attempt_runtime"] = host_runtime
         return inspected
     except json.JSONDecodeError:
         raise ValueError("LoopX Turn journal contains malformed JSON") from None
