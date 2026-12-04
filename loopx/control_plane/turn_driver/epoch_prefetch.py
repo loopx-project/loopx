@@ -951,13 +951,13 @@ def apply_turn_epoch_prefetch_to_request(
             )
         epoch_payload["bytes_saved"] = adjudicated["bytes_saved"]
         epoch_payload["net_savings_bytes"] = adjudicated["net_savings_bytes"]
+        _apply_prompt_gate_audit_fields(epoch_payload, adjudicated)
         final_prompt = _safe_rendered_prompt(candidate, renderer=active_renderer)
         if final_prompt is None:
             host_input_measurable = False
             epoch_prompt = None
             continue
         if final_prompt == epoch_prompt:
-            _apply_prompt_gate_audit_fields(epoch_payload, adjudicated)
             return candidate
         epoch_prompt = final_prompt
 

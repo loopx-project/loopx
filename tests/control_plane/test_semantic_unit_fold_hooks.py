@@ -2241,8 +2241,12 @@ def test_todo_unit_settlement_prompt_gate_converges_across_digit_width_crossings
 
 
 def test_epoch_prefetch_prompt_gate_converges_across_digit_width_crossing() -> None:
-    """EpochReset prompt-gate fixed-point loop must converge past 2-iteration digit/null width shifts."""
-    from loopx.control_plane.turn_driver.epoch_prefetch import apply_turn_epoch_prefetch_to_request
+    """EpochReset prompt-gate must measure after injecting delivered audit fields and converge cleanly."""
+    from loopx.control_plane.turn_driver.epoch_prefetch import (
+        DEFAULT_TOKENIZER_ENCODING,
+        apply_turn_epoch_prefetch_to_request,
+        count_verifiable_tokens,
+    )
 
     receipt = {
         "schema_version": "loopx_epoch_prefetch_receipt_v0",
@@ -2259,7 +2263,25 @@ def test_epoch_prefetch_prompt_gate_converges_across_digit_width_crossing() -> N
     def _renderer(payload: dict[str, object]) -> str:
         return json.dumps(payload, sort_keys=True)
 
-    for pad in (950, 1400):
+    # 1. Counterexample from 950B full-JSON renderer: once delivered audit fields are serialized,
+    #    the candidate costs MORE tokens than raw input -> must fail closed to KeepRaw (zero phantom savings).
+    txt_950 = ("tok " * (950 // 4)) + ("a" * (950 % 4))
+    req_950 = {"parent_prefix": {"goal": "fixed-point"}, "exploratory_context": [txt_950]}
+    out_950 = apply_turn_epoch_prefetch_to_request(
+        req_950,
+        receipt,
+        replace_exploratory_context=True,
+        epoch_prefetch={"min_net_savings_tokens": 1, "amortize_cold_prefill_ratio": 0.0},
+        host="dsh",
+        host_input_renderer=_renderer,
+    )
+    ep_950 = out_950["epoch_prefetch"]
+    assert ep_950["operator"] == "KeepRaw"
+    assert ep_950["fallback_reason"] == "negative_net_savings"
+
+    # 2. Positive payloads where net savings remain positive after injecting all delivered audit fields:
+    #    must converge cleanly to EpochReset and match independently recounted delivered bytes & tokens.
+    for pad in (1400, 2400):
         txt = ("tok " * (pad // 4)) + ("a" * (pad % 4))
         req = {"parent_prefix": {"goal": "fixed-point"}, "exploratory_context": [txt]}
         out = apply_turn_epoch_prefetch_to_request(
@@ -2272,7 +2294,18 @@ def test_epoch_prefetch_prompt_gate_converges_across_digit_width_crossing() -> N
         )
         ep = out["epoch_prefetch"]
         assert ep["operator"] == "EpochReset", f"pad={pad} falsely fell back: {ep}"
-        assert int(ep["bytes_saved"]) > 0
+        raw_rendered = _renderer(req)
+        delivered_rendered = _renderer(out)
+        raw_counted = count_verifiable_tokens(raw_rendered, encoding_name=DEFAULT_TOKENIZER_ENCODING)
+        delivered_counted = count_verifiable_tokens(delivered_rendered, encoding_name=DEFAULT_TOKENIZER_ENCODING)
+        assert raw_counted is not None and delivered_counted is not None
+        raw_tokens, _ = raw_counted
+        delivered_tokens, _ = delivered_counted
+        assert ep["rendered_prompt_baseline_bytes"] == len(raw_rendered.encode("utf-8"))
+        assert ep["rendered_prompt_delivered_bytes"] == len(delivered_rendered.encode("utf-8"))
+        assert ep["rendered_prompt_delivered_tokens"] == delivered_tokens
+        assert int(ep["bytes_saved"]) == len(raw_rendered.encode("utf-8")) - len(delivered_rendered.encode("utf-8"))
+        assert int(ep["net_savings_tokens"]) == raw_tokens - delivered_tokens
         assert int(ep["net_savings_tokens"]) > 0
 
 
