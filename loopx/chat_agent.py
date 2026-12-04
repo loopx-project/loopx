@@ -529,6 +529,7 @@ class CodexChatAgentSession:
     _oar_client: Any = field(default=None, repr=False)
     _oar_session_key: str | None = field(default=None, repr=False)
     _oar_runtime_id: str | None = field(default=None, repr=False)
+    _oar_unhealthy: bool = field(default=False, repr=False)
 
     @classmethod
     def start(

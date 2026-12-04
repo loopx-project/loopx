@@ -15,7 +15,9 @@ import uuid
 
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
 from ..chat_agent import CodexChatAgentError, _host_tool_gate
-from ..hosts.oar_client import OarHostError, OarSessionClient, default_oar_client, oar_execution_engine_selected
+from ..hosts.oar_client import (
+    OarHostError, OarSessionClient, default_oar_client, is_oar_root_event, oar_execution_engine_selected,
+)
 
 
 EventSink = Callable[[str, dict[str, Any]], None]
@@ -335,6 +337,8 @@ class ClaudeCodeAdapter:
 
         def on_stream_event(event: dict[str, object]) -> None:
             nonlocal visible_delta_count
+            if not is_oar_root_event(event, self.session_id):
+                return
             kind = str(event.get("kind") or "")
             if kind == "tool_call_started":
                 event_sink("agent.phase", {"label": "Claude Code 正在检查上下文"})

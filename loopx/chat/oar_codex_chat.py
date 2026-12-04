@@ -39,9 +39,11 @@ from .attachments import (
 )
 from ..control_plane.turn_driver.codex_cli import _codex_binary_supports_oar
 from ..hosts.oar_client import (
+    OAR_TERMINAL_SESSION_REJECTIONS,
     OarHostError,
     OarSessionClient,
     default_oar_client,
+    is_oar_root_event,
     oar_execution_engine_selected,
 )
 
@@ -324,7 +326,7 @@ def send_oar_codex_chat_turn(
 
     def handle_stream_event(event: Mapping[str, Any]) -> None:
         kind = str(event.get("kind") or "")
-        if kind == "text_delta":
+        if kind == "text_delta" and is_oar_root_event(event, session.thread_id):
             delta = event.get("text")
             if isinstance(delta, str) and delta:
                 parts.append(delta)
@@ -378,10 +380,8 @@ def send_oar_codex_chat_turn(
             if session.hard_timeout_sec is not None:
                 prompt_payload["timeoutMs"] = int(max(1.0, session.hard_timeout_sec) * 1000)
                 stream_timeout: float | None = session.hard_timeout_sec + 15.0
-            elif session.idle_timeout_sec is not None:
-                stream_timeout = None
             else:
-                stream_timeout = max(session.response_timeout_sec, 600.0)
+                stream_timeout = None
 
             prompt_result = client.prompt_stream(
                 prompt_payload,
@@ -435,6 +435,8 @@ def send_oar_codex_chat_turn(
     outcome: dict[str, Any] = raw_outcome if isinstance(raw_outcome, dict) else {}
     outcome_kind = str(outcome.get("kind") or "")
     if run_kind == "rejected":
+        if prompt_result.get("code") in OAR_TERMINAL_SESSION_REJECTIONS:
+            session._oar_unhealthy = True
         reason = str(prompt_result.get("reason") or prompt_result.get("code") or "prompt rejected")
         raise error_cls(
             f"OAR Codex Chat rejected prompt: {reason}",
@@ -583,7 +585,7 @@ def healthcheck_oar_codex_chat(session: Any) -> bool:
     """Check the owned native session before the Chat controller reuses it."""
     client: OarSessionClient | None = session._oar_client
     session_key: str | None = session._oar_session_key
-    if client is None or session_key is None:
+    if client is None or session_key is None or session._oar_unhealthy:
         return False
     try:
         listing = client.call("oar.list_sessions", timeout=5.0)
