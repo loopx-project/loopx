@@ -392,12 +392,13 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
     if (index > 0 && index % 128 === 0) await yieldToRuntime();
     const operationId = name.slice(0, -5);
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(operationId) || operationId < (page?.afterOperation ?? "")) continue;
+    const operation = readRecord(join(folder, name));
+    const conversation = operation.schema_version === CONVERSATION_ENTRY_SCHEMA;
+    const partialPeerReturn = allowPartial && !conversation;
     try {
-      const operation = readRecord(join(folder, name));
-      const conversation = operation.schema_version === CONVERSATION_ENTRY_SCHEMA;
       let row: JsonObject;
       try { row = outgoingEntry(source, operation); }
-      catch (error) { if (missing(error) && !allowPartial) continue; throw error; }
+      catch (error) { if (missing(error) && !partialPeerReturn) continue; throw error; }
       const replies = join(source.root, "replies", String(row.request_id));
       for (const [resultIndex, key] of resultKeys(replies).entries()) {
         if (resultIndex > 0 && resultIndex % 128 === 0) await yieldToRuntime();
@@ -428,8 +429,9 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
         reply: Object.hasOwn(reply, "result_key") ? {result_key: reply.result_key} : {}});
       }
     } catch (error) {
-      // Database-level errors belong to the mailbox connection's retry path.
-      if (!allowPartial || !recordFailure(error)
+      // Original-conversation returns require strict identity validation.
+      // Database-level errors stay with the mailbox connection's retry path.
+      if (!partialPeerReturn || !recordFailure(error)
           || (error as NodeJS.ErrnoException)?.code === "ERR_SQLITE_ERROR") throw error;
       unavailable++;
     }
