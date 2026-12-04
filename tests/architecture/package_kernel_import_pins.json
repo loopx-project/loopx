@@ -7,12 +7,10 @@
       "loopx.extensions.chat_service_guard"
     ],
     "loopx-ark-turn": [
-      "loopx.control_plane.turn_driver.host_candidate",
       "loopx.extensions.turn_host",
       "loopx.file_lock"
     ],
     "loopx-finance-value-discovery": [
-      "loopx.extensions.lark.presentation.message_card",
       "loopx.extensions.presentation"
     ],
     "loopx-jev": [

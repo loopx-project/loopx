@@ -490,6 +490,16 @@ def _capability_guard_details(obligation_id: str) -> dict[str, object]:
     }
 
 
+def _read_turn_settlement(tmp_path):
+    return read_heartbeat_settlement(
+        tmp_path,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        todo_id=TODO_ID,
+        turn_instance_id=TURN_ID,
+    )
+
+
 def test_identity_upgrade_clearing_semantic_replan_strips_stale_review_fields(
     tmp_path: Path,
 ) -> None:
@@ -533,13 +543,7 @@ def test_identity_upgrade_clearing_semantic_replan_strips_stale_review_fields(
     ):
         assert field not in upgraded["details"]
 
-    readback = read_heartbeat_settlement(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(tmp_path)
     assert readback is not None
     assert readback.identity.failure is None
     assert readback.semantic_replan_guard == {
@@ -591,13 +595,7 @@ def test_identity_upgrade_clearing_semantic_replan_strips_stale_capability_field
     ):
         assert field not in upgraded["details"]
 
-    readback = read_heartbeat_settlement(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(tmp_path)
     assert readback is not None
     assert readback.identity.failure is None
     assert readback.semantic_replan_guard == {
@@ -1323,13 +1321,7 @@ def test_upgrade_api_recovers_existing_bound_identity_upgrade_idempotently(
     assert replayed == repaired
     assert log_path.read_bytes() == after_first
 
-    readback = read_heartbeat_settlement(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(tmp_path)
     assert readback is not None
     assert readback.identity.failure is None
     assert readback.semantic_replan_guard == {
@@ -1670,13 +1662,7 @@ def test_upgrade_api_recovers_rotated_identity_upgrade_idempotently(
     assert replayed == repaired
     assert log_path.read_bytes() == after_first
 
-    readback = read_heartbeat_settlement(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(tmp_path)
     assert readback is not None
     assert readback.identity.failure is None
     assert readback.semantic_replan_guard is not None

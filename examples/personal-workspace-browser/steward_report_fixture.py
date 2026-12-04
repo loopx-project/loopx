@@ -41,7 +41,7 @@ def main() -> None:
     from test_native_steward_managed_mode import original, storage
     from test_native_steward_reports import install_model
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-    from loopx.chat_loopx_mode import DelegationWakeService
+    from loopx.chat.loopx_mode import DelegationWakeService
     from loopx.extensions.lark.goal_topic_runtime_service import LarkGoalTopicRuntimeService
     from loopx.extensions.lark.cli_resolution import LarkCliResolution
     from loopx.presentation.codex_accounts_api import CodexAccountService

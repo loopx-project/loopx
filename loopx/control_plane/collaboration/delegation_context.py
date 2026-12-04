@@ -89,10 +89,8 @@ def read_delegation_facts(
 
 
 def delegated_turn_context_arguments(service, row: dict) -> list[str]:
-    """Fresh input only; historical operations keep their recorded profile."""
-    if "work_context_required" not in row:
-        return []
-    if row["work_context_required"] is not True:
+    """Carry the original operation into a fresh Turn."""
+    if row.get("work_context_required", True) is not True:
         raise ValueError("unsupported delegation work-context profile")
     return ["--delegation-context-json", json.dumps({
         "requester_agent_id": service.agent_id, "execution_config": str(service.config),
@@ -159,6 +157,14 @@ def delegated_turn_context(
     binding = service._bound(row, require_active=True)
     if workspace.resolve() != Path(binding["workspace"]).resolve():
         raise ValueError("delegation context workspace changed")
+    if "work_context_required" not in row:
+        if (agent_id, todo_id, turn_instance_id) != (
+            binding["agent_id"], binding["todo_id"], service._turn_instance_id(row),
+        ):
+            raise ValueError("delegation context does not match the original Turn")
+        # Legacy Hosts consume their existing bootstrap file. The Turn only
+        # needs the operation locator to return validated work for settlement.
+        return {}
     with collaboration_goal_scope(registry_path, goal_id=goal_id, agents=(service.agent_id, agent_id),
             caller_goal_ref=service._caller_goal_ref(), require_active=True) as scope:
         peer = _entry(runtime_root, goal_id, agent_id, row["identity"]["request_id"], scope=scope)
@@ -189,7 +195,7 @@ def delegated_turn_context(
     return _context_delivery(content, service=service, request_id=source_id or peer["request_id"])
 
 
-def _request_operation(locator: dict, identity, *, registry_path: Path, runtime_root: Path, workspace: Path):
+def _operation_for_turn(locator: dict, identity, *, registry_path: Path, runtime_root: Path, workspace: Path):
     from ...collaboration_mcp import Delegations
 
     if set(locator) != {"requester_agent_id", "execution_config", "operation_id"}:
@@ -198,16 +204,43 @@ def _request_operation(locator: dict, identity, *, registry_path: Path, runtime_
                           Path(locator["execution_config"]))
     path = service.path(locator["operation_id"])
     row = _read(path)
+    binding = row["identity"]["binding"]
     if (row["identity"].get("request_subject") != identity.request_subject
             or service._turn_instance_id(row) != identity.turn_instance_id
-            or row["identity"]["binding"]["agent_id"] != identity.agent_id
-            or Path(row["identity"]["binding"]["workspace"]).resolve() != workspace.resolve()):
+            or binding["agent_id"] != identity.agent_id
+            or (binding.get("todo_id") or None) != identity.todo_id
+            or Path(binding["workspace"]).resolve() != workspace.resolve()):
         raise ValueError("request execution does not match the original Turn")
     return service, path, row
 
 
+def awaiting_delegated_todo_completion(locator: dict, identity, **context) -> bool:
+    service, _, row = _operation_for_turn(locator, identity, **context)
+    if row["status"] == "running":
+        return True
+    if row["status"] != "turn_returned":
+        return False
+
+    from ..todos.contract import TODO_STATUS_DONE
+    from ..todos.list_readback import list_goal_todos
+
+    # Returning validation and completing the Todo are separate durable events.
+    # An exact resume in between them must leave the validated journal usable.
+    completion = list_goal_todos(
+        registry_path=service.registry, runtime_root_arg=str(service.root),
+        goal_id=identity.goal_id, todo_id=identity.todo_id,
+        include_archived=True, include_acceptance=False,
+    ).get("todo")
+    return not (
+        isinstance(completion, dict)
+        and completion.get("status") == TODO_STATUS_DONE
+        and completion.get("done") is True
+        and completion.get("completion_receipt_id")
+    )
+
+
 def require_current_request_operation(locator: dict, identity, **context) -> None:
-    service, path, row = _request_operation(locator, identity, **context)
+    service, path, row = _operation_for_turn(locator, identity, **context)
     service._raise_if_stop_requested(path)
     service._bound(row, require_active=True)
 
@@ -223,7 +256,7 @@ def request_settlement_lifetime(locator: dict, identity, **context):
     from .inbox import _root
     from .source_policy_fence import source_policy_fence
 
-    service, path, row = _request_operation(locator, identity, **context)
+    service, path, row = _operation_for_turn(locator, identity, **context)
     source_id = row["identity"].get("source_request_id")
     with exclusive_file_lock(service._dispatch_lock(path)), (source_policy_fence(_root(service.root) / "policy.json")
             if source_id else nullcontext()):

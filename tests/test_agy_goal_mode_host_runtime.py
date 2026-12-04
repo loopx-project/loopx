@@ -1903,6 +1903,17 @@ def _connected_agy_project(tmp_path: Path, name: str = "project") -> tuple[Path,
     return project, registry_path, runtime_root
 
 
+def _isolated_node_and_python(tmp_path, node_bin):
+    node_dir = tmp_path / "node-only-bin"
+    node_dir.mkdir()
+    (node_dir / "node").symlink_to(node_bin)
+
+    provider_venv = tmp_path / "provider-venv"
+    venv.EnvBuilder(symlinks=True, with_pip=False).create(provider_venv)
+    provider_python = provider_venv / "bin" / "python"
+    return node_dir, provider_python
+
+
 def test_real_cli_shim_activation_survives_old_snapshot_deletion_with_or_without_path(
     tmp_path: Path,
 ) -> None:
@@ -1911,13 +1922,7 @@ def test_real_cli_shim_activation_survives_old_snapshot_deletion_with_or_without
     repo_root = Path(__file__).resolve().parents[1]
     node_bin = shutil.which("node")
     assert node_bin is not None, "node is required for agent-onboard CLI probe"
-    node_dir = tmp_path / "node-only-bin"
-    node_dir.mkdir()
-    (node_dir / "node").symlink_to(node_bin)
-
-    provider_venv = tmp_path / "provider-venv"
-    venv.EnvBuilder(symlinks=True, with_pip=False).create(provider_venv)
-    provider_python = provider_venv / "bin" / "python"
+    node_dir, provider_python = _isolated_node_and_python(tmp_path, node_bin)
 
     v1 = tmp_path / "releases" / "v1"
     v2 = tmp_path / "releases" / "v2"
@@ -2245,13 +2250,7 @@ def test_invoked_release_shim_overrides_different_install_on_path(
     repo_root = Path(__file__).resolve().parents[1]
     node_bin = shutil.which("node")
     assert node_bin is not None, "node is required for agent-onboard CLI probe"
-    node_dir = tmp_path / "node-only-bin"
-    node_dir.mkdir()
-    (node_dir / "node").symlink_to(node_bin)
-
-    provider_venv = tmp_path / "provider-venv"
-    venv.EnvBuilder(symlinks=True, with_pip=False).create(provider_venv)
-    provider_python = provider_venv / "bin" / "python"
+    node_dir, provider_python = _isolated_node_and_python(tmp_path, node_bin)
 
     install_a = tmp_path / "install-a" / "release"
     install_b = tmp_path / "install-b" / "release"
@@ -2469,13 +2468,7 @@ def test_direct_release_invocation_picks_later_matching_shim_on_path(
     repo_root = Path(__file__).resolve().parents[1]
     node_bin = shutil.which("node")
     assert node_bin is not None, "node is required for agent-onboard CLI probe"
-    node_dir = tmp_path / "node-only-bin"
-    node_dir.mkdir()
-    (node_dir / "node").symlink_to(node_bin)
-
-    provider_venv = tmp_path / "provider-venv"
-    venv.EnvBuilder(symlinks=True, with_pip=False).create(provider_venv)
-    provider_python = provider_venv / "bin" / "python"
+    node_dir, provider_python = _isolated_node_and_python(tmp_path, node_bin)
 
     install_a_v1 = tmp_path / "install-a" / "releases" / "v1"
     install_a_v2 = tmp_path / "install-a" / "releases" / "v2"
@@ -2753,13 +2746,7 @@ def test_archive_rollback_to_pre_consolidation_release_preserves_saved_commands(
     repo_root = Path(__file__).resolve().parents[1]
     node_bin = shutil.which("node")
     assert node_bin is not None, "node is required for agent-onboard CLI probe"
-    node_dir = tmp_path / "node-only-bin"
-    node_dir.mkdir()
-    (node_dir / "node").symlink_to(node_bin)
-
-    provider_venv = tmp_path / "provider-venv"
-    venv.EnvBuilder(symlinks=True, with_pip=False).create(provider_venv)
-    provider_python = provider_venv / "bin" / "python"
+    node_dir, provider_python = _isolated_node_and_python(tmp_path, node_bin)
 
     home_dir = tmp_path / "fake-home"
     releases_dir = home_dir / ".local" / "share" / "loopx" / "releases"
@@ -2958,7 +2945,7 @@ def test_archive_rollback_to_pre_consolidation_release_preserves_saved_commands(
             check=False,
         )
         assert tick_help.returncode == 0, (label, tick_help.stderr)
-        assert "loopx.agy_goal_mode.host_runtime" in tick_help.stdout
+        assert "--cli-bin" in tick_help.stdout
 
     # Incomplete pre-#9510 snapshot missing host_runtime.py must still fail closed.
     (prev_release / "loopx" / "agy_goal_mode" / "host_runtime.py").unlink()

@@ -46,6 +46,33 @@ def test_botmux_modules_stay_modular_and_zero_any() -> None:
         assert any_nodes == [], f"{rel_path} uses Any at lines {any_nodes}"
 
 
+def _setup_fixture_bot(registry, registry_path, binding_path):
+    return botmux_runtime.setup_botmux_runtime(
+        registry=registry,
+        registry_path=registry_path,
+        goal_id="goal-fixture",
+        binding_path=binding_path,
+        endpoint="http://127.0.0.1:7891",
+        bot_id="bot-fixture",
+        chat_id="chat-fixture",
+        token_env="BOTMUX_TEST_TOKEN",
+        execute=True,
+    )
+
+
+def _chat_membership():
+    return {
+        "chats": [
+            {
+                "chatId": "chat-fixture",
+                "memberBots": [
+                    {"larkAppId": "bot-fixture", "inChat": True, "oncallChat": None}
+                ],
+            }
+        ]
+    }
+
+
 def test_botmux_runtime_facade_preserves_monkeypatch_seams_and_exports(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -85,16 +112,7 @@ def test_botmux_runtime_facade_preserves_monkeypatch_seams_and_exports(
                 ]
             }
         if path == "/api/groups":
-            return {
-                "chats": [
-                    {
-                        "chatId": "chat-fixture",
-                        "memberBots": [
-                            {"larkAppId": "bot-fixture", "inChat": True, "oncallChat": None}
-                        ],
-                    }
-                ]
-            }
+            return _chat_membership()
         if path == "/api/trigger":
             return {"ok": True, "action": "dry_run"}
         raise AssertionError(f"unexpected path: {path}")
@@ -103,17 +121,7 @@ def test_botmux_runtime_facade_preserves_monkeypatch_seams_and_exports(
     monkeypatch.setattr(botmux_runtime, "_request_json", fake_request_json)
     monkeypatch.setattr(botmux_runtime, "_now_iso", lambda: fixed_iso)
 
-    result = botmux_runtime.setup_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id="goal-fixture",
-        binding_path=binding_path,
-        endpoint="http://127.0.0.1:7891",
-        bot_id="bot-fixture",
-        chat_id="chat-fixture",
-        token_env="BOTMUX_TEST_TOKEN",
-        execute=True,
-    )
+    result = _setup_fixture_bot(registry, registry_path, binding_path)
 
     assert result["status"] == "configured"
     assert "/__health" in requested_paths
@@ -183,20 +191,7 @@ def _setup_fixture_binding(
                 ]
             }
         if path == "/api/groups":
-            return {
-                "chats": [
-                    {
-                        "chatId": "chat-fixture",
-                        "memberBots": [
-                            {
-                                "larkAppId": "bot-fixture",
-                                "inChat": True,
-                                "oncallChat": None,
-                            }
-                        ],
-                    }
-                ]
-            }
+            return _chat_membership()
         if path == "/api/trigger":
             body = cast(Mapping[str, object], kwargs["payload"])
             options = cast(Mapping[str, object], body["options"])
@@ -218,20 +213,21 @@ def _setup_fixture_binding(
         raise AssertionError(f"unexpected path: {path}")
 
     monkeypatch.setattr(botmux_runtime, "_request_json", requester)
-    setup_res = botmux_runtime.setup_botmux_runtime(
+    setup_res = _setup_fixture_bot(registry, registry_path, binding_path)
+    assert setup_res["status"] == "configured"
+    calls.clear()
+    return registry, registry_path, binding_path, calls
+
+
+def _trigger_first_turn(registry, registry_path, binding_path, *, turn_key):
+    return botmux_runtime.trigger_botmux_runtime(
         registry=registry,
         registry_path=registry_path,
         goal_id="goal-fixture",
         binding_path=binding_path,
-        endpoint="http://127.0.0.1:7891",
-        bot_id="bot-fixture",
-        chat_id="chat-fixture",
-        token_env="BOTMUX_TEST_TOKEN",
+        turn_key=turn_key,
         execute=True,
     )
-    assert setup_res["status"] == "configured"
-    calls.clear()
-    return registry, registry_path, binding_path, calls
 
 
 def test_botmux_binding_handles_missing_and_recoverable_sections(
@@ -249,14 +245,7 @@ def test_botmux_binding_handles_missing_and_recoverable_sections(
     binding["session"] = None
     binding_path.write_text(json.dumps(payload), encoding="utf-8")
 
-    queued = botmux_runtime.trigger_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id="goal-fixture",
-        binding_path=binding_path,
-        turn_key="turn-1",
-        execute=True,
-    )
+    queued = _trigger_first_turn(registry, registry_path, binding_path, turn_key="turn-1")
     assert queued["status"] == "queued"
     assert len(calls) == 1
     first_target = cast(
@@ -287,14 +276,7 @@ def test_botmux_binding_handles_missing_and_recoverable_sections(
     binding_path.write_text(json.dumps(payload), encoding="utf-8")
     kv_bytes = binding_path.read_bytes()
 
-    duplicate = botmux_runtime.trigger_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id="goal-fixture",
-        binding_path=binding_path,
-        turn_key="turn-1",
-        execute=True,
-    )
+    duplicate = _trigger_first_turn(registry, registry_path, binding_path, turn_key="turn-1")
     assert duplicate["status"] == "already_dispatched"
     assert calls == []
     assert binding_path.read_bytes() == kv_bytes
@@ -307,14 +289,7 @@ def test_botmux_binding_handles_missing_and_recoverable_sections(
     assert status_kv["status"] == "completed"
     calls.clear()
 
-    followup = botmux_runtime.trigger_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id="goal-fixture",
-        binding_path=binding_path,
-        turn_key="turn-2",
-        execute=True,
-    )
+    followup = _trigger_first_turn(registry, registry_path, binding_path, turn_key="turn-2")
     assert followup["status"] == "queued"
     assert len(calls) == 1
     reused_payload = cast(Mapping[str, object], calls[0]["payload"])
@@ -338,14 +313,7 @@ def test_botmux_rejects_corrupt_sections_before_provider_post_or_write(
     registry, registry_path, binding_path, calls = _setup_fixture_binding(
         tmp_path, monkeypatch
     )
-    first = botmux_runtime.trigger_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id="goal-fixture",
-        binding_path=binding_path,
-        turn_key="turn-1",
-        execute=True,
-    )
+    first = _trigger_first_turn(registry, registry_path, binding_path, turn_key="turn-1")
     assert first["status"] == "queued"
     calls.clear()
 
@@ -357,14 +325,7 @@ def test_botmux_rejects_corrupt_sections_before_provider_post_or_write(
     preserved = binding_path.read_bytes()
 
     with pytest.raises(ValueError, match=field):
-        botmux_runtime.trigger_botmux_runtime(
-            registry=registry,
-            registry_path=registry_path,
-            goal_id="goal-fixture",
-            binding_path=binding_path,
-            turn_key="turn-2",
-            execute=True,
-        )
+        _trigger_first_turn(registry, registry_path, binding_path, turn_key="turn-2")
     assert calls == []
     assert binding_path.read_bytes() == preserved
 
@@ -378,17 +339,7 @@ def test_botmux_rejects_corrupt_sections_before_provider_post_or_write(
     assert binding_path.read_bytes() == preserved
 
     with pytest.raises(ValueError, match=field):
-        botmux_runtime.setup_botmux_runtime(
-            registry=registry,
-            registry_path=registry_path,
-            goal_id="goal-fixture",
-            binding_path=binding_path,
-            endpoint="http://127.0.0.1:7891",
-            bot_id="bot-fixture",
-            chat_id="chat-fixture",
-            token_env="BOTMUX_TEST_TOKEN",
-            execute=True,
-        )
+        _setup_fixture_bot(registry, registry_path, binding_path)
     assert calls == []
     assert binding_path.read_bytes() == preserved
 

@@ -119,6 +119,16 @@ def test_open_leaves_only_through_a_typed_terminal_resolution(
     ] == "unlocatable"
 
 
+def _resolve_as_merged(runtime_root, *, change_id, resolution, evidence):
+    return resolve_pending_change(
+        runtime_root=runtime_root,
+        change_id=change_id,
+        resolution=resolution,
+        evidence=evidence,
+        execute=True,
+    )
+
+
 def test_terminal_resolution_is_immutable_and_requires_its_successor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -127,37 +137,28 @@ def test_terminal_resolution_is_immutable_and_requires_its_successor(
     _open_pending_change(repo, runtime_root)
 
     with pytest.raises(RepositoryChangeWindowError, match="requires superseded_by"):
-        resolve_pending_change(
-            runtime_root=runtime_root,
+        _resolve_as_merged(
+            runtime_root,
             change_id=CHANGE_ID,
             resolution="superseded",
             evidence="successor omitted",
-            execute=True,
         )
     # The rejected attempt must not have consumed the open row.
     assert list_pending_changes(runtime_root=runtime_root, state="open")["count"] == 1
 
-    resolve_pending_change(
-        runtime_root=runtime_root,
-        change_id=CHANGE_ID,
-        resolution="merged",
-        evidence="merge commit deadbeef",
-        execute=True,
-    )
+    _resolve_as_merged(runtime_root, change_id=CHANGE_ID, resolution="merged", evidence="merge commit deadbeef")
     with pytest.raises(RepositoryChangeWindowError, match="different terminal"):
-        resolve_pending_change(
-            runtime_root=runtime_root,
+        _resolve_as_merged(
+            runtime_root,
             change_id=CHANGE_ID,
             resolution="abandoned",
             evidence="conflicting second resolution",
-            execute=True,
         )
-    replayed = resolve_pending_change(
-        runtime_root=runtime_root,
+    replayed = _resolve_as_merged(
+        runtime_root,
         change_id=CHANGE_ID,
         resolution="merged",
         evidence="merge commit deadbeef",
-        execute=True,
     )
     assert replayed["duplicate"] is True
     assert replayed["changed"] is False
@@ -169,13 +170,7 @@ def test_a_resolved_pending_change_cannot_be_reopened(
     repo = _repository(tmp_path, monkeypatch)
     runtime_root = tmp_path / "runtime"
     _open_pending_change(repo, runtime_root)
-    resolve_pending_change(
-        runtime_root=runtime_root,
-        change_id=CHANGE_ID,
-        resolution="merged",
-        evidence="merge commit deadbeef",
-        execute=True,
-    )
+    _resolve_as_merged(runtime_root, change_id=CHANGE_ID, resolution="merged", evidence="merge commit deadbeef")
 
     with pytest.raises(RepositoryChangeWindowError, match="cannot be reopened"):
         _open_pending_change(repo, runtime_root)
@@ -190,31 +185,13 @@ def test_malformed_or_unknown_identifiers_fail_closed(
     _open_pending_change(repo, runtime_root)
 
     with pytest.raises(RepositoryChangeWindowError, match="invalid change_id"):
-        resolve_pending_change(
-            runtime_root=runtime_root,
-            change_id="CHANGE-ID",
-            resolution="merged",
-            evidence="synthetic",
-            execute=True,
-        )
+        _resolve_as_merged(runtime_root, change_id="CHANGE-ID", resolution="merged", evidence="synthetic")
     with pytest.raises(RepositoryChangeWindowError, match="unknown pending change"):
-        resolve_pending_change(
-            runtime_root=runtime_root,
-            change_id=OTHER_CHANGE_ID,
-            resolution="merged",
-            evidence="synthetic",
-            execute=True,
-        )
+        _resolve_as_merged(runtime_root, change_id=OTHER_CHANGE_ID, resolution="merged", evidence="synthetic")
     with pytest.raises(RepositoryChangeWindowError, match="unknown pending change"):
         verify_pending_change(runtime_root=runtime_root, change_id=OTHER_CHANGE_ID)
     with pytest.raises(RepositoryChangeWindowError, match="resolution must be"):
-        resolve_pending_change(
-            runtime_root=runtime_root,
-            change_id=CHANGE_ID,
-            resolution="closed",
-            evidence="synthetic",
-            execute=True,
-        )
+        _resolve_as_merged(runtime_root, change_id=CHANGE_ID, resolution="closed", evidence="synthetic")
     with pytest.raises(RepositoryChangeWindowError, match="state must be"):
         list_pending_changes(runtime_root=runtime_root, state="everything")
 

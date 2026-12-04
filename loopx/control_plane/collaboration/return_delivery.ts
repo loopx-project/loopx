@@ -411,6 +411,14 @@ function savedAttempt(attempt: unknown): JsonObject | null {
   catch (error) { if (error instanceof EffectRuntimeRequestError) return null; throw error; }
 }
 
+function returnPublisher(value: unknown): JsonObject | null {
+  if (value == null || typeof value !== "object" || Array.isArray(value)) return null;
+  const { app_id, bot_open_id } = value as JsonObject;
+  if (typeof app_id !== "string" || !/^cli_[A-Za-z0-9_-]+$/.test(app_id)) return null;
+  if (bot_open_id !== undefined && (typeof bot_open_id !== "string" || !/^ou_[A-Za-z0-9_-]+$/.test(bot_open_id))) return null;
+  return { app_id, ...(bot_open_id === undefined ? {} : { bot_open_id }) };
+}
+
 function attemptLocator(attempt: unknown): string | null {
   return savedAttempt(attempt)?.message_ref as string | null ?? null;
 }
@@ -550,11 +558,13 @@ async function prepareReturn(command: ReturnCommand, state: JsonObject): Promise
     await writeDeliveryState(command, state);
   }
   const verify = priorStatus === "verification_required" || command.exact && state.attempt != null;
+  const attempt = verify ? savedAttempt(state.attempt) : null;
+  const publisher = attempt?.provider === "lark" ? returnPublisher(state.original_publisher) : null;
   return returnResponse({ action: sourceChatReturn ? "private" : verify ? "verify" : "send",
     text: returnTranscriptText(reply, command.exact), message_id: returnMessageId(String(command.request.request_id), command.key),
     ...((priorStatus === "queued" || priorStatus === "retry_pending") && !command.exact && !sourceChatReturn && state.attempt == null
       ? { check_original_dispatch: true } : {}),
-    attempt: verify ? savedAttempt(state.attempt) : null, attachments: reply.attachments ?? [],
+    attempt, ...(publisher ? { original_publisher: publisher } : {}), attachments: reply.attachments ?? [],
     revision: deliveryRevision(state), token: (state.admission as JsonObject | undefined)?.token ?? null });
 }
 
@@ -647,8 +657,16 @@ async function finishReturn(command: ReturnCommand, state: JsonObject): Promise<
     if (state.attempt != null && !isDeepStrictEqual(normalizeManagerReturnDeliveryAttempt(state.attempt), attempt)) {
       throw new EffectRuntimeRequestError("manager return delivery attempt conflict");
     }
-    const checkpoint = command.exact ? { ...state, attempt }
-      : { status: "verification_required", error: "provider_delivery_unverified", attempt };
+    const priorPublisher = returnPublisher(state.original_publisher);
+    const publisher = command.request.original_publisher === undefined
+      ? priorPublisher : returnPublisher(command.request.original_publisher);
+    if (command.request.original_publisher !== undefined && (!publisher || attempt.provider !== "lark" || !attempt.message_ref
+        || state.attempt != null && !isDeepStrictEqual(priorPublisher, publisher))) {
+      throw new EffectRuntimeRequestError("manager return original publisher conflict");
+    }
+    const checkpoint = { ...(command.exact ? { ...state, attempt }
+      : { status: "verification_required", error: "provider_delivery_unverified", attempt }),
+      ...(publisher ? { original_publisher: publisher } : {}) };
     await writeDeliveryState(command, checkpoint);
     return returnResponse({ revision: deliveryRevision(checkpoint), token: command.request.token });
   }
@@ -669,6 +687,11 @@ async function finishReturn(command: ReturnCommand, state: JsonObject): Promise<
     }
   }
   if (settled.status === "explicit_unverified" && state.attempt != null) settled.attempt = state.attempt;
+  const publisher = returnPublisher(state.original_publisher);
+  if (publisher && savedAttempt(state.attempt)?.provider === "lark") {
+    settled.attempt = state.attempt;
+    settled.original_publisher = publisher;
+  }
   if (command.exact) settled.goal_ref = requireJsonObject(command.facts.entry, "request").goal_ref;
   if (source.reply.result_key !== undefined) settled.result_key = source.reply.result_key;
   if (!isDeepStrictEqual(settled, state)) await writeDeliveryState(command, settled);

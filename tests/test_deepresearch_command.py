@@ -97,12 +97,8 @@ def _add_source(
     )
 
 
-def _seed_contradiction(tmp_path: Path) -> None:
-    """c1 (supports) then c2 (contradicts c1) — leaves open contradiction x1."""
-    _add_source(
-        tmp_path, "https://a.example/x", [{"text": "gate runs per turn", "stance": "supports"}]
-    )
-    _add_source(
+def _add_contradicting_source(tmp_path):
+    return _add_source(
         tmp_path,
         "https://b.example/y",
         [
@@ -113,6 +109,14 @@ def _seed_contradiction(tmp_path: Path) -> None:
             }
         ],
     )
+
+
+def _seed_contradiction(tmp_path: Path) -> None:
+    """c1 (supports) then c2 (contradicts c1) — leaves open contradiction x1."""
+    _add_source(
+        tmp_path, "https://a.example/x", [{"text": "gate runs per turn", "stance": "supports"}]
+    )
+    _add_contradicting_source(tmp_path)
 
 
 def _resolve_question(
@@ -609,17 +613,7 @@ def test_standalone_resolution_cannot_overrule_answered_evidence(tmp_path: Path)
         [{"text": "gate runs per turn", "stance": "supports"}],
     )
     _payload(_resolve_question(tmp_path, question_id="q1", answer="Per turn.", evidence=["c1"]))
-    _add_source(
-        tmp_path,
-        "https://b.example/y",
-        [
-            {
-                "text": "gate runs per hour only",
-                "stance": "contradicts",
-                "relates_claim": "c1",
-            }
-        ],
-    )
+    _add_contradicting_source(tmp_path)
 
     overruled = _run_cli(
         "deepresearch",
@@ -671,17 +665,7 @@ def test_in_call_resolution_cannot_overrule_other_answered_question(tmp_path: Pa
         [{"text": "gate runs per turn", "stance": "supports"}],
     )
     _payload(_resolve_question(tmp_path, question_id="q1", answer="Per turn.", evidence=["c1"]))
-    _add_source(
-        tmp_path,
-        "https://b.example/y",
-        [
-            {
-                "text": "gate runs per hour only",
-                "stance": "contradicts",
-                "relates_claim": "c1",
-            }
-        ],
-    )
+    _add_contradicting_source(tmp_path)
     _payload(
         _run_cli(
             "deepresearch",

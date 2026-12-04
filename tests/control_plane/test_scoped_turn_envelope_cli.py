@@ -381,7 +381,23 @@ def test_mature_goal_scoped_envelope_inspect_detail_replan_and_settle_parity(tmp
     assert read_page["ok"] is True and read_page["eof"] is True
     selected = json.loads(read_page["content"])
     by_pointer = {row["pointer"]: row["value"] for row in selected["selections"]}
-    assert by_pointer["/interaction_contract/cli_channel/settlement_plan/ordered_steps/1/vision_authoring"] == detail_step1["vision_authoring"]
+    vision_pointer = "/interaction_contract/cli_channel/settlement_plan/ordered_steps/1/vision_authoring"
+    vision = by_pointer[vision_pointer]
+    if "supporting_material_pointer" in vision:
+        assert vision["supporting_material_pointer"] == vision_pointer
+        assert vision["rule"] == detail_step1["vision_authoring"]["rule"]
+        authoring_command = required_ctx["context_details"]["command_template"]
+        authoring_read = subprocess.run(
+            shlex.split(authoring_command.replace("<pointer>", vision_pointer)),
+            cwd=env["project"], capture_output=True, text=True,
+        )
+        assert authoring_read.returncode == 0, authoring_read.stdout + authoring_read.stderr
+        authoring_page = json.loads(authoring_read.stdout)
+        assert authoring_page["ok"] and authoring_page["eof"]
+        selection, = json.loads(authoring_page["content"])["selections"]
+        assert selection["pointer"] == vision_pointer
+        vision = selection["value"]
+    assert vision == detail_step1["vision_authoring"]
     assert by_pointer["/interaction_contract/cli_channel/settlement_plan/identity"]["effect_id"] == decision["interaction_contract"]["cli_channel"]["settlement_plan"]["identity"]["effect_id"]
     acceptance_ptrs = [ptr for ptr in by_pointer if ptr.endswith(("goal_acceptance_contract", "acceptance_contract"))]
     assert acceptance_ptrs == [f"/interaction_contract/agent_channel/work_context/sources/{ga_index}/content/goal_acceptance_contract"]

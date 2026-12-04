@@ -863,6 +863,15 @@ def test_invalid_persisted_routing_state_never_answers_replies_or_acknowledges(
     assert not (tmp_path / "runtime" / ".loopx").exists()
 
 
+def _enabled_target_binding(*, goal_id, target_ref):
+    return {
+        "goal_id": goal_id,
+        "provider": "lark",
+        "enabled": True,
+        "target_ref": target_ref,
+    }
+
+
 def test_profile_stream_stops_when_its_durable_route_disappears(
     tmp_path: Path,
 ) -> None:
@@ -883,12 +892,7 @@ def test_profile_stream_stops_when_its_durable_route_disappears(
         "binding_payloads": {
             "goal-alpha": {
                 "bindings": {
-                    "goal-alpha": {
-                        "goal_id": "goal-alpha",
-                        "provider": "lark",
-                        "enabled": True,
-                        "target_ref": "mew-product",
-                    }
+                    "goal-alpha": _enabled_target_binding(goal_id="goal-alpha", target_ref="mew-product")
                 }
             }
         },
@@ -1065,6 +1069,16 @@ def test_remote_manager_answer_returns_the_exact_projected_proposal_ids(
     }
 
 
+def _bot_identity():
+    return {
+        "sender_profile": "mew",
+        "sender_identity": "bot",
+        "bot_app_id": "cli_public_fixture",
+        "bot_display_name": "linkmacbot",
+        "cli_bin": "fake-lark",
+    }
+
+
 def test_runtime_service_uses_one_consumer_for_reused_app_profile(
     tmp_path: Path,
 ) -> None:
@@ -1081,13 +1095,7 @@ def test_runtime_service_uses_one_consumer_for_reused_app_profile(
                 "provider": "lark",
                 "enabled": True,
                 "channel": {"chat_id": "oc_public_fixture", "chat_name": "Product"},
-                "identity": {
-                    "sender_profile": "mew",
-                    "sender_identity": "bot",
-                    "bot_app_id": "cli_public_fixture",
-                    "bot_display_name": "linkmacbot",
-                    "cli_bin": "fake-lark",
-                },
+                "identity": _bot_identity(),
             }
         },
     }
@@ -1138,6 +1146,16 @@ def test_runtime_service_uses_one_consumer_for_reused_app_profile(
     assert service.active_profiles() == []
 
 
+def _bound_topic(*, target_ref):
+    return {
+        "goal_id": "goal-alpha",
+        "provider": "lark",
+        "enabled": True,
+        "target_ref": target_ref,
+        "topic": {"root_message_id": "om_topic_alpha"},
+    }
+
+
 def test_same_lark_app_aliases_share_one_machine_consumer(
     tmp_path: Path,
     monkeypatch: Any,
@@ -1167,13 +1185,7 @@ def test_same_lark_app_aliases_share_one_machine_consumer(
             "binding_payloads": {
                 "goal-alpha": {
                     "bindings": {
-                        "goal-alpha": {
-                            "goal_id": "goal-alpha",
-                            "provider": "lark",
-                            "enabled": True,
-                            "target_ref": profile,
-                            "topic": {"root_message_id": "om_topic_alpha"},
-                        }
+                        "goal-alpha": _bound_topic(target_ref=profile)
                     }
                 }
             },
@@ -1249,12 +1261,7 @@ def test_alias_consumer_routes_all_chats_of_its_bot_app() -> None:
         "binding_payloads": {
             profile: {
                 "bindings": {
-                    profile: {
-                        "goal_id": profile,
-                        "provider": "lark",
-                        "enabled": True,
-                        "target_ref": profile,
-                    }
+                    profile: _enabled_target_binding(goal_id=profile, target_ref=profile)
                 }
             }
             for profile in ("canonical", "alias")
@@ -1347,12 +1354,7 @@ def test_runtime_service_restarts_profile_when_callback_chats_change(
         "binding_payloads": {
             "goal-alpha": {
                 "bindings": {
-                    "goal-alpha": {
-                        "goal_id": "goal-alpha",
-                        "provider": "lark",
-                        "enabled": True,
-                        "target_ref": "mew-product",
-                    }
+                    "goal-alpha": _enabled_target_binding(goal_id="goal-alpha", target_ref="mew-product")
                 }
             }
         },
@@ -1388,12 +1390,7 @@ def test_runtime_service_restarts_profile_when_callback_chats_change(
 
     snapshot["binding_payloads"]["goal-beta"] = {
         "bindings": {
-            "goal-beta": {
-                "goal_id": "goal-beta",
-                "provider": "lark",
-                "enabled": True,
-                "target_ref": "mew-second",
-            }
+            "goal-beta": _enabled_target_binding(goal_id="goal-beta", target_ref="mew-second")
         }
     }
     service.refresh()
@@ -1412,40 +1409,38 @@ def test_runtime_service_restarts_profile_when_callback_chats_change(
     service.close()
 
 
+def _workspace_bot_targets():
+    return {
+        "schema_version": "loopx_goal_channel_provider_targets_v0",
+        "targets": {
+            "workspace-bot": {
+                "name": "workspace-bot",
+                "provider": "lark",
+                "enabled": True,
+                "channel": {"chat_id": "oc_public_fixture"},
+                "identity": {
+                    "sender_profile": "workspace-bot",
+                    "sender_identity": "bot",
+                    "bot_app_id": "cli_public_fixture",
+                    "cli_bin": "fake-lark",
+                },
+            }
+        },
+    }
+
+
 def test_runtime_service_exposes_content_free_listener_health(tmp_path: Path) -> None:
     from loopx.extensions.lark.goal_topic_runtime import LarkGoalTopicRuntimeService
 
     started = threading.Event()
     release = threading.Event()
     snapshot = {
-        "target_payload": {
-            "schema_version": "loopx_goal_channel_provider_targets_v0",
-            "targets": {
-                "workspace-bot": {
-                    "name": "workspace-bot",
-                    "provider": "lark",
-                    "enabled": True,
-                    "channel": {"chat_id": "oc_public_fixture"},
-                    "identity": {
-                        "sender_profile": "workspace-bot",
-                        "sender_identity": "bot",
-                        "bot_app_id": "cli_public_fixture",
-                        "cli_bin": "fake-lark",
-                    },
-                }
-            },
-        },
+        "target_payload": _workspace_bot_targets(),
         "binding_payloads": {
             "goal-alpha": {
                 "schema_version": "loopx_goal_channel_lark_binding_v0",
                 "bindings": {
-                    "goal-alpha": {
-                        "goal_id": "goal-alpha",
-                        "provider": "lark",
-                        "enabled": True,
-                        "target_ref": "workspace-bot",
-                        "topic": {"root_message_id": "om_topic_alpha"},
-                    }
+                    "goal-alpha": _bound_topic(target_ref="workspace-bot")
                 },
             }
         },
@@ -1540,33 +1535,11 @@ def test_runtime_service_records_safe_failure_code_for_listener_exception(
     attempted = threading.Event()
     release = threading.Event()
     snapshot = {
-        "target_payload": {
-            "schema_version": "loopx_goal_channel_provider_targets_v0",
-            "targets": {
-                "workspace-bot": {
-                    "name": "workspace-bot",
-                    "provider": "lark",
-                    "enabled": True,
-                    "channel": {"chat_id": "oc_public_fixture"},
-                    "identity": {
-                        "sender_profile": "workspace-bot",
-                        "sender_identity": "bot",
-                        "bot_app_id": "cli_public_fixture",
-                        "cli_bin": "fake-lark",
-                    },
-                }
-            },
-        },
+        "target_payload": _workspace_bot_targets(),
         "binding_payloads": {
             "goal-alpha": {
                 "bindings": {
-                    "goal-alpha": {
-                        "goal_id": "goal-alpha",
-                        "provider": "lark",
-                        "enabled": True,
-                        "target_ref": "workspace-bot",
-                        "topic": {"root_message_id": "om_topic_alpha"},
-                    }
+                    "goal-alpha": _bound_topic(target_ref="workspace-bot")
                 }
             }
         },
@@ -1599,6 +1572,44 @@ def test_runtime_service_records_safe_failure_code_for_listener_exception(
     service.close()
 
 
+def _alpha_goal_bindings():
+    return {
+        "goal-alpha": {
+            "schema_version": "loopx_goal_channel_lark_binding_v0",
+            "bindings": {
+                "goal-alpha": {
+                    "goal_id": "goal-alpha",
+                    "provider": "lark",
+                    "enabled": True,
+                    "target_ref": "mew-product",
+                    "topic": {"root_message_id": "om_topic_alpha"},
+                    "routing": {
+                        "incoming_mode": "mentions",
+                        "reply_mode": "topic_reply",
+                    },
+                }
+            },
+        }
+    }
+
+
+def _product_targets():
+    return {
+        "mew-product": {
+            "name": "mew-product",
+            "provider": "lark",
+            "enabled": True,
+            "channel": {"chat_id": "oc_public_fixture"},
+            "identity": {
+                "sender_profile": "mew",
+                "sender_identity": "bot",
+                "bot_app_id": "cli_public_fixture",
+                "cli_bin": "fake-lark",
+            },
+        }
+    }
+
+
 def test_profile_stream_keeps_one_consumer_open_between_messages(
     tmp_path: Path,
 ) -> None:
@@ -1608,39 +1619,9 @@ def test_profile_stream_keeps_one_consumer_open_between_messages(
     snapshot = {
         "target_payload": {
             "schema_version": "loopx_goal_channel_provider_targets_v0",
-            "targets": {
-                "mew-product": {
-                    "name": "mew-product",
-                    "provider": "lark",
-                    "enabled": True,
-                    "channel": {"chat_id": "oc_public_fixture"},
-                    "identity": {
-                        "sender_profile": "mew",
-                        "sender_identity": "bot",
-                        "bot_app_id": "cli_public_fixture",
-                        "cli_bin": "fake-lark",
-                    },
-                }
-            },
+            "targets": _product_targets(),
         },
-        "binding_payloads": {
-            "goal-alpha": {
-                "schema_version": "loopx_goal_channel_lark_binding_v0",
-                "bindings": {
-                    "goal-alpha": {
-                        "goal_id": "goal-alpha",
-                        "provider": "lark",
-                        "enabled": True,
-                        "target_ref": "mew-product",
-                        "topic": {"root_message_id": "om_topic_alpha"},
-                        "routing": {
-                            "incoming_mode": "mentions",
-                            "reply_mode": "topic_reply",
-                        },
-                    }
-                },
-            }
-        },
+        "binding_payloads": _alpha_goal_bindings(),
     }
 
     class FinishedConsumer:
@@ -1682,6 +1663,20 @@ def test_profile_stream_keeps_one_consumer_open_between_messages(
     }
 
 
+def _product_target():
+    return {
+        "name": "mew-product",
+        "provider": "lark",
+        "enabled": True,
+        "channel": {"chat_id": "oc_public_fixture"},
+        "identity": {
+            "sender_profile": "mew",
+            "bot_app_id": "cli_public_fixture",
+            "cli_bin": "fake-lark",
+        },
+    }
+
+
 def test_profile_stream_dispatches_only_team_plan_callbacks_for_bound_chats(
     tmp_path: Path,
 ) -> None:
@@ -1690,17 +1685,7 @@ def test_profile_stream_dispatches_only_team_plan_callbacks_for_bound_chats(
     snapshot = {
         "target_payload": {
             "targets": {
-                "mew-product": {
-                    "name": "mew-product",
-                    "provider": "lark",
-                    "enabled": True,
-                    "channel": {"chat_id": "oc_public_fixture"},
-                    "identity": {
-                        "sender_profile": "mew",
-                        "bot_app_id": "cli_public_fixture",
-                        "cli_bin": "fake-lark",
-                    },
-                },
+                "mew-product": _product_target(),
                 "mew-second": {
                     "name": "mew-second",
                     "provider": "lark",
@@ -1717,22 +1702,12 @@ def test_profile_stream_dispatches_only_team_plan_callbacks_for_bound_chats(
         "binding_payloads": {
             "goal-alpha": {
                 "bindings": {
-                    "goal-alpha": {
-                        "goal_id": "goal-alpha",
-                        "provider": "lark",
-                        "enabled": True,
-                        "target_ref": "mew-product",
-                    }
+                    "goal-alpha": _enabled_target_binding(goal_id="goal-alpha", target_ref="mew-product")
                 }
             },
             "goal-beta": {
                 "bindings": {
-                    "goal-beta": {
-                        "goal_id": "goal-beta",
-                        "provider": "lark",
-                        "enabled": True,
-                        "target_ref": "mew-second",
-                    }
+                    "goal-beta": _enabled_target_binding(goal_id="goal-beta", target_ref="mew-second")
                 }
             }
         },
@@ -1810,28 +1785,13 @@ def test_profile_stream_restarts_when_the_review_callback_source_disconnects(
     snapshot = {
         "target_payload": {
             "targets": {
-                "mew-product": {
-                    "name": "mew-product",
-                    "provider": "lark",
-                    "enabled": True,
-                    "channel": {"chat_id": "oc_public_fixture"},
-                    "identity": {
-                        "sender_profile": "mew",
-                        "bot_app_id": "cli_public_fixture",
-                        "cli_bin": "fake-lark",
-                    },
-                }
+                "mew-product": _product_target()
             }
         },
         "binding_payloads": {
             "goal-alpha": {
                 "bindings": {
-                    "goal-alpha": {
-                        "goal_id": "goal-alpha",
-                        "provider": "lark",
-                        "enabled": True,
-                        "target_ref": "mew-product",
-                    }
+                    "goal-alpha": _enabled_target_binding(goal_id="goal-alpha", target_ref="mew-product")
                 }
             }
         },
@@ -1911,31 +1871,12 @@ def test_profile_stream_waits_for_provider_ready_before_reporting_listening(
     health: list[dict[str, Any]] = []
     snapshot = {
         "target_payload": {
-            "targets": {
-                "mew-product": {
-                    "name": "mew-product",
-                    "provider": "lark",
-                    "enabled": True,
-                    "channel": {"chat_id": "oc_public_fixture"},
-                    "identity": {
-                        "sender_profile": "mew",
-                        "sender_identity": "bot",
-                        "bot_app_id": "cli_public_fixture",
-                        "cli_bin": "fake-lark",
-                    },
-                }
-            }
+            "targets": _product_targets()
         },
         "binding_payloads": {
             "goal-alpha": {
                 "bindings": {
-                    "goal-alpha": {
-                        "goal_id": "goal-alpha",
-                        "provider": "lark",
-                        "enabled": True,
-                        "target_ref": "mew-product",
-                        "topic": {"root_message_id": "om_topic_alpha"},
-                    }
+                    "goal-alpha": _bound_topic(target_ref="mew-product")
                 }
             }
         },
@@ -2002,34 +1943,11 @@ def test_profile_poll_routes_provider_event_through_existing_reply_path(
                 "provider": "lark",
                 "enabled": True,
                 "channel": {"chat_id": "oc_public_fixture", "chat_name": "Product"},
-                "identity": {
-                    "sender_profile": "mew",
-                    "sender_identity": "bot",
-                    "bot_app_id": "cli_public_fixture",
-                    "bot_display_name": "linkmacbot",
-                    "cli_bin": "fake-lark",
-                },
+                "identity": _bot_identity(),
             }
         },
     }
-    binding_payloads = {
-        "goal-alpha": {
-            "schema_version": "loopx_goal_channel_lark_binding_v0",
-            "bindings": {
-                "goal-alpha": {
-                    "goal_id": "goal-alpha",
-                    "provider": "lark",
-                    "enabled": True,
-                    "target_ref": "mew-product",
-                    "topic": {"root_message_id": "om_topic_alpha"},
-                    "routing": {
-                        "incoming_mode": "mentions",
-                        "reply_mode": "topic_reply",
-                    },
-                }
-            },
-        }
-    }
+    binding_payloads = _alpha_goal_bindings()
     event = {
         "event_id": "evt_incoming",
         "message_id": "om_incoming",
@@ -2194,13 +2112,7 @@ def test_profile_poll_routes_the_only_goal_in_a_chat_without_querying_message_hi
                     "provider": "lark",
                     "enabled": True,
                     "channel": {"chat_id": "oc_public_fixture"},
-                    "identity": {
-                        "sender_profile": "mew",
-                        "sender_identity": "bot",
-                        "bot_app_id": "cli_public_fixture",
-                        "bot_display_name": "linkmacbot",
-                        "cli_bin": "fake-lark",
-                    },
+                    "identity": _bot_identity(),
                 }
             },
         },
@@ -2265,17 +2177,7 @@ def test_profile_poll_reports_ambiguous_topic_context_without_querying_message_h
         poll_lark_goal_topic_profile_once,
     )
 
-    target = {
-        "name": "mew-product",
-        "provider": "lark",
-        "enabled": True,
-        "channel": {"chat_id": "oc_public_fixture"},
-        "identity": {
-            "sender_profile": "mew",
-            "bot_app_id": "cli_public_fixture",
-            "cli_bin": "fake-lark",
-        },
-    }
+    target = _product_target()
     binding_payloads: dict[str, Any] = {}
     for goal_id, topic_root in (
         ("goal-alpha", "om_topic_alpha"),
@@ -2349,32 +2251,9 @@ def test_profile_poll_does_not_reply_or_invoke_agent_when_message_mentions_other
         "provider": "lark",
         "enabled": True,
         "channel": {"chat_id": "oc_public_fixture"},
-        "identity": {
-            "sender_profile": "mew",
-            "sender_identity": "bot",
-            "bot_app_id": "cli_public_fixture",
-            "bot_display_name": "linkmacbot",
-            "cli_bin": "fake-lark",
-        },
+        "identity": _bot_identity(),
     }
-    binding_payloads = {
-        "goal-alpha": {
-            "schema_version": "loopx_goal_channel_lark_binding_v0",
-            "bindings": {
-                "goal-alpha": {
-                    "goal_id": "goal-alpha",
-                    "provider": "lark",
-                    "enabled": True,
-                    "target_ref": "mew-product",
-                    "topic": {"root_message_id": "om_topic_alpha"},
-                    "routing": {
-                        "incoming_mode": "mentions",
-                        "reply_mode": "topic_reply",
-                    },
-                }
-            },
-        }
-    }
+    binding_payloads = _alpha_goal_bindings()
 
     # Case A: Message mentions another user
     other_user_event = {
@@ -2649,6 +2528,19 @@ def test_manager_terminal_failure_replies_once_before_ack(
         assert not result.get("source_acknowledged")
 
 
+def _incoming_topic_event():
+    return {
+        "event_id": "evt_incoming",
+        "message_id": "om_incoming",
+        "chat_id": "oc_public_fixture",
+        "root_id": "om_topic_alpha",
+        "create_time": "2026-08-14T21:00:00Z",
+        "content": "@linkmacbot report",
+        "mentioned": True,
+        "sender_type": "user",
+    }
+
+
 @pytest.mark.parametrize("answer_value", ["raise", "empty"])
 def test_manager_untyped_or_empty_answer_gets_bounded_failure_receipt(
     tmp_path, monkeypatch, answer_value,
@@ -2686,16 +2578,7 @@ def test_manager_untyped_or_empty_answer_gets_bounded_failure_receipt(
     kwargs = {
         "target_payload": read_goal_channel_targets(target_path),
         "binding_payloads": {"goal-alpha": read_goal_channel_binding(binding_path)},
-        "event": {
-            "event_id": "evt_incoming",
-            "message_id": "om_incoming",
-            "chat_id": "oc_public_fixture",
-            "root_id": "om_topic_alpha",
-            "create_time": "2026-08-14T21:00:00Z",
-            "content": "@linkmacbot report",
-            "mentioned": True,
-            "sender_type": "user",
-        },
+        "event": _incoming_topic_event(),
         "runtime_root": tmp_path / "runtime",
         "answer": answer,
         "reply_runner": _reply_runner(state),
@@ -2862,16 +2745,7 @@ def test_manager_delivery_reuses_saved_answer_after_transport_restart(
         "ensure_lark_event_inbox_received_reaction",
         lambda **_kwargs: {"ok": True, "status": "already_received"},
     )
-    event = {
-        "event_id": "evt_incoming",
-        "message_id": "om_incoming",
-        "chat_id": "oc_public_fixture",
-        "root_id": "om_topic_alpha",
-        "create_time": "2026-08-14T21:00:00Z",
-        "content": "@linkmacbot report",
-        "mentioned": True,
-        "sender_type": "user",
-    }
+    event = _incoming_topic_event()
     answer_calls = []
 
     def answer(route, text):
@@ -3106,16 +2980,7 @@ def test_a_fully_sent_part_sequence_settles_after_an_interrupted_receipt_write(
     kwargs = {
         "target_payload": read_goal_channel_targets(target_path),
         "binding_payloads": {"goal-alpha": read_goal_channel_binding(binding_path)},
-        "event": {
-            "event_id": "evt_incoming",
-            "message_id": "om_incoming",
-            "chat_id": "oc_public_fixture",
-            "root_id": "om_topic_alpha",
-            "create_time": "2026-08-14T21:00:00Z",
-            "content": "@linkmacbot report",
-            "mentioned": True,
-            "sender_type": "user",
-        },
+        "event": _incoming_topic_event(),
         "runtime_root": tmp_path / "runtime",
         "answer": answer,
         "reply_runner": _reply_runner(state),
@@ -3234,16 +3099,7 @@ def test_a_part_whose_readback_failed_is_reconciled_instead_of_sent_twice(
     kwargs = {
         "target_payload": read_goal_channel_targets(target_path),
         "binding_payloads": {"goal-alpha": read_goal_channel_binding(binding_path)},
-        "event": {
-            "event_id": "evt_incoming",
-            "message_id": "om_incoming",
-            "chat_id": "oc_public_fixture",
-            "root_id": "om_topic_alpha",
-            "create_time": "2026-08-14T21:00:00Z",
-            "content": "@linkmacbot report",
-            "mentioned": True,
-            "sender_type": "user",
-        },
+        "event": _incoming_topic_event(),
         "runtime_root": tmp_path / "runtime",
         "answer": answer,
         "reply_runner": ambiguous_runner,
@@ -3424,16 +3280,7 @@ def test_a_stalled_part_sequence_tells_the_reader_what_was_delivered(
     kwargs = {
         "target_payload": read_goal_channel_targets(target_path),
         "binding_payloads": {"goal-alpha": read_goal_channel_binding(binding_path)},
-        "event": {
-            "event_id": "evt_incoming",
-            "message_id": "om_incoming",
-            "chat_id": "oc_public_fixture",
-            "root_id": "om_topic_alpha",
-            "create_time": "2026-08-14T21:00:00Z",
-            "content": "@linkmacbot report",
-            "mentioned": True,
-            "sender_type": "user",
-        },
+        "event": _incoming_topic_event(),
         "runtime_root": tmp_path / "runtime",
         "answer": lambda route, text: {
             "response_text": body,

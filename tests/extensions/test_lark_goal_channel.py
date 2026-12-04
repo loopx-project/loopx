@@ -251,13 +251,7 @@ def _gate_test_binding(tmp_path: Path) -> Path:
     return binding_path
 
 
-def _notify_test_gate(
-    *,
-    tmp_path: Path,
-    binding_path: Path,
-    quota_packet: dict[str, Any],
-    runner: Any,
-) -> dict[str, Any]:
+def _notify_goal_gate(tmp_path, binding_path, quota_packet, runner):
     return notify_lark_goal_channel_gate(
         registry=_registry(tmp_path),
         goal_id=GOAL_ID,
@@ -266,6 +260,16 @@ def _notify_test_gate(
         execute=True,
         runner=runner,
     )
+
+
+def _notify_test_gate(
+    *,
+    tmp_path: Path,
+    binding_path: Path,
+    quota_packet: dict[str, Any],
+    runner: Any,
+) -> dict[str, Any]:
+    return _notify_goal_gate(tmp_path, binding_path, quota_packet, runner)
 
 
 def _provider_target() -> dict[str, Any]:
@@ -297,6 +301,14 @@ def _assert_public_packet(payload: dict[str, Any]) -> None:
     assert str(Path.home()) not in serialized
     assert "sender_profile" not in serialized
     assert "config_path" not in serialized
+
+
+def _operator_gate():
+    return {
+        "state": "operator_gate",
+        "notify_user_on_gate": True,
+        "gate_prompt": "Approve the bounded external write.",
+    }
 
 
 def test_target_setup_keeps_shared_provider_values_out_of_goal_binding(
@@ -342,11 +354,7 @@ def test_target_setup_keeps_shared_provider_values_out_of_goal_binding(
         goal_id=GOAL_ID,
         binding_path=binding_path,
         provider_target=_provider_target(),
-        quota_packet={
-            "state": "operator_gate",
-            "notify_user_on_gate": True,
-            "gate_prompt": "Approve the bounded external write.",
-        },
+        quota_packet=_operator_gate(),
         execute=True,
         runner=_fake_runner([]),
     )
@@ -635,6 +643,16 @@ def test_setup_execute_preserves_explicit_auto_notify_opt_out(tmp_path: Path) ->
     assert not goal_channel_contracts.human_gate_auto_notify_marker_enabled(marker_path)
 
 
+def _enable_human_gate_notifications(tmp_path, binding_path):
+    return configure_lark_goal_channel_automation(
+        registry=_registry(tmp_path),
+        goal_id=GOAL_ID,
+        binding_path=binding_path,
+        human_gate_auto_notify=True,
+        execute=True,
+    )
+
+
 def test_configure_auto_notify_is_preview_first_and_persists_private_opt_in(
     tmp_path: Path,
 ) -> None:
@@ -657,13 +675,7 @@ def test_configure_auto_notify_is_preview_first_and_persists_private_opt_in(
     assert preview["details"]["human_gate_auto_notify_enabled"] is True
     assert binding_path.read_bytes() == original_bytes
 
-    applied = configure_lark_goal_channel_automation(
-        registry=_registry(tmp_path),
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        human_gate_auto_notify=True,
-        execute=True,
-    )
+    applied = _enable_human_gate_notifications(tmp_path, binding_path)
 
     assert applied["ok"] is True
     assert applied["status"] == "configured"
@@ -725,11 +737,7 @@ def test_auto_notify_gate_is_disabled_when_unconfigured_and_suppressible(
     binding_path.parent.mkdir(parents=True)
     kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
     _write_binding(binding_path, kanban_path)
-    quota_packet = {
-        "state": "operator_gate",
-        "notify_user_on_gate": True,
-        "gate_prompt": "Approve the bounded external write.",
-    }
+    quota_packet = _operator_gate()
     calls: list[list[str]] = []
 
     disabled = auto_notify_lark_goal_channel_gate(
@@ -745,13 +753,7 @@ def test_auto_notify_gate_is_disabled_when_unconfigured_and_suppressible(
     assert disabled["status"] == "disabled"
     assert calls == []
 
-    configure_lark_goal_channel_automation(
-        registry=_registry(tmp_path),
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        human_gate_auto_notify=True,
-        execute=True,
-    )
+    _enable_human_gate_notifications(tmp_path, binding_path)
     suppressed = auto_notify_lark_goal_channel_gate(
         registry=_registry(tmp_path),
         goal_id=GOAL_ID,
@@ -766,9 +768,7 @@ def test_auto_notify_gate_is_disabled_when_unconfigured_and_suppressible(
     assert calls == []
 
 
-def test_auto_notify_gate_sends_only_for_quota_selected_gate(
-    tmp_path: Path,
-) -> None:
+def _write_kanban_config(tmp_path):
     binding_path = tmp_path / ".loopx" / "goal-channel.json"
     binding_path.parent.mkdir(parents=True)
     kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
@@ -778,14 +778,15 @@ def test_auto_notify_gate_sends_only_for_quota_selected_gate(
         table_id="tbl_public_fixture",
         base_url="https://example.invalid/base/public-fixture",
     )
+    return binding_path, kanban_path
+
+
+def test_auto_notify_gate_sends_only_for_quota_selected_gate(
+    tmp_path: Path,
+) -> None:
+    binding_path, kanban_path = _write_kanban_config(tmp_path)
     _write_binding(binding_path, kanban_path)
-    configure_lark_goal_channel_automation(
-        registry=_registry(tmp_path),
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        human_gate_auto_notify=True,
-        execute=True,
-    )
+    _enable_human_gate_notifications(tmp_path, binding_path)
     calls: list[list[str]] = []
     runner = _fake_runner(calls)
 
@@ -805,11 +806,7 @@ def test_auto_notify_gate_sends_only_for_quota_selected_gate(
         registry=_registry(tmp_path),
         goal_id=GOAL_ID,
         binding_path=binding_path,
-        quota_packet={
-            "state": "operator_gate",
-            "notify_user_on_gate": True,
-            "gate_prompt": "Approve the bounded external write.",
-        },
+        quota_packet=_operator_gate(),
         external_sink_delivery_authorized=True,
         runner=runner,
     )
@@ -824,10 +821,7 @@ def _refresh_gate_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     binding_path = _gate_test_binding(tmp_path)
     registry_path = binding_path.parent / "registry.json"
     registry_path.write_text(json.dumps(_registry(tmp_path)), encoding="utf-8")
-    configure_lark_goal_channel_automation(
-        registry=_registry(tmp_path), goal_id=GOAL_ID, binding_path=binding_path,
-        human_gate_auto_notify=True, execute=True,
-    )
+    _enable_human_gate_notifications(tmp_path, binding_path)
     monkeypatch.setattr(goal_channel_lifecycle, "resolve_extension_activation",
                         lambda *args, **kwargs: {"status": "active"})
     monkeypatch.setattr(goal_channel_lifecycle, "collect_status", lambda **kwargs: {})
@@ -1044,15 +1038,7 @@ def test_setup_inherits_existing_bot_identity_when_flags_are_omitted(
     tmp_path: Path,
 ) -> None:
     registry_path = tmp_path / ".loopx" / "registry.json"
-    binding_path = tmp_path / ".loopx" / "goal-channel.json"
-    binding_path.parent.mkdir(parents=True)
-    kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
-    save_lark_kanban_board_config(
-        kanban_path,
-        base_token="base_public_fixture",
-        table_id="tbl_public_fixture",
-        base_url="https://example.invalid/base/public-fixture",
-    )
+    binding_path, kanban_path = _write_kanban_config(tmp_path)
     _write_binding(binding_path, kanban_path)
     binding = read_goal_channel_binding(binding_path)
     binding["bindings"][GOAL_ID]["identity"] = {
@@ -1274,15 +1260,7 @@ def test_setup_execute_requires_explicit_matching_bot_app_id(tmp_path: Path) -> 
 
 
 def test_notify_gate_is_idempotent_after_verified_send(tmp_path: Path) -> None:
-    binding_path = tmp_path / ".loopx" / "goal-channel.json"
-    binding_path.parent.mkdir(parents=True)
-    kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
-    save_lark_kanban_board_config(
-        kanban_path,
-        base_token="base_public_fixture",
-        table_id="tbl_public_fixture",
-        base_url="https://example.invalid/base/public-fixture",
-    )
+    binding_path, kanban_path = _write_kanban_config(tmp_path)
     _write_binding(binding_path, kanban_path)
     calls: list[list[str]] = []
     runner = _fake_runner(calls)
@@ -1296,23 +1274,9 @@ def test_notify_gate_is_idempotent_after_verified_send(tmp_path: Path) -> None:
         },
     }
 
-    first = notify_lark_goal_channel_gate(
-        registry=_registry(tmp_path),
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        quota_packet=quota_packet,
-        execute=True,
-        runner=runner,
-    )
+    first = _notify_goal_gate(tmp_path, binding_path, quota_packet, runner)
     send_count = sum("+messages-send" in args for args in calls)
-    second = notify_lark_goal_channel_gate(
-        registry=_registry(tmp_path),
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        quota_packet=quota_packet,
-        execute=True,
-        runner=runner,
-    )
+    second = _notify_goal_gate(tmp_path, binding_path, quota_packet, runner)
 
     assert first["ok"] is True
     assert first["status"] == "sent_verified"
@@ -1736,11 +1700,7 @@ def test_notify_gate_reports_missing_shared_target_for_direct_caller(
         registry=_registry(tmp_path),
         goal_id=GOAL_ID,
         binding_path=binding_path,
-        quota_packet={
-            "state": "operator_gate",
-            "notify_user_on_gate": True,
-            "gate_prompt": "Approve the bounded external write.",
-        },
+        quota_packet=_operator_gate(),
         execute=True,
         runner=_fake_runner([]),
     )
@@ -1754,15 +1714,7 @@ def test_notify_gate_reports_missing_shared_target_for_direct_caller(
 def test_notify_gate_does_not_resend_unchanged_generation_when_readback_is_stale(
     tmp_path: Path,
 ) -> None:
-    binding_path = tmp_path / ".loopx" / "goal-channel.json"
-    binding_path.parent.mkdir(parents=True)
-    kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
-    save_lark_kanban_board_config(
-        kanban_path,
-        base_token="base_public_fixture",
-        table_id="tbl_public_fixture",
-        base_url="https://example.invalid/base/public-fixture",
-    )
+    binding_path, kanban_path = _write_kanban_config(tmp_path)
     _write_binding(binding_path, kanban_path)
     calls: list[list[str]] = []
     base_runner = _fake_runner(calls)
@@ -1781,28 +1733,10 @@ def test_notify_gate_does_not_resend_unchanged_generation_when_readback_is_stale
                 return _result({"ok": True, "data": {"items": []}})
         return base_runner(args, cwd, timeout)
 
-    quota_packet = {
-        "state": "operator_gate",
-        "notify_user_on_gate": True,
-        "gate_prompt": "Approve the bounded external write.",
-    }
-    first = notify_lark_goal_channel_gate(
-        registry=_registry(tmp_path),
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        quota_packet=quota_packet,
-        execute=True,
-        runner=runner,
-    )
+    quota_packet = _operator_gate()
+    first = _notify_goal_gate(tmp_path, binding_path, quota_packet, runner)
     first_send_count = sum("+messages-send" in args for args in calls)
-    second = notify_lark_goal_channel_gate(
-        registry=_registry(tmp_path),
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        quota_packet=quota_packet,
-        execute=True,
-        runner=runner,
-    )
+    second = _notify_goal_gate(tmp_path, binding_path, quota_packet, runner)
 
     assert first["status"] == "sent_verified"
     assert second["status"] == "already_sent"
@@ -1830,11 +1764,7 @@ def test_notify_gate_records_sent_unverified_generation_before_returning(
             return _result({"ok": True, "data": {"items": []}})
         return base_runner(args, cwd, timeout)
 
-    quota_packet = {
-        "state": "operator_gate",
-        "notify_user_on_gate": True,
-        "gate_prompt": "Approve the bounded external write.",
-    }
+    quota_packet = _operator_gate()
     first = _notify_test_gate(
         tmp_path=tmp_path,
         binding_path=binding_path,
@@ -1920,7 +1850,7 @@ def test_doctor_reports_missing_binding_with_typed_blocker(tmp_path: Path) -> No
     _assert_public_packet(payload)
 
 
-def test_doctor_requires_live_control_message_and_pin(tmp_path: Path) -> None:
+def _write_bound_kanban(tmp_path):
     registry_path = tmp_path / ".loopx" / "registry.json"
     binding_path = tmp_path / ".loopx" / "goal-channel.json"
     binding_path.parent.mkdir(parents=True)
@@ -1931,6 +1861,11 @@ def test_doctor_requires_live_control_message_and_pin(tmp_path: Path) -> None:
         table_id="tbl_public_fixture",
     )
     _write_binding(binding_path, kanban_path)
+    return registry_path, binding_path
+
+
+def test_doctor_requires_live_control_message_and_pin(tmp_path: Path) -> None:
+    registry_path, binding_path = _write_bound_kanban(tmp_path)
     calls: list[list[str]] = []
     base_runner = _fake_runner(calls)
 
@@ -2058,11 +1993,7 @@ def test_partial_binding_blocks_doctor_sync_and_notify(tmp_path: Path) -> None:
         registry=_registry(tmp_path),
         goal_id=GOAL_ID,
         binding_path=binding_path,
-        quota_packet={
-            "state": "operator_gate",
-            "notify_user_on_gate": True,
-            "gate_prompt": "Approve the bounded external write.",
-        },
+        quota_packet=_operator_gate(),
         execute=False,
         runner=_fake_runner([]),
     )
@@ -2074,16 +2005,7 @@ def test_partial_binding_blocks_doctor_sync_and_notify(tmp_path: Path) -> None:
 
 
 def test_legacy_user_sender_binding_is_rejected(tmp_path: Path) -> None:
-    registry_path = tmp_path / ".loopx" / "registry.json"
-    binding_path = tmp_path / ".loopx" / "goal-channel.json"
-    binding_path.parent.mkdir(parents=True)
-    kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
-    save_lark_kanban_board_config(
-        kanban_path,
-        base_token="base_public_fixture",
-        table_id="tbl_public_fixture",
-    )
-    _write_binding(binding_path, kanban_path)
+    registry_path, binding_path = _write_bound_kanban(tmp_path)
     binding = read_goal_channel_binding(binding_path)
     binding["bindings"][GOAL_ID]["identity"]["sender_identity"] = "user"
     binding["bindings"][GOAL_ID]["identity"].pop("bot_app_id")
@@ -2100,11 +2022,7 @@ def test_legacy_user_sender_binding_is_rejected(tmp_path: Path) -> None:
         registry=_registry(tmp_path),
         goal_id=GOAL_ID,
         binding_path=binding_path,
-        quota_packet={
-            "state": "operator_gate",
-            "notify_user_on_gate": True,
-            "gate_prompt": "Approve the bounded external write.",
-        },
+        quota_packet=_operator_gate(),
         execute=True,
         runner=_fake_runner([]),
     )
@@ -2164,13 +2082,7 @@ def test_cli_can_disable_auto_notify_when_extension_is_unavailable(
     binding_path = tmp_path / ".loopx" / "goal-channel.json"
     kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
     _write_binding(binding_path, kanban_path)
-    configure_lark_goal_channel_automation(
-        registry=_registry(tmp_path),
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        human_gate_auto_notify=True,
-        execute=True,
-    )
+    _enable_human_gate_notifications(tmp_path, binding_path)
     captured: dict[str, Any] = {}
 
     def unavailable(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -2329,6 +2241,20 @@ def test_cli_global_registry_routes_binding_to_source_registry_from_any_cwd(
     assert not (unrelated_two / ".loopx").exists()
 
 
+def _operation_delivery_args(*, proposal_id, execute):
+    return argparse.Namespace(
+        command="goal-channel",
+        goal_channel_command="deliver-operation",
+        goal_id=GOAL_ID,
+        proposal_id=proposal_id,
+        binding_path=None,
+        target_path=None,
+        execute=execute,
+        subcommand_format="json",
+        format=None,
+    )
+
+
 def test_cli_deliver_operation_uses_source_registry_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2384,17 +2310,7 @@ def test_cli_deliver_operation_uses_source_registry_runtime(
         capture_delivery,
     )
     result = goal_channel_cli.handle_goal_channel_command(
-        argparse.Namespace(
-            command="goal-channel",
-            goal_channel_command="deliver-operation",
-            goal_id=GOAL_ID,
-            proposal_id="proposal-public-fixture",
-            binding_path=None,
-            target_path=None,
-            execute=False,
-            subcommand_format="json",
-            format=None,
-        ),
+        _operation_delivery_args(proposal_id="proposal-public-fixture", execute=False),
         registry_path=global_registry_path,
         runtime_root_arg=None,
         print_payload=lambda payload, fmt, renderer: printed.update(payload),
@@ -2429,16 +2345,7 @@ def test_sync_requires_remote_record_readback(
     expected_ok: bool,
     expected_blocker: str | None,
 ) -> None:
-    registry_path = tmp_path / ".loopx" / "registry.json"
-    binding_path = tmp_path / ".loopx" / "goal-channel.json"
-    binding_path.parent.mkdir(parents=True)
-    kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
-    save_lark_kanban_board_config(
-        kanban_path,
-        base_token="base_public_fixture",
-        table_id="tbl_public_fixture",
-    )
-    _write_binding(binding_path, kanban_path)
+    registry_path, binding_path = _write_bound_kanban(tmp_path)
 
     monkeypatch.setattr(
         "loopx.extensions.lark.goal_channel_runtime.sync_loopx_todos_to_lark_kanban",
@@ -2490,16 +2397,7 @@ def test_sync_preserves_provider_failure_blocker(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    registry_path = tmp_path / ".loopx" / "registry.json"
-    binding_path = tmp_path / ".loopx" / "goal-channel.json"
-    binding_path.parent.mkdir(parents=True)
-    kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
-    save_lark_kanban_board_config(
-        kanban_path,
-        base_token="base_public_fixture",
-        table_id="tbl_public_fixture",
-    )
-    _write_binding(binding_path, kanban_path)
+    registry_path, binding_path = _write_bound_kanban(tmp_path)
     monkeypatch.setattr(
         "loopx.extensions.lark.goal_channel_runtime.sync_loopx_todos_to_lark_kanban",
         lambda *args, **kwargs: {
@@ -2574,17 +2472,7 @@ def test_cli_deliver_operation_projects_typed_stage_blockers(
     )
     printed: dict[str, Any] = {}
     result = goal_channel_cli.handle_goal_channel_command(
-        argparse.Namespace(
-            command="goal-channel",
-            goal_channel_command="deliver-operation",
-            goal_id=GOAL_ID,
-            proposal_id="proposal-typed-stage",
-            binding_path=None,
-            target_path=None,
-            execute=True,
-            subcommand_format="json",
-            format=None,
-        ),
+        _operation_delivery_args(proposal_id="proposal-typed-stage", execute=True),
         registry_path=source_registry_path,
         runtime_root_arg=None,
         print_payload=lambda payload, fmt, renderer: printed.update(payload),
@@ -2646,17 +2534,7 @@ def test_cli_deliver_operation_treats_unknown_write_as_performed(
     )
     printed: dict[str, Any] = {}
     result = goal_channel_cli.handle_goal_channel_command(
-        argparse.Namespace(
-            command="goal-channel",
-            goal_channel_command="deliver-operation",
-            goal_id=GOAL_ID,
-            proposal_id="proposal-unknown-outcome",
-            binding_path=None,
-            target_path=None,
-            execute=True,
-            subcommand_format="json",
-            format=None,
-        ),
+        _operation_delivery_args(proposal_id="proposal-unknown-outcome", execute=True),
         registry_path=source_registry_path,
         runtime_root_arg=None,
         print_payload=lambda payload, fmt, renderer: printed.update(payload),

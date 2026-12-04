@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from pathlib import Path
 
 from ..host_mode_planner import (
     SUPPORTED_HOST_CAPABILITIES,
@@ -93,6 +94,8 @@ def handle_host_mode_plan_command(
     *,
     output_format: FormatSelector,
     print_payload: PrintPayload,
+    registry_path: Path | None = None,
+    runtime_root: str | None = None,
 ) -> int | None:
     if args.command != "host-mode-plan":
         return None
@@ -106,6 +109,8 @@ def handle_host_mode_plan_command(
             cli_bin=args.cli_bin,
             available_capabilities=args.available_capabilities or None,
             host_identity=args.host_identity,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
         )
     except HostModePlanError as exc:
         payload = exc.to_payload()

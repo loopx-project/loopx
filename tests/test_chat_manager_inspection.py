@@ -239,7 +239,7 @@ def test_attention_reference_recovers_canonical_long_todo(tmp_path, monkeypatch,
     from tests.control_plane.canonical_authority_fixture import (
         isolate_sqlite_runtime, promoted_create_fixture,
     )
-    from loopx.chat_manager_context import manager_turn_context
+    from loopx.chat.manager_context import manager_turn_context
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.todos import add_goal_todo
 
@@ -302,7 +302,7 @@ def test_unavailable_is_unknown_and_large_portfolio_is_disclosed(tmp_path, monke
     index = manager_index(tool.context)
     assert len(json.dumps(index)) < 2000
     # The detailed portfolio is now a fresh read, not the Turn's compact index.
-    monkeypatch.setattr("loopx.chat_manager_context.manager_turn_context", lambda *a, **kw: {
+    monkeypatch.setattr("loopx.chat.manager_context.manager_turn_context", lambda *a, **kw: {
         "goals": tool.context["goals"], "coverage": {"complete": True},
     })
     result = tool.read(TOOL_NAME, {"view": "portfolio"})
@@ -318,7 +318,7 @@ def test_oversized_portfolio_preserves_redaction_and_unavailable_lifecycle(tmp_p
            "attention": {"status": "unavailable", "reason": "content_redacted", "items": []},
            "current_todos": {"body": "excluded" * 5000}}
     original = json.dumps(row, sort_keys=True)
-    monkeypatch.setattr("loopx.chat_manager_context.manager_turn_context", lambda *a, **kw: {
+    monkeypatch.setattr("loopx.chat.manager_context.manager_turn_context", lambda *a, **kw: {
         "goals": [row], "coverage": {"complete": False},
     })
     result = tool.read(TOOL_NAME, {"view": "portfolio"})
@@ -335,7 +335,7 @@ def test_oversized_portfolio_preserves_redaction_and_unavailable_lifecycle(tmp_p
 
 def test_oversized_portfolio_metadata_still_obeys_the_record_budget(tmp_path, monkeypatch):
     tool, _ = inspector(tmp_path)
-    monkeypatch.setattr("loopx.chat_manager_context.manager_turn_context", lambda *a, **kw: {
+    monkeypatch.setattr("loopx.chat.manager_context.manager_turn_context", lambda *a, **kw: {
         "goals": [{"goal_id": "alpha", "source": {"metadata": "x" * 40000}}],
         "coverage": {"complete": True},
     })
@@ -358,7 +358,7 @@ def test_revocation_during_oversized_portfolio_index_suppresses_result(tmp_path,
 
     grants = {"current": True}
     tool, records = inspector(tmp_path, lambda: grants["current"])
-    monkeypatch.setattr("loopx.chat_manager_context.manager_turn_context", lambda *a, **kw: {
+    monkeypatch.setattr("loopx.chat.manager_context.manager_turn_context", lambda *a, **kw: {
         "goals": [{"goal_id": "alpha", "current_todos": {"body": "x" * 40000}}],
         "coverage": {"complete": True},
     })
@@ -382,7 +382,7 @@ def test_oversized_portfolio_retains_recoverable_owner_decisions(tmp_path, monke
     from tests.control_plane.canonical_authority_fixture import (
         isolate_sqlite_runtime, promoted_create_fixture,
     )
-    from loopx.chat_manager_context import manager_turn_context
+    from loopx.chat.manager_context import manager_turn_context
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.todos import add_goal_todo
 
@@ -408,7 +408,7 @@ def test_oversized_portfolio_retains_recoverable_owner_decisions(tmp_path, monke
     # history. The history payload is synthetic; exact decision recovery below
     # still uses the original File/SQLite records through the production reader.
     context["goals"][0]["deliveries"] = [{"recorded_details": "Evidence. " * 4000}]
-    monkeypatch.setattr("loopx.chat_manager_context.manager_turn_context", lambda *a, **kw: context)
+    monkeypatch.setattr("loopx.chat.manager_context.manager_turn_context", lambda *a, **kw: context)
     original = json.dumps(context, sort_keys=True)
     grants = {"current": True}
     tool = ManagerInspection(
@@ -606,7 +606,7 @@ def test_portfolio_bounds_collection_and_keeps_every_page(monkeypatch, tmp_path,
                              "verified": len(requested_goal_ids),
                              "invalid_registry_entries": 0, "complete": True}}
 
-    monkeypatch.setattr("loopx.chat_manager_context.manager_turn_context", collect)
+    monkeypatch.setattr("loopx.chat.manager_context.manager_turn_context", collect)
     seen, offset = [], 0
     while offset is not None:
         collected.clear()
@@ -644,7 +644,7 @@ def test_portfolio_does_not_publish_a_torn_page(monkeypatch, tmp_path, change):
         return {"goals": [{"goal_id": gid, "description": "private evidence"}
                           for gid in requested_goal_ids], "coverage": {"complete": True}}
 
-    monkeypatch.setattr("loopx.chat_manager_context.manager_turn_context", collect)
+    monkeypatch.setattr("loopx.chat.manager_context.manager_turn_context", collect)
     result = tool.read(TOOL_NAME, {"view": "portfolio"})
     assert result["ok"] is False
     assert result["error"] == ("authorization_changed" if change == "revocation"
@@ -665,7 +665,7 @@ def test_portfolio_keeps_the_shared_attention_budget_and_rejected_lookahead(monk
                 for i in range(8)]}} for gid in requested_goal_ids],
             "coverage": {"complete": True}}
 
-    monkeypatch.setattr("loopx.chat_manager_context.manager_turn_context", collect)
+    monkeypatch.setattr("loopx.chat.manager_context.manager_turn_context", collect)
     page = tool.read(TOOL_NAME, {"view": "portfolio"})
     assert [row["goal_id"] for row in page["rows"]] == ids[:2]
     # The existing typed owner permits twelve attention items across the page,
@@ -955,7 +955,7 @@ def test_manager_runtime_installs_tool_and_records_real_subprocess_read(
 ):
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
-    import loopx.chat_manager_context as context
+    import loopx.chat.manager_context as context
 
     (tmp_path / "registry.json").write_text(json.dumps({"goals": [
         {"id": "alpha", "registered_agents": ["review-worker"]}

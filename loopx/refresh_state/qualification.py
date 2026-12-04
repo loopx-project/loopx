@@ -219,6 +219,7 @@ def qualify_vision_replan_and_completion(
             goal_id=read_goal_id,
             agent_id=read_agent_id,
             review_pages=explore_review.get("result_pages"),
+            preferred_yardstick_todo_id=settlement_identity.todo_id if settlement_identity else None,
         )
 
     selected_obligation = settlement_replan_guard.get("selected_obligation_id")

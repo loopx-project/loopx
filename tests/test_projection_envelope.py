@@ -853,6 +853,16 @@ def test_global_todos_missing_attention_queue_alerts(
     assert "missing_required_sources" in envelope["alert_reasons"]
 
 
+def _collect_daily_risks(tmp_path):
+    return global_risks.build_global_risks(
+        registry_path=tmp_path / ".loopx" / "registry.json",
+        runtime_root_override=None,
+        agent_id=None,
+        time_range="24h",
+        limit=5,
+    )
+
+
 def test_global_risks_inherits_status_and_discloses_missing_global_membership(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -862,13 +872,7 @@ def test_global_risks_inherits_status_and_discloses_missing_global_membership(
     )
     monkeypatch.setattr(global_risks, "collect_status", lambda **_: status_payload)
 
-    payload = global_risks.build_global_risks(
-        registry_path=tmp_path / ".loopx" / "registry.json",
-        runtime_root_override=None,
-        agent_id=None,
-        time_range="24h",
-        limit=5,
-    )
+    payload = _collect_daily_risks(tmp_path)
 
     envelope = payload["projection_envelope"]
     assert envelope["projection"] == "global_risks"
@@ -878,13 +882,7 @@ def test_global_risks_inherits_status_and_discloses_missing_global_membership(
     assert _sources(envelope)["status_contract"]["item_count"] == 0
 
     status_payload["global_registry"] = {"available": False, "findings": []}
-    missing = global_risks.build_global_risks(
-        registry_path=tmp_path / ".loopx" / "registry.json",
-        runtime_root_override=None,
-        agent_id=None,
-        time_range="24h",
-        limit=5,
-    )
+    missing = _collect_daily_risks(tmp_path)
     envelope = missing["projection_envelope"]
     assert envelope["coverage"]["expected_count"] is None
     assert envelope["complete"] is False
@@ -927,13 +925,7 @@ def test_global_risks_empty_contract_container_is_a_read_source(
     status_payload["contract"] = {}
     monkeypatch.setattr(global_risks, "collect_status", lambda **_: status_payload)
 
-    envelope = global_risks.build_global_risks(
-        registry_path=tmp_path / ".loopx" / "registry.json",
-        runtime_root_override=None,
-        agent_id=None,
-        time_range="24h",
-        limit=5,
-    )["projection_envelope"]
+    envelope = _collect_daily_risks(tmp_path)["projection_envelope"]
 
     assert _sources(envelope)["status_contract"]["status"] == "fresh"
 
@@ -993,13 +985,7 @@ def test_global_risks_discloses_unreadable_host_poll_receipts_and_recovers(
     receipt_path.parent.mkdir()
     receipt_path.write_text(receipt, encoding="utf-8")
 
-    unreadable = global_risks.build_global_risks(
-        registry_path=tmp_path / ".loopx" / "registry.json",
-        runtime_root_override=None,
-        agent_id=None,
-        time_range="24h",
-        limit=5,
-    )["projection_envelope"]
+    unreadable = _collect_daily_risks(tmp_path)["projection_envelope"]
 
     source = _sources(unreadable)["host_poll_receipts"]
     assert source["read_status"] == "read"
@@ -1025,13 +1011,7 @@ def test_global_risks_discloses_unreadable_host_poll_receipts_and_recovers(
         ),
         encoding="utf-8",
     )
-    recovered = global_risks.build_global_risks(
-        registry_path=tmp_path / ".loopx" / "registry.json",
-        runtime_root_override=None,
-        agent_id=None,
-        time_range="24h",
-        limit=5,
-    )["projection_envelope"]
+    recovered = _collect_daily_risks(tmp_path)["projection_envelope"]
 
     assert _sources(recovered)["host_poll_receipts"]["unreadable_count"] == 0
     assert recovered["complete"] is True

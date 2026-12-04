@@ -7,6 +7,7 @@ from enum import StrEnum
 from hashlib import sha256
 from typing import Any
 
+from ...hosts.capabilities import get_builtin_host_capabilities
 from ..agent_context import envelope_agent_context
 from ..effect_program import SettlementIdentity
 from ..effect_runtime import EffectRuntimeRejected
@@ -25,7 +26,7 @@ from ..quota.turn_envelope import (
     read_turn_plan_work as read_turn_plan_work,
     turn_host_lineage as turn_host_lineage,
     LOOPX_TURN_PLAN_SCHEMA_VERSION as LOOPX_TURN_PLAN_SCHEMA_VERSION,
-    captured_turn_host_input, turn_plan_host_source,
+    turn_plan_host_source,
     assert_turn_envelope_consumer_version,
     _turn_envelope_result,
     turn_envelope_scoped_settlement_identity,
@@ -382,21 +383,6 @@ def _bind_host_child_operations(
     return bound
 
 
-def _complete_plan_source_fields(
-    work_contract: object, projection: Mapping[str, Any], original_envelope: Mapping[str, Any] | None,
-) -> dict[str, Any]:
-    fields = {"work_contract": work_contract, "source_decision_hash": projection["source_decision_hash"]}
-    for key in ("inspection_paths", "selected_work_basis"):
-        if key in projection:
-            fields[f"_{key}"] = projection[key]
-    if original_envelope is not None:
-        # Carry the reader of the original capture from a transitional pair.
-        header = captured_turn_host_input({"turn_envelope": original_envelope})
-        if "detail_ref" in header:
-            fields["detail_ref"] = header["detail_ref"]
-    return fields
-
-
 def is_signed_todoless_autonomous_replan_contract(
     decision: Mapping[str, Any],
     *,
@@ -454,7 +440,10 @@ def resolve_turn_session_scope(
     expected_replan_obligation_id: str | None = None,
 ) -> str:
     """Select conversation session scope shared between planning and launch recheck."""
-    if host in {"codex-cli", "codex-app-server"}:
+    capabilities = get_builtin_host_capabilities(host) if host in SUPPORTED_HOSTS else None
+    if capabilities is None or not capabilities.supports("session_identity_binding"):
+        return SessionBindingScope.TODO.value
+    if capabilities.supports("managed_thread_resume"):
         if delegated_request:
             return SessionBindingScope.AGENT.value
         if not codex_operation_tools:
@@ -465,8 +454,7 @@ def resolve_turn_session_scope(
             )
         return SessionBindingScope.TODO.value
     if (
-        host == "dsh"
-        and not dsh_operation_module
+        not dsh_operation_module
         and not dsh_runner
         and requested_session_scope != SessionBindingScope.TODO.value
         and decision is not None
@@ -480,9 +468,9 @@ def resolve_turn_session_scope(
     return SessionBindingScope.TODO.value
 
 
-def _validate_dsh_agent_session_scope(
+def _validate_agent_session_scope(
     *,
-    host: str,
+    native_thread_resume: bool,
     session_scope: str,
     current: bool,
     projection: Mapping[str, Any],
@@ -492,7 +480,7 @@ def _validate_dsh_agent_session_scope(
     settlement_identity: SettlementIdentity | None,
     envelope: Mapping[str, Any],
 ) -> None:
-    if host != "dsh" or session_scope == "todo":
+    if native_thread_resume or session_scope == "todo":
         return
     raw_route = LoopXTurnRoute(projection["route"]) if contract_error is None else LoopXTurnRoute.CONTRACT_ERROR
     if not (
@@ -520,16 +508,10 @@ def build_loopx_turn_plan(
     iteration_context_policy: str = "resume",
     session_scope: str | None = None,
     goal_ref: Mapping[str, object] | None = None,
-    work_contract: object = _ABSENT_WORK_CONTRACT,
     inspect_plan: bool = False,
     include_selected_work_basis: bool = False,
 ) -> dict[str, Any]:
-    """Plan from one complete source; retain the recorded v0 input codec.
-
-    The positional argument also accepts a historical envelope. An explicitly
-    paired source/adapter is checked before producing the current single-source
-    plan; normal producers pass the complete source directly.
-    """
+    """Plan from one complete source or one recorded v0 envelope."""
 
     if host not in SUPPORTED_HOSTS:
         raise ValueError(f"unsupported LoopX Turn host: {host}")
@@ -539,10 +521,13 @@ def build_loopx_turn_plan(
         raise ValueError(
             "iteration context policy must be fresh or resume"
         )
+    capabilities = get_builtin_host_capabilities(host)
+    flags = capabilities.supported_capabilities if capabilities is not None else ()
+    native_thread_resume = "managed_thread_resume" in flags
     if session_scope is None:
-        session_scope = "agent" if host in {"codex-cli", "codex-app-server"} else "todo"
+        session_scope = "agent" if native_thread_resume else "todo"
     session_identity_fields(session_scope)
-    if session_scope != "todo" and host not in {"codex-cli", "codex-app-server", "dsh"}:
+    if session_scope != "todo" and "session_identity_binding" not in flags:
         raise ValueError("agent session scope requires a Codex conversation host")
 
     execution_context = scheduler_execution_context_for_turn(
@@ -553,12 +538,7 @@ def build_loopx_turn_plan(
     supplied = dict(turn_envelope)
     # Preserve an explicitly supplied complete carrier even when its version
     # is unsupported. The typed reader must reject it, not try a legacy route.
-    source_only_input = supplied.get("schema_version") == "loopx_turn_envelope_v1" or "contract_binding" in supplied
-    if source_only_input and work_contract is not _ABSENT_WORK_CONTRACT:
-        raise ValueError("complete planning input must supply its source once")
-    if source_only_input:
-        work_contract = supplied
-    current = work_contract is not _ABSENT_WORK_CONTRACT
+    current = supplied.get("schema_version") == "loopx_turn_envelope_v1" or "contract_binding" in supplied
     envelope = supplied
     contract_error = None
     if not current:
@@ -572,11 +552,10 @@ def build_loopx_turn_plan(
     # Check the complete source before route/session/transaction planning. Reuse
     # the action-hash boundary rather than adding a separate identity call.
     if current:
-        projection = _turn_envelope_result("planning_facts", payload=work_contract,
+        projection = _turn_envelope_result("planning_facts", payload=supplied,
             turn_instance_id=turn_instance_id,
             **({"inspect_plan": True} if inspect_plan else {}),
-            **({"include_selected_work_basis": True} if include_selected_work_basis else {}),
-            **({} if source_only_input else {"envelope": supplied}))
+            **({"include_selected_work_basis": True} if include_selected_work_basis else {}))
         envelope = _mapping(projection["work"])
     else:
         projection = _turn_envelope_result("driver_lineage", envelope=envelope,
@@ -608,15 +587,14 @@ def build_loopx_turn_plan(
                 # Historical inputs without a work binding safely waited.
                 # Preserve that decoder without weakening complete ordinary
                 # work: its missing binding still fails session validation.
-                if (route is LoopXTurnRoute.REPLAN_REQUIRED
-                        or work_contract is _ABSENT_WORK_CONTRACT):
+                if route is LoopXTurnRoute.REPLAN_REQUIRED or not current:
                     route = LoopXTurnRoute.BLOCKED
             elif (session_scope != "agent" and not (
                 settlement_identity.request_subject is not None and iteration_context_policy == "fresh"
             )):
                 route = LoopXTurnRoute.BLOCKED
-    _validate_dsh_agent_session_scope(
-        host=host,
+    _validate_agent_session_scope(
+        native_thread_resume=native_thread_resume,
         session_scope=session_scope,
         current=current,
         projection=projection,
@@ -626,7 +604,8 @@ def build_loopx_turn_plan(
         settlement_identity=settlement_identity,
         envelope=envelope,
     )
-    lineage = _turn_lineage(envelope, work_contract=work_contract, projection=projection,
+    lineage = _turn_lineage(envelope, work_contract=supplied if current else _ABSENT_WORK_CONTRACT,
+        projection=projection,
         settlement_identity=settlement_identity)
     session, session_error = _session_plan(
         route=route,
@@ -713,9 +692,10 @@ def build_loopx_turn_plan(
         ),
     }
     if current:
-        payload.update(_complete_plan_source_fields(
-            work_contract, projection, None if source_only_input else supplied,
-        ))
+        payload.update(work_contract=supplied, source_decision_hash=projection["source_decision_hash"])
+        for key in ("inspection_paths", "selected_work_basis"):
+            if key in projection:
+                payload[f"_{key}"] = projection[key]
     else:
         payload["turn_envelope"] = envelope
     if child_operations:
