@@ -703,6 +703,7 @@ test("the expired untouched owner cannot dispatch after another process receives
     await f.put(replyPath, {...result, return_witness_id:enrolled.id});
     await writeFile(receiver, "");
     const ready = Promise.race([once(child, "message"), exited.then(() => { throw Error("worker exited before admission"); })]);
+    assert.ok(child.stdin, "worker stdin must be piped");
     child.stdin.end(JSON.stringify({command:{...f.command, ...args}, receiver, attempt, stop:"pause-before-dispatch"}));
     const [old] = await ready as [JsonObject];
     assert.equal(old.dispatch_protocol, args.dispatch_protocol);

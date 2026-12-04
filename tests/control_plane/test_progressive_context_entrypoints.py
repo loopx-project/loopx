@@ -64,6 +64,34 @@ def test_antigravity_explicit_context_delivery_uses_a_file_session():
     )["enabled"] is False
 
 
+@pytest.mark.parametrize("missing", ["session_identity_binding", "local_file_pointer_read", "delta_captured_file"])
+def test_file_delivery_requires_each_builtin_capability(monkeypatch, missing):
+    from dataclasses import replace
+    from loopx.hosts import capabilities
+
+    descriptor = capabilities.get_builtin_host_capabilities("antigravity-app")
+    partial = replace(descriptor, supported_capabilities=tuple(
+        flag for flag in descriptor.supported_capabilities if flag != missing))
+    monkeypatch.setattr(capabilities, "get_builtin_host_capabilities", lambda _host: partial)
+    with pytest.raises(ValueError, match="supported declared run mode"):
+        native.context_delivery_activation("on", runtime_profile="antigravity_app")
+
+
+def test_display_override_cannot_enable_trae_file_delivery(monkeypatch):
+    from dataclasses import replace
+    from loopx.hosts import capabilities
+
+    registry = capabilities.HostCapabilitiesRegistry()
+    descriptor = capabilities.get_builtin_host_capabilities("trae-app")
+    override = replace(descriptor, supported_capabilities=(
+        "local_file_pointer_read", "session_identity_binding", "delta_captured_file"))
+    registry.register(override)
+    monkeypatch.setattr(capabilities, "DEFAULT_HOST_CAPABILITIES_REGISTRY", registry)
+    assert capabilities.get_host_capabilities("trae_app") is override
+    with pytest.raises(ValueError, match="supported declared run mode"):
+        native.context_delivery_activation("on", runtime_profile="trae_app")
+
+
 @pytest.mark.skipif(os.name != "posix", reason="private context capture requires POSIX file ownership")
 def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_goal, monkeypatch, record_property):
     import fcntl
@@ -128,6 +156,14 @@ def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_go
                 assert len(content.encode()) == page["total_bytes"]
                 return json.loads(content)
             offset, command = page["next_offset"], page["next_command"]
+
+    # The shell output limit also applies to stateless reads. Disabling Delta
+    # must not require a conversation cursor or admit a work Turn.
+    stateless = invoke("quota", "should-run", *route, "--context-delivery", "auto", "--delta-delivery", "off")
+    stateless_current = read(stateless["recovery"]["command"])
+    assert stateless_current["goal_id"] == "goal-acceptance"
+    assert "heartbeat_receipt" not in stateless_current
+    assert "baseline_reference" not in stateless
 
     bootstrap = invoke("bootstrap-command-pack", "--project", str(project),
         "--host-surface", "antigravity-app", "--goal-id", "goal-acceptance",

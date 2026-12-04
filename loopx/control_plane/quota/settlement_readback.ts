@@ -3,7 +3,10 @@ import {isDeepStrictEqual} from "node:util";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import {EXECUTION_LOSS_CLOSEOUT_SCHEMA, isExecutionLossCloseout} from "./execution_loss_closeout_record.ts";
 
-import { readReceiptLogSnapshot } from "../runtime/receipt_log_snapshot.ts";
+import {
+  isDeeplyFrozenReceiptLogRecords,
+  readReceiptLogSnapshot,
+} from "../runtime/receipt_log_snapshot.ts";
 import {
   committedGoalRolloutEvents,
   heartbeatReceiptsFromEvents,
@@ -376,16 +379,32 @@ function appendIndexed(
   else index.set(key, [record]);
 }
 
-function indexSettlementSnapshot(
-  runtimeRoot: string,
-  goalId: string,
-  events: readonly JsonObject[],
-  runs: readonly JsonObject[],
-): QuotaSettlementReadbackSnapshot {
+interface CachedRunsIndex {
+  readonly runsByTurn: ReadonlyMap<string, readonly JsonObject[]>;
+  readonly runsByEffectRef: ReadonlyMap<string, readonly JsonObject[]>;
+  readonly runPositions: ReadonlyMap<JsonObject, number>;
+}
+
+const eventsByTurnCache = new WeakMap<
+  readonly JsonObject[],
+  ReadonlyMap<string, readonly JsonObject[]>
+>();
+const runsIndexCache = new WeakMap<
+  readonly JsonObject[],
+  CachedRunsIndex
+>();
+
+function freezeIndexedBuckets(index: Map<string, JsonObject[]>): void {
+  for (const bucket of index.values()) Object.freeze(bucket);
+}
+
+function indexEventsByTurn(events: readonly JsonObject[]): ReadonlyMap<string, readonly JsonObject[]> {
+  const cacheable = isDeeplyFrozenReceiptLogRecords(events);
+  if (cacheable) {
+    const cached = eventsByTurnCache.get(events);
+    if (cached !== undefined) return cached;
+  }
   const eventsByTurn = new Map<string, JsonObject[]>();
-  const runsByTurn = new Map<string, JsonObject[]>();
-  const runsByEffectRef = new Map<string, JsonObject[]>();
-  const runPositions = new Map<JsonObject, number>();
   for (const event of events) {
     appendIndexed(
       eventsByTurn,
@@ -397,6 +416,22 @@ function indexSettlementSnapshot(
       event,
     );
   }
+  if (cacheable) {
+    freezeIndexedBuckets(eventsByTurn);
+    eventsByTurnCache.set(events, eventsByTurn);
+  }
+  return eventsByTurn;
+}
+
+function indexRunsRecords(runs: readonly JsonObject[]): CachedRunsIndex {
+  const cacheable = isDeeplyFrozenReceiptLogRecords(runs);
+  if (cacheable) {
+    const cached = runsIndexCache.get(runs);
+    if (cached !== undefined) return cached;
+  }
+  const runsByTurn = new Map<string, JsonObject[]>();
+  const runsByEffectRef = new Map<string, JsonObject[]>();
+  const runPositions = new Map<JsonObject, number>();
   for (const [position, run] of runs.entries()) {
     runPositions.set(run, position);
     appendIndexed(
@@ -408,8 +443,34 @@ function indexSettlementSnapshot(
       ),
       run,
     );
-    appendIndexed(runsByEffectRef, optionalString(run.effect_ref), run);
+    const ref = optionalString(run.effect_ref);
+    appendIndexed(runsByEffectRef, ref, run);
+    const effect = optionalString(jsonObject(run.settlement_identity)?.effect_id);
+    const step = run.classification === "quota_slot_spent" ? "quota_spend" : "durable_writeback";
+    const nestedRef = effect ? `${effect}#${step}` : null;
+    if (nestedRef !== ref) appendIndexed(runsByEffectRef, nestedRef, run);
+    if (step === "quota_spend") {
+      const debitRef = optionalString(jsonObject(run.quota_spend_commit)?.effect_id);
+      if (debitRef !== ref && debitRef !== nestedRef) appendIndexed(runsByEffectRef, debitRef, run);
+    }
   }
+  const result: CachedRunsIndex = { runsByTurn, runsByEffectRef, runPositions };
+  if (cacheable) {
+    freezeIndexedBuckets(runsByTurn);
+    freezeIndexedBuckets(runsByEffectRef);
+    runsIndexCache.set(runs, result);
+  }
+  return result;
+}
+
+function indexSettlementSnapshot(
+  runtimeRoot: string,
+  goalId: string,
+  events: readonly JsonObject[],
+  runs: readonly JsonObject[],
+): QuotaSettlementReadbackSnapshot {
+  const eventsByTurn = indexEventsByTurn(events);
+  const { runsByTurn, runsByEffectRef, runPositions } = indexRunsRecords(runs);
   return {
     runtimeRoot,
     goalId,
@@ -522,6 +583,49 @@ function spendCandidateRuns(
       (snapshot.runPositions.get(left) ?? -1) -
       (snapshot.runPositions.get(right) ?? -1),
   );
+}
+
+function contradictsBinding(record: JsonObject | null, identity: SettlementIdentity): boolean {
+  if (!record) return false;
+  if (record.request_subject != null && !isDeepStrictEqual(record.request_subject, identity.request_subject)) return true;
+  const fields = ["goal_id", "agent_id", "turn_instance_id", "todo_id", "replan_obligation_id", "binding_kind", "binding_id"] as const;
+  for (const field of fields) {
+    const raw = record[field];
+    if (raw == null) continue;
+    if (typeof raw !== "string") return true;
+    const value = raw.trim();
+    if (!value) continue;
+    if (field === "agent_id") {
+      if (normalizeAgentId(value) !== identity.agent_id) return true;
+    } else if (field === "todo_id") {
+      if (value.toLowerCase() !== identity.todo_id) return true;
+    } else if (value !== identity[field]) return true;
+  }
+  return false;
+}
+
+/** A legacy row can omit its binding, but a claimed effect cannot name two different Turns. */
+function conflictingRunBinding(snapshot: QuotaSettlementReadbackSnapshot, identity: SettlementIdentity,
+  owner: QuotaProjectionScope, turnRuns: readonly JsonObject[]): boolean {
+  const writebacks = new Set(snapshot.runsByEffectRef.get(`${identity.effect_id}#durable_writeback`) ?? []);
+  const candidates = new Set(turnRuns.filter(run => runMatchesBinding(run, identity)));
+  for (const step of ["durable_writeback", "quota_spend"]) {
+    for (const run of snapshot.runsByEffectRef.get(`${identity.effect_id}#${step}`) ?? []) candidates.add(run);
+  }
+  for (const run of candidates) {
+    if (!quotaOwnerOwnsProjection(owner, run.goal_ref)) continue;
+    const spend = run.classification === "quota_slot_spent";
+    if (!spend && !isTurnScopedSettlementOutcome(run.delivery_outcome, run.progress_observation, identity.binding_id)) {
+      const observedWorkItem = optionalString(jsonObject(run.progress_observation)?.work_item_id);
+      if (writebacks.has(run) && isTurnScopedSettlementOutcome(
+        run.delivery_outcome, run.progress_observation, observedWorkItem,
+      )) return true;
+      continue;
+    }
+    if (!runEffectMatches(run, identity, spend ? "quota_spend" : "durable_writeback")) return true;
+    if (contradictsBinding(run, identity) || contradictsBinding(jsonObject(run.settlement_identity), identity)) return true;
+  }
+  return false;
 }
 
 function persistedIdentityMatches(
@@ -1391,6 +1495,9 @@ function readQuotaSettlementFromRequest(
   const preparedLease = heartbeatPreparedLease(receiptDetails);
   if (Object.hasOwn(receiptDetails, "prepared_lease_required") && receiptDetails.prepared_lease_required !== true) {
     throw new EffectRuntimeRequestError("Turn readiness requirement is malformed", "malformed_settlement_state");
+  }
+  if (conflictingRunBinding(snapshot, identity, request.owner, runs)) {
+    return failedReadback(failedIdentity("a Run claiming this effect names a different settlement binding", "identity_mismatch"));
   }
   const writebackRun = findWriteback(runs, identity);
   const writebackEvent = findStepEvent(events, identity, "refresh_state");

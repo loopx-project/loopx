@@ -105,6 +105,26 @@ def test_python_and_typescript_vocabulary_and_canonical_descriptors_match() -> N
     assert snapshot["canonical"] == py_descriptors
 
 
+def test_only_the_builtin_adapter_selects_the_ordinary_session_file(monkeypatch):
+    from dataclasses import replace
+    from loopx.hosts import capabilities
+    from loopx.hosts.capabilities import DEFAULT_NATIVE_SESSION_FILE, builtin_native_session_file
+    from loopx.hosts.dsh_capabilities import DSH_HOST_CAPABILITIES, DSH_SDK_SESSION_FILE
+
+    registry = HostCapabilitiesRegistry(builtin_modules={})
+    registry.register(replace(DSH_HOST_CAPABILITIES, ordinary_session_file=DEFAULT_NATIVE_SESSION_FILE))
+    monkeypatch.setattr(capabilities, "DEFAULT_HOST_CAPABILITIES_REGISTRY", registry)
+    assert get_host_capabilities("dsh").ordinary_session_file is DEFAULT_NATIVE_SESSION_FILE
+    assert builtin_native_session_file("dsh") is DSH_SDK_SESSION_FILE
+    assert builtin_native_session_file("dsh", managed_operation=True) is DEFAULT_NATIVE_SESSION_FILE
+    assert builtin_native_session_file("codex-cli") is DEFAULT_NATIVE_SESSION_FILE
+    assert builtin_native_session_file("unregistered") is DEFAULT_NATIVE_SESSION_FILE
+    portable = DSH_HOST_CAPABILITIES.to_dict()
+    assert "ordinary_session_file" not in portable
+    with pytest.raises(ValueError, match="unsupported host harness capabilities fields"):
+        validate_host_harness_capabilities({**portable, "ordinary_session_file": ".other.json"})
+
+
 def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     from loopx.hosts.agy import AGY_HOST_CAPABILITIES
     from loopx.hosts.agy.host_runtime import (
@@ -296,6 +316,10 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
 def test_runtime_aliases_keep_file_and_hook_continuity_independent() -> None:
     antigravity = get_host_capabilities("antigravity_app")
     assert antigravity is not None and antigravity.host_id == "antigravity-app"
+    assert antigravity.supports("local_file_pointer_read")
+    assert antigravity.supports("delta_captured_file")
+    assert not antigravity.supports("delta_lifecycle_hook")
+    assert not host_supports_capability("agy", "delta_captured_file")
     trae = get_host_capabilities("trae_app")
     assert trae is not None and trae.host_id == "trae-app"
     assert get_host_capabilities("claude-code") == get_host_capabilities("claude")

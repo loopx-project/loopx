@@ -17,6 +17,9 @@ from ..control_plane.quota.error_codes import QuotaCommandValidationError, Quota
 from ..control_plane.quota.turn_envelope import (
     COMPLETE_TURN_DECISION_VERSION, TURN_ENVELOPE_SCHEMA_VERSION,
 )
+from ..control_plane.scheduler.execution_context import (
+    SchedulerRuntimeProfile, scheduler_runtime_profile_for_execution_context,
+)
 from ..control_plane.turn_driver.decision_capture import (
     context_index_fields as _context_index_fields,
     write_initial_context_read_reference,
@@ -392,6 +395,30 @@ def project_native_quota_context(payload: dict[str, Any], args: argparse.Namespa
         include_goal_acceptance_detail="goal_acceptance" in detail_sections,
         include_agent_todos_detail="agent-todos" in detail_sections)
     recovery = prepared.delivery.get("recovery")
+    if (
+        captured_file_host == "antigravity-app"
+        and isinstance(recovery, dict)
+        and isinstance(recovery.get("path"), str)
+        and isinstance(recovery.get("sha256"), str)
+        and getattr(args, "quota_command", None) == "should-run"
+        and (
+            getattr(args, "turn_instance_id", None)
+            or bool(getattr(args, "begin_turn", False))
+        )
+    ):
+        from ..hosts.agy.thread_activity import record_antigravity_turn_capture
+
+        raw_rt = payload.get("runtime_root")
+        record_antigravity_turn_capture(
+            payload,
+            capture_path=recovery["path"],
+            capture_sha256=recovery["sha256"],
+            runtime_root=(
+                Path(str(raw_rt))
+                if isinstance(raw_rt, str) and raw_rt
+                else capture_directory.parent.parent
+            ),
+        )
     view = native_context_capture_view(prepared.delivery, capture_directory,
         context_directory=None if captured_file_host is not None else directory,
         progressive_enabled=progressive_enabled, initial_read_plan=prepared.initial_read_plan,
@@ -430,6 +457,7 @@ def _progressive_context_capture_view_with_initial_reference(
     not admit work, mint a Turn or stand in for observed model consumption.
     """
     from .context_machine import _private_transport_root
+    from .quota_context import scheduler_execution_context_from_args
     from .quota_request import quota_detail_sections_from_args
     from ..control_plane.turn_driver.decision_capture import capture_progressive_context
 
@@ -460,6 +488,24 @@ def _progressive_context_capture_view_with_initial_reference(
         include_vision_detail=include_vision_detail,
         include_goal_acceptance_detail="goal_acceptance" in detail_sections,
         include_agent_todos_detail="agent-todos" in detail_sections)
+    if (
+        getattr(args, "quota_command", None) == "should-run"
+        and (getattr(args, "turn_instance_id", None) or getattr(args, "begin_turn", False))
+        and scheduler_runtime_profile_for_execution_context(
+            scheduler_execution_context_from_args(args)
+        ) is SchedulerRuntimeProfile.ANTIGRAVITY_APP
+        and isinstance(reference, dict)
+        and isinstance(reference.get("path"), str)
+        and isinstance(reference.get("sha256"), str)
+    ):
+        from ..hosts.agy.thread_activity import record_antigravity_turn_capture
+
+        record_antigravity_turn_capture(
+            payload,
+            capture_path=reference["path"],
+            capture_sha256=reference["sha256"],
+            runtime_root=runtime_root,
+        )
     view = native_context_capture_view(required, directory, captured_recovery=reference,
         metadata={"context_delivery": native_context_activation(args),
             **({"capture_sha256": args.capture_sha256} if getattr(args, "capture_sha256", None) else {})},

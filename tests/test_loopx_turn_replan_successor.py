@@ -1986,6 +1986,12 @@ def test_before_publish_exit_projects_read_only_plan_and_reconciles_via_quota_sh
     assert plan["route"].get("effective_action") == "normal_run", plan
     assert (plan["route"].get("selected_todo") or {}).get("todo_id") == staged_id, plan
     assert plan["route"].get("would_invoke_host") is True, plan
+    status = _probe_cli_subprocess(registry, runtime, "status", "--goal-id", "loopx-turn-fixture")
+    goal = next(item for item in status["attention_queue"]["items"] if item["goal_id"] == "loopx-turn-fixture")
+    assert any(
+        todo["todo_id"] == staged_id and todo["status"] == "open"
+        for todo in goal["agent_todos"]["items"]
+    ), goal["agent_todos"]
     listed_ro = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
     assert [t for t in listed_ro["todos"] if t.get("status") == "open"] == [], listed_ro
     assert len([t for t in listed_ro["todos"] if t.get("todo_id") == staged_id and t.get("status") == "deferred"]) == 1
@@ -2767,6 +2773,7 @@ def test_builtin_dsh_todoless_autonomous_replan_session_selection_and_restrictio
     rc_ordinary, plan_ordinary = _cli_json([
         "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
         "turn", "plan", "--host", "dsh", "--execution-mode", "isolated-headless",
+        "--session-scope", "agent",
         "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
         "--turn-instance-id", f"dsh-ord-{provider}", "--include-transaction-detail",
     ])
@@ -2961,7 +2968,7 @@ def test_builtin_dsh_todoless_autonomous_replan_session_selection_and_restrictio
     _assert_successor_published(registry, runtime, staged_id)
 
     # 7. _prepare_dsh_session handles agent-scoped Todo-less session persistence & resume.
-    monkeypatch.setattr(turn_dsh_host, "version", lambda _distribution: "0.2.2rc2")
+    monkeypatch.setattr(turn_dsh_host, "dsh_session_profile_digest", lambda _settings: "a" * 64)
     dsh_identity = {"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture", "todo_id": ""}
     dsh_profile = {
         "provider": "deepseek-official", "model": "fixture-model", "reasoning_effort": "high",
@@ -2975,7 +2982,8 @@ def test_builtin_dsh_todoless_autonomous_replan_session_selection_and_restrictio
     agent_req = {"work_contract": {}, "session": {"action": "start_new", "context_policy": {"mode": "resume", "binding_scope": "agent"}}}
     created = turn_dsh_host._prepare_dsh_session(runtime, None, agent_req, dsh_identity, dsh_profile)
     assert created is not None and created.store_created is not None
-    created.store_created()
+    assert created.session_id is not None
+    created.store_created(created.session_id)
     agent_req["session"]["action"] = "resume"
     restored = turn_dsh_host._prepare_dsh_session(runtime, None, agent_req, dsh_identity, dsh_profile)
-    assert restored is not None and restored.resume_existing is True
+    assert restored is not None and restored.confirm_resume is not None

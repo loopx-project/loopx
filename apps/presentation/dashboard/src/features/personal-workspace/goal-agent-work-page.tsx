@@ -1,8 +1,10 @@
-import {CircleHelp} from "lucide-react";
+import {EffectiveAction} from "../../../../../../loopx/control_plane/quota/effective_action.generated.js";
+import {useQuery} from "@tanstack/react-query";
+import {CircleHelp, RefreshCw} from "lucide-react";
 import {ContextHelp} from "./context-help";
 import {useEffect, useRef, useState, type ReactNode} from "react";
 import {AttachedConversation, request, retryableRead, readFailureMessage, type Binding} from "./attached-agent-conversations";
-import {fetchManagedAgentSessions, type ChatSessionSummary} from "../../data/chat";
+import {fetchManagedAgentSessions, requestJson, type ChatSessionSummary} from "../../data/chat";
 import {useWorkspaceI18n} from "./i18n";
 import type {WorkspaceGoal} from "./personal-workspace-model";
 import {deriveGoalWorkerRoster} from "./collaboration-status";
@@ -37,6 +39,7 @@ export function GoalAgentWorkPage({goal, agentId, readOnly, sessionId, onSession
         <button type="button" onClick={onClose}>{zh ? "返回概览" : "Return to overview"}</button>
       </div>
     </header>
+    {registered && !readOnly ? <AgentNextAction goalId={goal.goalId} agentId={agentId} zh={zh} /> : null}
     {!agentId ? <div className="agent-work-directory">
       {ids.map(id => {
         const entry = rosterById.get(id);
@@ -55,6 +58,45 @@ export function GoalAgentWorkPage({goal, agentId, readOnly, sessionId, onSession
       : !registered ? <p className="agent-work-unavailable" role="status">{zh ? "此 Agent 不在当前 Goal 的已注册列表中，请选择列表中的 Agent。" : "This Agent is not registered in the current Goal. Choose an Agent from its directory."}</p>
       : <AgentSessions key={`${goal.goalId}:${agentId}`} goalId={goal.goalId} agentId={agentId} agentLabel={lane?.label} hosts={hosts} attached={hosts.includes("codex-app")}
         zh={zh} sessionId={sessionId} onSession={onSession} onRetryManagedSession={onRetryManagedSession}>{children}</AgentSessions>}
+  </section>;
+}
+
+function AgentNextAction({goalId, agentId, zh}: {goalId: string; agentId: string; zh: boolean}) {
+  const read = useQuery({
+    queryKey: ["agent-next-action", goalId, agentId],
+    queryFn: async ({signal}) => {
+      const params = new URLSearchParams({goal_id: goalId, agent_id: agentId});
+      const value = await requestJson<{goal_id: string; agent_id: string; effective_action: string; description: string | null}>(
+        `/api/chat/agent-decision?${params}`, {signal});
+      if (value.goal_id !== goalId || value.agent_id !== agentId || typeof value.effective_action !== "string"
+        || !value.effective_action || !(value.description === null || typeof value.description === "string")) {
+        throw new Error("Agent decision unavailable");
+      }
+      return value;
+    },
+    retry: false,
+  });
+  const title = zh ? "下一步" : "Next action";
+  const refresh = zh ? "刷新下一步" : "Refresh next action";
+  const decision = read.isFetching || read.isError ? undefined : read.data;
+  let action = decision?.description;
+  switch (decision?.effective_action) {
+    case EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED: action = zh ? "重新规划剩余工作" : "Replan the remaining work"; break;
+    case EffectiveAction.TERMINAL_NO_FOLLOWUP: action = zh ? "此 Agent 暂无后续工作" : "No further work for this Agent"; break;
+    case EffectiveAction.MONITOR_QUIET_SKIP: action = zh ? "等待监控对象发生变化" : "Waiting for a monitored change"; break;
+    case EffectiveAction.NORMAL_RUN: action ||= zh ? "可开始下一轮工作" : "Ready for the next turn"; break;
+    case EffectiveAction.OPERATOR_GATE_NOTIFY: {
+      const gate = zh ? "等待人工决定" : "Waiting for a decision";
+      action = action ? `${gate} · ${action}` : gate;
+      break;
+    }
+  }
+  return <section className="agent-next-action" aria-label={title}>
+    <div><strong>{title}</strong><p role="status">{read.isFetching ? (zh ? "正在读取…" : "Reading…")
+      : action || (zh ? "暂时无法读取下一步。" : "Next action unavailable.")}</p></div>
+    <button type="button" aria-label={refresh} title={refresh} disabled={read.isFetching} onClick={() => void read.refetch()}>
+      <RefreshCw size={16} aria-hidden="true" />
+    </button>
   </section>;
 }
 

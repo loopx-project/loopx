@@ -72,7 +72,8 @@ def _worker(root, registry, snapshot, event, ledger, clock, stop, *, composed, c
             with closing(sqlite3.connect(ledger)) as db:
                 parent, body = db.execute("select parent,body from effects where id=?", (int(mid.rsplit("_", 1)[1]),)).fetchone()
             payload = {"data": {"items": [{"message_id": mid, "parent_id": parent, "root_id": event["root_id"],
-                "chat_id": event["chat_id"], "msg_type": "post", "body": {"content": body}}]}}
+                "chat_id": event["chat_id"], "msg_type": "post", "body": {"content": body},
+                "sender": {"id": _source_readback(["auth"])["appId"], "id_type": "app_id", "sender_type": "app"}}]}}
         else:
             raise AssertionError(args)
         return {"returncode": 0, "stdout": json.dumps(payload)}

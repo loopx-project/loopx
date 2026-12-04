@@ -1,27 +1,65 @@
 /**
  * A Goal's tasks as the scoped status lists them (`/api/loopx/status.json?goal_id=`): each role's todo rows
- * with their own status, priority, owner and class, next to the counts the core holds. The core may list fewer
- * rows than it counts; `hiddenOpen`/`hiddenDone` say how many, and the board shows that number instead of pretending to be whole.
+ * with their own status, priority, owner, dependencies and class, plus the Core Todo read/write APIs
+ * (dry-run/apply creation, exact detail inspection, completed history pagination, delivery map and typed updates).
  */
 import { LoopxStatusError } from './status';
+import {
+  buildTodoMutationPayload,
+  defaultTodoActorAgent,
+  isUserGateTask,
+  nextMorningResumeWhen,
+  type GateDecisionOutcome,
+  type TaskRole,
+  type TodoMutationKind,
+  type TodoMutationRequest,
+} from './mutation-payload';
+
+export {
+  buildTodoMutationPayload,
+  defaultTodoActorAgent,
+  isUserGateTask,
+  nextMorningResumeWhen,
+  type GateDecisionOutcome,
+  type TaskRole,
+  type TodoMutationKind,
+  type TodoMutationRequest,
+};
 
 export type TaskState = 'open' | 'blocked' | 'deferred' | 'done';
-export type TaskRole = 'user' | 'agent';
 
 export interface Task {
   id: string;
   role: TaskRole;
   /** The title when the core sent one, else the text without its `[P1]` prefix. */
   title: string;
+  /** Full text when available, falling back to title. */
+  text: string;
   state: TaskState;
   /** P0..P4, or null when unprioritised. */
   priority: string | null;
   owner: string | null;
+  boundAgent: string | null;
+  blocksAgent: string | null;
   taskClass: string | null;
+  actionKind: string | null;
+  taskDomain: string | null;
   archived: boolean;
   updatedAt: string | null;
+  completedAt: string | null;
   blockedReason: string | null;
   resumeWhen: string | null;
+  resumeReady: boolean | null;
+  note: string | null;
+  evidence: string | null;
+  /** Prerequisite task ids (normalized from depends_on, blocked_by and todo_done:<id> resume_when). */
+  dependsOn: string[];
+  blockedBy: string[];
+  /** Downstream task ids unblocked or continued by this task. */
+  blocks: string[];
+  successorTodoIds: string[];
+  unblocksTodoId: string | null;
+  supersededBy: string | null;
 }
 
 export interface TaskGroup {
@@ -37,29 +75,93 @@ export interface TaskGroup {
 
 export interface GoalTasks { goalId: string; user: TaskGroup; agent: TaskGroup; observedAt: string }
 
+export interface TodoActionGate {
+  kind: string | null;
+  summary: string | null;
+  nextAction: string | null;
+}
+
+export class TodoApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly gate: TodoActionGate | null = null,
+  ) {
+    super(message);
+  }
+}
+
 type Raw = Record<string, unknown>;
 const rec = (v: unknown): Raw => (typeof v === 'object' && v !== null && !Array.isArray(v) ? v as Raw : {});
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v : null);
+const bool = (v: unknown): boolean | null => (typeof v === 'boolean' ? v : null);
 const int = (v: unknown): number | null => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null);
+const strList = (v: unknown): string[] => (Array.isArray(v) ? v.flatMap(item => { const s = str(item); return s ? [s] : []; }) : []);
 
 const PRIORITY_PREFIX = /^\s*\[(P[0-4])\]\s*/;
+const TODO_DONE_PREFIX = 'todo_done:';
 
-function parseTask(raw: unknown, role: TaskRole): Task | null {
-  const r = rec(raw), id = str(r.todo_id), text = str(r.text) ?? str(r.title);
-  if (!id || !text) return null;
+function uniqueIds(values: readonly (string | null | undefined)[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const value of values) {
+    if (!value) continue;
+    const trimmed = value.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function resumeTodoDependency(resumeWhen: string | null): string | null {
+  if (!resumeWhen || !resumeWhen.startsWith(TODO_DONE_PREFIX)) return null;
+  const id = resumeWhen.slice(TODO_DONE_PREFIX.length).trim();
+  return id || null;
+}
+
+function parseTask(raw: unknown, fallbackRole: TaskRole): Task | null {
+  const r = rec(raw), id = str(r.todo_id), rawText = str(r.text) ?? str(r.title);
+  if (!id || !rawText) return null;
+  const role: TaskRole = r.role === 'user' || r.role === 'agent' ? r.role : fallbackRole;
   const status = str(r.status);
   const state: TaskState = r.done === true || status === 'done' ? 'done' : status === 'blocked' ? 'blocked' : status === 'deferred' ? 'deferred' : 'open';
-  const prefix = PRIORITY_PREFIX.exec(text)?.[1] ?? null;
+  const prefix = PRIORITY_PREFIX.exec(rawText)?.[1] ?? null;
   const priority = str(r.priority) ?? prefix;
+  const resumeWhen = str(r.resume_when);
+  const depFromResume = resumeTodoDependency(resumeWhen);
+  const successorTodoIds = uniqueIds(strList(r.successor_todo_ids));
+  const unblocksTodoId = str(r.unblocks_todo_id);
+  const dependsOn = uniqueIds([...strList(r.depends_on), ...strList(r.blocked_by), depFromResume]);
+  const blockedBy = uniqueIds([...strList(r.blocked_by), depFromResume]);
+  const blocks = uniqueIds([...strList(r.blocks), ...successorTodoIds, unblocksTodoId]);
+  const archiveState = str(r.archive_state);
   return {
     id, role, state, priority,
-    title: str(r.title) ?? text.replace(PRIORITY_PREFIX, ''),
+    title: str(r.title) ?? rawText.replace(PRIORITY_PREFIX, ''),
+    text: rawText,
     owner: str(r.claimed_by),
+    boundAgent: str(r.bound_agent),
+    blocksAgent: str(r.blocks_agent),
     taskClass: str(r.task_class),
-    archived: str(r.archive_state) !== null && r.archive_state !== 'active',
+    actionKind: str(r.action_kind),
+    taskDomain: str(r.task_domain),
+    archived: archiveState !== null && archiveState !== 'active',
     updatedAt: str(r.updated_at),
-    blockedReason: str(r.blocked_reason),
-    resumeWhen: str(r.resume_when),
+    completedAt: str(r.completed_at),
+    blockedReason: str(r.blocked_reason) ?? (state === 'blocked' ? str(r.reason) : null),
+    resumeWhen,
+    resumeReady: bool(r.resume_ready),
+    note: str(r.note),
+    evidence: str(r.evidence),
+    dependsOn,
+    blockedBy,
+    blocks,
+    successorTodoIds,
+    unblocksTodoId,
+    supersededBy: str(r.superseded_by),
   };
 }
 
@@ -93,6 +195,559 @@ export async function fetchGoalTasks(token: string | undefined, goalId: string, 
   if (!res.ok) throw new LoopxStatusError('unavailable', `status answered ${res.status}`);
   try { return parseGoalTasks(await res.json(), goalId); }
   catch (error) { throw new LoopxStatusError('bad-data', error instanceof Error ? error.message : String(error)); }
+}
+
+// ---------------------------------------------------------------- todo APIs
+
+async function requestJson<T>(token: string | undefined, path: string, init: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (init.body) headers['Content-Type'] = 'application/json';
+  const res = await fetch(path, { ...init, headers: { ...headers, ...(init.headers as Record<string, string> | undefined) } });
+  const json = await res.json().catch(() => ({})) as Raw;
+  if (!res.ok) {
+    const code = str(json.error_code) ?? (str(json.error) === 'history_cursor_expired' ? 'history_cursor_expired' : `http_${res.status}`);
+    const message = str(json.error) ?? `HTTP ${res.status}`;
+    const rawGate = rec(json.gate);
+    const gate: TodoActionGate | null = str(rawGate.summary) || str(rawGate.next_action) || str(rawGate.kind)
+      ? { kind: str(rawGate.kind), summary: str(rawGate.summary), nextAction: str(rawGate.next_action) }
+      : null;
+    throw new TodoApiError(res.status, code, message, gate);
+  }
+  return json as T;
+}
+
+function compactKey(): string {
+  const raw = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return `wb-${raw.replaceAll('-', '').slice(0, 24)}`;
+}
+
+export interface TodoDraftInput {
+  goalId: string;
+  text: string;
+  role?: TaskRole;
+  priority?: string | null;
+  claimedBy?: string | null;
+  resumeWhen?: string | null;
+  unblocksTodoId?: string | null;
+}
+
+export interface TodoPreviewItem {
+  goalId: string;
+  todoId: string;
+  text: string;
+  status: string;
+  role: TaskRole;
+  priority: string | null;
+  claimedBy: string | null;
+  taskClass: string | null;
+  actionKind: string | null;
+  resumeWhen: string | null;
+  unblocksTodoId: string | null;
+}
+
+export interface TodoCreateResult {
+  ok: boolean;
+  dryRun: boolean;
+  applied: boolean;
+  added: boolean;
+  alreadyExists: boolean;
+  previewId: string | null;
+  todo: TodoPreviewItem | null;
+  receipt: Raw | null;
+}
+
+function buildTodoDraftBody(input: TodoDraftInput, previewId?: string): Raw {
+  const body: Raw = { goal_id: input.goalId, text: input.text };
+  if (input.role) body.role = input.role;
+  if (input.priority) body.priority = input.priority;
+  if (input.claimedBy) body.claimed_by = input.claimedBy;
+  if (input.resumeWhen) body.resume_when = input.resumeWhen;
+  if (input.unblocksTodoId) body.unblocks_todo_id = input.unblocksTodoId;
+  if (previewId !== undefined) body.preview_id = previewId;
+  return body;
+}
+
+function parseTodoCreateResult(payload: unknown): TodoCreateResult {
+  const p = rec(payload);
+  const t = rec(p.todo);
+  const todoId = str(t.todo_id);
+  const text = str(t.text);
+  const todo: TodoPreviewItem | null = todoId && text ? {
+    goalId: str(t.goal_id) ?? '',
+    todoId,
+    text,
+    status: str(t.status) ?? 'open',
+    role: t.role === 'user' ? 'user' : 'agent',
+    priority: str(t.priority),
+    claimedBy: str(t.claimed_by),
+    taskClass: str(t.task_class),
+    actionKind: str(t.action_kind),
+    resumeWhen: str(t.resume_when),
+    unblocksTodoId: str(t.unblocks_todo_id),
+  } : null;
+  return {
+    ok: p.ok === true,
+    dryRun: p.dry_run === true,
+    applied: p.applied === true,
+    added: p.added === true,
+    alreadyExists: p.already_exists === true,
+    previewId: str(p.preview_id),
+    todo,
+    receipt: typeof p.receipt === 'object' && p.receipt !== null && !Array.isArray(p.receipt) ? p.receipt as Raw : null,
+  };
+}
+
+/** Preview a new Todo via `/api/loopx/api/chat/todo/dry-run`. Nothing is written until `applyGoalTodo`. */
+export async function dryRunGoalTodo(token: string | undefined, input: TodoDraftInput, signal?: AbortSignal): Promise<TodoCreateResult> {
+  const raw = await requestJson<unknown>(token, '/api/loopx/api/chat/todo/dry-run', {
+    method: 'POST', signal, body: JSON.stringify(buildTodoDraftBody(input)),
+  });
+  return parseTodoCreateResult(raw);
+}
+
+/** Commit a reviewed Todo via `/api/loopx/api/chat/todo/apply` with the matching `previewId`. */
+export async function applyGoalTodo(token: string | undefined, input: TodoDraftInput & { previewId: string }, signal?: AbortSignal): Promise<TodoCreateResult> {
+  const raw = await requestJson<unknown>(token, '/api/loopx/api/chat/todo/apply', {
+    method: 'POST', signal, body: JSON.stringify(buildTodoDraftBody(input, input.previewId)),
+  });
+  return parseTodoCreateResult(raw);
+}
+
+export interface TodoValidationRevision {
+  revision: string | null;
+  sha256: string | null;
+  status: string | null;
+  at: string | null;
+}
+
+export interface TodoDetail {
+  goalId: string;
+  todoId: string;
+  role: TaskRole;
+  title: string;
+  text: string;
+  status: string;
+  state: TaskState;
+  archiveState: string;
+  priority: string | null;
+  owner: string | null;
+  boundAgent: string | null;
+  blocksAgent: string | null;
+  taskClass: string | null;
+  actionKind: string | null;
+  taskDomain: string | null;
+  note: string | null;
+  evidence: string | null;
+  reason: string | null;
+  blockedReason: string | null;
+  resumeWhen: string | null;
+  resumeReady: boolean | null;
+  resumeCondition: string | null;
+  updatedAt: string | null;
+  completedAt: string | null;
+  dependsOn: string[];
+  blockedBy: string[];
+  blocks: string[];
+  successorTodoIds: string[];
+  unblocksTodoId: string | null;
+  supersededBy: string | null;
+  completionValidationRequired: boolean | null;
+  completionValidationSha256: string | null;
+  completionValidationRevision: string | null;
+  completionValidationHistory: TodoValidationRevision[];
+  reviewMaterials: string[];
+  reviewBasis: Raw | null;
+}
+
+function parseResumeCondition(raw: unknown): string | null {
+  if (typeof raw === 'string' && raw.trim()) return raw;
+  const obj = rec(raw);
+  return str(obj.summary) ?? str(obj.description) ?? str(obj.condition) ?? str(obj.kind) ?? null;
+}
+
+function parseReviewMaterials(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap(entry => {
+    if (typeof entry === 'string' && entry.trim()) return [entry];
+    const obj = rec(entry);
+    const label = str(obj.title) ?? str(obj.label) ?? str(obj.path) ?? str(obj.kind);
+    return label ? [label] : [];
+  });
+}
+
+function parseValidationHistory(raw: unknown): TodoValidationRevision[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map(entry => {
+    const obj = rec(entry);
+    return {
+      revision: str(obj.revision) ?? str(obj.completion_validation_revision),
+      sha256: str(obj.sha256) ?? str(obj.completion_validation_sha256),
+      status: str(obj.status) ?? str(obj.outcome),
+      at: str(obj.at) ?? str(obj.updated_at) ?? str(obj.recorded_at),
+    };
+  });
+}
+
+export function parseGoalTodoDetail(payload: unknown, fallbackRole: TaskRole = 'agent'): TodoDetail {
+  const p = rec(payload);
+  const todoId = str(p.todo_id);
+  const text = str(p.text);
+  if (!todoId || !text) throw new TodoApiError(502, 'bad_detail', 'the core returned an incomplete task detail');
+  const status = str(p.status) ?? 'open';
+  const state: TaskState = status === 'done' ? 'done' : status === 'blocked' ? 'blocked' : status === 'deferred' ? 'deferred' : 'open';
+  const role: TaskRole = p.role === 'user' || p.role === 'agent' ? p.role : fallbackRole;
+  const resumeWhen = str(p.resume_when);
+  const depFromResume = resumeTodoDependency(resumeWhen);
+  const successorTodoIds = uniqueIds(strList(p.successor_todo_ids));
+  const unblocksTodoId = str(p.unblocks_todo_id);
+  const prefix = PRIORITY_PREFIX.exec(text)?.[1] ?? null;
+  const rawBasis = p.review_basis;
+  return {
+    goalId: str(p.goal_id) ?? '',
+    todoId,
+    role,
+    title: str(p.title) ?? text.replace(PRIORITY_PREFIX, ''),
+    text,
+    status,
+    state,
+    archiveState: str(p.archive_state) ?? 'active',
+    priority: str(p.priority) ?? prefix,
+    owner: str(p.claimed_by),
+    boundAgent: str(p.bound_agent),
+    blocksAgent: str(p.blocks_agent),
+    taskClass: str(p.task_class),
+    actionKind: str(p.action_kind),
+    taskDomain: str(p.task_domain),
+    note: str(p.note),
+    evidence: str(p.evidence),
+    reason: str(p.reason),
+    blockedReason: str(p.blocked_reason) ?? (state === 'blocked' ? str(p.reason) : null),
+    resumeWhen,
+    resumeReady: bool(p.resume_ready),
+    resumeCondition: parseResumeCondition(p.resume_condition),
+    updatedAt: str(p.updated_at),
+    completedAt: str(p.completed_at),
+    dependsOn: uniqueIds([...strList(p.depends_on), ...strList(p.blocked_by), depFromResume]),
+    blockedBy: uniqueIds([...strList(p.blocked_by), depFromResume]),
+    blocks: uniqueIds([...strList(p.blocks), ...successorTodoIds, unblocksTodoId]),
+    successorTodoIds,
+    unblocksTodoId,
+    supersededBy: str(p.superseded_by),
+    completionValidationRequired: bool(p.completion_validation_required),
+    completionValidationSha256: str(p.completion_validation_sha256),
+    completionValidationRevision: str(p.completion_validation_revision),
+    completionValidationHistory: parseValidationHistory(p.completion_validation_revision_history),
+    reviewMaterials: parseReviewMaterials(p.review_materials),
+    reviewBasis: typeof rawBasis === 'object' && rawBasis !== null && !Array.isArray(rawBasis) ? rawBasis as Raw : null,
+  };
+}
+
+/** Read full canonical detail for one Todo via `/api/loopx/api/chat/todo/detail`. */
+export async function fetchGoalTodoDetail(
+  token: string | undefined,
+  goalId: string,
+  todoId: string,
+  options: { role?: TaskRole; signal?: AbortSignal } = {},
+): Promise<TodoDetail> {
+  const query = new URLSearchParams({ goal_id: goalId, todo_id: todoId });
+  if (options.role) query.set('role', options.role);
+  const raw = await requestJson<unknown>(token, `/api/loopx/api/chat/todo/detail?${query}`, { signal: options.signal });
+  return parseGoalTodoDetail(raw, options.role ?? 'agent');
+}
+
+export interface CompletedTodosPage {
+  items: Task[];
+  total: number;
+  nextCursor: string | null;
+}
+
+export function parseCompletedTodosPage(payload: unknown): CompletedTodosPage {
+  const p = rec(payload);
+  const items = (Array.isArray(p.items) ? p.items : []).flatMap(item => {
+    const parsed = parseTask(item, 'agent');
+    return parsed ? [parsed] : [];
+  });
+  return {
+    items,
+    total: int(p.total) ?? items.length,
+    nextCursor: str(p.next_cursor),
+  };
+}
+
+/** Search and paginate completed Todos via `/api/loopx/api/chat/completed-todos`. */
+export async function fetchCompletedGoalTodos(
+  token: string | undefined,
+  goalId: string,
+  options: { query?: string; agentId?: string; cursor?: string | null; signal?: AbortSignal } = {},
+): Promise<CompletedTodosPage> {
+  const params = new URLSearchParams({ goal_id: goalId });
+  if (options.query?.trim()) params.set('q', options.query.trim());
+  if (options.agentId && options.agentId !== 'all') params.set('agent_id', options.agentId);
+  if (options.cursor) params.set('cursor', options.cursor);
+  const raw = await requestJson<unknown>(token, `/api/loopx/api/chat/completed-todos?${params}`, { signal: options.signal });
+  return parseCompletedTodosPage(raw);
+}
+
+// ---------------------------------------------------------------- todo mutations
+
+/** All known registered agent ids referenced by this Goal's tasks (claimed, bound or blocked). */
+export function knownAgents(goal: GoalTasks): string[] {
+  const ids = new Set<string>();
+  for (const task of [...goal.agent.tasks, ...goal.user.tasks]) {
+    if (task.owner) ids.add(task.owner);
+    if (task.boundAgent) ids.add(task.boundAgent);
+    if (task.blocksAgent) ids.add(task.blocksAgent);
+  }
+  return [...ids].sort();
+}
+
+export interface TodoActionProposal {
+  proposalId: string;
+  actionKind: string;
+  summary: string;
+  status: string;
+  evidence: string[];
+  stale: boolean;
+  error: string | null;
+}
+
+function parseTodoActionProposal(raw: unknown): TodoActionProposal {
+  const p = rec(raw);
+  const proposalId = str(p.proposal_id);
+  if (!proposalId) throw new TodoApiError(502, 'bad_proposal', 'the core did not return a proposal');
+  const errObj = rec(p.error);
+  return {
+    proposalId,
+    actionKind: str(p.action_kind) ?? 'todo.update',
+    summary: str(p.summary) ?? '',
+    status: str(p.status) ?? 'unknown',
+    evidence: strList(p.validation_evidence),
+    stale: p.status === 'stale',
+    error: str(errObj.message),
+  };
+}
+
+/** Preview a Todo mutation through `/api/loopx/api/actions/preview`. */
+export async function previewTodoMutation(
+  token: string | undefined,
+  request: TodoMutationRequest,
+  signal?: AbortSignal,
+): Promise<TodoActionProposal> {
+  const { action_kind, normalized_parameters } = buildTodoMutationPayload(request);
+  const envelope = await requestJson<{ proposal?: unknown }>(token, '/api/loopx/api/actions/preview', {
+    method: 'POST',
+    signal,
+    body: JSON.stringify({
+      action_kind,
+      summary: request.summary,
+      context: { kind: 'goal', goal_id: request.goalId },
+      normalized_parameters,
+      idempotency_key: compactKey(),
+    }),
+  });
+  return parseTodoActionProposal(envelope.proposal);
+}
+
+/** Apply a previewed Todo mutation through `/api/loopx/api/actions/:id/apply`. */
+export async function applyTodoMutation(
+  token: string | undefined,
+  proposalId: string,
+  signal?: AbortSignal,
+): Promise<TodoActionProposal> {
+  const envelope = await requestJson<{ proposal?: unknown }>(token, `/api/loopx/api/actions/${encodeURIComponent(proposalId)}/apply`, {
+    method: 'POST',
+    signal,
+    body: '{}',
+  });
+  return parseTodoActionProposal(envelope.proposal);
+}
+
+// ---------------------------------------------------------------- delivery work map
+
+export type WorkMapNodeState = 'open' | 'ready' | 'blocked' | 'waiting' | 'done' | 'unknown';
+export type WorkMapNodeKind = 'deliverable' | 'gate' | 'monitor';
+
+export interface WorkMapNode {
+  nodeId: string;
+  todoId: string | null;
+  role: TaskRole;
+  kind: WorkMapNodeKind;
+  title: string;
+  state: WorkMapNodeState;
+  depth: number;
+  owner: string | null;
+  taskDomain: string | null;
+}
+
+export interface WorkMapEdge {
+  edgeId: string;
+  /** Downstream node that depends on `toNodeId`. */
+  fromNodeId: string;
+  /** Prerequisite node. */
+  toNodeId: string;
+  relation: 'depends_on' | 'continues' | 'supersedes';
+  enforcement: 'typed_lifecycle' | 'typed_condition' | 'lineage_only';
+  reason: string;
+}
+
+export interface DeliveryWorkMapData {
+  goalId: string;
+  source: 'core' | 'tasks';
+  observedAt: string | null;
+  complete: boolean;
+  nodes: WorkMapNode[];
+  edges: WorkMapEdge[];
+}
+
+function parseWorkMapNode(raw: unknown): WorkMapNode | null {
+  const r = rec(raw);
+  const nodeId = str(r.node_id);
+  const title = str(r.title);
+  if (!nodeId || !title) return null;
+  const kind: WorkMapNodeKind = r.kind === 'gate' || r.kind === 'monitor' ? r.kind : 'deliverable';
+  const rawState = str(r.state);
+  const state: WorkMapNodeState =
+    rawState === 'open' || rawState === 'ready' || rawState === 'blocked' || rawState === 'waiting' || rawState === 'done'
+      ? rawState
+      : 'unknown';
+  const refs = rec(r.refs);
+  const todoIds = strList(refs.todo_ids);
+  const gateIds = strList(refs.gate_ids);
+  return {
+    nodeId,
+    todoId: todoIds[0] ?? gateIds[0] ?? null,
+    role: kind === 'gate' ? 'user' : 'agent',
+    kind,
+    title,
+    state,
+    depth: int(r.depth) ?? 0,
+    owner: str(r.owner_agent),
+    taskDomain: str(r.task_domain),
+  };
+}
+
+function parseWorkMapEdge(raw: unknown): WorkMapEdge | null {
+  const r = rec(raw);
+  const edgeId = str(r.edge_id);
+  const fromNodeId = str(r.from_node_id);
+  const toNodeId = str(r.to_node_id);
+  if (!edgeId || !fromNodeId || !toNodeId) return null;
+  const relation = r.relation === 'continues' || r.relation === 'supersedes' ? r.relation : 'depends_on';
+  const enforcement = r.enforcement === 'typed_lifecycle' || r.enforcement === 'typed_condition' ? r.enforcement : 'lineage_only';
+  return {
+    edgeId,
+    fromNodeId,
+    toNodeId,
+    relation,
+    enforcement,
+    reason: str(r.reason) ?? '',
+  };
+}
+
+export function parseDeliveryWorkMap(payload: unknown, goalId: string): DeliveryWorkMapData | null {
+  const p = rec(payload);
+  if (str(p.goal_id) !== goalId) return null;
+  const map = rec(p.goal_map);
+  if (!Array.isArray(map.nodes)) return null;
+  const nodes = map.nodes.flatMap(item => { const n = parseWorkMapNode(item); return n ? [n] : []; });
+  const nodeIds = new Set(nodes.map(n => n.nodeId));
+  const edges = (Array.isArray(map.edges) ? map.edges : [])
+    .flatMap(item => { const e = parseWorkMapEdge(item); return e && nodeIds.has(e.fromNodeId) && nodeIds.has(e.toNodeId) ? [e] : []; });
+  const limits = rec(map.limits);
+  const complete = limits.topology_complete === true
+    && (int(limits.omitted_node_count) ?? 0) === 0
+    && limits.source_truncated !== true
+    && (int(limits.missing_endpoint_count) ?? 0) === 0
+    && (int(limits.cycle_edge_count) ?? 0) === 0;
+  return {
+    goalId,
+    source: 'core',
+    observedAt: str(p.observed_at),
+    complete,
+    nodes,
+    edges,
+  };
+}
+
+/** Derive a deterministic dependency work map directly from the Goal's task list when Core does not emit `goal_map`. */
+export function buildFallbackWorkMap(goal: GoalTasks): DeliveryWorkMapData {
+  const all = [...goal.user.tasks, ...goal.agent.tasks].filter(isWork);
+  const idToNode = new Map<string, string>();
+  for (const task of all) {
+    if (!idToNode.has(task.id)) idToNode.set(task.id, `${task.role}:${task.id}`);
+  }
+  const edgeKeys = new Set<string>();
+  const edges: WorkMapEdge[] = [];
+  const pushEdge = (fromTodo: string, toTodo: string, relation: WorkMapEdge['relation'], enforcement: WorkMapEdge['enforcement'], reason: string) => {
+    const fromNodeId = idToNode.get(fromTodo);
+    const toNodeId = idToNode.get(toTodo);
+    if (!fromNodeId || !toNodeId || fromNodeId === toNodeId) return;
+    const key = `${fromNodeId}->${toNodeId}:${relation}`;
+    if (edgeKeys.has(key)) return;
+    edgeKeys.add(key);
+    edges.push({ edgeId: key, fromNodeId, toNodeId, relation, enforcement, reason });
+  };
+  for (const task of all) {
+    for (const prereq of task.dependsOn) {
+      pushEdge(task.id, prereq, 'depends_on', task.resumeWhen === `${TODO_DONE_PREFIX}${prereq}` ? 'typed_condition' : 'lineage_only', task.resumeWhen ?? 'depends_on');
+    }
+    for (const target of task.blocks) {
+      pushEdge(target, task.id, task.unblocksTodoId === target ? 'depends_on' : 'continues', 'typed_lifecycle', 'unblocks');
+    }
+    if (task.supersededBy) {
+      pushEdge(task.supersededBy, task.id, 'supersedes', 'lineage_only', 'supersedes');
+    }
+  }
+  const prereqsByNode = new Map<string, string[]>();
+  for (const edge of edges) {
+    prereqsByNode.set(edge.fromNodeId, [...(prereqsByNode.get(edge.fromNodeId) ?? []), edge.toNodeId]);
+  }
+  const memo = new Map<string, number>();
+  const depthOf = (nodeId: string, stack = new Set<string>()): number => {
+    if (memo.has(nodeId)) return memo.get(nodeId)!;
+    if (stack.has(nodeId)) return 0;
+    stack.add(nodeId);
+    const deps = prereqsByNode.get(nodeId) ?? [];
+    const depth = deps.length ? Math.max(...deps.map(dep => depthOf(dep, stack) + 1)) : 0;
+    stack.delete(nodeId);
+    memo.set(nodeId, depth);
+    return depth;
+  };
+  const nodes: WorkMapNode[] = all.map(task => {
+    const nodeId = `${task.role}:${task.id}`;
+    return {
+      nodeId,
+      todoId: task.id,
+      role: task.role,
+      kind: task.role === 'user' ? 'gate' : 'deliverable',
+      title: task.title,
+      state: task.state === 'deferred' ? 'waiting' : task.state,
+      depth: depthOf(nodeId),
+      owner: task.owner,
+      taskDomain: task.taskDomain,
+    };
+  });
+  return {
+    goalId: goal.goalId,
+    source: 'tasks',
+    observedAt: goal.observedAt,
+    complete: goal.agent.hiddenOpen === 0 && goal.user.hiddenOpen === 0,
+    nodes,
+    edges,
+  };
+}
+
+/** Fetch the Core Goal delivery work map (`/api/loopx/api/chat/delivery-review?goal_id=`). */
+export async function fetchGoalDeliveryMap(
+  token: string | undefined,
+  goalId: string,
+  signal?: AbortSignal,
+): Promise<DeliveryWorkMapData | null> {
+  const raw = await requestJson<unknown>(token, `/api/loopx/api/chat/delivery-review?goal_id=${encodeURIComponent(goalId)}`, { signal });
+  return parseDeliveryWorkMap(raw, goalId);
 }
 
 // ---------------------------------------------------------------- browsing
