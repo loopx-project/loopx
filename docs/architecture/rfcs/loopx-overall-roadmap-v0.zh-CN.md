@@ -180,6 +180,15 @@ managed 与 attached 的工作对话都应能持续在 LoopX 中进行：沿用�
 认证、寻址、反应和消息限制保留在扩展。产品 TS 重构按完整用户路径推进，
 不能变成逐字段 RPC 增长或全量重写前置条件。
 
+在 [Issue #9852](https://github.com/loopx-project/loopx/issues/9852)（`P0-1`，见
+[L0 会话与额度底座 RFC](session-and-quota-fabric-v0.zh-CN.md)）单栈收敛方向下，本地交互统一收敛至
+`apps/workbench`，同时保持 `loopx-core` 的单写者权威。
+[数字员工工作台、飞书协作与本地会话迁移路线图](../../product/roadmaps/digital-worker-workbench-feishu-paths.zh-CN.md)
+串联四条端到端验证路径：[原生飞书桥接快速接入](../../integrations/feishu-native-bridge.md)
+（[#9899](https://github.com/loopx-project/loopx/pull/9899)）、普通群默认主群平铺三点静默发声与双 `@` 防重、
+同一 `(Goal, Agent)` 原会话上的日常对话与受管 `native_turn`／`continuous_monitor`／`/stop` 闭环，
+以及既有本机会话与 Attached Goal 的零拷贝迁入，并严格区分已合入基线与在审候选 PR。
+
 ## 2. 全领域工作流：目标、缺口与执行切片
 
 优先级定义：P0 是当前用户旅程的正确性/连续性阻塞；P1 是可重复交付与协作基础；P2 是有证据后扩展规模、场景或采用；P3 保持设计、等待需求触发。优先级表示工作选择，不覆盖安全门槛或既有运行 quota。负责方指模块/能力 owner，不预先指定某个模型或个人。

@@ -55,6 +55,15 @@ LOOCHAT_LOOPX_REGISTRY=/path/to/registry.global.json
 通过 `--env-file` 和 `--state-dir` 复用安装器的配置与数据。
 `status` 只读；`stop` 不删除数据，有正在运行的会话时需等结束或明确加 `--force`。
 
+## 迁移已有本地会话与 Attached LoopX 目标
+
+Workbench 采用非侵入式叠加架构，不搬迁 `~/.codex`、`~/.claude`、`~/.gemini` 等原生目录，也不改写 `.loopx` 权威存储：
+
+1. **零中断接入已在运行的 LoopX Core：** 若本机已有运行中的 Core（默认 `http://127.0.0.1:8767`），配置 `LOOCHAT_LOOPX_CORE_URL`（及可选 `LOOCHAT_LOOPX_STATUS_URL`、`LOOCHAT_LOOPX_REGISTRY`）后执行 `loopx workbench start`，CLI 探测 `/healthz` 可达即以 `managed: false` 复用现有服务，不重启线上监听或定时巡检；仅在 `:8767` 未启动时，才使用 `loopx workbench start --with-core` 由当前状态目录托管拉起 Core。
+2. **导入本机普通会话（Codex、Claude Code、TRAE CLI、pi）：** 启动后 `LocalSessions` 自动扫描本机既有会话（过滤 `/usage` 探针与过宽目录；设置 `LOOCHAT_LOCAL_SCAN=off` 可关闭）。在侧栏导入面板点击任一会话即可按原 `sessionId` 接续；若会话所在项目目录尚未列入 `LOOCHAT_WORKDIRS`，点击导入时会自动写入状态目录下的 `workdirs.json`（Core 通过 `--scan-roots-file` 动态读取，无需重启）。Antigravity（`agy acp`）、DeepSeek Harness 与 zcode 支持在工作台内新建和恢复会话，暂不提供外部历史列表导入。
+3. **自动识别与挂接 Attached / Bootstrap LoopX 会话：** `SessionEnricher` 同时读取 Core `GET /api/attached-sessions` 绑定表（`basis: core`）和本地会话文件首尾的 `/loopx` 引导线索（`basis: content`）。位于允许工作区内、属于活跃 Goal 且**空闲满 60 秒**的会话会自动导入并绑定至该 Goal 注册根目录（自动关闭跨 Agent `autoHandover`；此前无写入会话的外部 Goal 默认按 `read_only` 上限安全挂接，绝不抢占正在运行的宿主轮次）。
+4. **原地关联普通线程与操作受管原会话：** 已在工作台内打开的同目录普通线程可通过 Goal 升级/关联入口原地绑定至活跃 Goal（保留原 `threadId`、历史记录与 Git worktree），也可从 Goal 页执行 `join` 新开绑定对话，或在 **Goal 详情 → 原会话（Original conversations）** 中选择特定 `(Goal, Agent, sessionId)` 进行日常对话与受管待办（`native_turn`）推进。完整产品路径与在审切片边界见 [数字员工工作台、飞书协作与本地会话迁移路线图](../../../docs/product/roadmaps/digital-worker-workbench-feishu-paths.zh-CN.md)。
+
 ## 更新、重启与卸载
 
 更新时重跑同一个安装入口；分支 ref 获取最新提交，完整 SHA 则保持固定版本。安装器打印实际检出的 SHA。存在源码改动或安装后新增的本地提交时，先保存到另一个工作目录，再更新。上游 Calli 的已有克隆不能就地当作本仓库更新：请选择新的 `LOOCHAT_HOME`；原有配置与数据仍保留。
