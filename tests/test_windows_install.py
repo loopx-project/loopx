@@ -700,6 +700,16 @@ def test_windows_installer_promotes_release_and_runs_doctor(tmp_path: Path) -> N
         "--format",
         "json",
     ]
+
+    def todo_command(action: str, *args: str) -> subprocess.CompletedProcess[str]:
+        # Read and write through a fresh process using the installed launcher.
+        return _run_loopx(
+            pwsh=pwsh,
+            launcher=launcher,
+            args=[*common, "todo", action, "--goal-id", "windows-probe", *args],
+            env=launch_env,
+        )
+
     bootstrap = _run_loopx(
         pwsh=pwsh,
         launcher=launcher,
@@ -760,10 +770,16 @@ def test_windows_installer_promotes_release_and_runs_doctor(tmp_path: Path) -> N
         env=launch_env,
     )
     assert todo.returncode == 0, todo.stderr
+    todo_id = json.loads(todo.stdout)["todo_id"]
+    created = todo_command("list", "--todo-id", todo_id)
+    assert created.returncode == 0, created.stderr or created.stdout
+    created_payload = json.loads(created.stdout)
+    assert created_payload["authority_read"]["legacy_fallback_used"] is False
+    assert created_payload["todo"]["text"] == "[P0] Validate Windows PowerShell state writeback"
+    assert created_payload["todo"]["claimed_by"] == "windows-worker"
+    assert created_payload["todo"]["status"] == "open"
     state_file = project / ".loopx" / "goals" / "windows-probe" / "ACTIVE_GOAL_STATE.md"
-    assert "[P0] Validate Windows PowerShell state writeback" in state_file.read_text(
-        encoding="utf-8"
-    )
+    assert state_file.is_file()
     assert not (project / ".codex" / "goals" / "windows-probe").exists()
 
     quota = _run_loopx(
@@ -785,8 +801,6 @@ def test_windows_installer_promotes_release_and_runs_doctor(tmp_path: Path) -> N
     quota_payload = json.loads(quota.stdout)
     assert quota_payload["should_run"] is True
 
-    todo_id = json.loads(todo.stdout)["todo_id"]
-
     acquired = _run_loopx(
         pwsh=pwsh,
         launcher=launcher,
@@ -798,16 +812,6 @@ def test_windows_installer_promotes_release_and_runs_doctor(tmp_path: Path) -> N
         env=launch_env,
     )
     assert acquired.returncode == 0, acquired.stderr or acquired.stdout
-
-    def todo_command(action: str, *args: str) -> subprocess.CompletedProcess[str]:
-        # Each invocation starts a fresh PowerShell process through the installed
-        # launcher, without the installer's release-pointer override.
-        return _run_loopx(
-            pwsh=pwsh,
-            launcher=launcher,
-            args=[*common, "todo", action, "--goal-id", "windows-probe", *args],
-            env=launch_env,
-        )
 
     completion_args = [
         "--todo-id", todo_id,
