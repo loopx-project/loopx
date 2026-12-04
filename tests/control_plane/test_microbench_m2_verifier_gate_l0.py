@@ -78,6 +78,7 @@ def test_microbench_m2_l0_head_arm_paired_counterfactuals_and_anti_whitewashing(
         "mutate_turn2_parent_prefix_in_place",
         "mutate_turn2_source_and_receipt_digests",
         "mutate_turn2_source_paths_to_nonexistent",
+        "inject_turn1_raw_into_replacement_text",
     ],
 )
 def test_microbench_m2_l0_turn2_readback_rejects_malformed_host_inputs(
@@ -85,7 +86,7 @@ def test_microbench_m2_l0_turn2_readback_rejects_malformed_host_inputs(
     monkeypatch: pytest.MonkeyPatch,
     mutation_kind: str,
 ) -> None:
-    """Controlled counterexamples: raw leak, lost output, missing receipt, prefix drift/in-place mutation, digest/path tamper revoke coverage."""
+    """Controlled counterexamples: raw leak (exploratory or replacement_text), lost output, missing receipt, prefix drift/in-place mutation, digest/path tamper revoke coverage."""
     orig_prepare = todo_unit_settlement.prepare_turn_semantic_unit_context
 
     def _mutated_prepare(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
@@ -147,6 +148,16 @@ def test_microbench_m2_l0_turn2_readback_rejects_malformed_host_inputs(
             if isinstance(mu_obj.get("source_ref"), dict):
                 mu_obj["source_ref"] = {**mu_obj["source_ref"], "path": missing_path}
             fold_obj["receipt_mu"] = mu_obj
+            mutated_req["semantic_unit_fold"] = fold_obj
+        elif mutation_kind == "inject_turn1_raw_into_replacement_text":
+            orig_input = kwargs.get("request") or {}
+            orig_turn1 = next(
+                item
+                for item in (orig_input.get("exploratory_context") or [])
+                if isinstance(item, dict) and item.get("todo_id") == "todo_m2_prod_1"
+            )
+            fold_obj = dict(req.get("semantic_unit_fold") or {})
+            fold_obj["replacement_text"] = str(orig_turn1.get("output") or "")
             mutated_req["semantic_unit_fold"] = fold_obj
         mutated_req["exploratory_context"] = exp
         return meta, mutated_req

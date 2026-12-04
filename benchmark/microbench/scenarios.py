@@ -43,6 +43,9 @@ from loopx.control_plane.turn_driver.decision_capture import read_context_read_r
 from loopx.control_plane.turn_driver.epoch_prefetch import (
     apply_turn_epoch_prefetch_to_request,
 )
+from loopx.control_plane.turn_driver.host_candidate import (
+    render_prompt as render_host_candidate_prompt,
+)
 from loopx.control_plane.turn_driver.todo_unit_settlement import (
     commit_turn_semantic_unit_fold_after_settlement,
     prepare_turn_semantic_unit_context,
@@ -1165,6 +1168,10 @@ def run_m2_deterministic_arm(
         copy.deepcopy(prod_todo1_item),
         copy.deepcopy(prod_todo2_item),
     ]
+    unfolded_turn2_req_snapshot: dict[str, Any] = {
+        "parent_prefix": copy.deepcopy(prod_shared_prefix),
+        "exploratory_context": copy.deepcopy(prod_t2_raw_items),
+    }
     prod_t2_meta, prod_t2_req = prepare_turn_semantic_unit_context(
         plan=prod_plan,
         request={
@@ -1178,7 +1185,7 @@ def run_m2_deterministic_arm(
         settlement_lineage={"todo_id": prod_todo_2, "turn_instance_id": "turn-m2-prod-2"},
         options={
             "host": "dsh",
-            "host_input_renderer": lambda payload: json.dumps(payload, sort_keys=True),
+            "host_input_renderer": lambda payload: render_host_candidate_prompt({"_model_input": payload}),
             "semantic_unit_fold": {
                 "enabled": True,
                 "todo_id": prod_todo_2,
@@ -1273,6 +1280,7 @@ def run_m2_deterministic_arm(
     prod_turn2_ok = _verify_m2_prod_turn2_readback(
         prod_t2_meta=prod_t2_meta,
         prod_t2_req=prod_t2_req,
+        unfolded_turn2_req=unfolded_turn2_req_snapshot,
         goal_id=prod_goal_id,
         agent_id=prod_agent_id,
         context_epoch=prod_epoch,
@@ -1363,6 +1371,7 @@ def _verify_m2_prod_turn2_readback(
     *,
     prod_t2_meta: Mapping[str, Any] | None,
     prod_t2_req: Mapping[str, Any] | None,
+    unfolded_turn2_req: Mapping[str, Any],
     goal_id: str,
     agent_id: str,
     context_epoch: str,
@@ -1377,7 +1386,7 @@ def _verify_m2_prod_turn2_readback(
     expected_source_sha256: str,
     expected_turn2_item: Mapping[str, Any],
 ) -> bool:
-    """Independently verify Turn 2 host input kept frozen parent_prefix, readable source path+sha256, Turn 1 digests, and Turn 2 content."""
+    """Independently verify Turn 2 host prompt and request kept frozen parent_prefix, readable source path+sha256, Turn 1 digests, and removed raw text."""
     if not isinstance(prod_t2_meta, Mapping) or not isinstance(prod_t2_req, Mapping):
         return False
     if (
@@ -1429,11 +1438,18 @@ def _verify_m2_prod_turn2_readback(
     if not isinstance(prod_t2_exp, list):
         return False
 
-    # Confirm no Turn 1 raw exploration text remains anywhere in exploratory_context
-    # (even if wrapped with extra metadata fields or moved under another key).
+    # Confirm no Turn 1 raw exploration text remains anywhere in the full Turn 2 request
+    # (including semantic_unit_fold.replacement_text) OR in the actual production host prompt,
+    # and confirm the delivered host prompt is strictly smaller than the unfolded baseline prompt.
     raw_marker = folded_raw_text.split()[0] if folded_raw_text.split() else folded_raw_text
-    serialized_exp = json.dumps(prod_t2_exp, sort_keys=True, ensure_ascii=False)
-    if folded_raw_text in serialized_exp or (raw_marker and raw_marker in serialized_exp):
+    serialized_req = json.dumps(prod_t2_req, sort_keys=True, ensure_ascii=False)
+    if folded_raw_text in serialized_req or (raw_marker and raw_marker in serialized_req):
+        return False
+    delivered_prompt = render_host_candidate_prompt({"_model_input": dict(prod_t2_req)})
+    unfolded_prompt = render_host_candidate_prompt({"_model_input": dict(unfolded_turn2_req)})
+    if folded_raw_text in delivered_prompt or (raw_marker and raw_marker in delivered_prompt):
+        return False
+    if len(delivered_prompt.encode("utf-8")) >= len(unfolded_prompt.encode("utf-8")):
         return False
 
     # Every entry referencing folded_todo_id must be a valid folded replacement marker without raw output,
