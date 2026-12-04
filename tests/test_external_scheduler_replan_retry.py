@@ -178,6 +178,7 @@ def test_turn_replan_pre_writeback_validation_failure_resumes_original_turn_jour
     runtime_root = tmp_path / "runtime"
     args = _args(fake_cli=tmp_path / "unused", state_file=tmp_path / "state.json", wake_cmd="unused")
     args.runtime_root = str(runtime_root)
+    args.wake_timeout_seconds = 15.0
     args.once = False
     args.error_backoff_seconds = 15
     calls: list[int] = []
@@ -275,3 +276,158 @@ def test_turn_replan_validation_retry_fails_closed_when_proof_changes(tmp_path, 
 
     assert worker.run_worker(args) == 2
     assert len(calls) == 1
+
+
+def test_turn_replan_direct_receipt_without_pending_consumer_launches_once_and_holds(
+    tmp_path, monkeypatch
+):
+    import shlex
+    import sys
+    from tests.test_external_scheduler_worker import _args
+
+    runtime_root = tmp_path / "runtime"
+    turn_key = "sha256:" + "c" * 64
+    wrapped_bytes = _write_uncommitted_replan_validation_artifacts(runtime_root, turn_key=turn_key)
+    (runtime_root / "benchmark-pending-turn.json").unlink()
+    direct_payload = json.loads(wrapped_bytes.decode("utf-8"))["turn_execution"]
+    invocations_file = tmp_path / "direct_invocations.jsonl"
+    direct_script = tmp_path / "direct_turn_wake.py"
+    direct_script.write_text(
+        "import json, pathlib, sys\n"
+        f"log = pathlib.Path({str(invocations_file)!r})\n"
+        "with log.open('a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        f"print(json.dumps({direct_payload!r}))\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    args = _args(
+        fake_cli=tmp_path / "unused",
+        state_file=tmp_path / "state.json",
+        wake_cmd=shlex.join([sys.executable, str(direct_script), "--execute"]),
+    )
+    args.runtime_root = str(runtime_root)
+    args.wake_timeout_seconds = 15.0
+    args.once = False
+    observed_statuses: list[str] = []
+    monkeypatch.setattr(worker, "run_quota_should_run", lambda *_a, **_kw: _replan(runtime_root))
+    monkeypatch.setattr(
+        worker,
+        "_observe_worker_replan",
+        lambda _p, _a, _att, status: observed_statuses.append(status) if status else None,
+    )
+    assert worker.run_worker(args, sleep=lambda _s: None) == 2
+    recorded = [json.loads(line) for line in invocations_file.read_text(encoding="utf-8").splitlines()]
+    assert recorded == [["--execute"]]
+    assert observed_statuses == ["replan_outcome_unknown", "replan_outcome_unknown"]
+
+
+def test_turn_replan_wrapped_worker_subprocess_delivers_resume_turn_key_and_retry_flag(
+    tmp_path, monkeypatch
+):
+    import os
+    import shlex
+    import sys
+    from tests.test_external_scheduler_worker import _args
+
+    repo_root = Path(__file__).resolve().parents[1]
+    runtime_root = tmp_path / "runtime"
+    project = tmp_path / "project"
+    skills = tmp_path / "skills"
+    wake_logs = tmp_path / "wakes"
+    codex_home = tmp_path / "codex-home"
+    for d in (runtime_root, project, skills, wake_logs, codex_home):
+        d.mkdir(parents=True, exist_ok=True)
+    task_doc = tmp_path / "task.md"
+    task_doc.write_text("Task\n", encoding="utf-8")
+    codex_bin = tmp_path / "fake-codex"
+    codex_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    codex_bin.chmod(0o755)
+
+    turn_key = "sha256:" + "d" * 64
+    wrapped_bytes = _write_uncommitted_replan_validation_artifacts(runtime_root, turn_key=turn_key)
+    (runtime_root / "benchmark-pending-turn.json").unlink()
+    failed_turn_exec = json.loads(wrapped_bytes.decode("utf-8"))["turn_execution"]
+    committed_turn_exec = {
+        "ok": True,
+        "schema_version": "loopx_turn_execution_v0",
+        "status": "committed",
+        "result_kind": "replan_required",
+        "quota_slot_spend_count": 1,
+        "effects": {
+            "host_invoked": True,
+            "state_written": True,
+            "quota_spent": True,
+            "scheduler_acknowledged": False,
+        },
+    }
+    cli_calls_path = tmp_path / "cli_calls.jsonl"
+    fake_loopx = tmp_path / "fake_loopx.py"
+    fake_loopx.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        f"calls_file = pathlib.Path({str(cli_calls_path)!r})\n"
+        "existing = calls_file.read_text(encoding='utf-8').splitlines() if calls_file.exists() else []\n"
+        "with calls_file.open('a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "if len(existing) == 0:\n"
+        f"    print(json.dumps({failed_turn_exec!r}))\n"
+        "    raise SystemExit(1)\n"
+        f"print(json.dumps({committed_turn_exec!r}))\n"
+        "raise SystemExit(0)\n",
+        encoding="utf-8",
+    )
+    fake_loopx.chmod(0o755)
+
+    worker_env = {
+        **os.environ,
+        "PYTHONPATH": str(repo_root),
+        "LOOPX_EXECUTION_MODE": "turn",
+        "LOOPX_ITERATION_CONTEXT": "resume",
+        "LOOPX_TASK_ENTRY": "loopx-planned",
+        "LOOPX_CODEX_SANDBOX": "workspace-write",
+        "MODEL_NAME": "gpt-5.4",
+        "REASONING_EFFORT": "high",
+        "OPENAI_BASE_URL": "http://127.0.0.1:9/v1",
+        "OPENAI_API_KEY": "fixture-key",
+        "CODEX_BIN": str(codex_bin),
+        "LOOPX_CODEX_HOME": str(codex_home),
+        "LOOPX_PROJECT": str(project),
+        "LOOPX_SHARED_SKILLS": str(skills),
+        "LOOPX_RUNTIME_ROOT": str(runtime_root),
+        "LOOPX_REGISTRY": str(tmp_path / "registry.json"),
+        "LOOPX_GOAL_ID": "goal",
+        "LOOPX_AGENT_ID": "agent",
+        "LOOPX_TASK_DOC": str(task_doc),
+        "LOOPX_WAKE_LOG_DIR": str(wake_logs),
+        "LOOPX_CLI": str(fake_loopx),
+        "LOOPX_VALIDATION_COMMAND_JSON": json.dumps(["/bin/true"]),
+    }
+    for k, v in worker_env.items():
+        monkeypatch.setenv(k, v)
+
+    args = _args(
+        fake_cli=fake_loopx,
+        state_file=tmp_path / "state.json",
+        wake_cmd=shlex.join([sys.executable, "-m", "benchmark.runtime.worker"]),
+    )
+    args.runtime_root = str(runtime_root)
+    args.wake_timeout_seconds = 15.0
+    args.once = False
+
+    def quota(*_a, **_kw):
+        recorded_now = cli_calls_path.read_text(encoding="utf-8").splitlines() if cli_calls_path.exists() else []
+        if len(recorded_now) >= 2:
+            return _hint_payload(should_run=False, local_scheduler_directive="stop")
+        return _replan(runtime_root)
+
+    monkeypatch.setattr(worker, "run_quota_should_run", quota)
+    assert worker.run_worker(args, sleep=lambda _s: None) == 0
+    cli_calls = [json.loads(line) for line in cli_calls_path.read_text(encoding="utf-8").splitlines()]
+    assert len(cli_calls) == 2
+    assert "--turn-instance-id" in cli_calls[0]
+    assert "--resume-turn-key" not in cli_calls[0]
+    resume_idx = cli_calls[1].index("--resume-turn-key")
+    assert cli_calls[1][resume_idx + 1] == turn_key
+    assert "--retry-failed-turn" in cli_calls[1]
+    assert not (runtime_root / "benchmark-pending-turn.json").exists()

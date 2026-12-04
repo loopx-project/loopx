@@ -263,8 +263,6 @@ def _load_state(path: Path | None, *, strict: bool = False) -> dict[str, Any]:
                 key_value = attempt[key_field]
                 if not isinstance(key_value, str) or not _ENVELOPED_TURN_KEY_RE.fullmatch(key_value):
                     raise ValueError("worker replan Turn key is invalid")
-        if "pending_turn_file" in attempt and not isinstance(attempt["pending_turn_file"], bool):
-            raise ValueError("worker replan pending_turn_file flag is invalid")
     return raw
 
 
@@ -451,29 +449,22 @@ def _host_retry_replan(state: dict[str, Any], payload: dict[str, Any],
 
 def _uncommitted_replan_validation_turn(
     result: CappedProcessResult, attempt: dict[str, Any],
-) -> tuple[str, bool] | None:
-    """Qualify a pre-writeback Turn validation failure that journaled its resume key."""
+) -> str | None:
+    """Qualify a wrapped mode=turn validation failure whose pending file carries resume_turn_key."""
     if result.failure_kind is not None or result.returncode != 1:
         return None
     try:
         payload = json.loads(result.stdout)
     except (UnicodeError, ValueError):
         return None
-    if not isinstance(payload, dict):
+    if (not isinstance(payload, dict)
+            or payload.get("mode") != "turn"
+            or payload.get("timed_out") is not False
+            or payload.get("pending_turn_retired_reason")
+            or payload.get("frozen_postcondition_paused")
+            or not isinstance(payload.get("turn_execution"), dict)):
         return None
-    if payload.get("mode") == "turn":
-        if (payload.get("timed_out") is not False
-                or payload.get("pending_turn_retired_reason")
-                or payload.get("frozen_postcondition_paused")
-                or not isinstance(payload.get("turn_execution"), dict)):
-            return None
-        turn_exec = payload["turn_execution"]
-        uses_pending_file = True
-    elif payload.get("schema_version") == "loopx_turn_execution_v0":
-        turn_exec = payload
-        uses_pending_file = False
-    else:
-        return None
+    turn_exec = payload["turn_execution"]
     effects = _mapping(turn_exec.get("effects"))
     spend_count = turn_exec.get("quota_slot_spend_count")
     resume_key = turn_exec.get("resume_turn_key")
@@ -507,7 +498,15 @@ def _uncommitted_replan_validation_turn(
             or str(lineage.get("todo_id") or "") != ""
             or lineage.get("replan_obligation_id") != attempt["obligation_id"]):
         return None
-    return resume_key, uses_pending_file
+    try:
+        pending_turn = json.loads(
+            (Path(attempt["runtime_root"]) / "benchmark-pending-turn.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    if not isinstance(pending_turn, dict) or pending_turn.get("resume_turn_key") != resume_key:
+        return None
+    return resume_key
 
 
 def _turn_validation_retry_replan(
@@ -538,10 +537,9 @@ def _turn_validation_retry_replan(
         return None
     runtime_root = Path(candidate["runtime_root"])
     try:
-        if candidate.get("pending_turn_file") is True:
-            pending_turn = json.loads((runtime_root / "benchmark-pending-turn.json").read_text(encoding="utf-8"))
-            if not isinstance(pending_turn, dict) or pending_turn.get("resume_turn_key") != resume_key:
-                return None
+        pending_turn = json.loads((runtime_root / "benchmark-pending-turn.json").read_text(encoding="utf-8"))
+        if not isinstance(pending_turn, dict) or pending_turn.get("resume_turn_key") != resume_key:
+            return None
         journal = load_turn_journal(
             turn_journal_path(runtime_root, goal_id=candidate["goal_id"], turn_key=resume_key)
         )
@@ -1203,15 +1201,13 @@ def _run_worker_locked(
                         )
                         prior_retries = int(attempt.get("validation_retries") or 0)
                         if resumable is not None and prior_retries < MAX_REPLAN_VALIDATION_RETRIES:
-                            resume_key, uses_pending_file = resumable
                             attempt.update(
                                 status="unknown",
                                 wake_rc=wake_rc,
                                 failure_kind=wake_failure_kind,
-                                turn_key=resume_key,
-                                resume_turn_key=resume_key,
+                                turn_key=resumable,
+                                resume_turn_key=resumable,
                                 validation_retries=prior_retries + 1,
-                                pending_turn_file=uses_pending_file,
                             )
                             _save_state(state_path, state)
                         else:
