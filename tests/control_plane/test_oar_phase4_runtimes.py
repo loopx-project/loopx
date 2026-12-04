@@ -436,6 +436,87 @@ def test_oar_chat_endpoint_discovery_and_adapter_streaming_and_failure_rejection
         client.close_transport()
 
 
+@pytest.mark.parametrize("terminal", [
+    {"kind": "handled", "outcome": {"kind": "completed"}},
+    {"kind": "ended"},
+    {"kind": "ended", "outcome": {"kind": "unknown"}},
+    {"kind": "unknown", "outcome": {"kind": "completed"}},
+])
+@pytest.mark.parametrize("surface", ["chat", "turn"])
+def test_oar_surfaces_require_explicit_completion(tmp_path: Path, terminal, surface) -> None:
+    class TerminalClient:
+        closed = []
+
+        def open_session(self, _params, **_kwargs):
+            return {"session_key": "terminal-fixture", "native_session_id": "fixture-native"}
+
+        def prompt_stream(self, _params, **_kwargs):
+            return {**terminal, "text": json.dumps({"result_kind": "wait", "summary": "Partial result."})}
+
+        def close_session(self, key):
+            self.closed.append(key)
+
+    client = TerminalClient()
+    if surface == "turn":
+        with pytest.raises(BuiltInHostError, match="did not complete") as caught:
+            run_oar_turn_host(
+                _signed_request(todo_id="todo_completion_fixture"), runtime_id="scripted", runtime_root=tmp_path / "runtime",
+                project=tmp_path, oar_client=client,
+            )
+        assert caught.value.failure_kind == "contract_rejected"
+    else:
+        adapter = OarChatAdapter.start(
+            runtime_id="scripted", display_name="Fixture", work_dir=tmp_path, oar_client=client,
+        )
+        events = []
+        try:
+            with pytest.raises(CodexChatAgentError, match="did not complete") as caught:
+                adapter.start_turn("Status", lambda kind, _payload: events.append(kind))
+            assert caught.value.error_code == "protocol_error"
+            assert "answer.final" not in events
+            assert adapter.resumed is False
+        finally:
+            adapter.close_session()
+    assert client.closed == ["terminal-fixture"]
+
+
+def test_oar_chat_healthcheck_detects_a_removed_native_session(tmp_path: Path) -> None:
+    client = _scripted_client(tmp_path)
+    adapter = OarChatAdapter.start(
+        runtime_id="scripted", display_name="Fixture", work_dir=tmp_path, oar_client=client,
+    )
+    try:
+        assert adapter.healthcheck() is True
+        client.close_session(adapter._oar_session_key)
+        assert adapter.healthcheck() is False
+    finally:
+        adapter.close_session()
+        client.shutdown()
+        client.close_transport()
+
+
+@pytest.mark.parametrize(("status", "exited", "expected"), [
+    ({"kind": "idle"}, None, True),
+    ({"kind": "running"}, None, True),
+    ({"kind": "idle", "released": True}, None, False),
+    ({"kind": "idle"}, {"code": 1}, False),
+    ({"kind": "unrecognized"}, None, False),
+    (None, None, False),
+])
+def test_oar_chat_healthcheck_requires_live_native_status(tmp_path: Path, status, exited, expected) -> None:
+    class InventoryClient:
+        def call(self, method, *, timeout):
+            assert method == "oar.list_sessions" and timeout == 5.0
+            return {"sessions": [{"session_key": "inventory-fixture", "status": status, "exited": exited}]}
+
+    adapter = OarChatAdapter(
+        runtime_id="scripted", display_name="Fixture", work_dir=tmp_path,
+        session_id="fixture-native", oar_client=InventoryClient(),
+    )
+    adapter._oar_session_key = "inventory-fixture"
+    assert adapter.healthcheck() is expected
+
+
 def test_oar_daemon_windows_job_object_containment_lifecycle() -> None:
     events: list[tuple[str, object]] = []
 

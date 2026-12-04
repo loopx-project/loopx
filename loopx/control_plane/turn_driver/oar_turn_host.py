@@ -302,6 +302,11 @@ def run_oar_turn_host(
             str(outcome.get("reason") or f"OAR runtime '{resolved_runtime}' turn failed"),
             failure_kind=failure_kind,
         )
+    if run_kind != "ended" or outcome_kind != "completed":
+        raise BuiltInHostError(
+            f"OAR runtime '{resolved_runtime}' turn did not complete",
+            failure_kind="contract_rejected",
+        )
 
     final_native_id = str(prompt_result.get("native_session_id") or native_session_id)
     if final_native_id:

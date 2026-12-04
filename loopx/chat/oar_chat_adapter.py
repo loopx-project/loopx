@@ -259,6 +259,12 @@ class OarChatAdapter:
                 str(outcome.get("reason") or f"{self.display_name} reported a terminal turn failure."),
                 error_code=failure_kind,
             )
+        if run_kind != "ended" or outcome_kind != "completed":
+            raise _oar_chat_error(
+                self.display_name,
+                f"{self.display_name} turn did not complete.",
+                error_code="protocol_error",
+            )
 
         result_text = str(prompt_result.get("text") or "")
         streamed_response = "".join(parts)
@@ -312,4 +318,27 @@ class OarChatAdapter:
 
     def healthcheck(self) -> bool:
         with self.lock:
-            return not self._unhealthy and self._oar_session_key is not None
+            session_key = self._oar_session_key
+            if self._unhealthy or session_key is None:
+                return False
+            client = self.oar_client or default_oar_client()
+        try:
+            listing = client.call("oar.list_sessions", timeout=5.0)
+        except (OarHostError, OSError):
+            return False
+        sessions = listing.get("sessions")
+        if not isinstance(sessions, list):
+            return False
+        for entry in sessions:
+            if not isinstance(entry, dict) or entry.get("session_key") != session_key:
+                continue
+            status = entry.get("status")
+            live = (
+                isinstance(status, dict)
+                and status.get("kind") in {"idle", "running"}
+                and status.get("released") is not True
+                and entry.get("exited") is None
+            )
+            with self.lock:
+                return live and not self._unhealthy and self._oar_session_key == session_key
+        return False
