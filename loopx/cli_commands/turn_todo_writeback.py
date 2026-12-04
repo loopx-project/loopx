@@ -227,15 +227,16 @@ def _lookup_todo_status(
     return str(match.get("status") or "") if isinstance(match, Mapping) else None
 
 
-def defer_staged_replan_successor(
-    *, registry_path: Path, runtime_root_arg: str | None,
-    settlement_identity: SettlementIdentity, todo_id: str,
-) -> dict[str, Any]:
-    """Hold a staged replan successor non-runnable until writeback settles."""
+_MAX_DEFER_CAS_ATTEMPTS = 3
+
+
+def _read_active_todo_snapshot(
+    *, registry_path: Path, runtime_root_arg: str | None, goal_id: str, todo_id: str,
+) -> tuple[Mapping[str, Any] | None, str | None]:
     listed = list_goal_todos(
         registry_path=registry_path,
         runtime_root_arg=runtime_root_arg,
-        goal_id=settlement_identity.goal_id,
+        goal_id=goal_id,
         role="agent",
         todo_id=todo_id,
         read_scope="active",
@@ -254,14 +255,6 @@ def defer_staged_replan_successor(
             None,
         )
     )
-    if matched is None or matched.get("status") != "open":
-        return {
-            "ok": True,
-            "changed": False,
-            "status": "already_non_runnable",
-            "current_status": str(matched.get("status") or "") if matched is not None else None,
-            "todo_id": todo_id,
-        }
     authority_read = listed.get("authority_read")
     expected_provider_revision = (
         authority_read.get("provider_revision")
@@ -269,23 +262,126 @@ def defer_staged_replan_successor(
         and isinstance(authority_read.get("provider_revision"), str)
         else None
     )
-    return update_goal_todo(
-        registry_path=registry_path,
-        runtime_root_arg=runtime_root_arg,
-        goal_id=settlement_identity.goal_id,
-        todo_id=todo_id,
-        role="agent",
-        agent_id=settlement_identity.agent_id,
-        status="deferred",
-        resume_when=STAGED_REPLAN_SUCCESSOR_RESUME_WHEN,
-        reason="Staged replan successor awaiting writeback settlement.",
-        update_operation_id=f"turn-replan-defer:{settlement_identity.effect_id}:{uuid4().hex[:12]}",
-        **(
-            {"update_expected_provider_revision": expected_provider_revision}
-            if expected_provider_revision
-            else {}
-        ),
-    )
+    return matched, expected_provider_revision
+
+
+def _safe_lookup_todo_status(
+    *, registry_path: Path, runtime_root_arg: str | None, goal_id: str, todo_id: str,
+) -> str | None:
+    try:
+        return _lookup_todo_status(
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+            goal_id=goal_id,
+            todo_id=todo_id,
+        )
+    except Exception:  # noqa: BLE001 - best-effort status readback during abort diagnostics
+        return None
+
+
+def defer_staged_replan_successor(
+    *, registry_path: Path, runtime_root_arg: str | None,
+    settlement_identity: SettlementIdentity, todo_id: str,
+) -> dict[str, Any]:
+    """Hold a staged replan successor non-runnable until writeback settles."""
+    for attempt in range(_MAX_DEFER_CAS_ATTEMPTS):
+        matched, expected_provider_revision = _read_active_todo_snapshot(
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+            goal_id=settlement_identity.goal_id,
+            todo_id=todo_id,
+        )
+        if matched is None or matched.get("status") != "open":
+            return {
+                "ok": True,
+                "changed": False,
+                "status": "already_non_runnable",
+                "current_status": str(matched.get("status") or "") if matched is not None else None,
+                "todo_id": todo_id,
+            }
+        try:
+            updated = update_goal_todo(
+                registry_path=registry_path,
+                runtime_root_arg=runtime_root_arg,
+                goal_id=settlement_identity.goal_id,
+                todo_id=todo_id,
+                role="agent",
+                agent_id=settlement_identity.agent_id,
+                status="deferred",
+                resume_when=STAGED_REPLAN_SUCCESSOR_RESUME_WHEN,
+                reason="Staged replan successor awaiting writeback settlement.",
+                update_operation_id=f"turn-replan-defer:{settlement_identity.effect_id}:{uuid4().hex[:12]}",
+                update_expected_provider_revision=expected_provider_revision or None,
+            )
+            return {**updated, "current_status": "deferred"}
+        except LocalCoordinationAuthorityRejection as exc:
+            after_matched, after_revision = _read_active_todo_snapshot(
+                registry_path=registry_path,
+                runtime_root_arg=runtime_root_arg,
+                goal_id=settlement_identity.goal_id,
+                todo_id=todo_id,
+            )
+            if after_matched is None or after_matched.get("status") != "open":
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "status": "already_non_runnable",
+                    "current_status": (
+                        str(after_matched.get("status") or "")
+                        if after_matched is not None
+                        else None
+                    ),
+                    "todo_id": todo_id,
+                }
+            if (
+                exc.code == "provider_revision_mismatch"
+                and after_revision != expected_provider_revision
+                and attempt + 1 < _MAX_DEFER_CAS_ATTEMPTS
+            ):
+                continue
+            raise
+    raise RuntimeError("unreachable defer_staged_replan_successor loop exit")
+
+
+def cleanup_staged_replan_successor_on_abort(
+    *,
+    registry_path: Path,
+    runtime_root_arg: str | None,
+    settlement_identity: SettlementIdentity,
+    staged_successor: Mapping[str, str],
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Defer a staged successor on abort without masking the primary writeback failure."""
+    todo_id = str(staged_successor["todo_id"])
+    try:
+        defer_res = defer_staged_replan_successor(
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+            settlement_identity=settlement_identity,
+            todo_id=todo_id,
+        )
+        cur_status = str(defer_res.get("current_status") or "deferred")
+        return {**staged_successor, "status": cur_status}, None
+    except Exception as cleanup_exc:  # noqa: BLE001 - preserve primary writeback failure and attach cleanup diagnostic
+        cur_status = _safe_lookup_todo_status(
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+            goal_id=settlement_identity.goal_id,
+            todo_id=todo_id,
+        ) or "open"
+        diag = _rejection_payload(
+            cleanup_exc,
+            todo_id=todo_id,
+            current_status=cur_status,
+        )
+        return (
+            {
+                **staged_successor,
+                "status": cur_status,
+                "cleanup_pending": True,
+                "cleanup_error": diag,
+            },
+            diag,
+        )
 
 
 def materialize_replan_successor_before_refresh(
@@ -361,31 +457,38 @@ def materialize_replan_successor_before_refresh(
         return None, None
     except RefreshTaskLeaseUnavailable:
         if staged_successor is not None:
-            defer_staged_replan_successor(
+            cleanup_staged_replan_successor_on_abort(
                 registry_path=registry_path, runtime_root_arg=runtime_root_arg,
-                settlement_identity=settlement_identity, todo_id=staged_successor["todo_id"],
+                settlement_identity=settlement_identity, staged_successor=staged_successor,
             )
         raise
     except (ValueError, LocalCoordinationAuthorityRejection, GoalAcceptanceRejected) as exc:
         if staged_successor is not None:
-            defer_res = defer_staged_replan_successor(
+            staged_info, cleanup_diag = cleanup_staged_replan_successor_on_abort(
                 registry_path=registry_path, runtime_root_arg=runtime_root_arg,
-                settlement_identity=settlement_identity, todo_id=staged_successor["todo_id"],
+                settlement_identity=settlement_identity, staged_successor=staged_successor,
             )
-            cur_status = str(defer_res.get("current_status") or "deferred")
-            return None, _rejection_payload(exc, staged_replan_successor={**staged_successor, "status": cur_status})
+            return None, _rejection_payload(
+                exc,
+                staged_replan_successor=staged_info,
+                **({"cleanup_diagnostics": cleanup_diag} if cleanup_diag is not None else {}),
+            )
         return None, _rejection_payload(exc)
     except EffectRuntimeRemoteError as exc:
-        cur_status = "deferred"
+        staged_info_opt: dict[str, Any] | None = None
+        cleanup_diag_opt: dict[str, Any] | None = None
         if staged_successor is not None:
-            defer_res = defer_staged_replan_successor(
+            staged_info_opt, cleanup_diag_opt = cleanup_staged_replan_successor_on_abort(
                 registry_path=registry_path, runtime_root_arg=runtime_root_arg,
-                settlement_identity=settlement_identity, todo_id=staged_successor["todo_id"],
+                settlement_identity=settlement_identity, staged_successor=staged_successor,
             )
-            cur_status = str(defer_res.get("current_status") or "deferred")
         if exc.diagnostic_code != "request_error":
             raise
-        extra = {"staged_replan_successor": {**staged_successor, "status": cur_status}} if staged_successor is not None else {}
+        extra: dict[str, Any] = {}
+        if staged_info_opt is not None:
+            extra["staged_replan_successor"] = staged_info_opt
+        if cleanup_diag_opt is not None:
+            extra["cleanup_diagnostics"] = cleanup_diag_opt
         return None, _rejection_payload(exc, **extra)
 
 

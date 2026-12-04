@@ -1059,3 +1059,287 @@ def test_writeback_abort_preserves_concurrently_blocked_successor_across_claim_m
     assert succ_after["status"] == "blocked"
     assert succ_after["resume_when"] == block_cond
     assert str(blk_after["authority_read"]["provider_revision"]) == recorded["rev_before_cleanup"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("handoff_mode", ["hard_lease", "soft_claim"])
+def test_writeback_abort_cleanup_read_write_race_preserves_blocked_and_primary_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, handoff_mode: str,
+) -> None:
+    """Concurrent block between cleanup's open read and its CAS update must preserve blocked and writeback_failed."""
+    from loopx.cli_commands import turn_todo_writeback as writeback_mod
+
+    _project, runtime, registry, host_project = _setup_hard_lease_outcome_fixture(
+        tmp_path, provider=provider, handoff_mode=handoff_mode,
+    )
+    _run_initial_turn(
+        monkeypatch, runtime=runtime, registry=registry,
+        host_project=host_project, result_kind="validated_completion",
+    )
+
+    real_refresh = getattr(turn_run_once_command, "refresh_state_run")
+    real_update_todo = getattr(writeback_mod, "update_goal_todo")
+    block_cond = "resume_at:2099-01-01T00:00:00Z"
+    recorded: dict[str, Any] = {"interleaved": False}
+
+    def open_then_reject_on_commit(**kwargs: Any) -> dict[str, Any]:
+        if not kwargs.get("dry_run"):
+            _, deferred_list = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "deferred",
+            ])
+            staged = next(t for t in deferred_list["todos"] if t["todo_id"] != "todo_fixture0001")
+            succ_id = str(staged["todo_id"])
+            recorded["succ_id"] = succ_id
+            prev_rev = str(deferred_list["authority_read"]["provider_revision"])
+
+            rc_open, open_out = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "todo", "update", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+                "--role", "agent", "--agent-id", "codex-fixture",
+                "--status", "open", "--clear-resume-when",
+                "--reason", "Opened before abort cleanup read.",
+                "--update-operation-id", f"race-open-{handoff_mode}-{provider}",
+                "--update-expected-provider-revision", prev_rev,
+            ])
+            assert rc_open == 0 and open_out.get("ok") is True, open_out
+            raise ReplanWritebackRejected(
+                "concurrent obligation rejection",
+                obligation={"obligation_id": "replan-abcdef0123456789"},
+                semantic_delta={"reason_code": "concurrent_replan_rejected"},
+            )
+        return cast(dict[str, Any], real_refresh(**kwargs))
+
+    def interleave_block_before_cleanup_write(**kwargs: Any) -> dict[str, Any]:
+        if (
+            not recorded["interleaved"]
+            and kwargs.get("todo_id") == recorded.get("succ_id")
+            and kwargs.get("status") == "deferred"
+        ):
+            recorded["interleaved"] = True
+            succ_id = str(recorded["succ_id"])
+            lease_args: list[str] = []
+            if handoff_mode == "hard_lease":
+                rc_c, c_out = _cli_json([
+                    "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                    "todo", "claim", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+                    "--agent-id", "codex-fixture", "--claimed-by", "codex-fixture",
+                    "--task-lease-idempotency-key", f"claim-race-blk-{provider}",
+                ])
+                assert rc_c == 0 and c_out.get("ok") is True, c_out
+                lease_args = [
+                    "--task-lease-idempotency-key", f"claim-race-blk-{provider}",
+                    "--task-lease-expected-version", str(c_out["lease"]["version"]),
+                ]
+            rc_u, u_out = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "todo", "update", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+                "--role", "agent", "--agent-id", "codex-fixture",
+                "--status", "blocked", "--resume-when", block_cond,
+                "--reason", "Interleaved block between cleanup read and conditional write.",
+                *lease_args,
+            ])
+            assert rc_u == 0 and u_out.get("ok") is True, u_out
+            _, blk_list = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "blocked",
+            ])
+            recorded["rev_after_block"] = str(blk_list["authority_read"]["provider_revision"])
+        return cast(dict[str, Any], real_update_todo(**kwargs))
+
+    monkeypatch.setattr(turn_run_once_command, "refresh_state_run", open_then_reject_on_commit)
+    monkeypatch.setattr(writeback_mod, "update_goal_todo", interleave_block_before_cleanup_write)
+    _patch_codex_cli_host(
+        monkeypatch,
+        lambda req, _p, _s: {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req["turn_key"],
+            "result_kind": "replan_required",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "replan_successor",
+            "recommended_action": "Execute follow-up.",
+            "next_action": "Execute follow-up.",
+            "delivery_batch_scale": "implementation",
+            "delivery_outcome": "outcome_progress",
+            "path_delta_mode": "unchanged",
+            "vision_unchanged_reason": "Same path.",
+            "agent_vision_json": "",
+            "progress_observation_json": "",
+            "replan_successor_json": json.dumps({
+                "schema_version": "turn_replan_successor_v0",
+                "mode": "create_successor",
+                "text": "Follow-up across read-write race",
+                "priority": "P1",
+                "action_kind": "implement",
+                "target_key": f"abort-rw-race-{handoff_mode}",
+            }),
+            "summary": "Stage successor.",
+            "work_evidence": ["artifact:plan"],
+            "validation_evidence": ["check:plan"],
+        },
+    )
+
+    rc_fail, out_fail = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", f"abort-rw-race-{handoff_mode}-{provider}",
+        "--no-global-sync", "--execute",
+    ])
+    assert recorded["interleaved"] is True
+    assert rc_fail == 1, out_fail
+    assert out_fail.get("status") == "failed", out_fail
+    assert out_fail.get("result_kind") == "writeback_failed", out_fail
+    assert out_fail.get("receipt", {}).get("failed_phase") == "durable_writeback", out_fail
+    assert "concurrent obligation rejection" in str(out_fail.get("error") or ""), out_fail
+    assert out_fail.get("error_code") == "concurrent_replan_rejected", out_fail
+    assert out_fail.get("staged_replan_successor", {}).get("status") == "blocked", out_fail
+    assert "cleanup_diagnostics" not in out_fail, out_fail
+
+    _, blk_after = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "blocked",
+    ])
+    succ_after = next(t for t in blk_after["todos"] if t["todo_id"] == recorded["succ_id"])
+    assert succ_after["status"] == "blocked"
+    assert succ_after["resume_when"] == block_cond
+    assert str(blk_after["authority_read"]["provider_revision"]) == recorded["rev_after_block"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("handoff_mode", ["hard_lease", "soft_claim"])
+def test_writeback_abort_cleanup_still_open_conflict_preserves_primary_failure_and_cleanup_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, handoff_mode: str,
+) -> None:
+    """When abort cleanup cannot defer a still-open successor, keep primary writeback_failed and separate cleanup diagnostics."""
+    from loopx.cli_commands import turn_todo_writeback as writeback_mod
+
+    _project, runtime, registry, host_project = _setup_hard_lease_outcome_fixture(
+        tmp_path, provider=provider, handoff_mode=handoff_mode,
+    )
+    _run_initial_turn(
+        monkeypatch, runtime=runtime, registry=registry,
+        host_project=host_project, result_kind="validated_completion",
+    )
+
+    real_refresh = getattr(turn_run_once_command, "refresh_state_run")
+    real_update_todo = getattr(writeback_mod, "update_goal_todo")
+    recorded: dict[str, Any] = {"attempts": 0}
+
+    def open_then_reject_on_commit(**kwargs: Any) -> dict[str, Any]:
+        if not kwargs.get("dry_run"):
+            _, deferred_list = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "deferred",
+            ])
+            staged = next(t for t in deferred_list["todos"] if t["todo_id"] != "todo_fixture0001")
+            succ_id = str(staged["todo_id"])
+            recorded["succ_id"] = succ_id
+            prev_rev = str(deferred_list["authority_read"]["provider_revision"])
+
+            rc_open, open_out = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "todo", "update", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+                "--role", "agent", "--agent-id", "codex-fixture",
+                "--status", "open", "--clear-resume-when",
+                "--reason", "Opened before abort cleanup conflict.",
+                "--update-operation-id", f"conflict-open-{handoff_mode}-{provider}",
+                "--update-expected-provider-revision", prev_rev,
+            ])
+            assert rc_open == 0 and open_out.get("ok") is True, open_out
+            raise ReplanWritebackRejected(
+                "concurrent obligation rejection",
+                obligation={"obligation_id": "replan-abcdef0123456789"},
+                semantic_delta={"reason_code": "concurrent_replan_rejected"},
+            )
+        return cast(dict[str, Any], real_refresh(**kwargs))
+
+    def interleave_open_conflict_before_cleanup_write(**kwargs: Any) -> dict[str, Any]:
+        if (
+            kwargs.get("todo_id") == recorded.get("succ_id")
+            and kwargs.get("status") == "deferred"
+        ):
+            recorded["attempts"] += 1
+            succ_id = str(recorded["succ_id"])
+            attempt = int(recorded["attempts"])
+            lease_args: list[str] = []
+            if handoff_mode == "hard_lease":
+                if "lease_ver" not in recorded:
+                    rc_c, c_out = _cli_json([
+                        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                        "todo", "claim", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+                        "--agent-id", "codex-fixture", "--claimed-by", "codex-fixture",
+                        "--task-lease-idempotency-key", f"claim-still-open-{provider}",
+                    ])
+                    assert rc_c == 0 and c_out.get("ok") is True, c_out
+                    recorded["lease_ver"] = str(c_out["lease"]["version"])
+                lease_args = [
+                    "--task-lease-idempotency-key", f"claim-still-open-{provider}",
+                    "--task-lease-expected-version", str(recorded["lease_ver"]),
+                ]
+            rc_n, n_out = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "todo", "update", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+                "--role", "agent", "--agent-id", "codex-fixture",
+                "--note", f"Concurrent open note bump {attempt}",
+                *lease_args,
+            ])
+            assert rc_n == 0 and n_out.get("ok") is True, n_out
+            if handoff_mode == "hard_lease" and isinstance(n_out.get("lease"), dict):
+                recorded["lease_ver"] = str(n_out["lease"]["version"])
+        return cast(dict[str, Any], real_update_todo(**kwargs))
+
+    monkeypatch.setattr(turn_run_once_command, "refresh_state_run", open_then_reject_on_commit)
+    monkeypatch.setattr(writeback_mod, "update_goal_todo", interleave_open_conflict_before_cleanup_write)
+    _patch_codex_cli_host(
+        monkeypatch,
+        lambda req, _p, _s: {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req["turn_key"],
+            "result_kind": "replan_required",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "replan_successor",
+            "recommended_action": "Execute follow-up.",
+            "next_action": "Execute follow-up.",
+            "delivery_batch_scale": "implementation",
+            "delivery_outcome": "outcome_progress",
+            "path_delta_mode": "unchanged",
+            "vision_unchanged_reason": "Same path.",
+            "agent_vision_json": "",
+            "progress_observation_json": "",
+            "replan_successor_json": json.dumps({
+                "schema_version": "turn_replan_successor_v0",
+                "mode": "create_successor",
+                "text": "Follow-up across still-open cleanup conflict",
+                "priority": "P1",
+                "action_kind": "implement",
+                "target_key": f"abort-open-conflict-{handoff_mode}",
+            }),
+            "summary": "Stage successor.",
+            "work_evidence": ["artifact:plan"],
+            "validation_evidence": ["check:plan"],
+        },
+    )
+
+    rc_fail, out_fail = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", f"abort-open-conflict-{handoff_mode}-{provider}",
+        "--no-global-sync", "--execute",
+    ])
+    assert recorded["attempts"] == 3
+    assert rc_fail == 1, out_fail
+    assert out_fail.get("status") == "failed", out_fail
+    assert out_fail.get("result_kind") == "writeback_failed", out_fail
+    assert out_fail.get("receipt", {}).get("failed_phase") == "durable_writeback", out_fail
+    assert "concurrent obligation rejection" in str(out_fail.get("error") or ""), out_fail
+    assert out_fail.get("error_code") == "concurrent_replan_rejected", out_fail
+
+    cleanup_diag = out_fail.get("cleanup_diagnostics")
+    assert isinstance(cleanup_diag, dict) and cleanup_diag.get("ok") is False, out_fail
+    assert cleanup_diag.get("reason_code") == "provider_revision_mismatch", cleanup_diag
+    staged_meta = out_fail.get("staged_replan_successor")
+    assert isinstance(staged_meta, dict), out_fail
+    assert staged_meta.get("status") == "open", staged_meta
+    assert staged_meta.get("cleanup_pending") is True, staged_meta
