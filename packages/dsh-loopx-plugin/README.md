@@ -755,7 +755,7 @@ compatible release asset on a network that can reach GitHub, verify its SHA256
 against the GitHub release asset's digest, then transfer and install that file:
 
 ```bash
-dsh plugin --profile web add ./dsh-loopx-plugin-VERSION.tgz --ignore-scripts
+dsh plugin --profile web add ./dsh-loopx-plugin-VERSION.tgz --ignore-scripts --dir=.
 dsh --profile web --dump-config
 ```
 
@@ -766,6 +766,10 @@ establish recovery of the original Windows network failure. Before upgrading,
 retain the previous compatible tarball for the rollback below. Marketplace
 catalog correction, release publication, browser qualification, and native
 Windows verification remain distinct delivery steps.
+
+DSH runs pnpm inside the selected profile. For local tarball installs and
+rollbacks, `--dir=.` makes pnpm resolve that directory explicitly, including
+when Windows exposes both short and long names for the same profile.
 
 On Windows, the same `dsh plugin ... add` command accepts a local `.tgz` file;
 the Bash source installer is optional. Use `--profile desktop` for a desktop
@@ -820,6 +824,6 @@ upgrade:
 ```bash
 RETAINED_PREVIOUS_DSH_LOOPX_TARBALL=/absolute/path/to/retained/previous-dsh-loopx-plugin.tgz
 dsh plugin --profile web remove dsh-loopx-plugin
-dsh plugin --profile web add "$RETAINED_PREVIOUS_DSH_LOOPX_TARBALL" --ignore-scripts
+dsh plugin --profile web add "$RETAINED_PREVIOUS_DSH_LOOPX_TARBALL" --ignore-scripts --dir=.
 dsh --profile web --dump-config
 ```

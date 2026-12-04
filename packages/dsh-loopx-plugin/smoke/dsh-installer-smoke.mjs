@@ -63,7 +63,7 @@ try {
     const baseline = join(temp, 'previous-build.tgz')
     await copyFile(previousTarball, baseline)
     expectSuccess(runDsh(['plugin', '--profile', 'web', 'add', baseline,
-      '--prefer-offline', '--ignore-scripts']))
+      '--prefer-offline', '--ignore-scripts', '--dir=.']))
     const previous = JSON.parse(await readFile(installedManifest, 'utf8'))
     assert.equal(previous.name, manifest.name)
     if (previous.version === manifest.version) previousDriver = await readFile(installedDriver)
@@ -134,7 +134,7 @@ try {
     // Exercise the same-version upgrade on fresh-install CI runs as well.
     const earlier = join(temp, 'earlier-build.tgz')
     expectSuccess(run('tar', ['-czf', relative(temp, earlier), '-C', extracted, 'package']))
-    expectSuccess(runDsh(['plugin', '--profile', 'web', 'add', earlier, '--ignore-scripts']))
+    expectSuccess(runDsh(['plugin', '--profile', 'web', 'add', earlier, '--ignore-scripts', '--dir=.']))
     assert.deepEqual(await readFile(installedDriver), alternateDriver)
     expectSuccess(run('bash', [join(packageRoot, 'install.sh')]))
     assert.deepEqual(await readFile(installedDriver), expectedDriver)
