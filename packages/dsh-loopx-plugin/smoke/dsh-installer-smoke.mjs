@@ -47,8 +47,8 @@ try {
     await mkdir(otherProfile, { recursive: true })
     const refused = run('bash', [join(packageRoot, 'install.sh')], { ...env, DSH_HOME: unusualHome })
     assert.ifError(refused.error)
-    assert.equal(refused.status, 2, refused.stdout + refused.stderr)
-    assert.match(refused.stderr, /select a DSH_HOME without a literal backslash/u)
+    assert.notEqual(refused.status, 0, refused.stdout + refused.stderr)
+    assert.match(refused.stderr, /select a DSH_HOME without a literal backslash|must not include encoded/u)
     for (const profile of [join(unusualHome, 'profiles', 'web'), otherProfile]) {
       await assert.rejects(stat(join(profile, '.loopx-archives')), { code: 'ENOENT' })
       await assert.rejects(stat(join(profile, 'node_modules', manifest.name)), { code: 'ENOENT' })

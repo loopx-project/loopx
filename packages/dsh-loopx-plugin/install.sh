@@ -102,7 +102,11 @@ NODE
 # pnpm 10 includes the profile-relative tarball path in an index filename.
 # Keeping the archive beside the profile also lets it outlive the checkout.
 profile_probe='console.log("loopx-profile-root=" + process.cwd().split(require("node:path").sep).join("/"))'
-profile_root="$("$dsh_bin" plugin --profile "$PROFILE_NAME" exec node -e "$profile_probe" | sed -n 's/^loopx-profile-root=//p' | tr -d '\r')"
+if ! profile_root="$("$dsh_bin" plugin --profile "$PROFILE_NAME" exec node -e "$profile_probe" | sed -n 's/^loopx-profile-root=//p' | tr -d '\r')"; then
+  # pnpm 11 loads the profile's pnpmfile before the probe can run.
+  echo 'install: unable to query the DSH profile; check the DSH error above and the selected DSH_HOME' >&2
+  exit 1
+fi
 [[ -n "$profile_root" && -d "$profile_root" ]] || { echo "install: unable to locate DSH profile" >&2; exit 1; }
 # Node package exports cannot resolve a POSIX profile containing a literal backslash.
 if [[ "$profile_root" == *'\'* ]]; then
