@@ -250,7 +250,7 @@ def _active_group_profile_configs(snapshot: Mapping[str, object]) -> dict[str, d
     return profiles
 
 
-def _active_profile_configs(snapshot: Mapping[str, object]) -> dict[str, dict[str, str]]:
+def _active_profile_configs(snapshot: Mapping[str, object]) -> dict[str, dict[str, object]]:
     from .conversation_identity import identity_ref
 
     profiles = _active_group_profile_configs(snapshot)

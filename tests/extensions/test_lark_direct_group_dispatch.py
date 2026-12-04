@@ -1,9 +1,11 @@
 """Real binding/inbox/receipt checks; model and provider replies are doubles."""
 
 import json
+from contextlib import closing
 from datetime import UTC, datetime
 
 import pytest
+from test_chat_ordinary_project import ordinary  # noqa: F401
 
 from loopx.extensions.lark import goal_topic_runtime as runtime
 from loopx.extensions.lark.goal_channel_contracts import (
@@ -650,3 +652,165 @@ def test_dual_mention_top_level_ambiguous_multi_topic_worker_executes_steward(
     assert steward_poll["replied_count"] == 1
     assert steward_poll["event_statuses"] == ["replied_and_acknowledged"]
     assert answers == [top_event["content"]]
+
+
+def test_dual_mention_with_native_group_worker_respects_granted_groups(
+    ordinary, tmp_path, monkeypatch  # noqa: F811
+):
+    from loopx.extensions.lark.conversation_identity import identity_ref
+    from test_lark_private_conversations import connect_group
+
+    monkeypatch.setattr(
+        runtime, "ensure_lark_event_inbox_received_reaction", lambda **_: {"ok": True}
+    )
+    _store, priv_runtime, provider, transport = connect_group(ordinary)
+    with closing(priv_runtime):
+        profiles = transport.profiles()
+        native_cfg = profiles["notes-app"]
+        assert len(native_cfg["group_refs"]) == 2
+        native_provider_ref = native_cfg["provider_ref"]
+        assert set(native_cfg["group_refs"]) == {
+            identity_ref(native_provider_ref, "oc_community"),
+            identity_ref(native_provider_ref, "oc_second"),
+        }
+
+        steward_dir = tmp_path / "steward-g1-g3"
+        steward_fixture = _dual_mention_fixture(steward_dir, turn_trigger="addressed")
+        steward_targets = {
+            k: v for k, v in steward_fixture["target_payload"]["targets"].items() if k != "lark_worker"
+        }
+        g1_target_ref, g1_target = next(iter(steward_targets.items()))
+        targets = {
+            **steward_fixture["target_payload"],
+            "targets": {
+                g1_target_ref: g1_target,
+                "lark_g3": {
+                    **g1_target,
+                    "channel": {**g1_target["channel"], "chat_id": "oc_third"},
+                },
+            },
+        }
+        g1_chat_id = g1_target["channel"]["chat_id"]
+        # Grant native worker [g1_chat_id, oc_second]; oc_third remains Steward-only.
+        binding_row = transport.bindings.read()["bindings"][0]
+        refs = [identity_ref(native_provider_ref, chat) for chat in (g1_chat_id, "oc_second")]
+        transport.bindings.configure(
+            transport_ref="notes-app",
+            project_ref=binding_row["project_ref"],
+            executor_endpoint_id="codex",
+            audience="group",
+            group_refs=refs,
+            available_group_refs=refs,
+        )
+        profiles = transport.profiles()
+
+        g1_bindings = steward_fixture["steward_bindings"]["goal-alpha"]
+        g1_conn_id, g1_conn = next(
+            iter(g1_bindings["bindings"]["goal-alpha"]["connections"].items())
+        )
+        g3_conn = {
+            **g1_conn,
+            "connection_id": "conn_manager_g3",
+            "target_ref": "lark_g3",
+        }
+        binding_payloads = {
+            "goal-alpha": {
+                **g1_bindings,
+                "bindings": {
+                    "goal-alpha": {
+                        **g1_bindings["bindings"]["goal-alpha"],
+                        "connections": {
+                            g1_conn_id: g1_conn,
+                            "conn_manager_g3": g3_conn,
+                        },
+                    }
+                },
+            }
+        }
+        snapshot = {
+            "target_payload": targets,
+            "binding_payloads": binding_payloads,
+            "private_profiles": profiles,
+        }
+
+        def make_dual_event(name: str, chat_id: str) -> dict[str, object]:
+            mentions = [
+                {"id": {"open_id": "ou_steward_bot"}, "name": "LoopX Mew"},
+                {"id": {"app_id": native_cfg["bot_app_id"], "open_id": "ou_notes_app_bot"}, "name": "Notes App"},
+            ]
+            ev = provider.topic(name, "@LoopX Mew @Notes App handle this", chat=chat_id, sender="ou_public_owner")
+            ev["chat_mode"] = "group"
+            ev["mentions"] = mentions
+            provider.messages[ev["message_id"]]["mentions"] = mentions
+            return ev
+
+        # Case 1: Dual-@ in G3 (oc_third) where native worker is NOT granted -> worker rejects, Steward replies once.
+        g3_event = make_dual_event("dual_g3", "oc_third")
+        worker_g3 = runtime.poll_lark_goal_topic_profile_once(
+            profile="notes-app",
+            snapshot=snapshot,
+            runtime_root=transport.runtime_root,
+            answer=lambda *_a: pytest.fail("ungranted native worker must not answer"),
+            consume_runner=lambda _a: {"returncode": 0, "stdout": json.dumps(g3_event), "stderr": ""},
+            private_admitter=transport.admit,
+        )
+        assert worker_g3["event_statuses"] == ["audience_rejected"]
+
+        steward_answers = []
+        _sstate, srunner = _steward_poll_runner()
+        def g3_reply_runner(args):
+            if "chats" in args:
+                return {"returncode": 0, "stdout": json.dumps({"data": {"chat_id": "oc_third"}})}
+            if "+messages-send" in args:
+                content = args[args.index("--content") + 1]
+                if "--dry-run" in args:
+                    return {"returncode": 0, "stdout": json.dumps({"api": [{"body": {"msg_type": "post", "content": content}}]})}
+                _sstate.setdefault("calls", []).append(args)
+                _sstate["last_content"] = content
+                return {"returncode": 0, "stdout": json.dumps({"data": {"message_id": "om_g3_reply"}})}
+            if "+messages-mget" in args:
+                return {"returncode": 0, "stdout": json.dumps({"data": {"items": [{
+                    "message_id": "om_g3_reply", "msg_type": "post", "chat_id": "oc_third",
+                    "body": {"content": _sstate["last_content"]},
+                    "sender": {"id": "cli_steward", "sender_type": "app"},
+                }]}})}
+            return srunner(args)
+
+        steward_g3 = runtime.poll_lark_goal_topic_profile_once(
+            profile="mew",
+            snapshot=snapshot,
+            runtime_root=steward_dir / "runtime",
+            answer=lambda route, text: steward_answers.append(text) or {
+                "response_text": "Steward replied in G3.",
+                "effect_receipt": runtime._session_turn_effect(route),
+            },
+            consume_runner=lambda _a: {"returncode": 0, "stdout": json.dumps(g3_event), "stderr": ""},
+            reply_runner=g3_reply_runner,
+        )
+        assert steward_g3["replied_count"] == 1, steward_g3
+        assert steward_g3["event_statuses"] == ["replied_and_acknowledged"]
+        assert steward_answers == [g3_event["content"]]
+
+        # Case 2: Dual-@ in G1 (granted to native worker) -> native worker admits, Steward stays context-only silent.
+        g1_event = make_dual_event("dual_g1", g1_chat_id)
+        worker_g1 = runtime.poll_lark_goal_topic_profile_once(
+            profile="notes-app",
+            snapshot=snapshot,
+            runtime_root=transport.runtime_root,
+            answer=lambda *_a: pytest.fail("native path owns admission"),
+            consume_runner=lambda _a: {"returncode": 0, "stdout": json.dumps(g1_event), "stderr": ""},
+            private_admitter=transport.admit,
+        )
+        assert worker_g1["event_statuses"] == ["durably_accepted"]
+
+        steward_g1 = runtime.poll_lark_goal_topic_profile_once(
+            profile="mew",
+            snapshot=snapshot,
+            runtime_root=steward_dir / "runtime",
+            answer=lambda *_a: pytest.fail("Steward must stay silent when granted native worker handles dual-@"),
+            consume_runner=lambda _a: {"returncode": 0, "stdout": json.dumps(g1_event), "stderr": ""},
+            reply_runner=srunner,
+        )
+        assert steward_g1["replied_count"] == 0
+        assert steward_g1["event_statuses"] == ["context_only_captured"]
+        assert steward_g1["event_reasons"] == ["worker_co_addressed"]

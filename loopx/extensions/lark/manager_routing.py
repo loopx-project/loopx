@@ -323,6 +323,40 @@ def canonical_topic_event(event: Mapping[str, object]) -> dict[str, object]:
     }
 
 
+def _native_group_worker_eligible(
+    raw_config: Mapping[str, Any],
+    *,
+    event: Mapping[str, Any] | None,
+) -> bool:
+    from .conversation_identity import identity_ref, lark_private_source
+
+    if raw_config.get("audience") != "group" or raw_config.get("enabled") is False or event is None:
+        return False
+    raw_groups = raw_config.get("group_refs")
+    if not isinstance(raw_groups, (list, tuple, set)):
+        return False
+    granted_groups = {str(ref).strip() for ref in raw_groups if str(ref).strip()}
+    if not granted_groups:
+        return False
+    provider_ref = str(raw_config.get("provider_ref") or "").strip()
+    bot_app_id = str(raw_config.get("bot_app_id") or "").strip()
+    if not provider_ref:
+        if not bot_app_id:
+            return False
+        provider_ref = identity_ref(bot_app_id)
+    elif bot_app_id and identity_ref(bot_app_id) != provider_ref:
+        return False
+    try:
+        source = lark_private_source(provider_ref=provider_ref, event=event)
+    except ValueError:
+        return False
+    return (
+        event.get("chat_type") == "group"
+        and source.get("group_human_message") is True
+        and str(source.get("group_ref") or "") in granted_groups
+    )
+
+
 def group_peer_worker_identities(
     snapshot: Mapping[str, Any],
     *,
@@ -337,7 +371,7 @@ def group_peer_worker_identities(
         for peer_profile, raw_config in raw_profiles.items():
             if str(peer_profile) == profile or not isinstance(raw_config, Mapping):
                 continue
-            if raw_config.get("audience") != "group":
+            if not _native_group_worker_eligible(raw_config, event=event):
                 continue
             entry: dict[str, str] = {"sender_profile": str(peer_profile)}
             for key in ("bot_app_id", "bot_open_id", "bot_display_name"):
