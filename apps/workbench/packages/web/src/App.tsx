@@ -116,7 +116,7 @@ import { useLoopxStatus } from './loopx/use-status';
 import { needsYouGoalIds, sortGoalTree } from './loopx/status';
 import { ActivityPage } from './components/ActivityPage';
 import { LoopxGoalGroup } from './components/LoopxGoalGroup';
-import { ControllerConversation, ControllerTurnNotice, useControllerTurn } from './loopx/controller-turn';
+import { ControllerConversation, ControllerTurnNotice, suppressOrdinaryActionSheet, useControllerTurn } from './loopx/controller-turn';
 import { drivenByApp } from './loopx/session';
 import { GoalConfirm, GoalPermissionPicker, LoopxToggle } from './components/LoopxGoal';
 import { SendCancelled } from './drafts';
@@ -3715,7 +3715,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         />}
         </>}
         {/* Guided demos replace the composer, but use the same approval and question sheets. */}
-        {waitingOn && selected && (!showcase || waitingOn.target.kind !== 'hub-plan') && (
+        {waitingOn && selected && !suppressOrdinaryActionSheet(controller) && (!showcase || waitingOn.target.kind !== 'hub-plan') && (
           <ActionSheet
             key={waitingOn.target.item.key}
             target={waitingOn.target}

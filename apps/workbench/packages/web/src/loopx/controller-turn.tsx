@@ -13,6 +13,18 @@ interface Readback {
 }
 
 /**
+ * Ordinary Hub approvals/plans cannot run against a C1 Controller turn or while
+ * its discovery/recovery is pending; rendering ActionSheet hides ControllerTurnNotice and composer.
+ */
+export function suppressOrdinaryActionSheet(controller: {
+  discovering: boolean;
+  turn: ControllerTurn | null;
+  unavailable: boolean;
+}): boolean {
+  return Boolean(controller.discovering || controller.turn || controller.unavailable);
+}
+
+/**
  * Refresh the selected native session only. Once an original Turn is known,
  * a temporary read failure holds the composer in that Turn.
  */
