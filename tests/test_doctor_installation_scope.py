@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import base64
 import csv
-from importlib.metadata import PathDistribution
+import hashlib
+from importlib.metadata import PathDistribution, distributions
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 
 import pytest
 
-from loopx import doctor
+from loopx import doctor, python_install_owner
 from loopx.control_plane.runtime import runtime_projection_route
 
 
@@ -589,6 +592,141 @@ def test_inspect_builtin_capability_distribution_handles_corrupt_direct_url_meta
         ("loopx.capabilities.issue_fix.workflow_plan",),
         builtin_cli_present=False,
     )
+
+
+@pytest.mark.parametrize(
+    ("core_version", "record_kind", "pins_core", "expected"),
+    [
+        pytest.param("2.4.1", "metadata", True, "loopx-core", id="matching-meta"),
+        pytest.param("2.4.0", "metadata", True, "loopx", id="different-release"),
+        pytest.param("2.4.1", "runtime", True, "loopx", id="monolith-with-shared-files"),
+        pytest.param("2.4.1", "missing", True, "loopx", id="missing-record"),
+        pytest.param("2.4.1", "metadata", False, "loopx", id="no-exact-core-dependency"),
+        pytest.param(None, "metadata", True, "loopx", id="missing-core"),
+    ],
+)
+def test_runtime_distribution_only_defers_for_matching_meta(
+    tmp_path: Path, core_version: str | None, record_kind: str, pins_core: bool, expected: str,
+) -> None:
+    from importlib.metadata import PackageNotFoundError
+
+    from loopx.python_install_owner import installed_loopx_distribution
+
+    metadata = tmp_path / "loopx-2.4.1.dist-info"
+    metadata.mkdir()
+    requirement = "Requires-Dist: loopx-core==2.4.1\n" if pins_core else ""
+    (metadata / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: loopx\nVersion: 2.4.1\n{requirement}", encoding="utf-8",
+    )
+    if record_kind != "missing":
+        records = [f"{metadata.name}/{name},,\n" for name in ("METADATA", "WHEEL", "RECORD")]
+        if record_kind == "runtime":
+            records.append("loopx/__init__.py,,\n")
+        (metadata / "RECORD").write_text("".join(records), encoding="utf-8")
+
+    distributions = {"loopx": PathDistribution(metadata)}
+    if core_version is not None:
+        core_metadata = tmp_path / f"loopx_core-{core_version}.dist-info"
+        core_metadata.mkdir()
+        (core_metadata / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: loopx-core\nVersion: {core_version}\n", encoding="utf-8",
+        )
+        distributions["loopx-core"] = PathDistribution(core_metadata)
+
+    def lookup(name: str) -> PathDistribution:
+        if name not in distributions:
+            raise PackageNotFoundError(name)
+        return distributions[name]
+
+    assert installed_loopx_distribution(lookup).name == expected
+
+
+@pytest.mark.parametrize(
+    ("requirement", "provided_extra", "constrained"),
+    [
+        (None, None, False),
+        (b"loopx-core==2.4.1\nSummary: \xff", None, True),
+        ("loopx-core", None, False),
+        ("loopx-core-tools==2.4.1", None, False),
+        ("loopx-core==2.4.1", None, True),
+        ('LoopX_Core [standard] (== 2.4.1); extra == "installed-suite"', None, True),
+        (f'loopx-core==2.4.1; sys_platform != "{sys.platform}"', None, False),
+        (f'loopx-core==2.4.1; sys_platform == "{sys.platform}"', None, True),
+        (f'loopx-core==2.4.1; sys_platform != "{sys.platform}" or python_version >= "3.11"', None, True),
+        (f'loopx-core==2.4.1; sys_platform != "{sys.platform}" and extra == "suite"', "suite", False),
+        (f'loopx-core==2.4.1; sys_platform == "{sys.platform}" and extra == "preview-suite"', "Preview_Suite", True),
+    ],
+)
+def test_core_install_detects_reverse_dependency_from_installed_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requirement: str | bytes | None,
+    provided_extra: str | None,
+    constrained: bool,
+) -> None:
+    core = tmp_path / "loopx_core-2.4.1.dist-info"
+    core.mkdir()
+    (core / "METADATA").write_text("Metadata-Version: 2.1\nName: loopx-core\nVersion: 2.4.1\n", encoding="utf-8")
+    (core / "INSTALLER").write_text("pip\n", encoding="utf-8")
+    if requirement is not None:
+        peer = tmp_path / "loopx_workspace-2.4.1.dist-info"
+        peer.mkdir()
+        optional_feature = f"Provides-Extra: {provided_extra}\n" if provided_extra else ""
+        header = f"Metadata-Version: 2.1\nName: loopx-workspace\nVersion: 2.4.1\n{optional_feature}Requires-Dist: "
+        raw = requirement if isinstance(requirement, bytes) else requirement.encode("utf-8")
+        (peer / "METADATA").write_bytes(header.encode("utf-8") + raw + b"\n")
+    monkeypatch.setattr(doctor, "_python_distribution_owning_module", lambda _: PathDistribution(core))
+    monkeypatch.setattr(python_install_owner, "distributions", lambda: distributions(path=[str(tmp_path)]))
+
+    installation = doctor.python_distribution_install(tmp_path / "loopx/doctor.py")
+
+    assert installation["distribution_name"] == "loopx-core"
+    assert installation["requires_matched_release"] is constrained
+
+
+@pytest.mark.parametrize(
+    ("metadata_state", "separator", "algorithm", "constrained"),
+    [
+        ("missing", "/", "sha256", True),
+        ("directory", "/", "sha256", True),
+        ("missing_version", "/", "sha256", True),
+        ("truncated", "/", "sha256", True),
+        ("changed", "/", "sha256", True),
+        ("healthy", "/", "sha256", False),
+        ("changed", "\\", "sha256", True),
+        ("healthy", "\\", "sha256", False),
+        ("healthy", "/", "shake_128", True),
+    ],
+)
+def test_core_upgrade_with_peer_without_reported_dependencies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metadata_state: str,
+    separator: str, algorithm: str, constrained: bool,
+) -> None:
+    peer = tmp_path / "sample_peer-1.dist-info"
+    peer.mkdir()
+    complete = b"Metadata-Version: 2.1\nName: sample-peer\nVersion: 1\n"
+    recorded = complete
+    if metadata_state in {"truncated", "changed"}:
+        recorded += b"Requires-Dist: loopx-core==2.4.1\n"
+    digest = hashlib.new(algorithm, recorded)
+    checksum = digest.digest() if digest.digest_size else digest.digest(32)
+    encoded = base64.urlsafe_b64encode(checksum).rstrip(b"=").decode()
+    (peer / "RECORD").write_text(
+        f"sample_peer.py,,\n{peer.name}{separator}METADATA,{algorithm}={encoded},{len(recorded)}\n",
+        encoding="utf-8",
+    )
+    metadata = peer / "METADATA"
+    if metadata_state == "directory":
+        metadata.mkdir()
+    elif metadata_state == "missing_version":
+        metadata.write_bytes(complete.rsplit(b"Version: ", 1)[0])
+    elif metadata_state == "changed":
+        metadata.write_bytes(recorded.replace(b"loopx-core", b"other-core"))
+    elif metadata_state != "missing":
+        metadata.write_bytes(complete)
+    monkeypatch.setattr(python_install_owner, "distributions", lambda: distributions(path=[str(tmp_path)]))
+
+    assert python_install_owner.core_upgrade_requires_matched_release() is constrained
 
 
 def test_read_editable_direct_url_rejects_null_dir_info_and_unreadable_file_on_path_distribution(
