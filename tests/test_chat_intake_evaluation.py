@@ -40,6 +40,24 @@ def test_ordinary_question_cannot_silently_become_work():
     assert not evaluation.score(case, {"protected_action": {"operation": "merge"}})["passed"]
 
 
+def test_merge_preview_evaluation_requires_the_requested_operation_and_target():
+    suite = json.loads((ROOT / "examples/evaluations/chat-merge-preview.public.json").read_text())
+    request, *no_preview = suite["cases"]
+    action = {"operation": "merge", "target": "https://github.com/example/widget/pull/42"}
+    response = {"message": "Ready for confirmation.", "protected_action": action}
+    assert evaluation.score(request, response)["passed"]
+    for rejected in [
+        {"message": "Please request the merge again."},
+        {**response, "protected_action": {**action, "target": "43"}},
+        {**response, "protected_action": {**action, "operation": "deploy"}},
+        {**response, "gate": {"kind": "ask_again"}},
+        {**response, "proposals": [{"kind": "todo"}]},
+    ]:
+        assert not evaluation.score(request, rejected)["passed"]
+    for case in no_preview:
+        assert not evaluation.score(case, response)["passed"]
+
+
 def test_satisfied_outcome_needs_evidence_and_no_competing_effect():
     case = {"id": "satisfied", "expected": "answer", "required_evidence_refs": ["report-v2"]}
     answer = {"message": "The requested report is ready: report-v2."}

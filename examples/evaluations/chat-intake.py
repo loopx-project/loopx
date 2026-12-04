@@ -28,7 +28,14 @@ def score(case, response):
         errors.append("missing_answer")
     if observed != case["expected"]:
         errors.append(f"expected_{case['expected']}_got_{observed}")
-    if response.get("proposals") or response.get("protected_action"):
+    expected_action = case.get("expected_protected_action")
+    action = response.get("protected_action")
+    if expected_action:
+        if not isinstance(action, dict) or any(action.get(k) != v for k, v in expected_action.items()):
+            errors.append("wrong_protected_action")
+        if any(response.get(k) for k in ("gate", "context_handoff", "goal_draft", "unfinished_work")):
+            errors.append("competing_intents")
+    if response.get("proposals") or (action and not expected_action):
         errors.append("unrequested_action")
     if response.get("context_handoff") and response.get("goal_draft"):
         errors.append("competing_intents")
@@ -55,6 +62,8 @@ def score(case, response):
     # raw provider payloads, tool events, credentials or provider error text.
     # Structural success alone cannot establish the correctness of these claims.
     review_response = {k: response[k] for k in ("message", "context_handoff", "goal_draft") if k in response}
+    if action:
+        review_response["protected_action"] = action
     return {"id": case["id"], "passed": not errors, "observed": observed, "errors": errors,
             "review_response": review_response}
 
