@@ -853,18 +853,54 @@ candidate, result, evaluator and original comparison conditions. Reviews and Tod
 details return the measured value and the executed method. Ordinary work receives
 the newest settled verification since the question opened in
 `work_context.stride_meta_goal.latest_verification`, including a failing retest.
+If that result fails verification and another candidate's latest settled result
+still passes the original criterion, the same opening includes it as
+`work_context.stride_meta_goal.current_passing_verification`. Both results
+carry the exact settled evidence reference.
 The Todo detail shows the same result even after a review that carries the question
 forward without citing it. Its evidence reference opens the exact work record.
+When the sampled leader's latest settled numerical check falls outside the
+original threshold, the scoped Yardstick cue gives its exact candidate and
+evidence reference in `rejected_candidate`. Explore still carries the sampled
+ranking and any disagreement. A subsequent passing verification restores
+the comparison cue. An interrupted check with no validated measurement leaves
+prior counterevidence in place.
+The optional `work_yardstick_decision.candidate_labels` binds up to eight
+distinct selectable labels to exact `sha256:` candidate references. A settled
+failure of the sample leader or another labeled candidate in the same
+comparison can prompt the work opening and bound review to deliver one
+`next_probe_candidate` with its label, exact reference
+and sampled finding, value and evidence reference. This uses the best unique
+comparable observation among labeled candidates awaiting a full check in
+the same question. When collecting comparison samples, keep the exact label
+and digest of a candidate already excluded by the settled check and sample
+the candidates still awaiting that check. The opening and review use the
+settled receipt to cite the exclusion and actual samples to rank the pending
+candidates. For a failure on another labeled candidate, the cue keeps
+the sample leader in `comparison_candidate_ref` and cites the failed candidate
+in `rejected_candidate`. When a current passing verification is available, use
+that evidence. A suggested next check remains within the existing scope and
+budget. The original full check determines acceptance.
+The staged review includes this candidate with `work_yardstick_reversal`
+when the two orders disagree, and uses `work_yardstick_next_probe` otherwise.
+In ordinary work, a pinned initial Context Reader command can present the
+selected cue's `next_probe_instruction` on a separate line after its complete
+JSON page record. The instruction is optional when the cue is outside the
+visible page or the output budget is tight. JSON readers keep it in the page.
+The candidate and its evidence remain in the selected context. Pagination
+continues over those exact bytes. Required reads still precede work.
 This read works with Yardstick off. Within the six-row preview, the review
 keeps the newest applicable verification since the question opened and, when
 available, the most recent candidate verification that still meets the
 threshold. The remaining slots show settled work since the last decision.
 To resolve the question, cite a candidate's latest settled verification under
-the original criterion that meets the threshold. A later settled verification
-of that candidate under the same criterion supersedes its earlier result across
-reviews. When every candidate fails, keep the question open. A question about
-*whether* any candidate qualifies may use a textual criterion that allows a
-negative conclusion.
+the original criterion that meets the threshold. Each candidate and result
+reference keeps the position and evidence reference of its first qualifying
+settled work. Repeated references remain in work history. A retest under the
+same criterion supersedes the earlier verification when it supplies a distinct
+candidate-bound result reference. When every candidate fails, keep the question
+open. A question about *whether* any candidate qualifies may use a textual
+criterion that allows a negative conclusion.
 
 有量化验收条件的问题可在 `meta_goal.measurement_basis.authoritative` 声明上述六项。
 已绑定复盘只在六项均吻合且 Yardstick 目标引用原问题的 `question_ref` 或双方明确声明的
@@ -879,11 +915,32 @@ negative conclusion.
 同时引用原问题或共享验收来源以及结果。执行记录把结果绑定到候选摘要，测量记录使用同一候选、
 结果、验证评估器和原工况。复盘和 Todo 详情可回读实测值和实际方法。普通工作轮通过
 `work_context.stride_meta_goal.latest_verification` 收到本次提问以来最近一次已结算核验，
-包括失败的复测。中间复盘沿用问题但未再次引用核验时，Todo 详情仍显示同一结果，
-可用证据引用回读原工作记录。关闭 Yardstick 时同样交付。六条预览中保留本次提问以来最近
+包括失败的复测。若这次核验未通过，且另一候选的最近一次已结算核验仍符合原验收条件，
+首读会同时提供 `work_context.stride_meta_goal.current_passing_verification`，
+两条结果都带有原结算证据引用。中间复盘沿用问题但未再次引用核验时，Todo 详情仍显示同一结果，
+可用证据引用回读原工作记录。采样首选的最近一次已结算数值核验超出原门槛时，作用域内的
+Yardstick 提示用 `rejected_candidate` 给出这个候选和原证据引用。Explore 保留采样排序及分歧，
+候选在后续核验达标后恢复比较提示。中断且没有有效测量的核验保留已有的反证。
+可选的 `work_yardstick_decision.candidate_labels` 将至多八个不同的可选标签绑定到确切的
+`sha256:` 候选引用。采样首选或同一比较中另一个有标签的候选完整核验超限后，工作首读和已绑定复盘可用
+`next_probe_candidate` 交付一个下一候选及其标签、确切引用、采样发现、数值和证据引用。
+候选从同一问题下待完整核验且有标签的可比采样中选取唯一最佳值。采集可比样本时，保留已被结算核验
+排除的候选标签和确切摘要，只测待核验候选。首读和复盘引用原失败回执，并按实际采样排序。
+若超限的是另一个有标签的候选，
+`comparison_candidate_ref` 仍指向采样首选，`rejected_candidate` 引用实际超限的候选。已有当前达标证据时先用
+该证据。建议的下一次核验受原作用域和预算约束，仍按原完整核验决定验收。
+阶段化复盘在排序分歧时将候选与 `work_yardstick_reversal` 一并交付，其他情况用
+`work_yardstick_next_probe`。
+普通工作轮的 Context Reader 可在绑定捕获的首读命令中，先提供完整的 JSON 页记录，再单独显示
+选定提示的 `next_probe_instruction`。当前页未完整展示该提示或输出容量不足时可省略这行。
+JSON 读取将建议保留在页内。候选及其证据仍在所选上下文中，分页沿用这些确切字节。
+先完成必需读取再开始工作。
+关闭 Yardstick 时同样交付核验结果。六条预览中保留本次提问以来最近
 一次适用核验，以及仍然达标的候选中最近的一次核验。其余位置展示上次决定后的已结算工作。
 收口须引用某个候选在原验收条件下最近一次已结算的达标核验。该候选在同一验收条件下
-后来结算的复测可跨复盘替代旧结果。所有候选都未达标时，问题保持未决。若问题允许以
+后来结算的复测提供独立的候选结果引用后，可跨复盘替代旧结果。每个候选和结果引用
+沿用首次满足条件的已结算工作顺序和证据引用；重复引用仍保留在工作历史中。
+所有候选都未达标时，问题保持未决。若问题允许以
 “没有候选达标”作结，可使用文字验收条件。
 
 Keep new questions brief. Put actions and probes in their existing Stride

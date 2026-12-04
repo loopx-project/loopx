@@ -297,6 +297,7 @@ def todo_stride_meta_goal_index(
 def read_todo_stride_meta_goal(
     *, runtime_root: Path, goal_id: str, todo_id: str, agent_id: str | None = None,
     goal_ref: Mapping[str, Any] | None = None, include_evidence: bool | Literal["latest_verification"] = False,
+    work_graph: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     index_path = todo_stride_meta_goal_index(runtime_root=runtime_root, goal_id=goal_id,
         todo_id=todo_id, agent_id=agent_id, goal_ref=goal_ref)
@@ -305,11 +306,15 @@ def read_todo_stride_meta_goal(
 
     from ...history import load_index_snapshot
 
+    cues = work_graph.get("work_yardsticks") if work_graph is not None else None
     projection = project_todo_stride_meta_goal(
         goal_id=goal_id, agent_id=agent_id, todo_id=todo_id, goal_ref=goal_ref,
         runs=load_index_snapshot(index_path, include_artifact_status=False).records,
         history_newest_first=False, runtime_root=runtime_root, include_evidence=include_evidence,
+        **({"work_yardsticks": cues} if isinstance(cues, list) and cues else {}),
     )
+    if work_graph is not None and "work_yardsticks" in projection:
+        work_graph["work_yardsticks"] = projection["work_yardsticks"]
     return cast(dict[str, Any] | None, projection["current"])
 
 
