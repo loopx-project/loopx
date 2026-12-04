@@ -8,6 +8,7 @@ from typing import Any
 
 from .review_contract import build_review_plan, build_review_template
 from .readiness_observation import (
+    has_merge_conflict,
     observation_key,
     observation_matches_material_state,
     readiness_material_fingerprint,
@@ -112,9 +113,14 @@ def materialize_review_execution(
             if matched:
                 action_kind = None
     fresh_audit_requested = key in fresh_audit_exact_heads
+    deferred_for_conflict = action_kind in {
+        "review_pull_request_exact_head", "rereview_pull_request_exact_head",
+    } and has_merge_conflict(item)
+    if deferred_for_conflict and not fresh_audit_requested:
+        action_kind = None
     conclusion = item.get("review_conclusion")
     conclusion = conclusion if isinstance(conclusion, Mapping) else {}
-    if fresh_audit_requested:
+    if fresh_audit_requested and not deferred_for_conflict:
         if action_kind is not None:
             raise ValueError(f"fresh audit exact head {key} is already actionable")
         peer_coverage = _independently_reviewed(item) and item.get("is_draft") is not True \
@@ -129,12 +135,14 @@ def materialize_review_execution(
         "merge_readiness_observation": readiness_observation,
     }
     if not action_kind:
-                # Keep its explanation beside selection so every presentation uses the
+        # Keep its explanation beside selection so every presentation uses the
         # same lifecycle/conclusion facts without granting another action.
         if item.get("is_draft") is True:
             instruction = "Draft PR: read back submission state and any recorded conclusion."
         elif str(item.get("state") or "").upper() == "CLOSED":
             instruction = "This PR is closed: read back lifecycle state and any recorded conclusion."
+        elif deferred_for_conflict:
+            instruction = "Resolve the observed merge conflict before running the full exact-head review."
         elif conclusion.get("valid") is True:
             instruction = "Read back the existing exact-head conclusion."
         elif _independently_reviewed(item):
@@ -156,7 +164,7 @@ def materialize_review_execution(
     return result | {
         "review_goal": (
             "Run a fresh exact-head audit despite the valid prior conclusion. "
-            if fresh_audit_requested
+            if fresh_audit_requested and not deferred_for_conflict
             else "The current head needs review coverage from the invoking model family. "
             if cross_model_review_needed
             else ""

@@ -27,6 +27,7 @@ from .capabilities.pr_review_queue.github_source import (
     PR_LIST_FIELDS,
     attach_pr_review_details as _attach_pr_review_details,
 )
+from .capabilities.pr_review_queue.readiness_observation import has_merge_conflict
 from .capabilities.pr_review_queue.github_source import run_gh_json as _run_gh_json
 from .capabilities.pr_review_queue.github_source import (
     attach_pr_review_details_concurrently as _attach_pr_review_details_concurrently,
@@ -1368,7 +1369,9 @@ def build_pr_review_packet(
 
 def _review_why_now(item: dict[str, Any]) -> str:
     if item.get("fresh_audit_requested") is True:
-        return "A caller explicitly requested a fresh audit of this unchanged exact head."
+        return "A caller explicitly requested evidence for this exact head."
+    if not item.get("review_action_kind") and has_merge_conflict(item) and item.get("review_goal"):
+        return str(item["review_goal"])
     if item.get("independent_review") and not item.get("review_action_kind"):
         return "The current exact head has a submitted independent review; skip duplicate full review."
     state = str(item.get("state") or "").upper()

@@ -46,6 +46,20 @@ def _action_kind(item: dict[str, object]) -> str | None:
     )["review_action_kind"]
 
 
+@pytest.mark.parametrize("signal", [{"mergeability": "CONFLICTING"}, {"merge_state": "DIRTY"}])
+def test_conflict_waits_for_resolution_unless_exact_head_requested(signal):
+    item = _concluded_item(conclusion={"valid": False}) | signal
+    deferred = materialize_review_execution(item, fresh_audit_exact_heads=set())
+    assert deferred["review_plan"] is None and deferred["evidence_commands"] == []
+    assert "conflict" in deferred["review_goal"]
+    target = f"{item['number']}@{item['head_oid']}"
+    explicit = materialize_review_execution(item, fresh_audit_exact_heads={target})
+    assert explicit["review_action_kind"] == "review_pull_request_exact_head"
+    assert explicit["review_plan"] and explicit["evidence_commands"]
+    assert _action_kind(item | {"mergeability": "MERGEABLE", "merge_state": "BEHIND"}) == "review_pull_request_exact_head"
+    assert _action_kind(_concluded_item() | signal) == "qualify_pull_request_merge_readiness"
+
+
 @pytest.mark.parametrize("state,draft,reason", [
     ("OPEN", True, "Draft"),
     ("CLOSED", False, "closed"),
