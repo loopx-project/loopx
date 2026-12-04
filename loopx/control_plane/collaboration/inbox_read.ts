@@ -1,4 +1,4 @@
-import {peerMessage, peerMessageNames, peerReturnRoute, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
+import {isPeerMailboxBusy, peerRequestCandidates, peerMessage, peerResultNames, peerReturnCandidates, peerReturnRoute, recordPeerDeliveryPage, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
 import deliveryContract from "./return_delivery_contract.json" with {type: "json"};
 /** Local Inbox read transactions; provider observations remain explicit Host IO. */
 import {createHash, randomBytes} from "node:crypto";
@@ -29,6 +29,7 @@ const DELIVERY_ERRORS: ReadonlySet<string> = new Set(deliveryContract.delivery_e
 const RESULT_KEY = /^(?:decision|conclusion)(?:-[0-9]{8})?$/;
 const TURN_INSTANCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 const INBOX_PAGE_SIZE = 20;
+const INBOX_SCAN_SLICE_MS = 2;
 const ATTENTION_GUIDANCE = " Reconcile open_request_summaries together with items on every page, including pages with no full briefs. " +
   "For an incoming summary, use the unfiltered read command with --request-id for the full current brief before working on or returning it. " +
   "Use the existing scoped request status for sent requests and follow next_cursor to reach their summaries. " +
@@ -45,6 +46,7 @@ function present(path: string): boolean {
   catch (error) { if (missing(error)) return false; throw error; }
 }
 function recordFailure(error: unknown): boolean {
+  if (isPeerMailboxBusy(error)) return false;
   return error instanceof EffectRuntimeRequestError || typeof (error as NodeJS.ErrnoException)?.code === "string";
 }
 function equal(left: unknown, right: unknown): boolean { return storageJson(left) === storageJson(right); }
@@ -99,10 +101,13 @@ function readFileRecord(path: string): JsonObject {
     return requireJsonObject(parsed, "manager context record");
   } finally { closeSync(fd); }
 }
-function names(folder: string, resultsAfter?: string): string[] {
-  const messages = peerMessageNames(folder, resultsAfter);
-  try { return [...new Set([...readdirSync(toNamespacedPath(folder)).filter(name => name.endsWith(".json")), ...messages])].sort(); }
-  catch (error) { if (missing(error)) return messages.sort(); throw error; }
+function optionalRecord(path: string): JsonObject | null {
+  try { return readRecord(path); }
+  catch (error) { if (missing(error)) return null; throw error; }
+}
+function fileNames(folder: string): string[] {
+  try { return readdirSync(toNamespacedPath(folder)).filter(name => name.endsWith(".json")); }
+  catch (error) { if (missing(error)) return []; throw error; }
 }
 function target(source: InboxSource, agent = source.agent): JsonObject {
   if (source.recipient) return {recipient: source.recipient};
@@ -182,7 +187,8 @@ function observe(path: string): JsonObject {
   }
 }
 function resultKeys(folder: string): string[] {
-  return names(folder).filter(name => name.endsWith(".json") && RESULT_KEY.test(name.slice(0, -5)))
+  return [...new Set([...fileNames(folder), ...peerResultNames(folder)])]
+    .filter(name => RESULT_KEY.test(name.slice(0, -5)))
     .map(name => name.slice(0, -5)).sort((left, right) => {
       const rank = (key: string) => key === "decision" ? 0 : key === "conclusion" ? 1 : 2;
       return rank(left) - rank(right) || (left < right ? -1 : left > right ? 1 : 0);
@@ -299,10 +305,18 @@ async function pendingPage(source: InboxSource, params: JsonObject): Promise<Jso
   }
   const folder = join(source.root, "entries", digest(target(source)));
   const entries: {item: JsonObject; summary: boolean}[] = [];
-  for (const [index, name] of names(folder).entries()) {
-    if (index > 0 && index % 128 === 0) await yieldToRuntime();
-    if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(name.slice(0, -5)) || name.slice(0, -5) <= after) continue;
-    const row = pendingEntry(source, join(folder, name)), state = receiptState(source.root, row);
+  const files = fileNames(folder).map(name => name.slice(0, -5))
+    .filter(id => id > after && BARE_SHA256_PATTERN.test(id)).sort();
+  // Legacy receipt I/O varies by entry. Give other requests a chance to
+  // complete receipt writes even during a long scan of settled history.
+  let nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
+  for (const id of peerRequestCandidates(folder, after, files, "inbox")) {
+    if (performance.now() >= nextYield) {
+      await yieldToRuntime();
+      nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
+    }
+    if (!BARE_SHA256_PATTERN.test(id)) continue;
+    const row = pendingEntry(source, join(folder, id + ".json")), state = receiptState(source.root, row);
     if (state.kind === "settled" && !(source.recipient && params.include_settled === true)
         || !lifecycle(source, "inbox_observe", row)) continue;
     const summary = attentionOnly ? deliveredRemainderSummary(source, row, state) : null;
@@ -324,11 +338,9 @@ async function pendingPage(source: InboxSource, params: JsonObject): Promise<Jso
       "requests before it. The end of a page sequence is not work completion."};
 }
 function inspectResult(root: string, row: JsonObject, key: string, reply: JsonObject,
-    observations?: JsonObject[]): JsonObject | null {
-  const folder = join(root, "replies", requestId(row.request_id));
+    readHistory?: () => JsonObject[]): JsonObject | null {
   try {
-    const results = observations ?? (reply.update_id != null || reply.phase === "decision" ? resultKeys(folder).map(candidate =>
-      resultObservation(candidate, readRecord(join(folder, candidate + ".json")))) : [resultObservation(key, reply)]);
+    const results = readHistory ? readHistory() : [resultObservation(key, reply)];
     const legacy = Object.hasOwn(row, "request_control") || Object.hasOwn(reply, "request_revision")
       ? observe(join(root, "decisions", String(row.request_id) + ".json")) : {};
     const inspected = planCollaborationResult({request: row, phase: reply.phase, text: reply.text,
@@ -387,20 +399,30 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
   if (source.recipient) return {view: {items: [], has_more: false}, deliveries};
   let nextCursor: string | undefined;
   const folder = join(source.root, "peer-operations", digest(target(source)));
-  for (const [index, name] of names(folder, page?.afterOperation ?? "").entries()) {
-    if (index > 0 && index % 128 === 0) await yieldToRuntime();
-    const operationId = name.slice(0, -5);
-    if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(operationId) || operationId < (page?.afterOperation ?? "")) continue;
-    const operation = readRecord(join(folder, name));
+  const after = page?.afterOperation ?? "";
+  const files = fileNames(folder).map(name => name.slice(0, -5))
+    .filter(id => id >= after && BARE_SHA256_PATTERN.test(id)).sort();
+  let scanned = 0;
+  for (const operationId of peerReturnCandidates(folder, after, files)) {
+    if (scanned > 0 && scanned % 128 === 0) await yieldToRuntime();
+    scanned++;
+    if (!BARE_SHA256_PATTERN.test(operationId)) continue;
+    const operation = readRecord(join(folder, operationId + ".json"));
     const conversation = operation.schema_version === CONVERSATION_ENTRY_SCHEMA;
     let row: JsonObject;
     try { row = outgoingEntry(source, operation); }
     catch (error) { if (missing(error)) continue; throw error; }
     const replies = join(source.root, "replies", String(row.request_id));
-    for (const [resultIndex, key] of resultKeys(replies).entries()) {
+    const keys = resultKeys(replies);
+    let history: JsonObject[] | undefined;
+    const observeHistory = () => history ??= keys.map(candidate =>
+      resultObservation(candidate, readRecord(join(replies, candidate + ".json"))));
+    for (const [resultIndex, key] of keys.entries()) {
       if (resultIndex > 0 && resultIndex % 128 === 0) await yieldToRuntime();
       if (key === "decision" || (page?.afterOperation === operationId && key <= page.afterResult)) continue;
-      const reply = readRecord(join(replies, key + ".json")), inspected = inspectResult(source.root, row, key, reply);
+      const reply = readRecord(join(replies, key + ".json"));
+      const inspected = inspectResult(source.root, row, key, reply,
+        reply.update_id != null || reply.phase === "decision" ? observeHistory : undefined);
       if (["request_id", "goal_id", "agent_id", "source_id", "goal_ref", "recipient", "requester"].some(field => Object.hasOwn(row, field) && !equal(reply[field], row[field]))
           || reply.phase !== "conclusion" || !inspected) fail("peer reply identity conflict");
       const routePath = join(source.root, "roundtrips", String(row.request_id) + ".json");
@@ -454,7 +476,7 @@ function replyStatuses(root: string, row: JsonObject): JsonObject[] {
     try {
       reply = readRecord(join(folder, key + ".json"));
       const path = join(folder, key + ".delivery.json");
-      state = present(path) ? readRecord(path) : {};
+      state = optionalRecord(path) ?? {};
     } catch (error) {
       if (!recordFailure(error)) throw error;
       return {...identity, status: "explicit_unverified", created_at: null, delivered_at: null, error: "delivery_state_unreadable"};
@@ -497,9 +519,10 @@ function agendaResults(root: string, row: JsonObject, returns = replyStatuses(ro
   // Reuse immutable request-local observations; each result still goes through
   // the publication validator and its current delivery/consumption readback.
   const observations = replies.map(({key, reply}) => resultObservation(key, reply));
+  const observeHistory = () => observations;
   return replies.flatMap(({key, reply}) => {
     if (reply.phase !== "conclusion") return [];
-    if (!inspectResult(root, row, key, reply, observations)) fail("delegation result identity unavailable");
+    if (!inspectResult(root, row, key, reply, observeHistory)) fail("delegation result identity unavailable");
     const delivery = statuses.get(key);
     return [{result_key: key, request_revision: reply.request_revision ?? 1, status: delivery?.status,
       ...(delivery?.error === "manager_return_payload_conflict" ? {error: delivery.error} : {}),
@@ -547,15 +570,24 @@ function observeDelegation(source: InboxSource, direction: "incoming" | "outgoin
   return delegationObservation(direction, row, state, links, results, evidenceUnavailable);
 }
 
+function agendaCandidates(folder: string, after = ""): Generator<string> {
+  const files = fileNames(folder).map(name => name.slice(0, -5))
+    .filter(id => id > after && BARE_SHA256_PATTERN.test(id)).sort();
+  return peerRequestCandidates(folder, after, files, "agenda");
+}
+
 async function outgoingSummaryPage(source: InboxSource, scope: string, after: string, limit: number) {
   const folder = join(source.root, "peer-operations", digest(target(source))), items: JsonObject[] = [];
   let unavailableCount = 0, cursorAfter = after;
-  for (const [index, name] of names(folder).entries()) {
-    if (index > 0 && index % 128 === 0) await yieldToRuntime();
-    const key = name.slice(0, -5);
-    if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(key) || key <= after) continue;
+  let nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
+  for (const key of agendaCandidates(folder, after)) {
+    if (performance.now() >= nextYield) {
+      await yieldToRuntime();
+      nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
+    }
+    if (!BARE_SHA256_PATTERN.test(key)) continue;
     let row: JsonObject | null;
-    try { row = agendaEntry(source, "outgoing", join(folder, name)); }
+    try { row = agendaEntry(source, "outgoing", join(folder, key + ".json")); }
     catch (error) { if (!recordFailure(error)) throw error; unavailableCount++; continue; }
     const item = row ? projectDelegationTurnItem(observeDelegation(source, "outgoing", row)) : null;
     if (!item) continue;
@@ -568,28 +600,69 @@ async function outgoingSummaryPage(source: InboxSource, scope: string, after: st
   return {items, unavailable_count: unavailableCount, next_cursor: null};
 }
 
-async function turnContext(source: InboxSource, params: JsonObject): Promise<JsonObject> {
-  let complete = true, unavailable = 0;
+async function turnContext(source: InboxSource, params: JsonObject, allowBusyPartial = false): Promise<JsonObject> {
+  let complete = true, unavailable = 0, contended = false;
   const batches: JsonObject[] = [], observations: JsonObject[] = [];
   const flush = () => { if (observations.length) batches.push(projectDelegationTurnItems({observations: observations.splice(0)})); };
-  for (const direction of ["incoming", "outgoing"] as const) {
-    const folder = join(source.root, direction === "incoming" ? "entries" : "peer-operations", digest(target(source)));
-    const paths = names(folder).filter(name => name.endsWith(".json") && BARE_SHA256_PATTERN.test(name.slice(0, -5)));
-    complete &&= paths.length <= 2000;
-    for (const [index, name] of paths.slice(0, 2000).entries()) {
-      if (index > 0 && index % 128 === 0) await yieldToRuntime();
-      let row: JsonObject | null;
-      try { row = agendaEntry(source, direction, join(folder, name)); }
-      catch (error) { if (!recordFailure(error)) throw error; unavailable++; continue; }
-      if (!row) continue;
-      observations.push(observeDelegation(source, direction, row));
-      if (observations.length === 128) flush();
+  try {
+    for (const direction of ["incoming", "outgoing"] as const) {
+      const folder = join(source.root, direction === "incoming" ? "entries" : "peer-operations", digest(target(source)));
+      let scanned = 0, nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
+      for (const key of agendaCandidates(folder)) {
+        if (!BARE_SHA256_PATTERN.test(key)) continue;
+        if (scanned === 2000) { complete = false; break; }
+        if (scanned > 0 && (scanned % 128 === 0 || performance.now() >= nextYield)) {
+          await yieldToRuntime();
+          nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
+        }
+        let row: JsonObject | null;
+        scanned++;
+        try { row = agendaEntry(source, direction, join(folder, key + ".json")); }
+        catch (error) { if (!recordFailure(error)) throw error; unavailable++; continue; }
+        if (!row) continue;
+        observations.push(observeDelegation(source, direction, row));
+        if (observations.length === 128) flush();
+      }
     }
+  } catch (error) {
+    if (!allowBusyPartial || !isPeerMailboxBusy(error)) throw error;
+    contended = true;
   }
   flush();
-  return projectDelegationTurnContext({batches, scan_complete: complete, unavailable_count: unavailable,
-    observed_at: params.observed_at, read_command: params.read_command});
+  return projectDelegationTurnContext({batches, scan_complete: complete && !contended, unavailable_count: unavailable,
+    observed_at: params.observed_at, read_command: params.read_command}, contended);
 }
+function planPeerDelivery(stored: JsonObject, key: string, reply: JsonObject, prior: JsonObject | null,
+    turn: string | null, params: JsonObject, issueToken: boolean): {receipt: JsonObject | null; token: string | undefined} {
+  const scope = peerDeliveryScope(stored);
+  const identity = {...scope, request_id: requestId(stored.request_id), result_key: key};
+  const bound = prior !== null && Object.hasOwn(prior, "request_id");
+  const expected = bound ? identity
+    : {...scope, ...(Object.hasOwn(reply, "result_key") || Object.hasOwn(prior ?? {}, "result_key")
+      ? {result_key: key} : {})};
+  if (prior && Object.entries(expected).some(([field, value]) => !equal(prior[field], value))) {
+    fail("peer return delivery receipt scope mismatch");
+  }
+  // An older receipt may come from another request in the same scope.
+  // Bind it on a fresh delivery of this result without inheriting its Turn.
+  const priorTurn = bound ? jsonObject(prior?.model_turn) : null;
+  const sameTurn = turn !== null && priorTurn?.turn_instance_id === turn;
+  const priorToken = sameTurn ? priorTurn?.read_token : undefined;
+  if (priorToken !== undefined && (typeof priorToken !== "string" || !BARE_SHA256_PATTERN.test(priorToken))) {
+    fail("peer return read token is invalid");
+  }
+  // Stamping the Turn can succeed before the Inbox response reaches its caller.
+  // The same result retains its token on reread, including across host restarts.
+  const token = priorToken ?? (turn !== null && issueToken ? randomBytes(32).toString("hex") : undefined);
+  const receipt = !bound || turn !== null && (!sameTurn || token !== priorToken)
+    ? {...identity,
+      delivered_at: (bound ? prior?.delivered_at : null) ?? params.observed_at, kind: "requester_cli_read",
+      ...(turn !== null ? {model_turn: {turn_instance_id: turn,
+        supplied_at: sameTurn ? priorTurn?.supplied_at : params.observed_at,
+        ...(token !== undefined ? {read_token: token} : {})}} : {})} : null;
+  return {receipt, token};
+}
+
 async function recordReads(source: InboxSource, params: JsonObject): Promise<JsonObject> {
   const nativeResultIds = params.native_child_result_ids ?? [];
   const turn = params.turn_instance_id == null ? null
@@ -605,10 +678,23 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
   const receipts: (JsonObject | null)[] = [];
   for (const raw of params.items) {
     const row = requireJsonObject(raw, "supplied request"), id = requestId(row.request_id);
-    if (Object.entries(identity(source)).some(([key, value]) => !equal(row[key], value))) fail("context receipt scope mismatch");
-    entry(source, id);
+    const scope = Object.entries(identity(source));
+    if (scope.some(([key, value]) => !equal(row[key], value))) fail("context receipt scope mismatch");
     lifecycle(source, "read_record", row);
     const readPath = join(source.root, "reads", id + ".json");
+    // The exact Goal's lifetime guard serializes admitted reads. An existing
+    // ordinary receipt is immutable, so its replay needs no request mutation.
+    if (source.exact && !source.recipient && present(readPath)) {
+      const saved = jsonObject(observe(readPath).value);
+      if (saved?.kind === "receiver_cli_read" && typeof saved.read_at === "string"
+          && saved.request_id === id && scope.every(([key, value]) => equal(saved[key], value))) {
+        const stored = entry(source, id);
+        if (!Object.hasOwn(stored, "request_control") && stored.schema_version !== CONVERSATION_ENTRY_SCHEMA) {
+          receipts.push(null);
+          continue;
+        }
+      }
+    }
     const lock = source.exact ? join(source.root, "request-locks", id) : readPath.slice(0, -5) + ".lock";
     receipts.push(await withFileMutationLock(lock, async () => {
       const stored = entry(source, id);
@@ -631,7 +717,7 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
     }));
   }
   const peerReadTokens: Record<string, string> = {};
-  for (const raw of params.deliveries) {
+  const deliveries = params.deliveries.map(raw => {
     const delivered = requireJsonObject(raw, "supplied peer result"), key = requireNonEmptyString(delivered.key, "result key");
     if (!RESULT_KEY.test(key)) fail("invalid peer result key");
     const row = requireJsonObject(delivered.request, "peer request"), reply = requireJsonObject(delivered.reply, "peer result");
@@ -640,44 +726,30 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
       || (row.requester as JsonObject)?.agent_id !== source.agent : row.goal_id !== source.goal)
       || Object.hasOwn(reply, "result_key") && reply.result_key !== key) fail("peer return scope mismatch");
     const id = requestId(row.request_id);
-    const path = join(source.root, "replies", id, key + ".delivery.json");
-    const lock = source.exact ? join(source.root, "request-locks", id) : join(dirname(path), key + ".lock");
-    const readToken = await withFileMutationLock(lock, async () => {
-      const stored = conversation ? entry({...source, recipient: normalizeOriginalConversationRecipient(row.recipient)}, String(row.request_id))
-        : entry(source, String(row.request_id), requireNonEmptyString(row.agent_id, "peer Agent"));
-      if (stored.source_agent_id !== source.agent) fail("peer return scope mismatch");
-      if (!conversation) lifecycle(source, "read_record", stored);
-      const prior = present(path) ? readRecord(path) : null;
-      const scope = peerDeliveryScope(stored);
-      const identity = {...scope, request_id: id, result_key: key};
-      const bound = prior !== null && Object.hasOwn(prior, "request_id");
-      const expected = bound ? identity
-        : {...scope, ...(Object.hasOwn(reply, "result_key") || Object.hasOwn(prior ?? {}, "result_key")
-          ? {result_key: key} : {})};
-      if (prior && Object.entries(expected).some(([field, value]) => !equal(prior[field], value))) {
-        fail("peer return delivery receipt scope mismatch");
-      }
-      // An older receipt may come from another request in the same scope.
-      // Bind it on a fresh delivery of this result without inheriting its Turn.
-      const priorTurn = bound ? jsonObject(prior?.model_turn) : null;
-      const sameTurn = turn !== null && priorTurn?.turn_instance_id === turn;
-      const priorToken = sameTurn ? priorTurn?.read_token : undefined;
-      if (priorToken !== undefined && (typeof priorToken !== "string" || !BARE_SHA256_PATTERN.test(priorToken))) {
-        fail("peer return read token is invalid");
-      }
-      // Stamping the Turn can succeed before the focused response reaches its caller.
-      // The same result retains its token on reread, including across host restarts.
-      const token = priorToken ?? (turn !== null && params.operation === "returns" ? randomBytes(32).toString("hex") : undefined);
-      if (!bound || turn !== null && (!sameTurn || token !== priorToken)) {
-        await atomicWriteJson(path, {...identity,
-          delivered_at: (bound ? prior?.delivered_at : null) ?? params.observed_at, kind: "requester_cli_read",
-          ...(turn !== null ? {model_turn: {turn_instance_id: turn,
-            supplied_at: sameTurn ? priorTurn?.supplied_at : params.observed_at,
-            ...(token !== undefined ? {read_token: token} : {})}} : {})});
-      }
-      return token;
+    return {row, reply, conversation, id, key, path: join(source.root, "replies", id, key + ".delivery.json")};
+  });
+
+  const record = ({row, reply, conversation, id, key, path}: typeof deliveries[number], issueToken: boolean) => {
+    const stored = conversation ? entry({...source, recipient: normalizeOriginalConversationRecipient(row.recipient)}, id)
+      : entry(source, id, requireNonEmptyString(row.agent_id, "peer Agent"));
+    if (stored.source_agent_id !== source.agent) fail("peer return scope mismatch");
+    if (!conversation) lifecycle(source, "read_record", stored);
+    const {receipt, token} = planPeerDelivery(stored, key, reply, optionalRecord(path), turn, params, issueToken);
+    if (token !== undefined) peerReadTokens[`${id}:${key}`] = token;
+    return receipt;
+  };
+
+  // Exact Goal admission covers the public operation. The SQLite writer
+  // serializes these receipts against result changes and consumption.
+  const recorded = recordPeerDeliveryPage(source.exact ? deliveries.filter(item => !item.conversation) : [],
+    digest(target(source)), item => record(item, true));
+  for (const item of deliveries) {
+    if (recorded.has(item)) continue;
+    const lock = source.exact ? join(source.root, "request-locks", item.id) : join(dirname(item.path), item.key + ".lock");
+    await withFileMutationLock(lock, async () => {
+      const receipt = record(item, params.operation === "returns");
+      if (receipt) await atomicWriteJson(item.path, receipt);
     });
-    if (readToken !== undefined) peerReadTokens[`${id}:${key}`] = readToken;
   }
   if (nativeResultIds.length) {
     await nativeChildResultInbox({operation: "mark_delivered", runtime_root: params.runtime_root,
@@ -687,7 +759,7 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
   }
   return {read_receipts: receipts, followthrough,
     ...(Object.keys(peerReadTokens).length ? {peer_read_tokens: peerReadTokens} : {}),
-    ...(params.include_context === true ? {context: await turnContext(source, params)} : {})};
+    ...(params.include_context === true ? {context: await turnContext(source, params, true)} : {})};
 }
 
 function receiverWork(source: InboxSource, items: JsonObject[]): {observations: JsonObject[]; needsProvider: boolean} {

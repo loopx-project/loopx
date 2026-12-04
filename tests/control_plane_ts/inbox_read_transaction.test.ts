@@ -4,8 +4,10 @@ import test from "node:test";
 import {mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
+import {DatabaseSync} from "node:sqlite";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {readCollaborationInbox} from "../../loopx/control_plane/collaboration/inbox_read.ts";
+import {peerReturnCandidates, updatePeerReceiver, withPeerMailbox} from "../../loopx/control_plane/collaboration/inbox_sqlite_reader.ts";
 
 const ref = {goal_id: "research", goal_instance_id: "ginst_" + "a".repeat(32)};
 // Addresses captured from the shipped Python storage codec, including its spaces.
@@ -104,6 +106,105 @@ test("named reads never fall back to another page or record unrelated requests",
   await assert.rejects(f.call("receiver_read", {request_id: other.request_id, cursor: "invalid"}), /cannot use inbox cursors/);
   await assert.rejects(f.call("receiver_read", {request_id: "f".repeat(64)}), /not found/);
   assert.deepEqual(readdirSync(join(f.base, "reads")).filter(name => name.endsWith(".json")), [original.request_id + ".json"]);
+});
+
+test("ordinary SQLite Inbox receipts defer writer setup and validate the current request once", async t => {
+  const f = fixture(t), request = f.row(1);
+  const mailbox = join(f.base, "peer-mailbox-v1");
+  mkdirSync(mailbox);
+  const observer = new DatabaseSync(join(mailbox, "messages.sqlite3"));
+  t.after(() => observer.close());
+  observer.exec(`CREATE TABLE requests (request_id TEXT, receiver_scope TEXT,
+    body TEXT, receiver_override TEXT, delivered_at TEXT)`);
+  observer.prepare("INSERT INTO requests VALUES (?, ?, ?, NULL, ?)").run(
+    request.request_id, targets.exact, JSON.stringify(request), "2026-10-19T00:00:00Z");
+  const setup = t.mock.method(DatabaseSync.prototype, "exec");
+  const prepared = t.mock.method(DatabaseSync.prototype, "prepare");
+  const synchronous = () => setup.mock.calls.filter(call => call.arguments[0] === "PRAGMA synchronous=FULL");
+
+  assert.deepEqual((await f.call("record_read", {items: [request], deliveries: []})).read_receipts, [null]);
+  assert.equal(synchronous().length, 0);
+  const pointReads = prepared.mock.calls.filter(call => call.arguments[0].includes("COALESCE(receiver_override, body)"));
+  assert.equal(pointReads.length, 1);
+  assert.equal(JSON.parse(readFileSync(join(f.base, "reads", request.request_id + ".json"), "utf8")).request_id,
+    request.request_id);
+  assert.equal(observer.prepare("SELECT receiver_override FROM requests").get()?.receiver_override, null);
+
+  const path = join(f.folder, request.request_id + ".json");
+  const revised = {...request, message: "Revised receiver view"};
+  await withPeerMailbox(f.base, true, async () => {
+    updatePeerReceiver(path, request);
+    updatePeerReceiver(path, revised);
+  });
+  assert.equal(synchronous().length, 1);
+  assert.equal(observer.prepare("SELECT receiver_override FROM requests").get()?.receiver_override, JSON.stringify(revised));
+});
+
+test("only a verified ordinary receiver receipt can replay without its mutation lock", async t => {
+  const f = fixture(t), request = f.publish(1);
+  const params = {items: [request], deliveries: []};
+  await f.call("record_read", params);
+  const receiptPath = join(f.base, "reads", request.request_id + ".json");
+  const receipt = readFileSync(receiptPath);
+  const lockDir = join(f.base, "request-locks");
+  rmSync(lockDir, {recursive: true});
+  writeFileSync(lockDir, "");
+
+  assert.deepEqual((await f.call("record_read", params)).read_receipts, [null]);
+  assert.deepEqual(readFileSync(receiptPath), receipt);
+
+  f.publish(1, {agent_id: "other"});
+  await assert.rejects(f.call("record_read", params), /scope mismatch/);
+  f.publish(1, {request_control: {}});
+  await assert.rejects(f.call("record_read", params), {code: "EEXIST"});
+  f.publish(1);
+
+  writeFileSync(receiptPath, JSON.stringify({...JSON.parse(receipt.toString()), agent_id: "other"}));
+  await assert.rejects(f.call("record_read", params), {code: "EEXIST"});
+  rmSync(receiptPath);
+  await assert.rejects(f.call("record_read", params), {code: "EEXIST"});
+});
+
+test("SQLite contention in the supplementary agenda preserves the recorded Inbox page", async t => {
+  const f = fixture(t), request = f.publish(1);
+  const mailbox = join(f.base, "peer-mailbox-v1");
+  mkdirSync(mailbox);
+  const writer = new DatabaseSync(join(mailbox, "messages.sqlite3"));
+  t.after(() => writer.close());
+  writer.exec(`CREATE TABLE requests (request_id TEXT, receiver_scope TEXT, sender_scope TEXT, operation TEXT,
+    body TEXT, receiver_override TEXT, delivered_at TEXT);
+    CREATE TABLE results (request_id TEXT, result_key TEXT, body TEXT, consumed TEXT)`);
+  const receiptPath = join(f.base, "reads", request.request_id + ".json");
+  const prepare = DatabaseSync.prototype.prepare;
+  let receipt: Buffer | undefined;
+  let blocked = false;
+  t.mock.method(DatabaseSync.prototype, "prepare", function(this: DatabaseSync, sql: string) {
+    if (!blocked && sql.startsWith("SELECT operation AS id FROM requests")) {
+      receipt = readFileSync(receiptPath);
+      writer.exec("BEGIN EXCLUSIVE");
+      blocked = true;
+    }
+    return prepare.call(this, sql);
+  });
+  const params = {items: [request], deliveries: [], include_context: true};
+  const response = await f.call("record_read", params);
+  assert.ok(blocked);
+  assert.deepEqual(response.read_receipts, [null]);
+  const context = (response.context as JsonObject).unfinished_delegations as JsonObject;
+  assert.equal(context.scan_complete, false);
+  assert.equal(context.incoming_count, 1);
+  assert.equal((context.items as JsonObject[])[0].request_id, request.request_id);
+  assert.equal(context.unavailable_count, 0);
+  assert.match(String(context.instruction), /SQLite was busy/);
+  await assert.rejects(f.call("record_read", params), /SQLITE_BUSY/);
+  await assert.rejects(f.call("turn_context"), /SQLITE_BUSY/);
+
+  writer.exec("ROLLBACK");
+  const repeated = await f.call("record_read", params);
+  const recovered = (repeated.context as JsonObject).unfinished_delegations as JsonObject;
+  assert.equal(recovered.scan_complete, true);
+  assert.deepEqual(recovered.items, context.items);
+  assert.deepEqual(readFileSync(receiptPath), receipt);
 });
 
 test("a stale Goal instance cannot acknowledge an old request", async t => {
@@ -264,6 +365,23 @@ test("peer-return transport reads remain pending until a concrete model Turn rec
   assert.deepEqual(readFileSync(delivery), supplied);
   await f.call("receiver_read", {turn_instance_id: "turn-b"});
   assert.equal(JSON.parse(readFileSync(delivery, "utf8")).model_turn.turn_instance_id, "turn-b");
+});
+
+test("an incoming scan yields when its work interval expires before the item limit", async t => {
+  const f = fixture(t);
+  const original = f.publish(1);
+  let now = 0;
+  t.mock.method(performance, "now", () => now += 3);
+
+  // Observe work already waiting for the event loop without using wall-clock speed.
+  const nextMessage = "Visible after another ready callback";
+  const update = new Promise<void>(resolve => setImmediate(() => {
+    writeFileSync(join(f.folder, original.request_id + ".json"), JSON.stringify({...original, message: nextMessage}));
+    resolve();
+  }));
+  const page = (await f.call("pending")).result as JsonObject;
+  await update;
+  assert.equal((page.items as JsonObject[])[0].message, nextMessage);
 });
 
 test("a large private agenda lets another runtime request finish before the scan completes", async t => {
@@ -447,4 +565,67 @@ test("terminal attention page reports unreadable sent requests even without a co
   assert.equal(attention.next_cursor, null);
   assert.equal(attention.unavailable_count, 1);
   assert.deepEqual(sourceBytes(operations), before);
+});
+
+test("peer result candidates keep the cursor operation and merge later SQLite batches with File addresses", async t => {
+  const f = fixture(t), scope = targets.exact;
+  const dbFolder = join(f.base, "peer-mailbox-v1");
+  mkdirSync(dbFolder);
+  const db = new DatabaseSync(join(dbFolder, "messages.sqlite3"));
+  const address = (n: number) => n.toString(16).padStart(64, "0");
+  try {
+    db.exec(`CREATE TABLE results (recipient_scope TEXT, operation TEXT, consumed TEXT);
+      CREATE INDEX result_inbox ON results(recipient_scope, operation) WHERE consumed IS NULL;`);
+    const put = db.prepare("INSERT INTO results VALUES (?, ?, ?)");
+    for (let n = 1; n <= 265; n++) put.run(scope, address(n * 2), null);
+    put.run(scope, address(20), null);
+    put.run(scope, address(21), "{}");
+    put.run("another-scope", address(25), null);
+  } finally {
+    db.close();
+  }
+
+  const files = [19, 20, 23, 263, 529, 531].filter(n => n >= 20).map(address);
+  const expected = Array.from({length: 256}, (_, index) => (index + 10) * 2)
+    .concat([23, 263, 529, 531]).sort((a, b) => a - b).map(address);
+  const result = await withPeerMailbox(f.base, false, async () =>
+    [...peerReturnCandidates(join(f.base, "peer-operations", scope), address(20), files)]);
+  assert.deepEqual(result, expected);
+});
+
+test("a full peer-return page reads its SQLite update history only once and rechecks it on retry", async t => {
+  const f = fixture(t);
+  const row = {...f.row(101, {agent_id: "reviewer"}), source_kind: "peer", source_agent_id: "worker"};
+  const {request_id, goal_id, agent_id, source_id, goal_ref} = row;
+  const identity = {request_id, goal_id, agent_id, source_id, goal_ref};
+  const mailbox = join(f.base, "peer-mailbox-v1");
+  for (const folder of [mailbox, join(f.base, "roundtrips"), join(f.base, "decisions")]) mkdirSync(folder, {recursive: true});
+  writeFileSync(join(f.base, "roundtrips", request_id + ".json"), JSON.stringify({
+    ...identity, source_agent_id: row.source_agent_id, kind: "peer", channel_id: "peer",
+  }));
+  writeFileSync(join(f.base, "decisions", request_id + ".json"), JSON.stringify({...identity, decision: "adopt"}));
+  const db = new DatabaseSync(join(mailbox, "messages.sqlite3"));
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE requests (request_id TEXT, sender_scope TEXT, operation TEXT, receiver_scope TEXT,
+    delivered_at TEXT, receiver_override TEXT, body TEXT);
+    CREATE TABLE results (request_id TEXT, result_key TEXT, recipient_scope TEXT, operation TEXT, body TEXT, consumed TEXT,
+        PRIMARY KEY(request_id, result_key))`);
+  db.prepare("INSERT INTO requests VALUES (?, ?, ?, ?, ?, NULL, ?)").run(request_id, targets.exact, request_id,
+    "5ab0deb53efce4b1d0cf830afb67ce662e0e9aff3127e2424a4ce768212b5586", "2026-10-19T00:00:00Z", JSON.stringify(row));
+  const key = (index: number) => index === 0 ? "conclusion" : `conclusion-${String(index).padStart(8, "0")}`;
+  const save = db.prepare("INSERT INTO results VALUES (?, ?, ?, ?, ?, NULL)");
+  for (let index = 0; index < 25; index++) save.run(request_id, key(index), targets.exact, request_id,
+    JSON.stringify({...identity, phase: "conclusion", decision: "adopt", text: `Checked finding ${index}`,
+      ...(index ? {result_key: key(index), previous_result_key: key(index - 1), update_id: `finding-${index}`} : {})}));
+
+  const prepared = t.mock.method(DatabaseSync.prototype, "prepare");
+  const page = await f.call("returns");
+  assert.deepEqual((page.items as JsonObject[]).map(result => result.result_key ?? "conclusion"),
+    Array.from({length: 20}, (_, index) => key(index)));
+  assert.equal(page.has_more, true);
+  const bodyReads = prepared.mock.calls.filter(call => call.arguments[0].includes("SELECT body FROM results"));
+  assert.ok(bodyReads.length <= 25 + 21, `Read ${bodyReads.length} SQLite result bodies for one page`);
+  db.prepare("UPDATE results SET body=json_set(body, '$.previous_result_key', ?) WHERE result_key=?")
+    .run(key(0), key(23));
+  await assert.rejects(f.call("returns"), /peer reply identity conflict/);
 });
