@@ -6,9 +6,14 @@ from typing import Any
 from .goal_instance_scope import CollaborationGoalScope
 from .inbox import _entry, _read, _root
 from . import conversation_scope
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 
 
+@effect_runtime_request_scope()
 def require_parent_context_access(root: Path, registry: Path, parent: dict[str, Any], target_agent_id: str,
                                   *, scope: CollaborationGoalScope) -> dict[str, Any]:
     # Follow references, not recursively copied context or model-authored claims.

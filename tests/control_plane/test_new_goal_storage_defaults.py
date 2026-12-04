@@ -13,6 +13,8 @@ import pytest
 from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
 from loopx.capabilities.configuration_ui import build_capability_configuration_catalog
 from loopx.capabilities.machine_configuration.goal_storage import normalize_goal_storage_defaults
+from loopx.control_plane import effect_runtime
+from loopx.control_plane.coordination import goal_storage_initialization
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
@@ -922,3 +924,34 @@ def test_created_target_is_canonical_and_rejects_legacy_bootstrap(environment, p
     )
     assert replayed["status"] == "replayed"
     assert replayed["provider"] == provider
+
+
+def test_initialize_goal_storage_target_enters_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    entered: list[bool] = []
+
+    def stub(_method: str, _params: dict[str, object]) -> object:
+        entered.append(effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None)
+        return {"status": "initialized"}
+
+    monkeypatch.setattr(goal_storage_initialization, "effect_runtime_result", stub)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    assert (
+        goal_storage_initialization.initialize_goal_storage_target(
+            tmp_path, {"id": "goal-1"}
+        )
+        is None
+    )
+    assert entered == []
+
+    result = goal_storage_initialization.initialize_goal_storage_target(
+        tmp_path,
+        {"id": "goal-1", "coordination": {"storage_target": {"schema_version": "legacy"}}},
+    )
+
+    assert result == {"status": "initialized"}
+    assert entered == [True]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
