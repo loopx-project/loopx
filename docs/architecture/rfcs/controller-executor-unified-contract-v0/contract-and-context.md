@@ -599,6 +599,13 @@ reload that generator on wake. All in-tree generation callers use this route,
 so the old envelope-specific instructions and their prompt budget allowance
 are retired. Previously captured work still uses its recorded recovery reader.
 
+The ordinary quota and Turn producers now call `compose_turn_decision`. The
+[File/SQLite packet-retirement check](../../../../tests/control_plane/test_protocol_packet_retirement_cli.py)
+follows default quota output to its original Complete Turn source and through
+the production Host request and prompt, covering fresh output and replay of
+the original settlement identity. The old envelope still serves recorded
+recovery and the legacy control in the model-behavior corpus.
+
 Before replacing any seam, its implementation PR records source path, field or
 instruction clause, current readers, target owner, representation, recovery and
 retirement condition. Relocation must include reference resolution; an omitted
@@ -685,6 +692,47 @@ pending receipts. Before field/decoder removal, demonstrate export, old-version
 readback and downgrade behavior; retain the old reader until the supported
 retention/upgrade boundary is satisfied. No destructive migration is authorized
 by this document alone.
+
+#### C1 slice: Give Host request assembly one owner
+
+**Proposal.** Use the existing Turn Host request builder as the owner of the
+final request shape for fresh dispatch and capture-bound recovery. Host adapters
+and Core can evolve independently only if a change to the request shape has one
+place to land. This slice reduces the places that can disagree about which
+version and source are sent. It makes no latency, token or outcome claim.
+
+| Baseline on `225eb7a244` | Proposed responsibility |
+| --- | --- |
+| [Executor](../../../../loopx/control_plane/turn_driver/executor.py#L202) assembles request fields, then uses a separate staged path to prepare the input for dispatch validation. | The existing builder prepares the request from the selected plan and its bound source before preflight. Dispatch validates that request. Any later change to fields covered by the check must pass the existing check again. |
+| [Capture publication](../../../../loopx/control_plane/turn_driver/decision_capture.py#L134) publishes the saved source and also merges its fields into the request, removing or restoring fields by version. | Capture stages, verifies and publishes the original record, then returns the bound plan. Delete request assembly from capture publication. The builder uses the existing version-specific reader for recorded requests. |
+| [Generic stdio serialization](../../../../loopx/control_plane/turn_driver/host_process_transport.py#L560) uses the presence of `work_contract` to invoke another request-shape conversion. | Serialize the prepared request. Delete shape selection from stdio; keep existing transport limits and filtering of private audit fields. |
+
+Reuse the TypeScript source, identity and authorization checks, the Python
+request builder and the recorded-version readers. Keep validation at its
+current authority and timing boundaries. Keep transport refusal and Quiet-Turn
+skip ahead of capture staging. Before reserving a start or publishing the
+capture, check the staged source and ensure its final request version matches
+the selected generic adapter. Recovery keeps the Session binding and retry
+guidance resolved for the current attempt while taking the work source from the
+recorded capture. Keep existing request/result versions, fields, CLI options,
+journal formats, defaults, and effect/settlement owners. This slice requires
+no negotiation, new protocol family, or new implementation layer. Roll back
+by reverting the extraction; there is no data migration.
+
+Accept the slice only if the request assembly in capture publication and
+the shape inference in stdio are both removed, with no replacement copies in
+the adapters. Compare baseline and candidate on built-in Codex and generic
+stdio: fresh v1, restorable recorded v0/v1, invalid or missing source, and
+unsupported adapter version. Check version, Turn identity, source digest,
+material references and work text, including original scalar values. Exercise
+a failed native retry with its revalidated Session binding, and a Quiet-Turn
+skip with no capture publication or Host launch. Recover a saved result without
+calling Host again, and replay a completed Turn with the original receipt and
+no second writeback or quota debit. Use the
+existing Host cutover, decision capture and recovery fixtures first
+(`test_complete_host_request_cutover.py`, `test_turn_host_decision_capture.py`,
+and the existing journal replay coverage). If both branches cannot be removed
+with these guarantees, drop the slice.
 
 #### Turn consumer preparation and instruction parity
 

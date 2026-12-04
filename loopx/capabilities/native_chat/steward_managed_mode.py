@@ -274,17 +274,19 @@ class ManagedSessionTurn:
               selection_recovery: dict[str, Any] | None = None,
               frozen_contract_recovery: dict[str, Any] | None = None) -> dict[str, Any]:
         from .conversation_bindings import ChatConversationBindings
+        from .steward_commands import native_goal_source
         from .steward_turn import StewardTurnHost
         if self.controller.closed.is_set():
             raise ValueError("the original Chat host is stopped")
         actor = request["actor"]
         session = self.store.load_session(actor["session_id"])
-        goal = load_goal_from_registry(self.controller.registry_path, actor["goal_id"])
+        registry_path, runtime_root = native_goal_source(self.controller, actor["goal_id"])
+        goal = load_goal_from_registry(registry_path, actor["goal_id"])
         monitor, report = None, {}
         if request.get("work_kind") == "monitor":
             from ...control_plane.todos.list_readback import list_goal_todos
-            readback = list_goal_todos(registry_path=self.controller.registry_path,
-                runtime_root_arg=str(self.controller.coordination_runtime_root),
+            readback = list_goal_todos(registry_path=registry_path,
+                runtime_root_arg=str(runtime_root),
                 goal_id=actor["goal_id"], todo_id=request.get("todo_id"), role="agent")
             monitor = readback.get("todo")
         if request.get("work_kind") == "report":
@@ -311,7 +313,7 @@ class ManagedSessionTurn:
                 "current_original_task": facts["current_original_task"]}
         return ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
             "session": session, "request": request, "turn": turn,
-            "goal": StewardManagedMode(self.controller, None)._goal(actor["goal_id"]),
+            "goal": _registered_goal_identity(goal),
             "goal_active": bool(goal and goal.get("status") == "active" and not goal_is_stopped(goal)),
             "monitor_todo": monitor, **report, **creation,
             **({"report_settlement_recovery": settlement_recovery} if settlement_recovery is not None else {}),
@@ -388,8 +390,10 @@ class ManagedSessionTurn:
                     raise ValueError("the original creation operation belongs to another managed request")
                 unavailable["creation_turn"] = retained_turn
             self.admit(request)
-            basis = inspect_goal_acceptance(registry_path=self.controller.registry_path,
-                runtime_root=str(self.controller.coordination_runtime_root), goal_id=actor["goal_id"],
+            from .steward_commands import native_goal_source
+            registry_path, runtime_root = native_goal_source(self.controller, actor["goal_id"])
+            basis = inspect_goal_acceptance(registry_path=registry_path,
+                runtime_root=str(runtime_root), goal_id=actor["goal_id"],
                 agent_id=actor["agent_id"], validation_workspace_path=Path(actor["workspace_path"]))
             selected = effect_runtime_result("goal.task.creation_selection", {"basis": basis})
             if selected["todo_id"] is None:
@@ -435,6 +439,7 @@ class ManagedSessionTurn:
                scheduled_window: dict[str, Any] | None = None,
                _creation_request: dict[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
+        from .steward_commands import native_goal_source
         controller = self.controller
         with controller._session_adapter_lock(session_id):
             request = self._request(session_id, agent_id, operation_id, todo_id)
@@ -505,8 +510,9 @@ class ManagedSessionTurn:
                     resumed = self.store.turn_for_client(session_id, client_id)
                     if resumed is not None:
                         return resumed, False
+            registry_path, _ = native_goal_source(controller, request["actor"]["goal_id"])
             commit = managed_session_goal_commit(store=self.store,
-                registry_path=controller.registry_path, session_id=session_id)
+                registry_path=registry_path, session_id=session_id)
             with commit():
                 admitted = self.admit(request, selection_recovery=selection_recovery)
                 if _creation_request is not None:
@@ -593,19 +599,20 @@ class ManagedSessionTurn:
         from ...control_plane.scheduler.execution_context import scheduler_execution_context_for_turn
         from ...control_plane.work_items.action_selection_contract import current_action_selection_admission
         from ...control_plane.goals.first_party_host_admission import capture_first_party_host_goal_ref
+        from .steward_commands import native_goal_source
         actor = request["actor"]
-        root = self.controller.coordination_runtime_root
-        status = collect_status(registry_path=self.controller.registry_path,
+        registry_path, root = native_goal_source(self.controller, actor["goal_id"])
+        status = collect_status(registry_path=registry_path,
             runtime_root_override=str(root), limit=AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
             goal_id=actor["goal_id"], agent_lane_id=actor["agent_id"],
             available_capabilities=None, include_presentation_projections=False)
         decision = build_live_quota_should_run_decision(status,
             goal_id=actor["goal_id"], agent_id=actor["agent_id"], available_capabilities=None,
             include_scheduler_detail=False, codex_app_current_rrule=None,
-            registry_path=self.controller.registry_path, runtime_root=root,
+            registry_path=registry_path, runtime_root=root,
             requested_action_todo_id=request["todo_id"], turn_instance_id=request["turn_instance_id"],
             workspace_path=Path(actor["workspace_path"]),
-            goal_ref=capture_first_party_host_goal_ref(registry_path=self.controller.registry_path,
+            goal_ref=capture_first_party_host_goal_ref(registry_path=registry_path,
                 goal_id=actor["goal_id"]),
             scheduler_execution_context=scheduler_execution_context_for_turn(
                 host="codex-app-server", execution_mode="isolated-headless"))
@@ -625,19 +632,21 @@ class ManagedSessionTurn:
         from ...control_plane.goals.acceptance import inspect_goal_acceptance, validation_effect_files_current
         from ...control_plane.todos.completion_validation import resolve_private_completion_validation_declaration
         from ...materials import goal_state_path
+        from .steward_commands import native_goal_source
         with effect_runtime_request_scope():
             actor = request["actor"]
             workspace = Path(actor["workspace_path"])
-            basis = inspect_goal_acceptance(registry_path=self.controller.registry_path,
-                runtime_root=str(self.controller.coordination_runtime_root), goal_id=actor["goal_id"],
+            registry_path, runtime_root = native_goal_source(self.controller, actor["goal_id"])
+            basis = inspect_goal_acceptance(registry_path=registry_path,
+                runtime_root=str(runtime_root), goal_id=actor["goal_id"],
                 agent_id=actor["agent_id"], todo_id=todo_id, validation_workspace_path=workspace)
             todo = basis.get("todo")
-            goal = load_goal_from_registry(self.controller.registry_path, actor["goal_id"])
+            goal = load_goal_from_registry(registry_path, actor["goal_id"])
             if not isinstance(todo, dict) or goal is None:
                 raise ManagedTaskValidationUnavailable("the selected task's canonical validation source is unavailable")
             declaration = resolve_private_completion_validation_declaration(canonical_todo=todo,
-                state_file=goal_state_path(goal), runtime_root=self.controller.coordination_runtime_root,
-                registry_path=self.controller.registry_path, goal_id=actor["goal_id"], todo_id=todo_id,
+                state_file=goal_state_path(goal), runtime_root=runtime_root,
+                registry_path=registry_path, goal_id=actor["goal_id"], todo_id=todo_id,
                 role=todo.get("role"), persist_if_resolved=False)
             # Only the existing owner can resolve acceptance to explicit null.
             # Applicable unbound/stale checks and failed reads must never fall back.
@@ -646,7 +655,7 @@ class ManagedSessionTurn:
             if plan["state"] != "ready":
                 raise ManagedTaskValidationUnavailable("the selected task needs its existing independent argv validation declaration")
             if not validation_effect_files_current(effects=plan["effects"],
-                    registry_path=self.controller.registry_path, goal_id=actor["goal_id"],
+                    registry_path=registry_path, goal_id=actor["goal_id"],
                     validation_workspace_path=workspace):
                 raise ManagedTaskValidationUnavailable("the selected task's declared verifier files changed or are unavailable")
             return {**todo, "plan": plan}

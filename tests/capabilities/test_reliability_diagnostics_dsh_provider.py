@@ -253,7 +253,11 @@ def test_observer_is_a_separate_default_off_plugin_row() -> None:
     assert "ctx.on('session/disposed'" in observer
     assert "loopx-shadow-observer" in patch
     assert "name: dsh-loopx-plugin/observer" in patch
-    assert "observer: 'build-temp/host/observer.js'" in build
+    host_tsconfig = TSDOWN_CONFIG.with_name("tsconfig.host.json")
+    compiler_options = json.loads(host_tsconfig.read_text(encoding="utf-8"))["compilerOptions"]
+    source_root = (host_tsconfig.parent / compiler_options["rootDir"]).resolve()
+    emitted_observer = Path(compiler_options["outDir"]) / OBSERVER_TS.relative_to(source_root).with_suffix(".js")
+    assert f"observer: '{emitted_observer.as_posix()}'" in build
     assert manifest["exports"]["./observer"] == {
         "types": "./lib/types/observer.d.ts",
         "default": "./lib/observer.js",

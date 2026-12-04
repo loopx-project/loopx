@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ...chat_agent import CodexChatAgentError, CodexChatAgentSession
+from ...chat_agent import CodexChatAgentError, CodexChatAgentSession, materialize_codex_thread
 from ...extensions.codex_native_child import native_child_observer
 from ...hosts.codex_capabilities import (
     CODEX_APP_SERVER_HOST_CAPABILITIES as CODEX_APP_SERVER_HOST_CAPABILITIES,
@@ -25,11 +25,9 @@ from ..goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
     FirstPartyHostRuntimeRejected,
 )
-from ...hosts.oar_client import oar_execution_engine_selected
 from . import managed_operation_host as operations
 from .codex_cli import (
     _checked_prompt_context,
-    _codex_binary_supports_oar,
     collaboration_mcp_turn_environment,
     normalize_codex_stdio_mcp_server,
     prepare_codex_cli_input,
@@ -37,7 +35,7 @@ from .codex_cli import (
 )
 from .codex_sessions import _lineage, select_managed_operation_session
 from .host_candidate import assert_turn_host_request_version
-from .host_failure import BuiltInHostError
+from .host_failure import BuiltInHostError, bind_recovery_native_session
 from .operation_requests import (
     operation_request_source, request_reference_instruction,
 )
@@ -88,33 +86,8 @@ def run_codex_operation_host(
     resolved_bin = shutil.which(codex_bin)
     if not resolved_bin:
         raise ValueError("Codex executable is unavailable")
-    if (
-        worker is None
-        and mcp_server is None
-        and oar_execution_engine_selected()
-        and _codex_binary_supports_oar(str(resolved_bin))
-    ):
-        from .oar_operation_host import run_oar_operation_host
-
-        return run_oar_operation_host(
-            request,
-            host="codex-cli",
-            runtime_id="codex",
-            runtime_root=runtime_root,
-            registry_path=registry_path,
-            project=project,
-            provider="openai",
-            model=model,
-            reasoning_effort=reasoning_effort,
-            sandbox=sandbox,
-            timeout_seconds=120.0 if timeout_seconds is None else timeout_seconds,
-            runtime_bin=Path(resolved_bin),
-            source_route=source_route,
-            goal_admission=goal_admission,
-            confirmed_operation_id=confirmed_operation_id,
-            operation_request_file=operation_request_file,
-            operation_request_sha256=operation_request_sha256,
-        )
+    # --codex-operation-tools selects the app-server transport. Its session
+    # and approved operations retain that identity across ordinary engine changes.
     with Path(resolved_bin).open("rb") as stream:
         binary_digest = hashlib.file_digest(stream, "sha256").hexdigest()
     profile = {
@@ -148,6 +121,7 @@ def run_codex_operation_host(
         reasoning_effort=reasoning_effort, goal_admission=goal_admission,
     )
     binding = selection.binding
+    request = bind_recovery_native_session(request, binding["session_id"] if binding else None)
     operations.require_confirmed_operation_resume(
         runtime_root=runtime_root, registry_path=registry_path, request=request,
         lineage=lineage, binding=binding, host="codex-cli", profile_digest=profile_digest,
@@ -176,6 +150,7 @@ def run_codex_operation_host(
         else None
     )
     session = None
+    binding_committed = False
     native_turn_id = ""
     try:
         session = CodexChatAgentSession.start(
@@ -198,7 +173,13 @@ def run_codex_operation_host(
             idle_timeout_sec=180 if timeout_seconds is None else min(timeout_seconds, 180),
         )
 
+        if binding is None:
+            materialize_codex_thread(
+                session, name="LoopX Turn",
+                write_guard=lambda: admission.launch_lifetime(operation="codex_operation_thread_materialize"),
+            )
         selection.store(session.thread_id)
+        binding_committed = True
         session.bound_tool_handler = operations.operation_tool_handler(
             runtime_root=runtime_root,
             registry_path=registry_path,
@@ -241,7 +222,7 @@ def run_codex_operation_host(
             except (ValueError, KeyError, TypeError, RuntimeError) as exc:
                 raise BuiltInHostError(
                     "codex_operation_host_start_unrecorded", failure_kind="unknown",
-                    recovery_kind="resume_session",
+                    native_session_id=session.thread_id,
                 ) from exc
 
         child_observer = native_child_observer(request, runtime_root=runtime_root, lineage=lineage,
@@ -306,7 +287,9 @@ def run_codex_operation_host(
             failure_kind="executor_timeout"
             if "timeout" in exc.error_code
             else "unknown",
-            recovery_kind="resume_session" if session else None,
+            native_session_id=(
+                session.thread_id if session is not None and binding_committed else None
+            ),
         ) from exc
     finally:
         if session is not None:

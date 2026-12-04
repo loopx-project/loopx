@@ -21,7 +21,7 @@ from loopx.control_plane.turn_driver.host_failure import (
     BuiltInHostError,
     build_host_failure_record,
 )
-from loopx.hosts.dsh import host_failure_map, turn_host_adapter
+from loopx.hosts.dsh import host_failure_map, session_profile, turn_host_adapter
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 COMPAT_LAUNCHER = REPO_ROOT / "scripts" / "dsh_turn_host_adapter.py"
@@ -310,6 +310,26 @@ def test_turn_runner_projects_only_the_resolved_operator_provider_pair(
 
     assert runner({}) == {"ok": True}
     assert dict(captured[0].env or {}) == expected
+
+
+@pytest.mark.parametrize("option", ["missing_distribution", "different_versions", "missing_resume", "external_binary"])
+def test_dsh_session_profile_requires_matched_bundled_resume_capability(monkeypatch, option):
+    from importlib.metadata import PackageNotFoundError
+
+    def installed(distribution):
+        if option == "missing_distribution" and distribution.endswith("-bin"):
+            raise PackageNotFoundError(distribution)
+        if option == "different_versions" and distribution.endswith("-bin"):
+            return "0.2.2rc2"
+        return "0.2.3a3"
+
+    harness = SimpleNamespace()
+    if option != "missing_resume":
+        harness.resume_session = lambda _id: None
+    monkeypatch.setattr(session_profile, "version", installed)
+    monkeypatch.setitem(sys.modules, "deepseek_harness", SimpleNamespace(DeepSeekHarness=harness))
+    arguments = {"runtime_bin": "/fixture/custom-dsh"} if option == "external_binary" else {}
+    assert session_profile.dsh_session_profile_digest(arguments) is None
 
 
 def test_dsh_goal_mode_is_a_first_class_subpackage() -> None:

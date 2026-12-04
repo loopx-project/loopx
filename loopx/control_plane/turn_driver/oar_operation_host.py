@@ -1,13 +1,12 @@
 """Unified OAR-backed managed-operation Turn host for DSH and Codex.
 
-Replaces the legacy ``deepseek-harness-sdk`` 0.1.5rc1/0.2.1a3 AF_UNIX
-``DshOperationConnection`` + JS overlay injection with OAR's authenticated
-in-process ``serveMcpTools`` HTTP MCP bridge backed by a per-turn loopback
+Provides built-in operation tools over OAR's authenticated in-process ``serveMcpTools`` HTTP MCP bridge backed by a per-turn loopback
 callback wired directly to ``managed_operation_host.operation_tool_handler``.
 """
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack, suppress
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -19,7 +18,6 @@ import uuid
 
 from ...extensions.codex_native_child import native_child_observer
 from ...hosts.dsh.turn_host_adapter import (
-    build_oar_dsh_session_params,
     build_result,
     extract_turn_authority,
     parse_model_json,
@@ -32,12 +30,14 @@ from ..goals.first_party_host_admission import (
 )
 from . import managed_operation_host as operations
 from .codex_sessions import _lineage, select_managed_operation_session
+from .host_binding import OAR_DSH_OUTPUT_LIMIT_UNSUPPORTED, dsh_output_token_budget
 from .host_candidate import assert_turn_host_request_version
 from .host_failure import BuiltInHostError
 from .operation_requests import operation_request_source, request_reference_instruction
 
 OAR_DSH_OPERATION_TRANSPORT = "oar-dsh-operation-mcp-v0"
 OAR_CODEX_OPERATION_TRANSPORT = "oar-codex-operation-mcp-v0"
+_RUNNING_GOAL_CHECK_SECONDS = 1.0
 
 
 class _LoopbackOperationCallbackServer:
@@ -142,8 +142,7 @@ def run_oar_operation_host(
         raise ValueError("an explicit managed operation profile is required")
     if host == "dsh" and (
         max_tokens is None
-        or type(max_tokens) is not int
-        or not 1 <= max_tokens <= 32768
+        or not dsh_output_token_budget(max_tokens, operation=True)["valid"]
         or not 0 < timeout_seconds <= 600
     ):
         raise ValueError("DSH operation run requires bounded token and time budgets")
@@ -155,6 +154,12 @@ def run_oar_operation_host(
     )
     if not all(lineage.values()):
         raise ValueError("managed operation tools require a Todo-bound Turn")
+
+    # OAR's DSH bridge forwards model and effort, but neither create nor
+    # resume passes a maxTokens option to the provider. Refuse before opening
+    # a session, including when resuming a binding written by an older build.
+    if runtime_id == "dsh":
+        raise BuiltInHostError(OAR_DSH_OUTPUT_LIMIT_UNSUPPORTED, failure_kind="contract_rejected")
 
     transport = OAR_DSH_OPERATION_TRANSPORT if host == "dsh" else OAR_CODEX_OPERATION_TRANSPORT
     request_source = operation_request_source(operation_request_file, operation_request_sha256)
@@ -173,6 +178,12 @@ def run_oar_operation_host(
         ).hexdigest()
     if request_source is not None:
         profile["operation_request"] = request_source.profile(source_route)
+    admission = goal_admission or FirstPartyHostGoalAdmission.for_plan(
+        registry_path=registry_path,
+        goal_id=lineage["goal_id"],
+        planned_goal_ref=request.get("goal_ref"),
+        agent_id=lineage["agent_id"],
+    )
     profile_digest = hashlib.sha256(
         json.dumps(profile, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -213,33 +224,17 @@ def run_oar_operation_host(
     )
 
     client = oar_client or default_oar_client()
-    with _LoopbackOperationCallbackServer(handler) as callback:
-        if runtime_id == "dsh":
-            assert dsh_home is not None
-            dsh_home.mkdir(parents=True, exist_ok=True)
-            open_params = build_oar_dsh_session_params(
-                provider=provider,
-                model=model,
-                reasoning_effort=reasoning_effort,
-                workspace=project.resolve(),
-                dsh_home=dsh_home.resolve(),
-                max_tokens=max_tokens,
-                cordis=None,
-                runtime_bin=str(runtime_bin.resolve()) if runtime_bin else None,
-                env=env,
-                resume_session_id=session_id if binding else None,
-            )
-        else:
-            open_params = {
-                "runtimeId": runtime_id,
-                "cwd": str(project.resolve()),
-                "permissionMode": "read_only" if sandbox == "read-only" else "workspace_write",
-                "model": model,
-                "effort": reasoning_effort,
-                **({"resume": session_id} if binding else {}),
-                **({"executablePath": str(runtime_bin.resolve())} if runtime_bin else {}),
-                **({"env": dict(env)} if env else {}),
-            }
+    with _LoopbackOperationCallbackServer(handler) as callback, ExitStack() as cleanup:
+        open_params = {
+            "runtimeId": runtime_id,
+            "cwd": str(project.resolve()),
+            "permissionMode": "read_only" if sandbox == "read-only" else "workspace_write",
+            "model": model,
+            "effort": reasoning_effort,
+            **({"resume": session_id} if binding else {}),
+            **({"executablePath": str(runtime_bin.resolve())} if runtime_bin else {}),
+            **({"env": dict(env)} if env else {}),
+        }
         open_params["attachControlPlaneMcp"] = True
         open_params["callbackTools"] = [
             {
@@ -253,9 +248,20 @@ def run_oar_operation_host(
         if scripted_turns is not None:
             open_params["scriptedTurns"] = scripted_turns
 
-        opened = client.open_session(open_params)
+        with admission.launch_lifetime(operation=f"{host}_operation_process_launch"):
+            opened = client.open_session(open_params)
         session_key = str(opened["session_key"])
-        native_session_id = str(opened.get("native_session_id") or session_id)
+        # The handle is live before binding and prompt preparation can fail.
+        @cleanup.callback
+        def close_opened_session() -> None:
+            with suppress(Exception):
+                client.close_session(session_key)
+
+        native_session_id = opened.get("native_session_id")
+        if not isinstance(native_session_id, str) or not native_session_id.strip() or (
+            binding and native_session_id != session_id
+        ):
+            raise ValueError("OAR did not return the selected native operation session")
         if not binding:
             session_id = native_session_id
             route = operations.operation_executor_route(
@@ -338,52 +344,121 @@ def run_oar_operation_host(
                 observed_child_count += 1
                 _record_native_child(event["item"])
 
-        try:
-            prompt_payload: dict[str, object] = {
-                "sessionKey": session_key,
-                "input": prompt,
-                "timeoutMs": int(max(1.0, timeout_seconds) * 1000),
-                "grant": {
-                    "goalId": lineage["goal_id"],
-                    "turnId": str(request["turn_key"]),
-                    "actorId": lineage["agent_id"],
-                    "allowWrite": sandbox != "read-only",
-                },
-            }
-            if child_observer is not None:
-                prompt_result = client.prompt_stream(
-                    prompt_payload,
-                    on_event=_on_oar_event,
-                    timeout=timeout_seconds + 15.0,
+        prompt_payload: dict[str, object] = {
+            "sessionKey": session_key,
+            "input": prompt,
+            "timeoutMs": int(max(1.0, timeout_seconds) * 1000),
+            "grant": {
+                "goalId": lineage["goal_id"],
+                "turnId": str(request["turn_key"]),
+                "actorId": lineage["agent_id"],
+                "allowWrite": sandbox != "read-only",
+            },
+        }
+        admission_rejected: list[FirstPartyHostRuntimeRejected] = []
+        stop_unconfirmed: list[BuiltInHostError] = []
+        stop_watch = threading.Event()
+        abort_lock = threading.Lock()
+        aborted = False
+
+        def abort_live_turn() -> None:
+            nonlocal aborted
+            with abort_lock:
+                if aborted:
+                    return
+                aborted = True
+            try:
+                client.abort(session_key)
+            except OarHostError as abort_exc:
+                stop_unconfirmed.append(
+                    BuiltInHostError(f"{host}_operation_host_stop_unconfirmed")
                 )
+                stop_unconfirmed[-1].__cause__ = abort_exc
+
+        def watch_running_goal() -> None:
+            interval = max(0.01, float(_RUNNING_GOAL_CHECK_SECONDS))
+            while not stop_watch.wait(interval):
+                try:
+                    admission.require_running(operation=f"{host}_operation_turn_continue")
+                except FirstPartyHostRuntimeRejected as rejected_exc:
+                    admission_rejected.append(rejected_exc)
+                    abort_live_turn()
+                    return
+
+        watcher = threading.Thread(
+            target=watch_running_goal,
+            name="loopx-oar-operation-admission-watch",
+            daemon=True,
+        )
+
+        def turn_start_guard() -> Any:
+            return admission.launch_lifetime(operation=f"{host}_operation_turn_start")
+
+        try:
+            watcher.start()
+            if child_observer is not None:
+                if isinstance(client, OarSessionClient):
+                    prompt_result = client.prompt_stream(
+                        prompt_payload,
+                        on_event=_on_oar_event,
+                        timeout=timeout_seconds + 15.0,
+                        launch_guard=turn_start_guard,
+                    )
+                else:
+                    with turn_start_guard():
+                        pass
+                    prompt_result = client.prompt_stream(
+                        prompt_payload,
+                        on_event=_on_oar_event,
+                        timeout=timeout_seconds + 15.0,
+                    )
                 if observed_child_count == 0:
                     raw_children = prompt_result.get("native_child_items")
                     if isinstance(raw_children, list):
                         for item in raw_children:
                             if isinstance(item, Mapping):
                                 _record_native_child(item)
+            elif isinstance(client, OarSessionClient):
+                prompt_result = client.prompt(
+                    prompt_payload,
+                    timeout=timeout_seconds + 15.0,
+                    launch_guard=turn_start_guard,
+                )
             else:
+                with turn_start_guard():
+                    pass
                 prompt_result = client.prompt(
                     prompt_payload,
                     timeout=timeout_seconds + 15.0,
                 )
         except FirstPartyHostRuntimeRejected:
-            try:
-                client.abort(session_key)
-            except Exception:
-                pass
+            stop_watch.set()
+            watcher.join(timeout=5.0)
+            abort_live_turn()
+            if stop_unconfirmed:
+                raise stop_unconfirmed[0]
             raise
         except OarHostError as exc:
+            stop_watch.set()
+            watcher.join(timeout=5.0)
+            if stop_unconfirmed:
+                raise stop_unconfirmed[0]
+            if admission_rejected:
+                raise admission_rejected[0]
             raise BuiltInHostError(
                 f"{host}_operation_native_turn_failed",
                 failure_kind=exc.failure_kind or "unknown",
                 recovery_kind="resume_session",
             ) from exc
         finally:
-            try:
-                client.close_session(session_key)
-            except Exception:
-                pass
+            stop_watch.set()
+            watcher.join(timeout=5.0)
+
+        if stop_unconfirmed:
+            raise stop_unconfirmed[0]
+        if admission_rejected:
+            raise admission_rejected[0]
+        admission.require_running(operation=f"{host}_operation_turn_continue")
 
     raw_outcome = prompt_result.get("outcome")
     outcome: dict[str, Any] = raw_outcome if isinstance(raw_outcome, dict) else {}

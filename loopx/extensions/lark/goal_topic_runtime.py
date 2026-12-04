@@ -1006,7 +1006,7 @@ def answer_lark_goal_topic(
             and ingress_mode in {"live_steering", "session_queue"}
         )
         if manager and binding_matches and current is not None and capture.get("target_turn_id"):
-            from ...chat_manager_context import manager_authorization_scope_is_current
+            from ...chat.manager_context import manager_authorization_scope_is_current
 
             binding_matches = manager_authorization_scope_is_current(
                 runtime_controller.registry_path, runtime_controller.manager_scope_resolver, dict(current),

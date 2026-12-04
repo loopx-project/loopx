@@ -364,3 +364,47 @@ def test_stdio_and_server_runtime_launch_include_linux_x86_wasm_flags(tmp_path: 
     assert effect_runtime._start_runtime(fingerprint="f" * 64, info_path=info) == {"ready": True}
     assert server_launches and server_launches[0][:6] == launched[0][:6]
     assert "--import" in server_launches[0]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX nvm/Finder PATH fixture")
+def test_desktop_nvm_floor_matches_core_and_recovers_24_21_0_over_22_22_3_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+
+    repo_root = Path(__file__).resolve().parents[2]
+    services_rs = (
+        repo_root / "apps" / "desktop" / "loopx-control-plane" / "src-tauri" / "src" / "services.rs"
+    ).read_text(encoding="utf-8")
+    match = re.search(
+        r"const MINIMUM_SUPPORTED_NODE:\s*\(u64,\s*u64,\s*u64\)\s*=\s*\((\d+),\s*(\d+),\s*(\d+)\);",
+        services_rs,
+    )
+    assert match is not None, "MINIMUM_SUPPORTED_NODE constant not found in Desktop services.rs"
+    desktop_floor = tuple(int(part) for part in match.groups())
+    assert desktop_floor == node_probe.MINIMUM_NODE_VERSION
+    assert "/opt/homebrew/opt/node@22/bin" not in services_rs
+    assert "/usr/local/opt/node@22/bin" not in services_rs
+
+    # Finder-equivalent nvm fixture: default points to legacy 22.22.3 while 24.21.0 is installed.
+    nvm_v22 = tmp_path / ".nvm" / "versions" / "node" / "v22.22.3" / "bin"
+    nvm_v24 = tmp_path / ".nvm" / "versions" / "node" / "v24.21.0" / "bin"
+    nvm_v22.mkdir(parents=True)
+    nvm_v24.mkdir(parents=True)
+    for bin_dir, ver in ((nvm_v22, "v22.22.3"), (nvm_v24, "v24.21.0")):
+        node_bin = bin_dir / "node"
+        node_bin.write_text(f"#!/bin/sh\necho {ver}\n", encoding="utf-8")
+        node_bin.chmod(0o755)
+
+    # Putting legacy 22.22.3 first reproduces the unsupported regression.
+    monkeypatch.setenv("PATH", f"{nvm_v22}:{nvm_v24}:/usr/bin:/bin")
+    stale_probe = node_probe.probe_node()
+    assert stale_probe.status == "unsupported"
+    assert stale_probe.version == "22.22.3"
+
+    # Desktop's synchronized 24.21.0 floor promotes 24.21.0 ahead of the 22.22.3 default -> ready.
+    monkeypatch.setenv("PATH", f"{nvm_v24}:{nvm_v22}:/usr/bin:/bin")
+    recovered_probe = node_probe.probe_node()
+    assert recovered_probe.ready is True
+    assert recovered_probe.status == "ready"
+    assert recovered_probe.version == "24.21.0"

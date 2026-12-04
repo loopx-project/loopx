@@ -49,27 +49,10 @@ from ...control_plane.turn_driver.host_candidate import (
 )
 from ...control_plane.turn_driver.host_failure import BuiltInHostError
 from ...entrypoint import pin_utf8_stdio
-from ..capabilities import HostHarnessCapabilities, _register_builtin_host_capabilities
+from ..dsh_capabilities import DSH_HOST_CAPABILITIES as DSH_HOST_CAPABILITIES
 from ..oar_client import OarHostError, OarSessionClient, default_oar_client
 from .host_failure_map import classify_dsh_failure, classify_dsh_terminal_reason
-
-DSH_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabilities(
-    HostHarnessCapabilities(
-        host_id="dsh",
-        integration_tier="in_tree_codesigned",
-        adapter_module="loopx.hosts.dsh",
-        supported_capabilities=(),
-        hook_events=(),
-        requires_utf8_stdio=True,
-        native_goal_primitive=False,
-        native_scheduler_primitive=False,
-        description=(
-            "DeepSeek Harness in-tree Turn adapter with typed failure mapping and "
-            "per-request max_tokens output limit only (no native input/context budget "
-            "management)."
-        ),
-    )
-)
+from .turn_session import DshSession as DshSession, DshSessionPreparer
 
 DEFAULT_MODEL = MANAGED_MODEL_DEFAULT
 DEFAULT_PROVIDER = MANAGED_PROVIDER_DEFAULT
@@ -131,6 +114,8 @@ def build_oar_dsh_session_params(
     }
     if reasoning_effort is not None:
         params["effort"] = reasoning_effort
+    if max_tokens is not None:
+        params["maxTokens"] = max_tokens
     if runtime_bin is not None:
         params["executablePath"] = str(runtime_bin)
     if resume_session_id is not None:
@@ -230,7 +215,7 @@ def _oar_prompt_result_to_outcome(
 def run_dsh_turn(
     *,
     prompt: str,
-    session_id: str,
+    session_id: str | None,
     workspace: Path,
     session_root: Path,
     provider: str,
@@ -242,7 +227,8 @@ def run_dsh_turn(
     request_timeout_seconds: float | None,
     env: Mapping[str, str] | None = None,
     resume_existing: bool = False,
-    store_created_session: Callable[[], None] | None = None,
+    confirm_resume: Callable[[], None] | None = None,
+    store_created_session: Callable[[str], None] | None = None,
     before_prompt: Callable[[], None] | None = None,
     oar_client: OarSessionClient | None = None,
 ) -> dict[str, Any]:
@@ -252,6 +238,8 @@ def run_dsh_turn(
         if reasoning_effort is not None
         else None
     )
+    if resume_existing and not session_id:
+        raise BuiltInHostError("dsh_session_binding_missing", failure_kind="contract_rejected")
     open_params = build_oar_dsh_session_params(
         provider=provider,
         model=model,
@@ -268,25 +256,38 @@ def run_dsh_turn(
     try:
         opened = client.open_session(open_params)
     except OarHostError as exc:
+        if exc.code in {"oar_runtime_unavailable", "oar_dsh_output_token_limit_unsupported"}:
+            raise BuiltInHostError(exc.code, failure_kind="contract_rejected") from exc
         if resume_existing:
             raise BuiltInHostError(
                 "dsh_session_restore_failed", failure_kind="contract_rejected",
             ) from exc
         raise
     session_key = str(opened["session_key"])
-    native_session_id = str(opened.get("native_session_id") or session_id)
+    native_session_id = opened.get("native_session_id")
     try:
+        if not isinstance(native_session_id, str) or not native_session_id.strip():
+            if resume_existing or store_created_session is not None or not session_id:
+                raise BuiltInHostError("dsh_session_identity_missing", failure_kind="contract_rejected")
+            native_session_id = session_id
         if resume_existing and native_session_id != session_id:
             raise BuiltInHostError("dsh_session_restore_failed", failure_kind="contract_rejected")
+        if confirm_resume is not None:
+            confirm_resume()
         if before_prompt is not None:
             before_prompt()
         prompt_payload: dict[str, object] = {"sessionKey": session_key, "input": prompt}
         if request_timeout_seconds is not None:
             prompt_payload["timeoutMs"] = int(max(1.0, request_timeout_seconds) * 1000)
-        prompt_result = client.prompt(
-            prompt_payload,
-            timeout=(request_timeout_seconds + 15.0) if request_timeout_seconds is not None else 600.0,
-        )
+        try:
+            prompt_result = client.prompt(
+                prompt_payload,
+                timeout=(request_timeout_seconds + 15.0) if request_timeout_seconds is not None else 600.0,
+            )
+        except OarHostError as exc:
+            if exc.code == "oar_dsh_output_token_limit_unsupported":
+                raise BuiltInHostError(exc.code, failure_kind="contract_rejected") from exc
+            raise
     finally:
         try:
             client.close_session(session_key)
@@ -296,7 +297,7 @@ def run_dsh_turn(
         _oar_prompt_result_to_outcome(prompt_result, session_id=native_session_id)
     )
     if store_created_session is not None and terminal_error_reason(outcome) is None:
-        store_created_session()
+        store_created_session(native_session_id)
     return outcome
 
 
@@ -367,17 +368,6 @@ class DshHostConfig:
         return managed_execution_profile(
             provider=self.provider, model=self.model, reasoning_effort=self.reasoning_effort,
         )
-
-
-@dataclass(frozen=True)
-class DshSession:
-    resume_existing: bool = False
-    store_created: Callable[[], None] | None = None
-
-
-DshSessionPreparer = Callable[
-    [Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]], DshSession | None,
-]
 
 
 def _work_identity(
@@ -461,9 +451,12 @@ def _execute_turn_host_request(
             }
             if prepare_session is not None:
                 session = prepare_session(request, work_identity, runner_arguments)
+                if session is None and _mapping(request.get("session")).get("action") == "start_new":
+                    # The SDK allocates a fresh ID for every unbound launch, including retries.
+                    # A failed prompt may already have created native session history.
+                    runner_arguments["session_id"] = None
                 if session is not None:
-                    runner_arguments["resume_existing"] = session.resume_existing
-                    runner_arguments["store_created_session"] = session.store_created
+                    runner_arguments.update(session.runner_options())
             if before_prompt is not None:
                 runner_arguments["before_prompt"] = before_prompt
         dsh_home.mkdir(parents=True, exist_ok=True)
@@ -526,16 +519,24 @@ def run_dsh_host(
     detail_read_instruction = None
     with ExitStack() as cleanup:
         if config.decision_capture_dir is not None:
-            from .context_pages import DSH_CAPTURE_READ_INSTRUCTION, dsh_context_pages
+            from .context_pages import (
+                DSH_CAPTURE_READ_INSTRUCTION,
+                DSH_CAPTURE_RECOVERY_INSTRUCTION,
+                dsh_context_pages,
+            )
 
-            native_read = cleanup.enter_context(
+            delivery = cleanup.enter_context(
                 dsh_context_pages(request, capture_dir=config.decision_capture_dir)
             )
-            if native_read is not None:
+            if delivery is not None:
+                reader, native_read = delivery
                 model_input = authority["_model_input"]
-                detail = {**model_input["detail_ref"], "dsh_read": native_read}
+                detail = {**model_input["detail_ref"], "full_decision": reader}
+                detail_read_instruction = DSH_CAPTURE_RECOVERY_INSTRUCTION
+                if native_read is not None:
+                    detail["dsh_read"] = native_read
+                    detail_read_instruction += DSH_CAPTURE_READ_INSTRUCTION
                 authority = {**authority, "_model_input": {**model_input, "detail_ref": detail}}
-                detail_read_instruction = DSH_CAPTURE_READ_INSTRUCTION
         return _execute_turn_host_request(
             request,
             authority,

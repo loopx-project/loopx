@@ -5,6 +5,10 @@ OAR Turn adapters, ACP runtime promotion, and in-process serveMcpTools callbacks
 from __future__ import annotations
 
 import json
+import os
+import socket
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +20,10 @@ from loopx.control_plane.turn_driver.codex_cli import (
     run_codex_cli_host,
 )
 from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+from loopx.hosts import oar_client
 from loopx.hosts.oar_client import (
     OAR_EXECUTION_ENGINE_ENV,
+    OarHostEndpoint,
     OarHostError,
     OarSessionClient,
     collect_oar_runtime_readiness,
@@ -135,6 +141,17 @@ def test_oar_session_client_roundtrip_streaming_telemetry_and_shutdown(tmp_path:
             client.probe_runtime("nonexistent-runtime-xyz")
         assert exc.value.code == "oar_unknown_runtime"
 
+        # open_session decodes snake_case runtime_id instead of passing undefined.
+        with pytest.raises(OarHostError) as open_exc:
+            client.open_session({"runtime_id": "nonexistent-runtime-xyz", "cwd": str(tmp_path)})
+        assert open_exc.value.code == "oar_unknown_runtime"
+
+        # answer_question is routed through the daemon RPC (session_not_found, not unknown_method).
+        with pytest.raises(OarHostError) as answer_exc:
+            client.answer_question("missing-session", "q-1", {"kind": "declined", "reason": "test"})
+        assert answer_exc.value.code == "oar_session_not_found"
+
+        # Graceful shutdown retires the daemon cleanly.
         stopped = client.shutdown()
         assert stopped["status"] == "shutting_down"
         assert stopped["disposed_sessions"] == 0
@@ -192,3 +209,168 @@ def test_run_codex_cli_host_executes_and_maps_failures_via_oar(tmp_path: Path) -
     finally:
         client.shutdown()
         client.close_transport()
+
+
+def test_oar_client_live_control_operations_do_not_block_behind_inflight_prompt(tmp_path: Path) -> None:
+    """abort / steer_or_queue / answer_question must arrive while prompt() is blocked."""
+    received_order: list[str] = []
+    abort_seen = threading.Event()
+    prompt_started = threading.Event()
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server_sock.bind(("127.0.0.1", 0))
+    server_sock.listen(8)
+    port = server_sock.getsockname()[1]
+    token = "test-token-123"
+    stop_event = threading.Event()
+
+    def handle_conn(conn: socket.socket) -> None:
+        with conn:
+            buf = bytearray()
+            while not stop_event.is_set():
+                data = conn.recv(65536)
+                if not data:
+                    return
+                buf.extend(data)
+                while b"\n" in buf:
+                    nl = buf.index(b"\n")
+                    line = bytes(buf[:nl])
+                    del buf[: nl + 1]
+                    req = json.loads(line.decode("utf-8"))
+                    method = req["method"]
+                    received_order.append(method)
+                    if method == "oar.prompt":
+                        prompt_started.set()
+                        abort_seen.wait(timeout=5.0)
+                        resp = {"ok": True, "request_id": req["request_id"], "result": {"kind": "interrupted"}}
+                    elif method == "oar.abort":
+                        abort_seen.set()
+                        resp = {"ok": True, "request_id": req["request_id"], "result": {"outcome": {"kind": "accepted"}}}
+                    else:
+                        resp = {"ok": True, "request_id": req["request_id"], "result": {"ok": True}}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+    def accept_loop() -> None:
+        server_sock.settimeout(0.2)
+        while not stop_event.is_set():
+            try:
+                conn, _ = server_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            threading.Thread(target=handle_conn, args=(conn,), daemon=True).start()
+
+    accept_thread = threading.Thread(target=accept_loop, daemon=True)
+    accept_thread.start()
+    client = OarSessionClient(runtime_dir=tmp_path / "oar-live", timeout_seconds=5.0)
+    client._endpoint = OarHostEndpoint(
+        host="127.0.0.1",
+        port=port,
+        auth_nonce=token,
+        pid=os.getpid(),
+        fingerprint="f" * 64,
+        info_path=tmp_path / "oar-live" / "locator.json",
+    )
+    prompt_result: dict[str, object] = {}
+
+    def run_prompt() -> None:
+        prompt_result.update(client.prompt({"session_key": "s1", "input": "slow"}))
+
+    try:
+        t = threading.Thread(target=run_prompt)
+        t.start()
+        assert prompt_started.wait(timeout=3.0)
+        aborted = client.abort("s1")
+        assert aborted["outcome"] == {"kind": "accepted"}
+        t.join(timeout=3.0)
+        assert not t.is_alive()
+        assert prompt_result["kind"] == "interrupted"
+        assert received_order[:2] == ["oar.prompt", "oar.abort"]
+    finally:
+        stop_event.set()
+        client.close_transport()
+        server_sock.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions and symlink ownership test")
+def test_oar_client_rejects_untrusted_runtime_directory_and_locator(tmp_path: Path) -> None:
+    world_dir = tmp_path / "world-writable"
+    world_dir.mkdir(mode=0o755)
+    os.chmod(world_dir, 0o777)
+    client = OarSessionClient(runtime_dir=world_dir)
+    try:
+        with pytest.raises(OarHostError) as exc:
+            client.health()
+        assert exc.value.code == "oar_runtime_dir_untrusted"
+    finally:
+        client.close_transport()
+
+    # Private directory containing a symlink locator must also fail closed.
+    priv_dir = tmp_path / "private-dir"
+    priv_dir.mkdir(mode=0o700)
+    os.chmod(priv_dir, 0o700)
+    target = tmp_path / "attacker-locator.json"
+    target.write_text("{}", encoding="utf-8")
+    fp = oar_client._source_fingerprint()
+    symlink_locator = priv_dir / f"oar-host-{fp[:16]}.json"
+    symlink_locator.symlink_to(target)
+    client2 = OarSessionClient(runtime_dir=priv_dir)
+    try:
+        with pytest.raises(OarHostError) as exc2:
+            client2.health()
+        assert exc2.value.code == "oar_locator_untrusted"
+    finally:
+        client2.close_transport()
+
+    # Over-permissive regular locator file must also fail closed.
+    symlink_locator.unlink()
+    symlink_locator.write_text("{}", encoding="utf-8")
+    os.chmod(symlink_locator, 0o644)
+    client3 = OarSessionClient(runtime_dir=priv_dir)
+    try:
+        with pytest.raises(OarHostError) as exc3:
+            client3.health()
+        assert exc3.value.code == "oar_locator_untrusted"
+    finally:
+        client3.close_transport()
+
+
+def test_oar_client_serializes_concurrent_daemon_startup(tmp_path: Path) -> None:
+    runtime_dir = tmp_path / "concurrent-oar"
+    clients = [OarSessionClient(runtime_dir=runtime_dir, idle_ms=30_000) for _ in range(4)]
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda c: c.health(), clients))
+        pids = {r["pid"] for r in results}
+        assert len(pids) == 1, f"expected single shared daemon PID across concurrent clients, got {pids}"
+        clients[0].shutdown()
+    finally:
+        for c in clients:
+            c.close_transport()
+
+
+def test_oar_source_fingerprint_tracks_shared_control_plane_and_lockfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_root = tmp_path / "repo"
+    (fake_root / "loopx" / "control_plane" / "oar").mkdir(parents=True)
+    (fake_root / "loopx" / "control_plane" / "coordination").mkdir(parents=True)
+    oar_file = fake_root / "loopx" / "control_plane" / "oar" / "session_hub.ts"
+    shared_file = fake_root / "loopx" / "control_plane" / "coordination" / "sqlite_authority_store.ts"
+    pkg_file = fake_root / "package.json"
+    lock_file = fake_root / "package-lock.json"
+    oar_file.write_text("export const a = 1;\n", encoding="utf-8")
+    shared_file.write_text("export class SqliteAuthorityStore {}\n", encoding="utf-8")
+    pkg_file.write_text('{"name":"loopx"}\n', encoding="utf-8")
+    lock_file.write_text('{"lockfileVersion":3}\n', encoding="utf-8")
+
+    monkeypatch.setattr(oar_client, "_repo_root", lambda: fake_root)
+    fp1 = oar_client._source_fingerprint()
+
+    shared_file.write_text("export class SqliteAuthorityStore { v = 2; }\n", encoding="utf-8")
+    fp2 = oar_client._source_fingerprint()
+    assert fp2 != fp1
+
+    lock_file.write_text('{"lockfileVersion":3,"packages":{}}\n', encoding="utf-8")
+    fp3 = oar_client._source_fingerprint()
+    assert fp3 != fp2

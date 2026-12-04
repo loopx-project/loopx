@@ -110,8 +110,8 @@ def _baseline(**overrides: object) -> dict[str, object]:
     return payload
 
 
-def _running_baseline(**overrides: object) -> dict[str, object]:
-    payload = _baseline(
+def _uncounted_running_baseline():
+    return _baseline(
         status="running",
         metrics={},
         countability={
@@ -121,8 +121,22 @@ def _running_baseline(**overrides: object) -> dict[str, object]:
         },
         insight={"status": "pending"},
     )
+
+
+def _running_baseline(**overrides: object) -> dict[str, object]:
+    payload = _uncounted_running_baseline()
     payload.update(overrides)
     return payload
+
+
+def _qualified_treatment_run(baseline):
+    return _baseline(
+        run_id="candidate",
+        arm_id="treatment",
+        arm_role="treatment",
+        treatment_fidelity="qualified",
+        comparison_anchor_run_id=baseline["run_id"],
+    )
 
 
 @pytest.mark.parametrize(
@@ -138,13 +152,7 @@ def _running_baseline(**overrides: object) -> dict[str, object]:
 )
 def test_metric_direction_uses_ratio_scale(before, after, higher, expected):
     baseline = _baseline()
-    candidate = _baseline(
-        run_id="candidate",
-        arm_id="treatment",
-        arm_role="treatment",
-        treatment_fidelity="qualified",
-        comparison_anchor_run_id=baseline["run_id"],
-    )
+    candidate = _qualified_treatment_run(baseline)
     baseline["metrics"]["feature_pass"] = {
         "value": before,
         "total": 100,
@@ -190,13 +198,7 @@ def test_metric_direction_uses_ratio_scale(before, after, higher, expected):
 )
 def test_primary_metric_incompatibility_excludes_pair(before, after, reason):
     baseline = _baseline()
-    candidate = _baseline(
-        run_id="candidate",
-        arm_id="treatment",
-        arm_role="treatment",
-        treatment_fidelity="qualified",
-        comparison_anchor_run_id=baseline["run_id"],
-    )
+    candidate = _qualified_treatment_run(baseline)
     baseline["metrics"]["feature_pass"] = before
     candidate["metrics"]["feature_pass"] = after
     comparison = build_benchmark_experiment_board([baseline, candidate])["comparisons"][
@@ -211,13 +213,7 @@ def test_primary_metric_incompatibility_excludes_pair(before, after, reason):
 
 def test_incompatible_auxiliary_metric_preserves_primary_pair():
     baseline = _baseline()
-    candidate = _baseline(
-        run_id="candidate",
-        arm_id="treatment",
-        arm_role="treatment",
-        treatment_fidelity="qualified",
-        comparison_anchor_run_id=baseline["run_id"],
-    )
+    candidate = _qualified_treatment_run(baseline)
     candidate["metrics"]["preservation_pass"]["unit"] = "seconds"
     comparison = build_benchmark_experiment_board([baseline, candidate])["comparisons"][
         0
@@ -244,6 +240,13 @@ def test_incompatible_auxiliary_metric_preserves_primary_pair():
     }
 
 
+def _four_arm_board(rows):
+    return build_benchmark_experiment_board(
+        rows,
+        four_arm_contract=_four_arm_contract(),
+    )
+
+
 def test_factorial_ratio_interaction_uses_one_scale():
     rows = _four_arm_rows()
     for row, value, total in zip(rows, [50, 60, 50, 55], [100, 200, 100, 100]):
@@ -252,10 +255,7 @@ def test_factorial_ratio_interaction_uses_one_scale():
             "total": total,
             "higher_is_better": True,
         }
-    contrast = build_benchmark_experiment_board(
-        rows,
-        four_arm_contract=_four_arm_contract(),
-    )["factorial_contrasts"][0]
+    contrast = _four_arm_board(rows)["factorial_contrasts"][0]
     assert contrast["factorial_contrast_countable"] is True
     interaction = contrast["interaction_contrast"]["metric_contrasts"][
         "preservation_pass"
@@ -266,10 +266,7 @@ def test_factorial_ratio_interaction_uses_one_scale():
     # Two individually compatible effects still cannot be subtracted across units.
     for row in rows[2:]:
         row["metrics"]["preservation_pass"]["unit"] = "different-unit"
-    contrast = build_benchmark_experiment_board(
-        rows,
-        four_arm_contract=_four_arm_contract(),
-    )["factorial_contrasts"][0]
+    contrast = _four_arm_board(rows)["factorial_contrasts"][0]
     assert contrast["factorial_contrast_countable"] is True
     assert contrast["interaction_contrast"]["metric_contrasts"][
         "preservation_pass"
@@ -282,10 +279,7 @@ def test_factorial_zero_primary_denominator_is_not_countable():
     rows = _four_arm_rows()
     for row in rows:
         row["metrics"]["feature_pass"].update(value=0, total=0)
-    contrast = build_benchmark_experiment_board(
-        rows,
-        four_arm_contract=_four_arm_contract(),
-    )["factorial_contrasts"][0]
+    contrast = _four_arm_board(rows)["factorial_contrasts"][0]
     assert contrast["factorial_contrast_countable"] is False
     assert "primary_metric_definition_mismatch" in contrast["reason_codes"]
 
@@ -293,13 +287,7 @@ def test_factorial_zero_primary_denominator_is_not_countable():
 @pytest.mark.parametrize("total", [None, 1e-308])
 def test_non_finite_comparison_does_not_publish_a_direction(total):
     baseline = _baseline()
-    candidate = _baseline(
-        run_id="candidate",
-        arm_id="treatment",
-        arm_role="treatment",
-        treatment_fidelity="qualified",
-        comparison_anchor_run_id=baseline["run_id"],
-    )
+    candidate = _qualified_treatment_run(baseline)
     for row, value in [(baseline, -1e308), (candidate, 1e308)]:
         row["metrics"]["feature_pass"] = {"value": value, "higher_is_better": True}
         if total is not None:
@@ -326,10 +314,7 @@ def test_factorial_non_finite_raw_interaction_is_unavailable(metric_name):
             "total": 1e308,
             "higher_is_better": True,
         }
-    contrast = build_benchmark_experiment_board(
-        rows,
-        four_arm_contract=_four_arm_contract(),
-    )["factorial_contrasts"][0]
+    contrast = _four_arm_board(rows)["factorial_contrasts"][0]
     assert contrast["factorial_contrast_countable"] is (metric_name != "feature_pass")
     assert contrast["interaction_contrast"]["metric_contrasts"][metric_name] == {
         "comparison_unavailable_reason": "non_finite_difference",
@@ -661,10 +646,7 @@ def test_factorial_projection_fails_closed_on_ambiguous_or_misaligned_cells() ->
     duplicate["run_id"] = "loopx-plain-12-r2"
     duplicate["observed_at"] = "2026-08-18T00:11:00+00:00"
     rows.append(duplicate)
-    board = build_benchmark_experiment_board(
-        rows,
-        four_arm_contract=_four_arm_contract(),
-    )
+    board = _four_arm_board(rows)
     contrast = board["factorial_contrasts"][0]
     assert contrast["factorial_contrast_countable"] is False
     assert contrast["reason_codes"] == ["cell_has_ambiguous_score_countable_runs"]
@@ -674,10 +656,7 @@ def test_factorial_projection_fails_closed_on_ambiguous_or_misaligned_cells() ->
     rows = _four_arm_rows()
     rows[3]["comparison_anchor_run_id"] = "goal-plain-12"
     rows[3]["runner_revision"] = "different-revision"
-    board = build_benchmark_experiment_board(
-        rows,
-        four_arm_contract=_four_arm_contract(),
-    )
+    board = _four_arm_board(rows)
     contrast = board["factorial_contrasts"][0]
     assert contrast["factorial_contrast_countable"] is False
     assert contrast["reason_codes"] == [
@@ -694,10 +673,7 @@ def test_factorial_projection_fails_closed_on_ambiguous_or_misaligned_cells() ->
         "revision": "different-revision",
     }
     rows[3]["metrics"]["feature_pass"]["total"] = 67
-    board = build_benchmark_experiment_board(
-        rows,
-        four_arm_contract=_four_arm_contract(),
-    )
+    board = _four_arm_board(rows)
     contrast = board["factorial_contrasts"][0]
     assert contrast["factorial_contrast_countable"] is False
     assert contrast["reason_codes"] == [
@@ -709,10 +685,7 @@ def test_factorial_projection_fails_closed_on_ambiguous_or_misaligned_cells() ->
     shared_runtime = rows[1]["orchestrator_runtime"]
     rows[0]["orchestrator_runtime"] = shared_runtime
     rows[2]["orchestrator_runtime"] = shared_runtime
-    board = build_benchmark_experiment_board(
-        rows,
-        four_arm_contract=_four_arm_contract(),
-    )
+    board = _four_arm_board(rows)
     contrast = board["factorial_contrasts"][0]
     assert contrast["factorial_contrast_countable"] is False
     assert contrast["reason_codes"] == ["factor_runtime_cohorts_not_distinct"]
@@ -730,16 +703,7 @@ def test_factorial_projection_fails_closed_on_ambiguous_or_misaligned_cells() ->
 
 def test_locked_jsonl_upsert_updates_one_stable_run_row(tmp_path: Path) -> None:
     ledger = tmp_path / "experiment-board.jsonl"
-    running = _baseline(
-        status="running",
-        metrics={},
-        countability={
-            "integrity_qualified": False,
-            "official_result_present": False,
-            "score_countable": False,
-        },
-        insight={"status": "pending"},
-    )
+    running = _uncounted_running_baseline()
     first = upsert_benchmark_experiment_board_row(ledger, running)
     second = upsert_benchmark_experiment_board_row(
         ledger, _baseline(arm_id="corrected-native-goal")
@@ -774,16 +738,7 @@ def test_upsert_rejects_stale_transition_after_terminal_state(tmp_path: Path) ->
     ledger = tmp_path / "experiment-board.jsonl"
     upsert_benchmark_experiment_board_row(ledger, _baseline())
 
-    stale_running = _baseline(
-        status="running",
-        metrics={},
-        countability={
-            "integrity_qualified": False,
-            "official_result_present": False,
-            "score_countable": False,
-        },
-        insight={"status": "pending"},
-    )
+    stale_running = _uncounted_running_baseline()
     with pytest.raises(ValueError, match="cannot move from completed to running"):
         upsert_benchmark_experiment_board_row(ledger, stale_running)
 

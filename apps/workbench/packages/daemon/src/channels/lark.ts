@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isValidTimezone, zonedParts } from '../cron.js';
+import { routerAttemptExists, RouterSignalConflict } from '../router-signal-receipts.js';
 import { HttpError } from '../errors.js';
 import type { PersonalService } from '../personal.js';
 import type { Store, TodoThread, TodoRecord, SignalDisposition, SignalRecord } from '../store.js';
@@ -198,6 +199,11 @@ export class LarkChannel {
   private cli = false;
   private loggedIn = false;
   private identity = '';
+  private readonly unidentifiedReceiver = randomUUID();
+
+  private routerScope(): string {
+    return createHash('sha256').update(JSON.stringify([this.identity || this.unidentifiedReceiver, this.personal.directory(), this.settings().enabled])).digest('hex');
+  }
   private probeError: string | null = null;
   private realtime: LarkRealtimeStatus = 'off';
   private topicErrors: Array<{ ref: string; error: string }> = [];
@@ -210,7 +216,7 @@ export class LarkChannel {
   setRealtime(status: LarkRealtimeStatus): void { this.realtime = status; }
   async ready(): Promise<boolean> { await this.probe(); return this.loggedIn; }
 
-  constructor(private readonly store: Pick<Store, 'hubSetting' | 'saveHubSetting' | 'subscribedTodos' | 'todoThreadIds' | 'getThread' | 'isReviewThread' | 'isRouterThread' | 'activeSubscriptionThreads' | 'getTodo' | 'insertSignal' | 'getSignal' | 'updateSignalDisposition' | 'listSignals' | 'pruneSignals' | 'meetingSignals' | 'updateSignalMeeting' | 'associateSignal' | 'getSignalMaterial' | 'saveSignalMaterial' | 'clearSignalMaterials' | 'transaction'>,
+  constructor(private readonly store: Pick<Store, 'routerSignals' | 'hubSetting' | 'saveHubSetting' | 'subscribedTodos' | 'todoThreadIds' | 'getThread' | 'isReviewThread' | 'isRouterThread' | 'activeSubscriptionThreads' | 'getTodo' | 'insertSignal' | 'getSignal' | 'updateSignalDisposition' | 'listSignals' | 'pruneSignals' | 'meetingSignals' | 'updateSignalMeeting' | 'associateSignal' | 'getSignalMaterial' | 'saveSignalMaterial' | 'clearSignalMaterials' | 'transaction'>,
     private readonly personal: Pick<PersonalService, 'directory' | 'router' | 'manager'>,
     private readonly options: { executable?: string; env?: NodeJS.ProcessEnv; now?: () => Date; timeoutMs?: number; materialTimeoutMs?: number } = {}) {}
   private now() { return this.options.now?.() ?? new Date(); }
@@ -292,6 +298,13 @@ export class LarkChannel {
     if (!record || record.disposition.outcome === 'filtered') throw new HttpError(404, 'signal not found');
     return record;
   }
+  /** Owner readback checks only the original evidence; it never offers a signal to a receiver. */
+  reconcileSignal(key: string): SignalRecord {
+    const record = this.signal(key);
+    if (record.disposition.outcome === 'unconfirmed') this.recoverRouterDelivery(record);
+    return this.signal(key);
+  }
+
   private meetingReference(record: SignalRecord): MeetingReference | null {
     const reference = object(record.payload).meeting as MeetingReference | undefined;
     if (!reference || !['ended', 'note-generated', 'minutes-generated'].includes(reference.event)) return null;
@@ -473,28 +486,133 @@ export class LarkChannel {
     const settings = JSON.stringify(this.settings());
     const next = this.receiving.catch(() => undefined).then(async () => {
       if (this.stopped || directory !== this.personal.directory() || settings !== JSON.stringify(this.settings())) throw new Error('lark_configuration_changed');
-      const pending: Array<{ key: string; disposition: SignalDisposition }> = [];
-      const lines: object[] = [];
+      const pending: Array<{ key: string; lines: object[]; disposition: SignalDisposition }> = [];
+      const visited = new Set<string>();
       for (const signal of signals) {
         const key = signalKey(signal);
+        if (visited.has(key)) continue;
+        visited.add(key);
         const reason = filterReason(signal, this.settings(), this.identity, Boolean(signal.thread && this.store.subscribedTodos(signal.thread, this.now()).length));
-        this.store.insertSignal(key, signal, reason ? { outcome: 'filtered', reason } : { outcome: 'router', pending: true }, this.now().toISOString());
-        // Recheck after each awaited delivery: an overlapping input cannot dispatch twice.
+        this.store.insertSignal(key, signal, reason ? { outcome: 'filtered', reason } : { outcome: 'router', pending: true }, this.now().toISOString(), this.routerScope());
         const record = this.archiveMeeting(key);
-        if (!record.disposition.pending || pending.some(p => p.key === key)) continue;
+        if (!record.disposition.pending) {
+          if (record.disposition.outcome === 'unconfirmed') this.recoverRouterDelivery(record);
+          continue;
+        }
+        if (this.recoverRouterDelivery(record)) continue;
+        const saved = this.store.routerSignals.intake(key)?.notice;
+        if (saved) {
+          pending.push({ key, lines: saved, disposition: record.disposition });
+          continue;
+        }
         const result = await this.route(record.payload as LarkSignal, this.now(), record.disposition);
-        lines.push(...result.lines);
-        this.store.updateSignalDisposition(key, result.disposition, this.now().toISOString());
-        pending.push({ key, disposition: result.disposition });
+        this.store.transaction(() => {
+          this.store.routerSignals.keepNotice(key, result.lines);
+          this.store.updateSignalDisposition(key, result.disposition, this.now().toISOString());
+        });
+        pending.push({ key, lines: this.store.routerSignals.intake(key)?.notice!, disposition: result.disposition });
       }
-      const routed = lines.length ? await this.personal.router.receiveSignals(lines.map(s => JSON.stringify(s)).join('\n')) : null;
-      for (const { key, disposition } of pending) this.store.updateSignalDisposition(key, { ...disposition,
-        ...(disposition.outcome === 'router' && routed ? { threadId: routed.threadId } : {}), pending: false }, this.now().toISOString());
-      return pending.length;
+      let batch = pending.filter(item => item.lines.length);
+      let accepted = pending.length - batch.length;
+      while (batch.length) {
+        try {
+          await this.personal.router.receiveSignals(batch.flatMap(item => item.lines).map(s => JSON.stringify(s)).join('\n'), batch.map(item => item.key));
+          accepted += batch.length;
+          break;
+        } catch (err) {
+          if (!(err instanceof RouterSignalConflict) || !batch.some(item => item.key === err.key)) throw err;
+          // Another receiver committed after this batch was built. Still submit the independent remainder.
+          batch = batch.filter(item => item.key !== err.key);
+        }
+      }
+      for (const item of pending) {
+        const record = this.store.getSignal(item.key)!;
+        if (item.lines.length) {
+          if (!this.recoverRouterDelivery(record, true))
+            this.saveRouterDisposition(record, { ...record.disposition, outcome: 'unconfirmed', reason: 'router-receipt-missing', pending: false });
+        } else this.store.updateSignalDisposition(item.key, { ...record.disposition, pending: false });
+      }
+      return accepted;
     });
     this.receiving = next;
     return next;
   }
+  private routerSourceIsCurrent(record: SignalRecord, scope?: string): boolean {
+    const signal = record.payload as LarkSignal;
+    const watchedThread = Boolean(signal.thread && this.store.subscribedTodos(signal.thread, this.now()).length);
+    return scope === this.routerScope() && !filterReason(signal, this.settings(), this.identity, watchedThread);
+  }
+
+  checkRouterAdmission(threadId: string, keys: readonly string[]): void {
+    for (const key of keys) {
+      const record = this.store.getSignal(key);
+      if (threadId !== this.personal.router.status().threadId || !record ||
+          ['filtered', 'unconfirmed', 'withdrawn'].includes(record.disposition.outcome) || !this.routerSourceIsCurrent(record, this.store.routerSignals.intake(key)?.scope)) {
+        throw new RouterSignalConflict(key);
+      }
+    }
+  }
+
+  private saveRouterDisposition(record: SignalRecord, disposition: SignalDisposition): void {
+    this.store.updateSignalDisposition(record.key, disposition, this.now().toISOString());
+    if ((record.disposition.outcome === 'unconfirmed') !== (disposition.outcome === 'unconfirmed')) this.personal.manager.broadcastTodo();
+  }
+
+  /** A queued receipt is recoverable from the archive until the receiving turn actually starts. */
+  private recoverRouterDelivery(record: SignalRecord, justRouted = false): boolean {
+    let receipt = this.store.routerSignals.read(record.key);
+    const prior = record.disposition;
+    const intake = this.store.routerSignals.intake(record.key);
+    const signal = record.payload as LarkSignal;
+    if ((!receipt || receipt.state === 'queued') && intake && !this.routerSourceIsCurrent(record, intake.scope)) {
+      this.saveRouterDisposition(record, { ...prior, outcome: 'unconfirmed', reason: 'router-scope-changed', pending: false });
+      return true;
+    }
+    let disposition: SignalDisposition;
+    if (!receipt) {
+      const router = intake?.threadId ?? this.personal.router.status().threadId;
+      const ids = router && (signal.source.type === 'lark-message' || signal.source.type === 'lark-flag')
+        ? this.store.routerSignals.sourceProposals(signal.source.ref, router) : [];
+      if (intake?.threadId && intake.turnId) {
+        receipt = this.store.routerSignals.restoreStarted(record.key, intake.threadId, intake.turnId, ids.length === 1 ? ids[0] : null);
+      }
+      if (!receipt) {
+        const directory = this.personal.directory();
+        if (intake && !intake.turnId && !ids.length && directory && !routerAttemptExists(directory, record.key)) return false;
+        this.saveRouterDisposition(record, { ...prior, outcome: 'unconfirmed', threadId: router ?? undefined,
+          reason: ids.length ? 'original-proposal-found' : 'router-receipt-missing', matterIds: ids, pending: false });
+        return true;
+      }
+    }
+    if (receipt.state === 'queued') {
+      if (prior.outcome === 'unconfirmed') return true;
+      const directory = this.personal.directory();
+      if (!directory || routerAttemptExists(directory, record.key)) {
+        disposition = { ...prior, outcome: 'unconfirmed', threadId: receipt.threadId, reason: 'router-attempt-unconfirmed', pending: false };
+      } else if (receipt.threadId !== this.personal.router.status().threadId) {
+        disposition = { ...prior, outcome: 'unconfirmed', reason: 'router-target-changed', pending: false };
+      } else if (justRouted || this.personal.manager.queuedRouterSignal(receipt.threadId, record.key)) {
+        disposition = { ...prior, threadId: receipt.threadId, pending: true };
+      } else return false;
+    } else if (receipt.state === 'withdrawn') {
+      disposition = { ...prior, outcome: 'withdrawn', threadId: receipt.threadId, pending: false };
+    } else if (!this.store.routerSignals.hasTurn(record.key, receipt)) {
+      disposition = { ...prior, outcome: 'unconfirmed', threadId: receipt.threadId, reason: 'original-turn-missing', pending: false };
+    } else if (receipt.todoWithdrawn) {
+      disposition = { ...prior, outcome: 'withdrawn', threadId: receipt.threadId, reason: 'original-proposal-withdrawn', pending: false };
+    } else if (receipt.todoId && !this.store.routerSignals.sourceProposals(signal.source.ref, receipt.threadId).includes(receipt.todoId)) {
+      disposition = { ...prior, outcome: 'unconfirmed', threadId: receipt.threadId, reason: 'original-proposal-missing', pending: false };
+    } else if (!receipt.todoId && this.store.routerSignals.interrupted(receipt)) {
+      disposition = { ...prior, outcome: 'unconfirmed', threadId: receipt.threadId, reason: 'router-turn-interrupted', pending: false };
+    } else {
+      const delivered = prior.deliveries?.length;
+      disposition = { ...prior, outcome: delivered ? 'delivered' : 'router', reason: undefined,
+        ...(delivered ? {} : { threadId: receipt.threadId }), pending: false };
+    }
+    this.saveRouterDisposition(record, disposition);
+    return true;
+  }
+
   /** Delivery is best effort; successful fan-out survives a failed Router notice. */
   private async route(signal: LarkSignal, now: Date, previous: SignalDisposition): Promise<{ lines: object[]; disposition: SignalDisposition }> {
     const subscribed = signal.thread ? this.store.subscribedTodos(signal.thread, now) : [];
@@ -611,9 +729,9 @@ export class LarkChannel {
         for (const signal of fresh) {
           const key = signalKey(signal);
           const record = this.store.getSignal(key);
-          if (record && !record.disposition.pending) continue;
+          if (record && !record.disposition.pending && record.disposition.outcome !== 'unconfirmed') continue;
           if (seen.has(key) && !record) {
-            this.store.insertSignal(key, signal, { outcome: 'router', reason: 'legacy-seen' }, at.toISOString());
+            if (this.store.insertSignal(key, signal, { outcome: 'unconfirmed', reason: 'legacy-seen' }, at.toISOString())) this.personal.manager.broadcastTodo();
             continue;
           }
           if (!unique.has(key) || filterReason(unique.get(key)!, settings, this.identity, false)) unique.set(key, signal);
@@ -630,8 +748,11 @@ export class LarkChannel {
       }
       cursor.seen = [...seen];
       await mkdir(dirname(file), { recursive: true });
-      await writeFile(`${file}.tmp`, JSON.stringify(cursor), { mode: 0o600 });
-      await rename(`${file}.tmp`, file);
+      const temporary = file + '.' + randomUUID() + '.tmp';
+      try {
+        await writeFile(temporary, JSON.stringify(cursor), { mode: 0o600, flag: 'wx' });
+        await rename(temporary, file);
+      } finally { await rm(temporary, { force: true }); }
     } catch (e) {
       const message = (e as Error).message;
       failure = e instanceof HttpError || /^(cli_|lark_)[a-z_]+$/.test(message) ? message : 'lark_read_failed';

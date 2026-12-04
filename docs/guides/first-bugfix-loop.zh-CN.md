@@ -9,7 +9,7 @@
 
 已经在用 Codex `/goal`？给长任务加上 LoopX 前，先看[值得比较什么](#when-to-use-loopx)。
 
-练习需要 Python 3.11+。使用 LoopX 还需要 Node.js 22.22.3+（推荐 24 LTS）、
+练习需要 Python 3.11+。使用 LoopX 还需要 Node.js 24.21.0+（24 LTS）、
 LoopX，以及你已经在用的 Agent 宿主。练习测试只用 Python 标准库，不需要模型。
 
 ## 1. 准备一个可以丢弃的小项目

@@ -93,6 +93,7 @@ class ACPStdioAdapter:
     _oar_client: OarSessionClient | None = field(default=None, repr=False)
     _oar_session_key: str | None = field(default=None, repr=False)
     _oar_runtime_id: str | None = field(default=None, repr=False)
+    _oar_unhealthy: bool = field(default=False, repr=False)
     _write_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _request_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _pending: list[dict[str, Any]] = field(default_factory=list, repr=False)
@@ -100,6 +101,100 @@ class ACPStdioAdapter:
     @property
     def upstream_thread_id(self) -> str:
         return self.session_id
+
+    @classmethod
+    def _oar_session_config_options(cls, opened: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """Project real OAR-observed ACP configuration and model/effort readbacks.
+
+        Never echoes requested configuration values; only confirmed facts returned
+        by the OAR session owner (`config_options`, `models`, `model`, `effort`)
+        populate `session_config_options`.
+        """
+        options: dict[str, dict[str, Any]] = {}
+        raw_config_options = opened.get("config_options")
+        if isinstance(raw_config_options, list):
+            options = cls._session_config_options({"configOptions": raw_config_options})
+
+        raw_models = opened.get("models")
+        if isinstance(raw_models, dict) and not any(
+            opt.get("category") == "model" for opt in options.values()
+        ) and "model" not in options:
+            choices: list[dict[str, str]] = []
+            raw_available = raw_models.get("availableModels")
+            if isinstance(raw_available, list):
+                for entry in raw_available:
+                    if not isinstance(entry, dict):
+                        continue
+                    model_id = entry.get("modelId") or entry.get("id") or entry.get("value")
+                    if isinstance(model_id, str) and model_id.strip() and len(model_id) <= 160:
+                        val = model_id.strip()
+                        choices.append({
+                            "value": val,
+                            "label": _compact_label(entry.get("name") or entry.get("label") or val, fallback=val),
+                        })
+            raw_current = raw_models.get("currentModelId")
+            selected_model = raw_current.strip() if isinstance(raw_current, str) and len(raw_current.strip()) <= 160 else ""
+            if choices or selected_model:
+                options["model"] = {
+                    "label": "Model",
+                    "category": "model",
+                    "selected": selected_model,
+                    "options": choices,
+                }
+
+        cls._merge_oar_observed_values(
+            options,
+            observed_model=opened.get("model"),
+            observed_effort=opened.get("effort"),
+        )
+        return options
+
+    @staticmethod
+    def _merge_oar_observed_values(
+        options: dict[str, dict[str, Any]],
+        *,
+        observed_model: object = None,
+        observed_effort: object = None,
+    ) -> bool:
+        changed = False
+        if isinstance(observed_model, str) and observed_model.strip():
+            clean_model = observed_model.strip()[:160]
+            model_key = next(
+                (key for key, opt in options.items() if opt.get("category") == "model"),
+                "model" if "model" in options else None,
+            )
+            if model_key is not None:
+                if options[model_key].get("selected") != clean_model:
+                    options[model_key] = {**options[model_key], "selected": clean_model}
+                    changed = True
+            else:
+                options["model"] = {
+                    "label": "Model",
+                    "category": "model",
+                    "selected": clean_model,
+                    "options": [{"value": clean_model, "label": clean_model}],
+                }
+                changed = True
+
+        if isinstance(observed_effort, str) and observed_effort.strip():
+            clean_effort = observed_effort.strip()[:160]
+            effort_key = next(
+                (key for key, opt in options.items() if opt.get("category") == "thought_level"),
+                None,
+            )
+            if effort_key is not None:
+                if options[effort_key].get("selected") != clean_effort:
+                    options[effort_key] = {**options[effort_key], "selected": clean_effort}
+                    changed = True
+            else:
+                options["reasoning_effort"] = {
+                    "label": "Reasoning Effort",
+                    "category": "thought_level",
+                    "selected": clean_effort,
+                    "options": [{"value": clean_effort, "label": clean_effort}],
+                }
+                changed = True
+        return changed
 
     @classmethod
     def _start_via_oar(
@@ -137,17 +232,29 @@ class ACPStdioAdapter:
                 timeout=startup_timeout_sec or ACP_SESSION_STARTUP_TIMEOUT_DEFAULT_SEC,
             )
         except OarHostError as exc:
+            if exc.code in {"oar_unsupported_session_option", "oar_model_confirmation_failed"}:
+                summary = f"OAR ACP runtime '{runtime_id}' rejected the requested configuration: {exc}"
+                raise CodexChatAgentError(
+                    summary,
+                    error_code="unsupported_configuration",
+                    gate=_host_tool_gate(summary, "Choose a supported model and reasoning effort, then retry."),
+                ) from exc
             raise cls._provider_error(
                 f"OAR ACP runtime '{runtime_id}' could not start: {exc}",
                 "Check the local agent binary and authentication, then retry.",
             ) from exc
+        raw_agent_caps = opened.get("agent_capabilities")
+        agent_caps: dict[str, Any] = dict(raw_agent_caps) if isinstance(raw_agent_caps, dict) else {}
+        agent_caps.setdefault("loadSession", True)
+        agent_caps["oar_runtime_id"] = runtime_id
         return cls(
             process=None,
             messages=queue.Queue(),
             session_id=str(opened.get("native_session_id") or opened["session_key"]),
             work_dir=work_dir,
             agent_work_dir=agent_work_dir,
-            agent_capabilities={"loadSession": True, "oar_runtime_id": runtime_id},
+            agent_capabilities=agent_caps,
+            session_config_options=cls._oar_session_config_options(opened),
             execution_mode=execution_mode,
             startup_timeout_sec=startup_timeout_sec or ACP_INITIALIZE_TIMEOUT_DEFAULT_SEC,
             idle_timeout_sec=idle_timeout_sec,
@@ -473,6 +580,59 @@ class ACPStdioAdapter:
             finally:
                 self.current_request_id = None
 
+    def _raise_for_oar_outcome(self, res: dict[str, Any]) -> None:
+        run_kind = str(res.get("kind") or "")
+        raw_outcome = res.get("outcome")
+        outcome: dict[str, Any] = raw_outcome if isinstance(raw_outcome, dict) else {}
+        raw_failure = res.get("loopx_failure")
+        loopx_failure: dict[str, Any] = raw_failure if isinstance(raw_failure, dict) else {}
+
+        if run_kind == "rejected":
+            reason = str(res.get("reason") or res.get("code") or "prompt rejected").strip()
+            raise self._runtime_error(f"ACP Agent rejected prompt: {reason}", error_code="protocol_error")
+
+        if outcome.get("kind") == "failed":
+            failure_class = str(outcome.get("failure") or loopx_failure.get("failure_class") or "")
+            failure_kind = str(loopx_failure.get("failure_kind") or "")
+            reason = str(outcome.get("reason") or loopx_failure.get("reason") or "").strip()
+            label = failure_class or failure_kind or "error"
+            detail = f"ACP Agent turn failed ({label}): {reason}" if reason else f"ACP Agent turn failed ({label})."
+            if (
+                failure_class == "runtime_exited"
+                or failure_kind == "transport_lost"
+                or loopx_failure.get("session_invalidated") is True
+            ):
+                self._oar_unhealthy = True
+                raise self._runtime_error(detail, error_code="transport_disconnected")
+            if failure_class == "auth" or failure_kind == "auth_failed":
+                raise self._provider_error(detail, "Check the owner-local ACP agent authentication, then retry.")
+            if failure_class == "rate_limited" or failure_kind == "rate_limited":
+                raise CodexChatAgentError(
+                    detail,
+                    error_code="rate_limited",
+                    gate=_host_tool_gate(detail, "Wait briefly and retry in the same session."),
+                )
+            if failure_class in {"quota", "billing"} or failure_kind == "quota_exhausted":
+                raise CodexChatAgentError(
+                    detail,
+                    error_code="quota_exhausted",
+                    gate=_host_tool_gate(detail, "Check account quota or select another healthy Agent endpoint."),
+                )
+            if failure_class in {"overloaded", "provider"} or failure_kind == "provider_overloaded":
+                raise self._provider_error(detail, "Retry in the same session or select another healthy Agent endpoint.")
+            if failure_class in {
+                "model_unavailable",
+                "input_too_large",
+                "model_refused",
+                "invalid_request",
+                "output_schema",
+            } or failure_kind == "contract_rejected":
+                raise self._runtime_error(detail, error_code="protocol_error")
+            raise self._runtime_error(detail, error_code="provider_unavailable")
+
+        if run_kind == "interrupted" or outcome.get("kind") == "interrupted":
+            raise self._runtime_error("ACP Agent turn was interrupted.", error_code="interrupted")
+
     def _start_turn_via_oar(self, message: str, event_sink: EventSink) -> dict[str, Any]:
         assert self._oar_client is not None and self._oar_session_key is not None
         event_sink("turn.started", {"upstream_turn_id": self.session_id})
@@ -484,7 +644,13 @@ class ACPStdioAdapter:
         def on_event(event: dict[str, object]) -> None:
             nonlocal visible_delta_count
             kind = str(event.get("kind") or "")
-            if kind == "text_delta":
+            if kind == "model":
+                if self._merge_oar_observed_values(self.session_config_options, observed_model=event.get("model")):
+                    event_sink("agent.model_config", {"model_id": self.current_model_id, **self.model_settings})
+            elif kind == "effort":
+                if self._merge_oar_observed_values(self.session_config_options, observed_effort=event.get("effort")):
+                    event_sink("agent.model_config", {"model_id": self.current_model_id, **self.model_settings})
+            elif kind == "text_delta":
                 chunk = str(event.get("text") or "")
                 parts.append(chunk)
                 visible = display_filter.feed(chunk)
@@ -519,7 +685,18 @@ class ACPStdioAdapter:
                     summary, error_code="hard_timeout",
                     gate=_host_tool_gate(summary, "Interrupt the turn or retry in the same session."),
                 ) from exc
+            if exc.code in {"oar_session_not_found", "oar_session_unavailable", "oar_session_archived"} or exc.failure_kind == "transport_lost":
+                self._oar_unhealthy = True
             raise self._runtime_error(f"ACP Agent failed: {exc}") from exc
+
+        if self._merge_oar_observed_values(
+            self.session_config_options,
+            observed_model=res.get("model"),
+            observed_effort=res.get("effort"),
+        ):
+            event_sink("agent.model_config", {"model_id": self.current_model_id, **self.model_settings})
+
+        self._raise_for_oar_outcome(res)
 
         raw_response = "".join(parts) or str(res.get("text") or "")
         if not parts and raw_response:
@@ -675,5 +852,5 @@ class ACPStdioAdapter:
 
     def healthcheck(self) -> bool:
         if self._oar_session_key is not None:
-            return True
+            return not self._oar_unhealthy
         return self.process is not None and self.process.poll() is None

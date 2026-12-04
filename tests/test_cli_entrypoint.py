@@ -942,6 +942,18 @@ def test_quota_accounting_routes_skip_should_run_composition(tmp_path, monkeypat
 		assert payload.get("appended") is not True
 
 
+def test_selected_handler_renders_usage_without_full_fallback(tmp_path: Path) -> None:
+	row_path = tmp_path / "row.json"
+	row_path.write_text("[]", encoding="utf-8")
+	arguments = ["benchmark", "experiment-board-upsert", "--goal-id", "fixture",
+		"--project", str(tmp_path), "--row-json", str(row_path), "--format", "json"]
+	selected = run_cli_main("loopx.entrypoint", arguments, forbidden_modules=("loopx.cli",))
+	full = run_cli_main("loopx.cli", arguments)
+	assert selected.returncode == full.returncode == 2, selected.stderr
+	assert "invalid benchmark experiment board input" in full.stderr
+	assert (selected.stdout, selected.stderr) == (full.stdout, full.stderr)
+
+
 def test_selected_parser_matches_full_help_and_diagnostics() -> None:
 	argv_cases = [
 		*[[command, flag] for command in ("bootstrap", "connect", "configure-goal")

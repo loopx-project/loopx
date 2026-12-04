@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 import threading
+import time
 from typing import Any
 import uuid
 
@@ -39,7 +40,12 @@ SEGMENT_HANDOFF_GRACE_SEC = 5.0
 @dataclass
 class _SegmentSlot:
     thread: threading.Thread | None = None
+    active: bool = False
+    done: threading.Event = field(default_factory=threading.Event)
     interrupted: bool = False
+
+    def is_active(self) -> bool:
+        return self.active or (self.thread is not None and self.thread.is_alive())
 
 
 @dataclass
@@ -92,28 +98,43 @@ class DshChatAdapter:
         return f"{self.objective.strip()}{history_block}\n\n{_turn_prompt(message)}"
 
     def _claim_segment_slot(self) -> _SegmentSlot:
-        with self._slot_lock:
-            previous = self._slot
-            thread = previous.thread if previous is not None else None
-            if thread is not None and thread.is_alive():
-                thread.join(SEGMENT_HANDOFF_GRACE_SEC)
-                if thread.is_alive():
-                    raise CodexChatAgentError(
-                        "The managed host is still running the previous segment; "
-                        "a second executor for this binding is refused.",
-                        gate=None,
-                        error_code=MANAGED_HOST_CHAT_SEGMENT_IN_FLIGHT,
-                    )
-            slot = _SegmentSlot()
-            self._slot = slot
-            return slot
+        deadline = time.monotonic() + SEGMENT_HANDOFF_GRACE_SEC
+        while True:
+            with self._slot_lock:
+                previous = self._slot
+                if previous is None or not previous.is_active():
+                    slot = _SegmentSlot(active=True)
+                    self._slot = slot
+                    return slot
+                prev_thread = previous.thread
+                prev_done = previous.done
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CodexChatAgentError(
+                    "The managed host is still running the previous segment; "
+                    "a second executor for this binding is refused.",
+                    gate=None,
+                    error_code=MANAGED_HOST_CHAT_SEGMENT_IN_FLIGHT,
+                )
+            if prev_thread is not None and prev_thread.is_alive():
+                prev_thread.join(remaining)
+            else:
+                prev_done.wait(remaining)
 
-    def _run_oar_turn(self, prompt: str, budget: Mapping[str, Any], event_sink: EventSink) -> dict[str, Any]:
+    def _run_oar_turn(
+        self,
+        prompt: str,
+        budget: Mapping[str, Any],
+        event_sink: EventSink,
+        slot: _SegmentSlot,
+    ) -> dict[str, Any]:
         client = self.oar_client or default_oar_client()
         segment_env = {**dict(self.credential or {}), **STEWARD_SEGMENT_ENV}
         dsh_home = resolve_dsh_home(self.work_dir)
         dsh_home.mkdir(parents=True, exist_ok=True)
-        if self._oar_session_key is None:
+        with self._slot_lock:
+            session_key = self._oar_session_key
+        if session_key is None:
             open_params = build_oar_dsh_session_params(
                 provider=self.provider,
                 model=self.model,
@@ -126,21 +147,33 @@ class DshChatAdapter:
                 env=segment_env,
             )
             opened = client.open_session(open_params)
-            self._oar_session_key = str(opened["session_key"])
+            session_key = str(opened["session_key"])
             native_id = str(opened.get("native_session_id") or "")
-            if native_id:
-                self.session_id = native_id
+            with self._slot_lock:
+                self._oar_session_key = session_key
+                if native_id:
+                    self.session_id = native_id
+                already_interrupted = slot.interrupted
+            if already_interrupted:
+                return {
+                    "final_response": "",
+                    "finish_reason": "interrupted",
+                    "events": [],
+                    "_streamed_visible": False,
+                }
 
         display_filter = VisibleResponseStreamFilter(protected_paths=[self.work_dir])
         streamed_visible = False
 
         def on_stream_event(event: dict[str, object]) -> None:
             nonlocal streamed_visible
+            if slot.interrupted:
+                return
             kind = str(event.get("kind") or "")
             if kind == "text_delta":
                 delta = str(event.get("text") or "")
                 visible = display_filter.feed(delta)
-                if visible:
+                if visible and not slot.interrupted:
                     streamed_visible = True
                     event_sink("answer.delta", {"text": visible})
             elif kind == "reasoning":
@@ -149,7 +182,7 @@ class DshChatAdapter:
         try:
             res = client.prompt_stream(
                 {
-                    "sessionKey": self._oar_session_key,
+                    "sessionKey": session_key,
                     "input": prompt,
                     "timeoutMs": int(max(1.0, self.timeout_sec) * 1000),
                 },
@@ -169,12 +202,21 @@ class DshChatAdapter:
                 error_code=MANAGED_HOST_CHAT_FAILED,
             ) from exc
 
-        tail = display_filter.finish()
-        if tail:
-            streamed_visible = True
-            event_sink("answer.delta", {"text": tail})
         raw_outcome = res.get("outcome")
         outcome: dict[str, Any] = raw_outcome if isinstance(raw_outcome, dict) else {}
+        if slot.interrupted or res.get("kind") == "interrupted" or outcome.get("kind") == "interrupted":
+            with self._slot_lock:
+                slot.interrupted = True
+            return {
+                "final_response": str(res.get("text") or ""),
+                "finish_reason": "interrupted",
+                "events": [],
+                "_streamed_visible": streamed_visible,
+            }
+        tail = display_filter.finish()
+        if tail and not slot.interrupted:
+            streamed_visible = True
+            event_sink("answer.delta", {"text": tail})
         if outcome.get("kind") == "failed":
             if outcome.get("failure") == "limit_reached":
                 return {
@@ -255,58 +297,63 @@ class DshChatAdapter:
 
     def start_turn(self, message: str, event_sink: EventSink) -> dict[str, Any]:
         slot = self._claim_segment_slot()
-        budget = dsh_output_token_budget(self.max_tokens)
-        if not budget["valid"]:
-            raise CodexChatAgentError(
-                "The managed host requires a positive per-request output-token limit.",
-                gate=None,
-                error_code="invalid_output_token_limit",
+        try:
+            budget = dsh_output_token_budget(self.max_tokens)
+            if not budget["valid"]:
+                raise CodexChatAgentError(
+                    "The managed host requires a positive per-request output-token limit.",
+                    gate=None,
+                    error_code="invalid_output_token_limit",
+                )
+            event_sink("turn.started", {"upstream_turn_id": self.session_id})
+            event_sink("agent.phase", {"phase": "managed_host_segment", "label": "正在托管宿主上处理"})
+            prompt = self._prompt(message)
+            outcome = (
+                self._run_oar_turn(prompt, budget, event_sink, slot)
+                if self.runner is None
+                else self._run_custom_runner(prompt, budget, slot)
             )
-        event_sink("turn.started", {"upstream_turn_id": self.session_id})
-        event_sink("agent.phase", {"phase": "managed_host_segment", "label": "正在托管宿主上处理"})
-        prompt = self._prompt(message)
-        outcome = (
-            self._run_oar_turn(prompt, budget, event_sink)
-            if self.runner is None
-            else self._run_custom_runner(prompt, budget, slot)
-        )
-        budget_state = terminal_output_budget_state(outcome)
-        if budget_state is not None:
-            raise CodexChatAgentError(
-                "The managed host exhausted its per-request output budget. "
-                "No answer was accepted; inspect the session before a bounded recovery.",
-                gate=None,
-                error_code=f"dsh_output_budget_exhausted_{budget_state}",
+            budget_state = terminal_output_budget_state(outcome)
+            if budget_state is not None:
+                raise CodexChatAgentError(
+                    "The managed host exhausted its per-request output budget. "
+                    "No answer was accepted; inspect the session before a bounded recovery.",
+                    gate=None,
+                    error_code=f"dsh_output_budget_exhausted_{budget_state}",
+                )
+            raw = str(outcome.get("final_response") or "").strip()
+            if not raw:
+                raise CodexChatAgentError(
+                    "The managed host returned no answer for this segment.",
+                    gate=None,
+                    error_code=MANAGED_HOST_CHAT_FAILED,
+                )
+            response = parse_agent_response(
+                raw,
+                protected_paths=[self.work_dir],
+                team_plan_context=getattr(self, "team_plan_context", None),
             )
-        raw = str(outcome.get("final_response") or "").strip()
-        if not raw:
-            raise CodexChatAgentError(
-                "The managed host returned no answer for this segment.",
-                gate=None,
-                error_code=MANAGED_HOST_CHAT_FAILED,
-            )
-        response = parse_agent_response(
-            raw,
-            protected_paths=[self.work_dir],
-            team_plan_context=getattr(self, "team_plan_context", None),
-        )
-        if slot.interrupted:
+            if slot.interrupted:
+                return response
+            self.history.extend([
+                {"role": "user", "content": message},
+                {"role": "assistant", "content": str(response.get("message") or "")},
+            ])
+            del self.history[:-HISTORY_LIMIT]
+            if not outcome.get("_streamed_visible"):
+                event_sink("answer.delta", {"text": str(response.get("message") or "")})
+            event_sink("answer.final", {"response": response})
             return response
-        self.history.extend([
-            {"role": "user", "content": message},
-            {"role": "assistant", "content": str(response.get("message") or "")},
-        ])
-        del self.history[:-HISTORY_LIMIT]
-        if not outcome.get("_streamed_visible"):
-            event_sink("answer.delta", {"text": str(response.get("message") or "")})
-        event_sink("answer.final", {"response": response})
-        return response
+        finally:
+            with self._slot_lock:
+                slot.active = False
+                slot.done.set()
 
     def interrupt_turn(self, turn_id: str | None = None) -> None:
         del turn_id
         with self._slot_lock:
             slot = self._slot
-            if slot is not None and slot.thread is not None and slot.thread.is_alive():
+            if slot is not None and slot.is_active():
                 slot.interrupted = True
             session_key = self._oar_session_key
         if session_key is not None:

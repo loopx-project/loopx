@@ -50,6 +50,15 @@ def _args(*, suppress_external_sinks: bool = False) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _validated_writeback():
+    return {
+        "ok": True,
+        "appended": True,
+        "dry_run": False,
+        "classification": "validated",
+    }
+
+
 @pytest.mark.parametrize(
     ("gate_sync", "expected_exit", "expected_ok"),
     [
@@ -92,12 +101,7 @@ def test_refresh_state_applies_goal_channel_delivery_postcondition(
     monkeypatch.setattr(
         project_lifecycle_refresh_state,
         "refresh_state_run",
-        lambda **kwargs: {
-            "ok": True,
-            "appended": True,
-            "dry_run": False,
-            "classification": "validated",
-        },
+        lambda **kwargs: _validated_writeback(),
     )
     monkeypatch.setattr(
         project_lifecycle_refresh_state,
@@ -141,12 +145,7 @@ def test_refresh_state_forwards_external_sink_suppression(
     monkeypatch.setattr(
         project_lifecycle_refresh_state,
         "refresh_state_run",
-        lambda **kwargs: {
-            "ok": True,
-            "appended": True,
-            "dry_run": False,
-            "classification": "validated",
-        },
+        lambda **kwargs: _validated_writeback(),
     )
     monkeypatch.setattr(
         project_lifecycle_refresh_state,
@@ -269,12 +268,7 @@ def test_refresh_state_redacts_goal_channel_exception_details(
     monkeypatch.setattr(
         project_lifecycle_refresh_state,
         "refresh_state_run",
-        lambda **kwargs: {
-            "ok": True,
-            "appended": True,
-            "dry_run": False,
-            "classification": "validated",
-        },
+        lambda **kwargs: _validated_writeback(),
     )
     monkeypatch.setattr(
         project_lifecycle_refresh_state,
@@ -502,12 +496,7 @@ def test_refresh_state_disabled_post_writeback_hook_has_zero_projection_calls(
     monkeypatch.setattr(
         project_lifecycle_refresh_state,
         "refresh_state_run",
-        lambda **kwargs: {
-            "ok": True,
-            "appended": True,
-            "dry_run": False,
-            "classification": "validated",
-        },
+        lambda **kwargs: _validated_writeback(),
     )
     monkeypatch.setattr(
         project_lifecycle_refresh_state,

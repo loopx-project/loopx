@@ -9,6 +9,10 @@
  * `reduceConversation` / `reduceTasks` projections across all OAR runtimes.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import type {
   AvailableInstallation,
   Runtime,
@@ -42,6 +46,7 @@ import type {
 } from "@botiverse/oar";
 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
+import { requireNonEmptyString } from "../runtime_decode.ts";
 import {
   createLoopbackCallbackTool,
   LoopxControlPlaneMcpBridge,
@@ -77,6 +82,7 @@ export interface OpenOarSessionParams {
   readonly provider?: string;
   readonly model?: string;
   readonly effort?: string;
+  readonly maxTokens?: number;
   readonly serviceTier?: string;
   readonly resume?: string;
   readonly fork?: SessionFork;
@@ -178,6 +184,142 @@ interface ManagedSessionEntry {
   readonly openedAtMs: number;
   lastActivityMs: number;
   activeTurnAbort: AbortController | null;
+  readonly expectedMaxTokens?: number;
+  readonly cleanupOverlay?: (() => void) | null;
+}
+
+interface DshMaxTokensOverlay {
+  readonly wrapperCommand: string;
+  readonly appliedPath: string;
+  readonly cleanup: () => void;
+}
+
+function shellQuoteSingle(raw: string): string {
+  return `'${raw.replaceAll("'", "'\\''")}'`;
+}
+
+function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxTokensOverlay {
+  const dir = mkdtempSync(path.join(tmpdir(), "loopx-oar-dsh-budget-"));
+  const cleanup = (): void => {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of private temporary overlay directory.
+    }
+  };
+  try {
+    const appliedPath = path.join(dir, "applied.ok");
+    const pluginPath = path.join(dir, "budget-overlay.mjs");
+    const patchPath = path.join(dir, "budget-patch.json");
+    const pluginSource = [
+      'import { writeFileSync } from "node:fs";',
+      'export const name = "loopx-dsh-max-tokens";',
+      "export function apply(ctx, config) {",
+      "  const limit = config?.maxTokens;",
+      '  if (!Number.isSafeInteger(limit) || limit <= 0 || typeof ctx?.on !== "function") {',
+      '    throw new Error("loopx-dsh-max-tokens requires positive safe integer maxTokens and Cordis ctx.on");',
+      "  }",
+      '  ctx.on("agent/request", async (_payload, next) => {',
+      "    const resolved = await next();",
+      "    return { ...resolved, maxTokens: limit };",
+      "  });",
+      '  if (typeof config?.appliedPath === "string" && config.appliedPath.length > 0) {',
+      '    writeFileSync(config.appliedPath, `${String(limit)}\\n`, { mode: 0o600 });',
+      "  }",
+      "}",
+      "",
+    ].join("\n");
+    writeFileSync(pluginPath, pluginSource, { mode: 0o600 });
+    writeFileSync(
+      patchPath,
+      JSON.stringify([
+        {
+          insert: [
+            {
+              id: "loopx-dsh-max-tokens",
+              name: pathToFileURL(pluginPath).href,
+              config: { maxTokens, appliedPath },
+            },
+          ],
+        },
+      ]),
+      { mode: 0o600 },
+    );
+    const wrapperPath = path.join(dir, process.platform === "win32" ? "dsh-wrapper.cmd" : "dsh-wrapper");
+    if (process.platform === "win32") {
+      const cmdEscapedReal = command.replaceAll('"', '""');
+      const cmdEscapedPatch = patchPath.replaceAll('"', '""');
+      const helperPath = path.join(dir, "dsh-wrapper.mjs");
+      writeFileSync(
+        helperPath,
+        [
+          'import { spawnSync } from "node:child_process";',
+          `const real = ${JSON.stringify(command)};`,
+          `const patch = ${JSON.stringify(patchPath)};`,
+          "const argv = process.argv.slice(2);",
+          'const args = argv.includes("--profile") ? [...argv, "--patch", patch] : argv;',
+          'const res = spawnSync(real, args, { stdio: "inherit" });',
+          "process.exit(res.status ?? 1);",
+          "",
+        ].join("\n"),
+        { mode: 0o600 },
+      );
+      void cmdEscapedReal;
+      void cmdEscapedPatch;
+      writeFileSync(
+        wrapperPath,
+        `@echo off\r\n"${process.execPath}" "${helperPath}" %*\r\n`,
+        { mode: 0o700 },
+      );
+    } else {
+      const quotedReal = shellQuoteSingle(command);
+      const quotedPatch = shellQuoteSingle(patchPath);
+      const wrapperSource = [
+        "#!/bin/sh",
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "--profile" ]; then',
+        `    exec ${quotedReal} "$@" --patch ${quotedPatch}`,
+        "  fi",
+        "done",
+        `exec ${quotedReal} "$@"`,
+        "",
+      ].join("\n");
+      writeFileSync(wrapperPath, wrapperSource, { mode: 0o700 });
+    }
+    return { wrapperCommand: wrapperPath, appliedPath, cleanup };
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+function assertDshRequestHeadersMatchBudget(
+  records: readonly RawEvent[],
+  startIndex: number,
+  expectedMaxTokens: number,
+): void {
+  for (let idx = startIndex; idx < records.length; idx += 1) {
+    const rec = records[idx] as unknown as {
+      readonly body?: {
+        readonly type?: unknown;
+        readonly native?: {
+          readonly data?: {
+            readonly header?: {
+              readonly config?: { readonly maxTokens?: unknown };
+            };
+          };
+        };
+      };
+    };
+    if (rec?.body?.type !== "session/event:request/header") continue;
+    const observed = rec.body.native?.data?.header?.config?.maxTokens;
+    if (observed !== expectedMaxTokens) {
+      throw new EffectRuntimeRequestError(
+        `DSH request header reported maxTokens=${String(observed)} instead of requested ${String(expectedMaxTokens)}`,
+        "oar_dsh_output_token_limit_unsupported",
+      );
+    }
+  }
 }
 
 export type RuntimeResolver = (runtimeId: string) => Promise<Runtime>;
@@ -185,6 +327,300 @@ export type StreamEventSink = (event: Record<string, unknown>) => void;
 
 const DEFAULT_MAX_BUFFERED_RECORDS = 4_096;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VALID_PERMISSION_MODES = new Set<string>([
+  "read_only",
+  "workspace_write",
+  "inherit",
+  "unrestricted_explicit",
+]);
+const VALID_TOOL_SCOPES = new Set<string>(["read_only", "disabled", "default"]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function optionalStringField(raw: Record<string, unknown>, snake: string, camel?: string): string | undefined {
+  const value = raw[snake] !== undefined ? raw[snake] : (camel ? raw[camel] : undefined);
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new EffectRuntimeRequestError(`${snake} must be a string`, "invalid_request");
+  }
+  return value;
+}
+
+function optionalBooleanField(raw: Record<string, unknown>, snake: string, camel?: string): boolean | undefined {
+  const value = raw[snake] !== undefined ? raw[snake] : (camel ? raw[camel] : undefined);
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "boolean") {
+    throw new EffectRuntimeRequestError(`${snake} must be a boolean`, "invalid_request");
+  }
+  return value;
+}
+
+function optionalNumberField(raw: Record<string, unknown>, snake: string, camel?: string): number | undefined {
+  const value = raw[snake] !== undefined ? raw[snake] : (camel ? raw[camel] : undefined);
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new EffectRuntimeRequestError(`${snake} must be a finite number`, "invalid_request");
+  }
+  return value;
+}
+
+function optionalStringArrayField(
+  raw: Record<string, unknown>,
+  snake: string,
+  camel?: string,
+): readonly string[] | undefined {
+  const value = raw[snake] !== undefined ? raw[snake] : (camel ? raw[camel] : undefined);
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+    throw new EffectRuntimeRequestError(`${snake} must be an array of strings`, "invalid_request");
+  }
+  return value as readonly string[];
+}
+
+export function decodeOpenSessionParams(raw: Record<string, unknown>): OpenOarSessionParams {
+  const runtimeId = requireNonEmptyString(
+    raw.runtime_id !== undefined ? raw.runtime_id : raw.runtimeId,
+    "runtime_id",
+  );
+  const cwd = requireNonEmptyString(raw.cwd, "cwd");
+  const sessionKey = optionalStringField(raw, "session_key", "sessionKey");
+  const rawPermissionMode = optionalStringField(raw, "permission_mode", "permissionMode");
+  if (rawPermissionMode !== undefined && !VALID_PERMISSION_MODES.has(rawPermissionMode)) {
+    throw new EffectRuntimeRequestError(
+      `Unsupported permission_mode '${rawPermissionMode}'`,
+      "invalid_request",
+    );
+  }
+  const rawUserQuestions = optionalStringField(raw, "user_questions", "userQuestions");
+  if (rawUserQuestions !== undefined && rawUserQuestions !== "host") {
+    throw new EffectRuntimeRequestError(
+      `Unsupported user_questions mode '${rawUserQuestions}'`,
+      "invalid_request",
+    );
+  }
+  const rawOutputSchema = raw.output_schema !== undefined ? raw.output_schema : raw.outputSchema;
+  if (rawOutputSchema !== undefined && rawOutputSchema !== null && !isPlainRecord(rawOutputSchema)) {
+    throw new EffectRuntimeRequestError("output_schema must be an object", "invalid_request");
+  }
+  const rawEnv = raw.env;
+  let env: Record<string, string | null> | undefined;
+  if (rawEnv !== undefined && rawEnv !== null) {
+    if (!isPlainRecord(rawEnv)) {
+      throw new EffectRuntimeRequestError("env must be an object", "invalid_request");
+    }
+    env = {};
+    for (const [k, v] of Object.entries(rawEnv)) {
+      if (v !== null && typeof v !== "string") {
+        throw new EffectRuntimeRequestError(`env.${k} must be a string or null`, "invalid_request");
+      }
+      env[k] = v;
+    }
+  }
+  const rawMcpServers = raw.mcp_servers !== undefined ? raw.mcp_servers : raw.mcpServers;
+  if (rawMcpServers !== undefined && rawMcpServers !== null && !Array.isArray(rawMcpServers)) {
+    throw new EffectRuntimeRequestError("mcp_servers must be an array", "invalid_request");
+  }
+  const rawFork = raw.fork;
+  if (rawFork !== undefined && rawFork !== null && !isPlainRecord(rawFork)) {
+    throw new EffectRuntimeRequestError("fork must be an object", "invalid_request");
+  }
+  const rawToolScope = optionalStringField(raw, "tool_scope", "toolScope");
+  if (rawToolScope !== undefined && !VALID_TOOL_SCOPES.has(rawToolScope)) {
+    throw new EffectRuntimeRequestError(
+      `Unsupported tool_scope '${rawToolScope}'`,
+      "invalid_request",
+    );
+  }
+  const rawSessionLogUpload = optionalStringField(raw, "session_log_upload", "sessionLogUpload");
+  if (rawSessionLogUpload !== undefined && rawSessionLogUpload !== "off") {
+    throw new EffectRuntimeRequestError(
+      `Unsupported session_log_upload '${rawSessionLogUpload}'`,
+      "invalid_request",
+    );
+  }
+  const rawNativeMemoryDefault = optionalStringField(raw, "native_memory_default", "nativeMemoryDefault");
+  if (rawNativeMemoryDefault !== undefined && rawNativeMemoryDefault !== "off") {
+    throw new EffectRuntimeRequestError(
+      `Unsupported native_memory_default '${rawNativeMemoryDefault}'`,
+      "invalid_request",
+    );
+  }
+  const rawCallbackTools = raw.callback_tools !== undefined ? raw.callback_tools : raw.callbackTools;
+  if (rawCallbackTools !== undefined && rawCallbackTools !== null && !Array.isArray(rawCallbackTools)) {
+    throw new EffectRuntimeRequestError("callback_tools must be an array", "invalid_request");
+  }
+  const rawScriptedTurns = raw.scripted_turns !== undefined ? raw.scripted_turns : raw.scriptedTurns;
+  if (rawScriptedTurns !== undefined && rawScriptedTurns !== null && !Array.isArray(rawScriptedTurns)) {
+    throw new EffectRuntimeRequestError("scripted_turns must be an array", "invalid_request");
+  }
+
+  return {
+    ...(sessionKey !== undefined ? { sessionKey } : {}),
+    runtimeId,
+    cwd,
+    ...(rawPermissionMode !== undefined ? { permissionMode: rawPermissionMode as LoopxPermissionMode } : {}),
+    ...(optionalStringField(raw, "provider") !== undefined ? { provider: optionalStringField(raw, "provider") } : {}),
+    ...(optionalStringField(raw, "model") !== undefined ? { model: optionalStringField(raw, "model") } : {}),
+    ...(optionalStringField(raw, "effort") !== undefined ? { effort: optionalStringField(raw, "effort") } : {}),
+    ...(optionalNumberField(raw, "max_tokens", "maxTokens") !== undefined
+      ? { maxTokens: optionalNumberField(raw, "max_tokens", "maxTokens") }
+      : {}),
+    ...(optionalStringField(raw, "service_tier", "serviceTier") !== undefined
+      ? { serviceTier: optionalStringField(raw, "service_tier", "serviceTier") }
+      : {}),
+    ...(optionalStringField(raw, "resume") !== undefined ? { resume: optionalStringField(raw, "resume") } : {}),
+    ...(rawFork ? { fork: rawFork as unknown as SessionFork } : {}),
+    ...(optionalStringField(raw, "name") !== undefined ? { name: optionalStringField(raw, "name") } : {}),
+    ...(optionalStringField(raw, "system_prompt", "systemPrompt") !== undefined
+      ? { systemPrompt: optionalStringField(raw, "system_prompt", "systemPrompt") }
+      : {}),
+    ...(optionalStringField(raw, "append_system_prompt", "appendSystemPrompt") !== undefined
+      ? { appendSystemPrompt: optionalStringField(raw, "append_system_prompt", "appendSystemPrompt") }
+      : {}),
+    ...(rawOutputSchema ? { outputSchema: rawOutputSchema } : {}),
+    ...(optionalStringArrayField(raw, "additional_directories", "additionalDirectories") !== undefined
+      ? { additionalDirectories: optionalStringArrayField(raw, "additional_directories", "additionalDirectories") }
+      : {}),
+    ...(optionalStringArrayField(raw, "disallowed_tools", "disallowedTools") !== undefined
+      ? { disallowedTools: optionalStringArrayField(raw, "disallowed_tools", "disallowedTools") }
+      : {}),
+    ...(rawToolScope !== undefined
+      ? { toolScope: rawToolScope as "read_only" | "disabled" | "default" }
+      : {}),
+    ...(optionalStringField(raw, "write_directory", "writeDirectory") !== undefined
+      ? { writeDirectory: optionalStringField(raw, "write_directory", "writeDirectory") }
+      : {}),
+    ...(optionalStringField(raw, "executable_path", "executablePath") !== undefined
+      ? { executablePath: optionalStringField(raw, "executable_path", "executablePath") }
+      : {}),
+    ...(env !== undefined ? { env } : {}),
+    ...(optionalStringArrayField(raw, "launch_args", "launchArgs") !== undefined
+      ? { launchArgs: optionalStringArrayField(raw, "launch_args", "launchArgs") }
+      : {}),
+    ...(Array.isArray(rawMcpServers) ? { mcpServers: rawMcpServers as readonly McpServer[] } : {}),
+    ...(optionalBooleanField(raw, "attach_control_plane_mcp", "attachControlPlaneMcp") !== undefined
+      ? { attachControlPlaneMcp: optionalBooleanField(raw, "attach_control_plane_mcp", "attachControlPlaneMcp") }
+      : {}),
+    ...(Array.isArray(rawCallbackTools)
+      ? { callbackTools: rawCallbackTools as readonly LoopbackCallbackToolConfig[] }
+      : {}),
+    ...(optionalNumberField(raw, "retained_bytes", "retainedBytes") !== undefined
+      ? { retainedBytes: optionalNumberField(raw, "retained_bytes", "retainedBytes") }
+      : {}),
+    ...(optionalBooleanField(raw, "goals") !== undefined ? { goals: optionalBooleanField(raw, "goals") } : {}),
+    ...(rawUserQuestions === "host" ? { userQuestions: "host" as const } : {}),
+    ...(optionalBooleanField(raw, "end_turn_processes_on_abort", "endTurnProcessesOnAbort") !== undefined
+      ? { endTurnProcessesOnAbort: optionalBooleanField(raw, "end_turn_processes_on_abort", "endTurnProcessesOnAbort") }
+      : {}),
+    ...(rawSessionLogUpload === "off" ? { sessionLogUpload: "off" as const } : {}),
+    ...(rawNativeMemoryDefault === "off" ? { nativeMemoryDefault: "off" as const } : {}),
+    ...(Array.isArray(rawScriptedTurns)
+      ? { scriptedTurns: rawScriptedTurns as OpenOarSessionParams["scriptedTurns"] }
+      : {}),
+  };
+}
+
+function decodeTurnGrantInput(raw: unknown): TurnCapabilityGrantInput {
+  if (!isPlainRecord(raw)) {
+    throw new EffectRuntimeRequestError("grant must be an object", "invalid_request");
+  }
+  const goalId = requireNonEmptyString(raw.goal_id !== undefined ? raw.goal_id : raw.goalId, "grant.goal_id");
+  const turnId = requireNonEmptyString(raw.turn_id !== undefined ? raw.turn_id : raw.turnId, "grant.turn_id");
+  const actorId = requireNonEmptyString(raw.actor_id !== undefined ? raw.actor_id : raw.actorId, "grant.actor_id");
+  const allowWrite = optionalBooleanField(raw, "allow_write", "allowWrite");
+  if (allowWrite === undefined) {
+    throw new EffectRuntimeRequestError("grant.allow_write must be a boolean", "invalid_request");
+  }
+  const goalInstanceId = optionalStringField(raw, "goal_instance_id", "goalInstanceId");
+  const leaseEpoch = optionalNumberField(raw, "lease_epoch", "leaseEpoch");
+  const sqliteAuthorityDir = optionalStringField(raw, "sqlite_authority_dir", "sqliteAuthorityDir");
+  return {
+    goalId,
+    ...(goalInstanceId !== undefined ? { goalInstanceId } : {}),
+    turnId,
+    actorId,
+    ...(leaseEpoch !== undefined ? { leaseEpoch } : {}),
+    allowWrite,
+    ...(sqliteAuthorityDir !== undefined ? { sqliteAuthorityDir } : {}),
+  };
+}
+
+export function decodeSendPromptParams(raw: Record<string, unknown>): SendPromptParams {
+  const sessionKey = requireNonEmptyString(
+    raw.session_key !== undefined ? raw.session_key : raw.sessionKey,
+    "session_key",
+  );
+  const input = requireNonEmptyString(raw.input, "input");
+  const inputId = optionalStringField(raw, "input_id", "inputId");
+  const timeoutMs = optionalNumberField(raw, "timeout_ms", "timeoutMs");
+  if (timeoutMs !== undefined && timeoutMs <= 0) {
+    throw new EffectRuntimeRequestError("timeout_ms must be a positive number", "invalid_request");
+  }
+  const grant = raw.grant !== undefined && raw.grant !== null ? decodeTurnGrantInput(raw.grant) : undefined;
+  return {
+    sessionKey,
+    input,
+    ...(inputId !== undefined ? { inputId } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(grant !== undefined ? { grant } : {}),
+  };
+}
+
+export function decodeAnswerQuestionParams(raw: Record<string, unknown>): AnswerQuestionParams {
+  const sessionKey = requireNonEmptyString(
+    raw.session_key !== undefined ? raw.session_key : raw.sessionKey,
+    "session_key",
+  );
+  const requestId = requireNonEmptyString(
+    raw.request_id !== undefined ? raw.request_id : raw.requestId,
+    "request_id",
+  );
+  const rawAnswer = raw.answer;
+  if (!isPlainRecord(rawAnswer)) {
+    throw new EffectRuntimeRequestError("answer must be an object", "invalid_request");
+  }
+  const kind = rawAnswer.kind;
+  if (kind === "declined") {
+    const reason = optionalStringField(rawAnswer, "reason");
+    return {
+      sessionKey,
+      requestId,
+      answer: { kind: "declined", ...(reason !== undefined ? { reason } : {}) },
+    };
+  }
+  if (kind === "answered") {
+    const rawAnswers = rawAnswer.answers;
+    if (!isPlainRecord(rawAnswers)) {
+      throw new EffectRuntimeRequestError("answer.answers must be an object", "invalid_request");
+    }
+    const answers: Record<string, { readonly selected?: readonly string[]; readonly text?: string }> = {};
+    for (const [questionId, value] of Object.entries(rawAnswers)) {
+      if (!isPlainRecord(value)) {
+        throw new EffectRuntimeRequestError(
+          `answer.answers.${questionId} must be an object`,
+          "invalid_request",
+        );
+      }
+      const selected = optionalStringArrayField(value, "selected");
+      const text = optionalStringField(value, "text");
+      answers[questionId] = {
+        ...(selected !== undefined ? { selected } : {}),
+        ...(text !== undefined ? { text } : {}),
+      };
+    }
+    return {
+      sessionKey,
+      requestId,
+      answer: { kind: "answered", answers },
+    };
+  }
+  throw new EffectRuntimeRequestError(
+    "answer.kind must be 'answered' or 'declined'",
+    "invalid_request",
+  );
+}
 
 /**
  * OAR requires every `inputId` to be a valid UUID. Pass valid UUIDs through
@@ -208,6 +644,34 @@ function failureAdviceSummary(outcome: TurnOutcome): unknown {
     return failureAdvice(outcome.failure);
   }
   return null;
+}
+
+function extractAcpHandshakeMetadata(records: readonly RawEvent[]): {
+  readonly configOptions: readonly unknown[] | null;
+  readonly models: Readonly<Record<string, unknown>> | null;
+  readonly agentCapabilities: Readonly<Record<string, unknown>> | null;
+} {
+  let configOptions: readonly unknown[] | null = null;
+  let models: Readonly<Record<string, unknown>> | null = null;
+  let agentCapabilities: Readonly<Record<string, unknown>> | null = null;
+  for (const record of records) {
+    const body = (record as unknown as { readonly body?: unknown }).body;
+    if (!isPlainRecord(body)) continue;
+    const native = body.native;
+    if (!isPlainRecord(native)) continue;
+    if (body.type === "initialize" && isPlainRecord(native.agentCapabilities)) {
+      agentCapabilities = native.agentCapabilities;
+    }
+    if (Array.isArray(native.configOptions)) {
+      configOptions = native.configOptions;
+    } else if (isPlainRecord(native.update) && Array.isArray(native.update.configOptions)) {
+      configOptions = native.update.configOptions;
+    }
+    if (isPlainRecord(native.models)) {
+      models = native.models;
+    }
+  }
+  return { configOptions, models, agentCapabilities };
 }
 
 function serializePromptRun(run: PromptRun, session: Session): Record<string, unknown> {
@@ -550,6 +1014,16 @@ export class OarSessionHub {
       );
     }
 
+    if (
+      params.maxTokens !== undefined &&
+      (!Number.isSafeInteger(params.maxTokens) || params.maxTokens <= 0)
+    ) {
+      throw new EffectRuntimeRequestError(
+        "maxTokens must be a positive safe integer",
+        "invalid_request",
+      );
+    }
+
     const isScripted =
       params.runtimeId === "scripted" &&
       process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME === "1";
@@ -593,6 +1067,7 @@ export class OarSessionHub {
       }
     }
 
+    let dshBudgetOverlay: DshMaxTokensOverlay | null = null;
     try {
       const built = buildLoopxSessionOptions(
         runtime,
@@ -626,7 +1101,31 @@ export class OarSessionHub {
         installation,
       );
 
-      const session = await runtime.session(installation, built.sessionOptions);
+      let effectiveInstallation = installation;
+      if (!isScripted && runtime.id === "dsh" && params.maxTokens !== undefined) {
+        if (installation.via !== "executable") {
+          throw new EffectRuntimeRequestError(
+            "DSH runtime installation cannot accept a per-request maxTokens overlay",
+            "oar_dsh_output_token_limit_unsupported",
+          );
+        }
+        dshBudgetOverlay = prepareDshMaxTokensOverlay(installation.command, params.maxTokens);
+        effectiveInstallation = { ...installation, command: dshBudgetOverlay.wrapperCommand };
+      }
+
+      const session = await runtime.session(effectiveInstallation, built.sessionOptions);
+      if (dshBudgetOverlay !== null) {
+        const applied =
+          existsSync(dshBudgetOverlay.appliedPath) &&
+          readFileSync(dshBudgetOverlay.appliedPath, "utf8").trim() === String(params.maxTokens);
+        if (!applied) {
+          await session.dispose().catch(() => {});
+          throw new EffectRuntimeRequestError(
+            "DSH runtime did not apply the requested per-request maxTokens limit",
+            "oar_dsh_output_token_limit_unsupported",
+          );
+        }
+      }
       if (mcpBridge) {
         mcpBridge.setUsageProvider(() => ({
           usage: session.usage().value,
@@ -652,6 +1151,8 @@ export class OarSessionHub {
         openedAtMs: Date.now(),
         lastActivityMs: Date.now(),
         activeTurnAbort: null,
+        expectedMaxTokens: !isScripted && runtime.id === "dsh" ? params.maxTokens : undefined,
+        cleanupOverlay: dshBudgetOverlay?.cleanup ?? null,
       };
 
       const unsub = session.rawEvents(
@@ -671,6 +1172,10 @@ export class OarSessionHub {
       (entry as { unsubscribe: () => void }).unsubscribe = unsub;
       this.sessions.set(sessionKey, entry);
 
+      const snapshotRecords =
+        typeof session.records === "function" ? session.records() : entry.records;
+      const acpMeta = extractAcpHandshakeMetadata(snapshotRecords);
+
       return {
         schema_version: "loopx_oar_session_opened_v0",
         session_key: sessionKey,
@@ -680,8 +1185,17 @@ export class OarSessionHub {
         capabilities: session.capabilities,
         mcp_attached: mcpAttached,
         security_boundary: built.securityBoundary,
+        model: session.model().value,
+        effort: session.effort().value,
+        service_tier: session.serviceTier().value,
+        ...(acpMeta.configOptions !== null ? { config_options: acpMeta.configOptions } : {}),
+        ...(acpMeta.models !== null ? { models: acpMeta.models } : {}),
+        ...(acpMeta.agentCapabilities !== null
+          ? { agent_capabilities: acpMeta.agentCapabilities }
+          : {}),
       };
     } catch (error) {
+      dshBudgetOverlay?.cleanup();
       if (mcpBridge) {
         await mcpBridge.close();
       }
@@ -694,10 +1208,13 @@ export class OarSessionHub {
     onEvent?: StreamEventSink,
   ): Promise<Record<string, unknown>> {
     const entry = this.requireEntry(params.sessionKey);
+    if (entry.activeTurnAbort !== null) {
+      throw new EffectRuntimeRequestError(
+        `OAR session '${entry.sessionKey}' already has an active prompt in flight`,
+        "oar_session_busy",
+      );
+    }
     entry.lastActivityMs = Date.now();
-    const grant = params.grant && entry.mcpBridge
-      ? entry.mcpBridge.issueTurnGrant(params.grant)
-      : null;
     const turnAbort = new AbortController();
     entry.activeTurnAbort = turnAbort;
     const normalizedInputId = normalizeOarInputId(params.inputId);
@@ -733,12 +1250,20 @@ export class OarSessionHub {
           },
         )
       : null;
+    const startRecordIndex = entry.records.length;
+    let grant: ReturnType<LoopxControlPlaneMcpBridge["issueTurnGrant"]> | null = null;
     try {
+      grant = params.grant && entry.mcpBridge
+        ? entry.mcpBridge.issueTurnGrant(params.grant)
+        : null;
       const run = await promptAndWait(entry.session, params.input, {
         ...(normalizedInputId !== undefined ? { inputId: normalizedInputId } : {}),
         ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
         signal: turnAbort.signal,
       });
+      if (entry.expectedMaxTokens !== undefined) {
+        assertDshRequestHeadersMatchBudget(entry.records, startRecordIndex, entry.expectedMaxTokens);
+      }
       return {
         schema_version: "loopx_oar_prompt_result_v0",
         session_key: entry.sessionKey,
@@ -752,11 +1277,11 @@ export class OarSessionHub {
     } finally {
       unsubscribeRaw();
       unsubscribeEvents?.();
+      if (grant && entry.mcpBridge) {
+        entry.mcpBridge.revokeGrantIfMatching(grant.grantId, "turn_completed");
+      }
       if (entry.activeTurnAbort === turnAbort) {
         entry.activeTurnAbort = null;
-      }
-      if (grant && entry.mcpBridge) {
-        entry.mcpBridge.revokeActiveGrant("turn_completed");
       }
       entry.lastActivityMs = Date.now();
     }
@@ -1014,6 +1539,7 @@ export class OarSessionHub {
     try {
       await entry.session.dispose();
     } finally {
+      entry.cleanupOverlay?.();
       if (entry.mcpBridge) {
         await entry.mcpBridge.close();
       }

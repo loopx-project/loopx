@@ -34,11 +34,11 @@ def write_source(tmp_path, value):
     return operation_request_source(path, hashlib.sha256(path.read_bytes()).hexdigest())
 
 
-def setup(tmp_path, *, host="dsh", value=None, configured=True):
+def setup(tmp_path, *, host="dsh", value=None, configured=True, transport=None):
     service, store = fixtures.service(tmp_path)
     lineage = {"goal_id": fixtures.GOAL_ID, "agent_id": "finance-fixture-agent", "todo_id": "todo-managed"}
     _store_codex_cli_session(store.root.parent.parent, lineage=lineage, host=host,
-        session_id="owned-dsh", operation_profile_digest="d" * 64,
+        session_id="owned-dsh", operation_transport=transport, operation_profile_digest="d" * 64,
         operation_model="fixture-model", operation_reasoning_effort="high")
     source = write_source(tmp_path, intent() if value is None else value)
     turn = {"turn_key": "sha256:" + "a" * 64, "goal_ref": {"instance": "one"}}
@@ -129,6 +129,19 @@ def test_ref_reuses_canonical_prepare_subject_audience_and_expiry_gates(tmp_path
     store, _, bound, handler, native, *_ = setup(tmp_path, value=value)
     result = handler("loopx_operation", {"action": "prepare", "request": {"ref": bound.ref}}, native)
     assert result["ok"] is False and store.list() == []
+
+
+@pytest.mark.parametrize("host", ["codex-cli", "dsh"])
+def test_unqualified_session_transport_cannot_prepare_an_operation(tmp_path, host):
+    store, _, bound, handler, native, *_ = setup(
+        tmp_path, host=host, transport="fixture-unqualified-transport",
+    )
+    context = handler("loopx_operation", {"action": "context"}, native)
+    assert context["ok"] and context["prepared_request"] == {"ref": bound.ref}
+
+    result = handler("loopx_operation", {"action": "prepare", "request": {"ref": bound.ref}}, native)
+    assert result["ok"] is False and result["execution_allowed"] is False
+    assert store.list() == []
 
 
 def test_unconfigured_handler_preserves_inline_context_and_prepare(tmp_path):
@@ -346,3 +359,92 @@ def test_codex_app_server_resolves_ref_and_freezes_profile_while_inline_remains_
     source.path.write_bytes(source.path.read_bytes() + b" ")
     with pytest.raises(ValueError, match="content changed"):
         run_codex_operation_host(resumed, **options)
+
+
+@pytest.mark.parametrize(("host", "transport", "other"), [
+    ("dsh", "oar-dsh-operation-mcp-v0", "dsh-native-operation-tools-v0"),
+    ("codex-cli", "oar-codex-operation-mcp-v0", "app-server-operation-tools-v0"),
+])
+def test_oar_session_resumes_only_its_recorded_operation_transport(tmp_path, host, transport, other):
+    from loopx.control_plane.turn_driver.codex_sessions import _lineage, select_managed_operation_session
+
+    request = _managed_operation_turn_request()
+    options = dict(request=request, lineage=_lineage(request), host=host,
+                   profile_digest="a" * 64, model="fixture-model", reasoning_effort="high")
+    select_managed_operation_session(tmp_path, transport=transport, **options).store("owned-session")
+    request["session"]["action"] = "resume"
+    selected = select_managed_operation_session(tmp_path, transport=transport, **options)
+    assert selected.binding["session_id"] == "owned-session"
+    with pytest.raises(ValueError, match="profile changed"):
+        select_managed_operation_session(tmp_path, transport=other, **options)
+
+
+@pytest.mark.parametrize("returned_id", ["replacement-session", None])
+def test_oar_refuses_missing_or_replaced_native_session_before_prompt(tmp_path, returned_id):
+    from loopx.control_plane.turn_driver.oar_operation_host import run_oar_operation_host
+
+    class Client:
+        native_id = "original-session"
+
+        def __init__(self):
+            self.prompts = []
+            self.closed = []
+
+        def open_session(self, params):
+            if self.prompts:
+                assert params["resume"] == "original-session"
+            return {"session_key": "fixture-key", "native_session_id": self.native_id}
+
+        def prompt(self, params, *, timeout):
+            self.prompts.append(params["sessionKey"])
+            return {"text": "{}"}
+
+        def close_session(self, key):
+            self.closed.append(key)
+
+    service, store = fixtures.service(tmp_path)
+    client = Client()
+    request = _managed_operation_turn_request()
+    options = dict(host="dsh", runtime_id="scripted", runtime_root=store.root.parent.parent,
+                   registry_path=service.registry_path, project=tmp_path / "project",
+                   dsh_home=tmp_path / "dsh", max_tokens=64, provider="deepseek-official",
+                   model="fixture-model", reasoning_effort="high", oar_client=client)
+    run_oar_operation_host(request, **options)
+    request["session"]["action"] = "resume"
+    client.native_id = returned_id
+    with pytest.raises(ValueError, match="selected native operation session"):
+        run_oar_operation_host(request, **options)
+    assert client.prompts == ["fixture-key"]
+    assert client.closed == ["fixture-key", "fixture-key"]
+
+
+@pytest.mark.parametrize("host", ["dsh", "codex-cli"])
+def test_oar_closes_opened_session_when_another_writer_wins_initialization(tmp_path, host):
+    from unittest.mock import Mock
+
+    from loopx.control_plane.turn_driver.codex_sessions import _lineage, load_codex_cli_session
+    from loopx.control_plane.turn_driver.oar_operation_host import run_oar_operation_host
+    from loopx.hosts.oar_client import OarSessionClient
+
+    service, store = fixtures.service(tmp_path)
+    runtime = store.root.parent.parent
+    request = _managed_operation_turn_request()
+    lineage = _lineage(request)
+    client = Mock(spec=OarSessionClient)
+
+    def open_then_replace(params):
+        _store_codex_cli_session(runtime, lineage=lineage, host=host, session_id="winner")
+        return {"session_key": "owned-handle", "native_session_id": "new-session"}
+
+    client.open_session.side_effect = open_then_replace
+    with pytest.raises(ValueError, match="binding changed during"):
+        run_oar_operation_host(
+            request, host=host, runtime_id="scripted" if host == "dsh" else "codex",
+            runtime_root=runtime, registry_path=service.registry_path, project=tmp_path,
+            dsh_home=tmp_path / "dsh", max_tokens=256, provider="fixture-provider",
+            model="fixture-model", reasoning_effort="high", oar_client=client,
+        )
+
+    client.close_session.assert_called_once_with("owned-handle")
+    client.prompt.assert_not_called()
+    assert load_codex_cli_session(runtime, lineage=lineage, host=host)["session_id"] == "winner"

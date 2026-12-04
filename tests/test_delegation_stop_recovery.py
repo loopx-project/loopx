@@ -84,11 +84,11 @@ def checkpoint(path, snapshot, **kwargs):
     if snapshot.get('completed_phases') == ['host_execute', 'typed_result', 'validation']:
         os._exit(86)
 executor._write_journal = checkpoint
-runpy.run_module('loopx.cli', run_name='__main__')
+runpy.run_module('loopx.entrypoint', run_name='__main__')
 """
     with monkeypatch.context() as setup:
         setup.setattr(delegation, "_python_module_command", lambda module:
-                      [sys.executable, "-c", interruption] if module == "loopx.cli"
+                      [sys.executable, "-c", interruption] if module == "loopx.entrypoint"
                       else module_command(module))
         runner.execute("analysis-recovery")
     path = runner.path("analysis-recovery")

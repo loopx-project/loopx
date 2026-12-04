@@ -14,8 +14,8 @@
 
 ## 🚀 1. 快速启动与访问
 
-先按[安装指南](installing-loopx.md)准备 LoopX、Python 3.11+ 和 Node.js 22.22.3+
-（推荐 24 LTS）。普通使用不需要克隆源码或启动前端开发服务器。
+先按[安装指南](installing-loopx.md)准备 LoopX、Python 3.11+ 和 Node.js 24.21.0+
+（24 LTS）。普通使用不需要克隆源码或启动前端开发服务器。
 在你要使用的项目目录打开终端，执行：
 
 ```bash
@@ -660,6 +660,35 @@ Searching does not send messages, start a Turn or persist the query.
 ![Find an earlier instruction in the desktop conversation](assets/conversation-find/desktop.png)
 
 <img src="assets/conversation-find/mobile.png" alt="Find controls and the selected original message on a narrow screen" width="390" />
+
+### 保存当前对话原文 / Save loaded conversation text
+
+在对话工具栏展开 **保存对话文本 / Save conversation text**，选择 Markdown 或 JSON，
+即可保存当前已加载消息的原文与顺序，用于自己留存或交接。查找条件不会过滤下载；
+折叠的长回复仍保存完整已加载原文。文件可能包含私有内容，请自行决定是否分享。
+
+这不是完整会话归档：附件、工具活动、未读取历史不在文件内。历史未读完或读取失败时，
+面板与文件都会明确标注；可用原有历史入口重试，读完后重新保存。进行中的消息保留
+`pending`、`preparing`、`queued` 标记；排队后取消的指令保留 `queue_input_cancelled`，
+不会与普通已发送文本混淆。来源 Session、消息、Turn 和时间缺失时保持
+`null`，不把临时文字当成完成证据。Markdown 用文本块保留原始标记，JSON 便于后续处理。
+下载失败会显示重试提示；保存不会调用模型、发送消息、读取附件或修改原记录。
+
+English: Open **Save conversation text** and choose Markdown or JSON to keep the
+loaded conversation in its displayed order. Find filters do not narrow the
+download, and folded replies retain their full loaded text. This private local
+snapshot excludes attachments, tool activity and unread history; it is not a
+complete session archive. Incomplete history and in-flight message flags remain
+explicit. Queued inputs cancelled before starting retain `queue_input_cancelled`
+in both formats. Missing source identifiers and timestamps stay null. Retry a failed
+history read before saving a more complete snapshot. A failed download can be
+retried without changing the conversation or invoking a model.
+
+下图使用合成会话展示下载入口及手机上的两种格式选择。
+
+![Save a local text snapshot from the conversation toolbar](assets/conversation-download/desktop.png)
+
+<img src="assets/conversation-download/mobile.png" alt="Markdown and JSON download controls on a narrow screen" width="390" />
 
 ## 💬 5. 悬浮会话托盘（ManagerConversationTray）
 

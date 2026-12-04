@@ -420,6 +420,30 @@ def test_team_plan_callback_rejects_drifted_delivery_binding(
     assert service.calls == 0
 
 
+def _goal_connection(goal_id, manager):
+    return {
+        "goal_id": goal_id,
+        "provider": "lark",
+        "enabled": True,
+        "connection_id": "manager-connection" if manager else "goal-connection",
+        "target_ref": "manager-target" if manager else "goal-target",
+        "routing": {
+            "conversation_kind": "manager" if manager else "goal",
+        },
+        "channel": {
+            "chat_id": "oc_manager" if manager else "oc_goal",
+        },
+        "identity": {
+            "mode": "project_bot",
+            "sender_profile": "manager-profile" if manager else "goal-profile",
+            "sender_identity": "bot",
+            "bot_app_id": "cli_manager" if manager else "cli_goal",
+            "bot_display_name": "Manager Bot" if manager else "Goal Bot",
+            "cli_bin": "manager-lark" if manager else "goal-lark",
+        },
+    }
+
+
 def test_delivery_projects_one_proposal_to_manager_and_goal_audiences(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -430,27 +454,7 @@ def test_delivery_projects_one_proposal_to_manager_and_goal_audiences(
 
     def binding(*, manager: bool) -> dict[str, Any]:
         goal_id = "manager-goal" if manager else "goal-alpha"
-        return {
-            "goal_id": goal_id,
-            "provider": "lark",
-            "enabled": True,
-            "connection_id": "manager-connection" if manager else "goal-connection",
-            "target_ref": "manager-target" if manager else "goal-target",
-            "routing": {
-                "conversation_kind": "manager" if manager else "goal",
-            },
-            "channel": {
-                "chat_id": "oc_manager" if manager else "oc_goal",
-            },
-            "identity": {
-                "mode": "project_bot",
-                "sender_profile": "manager-profile" if manager else "goal-profile",
-                "sender_identity": "bot",
-                "bot_app_id": "cli_manager" if manager else "cli_goal",
-                "bot_display_name": "Manager Bot" if manager else "Goal Bot",
-                "cli_bin": "manager-lark" if manager else "goal-lark",
-            },
-        }
+        return _goal_connection(goal_id, manager)
 
     def resolve_binding(**kwargs: Any):
         selected = binding(manager=kwargs["manager_audience"])
@@ -584,27 +588,7 @@ def test_delivery_retry_resumes_after_the_first_audience_checkpoint(
 
     def binding(*, manager: bool) -> dict[str, Any]:
         goal_id = "manager-goal" if manager else "goal-alpha"
-        return {
-            "goal_id": goal_id,
-            "provider": "lark",
-            "enabled": True,
-            "connection_id": "manager-connection" if manager else "goal-connection",
-            "target_ref": "manager-target" if manager else "goal-target",
-            "routing": {
-                "conversation_kind": "manager" if manager else "goal",
-            },
-            "channel": {
-                "chat_id": "oc_manager" if manager else "oc_goal",
-            },
-            "identity": {
-                "mode": "project_bot",
-                "sender_profile": "manager-profile" if manager else "goal-profile",
-                "sender_identity": "bot",
-                "bot_app_id": "cli_manager" if manager else "cli_goal",
-                "bot_display_name": "Manager Bot" if manager else "Goal Bot",
-                "cli_bin": "manager-lark" if manager else "goal-lark",
-            },
-        }
+        return _goal_connection(goal_id, manager)
 
     def resolve_binding(**kwargs: Any):
         selected = binding(manager=kwargs["manager_audience"])

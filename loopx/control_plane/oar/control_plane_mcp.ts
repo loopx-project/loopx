@@ -201,6 +201,14 @@ export class LoopxControlPlaneMcpBridge {
     return true;
   }
 
+  revokeGrantIfMatching(grantId: string, reason = "turn_ended"): boolean {
+    const grant = this.activeGrant;
+    if (!grant || grant.grantId !== grantId || grant.revoked) return false;
+    grant.revoked = true;
+    grant.controller.abort(new Error(reason));
+    return true;
+  }
+
   private requireActiveGrant(
     signal: AbortSignal,
   ): { readonly ok: true; readonly grant: ActiveTurnGrant } | { readonly ok: false; readonly denied: HostToolResult } {

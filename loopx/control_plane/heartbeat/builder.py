@@ -460,6 +460,7 @@ def build_heartbeat_prompt(
         codex_context_dir=codex_context_dir,
         codex_context_root=codex_context_root,
         context_delivery=effective_context_delivery,
+        captured_file=bool(activation.get("captured_file_host")),
     )
     explicit_agent_scopes = normalize_agent_scopes(agent_scopes)
     if explicit_agent_scopes:

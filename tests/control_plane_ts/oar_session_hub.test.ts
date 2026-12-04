@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { scriptedRuntime } from "@botiverse/oar/testing";
 
 import { SqliteAuthorityStore } from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
@@ -21,9 +22,21 @@ import {
   loadOarRuntime,
   resolveOarRuntimeFromCommand,
   resolveOarRuntimeId,
+  resolveRuntimeInstallation,
 } from "../../loopx/control_plane/oar/runtime_loader.ts";
-import { OarSessionHub } from "../../loopx/control_plane/oar/session_hub.ts";
+import {
+  OarSessionHub,
+  decodeAnswerQuestionParams,
+  decodeOpenSessionParams,
+  decodeSendPromptParams,
+} from "../../loopx/control_plane/oar/session_hub.ts";
 import { buildLoopxSessionOptions } from "../../loopx/control_plane/oar/session_policy.ts";
+
+async function tempDir(t: test.TestContext, prefix = "oar-hub-"): Promise<string> {
+  const dir = await mkdtemp(path.join(tmpdir(), prefix));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
 
 test("runtime_loader resolves built-in runtime IDs, legacy aliases, catalog, and ACP commands", () => {
   assert.equal(resolveOarRuntimeId("codex-cli"), "codex");
@@ -384,6 +397,281 @@ test("OarSessionHub runs persistent multi-turn scripted session with live stream
     const closed = await hub.closeSession("sess-1");
     assert.equal(closed.closed, true);
     assert.equal(hub.activeSessionCount, 0);
+  } finally {
+    await hub.disposeAll();
+  }
+});
+
+test("OarSessionHub rejects overlapping prompts before replacing active turn authorization", async t => {
+  const dir = await tempDir(t, "oar-overlap-");
+  const runtime = scriptedRuntime({
+    id: "scripted-overlap",
+    model: "scripted-v1",
+    turn: async (turn) => {
+      await sleep(120);
+      turn.say(`completed:${turn.input}`);
+    },
+  });
+
+  const hub = new OarSessionHub({
+    runtimeResolver: async () => runtime,
+  });
+  t.after(() => hub.disposeAll());
+
+  await hub.openSession({
+    sessionKey: "sess-overlap",
+    runtimeId: "scripted-overlap",
+    cwd: dir,
+    permissionMode: "workspace_write",
+    attachControlPlaneMcp: true,
+  });
+
+  const firstPromise = hub.sendPrompt({
+    sessionKey: "sess-overlap",
+    input: "first-turn",
+    grant: {
+      goalId: "goal-first",
+      turnId: "turn-first",
+      actorId: "actor-first",
+      allowWrite: true,
+    },
+  });
+
+  await sleep(20);
+
+  // Overlapping second prompt must fail with oar_session_busy WITHOUT revoking
+  // or replacing the first turn's active grant or abort controller.
+  await assert.rejects(
+    () =>
+      hub.sendPrompt({
+        sessionKey: "sess-overlap",
+        input: "second-turn",
+        grant: {
+          goalId: "goal-second",
+          turnId: "turn-second",
+          actorId: "actor-second",
+          allowWrite: false,
+        },
+      }),
+    (err: unknown) => {
+      assert.equal((err as { code?: string }).code, "oar_session_busy");
+      return true;
+    },
+  );
+
+  const firstResult = await firstPromise;
+  assert.equal(firstResult.kind, "ended");
+  assert.equal(firstResult.text, "completed:first-turn");
+});
+
+test("OAR RPC decoders translate snake_case payloads and validate answer_question", () => {
+  const opened = decodeOpenSessionParams({
+    runtime_id: "codex",
+    session_key: "sess-snake",
+    cwd: "/tmp/ws",
+    permission_mode: "read_only",
+    service_tier: "priority",
+    system_prompt: "sys",
+    append_system_prompt: "more",
+    additional_directories: ["/tmp/extra"],
+    disallowed_tools: ["Bash"],
+    launch_args: ["--flag"],
+    attach_control_plane_mcp: true,
+    retained_bytes: 2048,
+    user_questions: "host",
+    end_turn_processes_on_abort: true,
+  });
+  assert.equal(opened.runtimeId, "codex");
+  assert.equal(opened.sessionKey, "sess-snake");
+  assert.equal(opened.permissionMode, "read_only");
+  assert.equal(opened.serviceTier, "priority");
+  assert.equal(opened.systemPrompt, "sys");
+  assert.equal(opened.appendSystemPrompt, "more");
+  assert.deepEqual(opened.additionalDirectories, ["/tmp/extra"]);
+  assert.deepEqual(opened.disallowedTools, ["Bash"]);
+  assert.deepEqual(opened.launchArgs, ["--flag"]);
+  assert.equal(opened.attachControlPlaneMcp, true);
+  assert.equal(opened.retainedBytes, 2048);
+  assert.equal(opened.userQuestions, "host");
+  assert.equal(opened.endTurnProcessesOnAbort, true);
+
+  const prompt = decodeSendPromptParams({
+    session_key: "sess-snake",
+    input: "hello",
+    input_id: "req-1",
+    timeout_ms: 45_000,
+    grant: {
+      goal_id: "goal-1",
+      goal_instance_id: "gi-1",
+      turn_id: "turn-1",
+      actor_id: "agent-1",
+      lease_epoch: 2,
+      allow_write: true,
+      sqlite_authority_dir: "/tmp/auth",
+    },
+  });
+  assert.equal(prompt.sessionKey, "sess-snake");
+  assert.equal(prompt.inputId, "req-1");
+  assert.equal(prompt.timeoutMs, 45_000);
+  assert.equal(prompt.grant?.goalId, "goal-1");
+  assert.equal(prompt.grant?.turnId, "turn-1");
+  assert.equal(prompt.grant?.actorId, "agent-1");
+  assert.equal(prompt.grant?.allowWrite, true);
+
+  const answered = decodeAnswerQuestionParams({
+    session_key: "sess-snake",
+    request_id: "q-1",
+    answer: { kind: "answered", answers: { env: { selected: ["prod"], text: "us-east" } } },
+  });
+  assert.equal(answered.sessionKey, "sess-snake");
+  assert.equal(answered.requestId, "q-1");
+  assert.equal(answered.answer.kind, "answered");
+
+  const declined = decodeAnswerQuestionParams({
+    session_key: "sess-snake",
+    request_id: "q-2",
+    answer: { kind: "declined", reason: "cancelled" },
+  });
+  assert.equal(declined.answer.kind, "declined");
+
+  assert.throws(
+    () => decodeAnswerQuestionParams({ session_key: "sess-snake", request_id: "q-3", answer: { kind: "bad" } }),
+    /answer\.kind/,
+  );
+});
+
+test("resolveRuntimeInstallation serializes concurrent executable overrides and default probes", async () => {
+  const previous = process.env.OAR_CODEX_BIN;
+  process.env.OAR_CODEX_BIN = "/orig/codex";
+  let activeProbes = 0;
+  let maxConcurrent = 0;
+  const observedEnv: (string | undefined)[] = [];
+
+  const mockRuntime = {
+    id: "codex",
+    execution: "process",
+    installation: async () => {
+      activeProbes += 1;
+      maxConcurrent = Math.max(maxConcurrent, activeProbes);
+      const beforeSleep = process.env.OAR_CODEX_BIN;
+      await sleep(30);
+      const afterSleep = process.env.OAR_CODEX_BIN;
+      assert.equal(beforeSleep, afterSleep, "env var changed mid-probe");
+      observedEnv.push(afterSleep);
+      activeProbes -= 1;
+      return {
+        kind: "available" as const,
+        via: "executable" as const,
+        command: afterSleep ?? "/default/codex",
+        version: "0.120.0",
+      };
+    },
+  } as unknown as Parameters<typeof resolveRuntimeInstallation>[0];
+
+  try {
+    const [resA, resDefault, resB] = await Promise.all([
+      resolveRuntimeInstallation(mockRuntime, "/override/codex-a"),
+      resolveRuntimeInstallation(mockRuntime),
+      resolveRuntimeInstallation(mockRuntime, "/override/codex-b"),
+    ]);
+
+    assert.equal(maxConcurrent, 1, "probes for the same runtime must be serialized");
+    assert.equal(resA.kind === "available" && resA.via === "executable" ? resA.command : null, "/override/codex-a");
+    assert.equal(resDefault.kind === "available" && resDefault.via === "executable" ? resDefault.command : null, "/orig/codex");
+    assert.equal(resB.kind === "available" && resB.via === "executable" ? resB.command : null, "/override/codex-b");
+    assert.deepEqual(observedEnv, ["/override/codex-a", "/orig/codex", "/override/codex-b"]);
+    assert.equal(process.env.OAR_CODEX_BIN, "/orig/codex");
+  } finally {
+    if (previous === undefined) delete process.env.OAR_CODEX_BIN;
+    else process.env.OAR_CODEX_BIN = previous;
+  }
+});
+
+test("OarSessionHub.openSession surfaces real ACP config_options and confirmed model/effort", async () => {
+  const fakeConfigOptions = [
+    {
+      id: "model",
+      name: "Model",
+      type: "select",
+      category: "model",
+      currentValue: "kimi-k2.5",
+      options: [
+        { value: "kimi-k2", name: "Kimi K2" },
+        { value: "kimi-k2.5", name: "Kimi K2.5" },
+      ],
+    },
+    {
+      id: "thinking",
+      name: "Thinking",
+      type: "select",
+      category: "thought_level",
+      currentValue: "high",
+      options: [
+        { value: "low", name: "Low" },
+        { value: "high", name: "High" },
+      ],
+    },
+  ];
+  const fakeRecords = [
+    {
+      seq: 0,
+      kind: "frame",
+      body: {
+        type: "initialize",
+        native: { agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } },
+      },
+    },
+    {
+      seq: 1,
+      kind: "frame",
+      body: {
+        type: "session/new",
+        native: { sessionId: "acp-native-1", configOptions: fakeConfigOptions },
+      },
+    },
+  ];
+  const fakeSession = {
+    id: "acp-native-1",
+    placement: { kind: "isolated" },
+    capabilities: { queue: { durable: false }, attribution: "opaque" },
+    model: () => ({ seq: 1, value: "kimi-k2.5" }),
+    effort: () => ({ seq: 1, value: "high" }),
+    serviceTier: () => ({ seq: 1, value: null }),
+    status: () => ({ seq: 1, value: { kind: "idle" } }),
+    usage: () => ({ seq: 1, value: { total: null } }),
+    contextUsage: () => ({ seq: 1, value: null }),
+    graph: () => ({ root: "acp-native-1", nodes: [] }),
+    records: () => fakeRecords,
+    rawEvents: () => () => {},
+    dispose: async () => {},
+  };
+  const fakeRuntime = {
+    id: "kimi",
+    execution: "process",
+    installation: async () => ({
+      kind: "available",
+      via: "executable",
+      command: "/fake/kimi",
+      version: "2.6.0",
+    }),
+    session: async () => fakeSession,
+  };
+  const hub = new OarSessionHub({
+    runtimeResolver: async () => fakeRuntime as never,
+  });
+  try {
+    const opened = await hub.openSession({
+      sessionKey: "acp-config-test",
+      runtimeId: "kimi",
+      cwd: "/tmp",
+      permissionMode: "read_only",
+      model: "kimi-k2.5",
+      effort: "high",
+    });
+    assert.equal(opened.model, "kimi-k2.5");
+    assert.equal(opened.effort, "high");
+    assert.deepEqual(opened.config_options, fakeConfigOptions);
+    assert.deepEqual(opened.agent_capabilities, { loadSession: true, sessionCapabilities: { resume: {} } });
   } finally {
     await hub.disposeAll();
   }

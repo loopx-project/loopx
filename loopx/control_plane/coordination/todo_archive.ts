@@ -1,6 +1,8 @@
 /** Archive is a retention transaction, separate from completion and its lease
  * and validation effects. Both compose the same durable receipt owner. */
 import type {JsonObject} from "../effect_program.ts";
+import {isStandingDecisionReceipt} from "../todos/standing_decision.ts";
+import {AUTHORITY_SOURCE_CHANGED, uncheckedAuthoritySource, type AuthoritySourceCheck} from "./authority_source.ts";
 import type {AuthorityStore, AuthorityStoreCommit} from "./authority_store.ts";
 import {AuthorityStoreProtocolError, canonicalAuthoritySha256, requireAuthorityStoreId} from "./authority_store_codec.ts";
 import {indexCoordinationProjection, prepareCoordinationProjectionCommit, validateCoordinationTodoReadModel,
@@ -17,6 +19,7 @@ export interface CoordinationTodoArchiveInput {
   readonly goal_id: string;
   readonly role: "agent" | "user";
   readonly max_active_done: number;
+  readonly todo_id?: string;
   readonly operation_id: string;
   readonly expected_provider_revision?: string;
   readonly dry_run: boolean;
@@ -52,6 +55,9 @@ function normalizeArchiveInput(raw: CoordinationTodoArchiveInput): CoordinationT
     ...raw,
     goal_id: requireAuthorityStoreId(raw.goal_id, "goal id"),
     role: raw.role,
+    ...(raw.todo_id === undefined ? {} : {
+      todo_id: requireAuthorityStoreId(raw.todo_id, "archive Todo id"),
+    }),
     operation_id: requireAuthorityStoreId(raw.operation_id, "operation id"),
     ...(raw.expected_provider_revision === undefined ? {} : {
       expected_provider_revision: requireAuthorityStoreId(
@@ -76,6 +82,7 @@ function archiveReceipt(input: CoordinationTodoArchiveInput, requestSha: string)
 export async function executeCoordinationTodoArchiveCompleted(
   store: AuthorityStore,
   rawInput: CoordinationTodoArchiveInput,
+  authoritySourcesCurrent: AuthoritySourceCheck = uncheckedAuthoritySource,
 ): Promise<CoordinationTodoArchiveResult> {
   let input: CoordinationTodoArchiveInput;
   try {
@@ -90,6 +97,7 @@ export async function executeCoordinationTodoArchiveCompleted(
     goal_id: input.goal_id,
     role: input.role,
     max_active_done: input.max_active_done,
+    ...(input.todo_id === undefined ? {} : {todo_id: input.todo_id}),
     dry_run: input.dry_run,
     ...(input.expected_provider_revision === undefined ? {} : {
       expected_provider_revision: input.expected_provider_revision,
@@ -109,6 +117,9 @@ export async function executeCoordinationTodoArchiveCompleted(
   const head = observation.authority;
   if (head.status !== "loaded") {
     return {schema_version: COORDINATION_TODO_ARCHIVE_RESULT_SCHEMA, ...head, changed: false};
+  }
+  if (!await authoritySourcesCurrent()) {
+    return archiveFailure(AUTHORITY_SOURCE_CHANGED.code, AUTHORITY_SOURCE_CHANGED.reason);
   }
   if (input.expected_provider_revision !== undefined &&
       head.provider_revision !== input.expected_provider_revision) {
@@ -130,15 +141,29 @@ export async function executeCoordinationTodoArchiveCompleted(
       error instanceof Error ? error.message : "invalid coordination projection",
     );
   }
+  if (input.todo_id !== undefined) {
+    const target = projection.todos.get(input.todo_id);
+    if (target === undefined || target.role !== input.role) {
+      return archiveFailure("todo_not_found", "The Task is no longer available in this Goal.");
+    }
+    if (target.status !== "done") {
+      return archiveFailure("todo_not_completed", "Only completed tasks can be archived.");
+    }
+    if (target.archive_state !== "archive" && input.role === "user" && isStandingDecisionReceipt(target)) {
+      return archiveFailure("standing_decision_retained", "Standing user decisions cannot be archived.");
+    }
+  }
   const selection = selectCoordinationTodoArchive({
     role: input.role,
     max_active_done: input.max_active_done,
+    ...(input.todo_id === undefined ? {} : {todo_id: input.todo_id}),
     todos: projection.todo_ids.map((todoId) => projection.todos.get(todoId)!),
   });
   const moved = selection.moved_todo_ids.map((todoId) => projection.todos.get(todoId)!);
   const updatedAt = input.now.toISOString().replace(/\.\d{3}Z$/u, "Z");
   const result: JsonObject = {
     role: selection.role,
+    ...(input.todo_id === undefined ? {} : {todo_id: input.todo_id}),
     operation_id: input.operation_id,
     changed: moved.length > 0,
     active_done_before: selection.active_done_before,
@@ -167,6 +192,9 @@ export async function executeCoordinationTodoArchiveCompleted(
       provider_revision: head.provider_revision,
       cursor: head.cursor,
     };
+  }
+  if (!await authoritySourcesCurrent()) {
+    return archiveFailure(AUTHORITY_SOURCE_CHANGED.code, AUTHORITY_SOURCE_CHANGED.reason);
   }
   const mutations: CoordinationProjectionMutation[] = moved.map((todo) => ({
     kind: "todo_upsert",

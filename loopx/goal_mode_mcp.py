@@ -9,9 +9,11 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .control_plane.host_adapter_settlement import (
+    HOST_ADAPTER_SETTLEMENT_SCHEMA_VERSION,
     HostTodoSettlementRequest,
     host_vision_request,
     project_host_interaction,
@@ -21,6 +23,65 @@ from .control_plane.host_adapter_settlement import (
 
 
 ContextResolver = Callable[[], dict[str, Any] | None]
+_CLAUDE_COMPLETION_MAX_OUTPUT_BYTES = 8000
+
+
+def _bounded_claude_completion(
+    output: str, binding: Mapping[str, Any], reader_argv: list[str],
+) -> str:
+    """Keep completed work visible when Claude would offload its full tool result."""
+    registry = binding.get("registry")
+    if not isinstance(registry, str) or not registry or len(output.encode("utf-8")) <= _CLAUDE_COMPLETION_MAX_OUTPUT_BYTES:
+        return output
+    try:
+        payload = json.loads(output)
+    except ValueError:
+        return output
+    if not isinstance(payload, dict) or (
+        payload.get("schema_version") != HOST_ADAPTER_SETTLEMENT_SCHEMA_VERSION
+        or payload.get("ok") is not True
+        or payload.get("completed") is not True
+        or payload.get("status") != "done"
+    ):
+        return output
+    identity = payload.get("settlement_identity")
+    settlement = payload.get("settlement")
+    if not isinstance(identity, dict) or not isinstance(settlement, dict) or (
+        identity.get("goal_id") != binding.get("goal_id")
+        or identity.get("agent_id") != binding.get("agent_id")
+        or settlement.get("ok") is not True
+    ):
+        return output
+    spend = settlement.get("quota_spend")
+    if not isinstance(spend, dict) or not any(
+        spend.get(key) is True for key in ("appended", "idempotent_replay", "receipt_repaired")
+    ):
+        return output
+
+    from .cli_commands.quota_capture import budgeted_settlement_result
+    from .control_plane.quota.error_codes import QuotaDecisionTransportError
+    from .paths import effective_runtime_root
+
+    # The complete provider receipts remain readable from one immutable result.
+    # Keep their spend disposition immediately available to existing callers.
+    summary = {"ok": True, "quota_spend": {
+        key: spend[key] for key in ("ok", "appended", "idempotent_replay", "receipt_repaired")
+        if key in spend
+    }}
+    summary_bytes = len(json.dumps({"settlement": summary}, separators=(",", ":")).encode("utf-8"))
+    try:
+        result = budgeted_settlement_result(
+            payload, runtime_root=effective_runtime_root(Path(registry), None),
+            output_bytes=_CLAUDE_COMPLETION_MAX_OUTPUT_BYTES - summary_bytes,
+            reader_argv=reader_argv, supporting_fields=("completion", "settlement"),
+        )
+    except (OSError, ValueError, QuotaDecisionTransportError):
+        # Preserve the original response when private result capture is unavailable.
+        return output
+    if result.get("completed") is True:
+        result["settlement"] = summary
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+
 
 @dataclass(frozen=True)
 class GoalModeMCPConfig:
@@ -370,8 +431,11 @@ def create_fastmcp_server(
         Omission keeps a required checkpoint open; repair with review_task_vision.
         If settlement failed, correct uncommitted input and retry complete_task
         with the same completion intent; checkpoint-only recovery cannot spend.
+        When a settled result includes result_details, use its command to read
+        the original receipt if more detail is needed.
         """
-        return control.complete_task(
+        claude_binding = control.state() if config.legacy_host_surface == "claude_code" else None
+        output = control.complete_task(
             todo_id,
             agent_id,
             evidence,
@@ -382,5 +446,8 @@ def create_fastmcp_server(
             agent_vision=agent_vision,
             vision_unchanged_reason=vision_unchanged_reason,
         )
+        if claude_binding:
+            return _bounded_claude_completion(output, claude_binding, control.command_prefix())
+        return output
 
     return server, control

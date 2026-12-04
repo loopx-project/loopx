@@ -30,6 +30,18 @@ from examples.issue_fix_reviewer_notification_test_support import (  # noqa: E40
 )
 
 
+def _blocked_review_packet(*, url):
+    return build_issue_fix_pr_lifecycle_monitor_packet(
+        url=url,
+        provider_payload={
+            "state": "OPEN",
+            "reviewDecision": "REVIEW_REQUIRED",
+            "mergeStateStatus": "BLOCKED",
+            "statusCheckRollup": [],
+        },
+    )
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="loopx-reviewer-postwrite-") as raw_path:
         path = Path(raw_path)
@@ -56,15 +68,7 @@ def main() -> int:
             "receipts": [],
             "sinks": [sink],
         }
-        row = build_issue_fix_pr_lifecycle_monitor_packet(
-            url="https://github.com/owner/repo/pull/105",
-            provider_payload={
-                "state": "OPEN",
-                "reviewDecision": "REVIEW_REQUIRED",
-                "mergeStateStatus": "BLOCKED",
-                "statusCheckRollup": [],
-            },
-        )
+        row = _blocked_review_packet(url="https://github.com/owner/repo/pull/105")
         upsert_issue_fix_pr_lifecycle_ledger_jsonl(ledger, row)
         key = reviewer_notification_idempotency_key(
             repo="owner/repo",
@@ -156,15 +160,7 @@ def main() -> int:
         assert second["status"] == "no_due_notifications", second
 
         semantic_ledger = path / "semantic-pr-lifecycle.jsonl"
-        semantic_row = build_issue_fix_pr_lifecycle_monitor_packet(
-            url="https://github.com/owner/repo/pull/106",
-            provider_payload={
-                "state": "OPEN",
-                "reviewDecision": "REVIEW_REQUIRED",
-                "mergeStateStatus": "BLOCKED",
-                "statusCheckRollup": [],
-            },
-        )
+        semantic_row = _blocked_review_packet(url="https://github.com/owner/repo/pull/106")
         upsert_issue_fix_pr_lifecycle_ledger_jsonl(semantic_ledger, semantic_row)
         semantic_key = reviewer_notification_idempotency_key(
             repo="owner/repo",
@@ -236,15 +232,7 @@ def main() -> int:
         assert semantic_key in semantic_stored["reviewer_notification_receipts"]
 
         scoped_ledger = path / "scoped-semantic-pr-lifecycle.jsonl"
-        scoped_row = build_issue_fix_pr_lifecycle_monitor_packet(
-            url="https://github.com/owner/repo/pull/109",
-            provider_payload={
-                "state": "OPEN",
-                "reviewDecision": "REVIEW_REQUIRED",
-                "mergeStateStatus": "BLOCKED",
-                "statusCheckRollup": [],
-            },
-        )
+        scoped_row = _blocked_review_packet(url="https://github.com/owner/repo/pull/109")
         upsert_issue_fix_pr_lifecycle_ledger_jsonl(scoped_ledger, scoped_row)
         second_sink = {**sink, "sink_instance_key": "fixture-review-lane-b"}
         scoped_queue = [
@@ -321,15 +309,7 @@ def main() -> int:
         assert len(scoped_stored["reviewer_notification_receipts"]) == 2
 
         mixed_ledger = path / "mixed-reviewers-pr-lifecycle.jsonl"
-        mixed_row = build_issue_fix_pr_lifecycle_monitor_packet(
-            url="https://github.com/owner/repo/pull/107",
-            provider_payload={
-                "state": "OPEN",
-                "reviewDecision": "REVIEW_REQUIRED",
-                "mergeStateStatus": "BLOCKED",
-                "statusCheckRollup": [],
-            },
-        )
+        mixed_row = _blocked_review_packet(url="https://github.com/owner/repo/pull/107")
         upsert_issue_fix_pr_lifecycle_ledger_jsonl(mixed_ledger, mixed_row)
         mixed_receipt = {
             "schema_version": "issue_fix_reviewer_notification_queue_receipt_v1",
@@ -386,15 +366,7 @@ def main() -> int:
         )
 
         failed_ledger = path / "failed-send-pr-lifecycle.jsonl"
-        failed_row = build_issue_fix_pr_lifecycle_monitor_packet(
-            url="https://github.com/owner/repo/pull/112",
-            provider_payload={
-                "state": "OPEN",
-                "reviewDecision": "REVIEW_REQUIRED",
-                "mergeStateStatus": "BLOCKED",
-                "statusCheckRollup": [],
-            },
-        )
+        failed_row = _blocked_review_packet(url="https://github.com/owner/repo/pull/112")
         upsert_issue_fix_pr_lifecycle_ledger_jsonl(failed_ledger, failed_row)
         failed_key = reviewer_notification_idempotency_key(
             repo="owner/repo",
@@ -483,15 +455,7 @@ def main() -> int:
             "not-a-timestamp"
         )
         healthy_ledger = path / "healthy-due-pr-lifecycle.jsonl"
-        healthy_row = build_issue_fix_pr_lifecycle_monitor_packet(
-            url="https://github.com/owner/repo/pull/114",
-            provider_payload={
-                "state": "OPEN",
-                "reviewDecision": "REVIEW_REQUIRED",
-                "mergeStateStatus": "BLOCKED",
-                "statusCheckRollup": [],
-            },
-        )
+        healthy_row = _blocked_review_packet(url="https://github.com/owner/repo/pull/114")
         persist_issue_fix_reviewer_notification_state(
             healthy_ledger,
             healthy_row,
@@ -570,15 +534,7 @@ def main() -> int:
             receipts=[],
             queued_receipts=[correction_receipt],
         )
-        fresh_lifecycle = build_issue_fix_pr_lifecycle_monitor_packet(
-            url="https://github.com/owner/repo/pull/113",
-            provider_payload={
-                "state": "OPEN",
-                "reviewDecision": "REVIEW_REQUIRED",
-                "mergeStateStatus": "BLOCKED",
-                "statusCheckRollup": [],
-            },
-        )
+        fresh_lifecycle = _blocked_review_packet(url="https://github.com/owner/repo/pull/113")
 
         def correction_metadata_loader(
             *, repo: str, number: int
@@ -618,15 +574,7 @@ def main() -> int:
         assert correction_stored["first_screen"] == correction_row["first_screen"]
 
         preview_ledger = path / "preview-blocked-pr-lifecycle.jsonl"
-        preview_row = build_issue_fix_pr_lifecycle_monitor_packet(
-            url="https://github.com/owner/repo/pull/108",
-            provider_payload={
-                "state": "OPEN",
-                "reviewDecision": "REVIEW_REQUIRED",
-                "mergeStateStatus": "BLOCKED",
-                "statusCheckRollup": [],
-            },
-        )
+        preview_row = _blocked_review_packet(url="https://github.com/owner/repo/pull/108")
         upsert_issue_fix_pr_lifecycle_ledger_jsonl(preview_ledger, preview_row)
         preview_key = reviewer_notification_idempotency_key(
             repo="owner/repo",
@@ -674,15 +622,7 @@ def main() -> int:
 
         limit_ledger = path / "limit-pr-lifecycle.jsonl"
         for number in (110, 111):
-            limit_row = build_issue_fix_pr_lifecycle_monitor_packet(
-                url=f"https://github.com/owner/repo/pull/{number}",
-                provider_payload={
-                    "state": "OPEN",
-                    "reviewDecision": "REVIEW_REQUIRED",
-                    "mergeStateStatus": "BLOCKED",
-                    "statusCheckRollup": [],
-                },
-            )
+            limit_row = _blocked_review_packet(url=f"https://github.com/owner/repo/pull/{number}")
             upsert_issue_fix_pr_lifecycle_ledger_jsonl(limit_ledger, limit_row)
             persist_issue_fix_reviewer_notification_state(
                 limit_ledger,

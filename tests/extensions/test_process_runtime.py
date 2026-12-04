@@ -879,3 +879,69 @@ def test_run_capped_process_retains_stderr_backwards_compatibly() -> None:
     assert result.returncode == 1
     assert result.stdout == b"ok"
     assert b"boom trace" in result.stderr
+
+
+def test_no_console_creationflags_is_zero_off_windows() -> None:
+    if os.name == "nt":
+        pytest.skip("host is Windows; covered by the emulated-non-Windows case")
+    assert process_runtime.no_console_creationflags() == 0
+
+
+def test_no_console_creationflags_reports_create_no_window_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "name", "nt")
+        patched.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+        patched.setattr(process_runtime, "_parent_has_console", lambda: False)
+        assert process_runtime.no_console_creationflags() == 0x08000000
+
+
+def test_no_console_creationflags_stays_zero_while_attached_to_a_console(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A child of an attached process inherits its console; the flag would only
+    # detach the child from the console its receipt is read on.
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "name", "nt")
+        patched.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+        patched.setattr(process_runtime, "_parent_has_console", lambda: True)
+        assert process_runtime.no_console_creationflags() == 0
+
+
+def test_no_console_creationflags_survives_an_unanswerable_console_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The query must never break a spawn: unknown means the default behavior.
+    # Both platform markers are emulated so the query really reaches its import.
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "name", "nt")
+        patched.setattr(sys, "platform", "win32")
+        patched.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+        patched.setitem(sys.modules, "ctypes", None)
+        assert process_runtime._parent_has_console() is True
+        assert process_runtime.no_console_creationflags() == 0
+
+
+def test_no_console_creationflags_skips_the_console_query_off_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A non-Windows platform never reaches the Win32 query, even if something
+    # else made os.name look like Windows.
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "name", "nt")
+        patched.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+        patched.setitem(sys.modules, "ctypes", None)
+        patched.setattr(process_runtime, "_console_attached", lambda _k: pytest.fail(
+            "the Win32 console query must not run off Windows"))
+        assert process_runtime.no_console_creationflags() == 0
+
+
+def test_no_console_creationflags_stays_zero_without_the_constant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "name", "nt")
+        patched.delattr(subprocess, "CREATE_NO_WINDOW", raising=False)
+        patched.setattr(process_runtime, "_parent_has_console", lambda: False)
+        assert process_runtime.no_console_creationflags() == 0

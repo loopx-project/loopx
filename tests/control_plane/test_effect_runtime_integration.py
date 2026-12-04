@@ -273,6 +273,14 @@ def test_default_runtime_request_budget_covers_typed_projection_calls(
     assert effect_runtime.DEFAULT_REQUEST_TIMEOUT_SECONDS == 10.0
 
 
+def _shut_down_runtime():
+    return effect_runtime.effect_runtime_result(
+        "runtime.shutdown",
+        {},
+        retry_safe=False,
+    )
+
+
 def test_managed_runtime_is_reused_and_restart_safe_for_typed_write(
     tmp_path: Path,
     monkeypatch,
@@ -301,11 +309,7 @@ def test_managed_runtime_is_reused_and_restart_safe_for_typed_write(
     assert committed["effect_id"] == effect_id
     assert json.loads(journal_path.read_text(encoding="utf-8")) == payload
 
-    effect_runtime.effect_runtime_result(
-        "runtime.shutdown",
-        {},
-        retry_safe=False,
-    )
+    _shut_down_runtime()
     deadline = time.monotonic() + 2
     while list(runtime_dir.glob("runtime-*.json")) and time.monotonic() < deadline:
         time.sleep(0.025)
@@ -322,11 +326,7 @@ def test_managed_runtime_is_reused_and_restart_safe_for_typed_write(
     assert replayed["replayed"] is True
     assert json.loads(journal_path.read_text(encoding="utf-8")) == payload
 
-    effect_runtime.effect_runtime_result(
-        "runtime.shutdown",
-        {},
-        retry_safe=False,
-    )
+    _shut_down_runtime()
 
 
 def test_response_timeout_keeps_live_runtime_locator_and_never_replays_write(
@@ -883,11 +883,7 @@ def test_typed_write_rejects_cross_effect_overwrite(
         raise AssertionError("cross-effect overwrite must fail closed")
     assert json.loads(journal_path.read_text(encoding="utf-8")) == first
 
-    effect_runtime.effect_runtime_result(
-        "runtime.shutdown",
-        {},
-        retry_safe=False,
-    )
+    _shut_down_runtime()
 
 
 def test_typed_write_serializes_conflicting_transitions_without_caller_cas(
@@ -1029,11 +1025,7 @@ def test_retry_safe_typed_write_recovers_after_unexpected_runtime_exit(
     assert json.loads(journal_path.read_text(encoding="utf-8")) == payload
     assert replacement["pid"] != original_pid
 
-    effect_runtime.effect_runtime_result(
-        "runtime.shutdown",
-        {},
-        retry_safe=False,
-    )
+    _shut_down_runtime()
 
 
 def test_dead_runtime_metadata_is_replaced_after_host_restart(
@@ -1718,11 +1710,7 @@ def test_managed_runtime_releases_memory_after_idle_timeout(
     replacement = effect_runtime.effect_runtime_result("runtime.ping", {})
     assert int(replacement["pid"]) != original_pid
 
-    effect_runtime.effect_runtime_result(
-        "runtime.shutdown",
-        {},
-        retry_safe=False,
-    )
+    _shut_down_runtime()
 
 
 @pytest.mark.parametrize("shutdown", [False, True], ids=["idle", "shutdown"])
@@ -2024,11 +2012,7 @@ def test_valid_idle_timeout_configuration_serves_requests(
         assert int(result["pid"]) > 0
     finally:
         try:
-            effect_runtime.effect_runtime_result(
-                "runtime.shutdown",
-                {},
-                retry_safe=False,
-            )
+            _shut_down_runtime()
         except Exception:
             pass
 
@@ -2248,11 +2232,7 @@ def test_oversized_request_is_rejected_before_runtime_dispatch(
     assert (
         effect_runtime.effect_runtime_result("runtime.ping", {})["pid"] == original_pid
     )
-    effect_runtime.effect_runtime_result(
-        "runtime.shutdown",
-        {},
-        retry_safe=False,
-    )
+    _shut_down_runtime()
 
 
 def test_large_local_response_digest_failure_is_ambiguous(tmp_path: Path) -> None:

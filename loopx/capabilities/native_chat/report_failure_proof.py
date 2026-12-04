@@ -340,9 +340,10 @@ def verify_report_window_failure(
     *,
     probe_fn: Callable[..., tuple[list[str], ProofObject | None] | None] | None = None,
     generation_locked: bool = False,
+    runtime_root: Path | None = None,
 ) -> bool:
     """Query live provider history first; fall back to un-contradicted proof only if unavailable."""
-    runtime_root = controller.coordination_runtime_root
+    runtime_root = runtime_root if runtime_root is not None else controller.coordination_runtime_root
     binding = report_failure_binding(original, window)
     if binding is None or _durable_contradiction_status(runtime_root, binding, window) == "untrusted":
         return False
@@ -384,9 +385,10 @@ def resolve_report_quota_observation(
     report_window: ProofMapping | None = None,
     probe_fn: Callable[..., tuple[list[str], ProofObject | None] | None] | None = None,
     fallback_observe_fn: Callable[[ProofMapping], ProofObject | None] | None = None,
+    runtime_root: Path | None = None,
 ) -> ProofObject | None:
     """Inspect live quota recovery for the original Turn without rewriting prior contradictions."""
-    runtime_root = controller.coordination_runtime_root
+    runtime_root = runtime_root if runtime_root is not None else controller.coordination_runtime_root
     if report_window is not None and is_report_failure_contradicted(
         runtime_root, original, report_window
     ):
@@ -432,6 +434,7 @@ def build_report_quota_request(
     *,
     report_window: ProofMapping | None = None,
     fallback_observe_fn: Callable[[ProofMapping], ProofObject | None] | None = None,
+    runtime_root: Path | None = None,
 ) -> ProofObject | None:
     """Observe quota recovery, never resume or rewrite the failed native Turn."""
     request = _mapping(original.get("loopx_request"))
@@ -441,7 +444,8 @@ def build_report_quota_request(
     ):
         return None
     proof = resolve_report_quota_observation(
-        controller, store, original, report_window=report_window, fallback_observe_fn=fallback_observe_fn
+        controller, store, original, report_window=report_window,
+        fallback_observe_fn=fallback_observe_fn, runtime_root=runtime_root,
     )
     if (
         not proof

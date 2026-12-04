@@ -559,18 +559,22 @@ def test_ranked_entry_rebuild_splits_overflow_without_hiding_members() -> None:
     assert plan["apply_authorized"] is False
 
 
+def _ranked_source():
+    return {
+        "entry_ref": "entry:source",
+        "rank": 1,
+        "material_refs": [
+            "material:a",
+            "material:b",
+            "material:c",
+            "material:d",
+        ],
+    }
+
+
 def test_ranked_entry_rebuild_rejects_loss_duplication_and_hidden_overflow() -> None:
     source_entries = [
-        {
-            "entry_ref": "entry:source",
-            "rank": 1,
-            "material_refs": [
-                "material:a",
-                "material:b",
-                "material:c",
-                "material:d",
-            ],
-        }
+        _ranked_source()
     ]
     with pytest.raises(ValueError, match="cover every source"):
         build_material_ranked_entry_rebuild_plan(
@@ -633,16 +637,7 @@ def test_ranked_entry_rebuild_allows_exact_read_semantic_regrouping() -> None:
         source_revision="revision:42",
         observed_at=OBSERVED_AT,
         source_entries=[
-            {
-                "entry_ref": "entry:source",
-                "rank": 1,
-                "material_refs": [
-                    "material:a",
-                    "material:b",
-                    "material:c",
-                    "material:d",
-                ],
-            }
+            _ranked_source()
         ],
         rebuilt_entries=[
             {
@@ -722,16 +717,7 @@ def test_ranked_entry_rebuild_reads_entry_limit_from_catalog() -> None:
         source_revision="revision:42",
         observed_at=OBSERVED_AT,
         source_entries=[
-            {
-                "entry_ref": "entry:source",
-                "rank": 1,
-                "material_refs": [
-                    "material:a",
-                    "material:b",
-                    "material:c",
-                    "material:d",
-                ],
-            }
+            _ranked_source()
         ],
         rebuilt_entries=[
             {
@@ -756,16 +742,7 @@ def test_ranked_entry_rebuild_reads_entry_limit_from_catalog() -> None:
 
 def test_ranked_entry_rebuild_explicit_limit_overrides_catalog() -> None:
     source_entries = [
-        {
-            "entry_ref": "entry:source",
-            "rank": 1,
-            "material_refs": [
-                "material:a",
-                "material:b",
-                "material:c",
-                "material:d",
-            ],
-        }
+        _ranked_source()
     ]
     with pytest.raises(ValueError, match="at most 3"):
         build_material_ranked_entry_rebuild_plan(
