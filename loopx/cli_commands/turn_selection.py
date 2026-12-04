@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ..hosts.oar_client import oar_execution_engine_selected
+
 import argparse
 from collections.abc import Mapping
 from typing import Any
@@ -100,7 +102,7 @@ def managed_executor_cli_binding(
         # to export: the readback above the launch and the launch itself
         # have to name the same credential.
         environ=environ,
-        ordinary_dsh_uses_oar=True,
+        ordinary_dsh_uses_oar=oar_execution_engine_selected(dict(environ) if environ is not None else None),
         dsh_runner_configured=bool(getattr(args, "dsh_runner", None)),
         provider=(
             getattr(args, "dsh_provider", None)

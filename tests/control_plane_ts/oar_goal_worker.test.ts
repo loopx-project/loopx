@@ -114,6 +114,32 @@ test("goal_worker quota helpers preserve exact LoopX admission, backoff, and ter
   assert.equal(parsed.forceResume, true);
 });
 
+test("goal worker lease admits one concurrent owner and preserves takeover ownership", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-lease-race-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const owners = Array.from({ length: 8 }, (_, index) => `worker-${index}`);
+  const stores = owners.map(() => createGoalWorkerStateStore({ root }));
+  const attempts = await Promise.all(
+    stores.map((store, index) => store.acquireLease("goal-shared", owners[index])),
+  );
+  const winners = attempts.flatMap((result, index) => result.acquired ? [index] : []);
+  assert.equal(winners.length, 1, "only one startup may own the same Goal lease");
+  const winner = winners[0]!;
+  const loser = (winner + 1) % owners.length;
+  await stores[loser]!.releaseLease("goal-shared", owners[loser]);
+  await assert.rejects(
+    () => stores[loser]!.refreshLease("goal-shared", owners[loser]),
+    GoalWorkerLeaseLostError,
+  );
+  assert.equal((await stores[loser]!.acquireLease("goal-shared", owners[loser])).acquired, false);
+
+  await stores[winner]!.releaseLease("goal-shared", owners[winner]);
+  assert.equal((await stores[loser]!.acquireLease("goal-shared", owners[loser])).acquired, true);
+  await stores[winner]!.releaseLease("goal-shared", owners[winner]);
+  const lock = JSON.parse(await readFile(path.join(root, "goal-shared.lock.json"), "utf8"));
+  assert.equal(lock.ownerId, owners[loser], "the old owner cannot delete its successor's lease");
+});
+
 test("runOarGoalWorker executes multi-turn quota-gated loop on persistent OarSessionHub and persists 0600 state", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-goal-worker-"));
   const stateDir = path.join(dir, "state");
