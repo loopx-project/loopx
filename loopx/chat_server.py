@@ -62,7 +62,7 @@ from .extensions.lark.private_conversation_api import PrivateConversationRequest
 from .extensions.lark.conversation_identity import observe_lark_conversation_identity
 from .extensions.lark.private_conversations import (LarkPrivateConversations, PrivateUnsupportedMediaHistory,
     project_private_reply_history)
-from .chat_loopx_mode import DelegationWakeService, handle_loopx_request
+from .chat.loopx_mode import DelegationWakeService, handle_loopx_request
 from .capabilities.manager_context.roundtrip import (
     ReturnService,
     parse_chat_history_selection,
@@ -1246,7 +1246,7 @@ class ChatRequestHandler(
     def _action_list(self) -> None:
         query = parse_qs(urlparse(self.path).query)
         try:
-            proposals = self.server.action_store.list(
+            proposals = self.server.action_service.list_proposals(
                 goal_id=_query_text(query, "goal_id", limit=200),
                 context_kind=_query_text(query, "context_kind", limit=200),
                 status=_query_text(query, "status", limit=80),
@@ -1266,11 +1266,11 @@ class ChatRequestHandler(
         if self._read_json():
             raise ValueError(f"action {action_name} request must be empty")
 
-    def _mark_action_failed(self, proposal_id: str, error_code: str, message: str) -> None:
+    def _mark_action_failed(self, proposal_id: str, error_code: str, message: str) -> dict[str, object] | None:
         try:
-            self.server.action_store.mark_failed(proposal_id, error_code=error_code, message=message)
-        except (ActionConflictError, KeyError, ValueError):
-            pass
+            return self.server.action_store.mark_failed(proposal_id, error_code=error_code, message=message)
+        except (ActionConflictError, KeyError, ValueError, OSError):
+            return None
 
     def _run_action_mutation(
         self,
@@ -1357,16 +1357,18 @@ class ChatRequestHandler(
             self._send_error(str(exc), status=400, error_code="invalid_action_apply")
             return
         except Exception:
-            self._mark_action_failed(
-                proposal_id,
-                "canonical_action_failed",
-                "Canonical LoopX service did not complete the transition.",
-            )
-            self._send_error(
-                "Typed action could not be applied through its canonical LoopX service.",
-                status=424,
-                error_code="canonical_action_failed",
-            )
+            proposal = self._mark_action_failed(proposal_id, "canonical_action_failed",
+                "Canonical LoopX service did not complete the transition.")
+            payload: dict[str, object] = {
+                "ok": False,
+                "error": "Typed action could not be applied through its canonical LoopX service.",
+                "error_code": "canonical_action_failed",
+            }
+            if proposal and proposal.get("action_kind") in {"todo.create", "monitor.create"}:
+                # Present the original confirmation's durable facts, including
+                # when the first write succeeded and this acknowledgement failed.
+                payload["proposal"] = proposal
+            self._send_json(payload, status=424)
             return
         proposal = result["proposal"]
         if proposal.get("status") == "stale":
@@ -1539,6 +1541,7 @@ class ChatRequestHandler(
             CHAT_GOAL_CHANNEL_TARGETS_PATH: self._goal_channel_targets,
             **self._configuration_get_routes(),
             DEFAULT_CHAT_STATUS_PATH: self._status,
+            "/api/chat/agent-decision": self._agent_decision,
             "/api/chat/delivery-review": self._delivery_review,
             "/api/chat/goal-acceptance": self._goal_acceptance_inspect,
             SSH_HOST_CATALOG_PATH: self._ssh_hosts,

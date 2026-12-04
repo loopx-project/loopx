@@ -223,7 +223,29 @@ regression switches providers after settlement and replays the original
 lifecycle receipts while a later lease retains its own generation.
 [Linked lease recovery](../../../tests/control_plane/test_task_lease_argument_recovery.py)
 
-**Subtraction Gate compliance.** Mechanism convergence obeys the normative [Subtraction Gate & Anti-Context-Gravity Rules](controller-executor-unified-contract-v0.md#subtraction-gate) (and its [small-kernel companion](monorepo-distribution-split-v0.md#subtraction-gate)): convergence is incomplete while a unified facade coexists with unretired normal producers, `raw_quota_turn_view`-style `v0` compatibility adapters, or permanent off-mode switches (`--context-delivery off`), or while verification inflates through combinatorial old × new mode matrix tests and multi-thousand-line append-only ledgers (as measured on `main@f15ebdd16b` and PR `#8266`). Every transitional adapter or `legacy_fallback` path must name its active consumer and deletion milestone, and every refactoring slice must preserve LoopX's kernel invariants (exclusive leases/fencing, default-deny authority/ACL isolation, once-only idempotent settlement receipts, and same-origin counterfactual checkpoints) and failure-counterexample test corpus while deleting superseded producers and Python/TS wrappers.
+**Subtraction Gate compliance.** Follow the
+[Subtraction Gate & Anti-Context-Gravity Rules](controller-executor-unified-contract-v0.md#subtraction-gate)
+and the [small-kernel rules](monorepo-distribution-split-v0.md#subtraction-gate).
+Retire duplicate producers of normal work, including any `v0` projection
+that still creates decisions alongside its replacement, and consolidate
+duplicate Python/TypeScript wrappers in the same slice.
+[C9 planning](https://github.com/loopx-project/loopx/pull/10024) accepts the
+Complete Turn source alone on the current path. Saved attempts and supported
+rollback still use the historical envelope reader.
+
+`--context-delivery off` selects full inline presentation from the same
+decision source. Keep it for ordinary machine consumers and for
+[Codex recovery of an original prepared capture](../../../loopx/control_plane/turn_driver/codex_execution_preparation.py),
+which uses `quota context-project` with both delivery layers off.
+For each transitional adapter, mode, or `legacy_fallback` path, name its
+active consumer and retirement milestone. Use observed usage, replay and
+rollback evidence to qualify its replacement before removal.
+
+The verification matrix should share invariant checks across modes and keep
+ledgers bounded (see the audit of `main@f15ebdd16b` and PR `#8266`).
+Retirement must preserve exclusive leases and fencing, default-deny authority
+and ACL isolation, exactly-once settlement, same-origin counterfactual
+checkpoints, and the existing failure counterexamples.
 
 ### 5.6 Complete example: budget changes should change the method
 
@@ -972,6 +994,22 @@ in either direction. On the isolated soft-claim Goal, the linked C4 worker and
 Turn adapter exposed the original pending effect and prevented a fresh Host
 start. The readback used the original capture bytes. Settlement appended one
 debit, replay appended none, and a fresh Turn selected the successor.
+
+**Installed C1/C4/C9 recovery.** On main at `afa833a7d8`, the installed Core
+2.4.1 worker recovered the original Turn through the linked Goal on File and
+SQLite, then selected the same successor Todo as the CLI. A later capture
+held new work while the prepared Turn was unsettled. Addressing that Turn
+replayed its original proof with no extra debit. The C9 host request used the
+C1 capture decision directly, with the legacy paired input absent. This
+qualifies local installed selection and recovery for the exercised workflow.
+At `82d0bdef8c`, the installed C9 host prompt also retained the same successor
+and C1 decision digest, with the retired packet absent.
+[Verified host prompt revision](https://github.com/loopx-project/loopx/commit/82d0bdef8cda3abd306ecc542518ce1779ecb58f).
+Matched outcome and complete-cost comparisons remain open.
+[Exact main revision](https://github.com/loopx-project/loopx/commit/afa833a7d868f91a05742c7e97e99e11d8a8e634) ·
+[C1 readback](https://github.com/loopx-project/loopx/pull/10011) ·
+[C4 settlement](https://github.com/loopx-project/loopx/pull/10001) ·
+[C9 planning](https://github.com/loopx-project/loopx/pull/10024)
 
 Backend names also need actual provider evidence. The shared
 [local authority fixture](../../../tests/control_plane/canonical_authority_fixture.py)

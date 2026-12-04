@@ -403,6 +403,18 @@ test("obligation source governs both authoring projection and semantic discharge
   assert.deepEqual(delta.satisfying_outcomes, ["fresh_vision_path_outcome"]);
 });
 
+test("closing a stage settles its own review and leaves successor authoring open", () => {
+  const successor = {...obligation, triggers: [{kind: "vision_successor_required"}]};
+  const qualify = (duty: typeof obligation, state: string) => projectReplanSemantics({
+    operation: "qualify", obligation: duty, agent_vision: {...vision, state},
+  });
+  assert.equal(qualify(obligation, "vision_closed").accepted, true);
+  const repeated = qualify(successor, "vision_closed");
+  assert.equal(repeated.accepted, false);
+  assert.match(String(repeated.reason), /next bounded vision/);
+  assert.equal(qualify(successor, "vision_patch_proposed").accepted, true);
+});
+
 test("missing evidence or acceptance cannot manufacture a fresh path outcome", () => {
   for (const agentVision of [
     {...vision, vision_patch: {}}, {...vision, path_delta: {outcome: "continue"}},

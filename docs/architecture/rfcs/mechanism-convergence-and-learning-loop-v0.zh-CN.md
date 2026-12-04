@@ -209,7 +209,22 @@ provider 上均能按原回执和租约代次重放。归档恢复到隔离目�
 File 和 SQLite 的回归覆盖结算后双向切换、原生命周期回执重放，以及新租约保有自己的代次。
 [链接租约恢复](../../../tests/control_plane/test_task_lease_argument_recovery.py)
 
-**遵守减法门禁。** 机制收敛遵循规范性的[减法门禁与反上下文重力规则](controller-executor-unified-contract-v0.zh-CN.md#subtraction-gate)（及其[小内核配套规则](monorepo-distribution-split-v0.zh-CN.md#subtraction-gate)）：只要统一门面仍与未退役的正常 producer、`raw_quota_turn_view` 类 `v0` 兼容适配器或永久关闭开关（`--context-delivery off`）并存，或验证通过组合式旧 × 新模式矩阵测试与数千行只增不减台账膨胀（如 `main@f15ebdd16b` 与 PR `#8266` 所测），收敛即未完成。每个过渡性适配器或 `legacy_fallback` 路径都必须写明活跃消费者与删除里程碑；每次重构切片都必须在删除被替代的 producer 及 Python/TS 重复包装的同时，完整保留 LoopX 的内核不变量（排他租约/围栏、默认拒绝的权限与 ACL 隔离、一次性幂等结算回执、同源反事实检查点）与失败反例测试集。
+**遵守减法门禁。** 按[减法门禁与反上下文重力规则](controller-executor-unified-contract-v0.zh-CN.md#subtraction-gate)
+和[小内核配套规则](monorepo-distribution-split-v0.zh-CN.md#subtraction-gate)
+退役重复的普通工作 producer，包括与替代实现并行生成决策的 `v0` 投影，
+并在同一切片收口重复的 Python/TypeScript 包装。
+[C9 规划](https://github.com/loopx-project/loopx/pull/10024) 的现行路径只接收
+Complete Turn 来源。已保存的执行尝试和受支持的回滚继续使用历史 envelope reader。
+
+`--context-delivery off` 将同一决策以完整内联形式输出。保留普通机器调用方以及
+[Codex 原准备态捕获恢复](../../../loopx/control_plane/turn_driver/codex_execution_preparation.py)
+的这一用法。后者通过 `quota context-project` 同时关闭两层交付。
+每条过渡适配器、模式或 `legacy_fallback` 路径都须具名活跃消费者和退役里程碑。
+移除前，以使用量、原记录重放和回滚证据验证替代路径。
+
+跨模式共用不变量检查，限制台账增长（参见对 `main@f15ebdd16b` 和 PR `#8266`
+的审计）。退役须保留排他租约与围栏、默认拒绝的权限及 ACL 隔离、一次性结算、
+同源反事实检查点和既有失败反例。
 
 ### 5.6 完整场景：预算改变，方法也应改变
 
@@ -759,6 +774,18 @@ Goal 来源。[File/SQLite worker 回归](../../../tests/control_plane/test_work
 软认领 Goal 中，经全局链接运行的 C4 worker 和 Turn 适配器读回原未结算操作的标识，
 并阻止启动新的 Host。捕获文件逐字节保留。原 Turn 结算扣额一次，重放零扣额，
 新 Turn 选中后继工作。
+
+**C1/C4/C9 安装态恢复。** 在主线 `afa833a7d8` 上，已安装的 Core 2.4.1 Worker
+经链接的 Goal 恢复原 Turn。File 和 SQLite 上，Worker 与 CLI 随后选中同一个后继
+Todo。已准备的 Turn 尚未结算时，新捕获继续暂停新工作。按原 Turn 读回时重放原证明，
+没有额外扣额。C9 Host 请求直接使用 C1 捕获的决定，旧配对输入已移除。这验证了
+该流程的本地安装态选择与恢复。
+在 `82d0bdef8c` 复验时，安装态 C9 宿主实际收到的提示词也保留了同一后继和 C1 决定摘要，
+旧协议包已移除。[宿主提示词复验版本](https://github.com/loopx-project/loopx/commit/82d0bdef8cda3abd306ecc542518ce1779ecb58f)。配对成果和完整成本仍待验收。
+[主线提交](https://github.com/loopx-project/loopx/commit/afa833a7d868f91a05742c7e97e99e11d8a8e634) ·
+[C1 补读](https://github.com/loopx-project/loopx/pull/10011) ·
+[C4 结算](https://github.com/loopx-project/loopx/pull/10001) ·
+[C9 计划](https://github.com/loopx-project/loopx/pull/10024)
 
 后端名称也须有实际 provider 证据。共享的
 [本地 authority fixture](../../../tests/control_plane/canonical_authority_fixture.py)
