@@ -987,7 +987,6 @@ def build_quota_slot_spend_event(
         source=source, generated_at=generated_at,
     )
 
-
 def record_quota_monitor_poll(
     status_payload: dict[str, object],
     *,
@@ -1112,7 +1111,6 @@ def record_quota_monitor_poll(
             result, runtime_root=runtime_root, registry_path=registry_path, goal_id=safe_goal_id,
             agent_id=agent_id, todo_id=normalized_receipt_todo_id, turn_instance_id=turn_instance_id,
             available_capabilities=available_capabilities, goal_ref=goal_ref,
-            settlement_todo=auxiliary_settlement_todo,
         )
     return result
 

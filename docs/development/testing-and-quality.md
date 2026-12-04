@@ -111,14 +111,14 @@ golden 来让测试通过。
 ### State Composition Qualification / 状态组合验证
 
 For a change spanning domain machines, select a bounded journey under the
-[composition verification RFC](../architecture/rfcs/composable-state-machines-recovery-verification-v0.md).
+[composition verification RFC](../architecture/rfcs/verify-tree-v0.md).
 Reuse the quality catalog and existing validation matrix. Record independent
 invariants, explored actor/resource counts and trace bounds, fault orderings,
 real-entrypoint/readback evidence and conditional progress assumptions. A
 bounded sequence check is not an unbounded liveness proof. Existing deterministic
 checks, real-backend gates and required validation remain in force.
 
-跨领域状态机变更沿[组合验证 RFC](../architecture/rfcs/composable-state-machines-recovery-verification-v0.zh-CN.md)
+跨领域状态机变更沿[组合验证 RFC](../architecture/rfcs/verify-tree-v0.zh-CN.md)
 选择有界旅程，复用 quality catalog 与已有验证矩阵。记录独立不变量、探索的 actor／
 resource 数与轨迹上限、故障顺序、真实入口／回读证据及有条件推进前提。既有确定性检查、真实后端门禁与必需验证继续适用。
 
@@ -1814,9 +1814,11 @@ reference would change its consumer contract. Calibrate only this regression
 ceiling to 9,336, retaining the former 694 characters of headroom. Compare
 complete authoring bounds and parsed semantic-closeout arguments with the
 original admitted contract; recovery specializes the completed Task's boundary.
-Spend and settled
-recovery keep their 2,000-character ceilings. This preserves useful guidance.
-Candidate measurements must still pass.
+Spend and settled recovery have a 2,000-character ceiling. The later base
+emitted 9,466 writeback characters on both providers. Once an auxiliary poll
+has committed, its recovery guidance now directs settlement of the original
+advancement and leaves monitor-poll instructions on the ordinary path. The
+matched recovery output is 9,085 characters against the 9,336 ceiling.
 
 辅助 Monitor 的恢复夹具用缩进 JSON 测量完整的原始 writeback 步骤，File 与 SQLite
 均使用固定宽度的临时路由。发布基线均为 8,642 字符，原 7,500 字符回归上限的失败
@@ -1824,24 +1826,22 @@ Candidate measurements must still pass.
 判断、原始身份和命令。删除这些义务或给这段小型恢复指令另加引用都会改变消费
 合同，因此只将该回归上限校准为 9,336，保留原 694 字符余量，并与最初准入合同
 逐字段比较完整 authoring 约束与解析后的 semantic-closeout 命令参数；恢复步骤保留
-已完成 Task 所需的具体结算边界。spend 和 settled 恢复仍受 2,000 字符上限约束。候选版仍须重新测量并通过检查。
+已完成 Task 所需的具体结算边界。spend 和 settled 恢复的上限是 2,000 字符。
+后续基线的两种后端均输出 9,466 字符。辅助轮询提交后，恢复指令引导原推进轮结算，
+轮询指令由普通路径提供。同条件下恢复输出为 9,085 字符，上限为 9,336。
 
-At `42821fe60d`, the same recovery fixture emits 9,466 characters on both
-providers. The original advancement Todo's resume included 527 characters
-covering an admitted Monitor's own observation settlement. The CLI now supplies
-the original Todo's class from the existing lifecycle readback, matched to the
-original settlement identity. For a known advancement Todo the recovery step
-omits only those Monitor-specific clauses. The same fixture emits 8,939
-characters, leaving 397 under the 9,336 ceiling. Original identity, parsed
-commands, full Vision authoring and one settlement are verified. Ordinary
-Monitor plans and callers without a known Todo class still receive those clauses.
+The auxiliary Monitor recovery projection is built beside the existing
+settlement readback. A committed poll keeps the short guidance that names the
+original advancement Todo and confirms that neither refresh nor spend is
+required; a plain advancement plan omits the unrelated Monitor clauses, while
+ordinary Monitor plans retain them. The File and SQLite fixtures remain below
+the 9,336-character recovery ceiling, preserve the original identity, commands
+and Vision authoring, and replay one settlement.
 
-在 `42821fe60d` 上，同一恢复夹具在两种后端都输出 9,466 字符。原推进 Todo 的恢复
-步骤带有 527 字符用于已准入 Monitor 自身的观察结算。CLI 从既有生命周期读回取得
-原 Todo 类型，并对照原结算身份。已知为推进 Todo 时，恢复步骤仅省去这段 Monitor
-专属说明。相同夹具输出 8,939 字符，距 9,336 上限有 397 字符余量。验证覆盖原身份、
-解析后的命令、完整 Vision 编写约束和一次结算。普通 Monitor 计划和 Todo 类型未知的
-调用仍收到这段说明。
+辅助 Monitor 的恢复投影与既有结算读回放在一起。已提交的巡检保留短指引，明确指出
+原推进 Todo 且无需刷新或扣额；普通推进计划省去无关的 Monitor 条件，普通 Monitor
+计划仍保留这些条件。File 和 SQLite 夹具都低于 9,336 字符恢复上限，并保留原身份、
+命令、Vision 编写约束及一次结算重放。
 
 Native progressive-context qualification found an existing default-output
 budget failure: immutable base `fb331f45c` and candidate `edbd56b14` both emit

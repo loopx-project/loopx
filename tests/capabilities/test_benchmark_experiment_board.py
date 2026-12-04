@@ -530,6 +530,35 @@ def test_row_rejects_illegal_role_and_countability_states() -> None:
         normalize_benchmark_experiment_board_row(unqualified_countable)
 
 
+@pytest.mark.parametrize("anchor_role", ["control", "treatment"])
+@pytest.mark.parametrize("fidelity", ["failed", "pending"])
+def test_explore_pair_requires_qualified_standard_anchor(
+    anchor_role: str, fidelity: str
+) -> None:
+    baseline = _baseline()
+    anchor = _qualified_treatment_run(baseline)
+    anchor.update(arm_role=anchor_role, treatment_fidelity=fidelity)
+    explore = {
+        **anchor,
+        "arm_role": "explore",
+        "arm_id": "explore",
+        "run_id": "probe",
+        "claim_scope": "diagnostic_only",
+        "comparison_anchor_run_id": anchor["run_id"],
+        "treatment_fidelity": "qualified",
+    }
+
+    board = build_benchmark_experiment_board([baseline, anchor, explore])
+    pair = next(c for c in board["comparisons"] if c["candidate_run_id"] == "probe")
+    assert board["summary"]["score_countable_run_count"] == 3
+    assert pair["matched_pair_countable"] is False
+    assert pair["reason_codes"] == ["comparison_anchor_treatment_fidelity_not_qualified"]
+    assert board["summary"]["comparison_claim_scope_counts"]["diagnostic_only"] == {
+        "all": 1,
+        "matched_pair_countable": 0,
+    }
+
+
 def test_board_keeps_standard_and_explore_lanes_and_compares_explicit_anchor() -> None:
     baseline = _baseline()
     treatment = _row(
