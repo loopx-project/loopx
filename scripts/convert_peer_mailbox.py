@@ -14,7 +14,7 @@ from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 from loopx.control_plane.collaboration import peer_mailbox
-from loopx.control_plane.collaboration.inbox import _hash, _project_peer_entry, _write_file
+from loopx.control_plane.collaboration.inbox import _hash, _project_peer_entry, _validate_receipt, _write_file
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
 from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.runtime.document_io import fsync_state_directory
@@ -236,6 +236,7 @@ def _export(owner: Path) -> tuple[int, int]:
             decision_path = owner / "decisions" / (rid + ".json")
             decision = peer_mailbox.receiver_decision(decision_path)
             if decision is not None:
+                _validate_receipt(decision, "decisions", entry)
                 _store(decision_path, decision)
             count += 1
     database.unlink()

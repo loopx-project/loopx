@@ -136,6 +136,8 @@ Replay identical inputs in isolated File and SQLite runtimes. Compare what both 
 
 Both directions verify that each SQLite result's indexed sender, recipient and operation match the original request. Those columns determine who can discover the result before any message body is opened. A routing mismatch blocks publication of the staged directory and preserves the input snapshot.
 
+Reverse export validates SQLite-only receiver decisions with the ordinary Inbox receipt checks before writing them. An invalid request identity or decision value blocks publication of the destination and preserves the source snapshot.
+
 The cold File import writes requests, results and terminal receipts in one FULL-synchronous transaction with foreign keys enabled on the private staging database. Each record is read back before commit. The staged directory is published after index rebuilding, route checks and database validation.
 
 For an existing SQLite snapshot, validation of retained receiver entries reuses one connection on the staged copy. The backfill loads decision presence with each bounded request batch. It keeps the archived SQLite decision authoritative when present and reads legacy decision files for the remaining rows.

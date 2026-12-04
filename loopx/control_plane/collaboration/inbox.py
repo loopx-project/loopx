@@ -465,6 +465,39 @@ def record_read(root: Path, items: list[dict], *, scope: CollaborationGoalScope 
             row["request_read_receipt"] = receipt
 
 
+def _validate_receipt(value: dict[str, Any], lane: str, row: dict[str, Any]) -> None:
+    if any(
+        value.get(k) != row.get(k)
+        for k in ("goal_id", "agent_id", "request_id", "goal_ref")
+        if k in row
+    ):
+        raise ValueError("receipt identity conflict")
+    if lane == "decisions":
+        decision = value.get("decision")
+        if not isinstance(decision, str) or decision not in {"adopt", "defer", "reject", "no_change"}:
+            raise ValueError("invalid decision receipt")
+    if lane == "reads" and (
+        value.get("kind") != "receiver_cli_read"
+        or not isinstance(value.get("read_at"), str)
+    ):
+        raise ValueError("invalid read receipt")
+    if lane == "links":
+        for key, pattern in [
+            ("todo_ids", TODO_ID_PATTERN),
+            ("evidence_ids", ENVELOPED_SHA256_PATTERN),
+        ]:
+            refs = value.get(key)
+            if (
+                not isinstance(refs, list)
+                or len(refs) > 16
+                or any(
+                    not isinstance(ref, str) or not pattern.fullmatch(ref)
+                    for ref in refs
+                )
+            ):
+                raise ValueError("invalid linked reference")
+
+
 def _receipt(
     root: Path, lane: str, row: dict[str, Any], *, include_peer: bool = True,
     propagate_mailbox_busy: bool = False,
@@ -472,39 +505,7 @@ def _receipt(
     path = _root(root) / lane / (row["request_id"] + ".json")
     try:
         value = _read(path) if include_peer else _read_file(path)
-        if any(
-            value.get(k) != row.get(k)
-            for k in ("goal_id", "agent_id", "request_id", "goal_ref")
-            if k in row
-        ):
-            raise ValueError("receipt identity conflict")
-        if lane == "decisions" and value.get("decision") not in {
-            "adopt",
-            "defer",
-            "reject",
-            "no_change",
-        }:
-            raise ValueError("invalid decision receipt")
-        if lane == "reads" and (
-            value.get("kind") != "receiver_cli_read"
-            or not isinstance(value.get("read_at"), str)
-        ):
-            raise ValueError("invalid read receipt")
-        if lane == "links":
-            for key, pattern in [
-                ("todo_ids", TODO_ID_PATTERN),
-                ("evidence_ids", ENVELOPED_SHA256_PATTERN),
-            ]:
-                refs = value.get(key)
-                if (
-                    not isinstance(refs, list)
-                    or len(refs) > 16
-                    or any(
-                        not isinstance(ref, str) or not pattern.fullmatch(ref)
-                        for ref in refs
-                    )
-                ):
-                    raise ValueError("invalid linked reference")
+        _validate_receipt(value, lane, row)
         return value, None
     except FileNotFoundError:
         return {}, None

@@ -1948,6 +1948,48 @@ def test_cold_sqlite_copy_reindexes_the_archived_decision_without_a_file(scenari
         ).fetchone() == (1, archived)
 
 
+@pytest.mark.parametrize("damage", [None, "decision", "agent_id"])
+def test_cold_reverse_export_validates_sqlite_only_receiver_decision(scenario, damage):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.control_plane.collaboration.inbox import _entry, _receipt, acknowledge
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import return_result
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "export-decision", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Inspect the artifact", registry=registry)
+    return_result(root, "delivery", "reviewer", rid, "Verified the artifact", registry=registry)
+    owner = _root(root)
+    decision_path = owner / "decisions" / (rid + ".json")
+    decision_path.unlink()
+    row = _entry(root, "delivery", "reviewer", rid)
+    database = owner / DATABASE
+    with closing(sqlite3.connect(database)) as db, db:
+        archived, = db.execute("SELECT receiver_decision FROM requests WHERE request_id=?", (rid,)).fetchone()
+        decision = json.loads(archived)
+        if damage is not None:
+            db.execute("UPDATE requests SET receiver_decision=? WHERE request_id=?",
+                       (json.dumps({**decision, damage: "invalid"}), rid))
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    original = database.read_bytes()
+    restored = root / "restore" / ".local" / "manager-context"
+    restored.parent.mkdir(parents=True)
+    if damage is None:
+        assert convert(owner, restored, "file") == (1, 1)
+        assert _receipt(restored.parents[1], "decisions", row) == (decision, None)
+    else:
+        assert _receipt(root, "decisions", row) == ({}, "decisions_unreadable_or_conflicting")
+        with pytest.raises(ValueError, match="invalid decision receipt|receipt identity conflict"):
+            convert(owner, restored, "file")
+        assert not restored.exists()
+    assert database.read_bytes() == original
+    assert not decision_path.exists()
+
+
 def test_cold_sqlite_conversion_rejects_missing_database_and_orphaned_result(tmp_path):
     from contextlib import closing
     import sqlite3
