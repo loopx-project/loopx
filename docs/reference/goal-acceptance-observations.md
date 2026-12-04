@@ -418,7 +418,9 @@ deferred, review which requirements can proceed independently. This also applies
 when open linked work awaits another Todo or a monitor change and its independent
 successor work has ended. The stored open status is preserved. A review bound
 to the current outcome and work evidence can retain a necessary wait. Changed
-evidence requires a fresh review. Permission, Stop and budget still govern execution. A scope declaration itself never runs a checker.
+evidence requires a fresh review. The host Todo read also checks pending PR
+conditions against recorded merge evidence. It selects independent available work
+first and resumes the gated Todo when its matching PR is observed. Permission, Stop and budget still govern execution. A scope declaration itself never runs a checker.
 
 `goal` 只验收整个 Goal，不给局部 Todo 加执行或完成门禁，`bindings` 必须为空。
 它适用于跨任务的独立验收承诺，可直接引用既有成果要求，无需占位 Todo。
@@ -427,6 +429,7 @@ evidence requires a fresh review. Permission, Stop and budget still govern execu
 保留任务的当前状态和变更后的类别。若剩余关联推进任务均被阻塞或延期，需核对
 哪些要求仍可独立推进。开放任务等待另一项任务完成或监控变化、其独立后续工作已结束时，
 也需复核。原任务仍保持开放。复核当前成果与任务证据后可以保留必要等待，依据变化后需重新判断。
+宿主读取任务时会核对 PR 合并凭证。独立任务可先执行，对应 PR 的合并凭证到达后再恢复受限任务。
 已配置的检查仍需独立验收，权限、Stop 和预算继续生效。
 
 Legacy persisted documents without `scope` retain their Goal-wide behavior and

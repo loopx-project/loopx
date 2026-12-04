@@ -40,7 +40,7 @@ def _complete(run, todo_id="todo_export"):
     assert code == 0, result
 
 
-def _record_blocker(project, run, decision, *, turn):
+def _record_blocker(project, run, decision, *, turn, source="heartbeat"):
     obligation = decision["autonomous_replan_obligation"]["obligation_id"]
     document = project / "blocked-outcome-vision.json"
     document.write_text(json.dumps({"goal_id": GOAL, "agent_id": AGENT, "state": "vision_patch_proposed",
@@ -61,9 +61,9 @@ def _record_blocker(project, run, decision, *, turn):
     assert ack["recorded"] and ack["semantic_delta"]["accepted"], written
     assert "new_concrete_blocker" in ack["semantic_delta"]["satisfying_outcomes"]
     code, spent = run("quota", "spend-slot", "--goal-id", GOAL, "--agent-id", AGENT,
-        "--slots", "1", "--source", "heartbeat", "--execute",
+        "--slots", "1", "--source", source, "--execute",
         "--turn-instance-id", turn, "--replan-obligation-id", obligation)
-    assert code == 0, spent
+    assert code == 0, json.dumps(spent, indent=2)
     return obligation
 
 
@@ -211,3 +211,68 @@ def test_shared_manager_observes_the_source_goal_workspace(acceptance_goal, monk
     assert len(planning_reads) == 3, "both initial planning and its guarded recheck use current source bytes"
     assert all(contract["criteria"][0]["oracle"]["state"] == "current" for contract in planning_reads)
     assert all(not contract["outcome_requirements"]["acceptance_gaps"] for contract in planning_reads)
+
+
+@pytest.mark.parametrize("global_pause", [False, True])
+def test_pr_wait_reviews_unmet_scope_and_resumes_only_on_matching_evidence(acceptance_goal, global_pause):
+    from loopx.rollout_event_log import append_rollout_event, build_rollout_event, rollout_event_log_path
+
+    project, _, cli, run = acceptance_goal
+    requirements = [{"id": "opening", "description": "Deliver the integrated introduction"},
+        {"id": "appendix", "description": "Verify the offline appendix"}]
+    assert record(project, cli, refinement(requirements, "request:tour"), "declare-tour")[0][0] == 0
+    code, result = run("todo", "update", "--goal-id", GOAL, "--agent-id", AGENT,
+        "--role", "agent", "--todo-id", "todo_export", "--status", "open",
+        "--resume-when", "pr_merged:fixture/project#42", "--execute")
+    assert code == 0, result
+
+    def host(turn):
+        code, decision = run("quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT,
+            "--runtime-profile", "codex_app_ssh_goal", "--context-delivery", "off", "--turn-instance-id", turn)
+        assert code == 0, decision
+        return decision
+
+    def observe_merge(reference):
+        event = build_rollout_event(goal_id=GOAL, event_kind="pr_merge", status="merged", pr_ref=reference)
+        append_rollout_event(rollout_event_log_path(project.parent / "runtime", GOAL), event)
+
+    if global_pause:
+        code, gate = run("todo", "add", "--goal-id", GOAL, "--agent-id", AGENT, "--role", "user",
+            "--task-class", "user_gate", "--text", "Pause delivery for the scheduled change window",
+            "--global-gate", "--execute")
+        assert code == 0, gate
+        paused = host("explicit-global-pause")
+        assert paused["normal_delivery_allowed"] is False
+        assert not paused.get("autonomous_replan_obligation")
+        assert paused["effective_action"] == "operator_gate_notify"
+        return
+
+    review = host("review-pr-scope")
+    assert review["effective_action"] == "autonomous_replan_required"
+    assert review["normal_delivery_allowed"] is False
+    assert _gaps(review)[0]["requirement_ids"] == ["opening", "appendix"]
+    assert review["interaction_contract"]["agent_channel"]["primary_action"] != "Write the export artifact"
+    _record_blocker(project, run, review, turn="review-pr-scope", source="visible-goal")
+
+    observe_merge("another/project#42")
+    waiting = host("pr-still-pending")
+    assert not waiting.get("autonomous_replan_obligation")
+    assert waiting["should_run"] is False and waiting["interaction_contract"]["agent_channel"]["must_attempt"] is False
+    assert waiting["effective_action"] == "agent_scope_wait"
+    guidance = waiting["interaction_contract"]["agent_channel"]["primary_action"]
+    assert "todo_export" in guidance and "fixture/project#42" in guidance
+    assert _gaps(waiting)[0]["frontier_revision"] == _gaps(review)[0]["frontier_revision"]
+
+    code, added = run("todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+        "--task-class", "advancement_task", "--action-kind", "validate", "--text", "Check the offline appendix",
+        "--operation-id", "independent-appendix")
+    assert code == 0, added
+    independent = host("work-on-appendix")
+    assert independent["selected_todo"]["todo_id"] == added["todo_id"]
+    assert independent["normal_delivery_allowed"] is True
+    _complete(run, added["todo_id"])
+    observe_merge("fixture/project#42")
+    resumed = host("resume-integrated-work")
+    assert not _gaps(resumed) and resumed["normal_delivery_allowed"] is True
+    assert resumed["selected_todo"]["todo_id"] == "todo_export"
+    assert resumed["selected_todo"]["resume_condition"]["matched_pr_ref"] == "fixture/project#42"

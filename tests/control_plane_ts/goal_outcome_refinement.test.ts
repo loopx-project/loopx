@@ -8,7 +8,7 @@ import {FileAuthorityStore} from "../../loopx/control_plane/coordination/file_au
 import {SqliteAuthorityStore} from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
 import {readCanonicalSnapshotFromStore, CANONICAL_SNAPSHOT_PAGE_REQUEST} from "../../loopx/control_plane/coordination/canonical_snapshot_page.ts";
 import {authorityProjectionFixture} from "./authority_projection_fixture.ts";
-import {refineGoalOutcome, projectGoalOutcomes} from "../../loopx/control_plane/goals/outcome_requirements.ts";
+import {refineGoalOutcome, projectGoalOutcomes, observeOutcomePrWaits} from "../../loopx/control_plane/goals/outcome_requirements.ts";
 import {refineGoalAcceptanceOutcome, inspectGoalAcceptance, configureGoalAcceptance, transitionGoalAcceptanceLifecycle} from "../../loopx/control_plane/goals/acceptance_authority.ts";
 import {observeAcceptanceOracles} from "../../loopx/control_plane/goals/acceptance_oracle.ts";
 import {projectGoalAcceptance} from "../../loopx/control_plane/goals/acceptance_contract.ts";
@@ -51,6 +51,23 @@ function outcomeAck(gaps: JsonObject[]): JsonObject {
       trigger_kinds: [...new Set(gaps.map(gap => gap.kind))],
       trigger_checkpoints: gaps.slice(0, 3).map(({kind, frontier_revision}) => ({kind, frontier_revision}))}};
 }
+
+test("a PR-gated successor covers the outcome only when its own resume condition is ready", () => {
+  const task = {todo_id: "todo_tour", role: "agent", status: "open", task_class: "advancement_task",
+    done: false, archive_state: "active", text: "Prepare the tour", claimed_by: "author"};
+  const base = authorityProjectionFixture(goal, [task]);
+  const contract = projectGoalAcceptance({...base, goal_outcomes: refineGoalOutcome(base, goal, null, "author", patch())}, goal);
+  const parent = {...task, successor_todo_ids: ["todo_next"], resume_when: "pr_merged:example/project#1",
+    resume_condition: {kind: "pr_merged"}, resume_ready: false};
+  const successor = {...parent, todo_id: "todo_next", successor_todo_ids: [], resume_when: "pr_merged:example/project#2"};
+  const gaps = (items: JsonObject[]) => (observeOutcomePrWaits(contract, items).outcome_requirements as JsonObject).acceptance_gaps as JsonObject[];
+  assert.equal(gaps([parent, successor]).length, 1);
+  assert.equal(gaps([parent, {...successor, resume_ready: true}]).length, 0);
+  assert.equal(gaps([parent, {...successor, task_class: "continuous_monitor", resume_ready: true}]).length, 1);
+  assert.equal(gaps([{...parent, resume_when: "todo_done:todo_dependency", resume_condition: {kind: "todo_done"}}, successor]).length, 1);
+  assert.equal(gaps([{...parent, resume_ready: true}, successor]).length, 0);
+  assert.deepEqual((contract.outcome_requirements as JsonObject).acceptance_gaps, []);
+});
 
 test("held linked work calls for a scoped review without reopening the Todo", () => {
   const todo = {todo_id: "todo_tour", role: "agent", text: "Produce the presentation",

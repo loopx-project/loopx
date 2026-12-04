@@ -364,14 +364,40 @@ function waitingForTodoDependency(todo: JsonObject, work: ReadonlyMap<string, Js
   return row.condition.satisfied !== true;
 }
 
-function waitingWithoutSuccessor(todo: JsonObject, work: ReadonlyMap<string, JsonObject>): boolean {
-  if (todo.status !== "open" || !isAdvancementClass(todo.task_class) || !waitingForTodoDependency(todo, work)) return false;
+function waitingWithoutSuccessor(todo: JsonObject, work: ReadonlyMap<string, JsonObject>,
+  waiting: (row: JsonObject) => boolean): boolean {
+  if (todo.status !== "open" || !isAdvancementClass(todo.task_class) || !waiting(todo)) return false;
   const successors = Array.isArray(todo.successor_todo_ids) ? todo.successor_todo_ids : [];
   return !successors.some(id => {
     const next = work.get(id);
     return next && next !== todo && next.role === "agent" && next.status === "open" && isAdvancementClass(next.task_class)
-      && !waitingForTodoDependency(next, work);
+      && !waiting(next);
   });
+}
+
+/** Join rollout-backed PR readiness only after the full Agent Todo read. The
+ * authority snapshot alone has no merge evidence. A view filter must never
+ * hide an eligible successor and manufacture a coverage gap. */
+export function observeOutcomePrWaits(acceptance: JsonObject, items: JsonObject[]): JsonObject {
+  const declaration = acceptance.outcome_requirements as JsonObject | undefined;
+  if (declaration?.current_lifetime !== true) return acceptance;
+  const pending = new Set(items.filter(todo => todo.archive_state !== "archive" && todo.resume_ready === false &&
+    (todo.resume_condition as JsonObject | undefined)?.kind === "pr_merged").map(todo => todo.todo_id));
+  if (!pending.size) return acceptance;
+  const byId = new Map(items.filter(todo => todo.archive_state !== "archive").map(todo => [String(todo.todo_id), todo]));
+  const waiting = (row: JsonObject) => row.resume_ready === false || (row.goal_acceptance_guard as JsonObject | undefined)?.allowed === false;
+  let changed = false;
+  const outcomes = (declaration.outcomes as JsonObject[]).map(outcome => ({...outcome,
+    work: (outcome.work as JsonObject[]).map(row => {
+      const todo = byId.get(String(row.todo_id));
+      if (!todo || row.waiting_without_successor || todo.resume_ready !== false) return row;
+      const conditionalSuccessor = todoResumeDependencyId(todo.resume_when) && Array.isArray(todo.successor_todo_ids)
+        && todo.successor_todo_ids.some(id => pending.has(id));
+      if ((!pending.has(todo.todo_id) && !conditionalSuccessor) || !waitingWithoutSuccessor(todo, byId, waiting)) return row;
+      changed = true;
+      return {...row, waiting_without_successor: true};
+    })}));
+  return changed ? {...acceptance, outcome_requirements: observeOutcomeRequirements({...declaration, outcomes}, acceptance)} : acceptance;
 }
 
 /** Only the existing acceptance projection supplies check results. A matched
@@ -386,6 +412,7 @@ export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance
   const roster = current && Array.isArray(registeredAgents) && registeredAgents.every(agent => typeof agent === "string")
     ? new Set(registeredAgents) : null;
   const work = indexCoordinationProjectionTodos(head, goalId).todos;
+  const waiting = (row: JsonObject) => waitingForTodoDependency(row, work);
   return observeOutcomeRequirements({schema_version: GOAL_OUTCOMES_SCHEMA, revision: state.revision, current_lifetime: current,
     ...(roster && state.outcomes.some(outcome => !roster.has(outcome.owner_agent_id)) ? {handoff_receivers: [...roster]} : {}),
     outcomes: state.outcomes.map(o => {
@@ -408,7 +435,7 @@ export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance
         // Keep the ordinary work shape and its revision-bound acknowledgement stable.
         return {todo_id: key, status: todo?.status ?? "missing",
           ...(todo && !isAdvancementClass(todo.task_class) ? {task_class: todo.task_class} : {}),
-          ...(todo && waitingWithoutSuccessor(todo, work) ? {waiting_without_successor: true} : {})};
+          ...(todo && waitingWithoutSuccessor(todo, work, waiting) ? {waiting_without_successor: true} : {})};
       })}; }),
     execution_authority_granted: false, goal_completion_assessed: false}, acceptance);
 }
