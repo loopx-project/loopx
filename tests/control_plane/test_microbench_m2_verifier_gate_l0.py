@@ -75,7 +75,9 @@ def test_microbench_m2_l0_head_arm_paired_counterfactuals_and_anti_whitewashing(
         "strip_turn2_current_output",
         "drop_turn1_folded_receipt_marker",
         "mutate_turn2_parent_prefix",
+        "mutate_turn2_parent_prefix_in_place",
         "mutate_turn2_source_and_receipt_digests",
+        "mutate_turn2_source_paths_to_nonexistent",
     ],
 )
 def test_microbench_m2_l0_turn2_readback_rejects_malformed_host_inputs(
@@ -83,7 +85,7 @@ def test_microbench_m2_l0_turn2_readback_rejects_malformed_host_inputs(
     monkeypatch: pytest.MonkeyPatch,
     mutation_kind: str,
 ) -> None:
-    """Controlled counterexamples: raw leak, lost Turn 2 output, missing receipt, prefix drift, or digest mismatch revoke coverage."""
+    """Controlled counterexamples: raw leak, lost output, missing receipt, prefix drift/in-place mutation, digest/path tamper revoke coverage."""
     orig_prepare = todo_unit_settlement.prepare_turn_semantic_unit_context
 
     def _mutated_prepare(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
@@ -115,6 +117,10 @@ def test_microbench_m2_l0_turn2_readback_rejects_malformed_host_inputs(
             ]
         elif mutation_kind == "mutate_turn2_parent_prefix":
             mutated_req["parent_prefix"] = {"goal_policy": "mutated unrelated parent prefix"}
+        elif mutation_kind == "mutate_turn2_parent_prefix_in_place":
+            if isinstance(req.get("parent_prefix"), dict):
+                req["parent_prefix"]["goal_policy"] = "in-place mutated parent prefix"
+            mutated_req["parent_prefix"] = req.get("parent_prefix")
         elif mutation_kind == "mutate_turn2_source_and_receipt_digests":
             bogus_source_sha = "f" * 64
             bogus_receipt_sha = "e" * 64
@@ -128,6 +134,18 @@ def test_microbench_m2_l0_turn2_readback_rejects_malformed_host_inputs(
             mu_obj["sha256"] = bogus_receipt_sha
             if isinstance(mu_obj.get("source_ref"), dict):
                 mu_obj["source_ref"] = {**mu_obj["source_ref"], "sha256": bogus_source_sha}
+            fold_obj["receipt_mu"] = mu_obj
+            mutated_req["semantic_unit_fold"] = fold_obj
+        elif mutation_kind == "mutate_turn2_source_paths_to_nonexistent":
+            missing_path = str(tmp_path / "nonexistent-synthetic-source-ref.json")
+            for item in exp:
+                if isinstance(item, dict) and item.get("todo_id") == "todo_m2_prod_1":
+                    if isinstance(item.get("source_ref"), dict):
+                        item["source_ref"] = {**item["source_ref"], "path": missing_path}
+            fold_obj = dict(req.get("semantic_unit_fold") or {})
+            mu_obj = dict(fold_obj.get("receipt_mu") or {})
+            if isinstance(mu_obj.get("source_ref"), dict):
+                mu_obj["source_ref"] = {**mu_obj["source_ref"], "path": missing_path}
             fold_obj["receipt_mu"] = mu_obj
             mutated_req["semantic_unit_fold"] = fold_obj
         mutated_req["exploratory_context"] = exp

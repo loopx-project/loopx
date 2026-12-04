@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+import copy
 from dataclasses import dataclass
 import hashlib
 import importlib
@@ -23,6 +24,7 @@ from loopx.control_plane.goals.acceptance import (
 )
 from loopx.control_plane.quota.turn_envelope import (
     build_semantic_unit_fold_swap,
+    compute_semantic_unit_prefix_digest,
     evaluate_epoch_prefetch_prompt_gate,
     evaluate_epoch_prefetch_swap,
     record_semantic_unit_anchor,
@@ -1055,6 +1057,7 @@ def run_m2_deterministic_arm(
         f"verified-trace-{idx}-module-boundary-diagnostic-check" for idx in range(260)
     )
     prod_shared_prefix = {"goal_policy": "preserve Q while proving VerifierScopeReceipt fold"}
+    expected_parent_prefix_canonical = json.dumps(prod_shared_prefix, sort_keys=True, ensure_ascii=False)
     ev_dir = fixture.root / "verifier_evidence"
     ev_dir.mkdir(parents=True, exist_ok=True)
     receipt_file = ev_dir / "verifier-receipt.json"
@@ -1115,7 +1118,7 @@ def run_m2_deterministic_arm(
             "todo_id": prod_todo_1,
             "turn_instance_id": "turn-m2-prod-1",
             "context_epoch": prod_epoch,
-            "parent_prefix": prod_shared_prefix,
+            "parent_prefix": copy.deepcopy(prod_shared_prefix),
             "baseline_text": prod_bloat_suffix,
             "surface_op": "replace",
             "verifier_gate": prod_verifier_gate,
@@ -1124,7 +1127,7 @@ def run_m2_deterministic_arm(
     prep1_meta, prep1_req = prepare_turn_semantic_unit_context(
         plan=prod_plan,
         request={
-            "parent_prefix": prod_shared_prefix,
+            "parent_prefix": copy.deepcopy(prod_shared_prefix),
             "exploratory_context": [prod_todo1_item],
         },
         journal_path=prod_journal_path,
@@ -1157,14 +1160,15 @@ def run_m2_deterministic_arm(
         options=prod_opts_t1,
     )
     prod_todo2_item: dict[str, Any] = {"todo_id": prod_todo_2, "step": 0, "output": "fresh todo2 note"}
+    expected_turn2_item_snapshot = copy.deepcopy(prod_todo2_item)
     prod_t2_raw_items = [
-        prod_todo1_item,
-        prod_todo2_item,
+        copy.deepcopy(prod_todo1_item),
+        copy.deepcopy(prod_todo2_item),
     ]
     prod_t2_meta, prod_t2_req = prepare_turn_semantic_unit_context(
         plan=prod_plan,
         request={
-            "parent_prefix": prod_shared_prefix,
+            "parent_prefix": copy.deepcopy(prod_shared_prefix),
             "exploratory_context": prod_t2_raw_items,
         },
         journal_path=prod_journal_path,
@@ -1179,7 +1183,7 @@ def run_m2_deterministic_arm(
                 "enabled": True,
                 "todo_id": prod_todo_2,
                 "context_epoch": prod_epoch,
-                "parent_prefix": prod_shared_prefix,
+                "parent_prefix": copy.deepcopy(prod_shared_prefix),
                 "surface_op": "replace",
                 "verifier_gate": {"enabled": True},
             },
@@ -1200,7 +1204,7 @@ def run_m2_deterministic_arm(
             "todo_id": neg_todo,
             "turn_instance_id": "turn-m2-neg-1",
             "context_epoch": "epoch-m2-prod-neg",
-            "parent_prefix": prod_shared_prefix,
+            "parent_prefix": copy.deepcopy(prod_shared_prefix),
             "baseline_text": prod_bloat_suffix,
             "surface_op": "replace",
             "verifier_gate": {"enabled": True},
@@ -1210,7 +1214,7 @@ def run_m2_deterministic_arm(
     _, neg_prep1_req = prepare_turn_semantic_unit_context(
         plan=prod_plan,
         request={
-            "parent_prefix": prod_shared_prefix,
+            "parent_prefix": copy.deepcopy(prod_shared_prefix),
             "exploratory_context": [{"todo_id": neg_todo, "step": 1, "output": prod_bloat_suffix}],
         },
         journal_path=neg_journal_path,
@@ -1269,15 +1273,19 @@ def run_m2_deterministic_arm(
     prod_turn2_ok = _verify_m2_prod_turn2_readback(
         prod_t2_meta=prod_t2_meta,
         prod_t2_req=prod_t2_req,
+        goal_id=prod_goal_id,
+        agent_id=prod_agent_id,
+        context_epoch=prod_epoch,
         folded_todo_id=prod_todo_1,
         folded_raw_text=prod_bloat_suffix,
-        expected_parent_prefix=prod_shared_prefix,
+        expected_parent_prefix_canonical=expected_parent_prefix_canonical,
         expected_prefix_digest=str(prod_settled_map.get("prefix_digest") or ""),
         expected_receipt_id="evt_m2_prod_1",
         expected_receipt_sha256=str(prod_settled_map.get("receipt_sha256") or ""),
         expected_completion_sha256=str(prod_settled_mu.get("sha256") or ""),
+        expected_source_path=str(prod_settled_source_ref.get("path") or ""),
         expected_source_sha256=str(prod_settled_source_ref.get("sha256") or ""),
-        expected_turn2_item=prod_todo2_item,
+        expected_turn2_item=expected_turn2_item_snapshot,
     )
     neg_obs = _mapping(neg_prod_settled.get("obs_next_cmd")) if isinstance(neg_prod_settled, Mapping) else {}
     prod_neg_ok = bool(
@@ -1355,27 +1363,49 @@ def _verify_m2_prod_turn2_readback(
     *,
     prod_t2_meta: Mapping[str, Any] | None,
     prod_t2_req: Mapping[str, Any] | None,
+    goal_id: str,
+    agent_id: str,
+    context_epoch: str,
     folded_todo_id: str,
     folded_raw_text: str,
-    expected_parent_prefix: Mapping[str, Any],
+    expected_parent_prefix_canonical: str,
     expected_prefix_digest: str,
     expected_receipt_id: str,
     expected_receipt_sha256: str,
     expected_completion_sha256: str,
+    expected_source_path: str,
     expected_source_sha256: str,
     expected_turn2_item: Mapping[str, Any],
 ) -> bool:
-    """Independently verify Turn 2 host input kept parent_prefix, folded Turn 1 raw text, matched Turn 1 digests, and preserved Turn 2 content."""
+    """Independently verify Turn 2 host input kept frozen parent_prefix, readable source path+sha256, Turn 1 digests, and Turn 2 content."""
     if not isinstance(prod_t2_meta, Mapping) or not isinstance(prod_t2_req, Mapping):
         return False
     if (
-        not expected_prefix_digest.strip()
+        not expected_parent_prefix_canonical.strip()
+        or not expected_prefix_digest.strip()
         or not expected_receipt_sha256.strip()
         or not expected_completion_sha256.strip()
+        or not expected_source_path.strip()
         or not expected_source_sha256.strip()
     ):
         return False
-    if prod_t2_req.get("parent_prefix") != expected_parent_prefix:
+    delivered_prefix = prod_t2_req.get("parent_prefix")
+    if not isinstance(delivered_prefix, Mapping):
+        return False
+    if json.dumps(delivered_prefix, sort_keys=True, ensure_ascii=False) != expected_parent_prefix_canonical:
+        return False
+    recomputed_prefix = compute_semantic_unit_prefix_digest(
+        request={"parent_prefix": dict(delivered_prefix)},
+        goal_id=goal_id,
+        agent_id=agent_id,
+        context_epoch=context_epoch,
+    )
+    if str(recomputed_prefix.get("prefix_digest") or "") != expected_prefix_digest:
+        return False
+    source_file = Path(expected_source_path)
+    if not source_file.is_file():
+        return False
+    if hashlib.sha256(source_file.read_bytes()).hexdigest() != expected_source_sha256:
         return False
     prod_t2_fold = _mapping(prod_t2_meta.get("semantic_unit_fold"))
     if prod_t2_fold.get("operator") != "FoldToReceipt" or prod_t2_fold.get("preserves_prefix_kv") is not True:
@@ -1390,6 +1420,7 @@ def _verify_m2_prod_turn2_readback(
         or req_fold.get("receipt_sha256") != expected_receipt_sha256
         or req_receipt_mu.get("completion_receipt_id") != expected_receipt_id
         or req_receipt_mu.get("sha256") != expected_completion_sha256
+        or req_mu_source_ref.get("path") != expected_source_path
         or req_mu_source_ref.get("sha256") != expected_source_sha256
     ):
         return False
@@ -1406,7 +1437,7 @@ def _verify_m2_prod_turn2_readback(
         return False
 
     # Every entry referencing folded_todo_id must be a valid folded replacement marker without raw output,
-    # matching Turn 1's exact source_ref digest and receipt identity.
+    # matching Turn 1's exact readable source_ref path, digest, and receipt identity.
     folded_marker_found = False
     for item in prod_t2_exp:
         if not isinstance(item, Mapping):
@@ -1419,8 +1450,7 @@ def _verify_m2_prod_turn2_readback(
         if not (
             item.get("replaced_by_semantic_unit_fold") is True
             and item.get("completion_receipt_id") == expected_receipt_id
-            and isinstance(source_ref.get("path"), str)
-            and bool(str(source_ref.get("path")).strip())
+            and source_ref.get("path") == expected_source_path
             and source_ref.get("sha256") == expected_source_sha256
         ):
             return False
