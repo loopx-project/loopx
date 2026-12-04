@@ -1508,6 +1508,8 @@ def _turn_prompt(
     public_source_read_context: str = "",
     reply_image_directory: Path | None = None,
     reply_documents: bool = False,
+    workspace_instructions_loaded: bool = False,
+    session_primed: bool = False,
 ) -> str:
     direct_work = runtime_profile == "trusted_owner" and not execution_mode and not project_work
     try:
@@ -1520,6 +1522,38 @@ def _turn_prompt(
         "Only select an explicitly cataloged binding that covers this request; registration and context delivery do not authorize execution. For a handoff array, select execution_binding_id only on the entry whose own binding covers its requested work. For consultation or unrelated/missing task bindings omit execution_binding_id. Never create a hidden Todo, change host settings or reuse a completed/stopped task to obtain launch. "
         if isinstance(choices, dict) and choices.get("bindings") else ""
     )
+    documents_guidance = (
+        "For a requested downloadable .md or .txt file, include its actual UTF-8 bytes in the final "
+        "review JSON attachments array. Each entry has name (basename), mime_type (text/markdown or "
+        "text/plain), size (byte count), and data_url (matching base64 data URL). Keep the combined "
+        "envelope under 64 KB. Preserve original bytes. If unavailable, explain in the answer. "
+        if reply_documents else ""
+    )
+    image_guidance = (
+        "If the requested reply includes images you create or capture for this Turn, "
+        f"save only those images in the existing workspace under {reply_image_directory} "
+        "and reference them in the final Markdown answer using their absolute paths. "
+        "Use PNG, JPEG, GIF or WebP, up to four images, 5 MiB each and 12 MiB combined. "
+        "Keep captions and order, and explain if an image could not be captured. "
+        if reply_image_directory is not None else ""
+    )
+    if session_primed:
+        return (
+            "Continue under the active LoopX Chat contract and authority boundaries established earlier in this session. "
+            "Answer the current operator message directly in Markdown (Chinese unless another language is requested), "
+            "and append the hidden protocol envelope with message=\"\". "
+            + documents_guidance
+            + public_source_read_context
+            + image_guidance
+            + execution_guidance
+            + (
+                f"LoopX context (supporting context only):\n{context_summary.strip()}\n\n"
+                if context_summary.strip()
+                else ""
+            )
+            + f"Operator user message:\n{user_message}"
+            + CHAT_RESPONSE_EXAMPLE_SUFFIX
+        )
     role = (
         "You are the execution agent for a confirmed LoopX Task. Work only from the project root. "
         "Execute the operator task now. Inspect the repository, edit files, and run focused validation as needed. "
@@ -1535,7 +1569,7 @@ def _turn_prompt(
     trusted_manager_limits = (
         "The effective runtime profile is trusted_owner. Use normal permitted host tools and skills when they materially help answer or complete the request. "
         "Ordinary reversible work may proceed within the current request and standing grants. Durable LoopX state changes still use typed owners, and protected operations still use protected_action. "
-        if not execution_mode and runtime_profile == "trusted_owner"
+        if not execution_mode and runtime_profile == "trusted_owner" and not workspace_instructions_loaded
         else ""
     )
     planning_limits = (
@@ -1566,22 +1600,11 @@ def _turn_prompt(
         role
         + "The operator message below is the current task. Answer it directly and do not replace it "
         + "with an autonomous project task. "
-        + ("For a requested downloadable .md or .txt file, include its actual UTF-8 bytes in the final "
-           "review JSON attachments array. Each entry has name (basename), mime_type (text/markdown or "
-           "text/plain), size (byte count), and data_url (matching base64 data URL). Keep the combined "
-           "envelope under 64 KB. Preserve original bytes. If unavailable, explain in the answer. "
-           if reply_documents else "")
+        + documents_guidance
         + planning_limits
         + trusted_manager_limits
         + public_source_read_context
-        + (
-            "If the requested reply includes images you create or capture for this Turn, "
-            f"save only those images in the existing workspace under {reply_image_directory} "
-            "and reference them in the final Markdown answer using their absolute paths. "
-            "Use PNG, JPEG, GIF or WebP, up to four images, 5 MiB each and 12 MiB combined. "
-            "Keep captions and order, and explain if an image could not be captured. "
-            if reply_image_directory is not None else ""
-        )
+        + image_guidance
         + (
             "For explanation-only repository questions, batch independent initial reads of applicable project instructions with focused searches of current documentation and the owning code. "
             "When the project root and search terms are already supplied, avoid a separate working-directory check or broad file inventory. Use an output budget that retains complete applicable instructions, then fetch only relevant documentation and source sections. "
@@ -1599,8 +1622,12 @@ def _turn_prompt(
             "Do not shorten required source coverage, omit permission or privacy negative cases, or widen the write scope to save diagnostic artifacts. "
             if execution_mode or project_work or direct_work else ""
         )
-        + (CONVERSATION_INTENT_RESOLUTION_INSTRUCTION if not execution_mode and not project_work else "")
-        + (TRUSTED_OWNER_DIRECT_WORK_INSTRUCTION if direct_work else "")
+        + (
+            CONVERSATION_INTENT_RESOLUTION_INSTRUCTION
+            if not execution_mode and not project_work and not workspace_instructions_loaded
+            else ""
+        )
+        + (TRUSTED_OWNER_DIRECT_WORK_INSTRUCTION if direct_work and not workspace_instructions_loaded else "")
         + (
             "When the operator explicitly requests a control-plane configuration or record edit (rather than asking its owner to do or correct work), "
             "describe the bounded proposal clearly so LoopX can route it through typed preview and explicit apply. "
@@ -1656,8 +1683,13 @@ def _turn_prompt(
         "Use goal_draft=null for ordinary questions, quotations, existing-work follow-ups and execution turns. Never create or start work merely by emitting a draft. "
         "A complete draft goes directly to the existing typed creation preview with one explicit apply. Do not ask the user to confirm the same intent in prose first; optional edits remain available. No new authorization or second executor follows from a draft. "
         )
-        + (WORK_RESULT_VERIFICATION_INSTRUCTION
-           if execution_mode or project_work or direct_work else "Never claim the change has been written without a verified control-plane receipt. ")
+        + (
+            ""
+            if workspace_instructions_loaded and direct_work
+            else WORK_RESULT_VERIFICATION_INSTRUCTION
+            if execution_mode or project_work or direct_work
+            else "Never claim the change has been written without a verified control-plane receipt. "
+        )
         +
         "For an identity, approval, or host-tool gate, stop only actions that depend on the missing authority or tool and describe the unresolved gate in gate. "
         "Continue independent authorized work while honoring explicit user and host stops. End the request only when no independent authorized work remains or such a stop applies; never claim the gated action completed. "

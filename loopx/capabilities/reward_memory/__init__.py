@@ -4,6 +4,8 @@ from __future__ import annotations
 from importlib import import_module
 from typing import Any
 
+_SCOPED_FEEDBACK_ADAPTER = "scoped_feedback"
+
 # Turn hooks import one owner submodule; they do not select evaluation, dogfood
 # or Codex App staging. Keep compatibility exports identical to their owners
 # without importing every reward-memory workflow when a submodule loads.

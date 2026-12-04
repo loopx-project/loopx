@@ -596,3 +596,36 @@ def test_original_return_route_is_checked_before_model_input_and_requester_read(
     _write(path, {**original, "source_id": "peer:another-source"})
     with pytest.raises(ValueError, match="return route identity"):
         read_inbox(f["root"], f["registry"], "delivery", "builder", caller_goal_ref=f["ref"])
+
+
+def test_cold_sqlite_import_preserves_original_conversation_peer_route(project_peer):
+    from loopx.control_plane.collaboration.inbox import _root
+    from scripts.convert_peer_mailbox import convert
+
+    f = project_peer
+    allow(f)
+    published = f["service"].publish(f["body"])
+    request_id = published["request_id"]
+    terminal = f["runtime"].wait_for_turn(
+        session_id=f["session"]["session_id"], turn_id=published["turn_id"], timeout_sec=15,
+    )
+    assert terminal["status"] == "completed", terminal
+
+    owner = _root(f["root"])
+    route_path = owner / "roundtrips" / f"{request_id}.json"
+    route = json.loads(route_path.read_bytes())
+    assert route["recipient"] == f["body"]["recipient"]
+    operation_id = route["source_id"].removeprefix("peer:")
+    operation_path = next((owner / "peer-operations").glob(f"*/{operation_id}.json"))
+    result_path = owner / "replies" / request_id / "conclusion.json"
+    retained = {
+        path.relative_to(owner): path.read_bytes()
+        for path in (route_path, operation_path, result_path)
+    }
+
+    legacy = owner.with_name("cold-file")
+    output = owner.with_name("upgraded-sqlite")
+    assert convert(owner, legacy, "file") == (1, 0)
+    assert convert(legacy, output, "sqlite") == (1, 0)
+    assert {path: (output / path).read_bytes() for path in retained} == retained
+    assert {path: (legacy / path).read_bytes() for path in retained} == retained

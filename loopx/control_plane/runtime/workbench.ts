@@ -21,6 +21,7 @@ type Report = { ok: boolean; state?: string; service?: string; instance_id?: str
   core?: CoreSummary; [key: string]: unknown };
 const DEFAULT_CORE_PORT = 8767;
 const DEFAULT_CORE_URL = `http://127.0.0.1:${DEFAULT_CORE_PORT}`;
+const CORE_CLI_MODULE = 'loopx.entrypoint';
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const absent = (error: unknown) => ['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code ?? '');
 
@@ -84,21 +85,26 @@ function readCoreRecord(state: string): CoreRecord | null {
 }
 
 function isOwnedCoreProcess(record: CoreRecord): boolean {
-  try { process.kill(record.pid, 0); } catch { return false; }
-  const portToken = String(record.port);
-  const procPath = `/proc/${record.pid}/cmdline`;
-  if (existsSync(procPath)) {
-    try {
-      const args = readFileSync(procPath, 'utf8').split('\0').filter(Boolean);
-      return args.includes('loopx.cli') && args.includes('chat') && args.includes('--port') && args.includes(portToken);
-    } catch {
-      return false;
+  try {
+    process.kill(record.pid, 0);
+    const procPath = `/proc/${record.pid}/cmdline`;
+    let args: string[];
+    if (existsSync(procPath)) {
+      args = readFileSync(procPath, 'utf8').split('\0');
+    } else {
+      const ps = spawnSync('ps', ['-p', String(record.pid), '-o', 'args='], { encoding: 'utf8', timeout: 2000 });
+      if (ps.status !== 0) return false;
+      args = ps.stdout.trim().split(/\s+/);
     }
+    const moduleIndex = args.indexOf('-m');
+    const moduleName = args[moduleIndex + 1];
+    const portIndex = args.indexOf('--port', moduleIndex + 3);
+    // Retain ownership of Chat processes started by the previous Workbench launcher.
+    return moduleIndex >= 0 && (moduleName === CORE_CLI_MODULE || moduleName === 'loopx.cli') &&
+      args[moduleIndex + 2] === 'chat' && portIndex >= 0 && args[portIndex + 1] === String(record.port);
+  } catch {
+    return false;
   }
-  const ps = spawnSync('ps', ['-p', String(record.pid), '-o', 'args='], { encoding: 'utf8', timeout: 2000 });
-  if (ps.status !== 0) return false;
-  const line = ps.stdout.trim();
-  return line.includes('loopx.cli') && line.includes('chat') && line.includes('--port') && line.includes(portToken);
 }
 
 function configuredCoreUrl(state: string, options: Options): string {
@@ -191,7 +197,7 @@ async function ensureManagedCore(
   // Keep --scan-path strictly to static LOOCHAT_WORKDIRS and let --scan-roots-file track dynamic
   // Workbench workdirs.json additions and revocations without requiring a Core restart.
   const scanRoots = collectScanRoots(workdirs, undefined, options.sourceRoot);
-  const args = ['-m', 'loopx.cli', 'chat', '--global-registry', '--host', '127.0.0.1', '--port', String(corePort), '--no-open'];
+  const args = ['-m', CORE_CLI_MODULE, 'chat', '--global-registry', '--host', '127.0.0.1', '--port', String(corePort), '--no-open'];
   for (const dir of scanRoots) args.push('--scan-path', dir);
   if (dataDir) {
     args.push('--scan-roots-file', join(dataDir, 'workdirs.json'));
