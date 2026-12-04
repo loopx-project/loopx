@@ -1,7 +1,7 @@
 """Build-time delivery of OAR's locked, platform-independent Node dependencies.
 
-Only distribution builders call this module. Installed clients resolve the
-packaged node_modules normally and never invoke npm or download dependencies.
+Distribution builders and source installers prepare these files before use.
+Installed clients resolve the packaged node_modules normally.
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
+import sys
 import tempfile
 from typing import Iterator
 
@@ -181,3 +182,22 @@ def copy_oar_bundle(bundle: Path | None, destination: Path) -> None:
     # Replace that link, never overwrite or copy a file onto the same inode.
     (target / BUNDLE_MANIFEST).unlink(missing_ok=True)
     shutil.copyfile(bundle / BUNDLE_MANIFEST, target / BUNDLE_MANIFEST)
+
+
+def stage_installed_oar(root: Path, destination: Path, *, prebuilt: bool) -> None:
+    """Complete the copied release while it is still an installation candidate."""
+    if not (root / OAR_DIRECTORY / "session_host_server.ts").is_file():
+        return
+    for name in NPM_INPUTS:
+        shutil.copyfile(root / name, destination / name)
+    target = destination / OAR_DIRECTORY
+    if prebuilt or (target / BUNDLE_MANIFEST).exists() or (target / "node_modules").exists():
+        validate_oar_bundle(destination)
+    else:
+        with prepared_oar_bundle(destination) as bundle:
+            copy_oar_bundle(bundle, destination)
+
+
+if __name__ == "__main__":
+    stage_installed_oar(Path(sys.argv[1]), Path(sys.argv[2]),
+                        prebuilt=os.environ.get("LOOPX_PREBUILT_RUNTIME") == "1")

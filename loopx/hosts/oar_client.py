@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import EllipsisType
 import uuid
 
 from ..control_plane.runtime.node_probe import (
@@ -583,14 +584,17 @@ class OarSessionClient:
         params: dict[str, object],
         *,
         on_event: StreamEventCallback | None = None,
-        timeout: float | None = None,
+        timeout: float | None | EllipsisType = ...,
         launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> dict[str, object]:
         """Run ``oar.prompt_stream`` on a dedicated connection so concurrent ``abort``
         calls on the shared Keep-Alive transport never block behind an active turn.
+
+        Omit timeout for the client's default, or pass None to wait for completion.
+        Connection setup and request publication always have a finite timeout.
         """
-        req_timeout = self._timeout if timeout is None else timeout
-        endpoint, sock = self._open_dedicated_socket(req_timeout)
+        read_timeout = self._timeout if isinstance(timeout, EllipsisType) else timeout
+        endpoint, sock = self._open_dedicated_socket(self._timeout if read_timeout is None else read_timeout)
         buf = bytearray()
         payload = {
             "request_id": uuid.uuid4().hex,
@@ -603,6 +607,7 @@ class OarSessionClient:
         try:
             with launch_guard() if launch_guard is not None else nullcontext():
                 sock.sendall(wire)
+            sock.settimeout(read_timeout)
             while True:
                 nl = buf.find(b"\n")
                 while nl < 0:

@@ -12,6 +12,7 @@ import tempfile
 from typing import Any, Sequence
 
 from .file_lock import exclusive_file_lock
+from .hosts.oar_distribution import stage_installed_oar
 from .control_plane.runtime.file_paths import windows_extended_path
 from .release_manifest import write_release_manifest
 from .skill_install_readback import (
@@ -114,6 +115,7 @@ def _copy_release(source_root: Path, target: Path) -> None:
         source = source_root / name
         if source.exists():
             shutil.copy2(source, target / name)
+    stage_installed_oar(source_root, target, prebuilt=os.environ.get("LOOPX_PREBUILT_RUNTIME") == "1")
 
 
 def _entry_command(release_root: Path, python: Path, args: Sequence[str]) -> list[str]:

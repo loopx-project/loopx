@@ -1229,7 +1229,7 @@ def _run_codex_via_oar(
         try:
             prompt_result = oar_client.prompt_stream(
                 prompt_payload,
-                timeout=(timeout_seconds + 15.0) if timeout_seconds is not None else 600.0,
+                timeout=(timeout_seconds + 15.0) if timeout_seconds is not None else None,
                 launch_guard=launch_guard,
             )
         except OarHostError as exc:

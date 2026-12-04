@@ -222,6 +222,16 @@ def test_bounded_codex_never_accepts_partial_json_from_noncompleted_turn(tmp_pat
     assert client.closed == ["fixture-handle"]
 
 
+@pytest.mark.parametrize(("timeout", "read_timeout"), [(None, None), (2.0, 17.0)])
+def test_codex_oar_stream_respects_the_requested_turn_deadline(tmp_path, timeout, read_timeout):
+    client = ResultClient({"kind": "ended", "outcome": {"kind": "completed"}, "text": ANSWER})
+    codex_cli.run_codex_cli_host(
+        _request(), runtime_root=tmp_path / "runtime", project=tmp_path,
+        oar_client=client, timeout_seconds=timeout,
+    )
+    assert client.read_timeout == read_timeout
+
+
 def test_bounded_codex_native_timeout_retains_the_recoverable_session(tmp_path):
     client = ResultClient({"kind": "interrupted", "interrupted_by": "timeout",
                            "outcome": {"kind": "aborted"}, "text": ANSWER})
