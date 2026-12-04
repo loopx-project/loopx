@@ -170,12 +170,17 @@ test('failed upgrade handshake keeps the running version; the old preview cannot
   await assert.rejects(ext.install(preview.token, preview.manifest.permissions), /expired/);
 });
 
-test('unknown tool versions and malformed CLI output never become a fresh work projection', async t => {
+test('unsupported older tool versions and malformed CLI output never become a fresh work projection, while >= 1.4.2 succeeds', async t => {
   const { root, ext, config } = setup(t);
   const newer = join(root, 'newer'); cpSync(packageDir, newer, { recursive: true });
-  const m = structuredClone(manifest); m.commands[0].env.FAKE_LOOPX_VERSION = '2.0.0';
-  writeFileSync(join(newer, 'manifest.json'), JSON.stringify(m));
+  const mNew = structuredClone(manifest); mNew.commands[0].env.FAKE_LOOPX_VERSION = '2.4.1';
+  writeFileSync(join(newer, 'manifest.json'), JSON.stringify(mNew));
   await install(ext, newer); await ext.configure('loopx', config);
+  assert.deepEqual(await ext.detect('loopx'), { ok: true, version: '2.4.1', missing: undefined });
+  const older = join(root, 'older'); cpSync(packageDir, older, { recursive: true });
+  const mOld = structuredClone(manifest); mOld.commands[0].env.FAKE_LOOPX_VERSION = '1.4.1';
+  writeFileSync(join(older, 'manifest.json'), JSON.stringify(mOld));
+  await install(ext, older); await ext.configure('loopx', config);
   assert.equal((await ext.detect('loopx')).ok, false);
   assert.equal((await ext.projections('board', 'a', true))[0].freshness, 'unknown');
   await install(ext);
