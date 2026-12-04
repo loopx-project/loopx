@@ -128,6 +128,45 @@ def test_managed_admission_uses_terminal_observations_and_full_replay(
         store.create_turn(sid, **{**request, "message": "Conflicting App request"})
 
 
+def test_settled_managed_replay_skips_later_unverified_history(tmp_path, monkeypatch):
+    from loopx.chat import ingress_discovery
+    from loopx.chat.ingress_common import ChatTurnAcceptanceReadError
+
+    store, sid = _dedup_store(tmp_path)
+    request = {"client_turn_id": "original-managed", "message": "Original App request"}
+    original, _ = store.create_turn(sid, **request)
+    tid = original["turn_id"]
+    store.update_turn(sid, tid, status="completed", response={"message": "Original answer"})
+    assert store.release_active_turn(sid, tid)
+    original_path = store._turn_path(sid, tid)
+    damaged_path = store._turn_path(sid, "unrelated-history")
+    damaged_path.write_text("{")
+    messages = store.messages(sid)
+    original_bytes = original_path.read_bytes()
+
+    # Exercise both directory orders without depending on the host filesystem.
+    order = [original_path, damaged_path]
+    monkeypatch.setattr(ingress_discovery, "iter_directory_entries",
+                        lambda directory, *, match: (list(order), {}))
+
+    replay = store.accept_managed_turn(sid, **request)
+    assert replay.turn["turn_id"] == tid
+    assert replay.turn["response"]["message"] == "Original answer"
+    assert not replay.created
+    assert not replay.dispatch_required
+    with pytest.raises(ValueError, match="different request"):
+        store.accept_managed_turn(sid, **{**request, "message": "Different request"})
+    with pytest.raises(ChatTurnAcceptanceReadError):
+        store.accept_managed_turn(sid, client_turn_id="new-managed", message="New request")
+
+    order.reverse()
+    with pytest.raises(ChatTurnAcceptanceReadError):
+        store.accept_managed_turn(sid, **request)
+    assert store.messages(sid) == messages
+    assert original_path.read_bytes() == original_bytes
+    assert set(original_path.parent.glob("*.json")) == {original_path, damaged_path}
+
+
 @pytest.mark.parametrize("managed", [False, True])
 @pytest.mark.parametrize("state", ["queued", "completed"])
 @pytest.mark.parametrize("warm", [False, True])

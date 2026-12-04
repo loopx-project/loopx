@@ -1042,6 +1042,11 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 if existing is None and turn.get("client_turn_id") == client_id:
                     turn = self._matched_discovered_turn(session_token, client_id, path, fresh)
                     existing = turn
+                    # A settled terminal replay needs the original receipt,
+                    # transcript and queued event. No new or prepared Turn is
+                    # admitted from a partial read of the remaining history.
+                    if turn.get("status") in TERMINAL_TURN_STATES and "_acceptance" not in turn:
+                        break
                 turns.append(turn)
             session = self.load_session(session_token)
             active_turn = (
