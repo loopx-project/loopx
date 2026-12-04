@@ -20,11 +20,12 @@ jobs:
     env:
       LOOPX_USAGE_PING: "0"
       RFC_NATIVE_SOURCE: d402bc22b761aad7d1e59d189b847e053b819ce3
-      RFC_NATIVE_COMPLETION_DIR: ${{ runner.temp }}/rfc-native-completion
 
     steps:
       - name: Record job start time
-        run: echo "LOOPX_SHARD_JOB_START_EPOCH=$(date -u +%s)" >> "$GITHUB_ENV"
+        run: |
+          echo "LOOPX_SHARD_JOB_START_EPOCH=$(date -u +%s)" >> "$GITHUB_ENV"
+          echo "RFC_NATIVE_COMPLETION_DIR=$RUNNER_TEMP/rfc-native-completion" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v7
         with:
