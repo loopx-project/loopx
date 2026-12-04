@@ -70,6 +70,151 @@ class StewardManagedMode:
     def _goal(self, goal_id: str) -> dict[str, Any] | None:
         return _registered_goal_identity(load_goal_from_registry(self.controller.registry_path, goal_id))
 
+    def heal_disconnected_goal(
+        self,
+        binding_id: str,
+        *,
+        binding: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Restore a prepared steward-agent-* Goal if it vanished from the global registry."""
+        import json
+        from ...bootstrap import build_goal_entry
+        from ...control_plane.projects.registry_codec import mutate_project_registry
+        from ...control_plane.runtime.time import now_utc
+
+        registry_path = getattr(self.controller, "registry_path", None)
+        if not isinstance(registry_path, Path) or not registry_path.is_file():
+            return False
+        if binding is None:
+            if self.bindings is None:
+                return False
+            binding = next(
+                (row for row in self.bindings.read().get("bindings", []) if isinstance(row, Mapping) and row.get("binding_id") == binding_id),
+                None,
+            )
+        if (
+            not isinstance(binding, Mapping)
+            or binding.get("enabled") is not True
+            or binding.get("context_kind") != "steward"
+            or binding.get("grant") != "portfolio_read"
+        ):
+            return False
+        actor = binding.get("managed_actor")
+        if not isinstance(actor, Mapping):
+            return False
+        goal_id = str(actor.get("goal_id") or "")
+        agent_id = str(actor.get("agent_id") or "")
+        session_id = str(actor.get("session_id") or "")
+        source_ref = str(actor.get("source_ref") or "")
+        creation_operation_id = str(actor.get("creation_operation_id") or "")
+        if (
+            not goal_id
+            or goal_id != f"steward-agent-{binding_id}"
+            or not agent_id
+            or not session_id
+            or not source_ref
+            or creation_operation_id != f"steward-managed:{binding_id}:{source_ref}"
+        ):
+            return False
+        if load_goal_from_registry(registry_path, goal_id) is not None:
+            return False
+        coord_root = getattr(self.controller, "coordination_runtime_root", None)
+        if isinstance(coord_root, Path) and (coord_root / "archived-goals" / goal_id).exists():
+            return False
+        try:
+            session = self._session(binding_id, session_id)
+            workspace = self._workspace(session)
+        except (OSError, ValueError):
+            return False
+        saved = session.get("steward_context")
+        if (
+            not isinstance(saved, Mapping)
+            or session.get("status") == "closed"
+            or session.get("goal_id") != "loopx-manager"
+            or session.get("channel_id") != f"manager.external.native.{binding_id}.{source_ref}"
+            or saved.get("source_ref") != source_ref
+            or any(saved.get(key) != binding.get(key) for key in ("binding_id", "provider_ref", "operator_ref", "project_ref"))
+        ):
+            return False
+        state_file = workspace / ".loopx" / "goals" / goal_id / "ACTIVE_GOAL_STATE.md"
+        goal_sha = hashlib.sha256(goal_id.encode("utf-8")).hexdigest()
+        provider_marker = coord_root / "authority" / f"provider-{goal_sha}.json" if isinstance(coord_root, Path) else None
+        if not state_file.is_file() and (provider_marker is None or not provider_marker.is_file()):
+            return False
+
+        goal_entry = build_goal_entry(
+            project=workspace,
+            goal_id=goal_id,
+            domain="personal-steward",
+            role="primary",
+            parent_goal_id=None,
+            state_file=state_file,
+            goal_doc=None,
+            adapter_kind="generic_project_goal_v0",
+            adapter_status="connected",
+            next_probe=None,
+            spawn_allowed=False,
+            max_children=0,
+            allowed_domains=[],
+            write_scope=[],
+            execution_profile=None,
+            display_name="Steward monitoring",
+        )
+        goal_entry["creation_operation_id"] = creation_operation_id
+        if actor.get("goal_instance_id") is not None:
+            goal_entry["goal_instance_id"] = actor.get("goal_instance_id")
+        coordination = goal_entry.setdefault("coordination", {})
+        coordination["registered_agents"] = [agent_id]
+        coordination["agent_model"] = "peer_v1"
+        if provider_marker is not None and provider_marker.is_file():
+            try:
+                marker_data = json.loads(provider_marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                marker_data = None
+            if isinstance(marker_data, Mapping) and marker_data.get("provider") == "sqlite":
+                coordination["storage_target"] = {
+                    "schema_version": "loopx_new_goal_storage_target_v1",
+                    "provider": "sqlite",
+                    "handoff_mode": "hard_lease",
+                }
+        if isinstance(coord_root, Path):
+            cadence_path = coord_root / "goals" / goal_id / "periodic_reports" / "cadence.json"
+            if cadence_path.is_file():
+                try:
+                    cadence_data = json.loads(cadence_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    cadence_data = None
+                window = cadence_data.get("window") if isinstance(cadence_data, Mapping) else None
+                schedule = window.get("schedule") if isinstance(window, Mapping) else None
+                if isinstance(schedule, Mapping) and schedule.get("schedule_id"):
+                    goal_entry["control_plane"] = {
+                        "periodic_report": {
+                            "enabled": True,
+                            "profile_preset": "portfolio-progress",
+                            "route_ref": f"steward-private:{binding_id}:{source_ref}",
+                            "timezone": str(schedule.get("timezone") or "UTC"),
+                            "schedule": dict(schedule),
+                        }
+                    }
+
+        def _restore_goal(payload: dict[str, Any]) -> bool:
+            goals = payload.setdefault("goals", [])
+            if not isinstance(goals, list):
+                return False
+            if any(isinstance(row, Mapping) and row.get("id") == goal_id for row in goals):
+                return False
+            goals.append(goal_entry)
+            payload["updated_at"] = now_utc().isoformat(timespec="seconds")
+            return True
+
+        return bool(
+            mutate_project_registry(
+                registry_path,
+                operation=f"heal_disconnected_steward_goal_{binding_id}",
+                reducer=_restore_goal,
+            )
+        )
+
     def prepare(self, binding_id: str, *, session_id: str | None = None,
                 expected_plan_id: str | None = None, execute: bool = False) -> dict[str, Any]:
         session = self._session(binding_id, session_id)
