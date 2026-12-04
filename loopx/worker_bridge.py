@@ -33,6 +33,12 @@ DEFAULT_ACTIVE_USER_SIMULATOR_OUTPUT_SCHEMA_JSON = (
 DEFAULT_WORKER_BRIDGE_PYTHON_BIN = "python3"
 DEFAULT_WORKER_BRIDGE_MODULE = "loopx.cli"
 WORKER_BRIDGE_PYTHON_RUNTIME_POLICY = "ensure_python3_before_worker_cli_bridge"
+ATTACHED_SESSION_BRIDGE_COMMANDS = frozenset({
+    "attached-session-bind",
+    "attached-session-claim",
+    "attached-session-complete",
+    "attached-session-list",
+})
 ACTIVE_USER_INTERVENTION_CHANNEL_CONTRACT_VERSION = (
     "loopx_active_user_intervention_channel_contract_v0"
 )
