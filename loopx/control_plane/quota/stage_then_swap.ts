@@ -1,4 +1,5 @@
 import type {JsonObject} from "../effect_program.ts";
+import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {
   jsonObject,
@@ -8,7 +9,6 @@ import {
   requireNonEmptyString,
 } from "../runtime_decode.ts";
 import {
-  BARE_SHA256_RE as BARE_SHA256_PATTERN,
   MAX_TODO_FOLD_FAILURE_FACTS,
   MAX_TODO_FOLD_OPEN_OBLIGATIONS,
   SEMANTIC_UNIT_ANCHOR_SCHEMA_VERSION,

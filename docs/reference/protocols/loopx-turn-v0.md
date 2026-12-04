@@ -280,6 +280,8 @@ The reader checks the digest on every read. If the capture is missing or its
 digest differs, restore the original before dependent work. The v1 adapter
 still receives its complete inline `work_contract`, and
 `detail_ref.full_decision` still returns the original JSON for existing readers.
+For a journal-bound `cat` reader, the Windows Host prompt uses a literal
+PowerShell read of that same UTF-8 file.
 
 POSIX 上新建的 generic 与内置 Codex CLI v1 Turn 会在 `detail_ref.captured_decision.sha256` 里
 绑定原始快照的字节摘要。共享模型呈现通过 `detail_ref.context_read` 补读本轮所需
@@ -289,6 +291,8 @@ POSIX 上新建的 generic 与内置 Codex CLI v1 Turn 会在 `detail_ref.captur
 读入口逐页校验摘要。快照丢失或摘要不符时，先恢复原始快照，再推进依赖它的工作。
 v1 适配器继续接收完整的内联 `work_contract`，现有调用方也可通过
 `detail_ref.full_decision` 读取原始 JSON。
+如果日志绑定的是 `cat` 读命令，Windows Host 提示使用按字面路径读取同一
+UTF-8 文件的 PowerShell 命令。
 
 A DeepSeek Harness adapter lives in the `loopx.hosts.dsh` subpackage
 (run with `python -m loopx.hosts.dsh`; the legacy
@@ -516,6 +520,72 @@ executor validator. Legacy material results without a profile may omit evidence.
 Other host contracts are unchanged.
 
 ### Repeatable Codex CLI Qualification
+
+`turn run-once --host codex-cli --codex-controller-worker-preview <subdir>`
+selects an isolated source preview. Use `--execution-mode isolated-headless`,
+`--iteration-context fresh`, `--codex-sandbox workspace-write`, a finite
+`--timeout-seconds`, and the existing independent validation command. The
+physical subdirectory must match the admitted Goal and Todo write scopes.
+Both roles use that directory. The Controller receives the complete C1 input;
+the Worker receives the scoped instruction and returns findings and relative
+artifact references. The existing project permission profile limits both roles
+and disables native MCP tools for the preview.
+
+The original Turn journal records the profile and the opaque native sessions
+observed for its Host attempt. `turn inspect-journal` projects the attempt and
+observed roles without session IDs. During an attempt each native call resumes
+its own recorded role. After a Core interruption, resume the original Turn with
+`--resume-turn-key`, its original preview options, Codex profile and independent
+validator. Core can recover a final Controller result when the current native
+record shows that the exact Worker return reached that Controller and the
+matching native Turn completed. Recovery starts at independent validation and
+reuses the original attempt and quota identity. Missing, unfinished or later
+native Turns leave the original outcome unknown. A closed Turn replays its
+original receipt. Single-session execution remains the default for new Turns.
+
+When a preview returns its final native result, the journal can also retain
+`codex_role_preview.token_usage` in readback. Each entry is the last verified
+cumulative token report for one session within the original attempt. Cached,
+cache-write and reasoning counters remain optional. Roles with incomplete or
+regressing reports appear in `unobserved_usage_roles`. The snapshot is
+read-only measurement evidence for the CLI and benchmark worker. Replay and
+recovery reuse it without repricing tokens or booking usage.
+
+For a new Turn, keep the preview workspace and Codex profile and supply
+`--iteration-context resume --codex-controller-worker-continue-from <turn-key>`.
+The predecessor must be committed for the same Goal creation, Agent and session
+scope. Both role histories must still end at their matching native completions.
+The journal records the Worker delivery and the Controller input together
+before sending that input. A recovered Turn can qualify as a predecessor even
+when its final usage snapshot was lost.
+The new Turn passes the normal work, quota and scope checks and settles
+independently. For a resumed pair with an explicit model, the usage snapshot
+counts only requests attributed to the new Turn. A Goal without its original
+canonical creation receipt can still use the fresh preview.
+
+`--codex-controller-worker-preview <subdir>` 是显式选择的隔离源码预览。通过现有
+`turn run-once --host codex-cli` 入口，使用 isolated-headless、fresh、workspace-write、
+有限超时和独立校验。共享子目录须与原准入 Goal 和 Todo 的写入范围一致。Controller 接收
+完整 C1 输入。Worker 接收有范围的指令，返回发现和工作区相对产物引用。
+原 Turn 日志保存 profile 和本次 Host 尝试观察到的原生会话。`turn inspect-journal` 可以
+读回尝试序号与角色，省略会话 ID。每次角色调用恢复自己的会话。Core 中断后，用
+`--resume-turn-key` 和原预览参数、Codex profile、独立校验器恢复原 Turn。只有原生记录
+能证明同一 Controller 收到本次 Worker 回传、相同原生 Turn 已结束且已有最终结果，
+才继续独立校验，沿用原尝试与额度身份。原生记录缺失、仍在执行或已有后继 Turn 时，
+原尝试继续保持状态不明。已关闭的 Turn 重放原回执。新 Turn 仍默认单会话。
+
+双角色预览交回最终原生结果时，日志可记录角色用量，在 `codex_role_preview.token_usage`
+回读每个原会话最后一次核验过的累计 token 数。缓存、缓存写入和推理计数依原生报告提供。
+报告不完整或计数回退的角色列在 `unobserved_usage_roles`。CLI 和 benchmark worker
+从原回执读取这份测量。恢复和重放沿用快照，额度结算沿用原路径。
+
+新 Turn 沿用预览工作区和 Codex profile，并提供
+`--iteration-context resume --codex-controller-worker-continue-from <turn-key>`。
+前驱已结算，且须匹配 Goal 原创建回执、Agent 与会话范围。两个会话末尾都须保留匹配的
+原生完成记录。日志在发送 Controller 输入前一并写下 Worker 交接和 Controller 输入的指纹。
+最终用量丢失时，已恢复的 Turn 仍可凭两份完成记录作为前驱。新 Turn 通过原工作、额度和
+范围检查后独立结算。接续时显式指定模型，用量
+快照只计入新 Turn 的请求。缺少原始权威创建回执的 Goal 仍可使用 fresh 预览。
 
 The repository includes an opt-in end-to-end qualification that creates an
 ephemeral LoopX project and workspace. Its default mode uses a no-model Codex
@@ -1304,6 +1374,19 @@ an explicit replay or failed-Turn recovery. The context policy controls Host
 memory, while the TurnEnvelope and durable LoopX frontier remain the sole
 authority for work selection and continuation.
 
+On Codex exec resume, `--epoch-prefetch-json` can measure an explicit inline
+replacement. The native session still sends its history. A staged prefetch
+candidate backed only by an external capture returns `KeepRaw` with reason
+`host_input_unmeasurable`.
+An explicit `fresh` still starts a clean session, including when prefetch falls
+back. Callers that require prior facts should verify the handoff before
+requesting a fresh session.
+
+中文：Codex exec 续跑时，`--epoch-prefetch-json` 可计量显式替换的内联内容。
+原生会话仍会发送历史，仅有外部快照支撑的预取候选以 `host_input_unmeasurable`
+返回 `KeepRaw`。显式 `fresh` 会开启新会话，预取回退时也一样。依赖上轮
+事实的调用方应先验证交接，再请求新会话。
+
 `run-once --resume-turn-key` loads that original plan before fresh selection or
 Turn-start context, inbox synchronization and recall. It does not mint a new
 TurnEnvelope for recovery. The existing actor/Goal-lifetime checks, typed
@@ -1339,7 +1422,8 @@ retain `KeepRaw`. Before dispatching a staged `EpochReset`, both planning and
 session/rollout provenance—retaining `resume` and omitting the rejected handoff
 if the source moved—and failed-candidate rollback restores the backed-up
 binding under the native session lock only if the persisted binding is still
-that candidate.
+that candidate. The backup belongs to the Turn that staged it and is retired
+after rollback. A later explicit `fresh` Turn owns its observed native binding.
 
 中文：显式启用 `--context-strategy-mode auto`（默认 `off`，且 CLI 或 benchmark worker
 显式传入的 `off` 优先于 Goal 级配置）时，接续／结算回合会在既有宿主返回结构上顺带承载可选的
@@ -1352,6 +1436,7 @@ LoopX 分别记录 Agent 提议、宿主 `HostCapabilities` 物理执行方式�
 token 节省不足时，一律回退 `KeepRaw`。在投递已暂存 `EpochReset` 前，规划与 `run-once` 共用来源
 核验（校验当前作用域、来源摘要及原生会话／rollout 一致性），来源失效时续用原会话并省去已拒交接；新会话
 候选若校验失败，仅在原生会话锁下确认当前绑定仍为本次候选时才恢复备份，保留并发提交的较新绑定。
+备份绑定到暂存它的 Turn，并在回滚后清除。之后显式选择 `fresh` 的 Turn 保留自己观测到的原生绑定。
 
 ## Adapter Requirements
 

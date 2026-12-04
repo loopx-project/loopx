@@ -241,7 +241,7 @@ owner；私有 registry/runtime 引用不进入模型请求。手写 basis 仍�
 [观察器指南](../../../packages/loopx-jev/DRIFT_SHADOW.zh-CN.md)。
 
 这些观察衔接[共享工作中的证据失效](shared-goal-alignment-and-governed-amendment-v0.zh-CN.md#38-失效证据与受影响消费者)
-与[恢复资格](composable-state-machines-recovery-verification-v0.zh-CN.md#检测控制与恢复证据)。
+与[恢复资格](verify-tree-v0.zh-CN.md#检测控制与恢复证据)。
 增加模型推理仍取决于第 6 节比较，不能成为修复已证实确定性缺口的前置条件。
 
 ### 5.3 提供方事实与延后机制
