@@ -101,12 +101,14 @@ NODE
 
 # pnpm 10 includes the profile-relative tarball path in an index filename.
 # Keeping the archive beside the profile also lets it outlive the checkout.
-profile_probe='console.log("loopx-profile-root=" + process.cwd().split(require("node:path").sep).join("/"))'
-if ! profile_root="$("$dsh_bin" plugin --profile "$PROFILE_NAME" exec node -e "$profile_probe" | sed -n 's/^loopx-profile-root=//p' | tr -d '\r')"; then
+# Encode the cwd before it enters DSH's line-oriented command output.
+profile_probe='const cwd = process.cwd().split(require("node:path").sep).join("/"); console.log("loopx-profile-root=" + Buffer.from(cwd).toString("base64"))'
+if ! encoded_root="$("$dsh_bin" plugin --profile "$PROFILE_NAME" exec node -e "$profile_probe" | sed -n 's/^loopx-profile-root=//p')"; then
   # pnpm 11 loads the profile's pnpmfile before the probe can run.
   echo 'install: unable to query the DSH profile; check the DSH error above and the selected DSH_HOME' >&2
   exit 1
 fi
+profile_root="$(node -e 'process.stdout.write(Buffer.from(process.argv[1], "base64"))' "$encoded_root")"
 [[ -n "$profile_root" && -d "$profile_root" ]] || { echo "install: unable to locate DSH profile" >&2; exit 1; }
 # Node package exports cannot resolve a POSIX profile containing a literal backslash.
 if [[ "$profile_root" == *'\'* ]]; then
@@ -127,7 +129,7 @@ digest="$(node -e 'const fs = require("node:fs"); const crypto = require("node:c
 mkdir -p "$output_dir/$digest"
 tarball="$output_dir/$digest/$archive_name"
 mv -f "$pack_dir/$archive_name" "$tarball"
-tar -xzf "$tarball" -C "$pack_dir"
+tar -xzf - -C "$pack_dir" < "$tarball"
 
 "$dsh_bin" plugin --profile "$PROFILE_NAME" add "$tarball" --ignore-scripts
 profile_dump="$("$dsh_bin" --profile "$PROFILE_NAME" --dump-config)" || {

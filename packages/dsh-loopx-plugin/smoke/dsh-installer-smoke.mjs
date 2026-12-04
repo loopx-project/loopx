@@ -3,9 +3,9 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, resolve, sep } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -18,7 +18,7 @@ assert(args.length === 0 || (args.length === 2 && args[0] === '--previous-tarbal
   'usage: dsh-installer-smoke.mjs [--previous-tarball PATH]')
 const previousTarball = args.length === 2 ? resolve(args[1]) : undefined
 const temp = await mkdtemp(join(tmpdir(), 'dsh-loopx-installer-'))
-const home = join(temp, 'dsh-home')
+const home = join(temp, sep === '/' ? 'dsh-home\nsecond\rpart' : 'dsh-home')
 const env = { ...process.env, DSH_HOME: home, DSH_AGENTS_HOME: join(temp, 'agents'), DSH_BIN: dshBin }
 const installedManifest = join(home, 'profiles', 'web', 'node_modules', manifest.name, 'package.json')
 
@@ -42,6 +42,8 @@ function runDsh(argv) {
 
 try {
   if (sep === '/') {
+    // A truncated profile path would still pass the installer's directory check.
+    await mkdir(join(temp, 'dsh-home'))
     const unusualHome = join(temp, 'dsh\\home')
     const otherProfile = join(temp, 'dsh', 'home', 'profiles', 'web')
     await mkdir(otherProfile, { recursive: true })
@@ -83,14 +85,21 @@ try {
   assert.deepEqual([...profileBefore.stdout.matchAll(/^\s*name:\s+(dsh-loopx-plugin(?:\/\S+)?)\s*$/gmu)]
     .map(match => match[1]), [manifest.name, `${manifest.name}/init-command`,
     `${manifest.name}/driver`, `${manifest.name}/observer`])
-  const reportedArchive = installed.stdout.match(/^install: artifact retained at (.+)$/mu)?.[1].trim()
-  assert(reportedArchive, 'installer must return the retained artifact path')
-  const archive = join(home, 'profiles', 'web', '.loopx-archives', basename(dirname(reportedArchive)), basename(reportedArchive))
-  const digest = createHash('sha256').update(await readFile(archive)).digest('hex')
-  assert.equal(basename(dirname(archive)), digest)
+  const archiveRoot = join(home, 'profiles', 'web', '.loopx-archives')
+  const [digestDirectory, ...others] = await readdir(archiveRoot)
+  assert.equal(others.length, 0)
+  assert.match(digestDirectory, /^[0-9a-f]{64}$/u)
+  const archive = join(archiveRoot, digestDirectory, `${manifest.name}-${manifest.version}.tgz`)
+  assert.equal(createHash('sha256').update(await readFile(archive)).digest('hex'), digestDirectory)
+  const archiveMarker = 'install: artifact retained at '
+  const markerIndex = installed.stdout.lastIndexOf(archiveMarker)
+  assert.notEqual(markerIndex, -1)
+  const reportedArchive = installed.stdout.slice(markerIndex + archiveMarker.length).trimEnd()
+  assert.equal(await realpath(reportedArchive), await realpath(archive))
+  if (sep === '/') await assert.rejects(stat(join(temp, 'dsh-home', '.loopx-archives')), { code: 'ENOENT' })
   const extracted = join(temp, 'expected')
   await mkdir(extracted)
-  expectSuccess(run('tar', ['-xzf', archive, '-C', extracted]))
+  expectSuccess(run('tar', ['-xzf', relative(temp, archive).split(sep).join('/'), '-C', extracted]))
   const expected = join(extracted, 'package')
   expectSuccess(runDsh(['plugin', '--profile', 'web', 'exec', 'node', verifier, manifest.version, expected]))
   const expectedDriver = await readFile(join(expected, 'lib', 'driver.js'))
@@ -119,7 +128,7 @@ try {
   if (!previousTarball) {
     // Exercise the same-version upgrade on fresh-install CI runs as well.
     const earlier = join(temp, 'earlier-build.tgz')
-    expectSuccess(run('tar', ['-czf', earlier, '-C', extracted, 'package']))
+    expectSuccess(run('tar', ['-czf', relative(temp, earlier), '-C', extracted, 'package']))
     expectSuccess(runDsh(['plugin', '--profile', 'web', 'add', earlier, '--ignore-scripts']))
     assert.deepEqual(await readFile(installedDriver), alternateDriver)
     expectSuccess(run('bash', [join(packageRoot, 'install.sh')]))
