@@ -565,7 +565,8 @@ def _steward_with_repo(steward_comp, tmp_path):
     return steward_comp
 
 
-def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_path, monkeypatch) -> None:  # noqa: F811
+@pytest.mark.parametrize("decision", ["confirm", "cancel"])
+def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_path, monkeypatch, decision) -> None:  # noqa: F811
     store, runtime, provider, transport, _, _, _ = _steward_with_repo(steward, tmp_path)
     head = "e" * 40
     merge_commit = "f" * 40
@@ -653,6 +654,18 @@ def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_pa
         and "https://github.com/org/repo/pull/42#pullrequestreview-4201" in text
         for profile, text in provider.writes
     )
+
+    if decision == "cancel":
+        command = f"/cancel {preview['proposal_id']}"
+        transport.admit("steward-app", provider.event("steward-app", "cancel-merge", command))
+        transport.reconcile()
+        transport.admit("steward-app", event)
+        transport.reconcile()
+        cancelled, = transport.core.actions.store.list()
+        assert cancelled["proposal_id"] == preview["proposal_id"]
+        assert cancelled["status"] == "cancelled"
+        assert state_box["merge_calls"] == []
+        return
 
     # Confirm executes gh pr merge with exact head match and --admin, then reports in private chat
     cmd = f"/confirm {preview['proposal_id']}"

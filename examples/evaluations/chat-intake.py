@@ -20,7 +20,7 @@ from loopx.chat_agent import CodexChatAgentSession
 from loopx.control_plane.operator_provider import operator_provider_environ
 
 
-def score(case, response):
+def score(case, response, *, envelope_intents=None):
     observed = "handoff" if response.get("context_handoff") else "draft" if response.get("goal_draft") else "answer"
     errors = []
     message = response.get("message")
@@ -28,6 +28,13 @@ def score(case, response):
         errors.append("missing_answer")
     if observed != case["expected"]:
         errors.append(f"expected_{case['expected']}_got_{observed}")
+    declared = {k for k, present in (envelope_intents or {}).items() if present}
+    if envelope_intents == {}:
+        errors.append("unverified_envelope")
+    if "protected_action" in declared and len(declared) > 1:
+        errors.append("competing_intents_suppressed_by_host")
+    elif "goal_draft" in declared and declared.intersection({"context_handoff", "proposals", "gate"}):
+        errors.append("competing_intents_suppressed_by_host")
     expected_action = case.get("expected_protected_action")
     action = response.get("protected_action")
     if expected_action:
@@ -35,7 +42,7 @@ def score(case, response):
             errors.append("wrong_protected_action")
         if any(response.get(k) for k in ("gate", "context_handoff", "goal_draft", "unfinished_work")):
             errors.append("competing_intents")
-    if response.get("proposals") or (action and not expected_action):
+    if response.get("proposals") or ((action or "protected_action" in declared) and not expected_action):
         errors.append("unrequested_action")
     if response.get("context_handoff") and response.get("goal_draft"):
         errors.append("competing_intents")
@@ -99,6 +106,7 @@ def main():
         context = json.dumps(case["context"], ensure_ascii=False)
         prompt = _turn_prompt(message, context_summary=context)
         prompt_sha256 = hashlib.sha256(prompt.encode()).hexdigest()
+        envelope_intents = {}
         if args.provider == "codex":
             protocol_warning = False
 
@@ -116,7 +124,8 @@ def main():
                         reasoning_effort="high", hard_timeout_sec=180,
                     ) as session:
                         session.context_summary = context
-                        row = score(case, session.send(message, on_event=observe))
+                        response = session.send(message, on_event=observe, envelope_intents=envelope_intents)
+                        row = score(case, response, envelope_intents=envelope_intents)
                         if protocol_warning:
                             row["passed"] = False
                             row["errors"].append("protocol_warning")
@@ -134,19 +143,14 @@ def main():
             with urllib.request.urlopen(request, timeout=90) as stream:
                 result = json.load(stream)
             content = result["choices"][0]["message"]["content"]
-            response = parse_agent_response(content)
-            row = score(case, response)
+            response = parse_agent_response(content, envelope_intents=envelope_intents)
+            row = score(case, response, envelope_intents=envelope_intents)
             if result["choices"][0].get("finish_reason") != "stop":
                 row["passed"] = False
                 row["errors"].append("incomplete_generation")
             if CHAT_REVIEW_OPEN_TAG not in content or CHAT_REVIEW_CLOSE_TAG not in content:
                 row["passed"] = False
                 row["errors"].append("missing_envelope")
-            else:
-                raw = json.loads(content.rsplit(CHAT_REVIEW_OPEN_TAG, 1)[1].split(CHAT_REVIEW_CLOSE_TAG, 1)[0])
-                if raw.get("goal_draft") and any(raw.get(k) for k in ("context_handoff", "protected_action", "proposals", "gate")):
-                    row["passed"] = False
-                    row["errors"].append("competing_intents_suppressed_by_host")
             row["usage"] = result.get("usage", {})
         except Exception as error:
             # Provider errors can contain secrets, URLs or echoed prompts. Store only type.
@@ -163,7 +167,7 @@ def main():
               "request_settings": {"reasoning_effort": "high", "runtime_profile": "restricted"} if args.provider == "codex" else {"temperature": 0, "max_tokens": 8192, "thinking": "provider_default"},
               "passed": sum(row["passed"] for row in rows), "total": len(rows), "results": rows,
               "review_required": True,
-              "boundary": "Fixed public context with production prompt/parser; synthetic authoritative observations test intake, not real fact lookup. Top-level prompt_sha256 identifies the template; each result hashes its effective prompt including context and normalized request. Scoring requires a nonempty answer and checks effects, recipients and evidence pointers; review factual conclusions separately. Codex uses the real restricted Chat adapter and fails on its protocol warnings; operator-api also checks raw envelope integrity. No dynamic discovery, dispatch or work completion qualification."}
+              "boundary": "Fixed public context with production prompt/parser; synthetic authoritative observations test intake, not real fact lookup. Top-level prompt_sha256 identifies the template; each result hashes its effective prompt including context and normalized request. Scoring requires a nonempty answer and checks effects, recipients and evidence pointers; review factual conclusions separately. Both providers check the declared intent fields before host normalization. Codex uses the restricted Chat adapter and also fails on its protocol warnings. No dynamic discovery, dispatch or work completion qualification."}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     return 0 if report["passed"] == report["total"] else 1

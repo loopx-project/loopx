@@ -956,7 +956,10 @@ def parse_agent_response(
     team_plan_context: Mapping[str, Any] | None = None,
     image_targets: list[str] | None = None,
     reply_documents: bool = False,
+    envelope_intents: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
+    if envelope_intents is not None:
+        envelope_intents.clear()
     protected = tuple(protected_paths)
     openings, _, uncertain = _review_openings(raw_text)
     if uncertain is not None:
@@ -971,6 +974,12 @@ def parse_agent_response(
         except json.JSONDecodeError:
             payload = None
         if isinstance(payload, dict):
+            # Optional evaluation evidence before normalization resolves competing intents.
+            # Expose only known field presence, never provider payloads or free text.
+            if envelope_intents is not None:
+                envelope_intents.update({key: bool(payload.get(key)) for key in (
+                    "protected_action", "unfinished_work", "gate", "context_handoff", "goal_draft", "proposals",
+                )})
             # An explicitly empty message reuses the already streamed answer.
             # Resolve only inside a complete envelope, then use the same
             # redaction and typed metadata normalization as legacy responses.

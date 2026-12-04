@@ -180,8 +180,9 @@ def test_release_cli_scores_provider_output_and_hashes_effective_prompt(
     class CodexFixture:
         context_summary = "wrong startup context"
 
-        def send(self, request, *, on_event):
+        def send(self, request, *, on_event, envelope_intents):
             observed.append(evaluation._turn_prompt(request, context_summary=self.context_summary))
+            envelope_intents.update(protected_action=False)
             on_event("answer.final", {"response": response})
             return response
 
@@ -209,6 +210,52 @@ def test_release_cli_scores_provider_output_and_hashes_effective_prompt(
     assert "synthetic-test-only" not in output.read_text()
 
 
+@pytest.mark.parametrize("provider", ["operator-api", "codex"])
+@pytest.mark.parametrize("unfinished", [False, True])
+def test_merge_eval_scores_raw_intents_before_normalization(tmp_path, monkeypatch, provider, unfinished):
+    from io import BytesIO
+    import runpy
+
+    suite = json.loads((ROOT / "examples/evaluations/chat-merge-preview.public.json").read_text())
+    suite["cases"] = suite["cases"][:1]
+    case = suite["cases"][0]
+    packet = {"message": "Prepared.", "protected_action": case["expected_protected_action"]}
+    if unfinished:
+        packet["unfinished_work"] = {
+            "remaining": "Review the new head", "dependency": "Tests pending", "effects_settled": True,
+        }
+    envelope = evaluation.CHAT_REVIEW_OPEN_TAG + json.dumps(packet) + evaluation.CHAT_REVIEW_CLOSE_TAG
+    # Host normalization deliberately retains the merge proposal in both cases.
+    normalized = evaluation.parse_agent_response(envelope)
+    assert normalized["protected_action"]["target"] == case["expected_protected_action"]["target"]
+    assert "unfinished_work" not in normalized
+
+    if provider == "operator-api":
+        reply = {"choices": [{"finish_reason": "stop", "message": {"content": envelope}}]}
+        monkeypatch.setattr(evaluation.urllib.request, "urlopen", lambda *a, **kw: BytesIO(json.dumps(reply).encode()))
+    else:
+        script = runpy.run_path(str(ROOT / "examples/loopx-chat-runtime-smoke.py"))["FAKE_CODEX"]
+        fake = tmp_path / "codex"
+        fake.write_text(script.replace('"message": "Runtime response.",', f"**{packet!r},"))
+        fake.chmod(0o700)
+        start = evaluation.CodexChatAgentSession.start
+
+        def isolated_start(**kwargs):
+            return start(**{**kwargs, "codex_bin": str(fake), "codex_home": tmp_path})
+
+        monkeypatch.setattr(evaluation.CodexChatAgentSession, "start", isolated_start)
+
+    cases, report = tmp_path / "cases.json", tmp_path / "report.json"
+    cases.write_text(json.dumps(suite))
+    monkeypatch.setattr(evaluation, "operator_provider_environ", lambda _: {"DEEPSEEK_API_KEY": "fixture"})
+    monkeypatch.setattr(sys, "argv", ["chat-intake", "--live", "--provider", provider, "--model", "fixture",
+                                      "--cases", str(cases), "--output", str(report)])
+    assert evaluation.main() == int(unfinished)
+    result, = json.loads(report.read_text())["results"]
+    assert result["errors"] == (["competing_intents_suppressed_by_host"] if unfinished else [])
+    assert "Tests pending" not in report.read_text()
+
+
 def test_codex_protocol_warning_fails_even_with_a_readable_fallback(tmp_path, monkeypatch, capsys):
     from contextlib import contextmanager
 
@@ -221,7 +268,7 @@ def test_codex_protocol_warning_fails_even_with_a_readable_fallback(tmp_path, mo
     monkeypatch.setattr(evaluation, "operator_provider_environ", lambda _: {})
 
     class WarningFixture:
-        def send(self, request, *, on_event):
+        def send(self, request, *, on_event, envelope_intents):
             on_event("protocol.warning", {"error_code": "missing_review_envelope", "detail": "do-not-persist-provider-payload"})
             return {"message": "A readable fallback that is not protocol-qualified."}
 
@@ -232,7 +279,7 @@ def test_codex_protocol_warning_fails_even_with_a_readable_fallback(tmp_path, mo
     monkeypatch.setattr(evaluation.CodexChatAgentSession, "start", start)
     assert evaluation.main() == 1
     row = json.loads(output.read_text())["results"][0]
-    assert row["errors"] == ["protocol_warning"] and not row["passed"]
+    assert set(row["errors"]) == {"unverified_envelope", "protocol_warning"} and not row["passed"]
     assert "do-not-persist-provider-payload" not in output.read_text() + capsys.readouterr().out
 
 
@@ -567,8 +614,10 @@ def test_material_release_cli_keeps_counterfactual_answers_for_review(tmp_path, 
         return response
 
     class CodexFixture:
-        def send(self, _request, *, on_event):
-            return response_for(json.loads(self.context_summary))
+        def send(self, _request, *, on_event, envelope_intents):
+            result = response_for(json.loads(self.context_summary))
+            envelope_intents.update({key: bool(result.get(key)) for key in ("protected_action", "context_handoff")})
+            return result
 
     @contextmanager
     def start(**_):
