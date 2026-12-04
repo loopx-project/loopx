@@ -96,6 +96,8 @@ export const permissionCopy = (p: GoalPermission, cap?: GoalAgentCapability): { 
 /** The core's status words for the bar; a status the hub has no word for shows as the core said it, without the underscores. */
 export function statusWord(status: string): string {
   switch (status) {
+    case 'active': return t('loopx.running');
+    case 'stopped': return t('loopx.stoppedShort');
     case 'connected_without_run': return t('loopx.goal.status.connected_without_run');
     case 'active_state_agent_todo': return t('loopx.goal.status.active_state_agent_todo');
     case 'active_state_user_gate': return t('loopx.goal.status.active_state_user_gate');

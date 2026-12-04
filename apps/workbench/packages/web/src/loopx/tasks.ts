@@ -60,6 +60,12 @@ export interface Task {
   successorTodoIds: string[];
   unblocksTodoId: string | null;
   supersededBy: string | null;
+  targetKey?: string | null;
+  cadence?: string | null;
+  nextDueAt?: string | null;
+  expiresAt?: string | null;
+  lastCheckedAt?: string | null;
+  watchOnly?: boolean | null;
 }
 
 export interface TaskGroup {
@@ -162,6 +168,12 @@ function parseTask(raw: unknown, fallbackRole: TaskRole): Task | null {
     successorTodoIds,
     unblocksTodoId,
     supersededBy: str(r.superseded_by),
+    targetKey: str(r.target_key),
+    cadence: str(r.cadence),
+    nextDueAt: str(r.next_due_at),
+    expiresAt: str(r.expires_at),
+    lastCheckedAt: str(r.last_checked_at),
+    watchOnly: r.watch_only === true || r.watch_only === 'true' ? true : r.watch_only === false || r.watch_only === 'false' ? false : null,
   };
 }
 
@@ -360,6 +372,14 @@ export interface TodoDetail {
   completionValidationHistory: TodoValidationRevision[];
   reviewMaterials: string[];
   reviewBasis: Raw | null;
+  targetKey?: string | null;
+  cadence?: string | null;
+  nextDueAt?: string | null;
+  expiresAt?: string | null;
+  lastCheckedAt?: string | null;
+  watchOnly?: boolean | null;
+  consecutiveNoChange?: number | null;
+  materialChange?: boolean | null;
 }
 
 function parseResumeCondition(raw: unknown): string | null {
@@ -442,6 +462,14 @@ export function parseGoalTodoDetail(payload: unknown, fallbackRole: TaskRole = '
     completionValidationHistory: parseValidationHistory(p.completion_validation_revision_history),
     reviewMaterials: parseReviewMaterials(p.review_materials),
     reviewBasis: typeof rawBasis === 'object' && rawBasis !== null && !Array.isArray(rawBasis) ? rawBasis as Raw : null,
+    targetKey: str(p.target_key),
+    cadence: str(p.cadence),
+    nextDueAt: str(p.next_due_at),
+    expiresAt: str(p.expires_at),
+    lastCheckedAt: str(p.last_checked_at),
+    watchOnly: p.watch_only === true || p.watch_only === 'true' ? true : p.watch_only === false || p.watch_only === 'false' ? false : null,
+    consecutiveNoChange: int(p.consecutive_no_change),
+    materialChange: bool(p.material_change),
   };
 }
 
@@ -765,6 +793,17 @@ const rank = (task: Task) => PRIORITY_RANK[task.priority ?? ''] ?? 50;
 
 /** Standing monitors are not work to finish; the board lists everything else (the dashboard does the same). */
 export const isWork = (task: Task): boolean => task.taskClass !== 'continuous_monitor' && !task.archived;
+
+/** Active F2 continuous_monitor tasks sorted by soonest `nextDueAt` wakeup. */
+export function monitorTasks(goal: GoalTasks): Task[] {
+  return [...goal.agent.tasks, ...goal.user.tasks]
+    .filter(task => task.taskClass === 'continuous_monitor' && !task.archived && task.state !== 'done')
+    .sort((a, b) => {
+      const aMs = a.nextDueAt && Number.isFinite(Date.parse(a.nextDueAt)) ? Date.parse(a.nextDueAt) : Infinity;
+      const bMs = b.nextDueAt && Number.isFinite(Date.parse(b.nextDueAt)) ? Date.parse(b.nextDueAt) : Infinity;
+      return aMs - bMs || rank(a) - rank(b) || a.title.localeCompare(b.title);
+    });
+}
 
 export function matchesQuery(task: Task, query: string): boolean {
   const q = query.trim().toLocaleLowerCase();
