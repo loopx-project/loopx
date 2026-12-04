@@ -1,9 +1,9 @@
-import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
+import { registryAuthoritySourceCheck } from "../coordination/authority_source.ts";
 import { EffectRuntimeConflictError, EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { atomicWriteJson, withFileMutationLock } from "../effect_runtime_io.ts";
 import { jsonObject, parseJsonSource, parsedSourceNumberTokens, requireNonEmptyString } from "../runtime_decode.ts";
@@ -95,6 +95,9 @@ export async function queueControllerInput(params: JsonObject): Promise<JsonObje
   }
   const path = join(runtimeRoot, "goals", goalId, "turns", `${digest}.json`);
   const inputPath = inboxPath(path);
+  const registrySourceCheck = registryAuthoritySourceCheck({
+    registry_source: { path: registryPath, sha256: registryDigest },
+  }, true);
   const commit = () => withFileMutationLock(path, async () => {
     const parsed = parseJsonSource(await readFile(path, "utf8"));
     const journal = jsonObject(parsed.value);
@@ -145,7 +148,7 @@ export async function queueControllerInput(params: JsonObject): Promise<JsonObje
   // Stop takes this same source lock. Keep it through inbox publication even if
   // the submitting CLI disconnects while waiting for the effect to finish.
   return await withFileMutationLock(registryPath, async () => {
-    if (createHash("sha256").update(await readFile(registryPath)).digest("hex") !== registryDigest) {
+    if (!await registrySourceCheck()) {
       throw new EffectRuntimeConflictError("The original Goal changed before Controller input could be queued",
         "controller_input_unavailable");
     }
