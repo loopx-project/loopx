@@ -3630,11 +3630,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           disabled={modeBusy || Boolean(controller.turn && !controller.canSend)}
           sendDisabled={controller.discovering || controller.unavailable || (controller.turn ? !controller.canSend : !selected && ((!draftCwd && !draftScratch) || modelPreferences.status !== 'ready'))}
           sendLabel={controller.turn ? () => t('loopx.controller.send') : undefined}
+          delivery={controller.delivery}
           placeholder={controller.turn ? t(controller.canSend ? 'loopx.controller.placeholder' : 'loopx.controller.readOnly') : voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : t('app.placeholder.continue')) : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(draftCwd))}
-          onSend={controller.turn ? async (text, images, mentions, videos = [], _created, refs) => {
+          onSend={controller.turn ? async (text, images, mentions, videos = [], _created, refs, identity) => {
             try {
               if (images.length || mentions?.length || videos.length || refs?.length) throw new Error(t('loopx.controller.textOnly'));
-              await controller.send(text);
+              await controller.send(text, identity);
             } catch (error) {
               handleError(error);
               throw error;

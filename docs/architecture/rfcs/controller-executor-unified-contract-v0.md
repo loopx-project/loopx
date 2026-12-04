@@ -1128,8 +1128,12 @@ observed native Controller session and verifies the original Goal creation.
 The conversation composer sends the follow-up to that Turn, then displays
 the owner's message, actual reply and Worker checkpoint. Native history
 is available in a disclosure. Reopening the conversation recovers the same
-readback. If the first read is unavailable, the composer retains the draft
-and offers retry. When Core's command catalog confirms it lacks Controller
+readback. The composer saves the draft with the original Turn, Worker sequence
+and input operation ID before sending. On reload, a matching Core receipt
+clears that draft. An undelivered draft can be retried with the same operation
+ID while its original Turn and Worker call can still accept input. If the first
+read is unavailable, the composer retains the draft and offers retry. When
+Core's command catalog confirms it lacks Controller
 session readback, the ordinary Codex composer remains available. A lost
 executor leaves the outcome unconfirmed. The conversation's
 Stop Goal uses the existing owner lifecycle action and binds its confirmation

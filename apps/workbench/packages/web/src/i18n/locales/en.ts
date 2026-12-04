@@ -2285,6 +2285,7 @@ export const en: Messages = {
   'composer.stop': 'Stop',
   'composer.stopTurn': 'Stop this turn',
   'composer.sending': 'Sending',
+  'composer.sendScopeChanged': 'This draft belongs to the original run. Edit it to send a new request.',
   'composer.takeover': (from: string, to: string) => `${from} is out of usage. Sending hands this to ${to}`,
   'composer.takeoverOff': 'Send as a task instead',
   'composer.takeoverSend': (to: string) => `Hand over to ${to}`,

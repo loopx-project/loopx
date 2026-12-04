@@ -2283,6 +2283,7 @@ export const zh = {
   'composer.stop': '停止',
   'composer.stopTurn': '停止这一轮',
   'composer.sending': '正在发送',
+  'composer.sendScopeChanged': '这份草稿仍关联原轮执行。修改后可作为新请求发送。',
   'composer.takeover': (from: string, to: string) => `${from} 额度已用完，发送后由 ${to} 接手`,
   'composer.takeoverOff': '不接手，改为派活',
   'composer.takeoverSend': (to: string) => `交给 ${to} 接手`,

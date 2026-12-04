@@ -2281,6 +2281,7 @@ export const ja: Messages = {
   'composer.stop': '停止',
   'composer.stopTurn': 'このターンを停止',
   'composer.sending': '送信中',
+  'composer.sendScopeChanged': 'この下書きは元の実行に紐づいています。新しいリクエストとして送るには内容を編集してください。',
   'composer.takeover': (from: string, to: string) => `${from} は使用量の上限です。送信すると ${to} が引き継ぎます`,
   'composer.takeoverOff': '引き継がずにタスクとして送る',
   'composer.takeoverSend': (to: string) => `${to} に引き継ぐ`,

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Dialog } from '../components/Dialog';
+import type { DraftSendIdentity } from '../drafts';
 import { t } from '../i18n';
 import { ActionError, applyLifecycle, previewLifecycle, type LifecycleProposal } from './actions';
 import { fetchControllerTurn, LoopxError, submitControllerText, type ControllerTurn } from './launch';
@@ -21,7 +22,6 @@ export function useControllerTurn(token: string | undefined, threadId: string | 
   const [refresh, setRefresh] = useState(0);
   const known = useRef({ token, turns: new Map<string, ControllerTurn | null>() });
   if (known.current.token !== token) known.current = { token, turns: new Map() };
-  const submission = useRef<{ key: string; text: string; id: string } | null>(null);
   const current = scope && read?.scope === scope && read.token === token ? read : null;
   const turn = current?.turn ?? null;
 
@@ -60,22 +60,24 @@ export function useControllerTurn(token: string | undefined, threadId: string | 
   }, [token, threadId, scope, refresh]);
 
   const worker = turn?.calls.find(call => call.role === 'worker');
+  const deliveryScope = (sequence: number) => JSON.stringify([scope, turn?.turnKey, sequence]);
+  const delivery = scope && turn ? {
+    scope: worker ? deliveryScope(worker.sequence) : null,
+    receipts: (turn.inputs ?? (turn.input ? [turn.input] : [])).map(input => ({
+      scope: deliveryScope(input.workerSequence), id: input.operationId,
+    })),
+  } : undefined;
   const canSend = Boolean(turn?.inputEnabled && !turn.executionLost && turn.status === 'in_progress' && current?.unavailable === false
     && turn.goalActivation?.state !== 'stopped' && worker?.returned === false && (turn.inputHasCapacity ?? !turn.input));
-  const send = async (text: string) => {
-    if (!scope || !threadId || !turn || !worker || !canSend) throw new Error(t('loopx.controller.changed'));
-    if (!text.trim() || new TextEncoder().encode(text).byteLength > 4096) throw new Error(t('loopx.controller.length'));
-    const key = JSON.stringify([scope, turn.turnKey, worker.sequence]);
-    if (submission.current?.key !== key || submission.current.text !== text) {
-      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
-      submission.current = { key, text, id };
+  const send = async (text: string, identity?: DraftSendIdentity) => {
+    if (!scope || !threadId || !turn || !worker || !canSend || !identity || identity.scope !== delivery?.scope) {
+      throw new Error(t('loopx.controller.changed'));
     }
-    const attempt = submission.current;
+    if (!text.trim() || new TextEncoder().encode(text).byteLength > 4096) throw new Error(t('loopx.controller.length'));
     try {
       const receipt = await submitControllerText(token, threadId, turn, {
-        operationId: attempt.id, workerSequence: worker.sequence, text,
+        operationId: identity.id, workerSequence: worker.sequence, text,
       });
-      if (submission.current === attempt) submission.current = null;
       // A new Core supplies the authoritative order, including other writers.
       setRead(previous => previous?.scope === scope && previous.token === token && previous.turn?.turnKey === turn.turnKey
         && previous.turn.inputs === undefined && !previous.turn.input
@@ -101,7 +103,7 @@ export function useControllerTurn(token: string | undefined, threadId: string | 
     }
     setRefresh(value => value + 1);
   };
-  return { turn, worker, canSend, discovering: Boolean(scope && !current), unavailable: current?.unavailable === true,
+  return { turn, worker, canSend, delivery, discovering: Boolean(scope && !current), unavailable: current?.unavailable === true,
     retry: () => setRefresh(value => value + 1), send, acknowledgeStop };
 }
 
