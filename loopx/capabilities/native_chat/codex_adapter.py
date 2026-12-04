@@ -1206,7 +1206,9 @@ class CodexAppServerAdapter:
 
     def healthcheck(self) -> bool:
         if getattr(self.session, "_oar_session_key", None) is not None:
-            return True
+            from ...chat.oar_codex_chat import healthcheck_oar_codex_chat
+
+            return healthcheck_oar_codex_chat(self.session)
         return self.session.process is not None and self.session.process.poll() is None
 
 

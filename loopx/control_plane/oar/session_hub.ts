@@ -999,6 +999,7 @@ export class OarSessionHub {
       native_session_id: entry.session.id,
       placement: entry.session.placement,
       status: entry.session.status().value,
+      exited: entry.view.exited,
       model: entry.session.model().value,
       effort: entry.session.effort().value,
       mcp_attached: entry.mcpAttached,

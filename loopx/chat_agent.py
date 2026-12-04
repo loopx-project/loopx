@@ -1033,6 +1033,15 @@ class CodexChatAgentSession:
         write_guard: Callable[[], AbstractContextManager[None]] | None = None,
         deadline: float | None = None,
     ) -> None:
+        if self.process is None:
+            raise CodexChatAgentError(
+                "Direct Codex app-server RPC is unavailable for this OAR session.",
+                error_code="unsupported_configuration",
+                gate=_host_tool_gate(
+                    "The OAR session cannot provide direct Codex native inventory evidence.",
+                    "Keep recovery unverified until native session evidence is available.",
+                ),
+            )
         if self.process.stdin is None:
             raise self._runtime_error("Codex app-server input stream is closed.")
         frame = json.dumps(payload, ensure_ascii=False) + "\n"

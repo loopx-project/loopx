@@ -19,6 +19,7 @@ from loopx.capabilities.multi_subagent.native_child_receipts import (
     load_native_child_activity,
 )
 from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+from loopx.capabilities.native_chat.model_settings import observed_model_settings
 from loopx.chat.oar_codex_chat import is_ordinary_oar_codex_chat_eligible
 from loopx.chat_agent import (
     CodexChatAgentError,
@@ -482,6 +483,102 @@ def test_codex_app_server_adapter_start_oar_empty_history_and_direct_fallback_fo
     finally:
         client.shutdown()
         client.close_transport()
+
+
+@pytest.mark.parametrize("native_exit", [False, True])
+def test_codex_oar_healthcheck_detects_a_lost_native_session(tmp_path: Path, native_exit: bool) -> None:
+    client = _scripted_client(tmp_path)
+    adapter = CodexAppServerAdapter.start(
+        codex_bin="codex",
+        work_dir=tmp_path,
+        goal_id="goal-chat-health",
+        objective="Recover a lost native session",
+        oar_client=client,
+        oar_runtime_id="scripted",
+        oar_scripted_turns=[{"exitCode": 2}],
+    )
+    try:
+        assert adapter.healthcheck() is True
+        session_key = adapter.session._oar_session_key
+        assert session_key is not None
+        if native_exit:
+            with pytest.raises(CodexChatAgentError):
+                adapter.start_turn("Exit the native runtime.", lambda *_: None)
+        else:
+            client.close_session(session_key)
+        assert adapter.healthcheck() is False
+    finally:
+        adapter.close_session()
+        client.shutdown()
+        client.close_transport()
+
+
+def test_codex_oar_native_inventory_readbacks_remain_unverified(tmp_path: Path) -> None:
+    client = _scripted_client(tmp_path)
+    adapter = CodexAppServerAdapter.start(
+        codex_bin="codex",
+        work_dir=tmp_path,
+        goal_id="goal-chat-inventory",
+        objective="Keep unsupported native readback out of recovery evidence",
+        oar_client=client,
+        oar_runtime_id="scripted",
+    )
+    try:
+        assert adapter.healthcheck() is True
+        with pytest.raises(CodexChatAgentError) as exc_info:
+            adapter.steering_delivery_readback("oar-turn-unverified")
+        assert exc_info.value.error_code == "unsupported_configuration"
+        assert adapter.completed_work_observation(
+            thread_ids=[adapter.upstream_thread_id], turn_id="oar-turn-unverified",
+        ) is None
+        assert adapter.answer_review_replaceable() is False
+        assert not adapter.session._response_waiters
+    finally:
+        adapter.close_session()
+        client.shutdown()
+        client.close_transport()
+
+
+@pytest.mark.parametrize(
+    ("observed", "confirmed"),
+    [
+        ({"model": "selected-model", "effort": "high"}, True),
+        ({}, False),
+        ({"model": "selected-model"}, False),
+        ({"effort": "high"}, False),
+        ({"model": "different-model", "effort": "high"}, False),
+    ],
+)
+def test_codex_oar_model_confirmation_requires_observed_settings(
+    tmp_path: Path, observed: dict[str, str], confirmed: bool,
+) -> None:
+    class OpenClient:
+        def open_session(self, _params: object, **_kwargs: object) -> dict[str, object]:
+            return {"session_key": "settings-session", "native_session_id": "settings-thread", **observed}
+
+        def close_session(self, _session_key: str) -> dict[str, object]:
+            return {"closed": True}
+
+    adapter = CodexAppServerAdapter.start(
+        codex_bin="codex",
+        work_dir=tmp_path,
+        goal_id="goal-chat-settings",
+        objective="Confirm the native model before sending",
+        model="selected-model",
+        reasoning_effort="high",
+        oar_client=OpenClient(),
+    )
+    try:
+        if confirmed:
+            assert observed_model_settings(
+                adapter, requested_model="selected-model", requested_effort="high",
+            )["agent_reasoning_effort"] == "high"
+        else:
+            with pytest.raises(CodexChatAgentError) as exc_info:
+                observed_model_settings(adapter, requested_model="selected-model", requested_effort="high")
+            assert exc_info.value.error_code == "unsupported_configuration"
+    finally:
+        adapter.close_session()
 
 
 def test_codex_chat_oar_forwards_text_and_image_attachments(tmp_path: Path) -> None:
