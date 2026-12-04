@@ -90,9 +90,22 @@ def _ensure_chat_bundle(
 def _copy_release(source_root: Path, target: Path) -> None:
     source_root = windows_extended_path(source_root)
     target = windows_extended_path(target)
-    ignored = shutil.ignore_patterns(
+    development_files = shutil.ignore_patterns(
         "__pycache__", "*.pyc", "node_modules", ".next", "dist", "build", "coverage"
     )
+    npm_bundle = source_root / "loopx/control_plane/oar/node_modules"
+
+    def ignored(directory: str, names: list[str]) -> list[str]:
+        # The archive's qualified OAR runtime is shipped product data, including
+        # its dist/ assets and licenses. Other npm/build trees remain excluded.
+        current = Path(directory)
+        if current.is_relative_to(npm_bundle):
+            return []
+        excluded = development_files(directory, names)
+        if current == npm_bundle.parent:
+            excluded.discard("node_modules")
+        return list(excluded)
+
     for name in COPY_DIRECTORIES:
         source = source_root / name
         if source.exists():

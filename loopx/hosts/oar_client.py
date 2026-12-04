@@ -97,6 +97,12 @@ def _server_entrypoint() -> Path:
     return _repo_root() / "loopx" / "control_plane" / "oar" / "session_host_server.ts"
 
 
+def oar_package_manifest_path() -> Path:
+    """Match Node's preference for the wheel's adjacent dependency bundle."""
+    embedded = _server_entrypoint().parent / "node_modules" / "@botiverse" / "oar" / "package.json"
+    return embedded if embedded.is_file() else _repo_root() / "node_modules" / "@botiverse" / "oar" / "package.json"
+
+
 def _source_fingerprint() -> str:
     root = _repo_root()
     control_plane_dir = root / "loopx" / "control_plane"
@@ -104,7 +110,11 @@ def _source_fingerprint() -> str:
     digest.update(b"loopx_oar_host_fingerprint_v1\0")
     digest.update(os.fsencode(os.path.normcase(os.fspath(root.resolve()))))
     digest.update(b"\0")
-    for path in sorted(control_plane_dir.rglob("*.ts")):
+    sources = []
+    for directory, subdirectories, filenames in os.walk(control_plane_dir):
+        subdirectories[:] = [name for name in subdirectories if name != "node_modules"]
+        sources.extend(Path(directory) / name for name in filenames if name.endswith(".ts"))
+    for path in sorted(sources):
         rel = path.relative_to(root).as_posix()
         digest.update(rel.encode("utf-8"))
         digest.update(b"\0")
@@ -116,6 +126,12 @@ def _source_fingerprint() -> str:
             digest.update(manifest.encode("utf-8"))
             digest.update(b"\0")
             digest.update(manifest_path.read_bytes())
+            digest.update(b"\0")
+    for path in (_server_entrypoint().parent / "npm-runtime-manifest.json", oar_package_manifest_path()):
+        if path.is_file():
+            digest.update(path.relative_to(root).as_posix().encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(path.read_bytes())
             digest.update(b"\0")
     return digest.hexdigest()
 
@@ -801,7 +817,7 @@ def default_oar_client() -> OarSessionClient:
 def collect_oar_runtime_readiness() -> dict[str, object]:
     """Non-throwing readiness summary for ``loopx doctor`` and diagnostics."""
     probe = probe_node()
-    pkg_path = _repo_root() / "node_modules" / "@botiverse" / "oar" / "package.json"
+    pkg_path = oar_package_manifest_path()
     oar_version: str | None = None
     if pkg_path.is_file():
         try:

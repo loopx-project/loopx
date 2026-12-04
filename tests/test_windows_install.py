@@ -66,6 +66,27 @@ def test_release_copy_preserves_files_beyond_max_path(tmp_path: Path, long_side:
     assert guide.read_bytes() == content
 
 
+def test_release_copy_preserves_only_the_packaged_oar_dependency_tree(tmp_path: Path) -> None:
+    source, target = tmp_path / "source", tmp_path / "release"
+    retained = {
+        "loopx/control_plane/oar/node_modules/@botiverse/oar/dist/index.js": b"export {};\n",
+        "loopx/control_plane/oar/node_modules/@botiverse/oar/LICENSE": b"license\n",
+        "loopx/control_plane/oar/node_modules/nested/node_modules/dependency/dist/index.js": b"dependency\n",
+    }
+    excluded = ("loopx/node_modules/development.js", "loopx/dist/generated.js")
+    for name, content in {**retained, **dict.fromkeys(excluded, b"excluded\n")}.items():
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    windows_install._copy_release(source, target)
+
+    for name, content in retained.items():
+        assert (target / name).read_bytes() == content
+    for name in excluded:
+        assert not (target / name).exists()
+
+
 def _windows_user_path(pwsh: str) -> str:
     result = subprocess.run(
         [
