@@ -54,6 +54,10 @@ Outcome declaration (refine):
   Opaque IDs (outcome_id, requirements[*].id, source.ref): <=128 UTF-16 code units matching ^[A-Za-z0-9][A-Za-z0-9_.:@-]*$ (no '/' paths or spaces).
   Limits (UTF-16 code units): objective <=1024, requirements <=32 items (description <=2000 each), source.summary <=512.
 
+Owner correction (refine without --agent-id):
+  Submit only outcome_id, source and withdraw_requirements (existing IDs). Keep at least one requirement.
+  Preview against the inspected provider revision before applying. Earlier operation receipts retain history.
+
 Long-horizon requirements (refine):
   Keep the same outcome_id. Add "storage_format":"records" to the document to
   preview/commit lossless record storage with the next authorized refinement.

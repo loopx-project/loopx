@@ -1,6 +1,7 @@
 """Quota diagnostics preserve observations without granting execution authority."""
 
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 
@@ -343,3 +344,183 @@ def test_build_quota_should_run_projects_structured_cjk_reward_lesson_end_to_end
         available_capabilities=["shell"],
     )
     assert "reward_lesson_projection_warning" not in guard_b
+
+
+def test_should_run_packet_compatibility_reexports_and_fallback_guidance_parity() -> None:
+    from loopx.control_plane.quota import (
+        _supporting_projections,
+        settlement_precedence,
+        should_run_packet,
+    )
+
+    for symbol in (
+        "_attach_quota_supporting_projections",
+        "_scheduler_hint",
+    ):
+        assert getattr(should_run_packet, symbol) is getattr(_supporting_projections, symbol)
+
+    for symbol in (
+        "reference_duplicate_fallback_guidance",
+        "_execution_obligation",
+    ):
+        assert getattr(should_run_packet, symbol) is getattr(settlement_precedence, symbol)
+
+    for vocabulary_symbol in (
+        "_selected_deferred_replan_frontier",
+        "_apply_agent_monitor_only_precedence",
+        "_apply_automatic_cadence_wait_precedence",
+        "_resolve_quota_should_run_route",
+    ):
+        assert getattr(should_run_packet, vocabulary_symbol).__module__ == should_run_packet.__name__
+
+    matching = {
+        "blocked_priority_fallback": {"allowed": False, "count": 0},
+        "heartbeat_recommendation": {
+            "recommended_mode": "normal_run",
+            "blocked_priority_fallback": {"allowed": False, "count": 0},
+        },
+    }
+    compacted = should_run_packet.reference_duplicate_fallback_guidance(matching)
+    assert compacted["heartbeat_recommendation"]["blocked_priority_fallback_ref"] == "$.blocked_priority_fallback"
+    assert "blocked_priority_fallback" not in compacted["heartbeat_recommendation"]
+
+    type_divergent = {
+        "blocked_priority_fallback": {"allowed": False},
+        "heartbeat_recommendation": {
+            "recommended_mode": "normal_run",
+            "blocked_priority_fallback": {"allowed": 0},
+        },
+    }
+    preserved = should_run_packet.reference_duplicate_fallback_guidance(type_divergent)
+    assert preserved is type_divergent
+    assert preserved["heartbeat_recommendation"]["blocked_priority_fallback"] == {"allowed": 0}
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_real_path_quota_should_run_active_and_settled_packet_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    import importlib
+
+    reentry_fixture = importlib.import_module("test_replan_successor_guard_reentry")
+    AGENT = reentry_fixture.AGENT
+    GOAL = reentry_fixture.GOAL
+    _fixture = reentry_fixture._fixture
+
+    from loopx.control_plane.effect_program import ReceiptBoundReplayPhase
+    from loopx.control_plane.quota.should_run import build_quota_should_run
+    from loopx.control_plane.scheduler.execution_context import (
+        scheduler_execution_context_for_runtime_profile,
+    )
+
+    call, runtime, index = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
+    index.write_text("")
+    added = call(
+        "todo",
+        "add",
+        "--goal-id",
+        GOAL,
+        "--role",
+        "agent",
+        "--claimed-by",
+        AGENT,
+        "--text",
+        "Validate real-path quota packet assembly.",
+        "--task-class",
+        "advancement_task",
+        "--action-kind",
+        "validate",
+    )
+    todo_id = added["todo"]["todo_id"]
+
+    active = call(
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--goal-id",
+        GOAL,
+        "--agent-id",
+        AGENT,
+        "--turn-instance-id",
+        f"turn-real-path-{provider}",
+    )
+    assert active["mode"] == "should-run"
+    assert active["goal_id"] == GOAL
+    assert active["runtime_root"] == str(runtime)
+    assert active["should_run"] is True
+    assert active["selected_todo"]["todo_id"] == todo_id
+    assert active["execution_obligation"]["must_attempt_work"] is True
+    assert active["interaction_contract"]["agent_channel"]["delivery_allowed"] is True
+    assert isinstance(active["scheduler_hint"], dict)
+    assert isinstance(active["automation_cadence_readback"], dict)
+
+    status_payload = call("status", "--goal-id", GOAL)
+    settled = build_quota_should_run(
+        status_payload,
+        goal_id=GOAL,
+        agent_id=AGENT,
+        runtime_root=runtime,
+        receipt_bound_replay_phase=ReceiptBoundReplayPhase.SETTLED,
+        scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
+            "codex_app_heartbeat"
+        ),
+    )
+    assert settled["mode"] == "should-run"
+    assert settled["goal_id"] == GOAL
+    assert settled["effective_action"] == "heartbeat_settled_skip"
+    assert settled["decision"] == "skip"
+    assert settled["should_run"] is False
+    assert settled["execution_obligation"]["must_attempt_work"] is False
+    assert settled["scheduler_hint"]["action"] == "preserve_current_schedule"
+    assert "selected_todo" not in settled
+    assert "replan_action_packet" not in settled
+
+
+def test_real_path_cli_fixture_pins_checkout_under_safepath_and_polluted_pythonpath(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+    import subprocess
+    import sys
+
+    reentry_fixture = importlib.import_module("test_replan_successor_guard_reentry")
+
+    decoy_root = tmp_path / "decoy_site"
+    decoy_pkg = decoy_root / "loopx"
+    decoy_pkg.mkdir(parents=True)
+    (decoy_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (decoy_pkg / "cli.py").write_text(
+        'raise SystemExit("decoy loopx cli must never run")\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("PYTHONSAFEPATH", "1")
+    monkeypatch.setenv("PYTHONPATH", str(decoy_root))
+
+    env = reentry_fixture._cli_subprocess_env()
+    probe = subprocess.run(
+        [sys.executable, "-c", "import loopx; print(loopx.__file__)"],
+        cwd=reentry_fixture.ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    resolved_loopx = Path(probe.stdout.strip()).resolve()
+    assert resolved_loopx.is_relative_to(reentry_fixture.ROOT)
+
+    pinned_dir = tmp_path / "pinned"
+    pinned_dir.mkdir()
+    call, runtime, index = reentry_fixture._fixture(
+        pinned_dir,
+        monkeypatch,
+        "sqlite",
+        future_monitor=False,
+    )
+    index.write_text("")
+    status_payload = call("status", "--goal-id", reentry_fixture.GOAL)
+    assert status_payload["ok"] is True
+    assert status_payload["runtime_root"] == str(runtime)

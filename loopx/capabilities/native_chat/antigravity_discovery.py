@@ -14,7 +14,7 @@ import re
 import shutil
 import subprocess
 import time
-from typing import Callable, IO, Mapping, Protocol, TypeAlias, TypeGuard
+from typing import Callable, IO, Mapping, Protocol, Sequence, TypeAlias, TypeGuard
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -268,6 +268,44 @@ def _cascade_summary_entry(resp: object, cascade_id: str) -> JsonDict | None:
     return entry if _is_dict(entry) else None
 
 
+def _probe_cascade_status(
+    url: str,
+    csrf_token: str,
+    cascade_id: str,
+    *,
+    timeout: float,
+    fallback_timeout: float,
+    confirm_status: str | None = None,
+    rpc_post_fn: RpcPostFn = _rpc_post,
+) -> str | None:
+    """Read one cascade status string via summary lookup with trajectory confirmation/fallback."""
+    try:
+        resp = rpc_post_fn(url, csrf_token, "GetAllCascadeTrajectories", {}, timeout=timeout)
+        entry = _cascade_summary_entry(resp, cascade_id)
+        if entry is not None:
+            raw = entry.get("status")
+            status = raw if isinstance(raw, str) else ""
+            if confirm_status is None or status != confirm_status:
+                return status
+    except CodexChatAgentError as exc:
+        if exc.error_code != "antigravity_rpc_error":
+            return None
+    try:
+        traj = rpc_post_fn(
+            url,
+            csrf_token,
+            "GetCascadeTrajectory",
+            {"cascadeId": cascade_id},
+            timeout=fallback_timeout,
+        )
+    except CodexChatAgentError:
+        return None
+    if not _is_dict(traj):
+        return None
+    raw = traj.get("status")
+    return raw if isinstance(raw, str) else ""
+
+
 def probe_cascade_idle(
     url: str,
     csrf_token: str,
@@ -277,25 +315,46 @@ def probe_cascade_idle(
     rpc_post_fn: RpcPostFn = _rpc_post,
 ) -> bool:
     """Return whether `cascade_id` is idle using summary polling with trajectory fallback."""
-    try:
-        resp = rpc_post_fn(url, csrf_token, "GetAllCascadeTrajectories", {}, timeout=timeout)
-        entry = _cascade_summary_entry(resp, cascade_id)
-        if entry is not None:
-            return entry.get("status") == "CASCADE_RUN_STATUS_IDLE"
-    except CodexChatAgentError as exc:
-        if exc.error_code != "antigravity_rpc_error":
-            return False
-    try:
-        traj = rpc_post_fn(
+    return (
+        _probe_cascade_status(
             url,
             csrf_token,
-            "GetCascadeTrajectory",
-            {"cascadeId": cascade_id},
-            timeout=max(timeout, 5.0),
+            cascade_id,
+            timeout=timeout,
+            fallback_timeout=max(timeout, 5.0),
+            rpc_post_fn=rpc_post_fn,
         )
-    except CodexChatAgentError:
+        == "CASCADE_RUN_STATUS_IDLE"
+    )
+
+
+def probe_cascade_running(
+    cascade_id: str,
+    *,
+    timeout: float = 1.5,
+    discover_fn: DiscoverFn | None = None,
+    rpc_post_fn: RpcPostFn = _rpc_post,
+) -> bool:
+    """Return True only when the discovered Antigravity cascade explicitly reports RUNNING."""
+    target = str(cascade_id or "").strip()
+    if not target:
         return False
-    return _is_dict(traj) and traj.get("status") == "CASCADE_RUN_STATUS_IDLE"
+    discover = discover_fn or discover_antigravity_language_server
+    found = discover(deadline=time.monotonic() + timeout)
+    if found is None:
+        return False
+    return (
+        _probe_cascade_status(
+            str(found["url"]),
+            str(found["csrf_token"]),
+            target,
+            timeout=timeout,
+            fallback_timeout=timeout,
+            confirm_status="CASCADE_RUN_STATUS_RUNNING",
+            rpc_post_fn=rpc_post_fn,
+        )
+        == "CASCADE_RUN_STATUS_RUNNING"
+    )
 
 
 def _default_run_command(cmd: list[str], *, timeout: float) -> str:
@@ -630,3 +689,206 @@ def _extract_user_model_quota(
         float(fraction) if isinstance(fraction, int) else fraction,
         reset,
     )
+
+
+def is_endpoint_refreshable_error(exc: CodexChatAgentError) -> bool:
+    """Return whether an RPC error justifies rediscovering a rotated/restarted server."""
+    if exc.error_code == "antigravity_transport_error":
+        return True
+    if exc.error_code == "antigravity_rpc_error":
+        message = str(exc)
+        return "HTTP 401" in message or "HTTP 403" in message
+    return False
+
+
+def can_retry_start_cascade(exc: CodexChatAgentError) -> bool:
+    """Retry StartCascade only when failure proves the first request never ran."""
+    if exc.error_code == "antigravity_rpc_error":
+        message = str(exc)
+        return "HTTP 401" in message or "HTTP 403" in message
+    if exc.error_code != "antigravity_transport_error":
+        return False
+    cause = exc.__cause__
+    if isinstance(cause, ConnectionRefusedError):
+        return True
+    return isinstance(cause, urllib.error.URLError) and isinstance(
+        cause.reason, ConnectionRefusedError
+    )
+
+
+def refresh_endpoint_binding(
+    *,
+    current_fn: Callable[[], tuple[str, str]],
+    apply_fn: Callable[[str, str], bool],
+    failed_url: str,
+    failed_token: str,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 5.0,
+    deadline: float | None = None,
+    discover_fn: DiscoverFn = discover_antigravity_language_server,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> bool:
+    """Rediscover and update endpoint coordinates when `(failed_url, failed_token)` is stale."""
+    if current_fn() != (failed_url, failed_token):
+        return True
+    now = monotonic_fn()
+    if deadline is not None and now >= deadline:
+        return False
+    discovery_deadline = (
+        min(deadline, now + max(0.0, timeout))
+        if deadline is not None
+        else now + max(0.5, timeout)
+    )
+    discovered = discover_fn(env=env, deadline=discovery_deadline)
+    if discovered is None:
+        return False
+    new_url, new_token = str(discovered["url"]), str(discovered["csrf_token"])
+    if (new_url, new_token) == (failed_url, failed_token):
+        return False
+    return apply_fn(new_url, new_token)
+
+
+def post_idempotent_with_refresh(
+    *,
+    current_fn: Callable[[], tuple[str, str]],
+    refresh_fn: Callable[[str, str, float], bool],
+    method: str,
+    payload: JsonMap,
+    timeout: float,
+    rpc_post_fn: RpcPostFn = _rpc_post,
+) -> AntigravityRpcResponseDict:
+    """Execute one idempotent RPC, refreshing endpoint once on refreshable failure."""
+    sent_url, sent_token = current_fn()
+    try:
+        return rpc_post_fn(sent_url, sent_token, method, payload, timeout=timeout)
+    except CodexChatAgentError as exc:
+        if is_endpoint_refreshable_error(exc) and refresh_fn(
+            sent_url, sent_token, min(5.0, max(0.5, timeout))
+        ):
+            fresh_url, fresh_token = current_fn()
+            return rpc_post_fn(fresh_url, fresh_token, method, payload, timeout=timeout)
+        raise
+
+
+def _start_cascade(
+    ls_url: str,
+    csrf_token: str,
+    work_dir: Path,
+    *,
+    rpc_post_fn: RpcPostFn = _rpc_post,
+) -> str:
+    started = rpc_post_fn(
+        ls_url,
+        csrf_token,
+        "StartCascade",
+        {
+            "source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
+            "workspaceUris": [work_dir.resolve().as_uri()],
+        },
+        timeout=10.0,
+    )
+    cascade_id = str(started.get("cascadeId") or "").strip()
+    if not cascade_id:
+        raise CodexChatAgentError(
+            f"StartCascade did not return a cascadeId: {started}",
+            gate=None,
+            error_code="antigravity_start_failed",
+        )
+    return cascade_id
+
+
+def resolve_initial_cascade(
+    *,
+    ls_url: str,
+    csrf_token: str,
+    work_dir: Path,
+    resume_thread_id: str | None,
+    history: list[dict[str, str]] | None,
+    max_steps: int,
+    rpc_post_fn: RpcPostFn,
+    rollover_fn: Callable[[Sequence[Mapping[str, object]]], list[dict[str, str]]],
+    env: Mapping[str, str] | None = None,
+    discover_fn: DiscoverFn | None = None,
+) -> tuple[str, bool, list[dict[str, str]] | None, str, str]:
+    """Resolve or rotate a resumed cascade, or start a new one."""
+    endpoint = [ls_url, csrf_token]
+    rediscovered = False
+
+    def _apply(new_url: str, new_token: str) -> bool:
+        endpoint[0], endpoint[1] = new_url, new_token
+        return True
+
+    def _refresh_once(failed_url: str, failed_token: str, timeout: float) -> bool:
+        nonlocal rediscovered
+        if rediscovered or discover_fn is None:
+            return False
+        rediscovered = True
+        return refresh_endpoint_binding(
+            current_fn=lambda: (endpoint[0], endpoint[1]),
+            apply_fn=_apply,
+            failed_url=failed_url,
+            failed_token=failed_token,
+            env=env,
+            timeout=timeout,
+            discover_fn=discover_fn,
+        )
+
+    cascade_id = str(resume_thread_id or "").strip()
+    resumed = False
+    rotated = False
+    if cascade_id:
+        rotate_now = False
+        try:
+            traj = post_idempotent_with_refresh(
+                current_fn=lambda: (endpoint[0], endpoint[1]),
+                refresh_fn=_refresh_once,
+                method="GetCascadeTrajectory",
+                payload={"cascadeId": cascade_id},
+                timeout=10.0,
+                rpc_post_fn=rpc_post_fn,
+            )
+            if _is_dict(traj) and traj.get("trajectory"):
+                resumed = True
+                raw_steps = _subdict(traj, "trajectory").get("steps")
+                fallback_len = len(raw_steps) if isinstance(raw_steps, list) else 0
+                total_steps = _as_int(traj.get("numTotalSteps")) or fallback_len
+                rotate_now = (
+                    max_steps > 0
+                    and total_steps >= max_steps
+                    and traj.get("status") != "CASCADE_RUN_STATUS_RUNNING"
+                    and history is not None
+                )
+        except CodexChatAgentError as exc:
+            resumed = False
+            if (
+                exc.error_code == "antigravity_transport_error"
+                and max_steps > 0
+                and history is not None
+            ):
+                try:
+                    entry = _cascade_summary_entry(
+                        rpc_post_fn(
+                            endpoint[0], endpoint[1], "GetAllCascadeTrajectories", {}, timeout=5.0
+                        ),
+                        cascade_id,
+                    )
+                except CodexChatAgentError:
+                    entry = None
+                if (
+                    entry is not None
+                    and _as_int(entry.get("stepCount")) >= max_steps
+                    and entry.get("status") != "CASCADE_RUN_STATUS_RUNNING"
+                ):
+                    rotate_now = True
+        if rotate_now and history is not None:
+            cascade_id = _start_cascade(endpoint[0], endpoint[1], work_dir, rpc_post_fn=rpc_post_fn)
+            resumed, rotated, history = False, True, rollover_fn(history)
+    if cascade_id and not resumed and not rotated:
+        raise CodexChatAgentError(
+            "The original Antigravity conversation is unavailable. Restore it in Antigravity or start a new Chat explicitly.",
+            gate=None,
+            error_code="resume_failed",
+        )
+    if not resumed and not rotated:
+        cascade_id = _start_cascade(endpoint[0], endpoint[1], work_dir, rpc_post_fn=rpc_post_fn)
+    return cascade_id, resumed, history, endpoint[0], endpoint[1]

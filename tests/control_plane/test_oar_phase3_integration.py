@@ -922,3 +922,63 @@ def test_codex_chat_retire_missing_session_while_host_still_lists_it(tmp_path: P
         assert not adapter.healthcheck()
     finally:
         adapter.close_session()
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "expected_msg"),
+    [
+        ("--max-turns", "0", "--max-turns must be a positive integer"),
+        ("--max-duration-minutes", "0", "--max-duration-minutes must be a positive number"),
+    ],
+)
+def test_oar_goal_worker_cli_preserves_explicit_zero_budgets_and_rejects_before_quota_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag: str,
+    value: str,
+    expected_msg: str,
+) -> None:
+    probe_marker = tmp_path / "quota-probe-called.txt"
+    fake_loopx = tmp_path / "fake-loopx.py"
+    fake_loopx.write_text(
+        f"#!{sys.executable}\n"
+        f"from pathlib import Path\n"
+        f"Path({str(probe_marker)!r}).write_text('called', encoding='utf-8')\n"
+        "print('{\"action\":\"terminate\",\"reason\":\"fixture\"}')\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_loopx, 0o755)
+    monkeypatch.setenv("LOOPX_BIN", str(fake_loopx))
+    monkeypatch.setenv("LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME", "1")
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    register_opencode2_goal_worker_command(sub)
+    parsed = parser.parse_args(
+        [
+            "opencode2-goal-worker",
+            "--engine",
+            "oar",
+            "--runtime",
+            "scripted",
+            "--goal-id",
+            "goal-zero-budget",
+            "--directory",
+            str(tmp_path),
+            "--state-dir",
+            str(tmp_path / "state"),
+            flag,
+            value,
+        ]
+    )
+    parsed.format = "json"
+    parsed.registry = None
+
+    outputs: list[dict[str, object]] = []
+    rc = handle_opencode2_goal_worker_command(
+        parsed, lambda payload, _fmt, _r: outputs.append(payload)
+    )
+    assert rc == 1
+    assert outputs and outputs[0]["ok"] is False
+    assert expected_msg in json.dumps(outputs[0])
+    assert not probe_marker.exists(), "explicit zero budget must be rejected before quota probing"

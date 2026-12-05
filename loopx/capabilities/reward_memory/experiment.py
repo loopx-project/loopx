@@ -21,10 +21,7 @@ from ...control_plane.todos.contract import normalize_todo_claimed_by
 from ..context_providers import build_context_provider
 from ..context_providers.base import ContextProvider
 from ..context_providers.openviking_scope import classify_openviking_scope
-from .application import TOKEN_RE, normalize_reward_memory_provider_binding
-from .ingestion import normalize_reward_memory_standing_policy
-from .registry import MAX_CORPORA, normalize_reward_memory_corpus
-from .scoped_feedback import SCOPED_FEEDBACK_ADAPTER
+from . import _SCOPED_FEEDBACK_ADAPTER as SCOPED_FEEDBACK_ADAPTER
 
 
 REWARD_MEMORY_EXPERIMENT_SCHEMA_VERSION = "reward_memory_experiment_config_v1"
@@ -189,6 +186,8 @@ def _materialize_provider_binding(
     corpus: Mapping[str, Any],
     scope_ref: str,
 ) -> dict[str, Any]:
+    from .application import normalize_reward_memory_provider_binding
+
     raw = {
         key: project_binding[key]
         for key in (
@@ -454,6 +453,10 @@ def preflight_reward_memory_experiment_config(
 
 
 def _normalize_v1(raw: Mapping[str, Any]) -> dict[str, Any]:
+    from .application import TOKEN_RE
+    from .ingestion import normalize_reward_memory_standing_policy
+    from .registry import MAX_CORPORA, normalize_reward_memory_corpus
+
     _strict_object(
         raw, label="reward-memory experiment config", allowed=_V1_CONFIG_FIELDS
     )

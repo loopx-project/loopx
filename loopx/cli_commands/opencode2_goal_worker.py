@@ -147,9 +147,9 @@ def handle_opencode2_goal_worker_command(
         node_args += ["--session-id", args.session_id]
     if args.task_body:
         node_args += ["--task-body", args.task_body]
-    if args.max_turns:
+    if args.max_turns is not None:
         node_args += ["--max-turns", str(args.max_turns)]
-    if args.max_duration_minutes:
+    if args.max_duration_minutes is not None:
         node_args += ["--max-duration-minutes", str(args.max_duration_minutes)]
     if args.force_resume:
         node_args.append("--force-resume")
