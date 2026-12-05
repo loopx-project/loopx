@@ -11,7 +11,7 @@ from typing import Any, cast
 
 from collections.abc import Mapping, Sequence
 
-from .effect_runtime import effect_runtime_result
+from .effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from .runtime.time import now_utc_iso
 
 PROJECTION_ENVELOPE_SCHEMA_VERSION = "loopx_projection_envelope_v0"
@@ -51,17 +51,18 @@ def seal_projection_envelope(
     coverage: Mapping[str, Any],
     upstream: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
-    return cast(dict[str, Any], effect_runtime_result(
-        "projection.envelope.seal",
-        {
-            "schema_version": SEAL_REQUEST_SCHEMA_VERSION,
-            "projection": projection,
-            "observed_at": observed_at,
-            "sources": [dict(row) for row in sources],
-            "coverage": dict(coverage),
-            "upstream": [dict(row) for row in upstream],
-        },
-    ))
+    with effect_runtime_request_scope():
+        return cast(dict[str, Any], effect_runtime_result(
+            "projection.envelope.seal",
+            {
+                "schema_version": SEAL_REQUEST_SCHEMA_VERSION,
+                "projection": projection,
+                "observed_at": observed_at,
+                "sources": [dict(row) for row in sources],
+                "coverage": dict(coverage),
+                "upstream": [dict(row) for row in upstream],
+            },
+        ))
 
 
 def serve_projection_envelope(
@@ -69,14 +70,15 @@ def serve_projection_envelope(
 ) -> dict[str, Any]:
     """Re-serve a stored envelope; staleness is recomputed, observed_at kept."""
 
-    return cast(dict[str, Any], effect_runtime_result(
-        "projection.envelope.seal",
-        {
-            "schema_version": SERVE_REQUEST_SCHEMA_VERSION,
-            "envelope": dict(envelope),
-            "served_at": served_at or now_utc_iso(),
-        },
-    ))
+    with effect_runtime_request_scope():
+        return cast(dict[str, Any], effect_runtime_result(
+            "projection.envelope.seal",
+            {
+                "schema_version": SERVE_REQUEST_SCHEMA_VERSION,
+                "envelope": dict(envelope),
+                "served_at": served_at or now_utc_iso(),
+            },
+        ))
 
 
 def render_projection_envelope_markdown(envelope: Any) -> list[str]:

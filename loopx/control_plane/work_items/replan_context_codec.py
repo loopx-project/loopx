@@ -11,7 +11,11 @@ import hashlib
 import json
 import shlex
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..runtime.time import parse_timestamp
 from ..runtime.agent_evidence_history import goal_history_runs
 from ...paths import validate_goal_id_path_segment
@@ -225,9 +229,10 @@ def project_replan_context(
 
 def validate_replan_context(context: Any) -> dict[str, Any]:
     try:
-        return cast(dict[str, Any], effect_runtime_result("work_item.replan_context.project", {
-            "operation": "validate", "context": context,
-        }))
+        with effect_runtime_request_scope():
+            return cast(dict[str, Any], effect_runtime_result("work_item.replan_context.project", {
+                "operation": "validate", "context": context,
+            }))
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from None
 

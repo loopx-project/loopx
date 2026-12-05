@@ -85,3 +85,35 @@ def test_inspection_still_rejects_source_drift_inside_one_request(service, monke
     with pytest.raises(ValueError, match="source changed"):
         runner.inspect("analysis")
     assert not list(runner.path("inventory").parent.glob("*.json"))
+
+
+def test_projection_envelope_facts_pins_request_runtime_revision(monkeypatch):
+    from loopx.control_plane import projection_envelope_facts
+
+    revisions = []
+    original = projection_envelope_facts.effect_runtime_result
+
+    def spy_effect_runtime_result(method, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(method, payload, **kwargs)
+
+    monkeypatch.setattr(
+        projection_envelope_facts, "effect_runtime_result", spy_effect_runtime_result
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    sealed = projection_envelope_facts.seal_projection_envelope(
+        projection="goal_status",
+        observed_at="2026-12-02T00:00:00Z",
+        sources=[
+            projection_envelope_facts.source_fact(
+                "sqlite_v0", last_read_at="2026-12-02T00:00:00Z", item_count=1
+            )
+        ],
+        coverage={"scope": "goal", "expected_count": 1, "included_count": 1},
+    )
+    served = projection_envelope_facts.serve_projection_envelope(
+        sealed, served_at="2026-12-02T00:00:05Z"
+    )
+    assert served["schema_version"] == projection_envelope_facts.PROJECTION_ENVELOPE_SCHEMA_VERSION
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

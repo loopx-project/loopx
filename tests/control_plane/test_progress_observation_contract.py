@@ -325,3 +325,23 @@ def test_semantic_delta_writeback_and_action_packet_edges(monkeypatch: pytest.Mo
     assert isinstance(wb, dict)
     assert "--goal-id goal-1" in str(wb["successor_command"])
     assert "--explore-result-node-ref node-1" in str(wb["successor_command"])
+
+
+def test_validate_replan_context_pins_request_runtime_revision(monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.work_items import replan_context_codec
+
+    revisions = []
+
+    def spy_effect_runtime_result(_method, payload, **_kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"valid": True, "payload": payload}
+
+    monkeypatch.setattr(
+        replan_context_codec, "effect_runtime_result", spy_effect_runtime_result
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    result = replan_context_codec.validate_replan_context({"ok": True})
+    assert result["valid"] is True
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

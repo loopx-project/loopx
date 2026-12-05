@@ -323,3 +323,44 @@ def test_full_source_selection_is_independent_of_bounded_hook_diagnostics(tmp_pa
     extend_turn_start_dispatch({}, registry_path=registry, runtime_root=runtime,
         goal_id="loopx-turn-fixture", agent_id="codex-fixture", available=None)
     assert len(calls) == 8 and len({r["number"] for r in calls}) == 8
+
+
+def test_agent_capability_memory_pins_request_runtime_revision(tmp_path, monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.agents import capability_memory
+
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "goals": [
+                    {
+                        "id": "goal-cap",
+                        "coordination": {"registered_agents": ["agent-a"]},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    revisions = []
+    original = capability_memory.effect_runtime_result
+
+    def spy_effect_runtime_result(method, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(method, payload, **kwargs)
+
+    monkeypatch.setattr(
+        capability_memory, "effect_runtime_result", spy_effect_runtime_result
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    res = capability_memory.agent_capability_memory(
+        registry_path=registry,
+        runtime_root=tmp_path / "runtime",
+        goal_id="goal-cap",
+        agent_id="agent-a",
+        execute=False,
+    )
+    assert res["schema_version"] == "agent_runtime_capabilities_v0"
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
