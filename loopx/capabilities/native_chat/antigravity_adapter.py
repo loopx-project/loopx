@@ -655,16 +655,20 @@ class AntigravityAdapter:
                 return result
             except CodexChatAgentError as exc:
                 failure_exc = exc
-                if _is_endpoint_refreshable_error(exc) and self._refresh_endpoint(
-                    sent_url, sent_token, timeout=min(5.0, remaining), deadline=deadline,
-                ):
-                    retry_timeout = _observe_budget(final_read_deadline)
-                    try:
-                        result = self._post(method, payload, timeout=retry_timeout)
-                        transport_error_since = None
-                        return result
-                    except CodexChatAgentError as retry_exc:
-                        failure_exc = retry_exc
+                if _is_endpoint_refreshable_error(exc):
+                    refreshed = self._refresh_endpoint(
+                        sent_url, sent_token, timeout=min(5.0, remaining), deadline=deadline,
+                    )
+                    if deadline is not None and time.monotonic() >= deadline:
+                        timeout("hard")
+                    if refreshed:
+                        retry_timeout = _observe_budget(final_read_deadline)
+                        try:
+                            result = self._post(method, payload, timeout=retry_timeout)
+                            transport_error_since = None
+                            return result
+                        except CodexChatAgentError as retry_exc:
+                            failure_exc = retry_exc
                 if failure_exc.error_code != "antigravity_transport_error":
                     raise failure_exc
                 if deadline is not None and time.monotonic() >= deadline:
