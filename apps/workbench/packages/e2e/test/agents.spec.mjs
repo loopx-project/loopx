@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { startDaemon, openUi, api, launchBrowser, closeSettings } from '../harness.mjs';
+import { startDaemon, openUi, api, launchBrowser, closeSettings, startNewThread } from '../harness.mjs';
 
 let daemon;
 let browser;
@@ -76,7 +76,7 @@ test('a CLI found on PATH can be added through agent settings', async () => {
 });
 
 test('turns the terminal added show up marked, and sending asks first', async () => {
-  await page.locator('.sidebar').getByRole('button', { name: '新对话', exact: true }).click();
+  await startNewThread(page);
   await page.locator('.composer .context-btn').first().click();
   await page.locator('.agent-picker-panel').getByRole('button', { name: /^pi/ }).click();
   await page.getByRole('menuitemradio', { name: /^pi$/ }).click();
