@@ -77,7 +77,7 @@ import {
   buildLoopxSessionOptions,
   type LoopxPermissionMode,
 } from "./session_policy.ts";
-import { OarSessionSqliteStore } from "./session_sqlite_store.ts";
+import { OarSessionSqliteStore, type PersistedOarSession, type PersistenceHealth } from "./session_sqlite_store.ts";
 
 export interface OpenOarSessionParams {
   readonly sessionKey?: string;
@@ -181,13 +181,6 @@ export interface AnswerQuestionParams {
 export interface CompactSessionParams {
   readonly sessionKey: string;
   readonly timeoutMs?: number;
-}
-
-interface PersistenceHealth {
-  degraded: boolean;
-  failedRecordCount: number;
-  failedRecordSeqs: number[];
-  lastError: string | null;
 }
 
 interface ManagedSessionEntry {
@@ -1143,7 +1136,7 @@ export class OarSessionHub {
           ? this.sessionStore.readLegacySessionMetadata(sessionKey, this.legacyChatSessionsDir)
           : null;
         const savedKeyUnavailable = saved &&
-          (saved.legacy_session_id === null || saved.status === "open" || saved.native_session_id !== params.resume);
+          (saved.legacy_session_id === null || saved.status !== "closed" || saved.native_session_id !== params.resume);
         if (savedKeyUnavailable || (legacy && legacy.upstreamThreadId !== params.resume)) {
           throw new EffectRuntimeRequestError(
             `OAR session key '${sessionKey}' already belongs to a persisted stream`,
@@ -1816,7 +1809,6 @@ export class OarSessionHub {
               tasks = reduceTaskState(tasks, rec);
             }
           }
-          const degradedState = this.degradedPersistenceBySession.get(persisted.session_key);
           return {
             schema_version: "loopx_oar_records_v0",
             session_key: persisted.session_key,
@@ -1827,12 +1819,7 @@ export class OarSessionHub {
             context_usage: null,
             last_seq: lastSeq,
             records,
-            persistence: {
-              degraded: degradedState?.degraded ?? false,
-              failed_record_count: degradedState?.failedRecordCount ?? 0,
-              failed_record_seqs: [...(degradedState?.failedRecordSeqs ?? [])],
-              last_error: degradedState?.lastError ?? null,
-            },
+            persistence: this.archivePersistence(persisted.session_key),
             ...(params.includeView ? { view, conversation } : {}),
             ...(params.includeConversation ? { conversation } : {}),
             ...(params.includeTasks ? { tasks } : {}),
@@ -1879,8 +1866,20 @@ export class OarSessionHub {
     };
   }
 
+  private archivePersistence(key: string) {
+    const state = this.sessions.get(key)?.persistence ?? this.degradedPersistenceBySession.get(key) ?? this.sessionStore?.archiveHealth(key);
+    // An old or interrupted writer never sealed the archive. Missing metadata
+    // cannot establish that every observed native record reached disk.
+    return {
+      degraded: state?.degraded ?? null,
+      failed_record_count: state?.failedRecordCount ?? null,
+      failed_record_seqs: state?.failedRecordSeqs ?? [],
+      last_error: state?.lastError ?? null,
+    };
+  }
+
   listPersistedSessions(
-    options: { readonly limit?: number; readonly status?: "open" | "closed" } = {},
+    options: { readonly limit?: number; readonly status?: PersistedOarSession["status"] } = {},
   ): Record<string, unknown> {
     const sessions = this.sessionStore ? this.sessionStore.listSessions(options) : [];
     return {
@@ -1897,6 +1896,7 @@ export class OarSessionHub {
       readonly afterSeq?: number;
       readonly limit?: number;
       readonly legacyChatSessionsDir?: string;
+      readonly legacyOffset?: number;
     } = {},
   ): Record<string, unknown> {
     if (!this.sessionStore) {
@@ -1907,6 +1907,7 @@ export class OarSessionHub {
     }
     const result = this.sessionStore.readSessionWithLegacyFallback(sessionKey, {
       legacyChatSessionsDir: options.legacyChatSessionsDir ?? this.legacyChatSessionsDir,
+      legacyOffset: options.legacyOffset,
       afterSeq: options.afterSeq,
       limit: options.limit,
     });
@@ -1916,7 +1917,7 @@ export class OarSessionHub {
         "oar_session_not_found",
       );
     }
-    return { ...result };
+    return result.source === "sqlite" ? { ...result, persistence: this.archivePersistence(sessionKey) } : { ...result };
   }
 
   async closeSession(sessionKey: string): Promise<Record<string, unknown>> {
@@ -1940,7 +1941,9 @@ export class OarSessionHub {
         await entry.mcpBridge.close();
       }
       try {
-        this.sessionStore?.markSessionClosed(sessionKey);
+        if (this.sessionStore?.markSessionClosed(sessionKey, Date.now(), entry.persistence)) {
+          this.degradedPersistenceBySession.delete(sessionKey);
+        }
       } catch {
         // Best-effort status update during session disposal.
       }

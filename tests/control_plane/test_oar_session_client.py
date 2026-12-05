@@ -585,3 +585,39 @@ def test_packaged_dependencies_own_fingerprint_without_scanning_types(tmp_path, 
     assert oar_client._source_fingerprint() == original
     manifest.write_text('{"inputs":{"package-lock.json":"updated"}}')
     assert oar_client._source_fingerprint() != original
+
+
+def test_cold_archive_reconciles_a_crashed_owner_without_closing_a_live_peer(tmp_path: Path) -> None:
+    db_path = tmp_path / "archive" / "sessions.sqlite"
+    options = {"sessions_db_path": db_path, "allow_scripted_runtime": True}
+    first = OarSessionClient(runtime_dir=tmp_path / "first", **options)
+    peer = OarSessionClient(runtime_dir=tmp_path / "peer", **options)
+    cold = OarSessionClient(runtime_dir=tmp_path / "cold", **options)
+    session = {"runtimeId": "scripted", "cwd": str(tmp_path)}
+    killed = False
+    try:
+        first.open_session({**session, "sessionKey": "lost"})
+        peer.open_session({**session, "sessionKey": "retained"})
+        first.prompt({"sessionKey": "lost", "input": "hello"})
+        before = peer.list_persisted_sessions(status="open")
+        assert {row["session_key"] for row in before["sessions"]} == {"lost", "retained"}
+        pid = first.health()["pid"]
+        os.kill(pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+        killed = True
+        first.close_transport()
+        assert cold.health()["active_sessions"] == 0
+        opened = cold.list_persisted_sessions(status="open")
+        assert [row["session_key"] for row in opened["sessions"]] == ["retained"]
+        archived = cold.read_records("lost")
+        assert archived["status"] == "closed"
+        assert archived["records"]
+        assert archived["persistence"]["degraded"] is None
+        assert archived["persistence"]["failed_record_count"] is None
+        assert peer.prompt({"sessionKey": "retained", "input": "still running"})["outcome"]["kind"] == "completed"
+    finally:
+        if not killed:
+            first.shutdown()
+        for client in (cold, peer):
+            client.shutdown()
+            client.close_transport()
+        first.close_transport()

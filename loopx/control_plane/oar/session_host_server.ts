@@ -132,9 +132,9 @@ async function handleMethod(
       return hub.listSessions();
     case "oar.list_persisted_sessions": {
       const statusRaw = typeof params.status === "string" ? params.status : undefined;
-      if (statusRaw !== undefined && statusRaw !== "open" && statusRaw !== "closed") {
+      if (statusRaw !== undefined && statusRaw !== "open" && statusRaw !== "closed" && statusRaw !== "unknown") {
         throw new EffectRuntimeRequestError(
-          "status must be 'open' or 'closed'",
+          "status must be 'open', 'closed', or 'unknown'",
           "invalid_request",
         );
       }
@@ -143,10 +143,15 @@ async function handleMethod(
         ...(statusRaw ? { status: statusRaw } : {}),
       });
     }
-    case "oar.read_persisted_session":
+    case "oar.read_persisted_session": {
+      const legacyOffset = params.legacy_offset ?? params.legacyOffset;
+      if (legacyOffset !== undefined && (typeof legacyOffset !== "number" || !Number.isSafeInteger(legacyOffset) || legacyOffset < 0)) {
+        throw new EffectRuntimeRequestError("legacy_offset must be a nonnegative byte offset", "invalid_request");
+      }
       return hub.readPersistedSession(
         requireNonEmptyString(params.session_key ?? params.sessionKey, "session_key"),
         {
+          ...(legacyOffset !== undefined ? { legacyOffset } : {}),
           ...(typeof (params.after_seq ?? params.afterSeq) === "number"
             ? { afterSeq: Number(params.after_seq ?? params.afterSeq) }
             : {}),
@@ -160,6 +165,7 @@ async function handleMethod(
             : {}),
         },
       );
+    }
     case "oar.probe_runtime":
       return hub.probeRuntime(requireNonEmptyString(params.runtime_id, "runtime_id"), {
         clientEnvironment: decodeOarEnvironment(params.clientEnvironment),

@@ -844,6 +844,8 @@ class OarSessionClient:
                     or resolved_params.get("session_key")
                     or ""
                 )
+                turn_id = resolved_params.get("turnId") or resolved_params.get("turn_id")
+                expected_turn_id = turn_id if isinstance(turn_id, str) else None
                 payload = {
                     "request_id": uuid.uuid4().hex,
                     "token": endpoint.auth_nonce,
@@ -863,7 +865,7 @@ class OarSessionClient:
                     if hard_deadline is not None and now >= hard_deadline:
                         if session_key:
                             try:
-                                self.abort(session_key)
+                                self.abort(session_key, expected_turn_id=expected_turn_id)
                             except Exception:
                                 pass
                         raise OarHostError(
@@ -956,13 +958,21 @@ class OarSessionClient:
         *,
         after_seq: int = -1,
         limit: int = 500,
+        legacy_offset: int | None = None,
         legacy_chat_sessions_dir: str | None = None,
     ) -> dict[str, object]:
+        """Read SQLite events and the first page of legacy messages.
+
+        Pass next_legacy_offset back as legacy_offset until it is null. These
+        continuation pages contain only legacy messages; after_seq pages native events.
+        """
         params: dict[str, object] = {
             "session_key": session_key,
             "after_seq": after_seq,
             "limit": limit,
         }
+        if legacy_offset is not None:
+            params["legacy_offset"] = legacy_offset
         if legacy_chat_sessions_dir is not None:
             params["legacy_chat_sessions_dir"] = legacy_chat_sessions_dir
         return self._call_control("oar.read_persisted_session", params)

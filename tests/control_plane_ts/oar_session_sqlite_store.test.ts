@@ -628,3 +628,56 @@ test("OarSessionHub exposes persistence degradation and failed record seqs when 
   assert.equal((replay.persistence as { degraded: boolean }).degraded, true);
   assert.ok((replay.persistence as { failed_record_count: number }).failed_record_count > 0);
 });
+
+test("a transient record failure remains visible after closing and cold-reading the archive", async (t) => {
+  const dir = await tempDir(t);
+  const dbPath = path.join(dir, "sessions.sqlite");
+  const store = new OarSessionSqliteStore(dbPath);
+  const append = store.appendRecord.bind(store);
+  let failOnce = true;
+  t.mock.method(store, "appendRecord", (...args: Parameters<typeof append>) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error("SQLITE_FULL");
+    }
+    append(...args);
+  });
+  const runtime = scriptedRuntime({ turn: (turn) => { turn.say("ok"); } });
+  const hub = new OarSessionHub({ runtimeResolver: async () => runtime, sessionStore: store });
+  const sessionKey = "partial-archive";
+  t.after(async () => { await hub.disposeAll(); store.close(); });
+  await hub.openSession({ sessionKey, runtimeId: "scripted", cwd: dir });
+  await hub.sendPrompt({ sessionKey, input: "go" });
+  await hub.closeSession(sessionKey);
+  const hot = hub.readRecords({ sessionKey });
+  assert.equal(hot.persistence.degraded, true);
+  assert.deepEqual(hot.persistence.failed_record_seqs, [0]);
+  store.close();
+
+  const reopened = new OarSessionSqliteStore(dbPath);
+  t.after(() => reopened.close());
+  const fresh = new OarSessionHub({ sessionStore: reopened });
+  const cold = fresh.readRecords({ sessionKey });
+  assert.ok(cold.records.length > 0 && cold.records.every(r => r.seq > 0));
+  assert.deepEqual(cold.persistence, hot.persistence);
+  assert.deepEqual(fresh.readPersistedSession(sessionKey).persistence, hot.persistence);
+});
+
+test("migration preserves an older unverified open session until its original writer closes it", async (t) => {
+  const dir = await tempDir(t);
+  const file = path.join(dir, "sessions.sqlite");
+  const store = new OarSessionSqliteStore(file);
+  t.after(() => store.close());
+  store.upsertSession({ sessionKey: "legacy-open", runtimeId: "scripted", nativeSessionId: "native",
+    cwd: dir, permissionMode: "read_only" });
+  store.close();
+  const legacy = new DatabaseSync(file);
+  try {
+    legacy.exec("DROP INDEX idx_oar_open_owner; ALTER TABLE oar_sessions DROP COLUMN owner_slot; ALTER TABLE oar_sessions DROP COLUMN archive_health; PRAGMA user_version = 2");
+    assert.equal(store.getSession("legacy-open")?.status, "unknown");
+    assert.deepEqual(store.listSessions({ status: "open" }), []);
+    assert.equal(store.listSessions({ status: "unknown" })[0]?.session_key, "legacy-open");
+    legacy.prepare("UPDATE oar_sessions SET status = 'closed' WHERE session_key = ?").run("legacy-open");
+    assert.equal(store.getSession("legacy-open")?.status, "closed");
+  } finally { legacy.close(); }
+});

@@ -7,7 +7,7 @@
  * proof chains and migrations remain 100% untouched.
  */
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { RawEvent } from "@botiverse/oar";
@@ -28,7 +28,7 @@ export interface PersistedOarSession {
   readonly model: string | null;
   readonly effort: string | null;
   readonly service_tier: string | null;
-  readonly status: "open" | "closed";
+  readonly status: "open" | "closed" | "unknown";
   readonly opened_at_ms: number;
   readonly updated_at_ms: number;
   readonly closed_at_ms: number | null;
@@ -53,6 +53,46 @@ export interface DualReadSessionResult {
   readonly session: Record<string, unknown>;
   readonly records: readonly RawEvent[];
   readonly legacy_messages: readonly Record<string, unknown>[];
+  readonly next_legacy_offset: number | null;
+}
+
+export interface PersistenceHealth {
+  degraded: boolean;
+  failedRecordCount: number;
+  failedRecordSeqs: number[];
+  lastError: string | null;
+}
+
+// Older writers recorded open sessions without identifying their owning process.
+const SESSION_FIELDS = `session_key, runtime_id, native_session_id, cwd, permission_mode,
+  model, effort, service_tier, CASE WHEN status = 'open' AND owner_slot IS NULL
+    THEN 'unknown' ELSE status END AS status,
+  opened_at_ms, updated_at_ms, closed_at_ms, legacy_session_id`;
+
+function preparePrivateDatabase(filePath: string): void {
+  const dir = path.dirname(filePath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    const parent = lstatSync(dir);
+    if (!parent.isDirectory() || parent.uid !== process.getuid?.() || (parent.mode & 0o022) !== 0) {
+      throw new Error("OAR session database needs an owner-controlled directory");
+    }
+    // SQLite inherits the main file's mode when it creates WAL and SHM files.
+    try {
+      writeFileSync(filePath, "", { flag: "wx", mode: 0o600 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+      const file = filePath + suffix;
+      const info = lstatSync(file, { throwIfNoEntry: false });
+      if (!info) continue;
+      if (!info.isFile() || info.uid !== parent.uid || info.nlink !== 1) {
+        throw new Error("OAR session database files must be private regular files");
+      }
+      if ((info.mode & 0o777) !== 0o600) chmodSync(file, 0o600);
+    }
+  }
 }
 
 const SCHEMA_DDL = `
@@ -101,32 +141,79 @@ function safeOpaqueSessionId(sessionKey: string): boolean {
   return sessionKey !== "." && sessionKey !== ".." && /^[A-Za-z0-9._-]{1,160}$/u.test(sessionKey);
 }
 
-function readLegacyJsonlFile(filePath: string): Record<string, unknown>[] {
-  if (!existsSync(filePath)) return [];
+// Leave envelope space below the Python client's 16 MiB NDJSON frame limit.
+const LEGACY_RESPONSE_BUDGET = 16 * 1024 * 1024 - 1024;
+const LEGACY_PAGE_BYTES = 1024 * 1024;
+type LegacyPage = Pick<DualReadSessionResult, "legacy_messages" | "next_legacy_offset">;
+
+function readLegacyPage(filePath: string, offset: number, limit: number, responseBudget: number, hasRecords: boolean): LegacyPage {
+  const rows: Record<string, unknown>[] = [];
+  const page = (next: number | null): LegacyPage => ({ legacy_messages: rows, next_legacy_offset: next });
+  const invalidOffset = () => new EffectRuntimeRequestError("legacy_offset must point to a JSONL message boundary", "invalid_request");
+  let fd: number;
   try {
-    const raw = readFileSync(filePath, "utf8");
-    const rows: Record<string, unknown>[] = [];
-    for (const line of raw.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          rows.push(parsed as Record<string, unknown>);
+    fd = openSync(filePath, "r");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (offset !== 0) throw invalidOffset();
+    return page(null);
+  }
+  try {
+    const end = fstatSync(fd).size;
+    if (offset > end) throw invalidOffset();
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    if (offset > 0 && (readSync(fd, buffer, 0, 1, offset - 1) !== 1 || buffer[0] !== 0x0a)) throw invalidOffset();
+    let position = offset;
+    let rowStart = offset;
+    const fragments: Buffer[] = [];
+    let usedBytes = 0;
+    while (position < end) {
+      const count = readSync(fd, buffer, 0, Math.min(buffer.length, end - position), position);
+      if (!count) throw new Error("Legacy transcript changed while reading");
+      let start = 0;
+      while (start < count) {
+        const newline = buffer.subarray(start, count).indexOf(0x0a);
+        const stop = newline < 0 ? count : start + newline;
+        const next = position + stop + (newline < 0 ? 0 : 1);
+        if (next - rowStart > LEGACY_RESPONSE_BUDGET) {
+          if (rows.length) return page(rowStart);
+          throw new EffectRuntimeRequestError("One legacy JSONL message exceeds the history response limit", "oar_legacy_message_too_large");
         }
-      } catch {
-        // Skip partial trailing JSONL lines cleanly in read-only legacy fallback.
+        const part = buffer.subarray(start, stop);
+        if (newline < 0 && next < end) {
+          fragments.push(Buffer.from(part));
+          break;
+        }
+        const text = (fragments.length ? Buffer.concat([...fragments, part]) : part).toString("utf8");
+        fragments.length = 0;
+        let value: unknown;
+        try { value = JSON.parse(text); } catch { /* Preserve the legacy reader's tolerance for incomplete rows. */ }
+        if (value && typeof value === "object" && !Array.isArray(value)) {
+          const size = Buffer.byteLength(JSON.stringify(value)) + 1;
+          if ((rows.length && usedBytes + size > LEGACY_PAGE_BYTES) || usedBytes + size > responseBudget) {
+            // A continuation returns only legacy messages, leaving the full frame for a large first row.
+            if (rows.length || hasRecords) return page(rowStart);
+            throw new EffectRuntimeRequestError("One legacy JSONL message exceeds the history response limit", "oar_legacy_message_too_large");
+          }
+          rows.push(value as Record<string, unknown>);
+          usedBytes += size;
+        }
+        if (rows.length >= limit || next - offset >= LEGACY_PAGE_BYTES) return page(next < end ? next : null);
+        rowStart = next;
+        start = stop + 1;
       }
+      position += count;
     }
-    return rows;
-  } catch {
-    return [];
+    return page(null);
+  } finally {
+    closeSync(fd);
   }
 }
 
 export class OarSessionSqliteStore {
   readonly dbPath: string;
   private db: DatabaseSync | null = null;
+  private ownerLease: { slot: number; lock: DatabaseSync } | null = null;
 
   constructor(dbPath: string) {
     this.dbPath = path.resolve(dbPath);
@@ -134,30 +221,8 @@ export class OarSessionSqliteStore {
 
   private ensureOpen(): DatabaseSync {
     if (this.db !== null) return this.db;
-    const dir = path.dirname(this.dbPath);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
     const { driver } = sqliteAuthorityRuntime();
-    if (process.platform !== "win32") {
-      const parent = lstatSync(dir);
-      if (!parent.isDirectory() || parent.uid !== process.getuid?.() || (parent.mode & 0o022) !== 0) {
-        throw new Error("OAR session database needs an owner-controlled directory");
-      }
-      // SQLite inherits the main file's mode when it creates WAL and SHM files.
-      try {
-        writeFileSync(this.dbPath, "", { flag: "wx", mode: 0o600 });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      }
-      for (const suffix of ["", "-wal", "-shm", "-journal"]) {
-        const file = this.dbPath + suffix;
-        const info = lstatSync(file, { throwIfNoEntry: false });
-        if (!info) continue;
-        if (!info.isFile() || info.uid !== parent.uid || info.nlink !== 1) {
-          throw new Error("OAR session database files must be private regular files");
-        }
-        if ((info.mode & 0o777) !== 0o600) chmodSync(file, 0o600);
-      }
-    }
+    preparePrivateDatabase(this.dbPath);
     const db = new driver.DatabaseSync(this.dbPath);
     try {
       db.exec("PRAGMA busy_timeout = 5000;");
@@ -166,7 +231,7 @@ export class OarSessionSqliteStore {
       db.exec("PRAGMA foreign_keys = ON;");
       db.exec("BEGIN IMMEDIATE;");
       const version = db.prepare("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && version !== 1 && version !== 2) {
+      if (version !== 0 && version !== 1 && version !== 2 && version !== 3) {
         throw new Error(`Unsupported OAR session database version: ${String(version)}`);
       }
       db.exec(SCHEMA_DDL);
@@ -176,7 +241,13 @@ export class OarSessionSqliteStore {
           WHERE legacy_session_id IS NOT NULL AND status = 'open'
             AND NOT EXISTS (SELECT 1 FROM oar_records WHERE session_key = oar_sessions.session_key)`);
       }
-      db.exec("PRAGMA user_version = 2;");
+      if (version !== 3) {
+        const columns = db.prepare("PRAGMA table_info(oar_sessions)").all().map(row => row.name);
+        if (!columns.includes("owner_slot")) db.exec("ALTER TABLE oar_sessions ADD COLUMN owner_slot INTEGER");
+        if (!columns.includes("archive_health")) db.exec("ALTER TABLE oar_sessions ADD COLUMN archive_health TEXT");
+        db.exec("CREATE INDEX IF NOT EXISTS idx_oar_open_owner ON oar_sessions(owner_slot) WHERE status = 'open'");
+        db.exec("PRAGMA user_version = 3;");
+      }
       db.exec("COMMIT;");
       this.db = db;
       return db;
@@ -186,11 +257,58 @@ export class OarSessionSqliteStore {
     }
   }
 
+  // SQLite owns the lock for this connection's lifetime, including abrupt exits.
+  // Reuse vacant slots so their count is bounded by simultaneous writers.
+  private claimVacantSlot(slot: number): DatabaseSync | null {
+    const file = `${this.dbPath}.owner-${slot}`;
+    preparePrivateDatabase(file);
+    const { driver } = sqliteAuthorityRuntime();
+    const lock = new driver.DatabaseSync(file);
+    try {
+      lock.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE");
+    } catch (error) {
+      lock.close();
+      if ((error as { errcode?: number }).errcode === 5) return null; // SQLITE_BUSY
+      throw error;
+    }
+    try {
+      this.ensureOpen().prepare(`UPDATE oar_sessions SET status = 'closed', closed_at_ms = updated_at_ms
+        WHERE status = 'open' AND owner_slot = ?`).run(slot);
+      return lock;
+    } catch (error) {
+      lock.close();
+      throw error;
+    }
+  }
+
+  private writerSlot(): number {
+    if (this.ownerLease) return this.ownerLease.slot;
+    for (let slot = 0; ; slot++) {
+      const lock = this.claimVacantSlot(slot);
+      if (lock) {
+        this.ownerLease = { slot, lock };
+        return slot;
+      }
+    }
+  }
+
+  private reconcileOpenOwners(sessionKey?: string): void {
+    const db = this.ensureOpen();
+    const query = "SELECT DISTINCT owner_slot FROM oar_sessions WHERE status = 'open' AND owner_slot IS NOT NULL";
+    const owners = sessionKey === undefined ? db.prepare(query).all()
+      : db.prepare(query + " AND session_key = ?").all(sessionKey);
+    for (const { owner_slot: slot } of owners) {
+      if (typeof slot === "number" && slot !== this.ownerLease?.slot) this.claimVacantSlot(slot)?.close();
+    }
+  }
+
   close(): void {
-    if (this.db !== null) {
-      const target = this.db;
+    try {
+      this.db?.close();
+    } finally {
       this.db = null;
-      target.close();
+      this.ownerLease?.lock.close();
+      this.ownerLease = null;
     }
   }
 
@@ -214,8 +332,8 @@ export class OarSessionSqliteStore {
     const result = db.prepare(
       `INSERT INTO oar_sessions (
         session_key, runtime_id, native_session_id, cwd, permission_mode,
-        model, effort, service_tier, status, opened_at_ms, updated_at_ms, closed_at_ms, legacy_session_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        model, effort, service_tier, status, opened_at_ms, updated_at_ms, closed_at_ms, legacy_session_id, owner_slot
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_key) DO UPDATE SET
         cwd = excluded.cwd,
         permission_mode = excluded.permission_mode,
@@ -223,6 +341,8 @@ export class OarSessionSqliteStore {
         effort = COALESCE(excluded.effort, oar_sessions.effort),
         service_tier = COALESCE(excluded.service_tier, oar_sessions.service_tier),
         status = CASE WHEN excluded.status = 'open' THEN 'open' ELSE oar_sessions.status END,
+        owner_slot = CASE WHEN excluded.status = 'open' THEN excluded.owner_slot ELSE oar_sessions.owner_slot END,
+        archive_health = CASE WHEN excluded.status = 'open' THEN NULL ELSE oar_sessions.archive_health END,
         updated_at_ms = excluded.updated_at_ms,
         closed_at_ms = CASE WHEN excluded.status = 'open' THEN NULL ELSE oar_sessions.closed_at_ms END,
         legacy_session_id = COALESCE(excluded.legacy_session_id, oar_sessions.legacy_session_id)
@@ -245,6 +365,7 @@ export class OarSessionSqliteStore {
       now,
       metadataOnly ? now : null,
       params.legacySessionId ?? null,
+      metadataOnly ? null : this.writerSlot(),
       params.openStream ? 1 : 0,
     );
     if (!result.changes) {
@@ -255,13 +376,19 @@ export class OarSessionSqliteStore {
     }
   }
 
-  markSessionClosed(sessionKey: string, closedAtMs = Date.now()): void {
+  markSessionClosed(sessionKey: string, closedAtMs = Date.now(), health?: PersistenceHealth): boolean {
     const db = this.ensureOpen();
-    db.prepare(
+    const result = db.prepare(
       `UPDATE oar_sessions
-       SET status = 'closed', updated_at_ms = ?, closed_at_ms = ?
-       WHERE session_key = ?`,
-    ).run(closedAtMs, closedAtMs, sessionKey);
+       SET status = 'closed', updated_at_ms = ?, closed_at_ms = ?, archive_health = ?
+       WHERE session_key = ? AND owner_slot = ?`,
+    ).run(closedAtMs, closedAtMs, health ? JSON.stringify(health) : null, sessionKey, this.ownerLease?.slot ?? null);
+    return Boolean(result.changes);
+  }
+
+  archiveHealth(sessionKey: string): PersistenceHealth | null {
+    const row = this.ensureOpen().prepare("SELECT archive_health FROM oar_sessions WHERE session_key = ?").get(sessionKey);
+    return typeof row?.archive_health === "string" ? JSON.parse(row.archive_health) as PersistenceHealth : null;
   }
 
   appendRecord(sessionKey: string, nativeSessionId: string, record: RawEvent): void {
@@ -337,10 +464,10 @@ export class OarSessionSqliteStore {
 
   getSession(sessionKey: string): PersistedOarSession | null {
     const db = this.ensureOpen();
+    this.reconcileOpenOwners(sessionKey);
     const row = db
       .prepare(
-        `SELECT session_key, runtime_id, native_session_id, cwd, permission_mode,
-                model, effort, service_tier, status, opened_at_ms, updated_at_ms, closed_at_ms, legacy_session_id
+        `SELECT ${SESSION_FIELDS}
          FROM oar_sessions
          WHERE session_key = ?`,
       )
@@ -348,25 +475,21 @@ export class OarSessionSqliteStore {
     return row ?? null;
   }
 
-  listSessions(options: { readonly limit?: number; readonly status?: "open" | "closed" } = {}): readonly PersistedOarSession[] {
+  listSessions(options: { readonly limit?: number; readonly status?: PersistedOarSession["status"] } = {}): readonly PersistedOarSession[] {
     const db = this.ensureOpen();
     const bounded = Math.max(1, Math.min(500, options.limit ?? 100));
+    this.reconcileOpenOwners();
     if (options.status) {
       return db
         .prepare(
-          `SELECT session_key, runtime_id, native_session_id, cwd, permission_mode,
-                  model, effort, service_tier, status, opened_at_ms, updated_at_ms, closed_at_ms, legacy_session_id
-           FROM oar_sessions
-           WHERE status = ?
-           ORDER BY updated_at_ms DESC
-           LIMIT ?`,
+          `SELECT * FROM (SELECT ${SESSION_FIELDS} FROM oar_sessions)
+           WHERE status = ? ORDER BY updated_at_ms DESC LIMIT ?`,
         )
         .all(options.status, bounded) as unknown as PersistedOarSession[];
     }
     return db
       .prepare(
-        `SELECT session_key, runtime_id, native_session_id, cwd, permission_mode,
-                model, effort, service_tier, status, opened_at_ms, updated_at_ms, closed_at_ms, legacy_session_id
+        `SELECT ${SESSION_FIELDS}
          FROM oar_sessions
          ORDER BY updated_at_ms DESC
          LIMIT ?`,
@@ -444,40 +567,32 @@ export class OarSessionSqliteStore {
    */
   readSessionWithLegacyFallback(
     sessionKey: string,
-    options: { readonly legacyChatSessionsDir?: string; readonly afterSeq?: number; readonly limit?: number } = {},
+    options: { readonly legacyChatSessionsDir?: string; readonly afterSeq?: number; readonly limit?: number; readonly legacyOffset?: number } = {},
   ): DualReadSessionResult | null {
-    const legacyRoot = options.legacyChatSessionsDir;
-    const sqliteSession = this.getSession(sessionKey);
-    if (sqliteSession) {
-      const { records } = this.readRecords(sessionKey, {
-        afterSeq: options.afterSeq,
-        limit: options.limit,
-      });
-      return {
-        schema_version: OAR_SESSIONS_SQLITE_SCHEMA,
-        source: "sqlite",
-        session_key: sqliteSession.session_key,
-        resumable_thread_id: sqliteSession.native_session_id,
-        session: { ...sqliteSession },
-        records,
-        legacy_messages: legacyRoot && sqliteSession.legacy_session_id && safeOpaqueSessionId(sqliteSession.legacy_session_id)
-          ? readLegacyJsonlFile(path.join(legacyRoot, sqliteSession.legacy_session_id, "messages.jsonl"))
-          : [],
-      };
+    const { legacyChatSessionsDir: legacyRoot, legacyOffset } = options;
+    const offset = legacyOffset ?? 0;
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      throw new EffectRuntimeRequestError("legacy_offset must be a nonnegative byte offset", "invalid_request");
     }
-
-    if (!legacyRoot) return null;
-    const legacy = this.readLegacySessionMetadata(sessionKey, legacyRoot);
-    if (!legacy) return null;
-    return {
+    const sqlite = this.getSession(sessionKey);
+    const old = !sqlite && legacyRoot ? this.readLegacySessionMetadata(sessionKey, legacyRoot) : null;
+    if (!sqlite && !old) return null;
+    const legacyId = sqlite ? sqlite.legacy_session_id : sessionKey;
+    const records = sqlite && legacyOffset === undefined ? this.readRecords(sessionKey, options).records : [];
+    const base = {
       schema_version: OAR_SESSIONS_SQLITE_SCHEMA,
-      source: "legacy_jsonl",
+      source: sqlite ? "sqlite" : "legacy_jsonl",
       session_key: sessionKey,
-      resumable_thread_id: legacy.upstreamThreadId,
-      session: legacy.session,
-      records: [],
-      legacy_messages: readLegacyJsonlFile(path.join(legacyRoot, sessionKey, "messages.jsonl")),
-    };
+      resumable_thread_id: sqlite ? sqlite.native_session_id : old!.upstreamThreadId,
+      session: sqlite ? { ...sqlite } : old!.session,
+      records,
+    } as const;
+    const legacy = legacyRoot && legacyId && safeOpaqueSessionId(legacyId)
+      ? readLegacyPage(path.join(legacyRoot, legacyId, "messages.jsonl"), offset,
+        Math.max(1, Math.min(2000, options.limit ?? 500)),
+        LEGACY_RESPONSE_BUDGET - Buffer.byteLength(JSON.stringify(base)), records.length > 0)
+      : { legacy_messages: [], next_legacy_offset: null };
+    return { ...base, ...legacy };
   }
 
   /**

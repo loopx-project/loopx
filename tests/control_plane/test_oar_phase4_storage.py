@@ -136,3 +136,53 @@ def test_oar_client_persists_records_across_daemon_restart_and_dual_reads_legacy
         assert migrated["records"]
     finally:
         client2.shutdown()
+
+
+def test_large_legacy_transcript_pages_before_and_after_resume(tmp_path: Path) -> None:
+    chat = ChatSessionStore(tmp_path / "chat")
+    key = "long-chat"
+    chat.create_session(session_id=key, goal_id="history", agent_id="codex",
+                        adapter_kind="codex", upstream_thread_id="old-thread")
+    ids = []
+    for n in range(1025):
+        message = chat.append_message(key, role="user", text=f"{n}\n" + "界" * 5500)
+        ids.append(message["message_id"])
+    client = OarSessionClient(runtime_dir=tmp_path / "host", sessions_db_path=tmp_path / "db" / "sessions.sqlite",
+                              allow_scripted_runtime=True, legacy_chat_sessions_dir=chat.sessions_root)
+    try:
+        for migrated in (False, True):
+            if migrated:
+                client.open_session({"sessionKey": key, "runtimeId": "scripted", "resume": "old-thread",
+                                     "cwd": str(tmp_path), "permissionMode": "read_only", "scriptedTurns": [{"text": "new answer"}]})
+                client.prompt({"sessionKey": key, "input": "continue"})
+                client.close_session(key)
+            page = client.read_persisted_session(key, limit=1)
+            assert page["source"] == ("sqlite" if migrated else "legacy_jsonl")
+            assert bool(page["records"]) == migrated
+            assert len(page["legacy_messages"]) == 1
+            received = [page["legacy_messages"][0]["message_id"]]
+            offset = page["next_legacy_offset"]
+            assert isinstance(offset, int) and offset > 0
+            with pytest.raises(OarHostError) as invalid:
+                client.read_persisted_session(key, legacy_offset=offset - 1)
+            assert invalid.value.code == "invalid_request"
+            while offset is not None:
+                page = client.read_persisted_session(key, legacy_offset=offset)
+                assert not page["records"]
+                received.extend(row["message_id"] for row in page["legacy_messages"])
+                next_offset = page["next_legacy_offset"]
+                assert next_offset is None or next_offset > offset
+                offset = next_offset
+            assert received == ids
+        transcript = chat.sessions_root / key / "messages.jsonl"
+        row_offset = transcript.stat().st_size
+        large = chat.append_message(key, role="agent", text="x" * (9 * 1024 * 1024))
+        # A whole individual message may exceed the normal page budget and still fit the public response.
+        final_size = transcript.stat().st_size
+        assert client.read_persisted_session(key, legacy_offset=row_offset)["legacy_messages"] == [large]
+        chat.append_message(key, role="agent", text="x" * (16 * 1024 * 1024))
+        with pytest.raises(OarHostError) as oversized:
+            client.read_persisted_session(key, legacy_offset=final_size)
+        assert oversized.value.code == "oar_legacy_message_too_large"
+    finally:
+        client.shutdown()
