@@ -1557,6 +1557,59 @@ def run_codex_cli_host(
             scripted_turns=oar_scripted_turns,
         )
 
+    return _run_codex_cli_exec_session(
+        request,
+        project=project,
+        resolved=resolved,
+        sandbox=sandbox,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        session_id=session_id,
+        session_scope=session_scope,
+        binding=binding,
+        mcp_server=mcp_server,
+        write_directory=write_directory,
+        write_context=write_context,
+        lineage=lineage,
+        timeout_seconds=timeout_seconds,
+        goal_admission=goal_admission,
+        child_observer=child_observer,
+        invocation_id=invocation_id,
+        launch_guard_cb=launch_guard_cb,
+        check_running_cb=check_running_cb,
+        store_session=store_session,
+        discard_session=discard_session,
+        on_usage_observed=on_usage_observed,
+        finalize_request=finalize_request,
+    )
+
+
+def _run_codex_cli_exec_session(
+    request: Mapping[str, Any],
+    *,
+    project: Path,
+    resolved: str,
+    sandbox: str,
+    model: str | None,
+    reasoning_effort: str | None,
+    session_id: str | None,
+    session_scope: str,
+    binding: Mapping[str, Any] | None,
+    mcp_server: Mapping[str, Any] | None,
+    write_directory: Path | None,
+    write_context: Mapping[str, Any],
+    lineage: Mapping[str, str],
+    timeout_seconds: float | None,
+    goal_admission: FirstPartyHostGoalAdmission | None,
+    child_observer: Any,
+    invocation_id: str,
+    launch_guard_cb: Callable[[], AbstractContextManager[Any]],
+    check_running_cb: Callable[[], None] | None,
+    store_session: Callable[[str], None],
+    discard_session: Callable[[], None],
+    on_usage_observed: Callable[[Mapping[str, Any]], None] | None,
+    finalize_request: HostRequestFinalizer | None,
+) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="loopx-turn-codex-") as directory:
         temporary = Path(directory)
         schema_path = temporary / "result-schema.json"

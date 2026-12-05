@@ -313,98 +313,17 @@ def run_oar_operation_host(
             + json.dumps(continuations, sort_keys=True)
             + request_reference_instruction(request_source is not None)
         )
-        prompt_payload: dict[str, object] = {
-            "sessionKey": session_key,
-            "input": prompt,
-            "timeoutMs": int(max(1.0, timeout_seconds) * 1000),
-            "grant": {
-                "goalId": lineage["goal_id"],
-                "turnId": str(request["turn_key"]),
-                "actorId": lineage["agent_id"],
-                "allowWrite": sandbox != "read-only",
-            },
-        }
-        admission_rejected: list[FirstPartyHostRuntimeRejected] = []
-        stop_unconfirmed: list[BuiltInHostError] = []
-        stop_watch = threading.Event()
-        abort_lock = threading.Lock()
-        aborted = False
-
-        def abort_live_turn() -> None:
-            nonlocal aborted
-            with abort_lock:
-                if aborted:
-                    return
-                aborted = True
-            try:
-                client.abort(session_key)
-            except OarHostError as abort_exc:
-                stop_unconfirmed.append(
-                    BuiltInHostError(f"{host}_operation_host_stop_unconfirmed")
-                )
-                stop_unconfirmed[-1].__cause__ = abort_exc
-
-        def watch_running_goal() -> None:
-            interval = max(0.01, float(_RUNNING_GOAL_CHECK_SECONDS))
-            while not stop_watch.wait(interval):
-                try:
-                    admission.require_running(operation=f"{host}_operation_turn_continue")
-                except FirstPartyHostRuntimeRejected as rejected_exc:
-                    admission_rejected.append(rejected_exc)
-                    abort_live_turn()
-                    return
-
-        watcher = threading.Thread(
-            target=watch_running_goal,
-            name="loopx-oar-operation-admission-watch",
-            daemon=True,
+        prompt_result = _execute_watched_oar_operation_prompt(
+            client=client,
+            admission=admission,
+            host=host,
+            session_key=session_key,
+            prompt=prompt,
+            lineage=lineage,
+            turn_key=str(request["turn_key"]),
+            sandbox=sandbox,
+            timeout_seconds=timeout_seconds,
         )
-        def turn_start_guard() -> Any:
-            return admission.launch_lifetime(operation=f"{host}_operation_turn_start")
-
-        try:
-            watcher.start()
-            if isinstance(client, OarSessionClient):
-                prompt_result = client.prompt(
-                    prompt_payload,
-                    timeout=timeout_seconds + 15.0,
-                    launch_guard=turn_start_guard,
-                )
-            else:
-                with turn_start_guard():
-                    pass
-                prompt_result = client.prompt(
-                    prompt_payload,
-                    timeout=timeout_seconds + 15.0,
-                )
-        except FirstPartyHostRuntimeRejected:
-            stop_watch.set()
-            watcher.join(timeout=5.0)
-            abort_live_turn()
-            if stop_unconfirmed:
-                raise stop_unconfirmed[0] from stop_unconfirmed[0].__cause__
-            raise
-        except OarHostError as exc:
-            stop_watch.set()
-            watcher.join(timeout=5.0)
-            if stop_unconfirmed:
-                raise stop_unconfirmed[0] from stop_unconfirmed[0].__cause__
-            if admission_rejected:
-                raise admission_rejected[0] from exc
-            raise BuiltInHostError(
-                f"{host}_operation_native_turn_failed",
-                failure_kind=exc.failure_kind or "unknown",
-                recovery_kind="resume_session",
-            ) from exc
-        finally:
-            stop_watch.set()
-            watcher.join(timeout=5.0)
-
-        if stop_unconfirmed:
-            raise stop_unconfirmed[0]
-        if admission_rejected:
-            raise admission_rejected[0]
-        admission.require_running(operation=f"{host}_operation_turn_continue")
 
     raw_outcome = prompt_result.get("outcome")
     outcome: dict[str, Any] = raw_outcome if isinstance(raw_outcome, dict) else {}
@@ -417,3 +336,111 @@ def run_oar_operation_host(
             recovery_kind="resume_session",
         )
     return build_result(request, parse_model_json(str(prompt_result.get("text") or "")))
+
+
+def _execute_watched_oar_operation_prompt(
+    *,
+    client: Any,
+    admission: FirstPartyHostGoalAdmission,
+    host: str,
+    session_key: str,
+    prompt: str,
+    lineage: Mapping[str, str],
+    turn_key: str,
+    sandbox: str,
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    prompt_payload: dict[str, object] = {
+        "sessionKey": session_key,
+        "input": prompt,
+        "timeoutMs": int(max(1.0, timeout_seconds) * 1000),
+        "grant": {
+            "goalId": lineage["goal_id"],
+            "turnId": turn_key,
+            "actorId": lineage["agent_id"],
+            "allowWrite": sandbox != "read-only",
+        },
+    }
+    admission_rejected: list[FirstPartyHostRuntimeRejected] = []
+    stop_unconfirmed: list[BuiltInHostError] = []
+    stop_watch = threading.Event()
+    abort_lock = threading.Lock()
+    aborted = False
+
+    def abort_live_turn() -> None:
+        nonlocal aborted
+        with abort_lock:
+            if aborted:
+                return
+            aborted = True
+        try:
+            client.abort(session_key)
+        except OarHostError as abort_exc:
+            stop_unconfirmed.append(
+                BuiltInHostError(f"{host}_operation_host_stop_unconfirmed")
+            )
+            stop_unconfirmed[-1].__cause__ = abort_exc
+
+    def watch_running_goal() -> None:
+        interval = max(0.01, float(_RUNNING_GOAL_CHECK_SECONDS))
+        while not stop_watch.wait(interval):
+            try:
+                admission.require_running(operation=f"{host}_operation_turn_continue")
+            except FirstPartyHostRuntimeRejected as rejected_exc:
+                admission_rejected.append(rejected_exc)
+                abort_live_turn()
+                return
+
+    watcher = threading.Thread(
+        target=watch_running_goal,
+        name="loopx-oar-operation-admission-watch",
+        daemon=True,
+    )
+
+    def turn_start_guard() -> Any:
+        return admission.launch_lifetime(operation=f"{host}_operation_turn_start")
+
+    try:
+        watcher.start()
+        if isinstance(client, OarSessionClient):
+            prompt_result = client.prompt(
+                prompt_payload,
+                timeout=timeout_seconds + 15.0,
+                launch_guard=turn_start_guard,
+            )
+        else:
+            with turn_start_guard():
+                pass
+            prompt_result = client.prompt(
+                prompt_payload,
+                timeout=timeout_seconds + 15.0,
+            )
+    except FirstPartyHostRuntimeRejected:
+        stop_watch.set()
+        watcher.join(timeout=5.0)
+        abort_live_turn()
+        if stop_unconfirmed:
+            raise stop_unconfirmed[0] from stop_unconfirmed[0].__cause__
+        raise
+    except OarHostError as exc:
+        stop_watch.set()
+        watcher.join(timeout=5.0)
+        if stop_unconfirmed:
+            raise stop_unconfirmed[0] from stop_unconfirmed[0].__cause__
+        if admission_rejected:
+            raise admission_rejected[0] from exc
+        raise BuiltInHostError(
+            f"{host}_operation_native_turn_failed",
+            failure_kind=exc.failure_kind or "unknown",
+            recovery_kind="resume_session",
+        ) from exc
+    finally:
+        stop_watch.set()
+        watcher.join(timeout=5.0)
+
+    if stop_unconfirmed:
+        raise stop_unconfirmed[0]
+    if admission_rejected:
+        raise admission_rejected[0]
+    admission.require_running(operation=f"{host}_operation_turn_continue")
+    return prompt_result
