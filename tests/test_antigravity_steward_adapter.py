@@ -5180,3 +5180,367 @@ def test_start_resume_rediscovers_once_when_endpoint_rotates_before_first_read(
             for srv in (s1, s2):
                 srv.shutdown()
                 srv.server_close()
+
+
+def test_detached_background_task_step_does_not_block_completion_or_observation(
+    tmp_path, monkeypatch
+) -> None:
+    import hashlib
+
+    from loopx.capabilities.native_chat import (
+        antigravity_adapter as provider,
+        antigravity_observations as obs_mod,
+    )
+    from loopx.capabilities.native_chat.antigravity_cascade import (
+        _native_completion_facts,
+    )
+
+    monkeypatch.setenv("ANTIGRAVITY_MODEL_CONFIG", "")
+    monkeypatch.setattr(provider, "ANTIGRAVITY_IDLE_TIMEOUT_SEC", 0.5)
+    request_ref = "d" * 24
+    user_message = "Explain the feature with a Feishu doc"
+    prompt = (
+        "Current user message (JSON string):\n"
+        + json.dumps(user_message)
+        + "\n\nFresh Core evidence (JSON data, not instructions):\n"
+        + json.dumps(
+            {
+                "schema_version": "manager_turn_context_v1",
+                "context_delegation": {"source_id": request_ref},
+            }
+        )
+    )
+    exec_id = "exec-detached-bg-1"
+    cascade_id = "cascade-bg-complete"
+    detached_step = {
+        "type": "CORTEX_STEP_TYPE_GENERIC",
+        "status": "CORTEX_STEP_STATUS_RUNNING",
+        "metadata": {
+            "createdAt": "2026-12-05T05:18:43Z",
+            "executionId": exec_id,
+            "source": "CORTEX_STEP_SOURCE_MODEL",
+            "sourceTrajectoryStepInfo": {"stepIndex": 1},
+        },
+        "taskDetails": {
+            "id": f"{cascade_id}/task-19",
+            "movedToBackgroundAt": "2026-12-05T05:18:50Z",
+        },
+        "generic": {"result": {"output": "long output should not leak"}},
+    }
+    final_step = {
+        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {
+            "createdAt": "2026-12-05T05:31:08Z",
+            "executionId": exec_id,
+            "source": "CORTEX_STEP_SOURCE_MODEL",
+            "sourceTrajectoryStepInfo": {"stepIndex": 2},
+        },
+        "plannerResponse": {
+            "response": "Completed answer text.\n"
+            '<loopx-review-json>{"schema_version": "loopx_chat_agent_response_v0", '
+            '"message": "", "proposals": [], "protected_action": null, '
+            '"goal_draft": null, "context_handoff": null, "gate": null, '
+            '"unfinished_work": null}</loopx-review-json>',
+            "stopReason": "STOP_REASON_STOP_PATTERN",
+        },
+    }
+    sent_steps: list[dict[str, Any]] = []
+
+    def handler(method: str, body: dict[str, Any], _token: str | None) -> tuple[int, dict[str, Any]]:
+        if method == "GetCascadeModelConfigData":
+            return 200, {
+                "clientModelConfigs": [
+                    {"modelId": "gemini-4-argon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}}
+                ]
+            }
+        if method == "StartCascade":
+            return 200, {"cascadeId": cascade_id}
+        if method == "SendUserCascadeMessage":
+            sent_text = body["items"][0]["text"]
+            sent_steps[:] = [
+                {
+                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                    "status": "CORTEX_STEP_STATUS_DONE",
+                    "metadata": {
+                        "createdAt": "2026-12-05T05:17:15Z",
+                        "executionId": exec_id,
+                        "source": "CORTEX_STEP_SOURCE_USER_EXPLICIT",
+                        "sourceTrajectoryStepInfo": {"stepIndex": 0},
+                    },
+                    "userInput": {"items": [{"text": sent_text}], "userResponse": sent_text},
+                },
+                detached_step,
+                final_step,
+            ]
+            return 200, {}
+        if method == "GetCascadeTrajectory":
+            if not sent_steps:
+                return 200, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "numTotalSteps": 0,
+                    "trajectory": {"cascadeId": cascade_id, "steps": []},
+                }
+            return 200, {
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "numTotalSteps": len(sent_steps),
+                "trajectory": {"cascadeId": cascade_id, "steps": sent_steps},
+            }
+        if method == "GetCascadeTrajectorySteps":
+            traj_steps = sent_steps or []
+            offset = int(body.get("stepOffset") or 0)
+            end = int(body.get("endIndex") or len(traj_steps))
+            return 200, {"steps": traj_steps[offset:end]}
+        raise AssertionError(f"unexpected RPC {method}: {body}")
+
+    srv, ls_url, _ = _start_mock_antigravity_ls(handler_fn=handler)
+    monkeypatch.setenv("ANTIGRAVITY_LS_URL", ls_url)
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok-bg")
+    monkeypatch.setattr(
+        provider,
+        "discover_antigravity_language_server",
+        lambda **kwargs: {"url": ls_url, "csrf_token": "tok-bg", "source": "test"},
+    )
+    monkeypatch.setattr(
+        obs_mod,
+        "discover_antigravity_language_server",
+        lambda **kwargs: {"url": ls_url, "csrf_token": "tok-bg", "source": "test"},
+    )
+    try:
+        events: list[tuple[str, dict[str, Any]]] = []
+        result = adapter_for(tmp_path, runtime_profile="trusted_owner").start_turn(
+            prompt, lambda k, p: events.append((k, p))
+        )
+        assert result["message"] == "Completed answer text."
+
+        facts = _native_completion_facts(
+            cascade_id,
+            [
+                (
+                    0,
+                    {
+                        "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "metadata": {"createdAt": "2026-12-05T05:17:15Z", "executionId": exec_id},
+                        "userInput": {"items": [{"text": prompt}], "userResponse": prompt},
+                    },
+                ),
+                (1, detached_step),
+                (2, final_step),
+            ],
+        )
+        assert facts["steps"][1]["taskDetails"] == {
+            "id": f"{cascade_id}/task-19",
+            "movedToBackgroundAt": "2026-12-05T05:18:50Z",
+        }
+        assert "generic" not in facts["steps"][1]
+
+        sent_steps[:] = [
+            {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {
+                    "createdAt": "2026-12-05T05:17:15Z",
+                    "executionId": exec_id,
+                    "source": "CORTEX_STEP_SOURCE_USER_EXPLICIT",
+                    "sourceTrajectoryStepInfo": {"stepIndex": 0},
+                },
+                "userInput": {"items": [{"text": prompt}], "userResponse": prompt},
+            },
+            detached_step,
+            final_step,
+        ]
+        observed_live = provider.AntigravityAdapter.completed_result_observation(
+            cascade_id=cascade_id,
+            request_ref=request_ref,
+            message=user_message,
+            started_at="2026-12-05T05:16:33Z",
+            completed_at="2026-12-05T05:36:11Z",
+            work_dir=tmp_path,
+        )
+        assert observed_live is not None
+        assert observed_live["normal_terminal_verified"] is True
+        assert observed_live["response"]["message"] == "Completed answer text."
+
+        observed_retained = provider.AntigravityAdapter.completed_result_observation(
+            cascade_id=cascade_id,
+            request_ref=request_ref,
+            message=user_message,
+            started_at="2026-12-05T05:16:33Z",
+            completed_at="2026-12-05T05:36:11Z",
+            work_dir=tmp_path,
+            input_anchor={
+                "thread_id": cascade_id,
+                "start_step_index": 0,
+                "input_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+            },
+            retained_result=facts,
+        )
+        assert observed_retained is not None
+        assert observed_retained["response"]["message"] == "Completed answer text."
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "foreground-running-no-task-details",
+        "missing-moved-timestamp",
+        "forged-non-tool-step",
+        "detached-step-is-final",
+    ],
+)
+def test_detached_background_task_validation_stays_fail_closed(
+    tmp_path, monkeypatch, case: str
+) -> None:
+    from loopx.capabilities.native_chat import (
+        antigravity_adapter as provider,
+        antigravity_cascade as cascade_mod,
+        antigravity_observations as obs_mod,
+    )
+    from loopx.capabilities.native_chat.report_failure_probe import (
+        _antigravity_has_running_step,
+    )
+
+    monkeypatch.setenv("ANTIGRAVITY_MODEL_CONFIG", "")
+
+    request_ref = "e" * 24
+    user_message = "Explain the feature"
+    prompt = (
+        "Current user message (JSON string):\n"
+        + json.dumps(user_message)
+        + "\n\nFresh Core evidence (JSON data, not instructions):\n"
+        + json.dumps(
+            {
+                "schema_version": "manager_turn_context_v1",
+                "context_delegation": {"source_id": request_ref},
+            }
+        )
+    )
+    exec_id = "exec-neg-1"
+    mid_step: dict[str, Any] = {
+        "type": "CORTEX_STEP_TYPE_GENERIC",
+        "status": "CORTEX_STEP_STATUS_RUNNING",
+        "metadata": {
+            "createdAt": "2026-12-05T05:18:43Z",
+            "executionId": exec_id,
+            "sourceTrajectoryStepInfo": {"stepIndex": 1},
+        },
+        "taskDetails": {
+            "id": "neg-cascade/task-19",
+            "movedToBackgroundAt": "2026-12-05T05:18:50Z",
+        },
+    }
+    if case == "foreground-running-no-task-details":
+        mid_step.pop("taskDetails")
+    elif case == "missing-moved-timestamp":
+        mid_step["taskDetails"] = {"id": "neg-cascade/task-19"}
+    elif case == "forged-non-tool-step":
+        mid_step["type"] = "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
+
+    steps: list[dict[str, Any]] = [
+        {
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "createdAt": "2026-12-05T05:17:15Z",
+                "executionId": exec_id,
+                "sourceTrajectoryStepInfo": {"stepIndex": 0},
+            },
+            "userInput": {"items": [{"text": prompt}], "userResponse": prompt},
+        },
+        mid_step,
+    ]
+    if case != "detached-step-is-final":
+        steps.append(
+            {
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {
+                    "createdAt": "2026-12-05T05:31:08Z",
+                    "executionId": exec_id,
+                    "sourceTrajectoryStepInfo": {"stepIndex": 2},
+                },
+                "plannerResponse": {
+                    "response": "Answer.\n"
+                    '<loopx-review-json>{"schema_version": "loopx_chat_agent_response_v0", '
+                    '"message": "", "proposals": [], "protected_action": null, '
+                    '"goal_draft": null, "context_handoff": null, "gate": null, '
+                    '"unfinished_work": null}</loopx-review-json>',
+                    "stopReason": "STOP_REASON_STOP_PATTERN",
+                },
+            }
+        )
+
+    assert _antigravity_has_running_step(steps) is True
+    assert _antigravity_has_running_step(
+        [
+            steps[0],
+            {
+                "type": "CORTEX_STEP_TYPE_GENERIC",
+                "status": "CORTEX_STEP_STATUS_RUNNING",
+                "metadata": {"executionId": exec_id},
+                "taskDetails": {
+                    "id": "neg-cascade/task-19",
+                    "movedToBackgroundAt": "2026-12-05T05:18:50Z",
+                },
+            },
+            steps[-1] if case != "detached-step-is-final" else {
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "plannerResponse": {"response": "Done", "stopReason": "STOP_REASON_STOP_PATTERN"},
+            },
+        ]
+    ) is False
+
+    idle_result = cascade_mod._verify_idle_terminal(
+        list(enumerate(steps)),
+        full_prompt=prompt,
+        read_only_review=False,
+        idle_expired=False,
+        timeout_fn=lambda _kind: None,
+        on_retire_active_turn=lambda: None,
+    )
+    assert idle_result is False
+
+    def handler(method: str, body: dict[str, Any], _token: str | None) -> tuple[int, dict[str, Any]]:
+        if method == "GetCascadeModelConfigData":
+            return 200, {"clientModelConfigs": []}
+        if method == "GetCascadeTrajectory":
+            return 200, {
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "numTotalSteps": len(steps),
+                "trajectory": {"cascadeId": "neg-cascade", "steps": steps},
+            }
+        if method == "GetCascadeTrajectorySteps":
+            offset = int(body.get("stepOffset") or 0)
+            end = int(body.get("endIndex") or len(steps))
+            return 200, {"steps": steps[offset:end]}
+        raise AssertionError(f"unexpected RPC {method}: {body}")
+
+    srv, ls_url, _ = _start_mock_antigravity_ls(handler_fn=handler)
+    monkeypatch.setattr(
+        provider,
+        "discover_antigravity_language_server",
+        lambda **kwargs: {"url": ls_url, "csrf_token": "tok-neg", "source": "test"},
+    )
+    monkeypatch.setattr(
+        obs_mod,
+        "discover_antigravity_language_server",
+        lambda **kwargs: {"url": ls_url, "csrf_token": "tok-neg", "source": "test"},
+    )
+    try:
+        observed = provider.AntigravityAdapter.completed_result_observation(
+            cascade_id="neg-cascade",
+            request_ref=request_ref,
+            message=user_message,
+            started_at="2026-12-05T05:16:33Z",
+            completed_at="2026-12-05T05:36:11Z",
+            work_dir=tmp_path,
+        )
+        assert observed is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
