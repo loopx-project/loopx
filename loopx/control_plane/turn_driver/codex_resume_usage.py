@@ -102,12 +102,13 @@ class CodexResumeUsageCapture:
             turns = _one_completed_turn(self._read_append(), prompt, terminal["model"])
             if turns is None or "cache_tokens" not in terminal:
                 return None
-            turn_id, root_id, requests, token_counts, compacted_count = turns
+            turn_id, root_id, requests, token_counts, compacted_count, stream_events = turns
             counters = _reconcile_requests(
                 requests, session=self.session_id, turn_id=turn_id, root_id=root_id,
                 terminal={key: terminal[key] for key in _COUNTER_FIELDS},
                 token_counts=token_counts,
                 compacted_count=compacted_count,
+                stream_events=stream_events,
             )
             return {**counters, "model": terminal["model"]} if counters is not None else None
         except (OSError, ValueError, RuntimeError):
@@ -165,12 +166,73 @@ def _reconcile_token_counts(
     return before if prev_total == terminal else None
 
 
+def _reconcile_stream_attribution(
+    stream_events: list[tuple[str, Any]],
+) -> dict[str, int] | None:
+    """Pair every unique request 1-to-1 with either an ordinary token_count delta or a compacted record."""
+    seen_responses: set[str] = set()
+    pending_request: tuple[str, dict[str, int]] | None = None
+    prev_tc: tuple[dict[str, int], dict[str, int]] | None = None
+    compaction_total = dict.fromkeys(_COUNTER_FIELDS, 0)
+    for kind, value in stream_events:
+        if kind == "request":
+            response_id = str(value["response_id"])
+            if response_id in seen_responses:
+                continue
+            seen_responses.add(response_id)
+            if pending_request is not None:
+                return None
+            own = codex_usage_counts(value.get("usage"))
+            if own is None or "cache_tokens" not in own or not (own["input_tokens"] or own["output_tokens"]):
+                return None
+            pending_request = (response_id, own)
+        elif kind == "compacted":
+            if pending_request is None or not isinstance(value, Mapping):
+                return None
+            comp_response_id = value.get("compaction_response_id")
+            if comp_response_id is not None and (
+                not isinstance(comp_response_id, str)
+                or not comp_response_id
+                or comp_response_id != pending_request[0]
+            ):
+                return None
+            latest_rec = value.get("latest_token_usage_record")
+            if latest_rec is not None:
+                if not isinstance(latest_rec, Mapping) or latest_rec.get("response_id") not in (None, pending_request[0]):
+                    return None
+                if "usage" in latest_rec and codex_usage_counts(latest_rec.get("usage")) != pending_request[1]:
+                    return None
+            compaction_total = {key: compaction_total[key] + pending_request[1][key] for key in _COUNTER_FIELDS}
+            pending_request = None
+        elif kind == "token_count":
+            tot, last = value
+            if prev_tc is not None and (tot, last) == prev_tc:
+                continue
+            prev_tc = (tot, last)
+            if all(last[key] == 0 for key in _COUNTER_FIELDS):
+                continue
+            if pending_request is None or pending_request[1] != last:
+                return None
+            pending_request = None
+        else:
+            return None
+    return compaction_total if pending_request is None else None
+
+
 def _one_completed_turn(
     raw: bytes, prompt: str, model: str,
-) -> tuple[str, str, list[dict[str, Any]], list[tuple[dict[str, int], dict[str, int]]], int] | None:
+) -> tuple[
+    str,
+    str,
+    list[dict[str, Any]],
+    list[tuple[dict[str, int], dict[str, int]]],
+    int,
+    list[tuple[str, Any]],
+] | None:
     marks = []
     requests = []
     token_counts: list[tuple[dict[str, int], dict[str, int]]] = []
+    stream_events: list[tuple[str, Any]] = []
     compacted_count = 0
     matching_inputs = 0
     matched_context = False
@@ -187,10 +249,12 @@ def _one_completed_turn(
                 if len(marks) != 1:
                     return None
                 requests.append(payload)
+                stream_events.append(("request", payload))
             if record_type == "compacted":
                 if len(marks) != 1:
                     return None
                 compacted_count += 1
+                stream_events.append(("compacted", payload))
             if record_type == "event_msg" and payload.get("type") == "token_count":
                 if len(marks) != 1:
                     return None
@@ -198,6 +262,7 @@ def _one_completed_turn(
                 if pair is None:
                     return None
                 token_counts.append(pair)
+                stream_events.append(("token_count", pair))
             if len(marks) != 1:
                 continue
             if record_type == "response_item" and _prompt_matches(payload, prompt):
@@ -215,7 +280,7 @@ def _one_completed_turn(
             or end.get("turn_id") != turn_id or end.get("root_turn_id") != root_id
             or end.get("error")):
         return None
-    return turn_id, root_id, requests, token_counts, compacted_count
+    return turn_id, root_id, requests, token_counts, compacted_count, stream_events
 
 
 def _reconcile_requests(
@@ -227,6 +292,7 @@ def _reconcile_requests(
     terminal: dict[str, int],
     token_counts: list[tuple[dict[str, int], dict[str, int]]] | None = None,
     compacted_count: int = 0,
+    stream_events: list[tuple[str, Any]] | None = None,
 ) -> dict[str, int] | None:
     seen: dict[str, tuple[dict[str, int], ...]] = {}
     total = dict.fromkeys(_COUNTER_FIELDS, 0)
@@ -274,5 +340,11 @@ def _reconcile_requests(
         return None
     turn_compaction_delta = {key: end_gap[key] - prior_gap[key] for key in _COUNTER_FIELDS}
     if compacted_count == 0:
-        return total if all(value == 0 for value in turn_compaction_delta.values()) else None
-    return total if all(value >= 0 for value in turn_compaction_delta.values()) else None
+        if any(value != 0 for value in turn_compaction_delta.values()):
+            return None
+    if stream_events is not None:
+        compaction_total = _reconcile_stream_attribution(stream_events)
+        if compaction_total is None or turn_compaction_delta != compaction_total:
+            return None
+        return total
+    return total if compacted_count == 0 else None

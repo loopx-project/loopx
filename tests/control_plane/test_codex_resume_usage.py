@@ -216,3 +216,66 @@ def test_compaction_turn_and_subsequent_resumed_turns_preserve_billed_usage_and_
     assert capture_unexplained.read_attempt(
         next_prompt, {"input_tokens": 2320, "cache_tokens": 1170, "output_tokens": 145, "model": "fixture-model"}
     ) is None
+
+
+@pytest.mark.parametrize("tamper", [
+    None,
+    "missing_last_ordinary_request",
+    "missing_first_ordinary_request",
+    "missing_compaction_request",
+    "mismatched_compaction_response_id",
+])
+def test_compaction_surplus_cannot_mask_missing_ordinary_or_compaction_request(
+    tmp_path, indexed_rollout, tamper,
+):
+    """A large compaction request must never mask a missing post-compaction ordinary token_usage_record."""
+    capture = CodexResumeUsageCapture.before_launch(tmp_path, SESSION)
+    assert capture is not None
+
+    r1 = _request("m1", (600, 300, 35), (600, 300, 35), (1800, 600, 115))
+    tc1 = _token_count_event((1800, 600, 115), (600, 300, 35))
+    # Compaction request (500, 200, 30) is strictly larger than last ordinary request (120, 80, 10).
+    r_comp = _request("m_compact", (500, 200, 30), (1100, 500, 65), (2300, 800, 145))
+    comp = _row("compacted", {
+        "compaction_response_id": "m_wrong" if tamper == "mismatched_compaction_response_id" else "m_compact",
+        "message": "",
+        "replacement_history": [],
+    })
+    tc_comp = _token_count_event((1800, 600, 115), (0, 0, 0))
+    r2 = _request("m2", (120, 80, 10), (1220, 580, 75), (2420, 880, 155))
+    tc2 = _token_count_event((1920, 680, 125), (120, 80, 10))
+
+    body_rows = [r1, tc1, r_comp, comp, tc_comp, r2, tc2]
+    if tamper == "missing_last_ordinary_request":
+        # Remove only r2 while keeping tc2, terminal (1920, 680, 125), compacted, and task_complete.
+        body_rows = [r1, tc1, r_comp, comp, tc_comp, tc2]
+    elif tamper == "missing_first_ordinary_request":
+        r_comp_shifted = _request("m_compact", (500, 200, 30), (500, 200, 30), (2300, 800, 145))
+        r2_shifted = _request("m2", (120, 80, 10), (620, 280, 40), (2420, 880, 155))
+        body_rows = [tc1, r_comp_shifted, comp, tc_comp, r2_shifted, tc2]
+    elif tamper == "missing_compaction_request":
+        r2_no_comp = _request("m2", (120, 80, 10), (720, 380, 45), (1920, 680, 125))
+        body_rows = [r1, tc1, comp, tc_comp, r2_no_comp, tc2]
+
+    rows = [
+        _event("task_started", turn_id=TURN, root_turn_id=TURN),
+        _row("turn_context", {"turn_id": TURN, "model": "fixture-model"}),
+        _row("response_item", {"type": "message", "role": "user",
+                               "content": [{"type": "input_text", "text": PROMPT}]}),
+        *body_rows,
+        _event("task_complete", turn_id=TURN, root_turn_id=TURN),
+    ]
+    with indexed_rollout.open("ab") as stream:
+        stream.write(_encoded(rows))
+
+    terminal = {"input_tokens": 1920, "cache_tokens": 680, "output_tokens": 125, "model": "fixture-model"}
+    observed = capture.read_attempt(PROMPT, terminal)
+    if tamper is None:
+        assert observed == {
+            "input_tokens": 1220,
+            "cache_tokens": 580,
+            "output_tokens": 75,
+            "model": "fixture-model",
+        }
+    else:
+        assert observed is None
