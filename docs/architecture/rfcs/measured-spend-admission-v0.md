@@ -162,7 +162,10 @@ Policy record (`spend_ceiling_v0`), additive:
   a running launch
 - `worst_case_tokens_per_turn`: soft-mode reservation estimate and reporting
   input only; it never satisfies the hard-bound requirement
-- `unknown_spend`: `"deny"` (default) or `"admit_with_warning"`
+- `unknown_spend`: `"deny"` (default) or `"admit_with_warning"`. This choice
+  applies to soft mode only. Hard mode always denies unreadable or partial
+  measurement (`spend_measurement_unreadable` or
+  `spend_measurement_incomplete`), regardless of this field.
 - `owner_reference`, `created_at`
 
 Admission record:
@@ -209,7 +212,9 @@ spend in the old window while a fresh launch consumes the same headroom in the
 new one. A late settlement books its usage under the run's own timestamp, so
 already-incurred spend is never double-counted and never silently dropped.
 
-Hard mode is verified, not assumed. At settlement, actual usage above the
+Hard mode also requires complete evidence of prior spend. An unknown or partial
+measurement is not a zero, and an `admit_with_warning` policy cannot turn it into
+one. At settlement, actual usage above the
 recorded `launch_bound` records `spend_reservation_breach`, recomputes headroom
 from the actual amount, and marks that host profile unqualified for hard mode in
 that unit until requalified. A bound that cannot be checked after the launch is
@@ -246,9 +251,9 @@ owner, which keeps one commit point per fact.
   they do today on both providers.
 - The decision artifact contains aggregate counters only — no prompts,
   completions, tool output or provider payloads.
-- Denial is fail-closed for unreadable measurement, malformed policy and USD
-  ceilings without observed cost; the only fail-open path is an explicit
-  per-scope `admit_with_warning`.
+- Hard-mode denial is fail-closed for unreadable or partial measurement,
+  malformed policy and USD ceilings without observed cost. Only a soft-mode
+  scope may explicitly choose `admit_with_warning`.
 - Mixed versions: older readers ignore the additive record and keep slot
   behavior, which is the documented default; the new admission path is
   inert on a store with no ceiling record.
@@ -257,12 +262,17 @@ owner, which keeps one commit point per fact.
 
 ## 8. Migration and rollback
 
-Admission is purely additive: create or delete a scope's ceiling record.
+Admission is purely additive: create or disable a scope's ceiling rule. A
+disabled rule stops new admission but does not erase reservations that may still
+represent spend.
 
 - **Admission:** preview on the target provider, then write the record. No
   schema migration and no rewrite of run history.
-- **Rollback:** delete the scope's ceiling record; in-flight reservations are
-  released explicitly or expire at window rollover. No usage rows are removed.
+- **Rollback:** disable the scope by removing its rule. Keep the reservation
+  store while any reservation is outstanding; disablement, re-enablement and
+  window rollover do not release it. Release only under the terminal-evidence
+  rules above, and delete the record only after no reservation can still spend.
+  No usage rows are removed.
 - **Downgrade:** an older binary ignores the record and continues slot-only
   behavior; the RFC documents this as a conscious compatibility choice.
 
@@ -274,14 +284,16 @@ Admission is purely additive: create or delete a scope's ceiling record.
 | Token ceiling stops the next launch | Two readable turns under a 24h token ceiling, then a third preview | Third decision is `deny` with `spend_ceiling_exceeded`, remaining headroom reported | Uses synthetic usage rows |
 | Reservation prevents concurrent overshoot | Two concurrent admissions against one remaining bound | Exactly one admits; the other denies or replays | Single host |
 | Unknown measurement fails closed | A corrupt `run_usage_v0` row inside the window | `deny` with `spend_measurement_unreadable`; no state write beyond the decision record | Does not cover provider-side loss |
+| Hard mode ignores the warning override | A hard scope with `admit_with_warning`, unreadable history and a valid launch bound | `deny` with `spend_measurement_unreadable`; partial token history denies with `spend_measurement_incomplete` | Uses synthetic usage rows |
 | Hard mode requires an executable bound | Hard scope whose launcher presents only a configured estimate | `deny` with `spend_launch_bound_unavailable`; soft mode with the same number previews as advisory | Uses a stub launcher |
 | Bound breach is detected | Admit with a 60-token bound, settle 75 tokens of usage | `spend_reservation_breach` recorded; headroom recomputed from 75; host profile unqualified for hard tokens | Synthetic usage row |
 | In-flight reservation survives window rollover | Reserve 60 of 100, advance the window, request a second launch | Second launch denies; the reservation still occupies headroom | Clock is trusted |
+| Rollback preserves in-flight headroom | Reserve 60 of 100, disable and re-enable after the window rolls, then request another 60 | Second launch still denies until terminal evidence releases the first reservation | Clock and policy revision are trusted |
 | Late settlement is not double counted | Settle the in-flight launch after the rollover | Usage booked once under the run timestamp; reservation becomes `settled` | — |
 | USD ceiling requires observed cost | Scope with `unit = "usd"` and a provider that omits `cost_usd` | `deny` with `spend_price_unknown` | Codex cost coverage only |
 | Window rollover restores headroom | Advance the clock past `window` | Prior spend stops counting; the launch admits | Clock is trusted |
 | Replay is idempotent | Repeat one admit with the same `request_id` | Same decision, no second reservation, no extra spend event | — |
-| Explicit override is visible | Scope with `admit_with_warning` and unreadable spend | Admits and the warning appears in the typed result | Not a default |
+| Explicit override is visible | Soft scope with `admit_with_warning` and unreadable spend | Admits and the warning appears in the typed result | Not a default; hard mode still denies |
 
 All rows must pass on File and SQLite with real CLI entrypoints, not mocks.
 
@@ -302,10 +314,10 @@ All rows must pass on File and SQLite with real CLI entrypoints, not mocks.
 
 | Milestone | Shipped behavior | Entry gate | Exit evidence | Rollback |
 | --- | --- | --- | --- | --- |
-| M0 | Policy record, preview and status readback; no admission effect | RFC accepted | Additive schema and CLI readback tests on both providers | Delete record |
+| M0 | Policy record, preview and status readback; no admission effect | RFC accepted | Additive schema and CLI readback tests on both providers | Disable scope; delete only with no outstanding reservation |
 | M1 | Token ceiling admission for the managed turn, hard mode only with a provider-enforced bound and settlement check | M0 | Rows 1–4, 6–12 | Disable scope |
 | M2 | USD ceiling where cost is observed and a USD or token-price bound is enforceable | M1 | Rows 1, 4, 5, 9–12 | Disable scope |
-| M3 | Host profile declarations and stale-reservation recovery | M1 | Concurrency and recovery rows | Delete record |
+| M3 | Host profile declarations and stale-reservation recovery | M1 | Concurrency and recovery rows | Disable scope; delete only with no outstanding reservation |
 
 Promotion beyond M0 requires a default-off parity run and maintainer approval;
 accepting this RFC does not authorize a default.
