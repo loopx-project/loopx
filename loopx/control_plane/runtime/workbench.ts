@@ -165,12 +165,18 @@ function collectScanRoots(workdirs: string, dataDir: string | undefined, fallbac
   try { return [realpathSync(fallbackRoot)]; } catch { return [fallbackRoot]; }
 }
 
-async function ensureManagedCore(
-  state: string, launch: Awaited<ReturnType<typeof prepareLaunch>>, options: Options,
-): Promise<{ url: string; spawned?: ReturnType<typeof spawn>; createdRecord: boolean }> {
-  if (options.corePort != null && (!Number.isInteger(options.corePort) || options.corePort < 1 || options.corePort > 65535)) {
+export function localCoreUrl(port: number): string {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('Core port must be between 1 and 65535.');
   }
+  return `http://127.0.0.1:${port}`;
+}
+
+async function ensureManagedCore(
+  state: string, launch: Awaited<ReturnType<typeof prepareLaunch>>, options: Options,
+): Promise<{ url: string; port: number; spawned?: ReturnType<typeof spawn>; createdRecord: boolean }> {
+  const corePort = options.corePort ?? DEFAULT_CORE_PORT;
+  const url = localCoreUrl(corePort);
   const existing = readCoreRecord(state);
   const existingOwned = Boolean(existing && isOwnedCoreProcess(existing));
   if (existing && !existingOwned) {
@@ -184,16 +190,14 @@ async function ensureManagedCore(
       );
     }
     if (await probeCoreHealth(existing.url)) {
-      return { url: existing.url, createdRecord: false };
+      return { url: existing.url, port: existing.port, createdRecord: false };
     }
     throw new Error(
       `Managed LoopX Core (pid ${existing.pid}) is still running on ${existing.url} but not healthy; ` +
       `inspect ${existing.log} or run \`loopx workbench stop --force --state-dir ${state}\`.`,
     );
   }
-  const corePort = options.corePort ?? DEFAULT_CORE_PORT;
-  const url = `http://127.0.0.1:${corePort}`;
-  if (await probeCoreHealth(url)) return { url, createdRecord: false };
+  if (await probeCoreHealth(url)) return { url, port: corePort, createdRecord: false };
   // Keep --scan-path strictly to static LOOCHAT_WORKDIRS and let --scan-roots-file track dynamic
   // Workbench workdirs.json additions and revocations without requiring a Core restart.
   const scanRoots = collectScanRoots(launch.env.LOOCHAT_WORKDIRS || options.sourceRoot, undefined, options.sourceRoot);
@@ -239,7 +243,7 @@ async function ensureManagedCore(
         pid: child.pid, url, port: corePort, started_at: new Date().toISOString(), log: coreLog, managed: true,
       };
       privateWrite(join(state, 'core.json'), JSON.stringify(record) + '\n');
-      return { url, spawned: child, createdRecord: true };
+      return { url, port: corePort, spawned: child, createdRecord: true };
     }
   }
   child.kill('SIGTERM');
@@ -564,13 +568,15 @@ export async function workbench(options: Options): Promise<Report> {
       if (!lstatSync(socket).isSocket()) throw new Error('Lifecycle socket path contains a non-socket file; no action taken.');
       rmSync(socket);
     }
+    let corePort = raced ? saved.corePort : undefined;
     if (options.withCore) {
       const managedCore = await ensureManagedCore(state, launch, options);
+      corePort = managedCore.port;
       coreChild = managedCore.spawned;
       createdCoreRecord = managedCore.createdRecord;
       env.LOOCHAT_LOOPX_CORE_URL = managedCore.url;
     }
-    const launchRecord = { appDir: app, envFile, port, sourceRoot: options.sourceRoot,
+    const launchRecord = { appDir: app, envFile, port, corePort, sourceRoot: options.sourceRoot,
       pythonExecutable: options.pythonExecutable, oarHostEnv: launch.oarHostEnv };
     if (managed) {
       privateWrite(savedPath, JSON.stringify(launchRecord) + '\n');

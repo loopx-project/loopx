@@ -104,6 +104,33 @@ test('managed launch rejects an old lifecycle build even with a leftover newer a
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('native service restores the selected managed Core port while older registrations use the account endpoint', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-core-port-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const app = workbenchBuild(dir);
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const worker = join(root, 'loopx/control_plane/runtime/workbench_service.ts');
+  const envFile = join(dir, '.env');
+  const marker = join(dir, 'core-url');
+  writeFileSync(envFile, 'LOOCHAT_LOOPX_CORE_URL=http://localhost:9001\n');
+  writeFileSync(join(app, 'packages/daemon/dist/index.js'),
+    `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, process.env.LOOCHAT_LOOPX_CORE_URL);`);
+  const saved = { appDir: app, envFile, sourceRoot: root, pythonExecutable: resolveTestPython(),
+    oarHostEnv: oarHostEnvironment(process.env) };
+  for (const [corePort, expected] of [[undefined, 'http://localhost:9001'], [9123, 'http://127.0.0.1:9123']] as const) {
+    writeFileSync(join(dir, 'launch.json'), JSON.stringify({ ...saved, corePort }));
+    const result = spawnSync(process.execPath, [worker, dir], { encoding: 'utf8', timeout: 10_000 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(marker, 'utf8'), expected);
+  }
+  rmSync(marker);
+  writeFileSync(join(dir, 'launch.json'), JSON.stringify({ ...saved, corePort: 'other-host' }));
+  const invalid = spawnSync(process.execPath, [worker, dir], { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /Core port/);
+  assert.equal(existsSync(marker), false);
+});
+
 test('a service with an unresolvable Core registration stops before launching the daemon', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'wb-owner-'));
   try {
