@@ -718,6 +718,114 @@ def test_cli_material_read_default_format_reports_invalid_message_id_reason(
     assert "- error: line1 line2" in rendered
 
 
+def test_cli_and_chat_material_read_distinguish_direct_ack_from_material_ack(
+    tmp_path: Path, monkeypatch: Any, capsys: Any
+) -> None:
+    from loopx.cli import main as cli_main
+    from loopx.extensions.lark.event_inbox import (
+        acknowledge_lark_event_inbox,
+        ingest_lark_event_inbox,
+    )
+
+    project, registry, inbox_cfg, _other_runtime = _setup_goal_runtime_material_fixture(
+        tmp_path, monkeypatch
+    )
+    cfg_payload = json.loads(inbox_cfg.read_text(encoding="utf-8"))
+    cfg_payload["reply"] = {
+        "enabled": True,
+        "sender_profile": "fixture-bot",
+        "sender_identity": "bot",
+        "bot_display_name": "Context Bot",
+        "chat_id": "oc_public_fixture",
+    }
+    inbox_cfg.write_text(json.dumps(cfg_payload, sort_keys=True), encoding="utf-8")
+
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_cfg,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_direct_ack",
+                "message_id": "om_direct_ack",
+                "content": "@Context Bot reply directly",
+                "mentions": [{"name": "Context Bot"}],
+                "sender_type": "user",
+            },
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_material_ack",
+                "message_id": "om_material_ack",
+                "content": "Unaddressed material note",
+                "sender_type": "user",
+            },
+        ],
+        execute=True,
+    )
+
+    def read_both(message_id: str) -> tuple[str, str]:
+        chat_responses: list[dict[str, Any]] = []
+
+        class Handler(LarkChatRequestMixin):
+            server = SimpleNamespace(
+                server_address=("127.0.0.1", 0),
+                registry_path=registry,
+                runtime_root_override=None,
+            )
+
+            def _read_json(self) -> dict[str, str]:
+                return {
+                    "goal_id": "g-runtime",
+                    "agent_id": "reviewer",
+                    "message_id": message_id,
+                }
+
+            def _send_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
+                assert status == 200
+                chat_responses.append(payload)
+
+            def _send_error(self, message: str, *, status: int, error_code: str) -> None:
+                raise AssertionError(f"unexpected chat error {status} {error_code}: {message}")
+
+        Handler()._lark_material_read()
+        capsys.readouterr()
+        cli_exit = cli_main(
+            [
+                "--registry",
+                str(registry),
+                "--format",
+                "json",
+                "lark-inbox",
+                "material-read",
+                "--goal-id",
+                "g-runtime",
+                "--agent-id",
+                "reviewer",
+                "--message-id",
+                message_id,
+            ]
+        )
+        assert cli_exit == 0
+        cli_payload = json.loads(capsys.readouterr().out)
+        assert chat_responses[0]["status"] == cli_payload["status"]
+        return str(chat_responses[0]["status"]), str(cli_payload["status"])
+
+    # Before ordinary ACK: direct message is not_material_review, unaddressed material is pending.
+    assert read_both("om_direct_ack") == ("not_material_review", "not_material_review")
+    assert read_both("om_material_ack") == ("pending", "pending")
+
+    acknowledge_lark_event_inbox(
+        project=project,
+        config_path=inbox_cfg,
+        message_ids=["om_direct_ack", "om_material_ack"],
+        execute=True,
+    )
+
+    # After ordinary ACK: direct message remains not_material_review; unaddressed material reports processed_without_receipt.
+    assert read_both("om_direct_ack") == ("not_material_review", "not_material_review")
+    assert read_both("om_material_ack") == ("processed_without_receipt", "processed_without_receipt")
+
+
 def test_cli_material_read_default_format_reports_missing_inbox_config_reason(
     tmp_path: Path, monkeypatch: Any, capsys: Any
 ) -> None:

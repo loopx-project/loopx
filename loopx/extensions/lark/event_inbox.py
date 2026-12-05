@@ -1004,8 +1004,6 @@ def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, A
             return {**result, "status": "committed", "receipt": {
                 "event_ref": event_ref, "effect_ref": effect_ref, "effect_kind": effect.value,
             }}
-        if processed:
-            return {**result, "status": "processed_without_receipt"}
         addressed = _event_attention_kind(
             event,
             bot_display_name=str(config["reply"].get("bot_display_name") or ""),
@@ -1013,6 +1011,8 @@ def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, A
         )
         if addressed is not None or not config["material_review"]["enabled"]:
             return {**result, "status": "not_material_review"}
+        if processed:
+            return {**result, "status": "processed_without_receipt"}
         return {**result, "status": "pending"}
     except (OSError, ValueError, TypeError):
         return {**result, "ok": False, "status": "readback_unavailable"}

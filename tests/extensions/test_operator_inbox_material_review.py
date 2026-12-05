@@ -679,3 +679,49 @@ def test_read_material_disposition_fails_closed_on_unreadable_ack_or_ledger(
     processed_path.unlink()
     processed_path.write_bytes(processed_bytes)
     assert lookup("om_material_text") == committed
+
+
+def test_read_material_disposition_keeps_not_material_review_after_ordinary_ack(
+    tmp_path: Path,
+) -> None:
+    from loopx.extensions.lark.event_inbox import acknowledge_lark_event_inbox
+    from loopx.extensions.lark.routed_inbox import read_routed_material_review
+
+    config = _config(tmp_path)
+    _ingest(tmp_path, config)
+
+    def lookup(message: str) -> dict:
+        return read_routed_material_review(
+            project=tmp_path, config_path=config, message_id=message
+        )
+
+    assert lookup("om_direct")["status"] == "not_material_review"
+    assert lookup("om_material_text")["status"] == "pending"
+
+    # Settle om_material_attachment first so we can verify receipt priority survives
+    # ordinary ACK and toggling material_review.enabled=False.
+    settle_lark_event_inbox_material_review(
+        project=tmp_path,
+        config_path=config,
+        message_id="om_material_attachment",
+        no_follow_up_reason="Settled.",
+        execute=True,
+    )
+    assert lookup("om_material_attachment")["status"] == "committed"
+
+    acknowledge_lark_event_inbox(
+        project=tmp_path,
+        config_path=config,
+        message_ids=["om_direct", "om_material_text", "om_material_attachment"],
+        execute=True,
+    )
+    assert lookup("om_direct")["status"] == "not_material_review"
+    assert lookup("om_material_text")["status"] == "processed_without_receipt"
+    assert lookup("om_material_attachment")["status"] == "committed"
+
+    # Settled receipt retains committed priority even if material_review is later disabled.
+    cfg_payload = json.loads(config.read_text(encoding="utf-8"))
+    cfg_payload["material_review"] = {"enabled": False}
+    config.write_text(json.dumps(cfg_payload), encoding="utf-8")
+    assert lookup("om_material_attachment")["status"] == "committed"
+    assert lookup("om_material_text")["status"] == "not_material_review"
