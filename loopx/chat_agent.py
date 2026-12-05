@@ -523,6 +523,7 @@ class CodexChatAgentSession:
     _managed_goal_read_default: bool = field(default=False, repr=False)
     workspace_instructions_loaded: bool = False
     _primed_turn_prompt_mode: tuple[bool, str, bool] | None = field(default=None, repr=False)
+    _native_home: Path | None = field(default=None, repr=False)
 
     @classmethod
     def start(
@@ -717,6 +718,7 @@ class CodexChatAgentSession:
             model_catalog_compatibility_applied=_compatibility_catalog_path is not None,
             _launch_guard=launch_guard,
             workspace_instructions_loaded=workspace_instructions_loaded,
+            _native_home=runtime_home,
         )
         try:
             session._request(
@@ -1538,6 +1540,7 @@ class CodexChatAgentSession:
         output_schema: dict[str, Any] | None = None,
         project_collaboration: bool = False,
         on_native_item: Callable[[dict[str, Any]], None] | None = None,
+        on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
         turn_start_guard: Callable[[], AbstractContextManager[None]] | None = None,
         check_running: Callable[[], None] | None = None,
         reply_image_turn_id: str | None = None,
@@ -1584,6 +1587,12 @@ class CodexChatAgentSession:
         turn_input: list[dict[str, Any]] = [{"type": "text", "text": text}]
         from .chat.attachments import native_attachment_inputs
         turn_input.extend(native_attachment_inputs(attachments))
+        usage_capture = None
+        if on_usage_observed is not None and self._native_home is not None and len(turn_input) == 1:
+            from .control_plane.turn_driver.codex_resume_usage import CodexResumeUsageCapture, codex_app_thread_usage
+
+            usage_capture = CodexResumeUsageCapture.before_launch(self.work_dir, self.thread_id, home=self._native_home)
+        thread_usage: dict[str, int] | None = None
         # A running app-server is not permission for a new native Turn. Hold
         # the caller's fence through its write, then release before waiting for
         # the native acknowledgement or model output.
@@ -1670,6 +1679,9 @@ class CodexChatAgentSession:
                 self.current_turn_id = turn_id
             method = str(message.get("method") or "")
             params = message.get("params")
+            if (usage_capture is not None and method == "thread/tokenUsage/updated"
+                    and event_thread_id == self.thread_id and event_turn_id == turn_id):
+                thread_usage = codex_app_thread_usage(params)
             if method == "item/completed" and isinstance(params, dict) and on_native_item:
                 native_item = params.get("item")
                 if isinstance(native_item, dict) and native_item.get("type") == "collabAgentToolCall":
@@ -1764,6 +1776,11 @@ class CodexChatAgentSession:
                             "Send a new message to continue in the same session.",
                         ),
                     )
+                if (turn_status == "completed" and usage_capture is not None and on_usage_observed is not None
+                        and thread_usage is not None and event_thread_id == self.thread_id and event_turn_id == turn_id):
+                    measured = usage_capture.read_attempt(text, thread_usage, model=self.model, expected_turn_id=turn_id)
+                    if measured is not None:
+                        on_usage_observed(measured)
                 break
             elif method == "error":
                 if isinstance(params, dict) and params.get("willRetry") is True:
