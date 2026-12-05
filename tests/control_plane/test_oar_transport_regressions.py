@@ -440,3 +440,235 @@ def test_dsh_chat_keeps_session_healthy_on_transient_errors(tmp_path):
         adapter.start_turn("Status", lambda *_args: None)
     assert adapter.healthcheck() is True
     assert adapter._oar_session_key == "fixture-handle"
+
+
+def test_oar_codex_timeout_preserves_native_session_sha256_and_blocks_replaced_binding(tmp_path):
+    from loopx.control_plane.turn_driver.session_recovery import (
+        assess_failed_turn_retry_request,
+        build_host_recovery_record,
+        native_session_digest,
+    )
+
+    class TimeoutClient(ResultClient):
+        def open_session(self, _params):
+            return {"session_key": "sk-timeout", "native_session_id": "native-codex-123"}
+
+        def prompt_stream(self, params, *, on_event=None, timeout=None, launch_guard=None):
+            del on_event, timeout, launch_guard
+            if callable(params):
+                params()
+            raise OarHostError("oar_prompt_timeout", "timed out", failure_kind="executor_timeout")
+
+    req = _request()
+    with pytest.raises(BuiltInHostError) as exc_info:
+        codex_cli.run_codex_cli_host(
+            req,
+            runtime_root=tmp_path / "runtime",
+            project=tmp_path,
+            timeout_seconds=1.0,
+            oar_client=TimeoutClient({}),
+            oar_runtime_id="scripted",
+        )
+    err = exc_info.value
+    assert err.failure_kind == "executor_timeout"
+    assert err.recovery_kind == "resume_session"
+    assert err.native_session_sha256 == native_session_digest("native-codex-123")
+
+    journal = {
+        "receipt": {"failed_phase": "host_execute"},
+        "host_recovery": build_host_recovery_record(
+            err.recovery_kind,
+            native_session_sha256=err.native_session_sha256,
+        ),
+    }
+    _, check, rejection = assess_failed_turn_retry_request(
+        req,
+        journal,
+        session_binding_resolver=lambda _env: {
+            "schema_version": "loopx_turn_session_binding_v0",
+            "goal_id": req["turn_envelope"]["goal_id"],
+            "agent_id": req["turn_envelope"]["agent_id"],
+            "todo_id": req["turn_envelope"]["action"]["selected_todo"]["todo_id"],
+            "native_session_sha256": native_session_digest("replaced-other-session"),
+        },
+    )
+    assert rejection is not None
+    assert check is not None
+    assert check["reason"] == "session_binding_identity_mismatch"
+
+
+def test_oar_codex_defers_finalize_request_until_prompt_send_and_reports_usage(tmp_path):
+    events: list[str] = []
+    sent_inputs: list[str] = []
+    observed_usage: list[dict[str, object]] = []
+
+    class RecordingClient(ResultClient):
+        def open_session(self, _params):
+            events.append("open_session")
+            return {"session_key": "sk-usage", "native_session_id": "native-usage-1"}
+
+        def prompt_stream(self, params, *, on_event=None, timeout=None, launch_guard=None):
+            del on_event, timeout
+            if launch_guard is not None:
+                with launch_guard():
+                    resolved = params() if callable(params) else params
+            else:
+                resolved = params() if callable(params) else params
+            events.append("prompt_stream")
+            sent_inputs.append(str(resolved.get("input") or ""))
+            return {
+                "kind": "ended",
+                "outcome": {"kind": "completed"},
+                "text": ANSWER,
+                "model": "gpt-5.4",
+                "usage": {"input": 1202, "output": 62, "cacheRead": 100},
+            }
+
+    def finalize(req):
+        events.append("finalize_request")
+        updated = dict(req)
+        updated["detail_ref"] = {
+            **dict(req.get("detail_ref") or {}),
+            "fresh_context_marker": "revalidated-after-open",
+        }
+        return updated
+
+    codex_cli.run_codex_cli_host(
+        _request(),
+        runtime_root=tmp_path / "runtime",
+        project=tmp_path,
+        model="gpt-5.4",
+        oar_client=RecordingClient({}),
+        oar_runtime_id="scripted",
+        finalize_request=finalize,
+        on_usage_observed=lambda payload: observed_usage.append(dict(payload)),
+    )
+    assert events == ["open_session", "finalize_request", "prompt_stream"]
+    assert len(sent_inputs) == 1
+    assert observed_usage == [
+        {
+            "input_tokens": 1202,
+            "output_tokens": 62,
+            "cache_tokens": 100,
+            "model": "gpt-5.4",
+        }
+    ]
+
+
+def test_claude_chat_recovers_after_oar_session_not_found_and_marks_unhealthy_on_loss(tmp_path):
+    from loopx.chat.providers import ClaudeCodeAdapter
+
+    opened_calls: list[dict[str, object]] = []
+    prompt_calls = 0
+
+    class RecoveringClaudeClient:
+        def open_session(self, params):
+            opened_calls.append(dict(params))
+            idx = len(opened_calls)
+            return {
+                "session_key": f"claude-sk-{idx}",
+                "native_session_id": params.get("resume") or "claude-native-1",
+            }
+
+        def prompt_stream(self, params, *, on_event=None, timeout=None):
+            nonlocal prompt_calls
+            del on_event, timeout
+            prompt_calls += 1
+            if prompt_calls == 2:
+                raise OarHostError("oar_session_not_found", "session gone")
+            return {
+                "kind": "ended",
+                "outcome": {"kind": "completed"},
+                "native_session_id": "claude-native-1",
+                "text": f"reply-{prompt_calls}",
+            }
+
+        def abort(self, _key):
+            return {}
+
+        def close_session(self, _key):
+            return {}
+
+    fake_bin = tmp_path / "claude"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    adapter = ClaudeCodeAdapter.start(
+        claude_bin=str(fake_bin),
+        work_dir=tmp_path,
+        oar_client=RecoveringClaudeClient(),
+    )
+    first = adapter.start_turn("Turn 1", lambda *_args: None)
+    assert first["message"] == "reply-1"
+    assert adapter.session_id == "claude-native-1"
+    assert adapter.healthcheck() is True
+
+    # Turn 2 hits oar_session_not_found, clears stale key, reopens with resume=claude-native-1, and succeeds.
+    second = adapter.start_turn("Turn 2", lambda *_args: None)
+    assert second["message"] == "reply-3"
+    assert len(opened_calls) == 2
+    assert opened_calls[1].get("resume") == "claude-native-1"
+    assert adapter.healthcheck() is True
+
+    # If the daemon stays broken and cannot reopen, adapter clears key, marks unhealthy, and does not blame login.
+    class DeadClient(RecoveringClaudeClient):
+        def open_session(self, _params):
+            raise OarHostError("transport_lost", "daemon exited", failure_kind="transport_lost")
+
+        def prompt_stream(self, _params, *, on_event=None, timeout=None):
+            del on_event, timeout
+            raise OarHostError("oar_session_not_found", "session gone")
+
+    adapter.oar_client = DeadClient()
+    with pytest.raises(CodexChatAgentError) as exc_info:
+        adapter.start_turn("Turn 3", lambda *_args: None)
+    assert "Sign in to Claude Code" not in str(exc_info.value)
+    assert adapter._oar_session_key is None
+    assert adapter.healthcheck() is False
+
+
+def test_dsh_chat_does_not_duplicate_history_on_reused_oar_session(tmp_path):
+    sent_prompts: list[str] = []
+
+    class CapturingDshClient(ResultClient):
+        def open_session(self, _params):
+            return {"session_key": "dsh-sk-1", "native_session_id": "dsh-native-1"}
+
+        def prompt_stream(self, params, *, on_event=None, timeout=None):
+            del on_event, timeout
+            sent_prompts.append(str(params.get("input") or ""))
+            return {
+                "kind": "ended",
+                "outcome": {"kind": "completed"},
+                "text": f"ans-{len(sent_prompts)}",
+            }
+
+    adapter = dsh.DshChatAdapter(
+        objective="Be helpful",
+        work_dir=tmp_path,
+        provider="deepseek-official",
+        model="fixture-model",
+        reasoning_effort="high",
+        history=[{"role": "user", "content": "Prior question"}, {"role": "assistant", "content": "Prior answer"}],
+        oar_client=CapturingDshClient({}),
+    )
+    adapter.start_turn("First turn", lambda *_args: None)
+    adapter.history.append({"role": "user", "content": "First turn"})
+    adapter.history.append({"role": "assistant", "content": "ans-1"})
+    adapter.start_turn("Second turn", lambda *_args: None)
+
+    assert len(sent_prompts) == 2
+    assert "Previous visible Chat messages:" in sent_prompts[0]
+    assert "Prior question" in sent_prompts[0]
+    assert "Previous visible Chat messages:" not in sent_prompts[1]
+    assert "Prior question" not in sent_prompts[1]
+    assert "Second turn" in sent_prompts[1]
+
+
+def test_builtin_oar_chat_endpoints_do_not_falsely_claim_read_only(monkeypatch):
+    from loopx.chat.endpoint_catalog import oar_chat_endpoints
+
+    monkeypatch.setattr("loopx.chat.endpoint_catalog.shutil.which", lambda name: f"/usr/bin/{name}")
+    rows = oar_chat_endpoints(include_unavailable=True)
+    by_id = {row["agent_id"]: row for row in rows}
+    for agent_id in ("qwen", "grok", "kimi", "opencode"):
+        assert by_id[agent_id]["trust_scope"] == "unrestricted_native"
+        assert by_id[agent_id]["read_only_enforced"] is False

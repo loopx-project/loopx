@@ -1,11 +1,10 @@
-"""Unified read-only Chat adapter over LoopX's persistent ``OarSessionHost``.
+"""Unified Chat adapter over LoopX's persistent ``OarSessionHost``.
 
-Exposes any OAR built-in runtime (``opencode``, ``pi``, ``kimi``, ``qwen``,
-``devin``, ``factory``, ``grok``, ``codebuddy``, ``qoder``, ``antigravity``,
-``cursor``, ``bottega``, ``pi-durable``, plus test-only ``scripted``) as a
-first-class LoopX Chat adapter with streaming deltas, real handshake model
-confirmation, fail-closed rejection on non-completed turn outcomes, native
-abort, and session cleanup.
+Exposes OAR built-in runtimes through ``OarSessionClient`` with streaming
+deltas, real handshake model confirmation, fail-closed permission-mode
+enforcement (rejecting ``read_only`` when the selected runtime has no verified
+native read-only boundary), fail-closed rejection on non-completed turn
+outcomes, native abort, and session cleanup.
 """
 from __future__ import annotations
 
@@ -93,6 +92,7 @@ class OarChatAdapter:
     resolved_reasoning_effort: str | None = None
     service_tier: str | None = None
     resumed: bool = False
+    permission_mode: str = "read_only"
     oar_client: OarSessionClient | None = None
     oar_scripted_turns: list[dict[str, Any]] | None = None
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
@@ -126,6 +126,7 @@ class OarChatAdapter:
         context_summary: str = "",
         model: str | None = None,
         reasoning_effort: str | None = None,
+        permission_mode: str = "read_only",
         oar_client: OarSessionClient | None = None,
         oar_scripted_turns: list[dict[str, Any]] | None = None,
     ) -> "OarChatAdapter":
@@ -153,6 +154,7 @@ class OarChatAdapter:
             requested_model=model,
             requested_reasoning_effort=reasoning_effort,
             resumed=bool(resume_thread_id),
+            permission_mode=permission_mode,
             oar_client=oar_client,
             oar_scripted_turns=oar_scripted_turns,
         )
@@ -179,7 +181,7 @@ class OarChatAdapter:
             open_params: dict[str, object] = {
                 "runtimeId": self.runtime_id,
                 "cwd": str(self.work_dir),
-                "permissionMode": "read_only",
+                "permissionMode": self.permission_mode,
             }
             if self.executable and self.runtime_id != "scripted":
                 open_params["executablePath"] = self.executable

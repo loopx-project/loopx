@@ -148,7 +148,7 @@ def run_oar_turn_host(
         runtime_id,
         allow_scripted=(oar_client is not None),
     )
-    if permission_mode not in {"read_only", "workspace_write"}:
+    if permission_mode not in {"read_only", "workspace_write", "unrestricted_explicit"}:
         raise ValueError(f"Unsupported OAR turn permission_mode: {permission_mode}")
 
     # Validate the original authority before launching a native process. The

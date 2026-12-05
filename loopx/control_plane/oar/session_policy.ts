@@ -152,6 +152,8 @@ export interface BuiltLoopxSessionOptions {
   readonly sessionOptions: SessionOptions;
   readonly securityBoundary: {
     readonly permission_mode: LoopxPermissionMode;
+    readonly permission_enforced: boolean;
+    readonly enforcement_mechanism: string | null;
     readonly yolo_overridden: boolean;
     readonly native_permissions_inherited: boolean;
     readonly dsh_permission_mode: string | null;
@@ -188,12 +190,12 @@ export function buildLoopxSessionOptions(
 
   let nativePermissionsInherited = false;
   let yoloOverridden = false;
+  let enforcementMechanism: string | null = null;
   let dshPermissionMode: string | null = null;
   let claudePermissionMode: string | null = null;
   let codexSandboxMode: string | null = null;
 
   if (request.permissionMode !== "unrestricted_explicit") {
-    yoloOverridden = true;
     if (!refused.nativePermissions) {
       nativePermissionsInherited = true;
     }
@@ -225,6 +227,7 @@ export function buildLoopxSessionOptions(
           launchArgs.push("-c", 'approval_policy="never"');
         }
       }
+      enforcementMechanism = "codex_sandbox_launch_args";
     }
 
     if (runtime.id === "dsh") {
@@ -234,6 +237,7 @@ export function buildLoopxSessionOptions(
       if (request.permissionMode === "read_only") {
         env.DSH_PERMISSION_MODE = "read-only";
         dshPermissionMode = "read-only";
+        enforcementMechanism = "dsh_permission_mode_env";
       } else if (request.permissionMode === "workspace_write") {
         const requested = typeof env.DSH_PERMISSION_MODE === "string"
           ? env.DSH_PERMISSION_MODE.trim()
@@ -242,8 +246,10 @@ export function buildLoopxSessionOptions(
           ? requested
           : "workspace-write";
         env.DSH_PERMISSION_MODE = dshPermissionMode;
+        enforcementMechanism = "dsh_permission_mode_env";
       } else if (typeof env.DSH_PERMISSION_MODE === "string") {
         dshPermissionMode = env.DSH_PERMISSION_MODE;
+        enforcementMechanism = "dsh_permission_mode_env";
       }
     }
 
@@ -274,7 +280,29 @@ export function buildLoopxSessionOptions(
           }
         }
       }
+      enforcementMechanism = "claude_permission_mode_args";
     }
+
+    if (runtime.id === "scripted") {
+      enforcementMechanism = "scripted_test_runtime";
+    } else if (
+      enforcementMechanism === null &&
+      nativePermissionsInherited &&
+      request.permissionMode !== "read_only"
+    ) {
+      enforcementMechanism = "native_permissions_inherit";
+    }
+
+    // Fail closed when the selected OAR runtime cannot prove enforcement of the
+    // requested permissionMode on its native tools (e.g. Qwen/Grok/Kimi/OpenCode
+    // refuse `nativePermissions` and have no verified read-only sandbox switch).
+    if (enforcementMechanism === null) {
+      throw new EffectRuntimeRequestError(
+        `OAR runtime '${runtime.id}' has no verified native enforcement for permissionMode '${request.permissionMode}'; use a runtime with verified sandbox/permission enforcement or explicitly authorize 'unrestricted_explicit'`,
+        "oar_unsupported_session_option",
+      );
+    }
+    yoloOverridden = true;
   }
 
   if (request.outputSchema !== undefined) rejectIfRefused(refused, "outputSchema", runtime.id);
@@ -351,6 +379,8 @@ export function buildLoopxSessionOptions(
     sessionOptions: options,
     securityBoundary: {
       permission_mode: request.permissionMode,
+      permission_enforced: enforcementMechanism !== null,
+      enforcement_mechanism: enforcementMechanism,
       yolo_overridden: yoloOverridden,
       native_permissions_inherited: nativePermissionsInherited,
       dsh_permission_mode: dshPermissionMode,

@@ -53,6 +53,47 @@ export async function originalHistory(target: OriginalConversation, token: strin
   return parseManagerHistory(snapshot.messages);
 }
 
+export interface OriginalOarStatus {
+  kind: 'idle' | 'running';
+  phase?: 'waiting_model' | 'thinking' | 'responding' | 'compacting' | 'tool';
+  lastOutcome?: 'completed' | 'aborted' | 'failed';
+  contextPercent?: number;
+  persistenceDegraded?: boolean;
+}
+
+const VALID_OAR_PHASES = new Set(['waiting_model', 'thinking', 'responding', 'compacting', 'tool']);
+const VALID_OAR_OUTCOMES = new Set(['completed', 'aborted', 'failed']);
+
+/** Read Core OAR status strictly via the verified bound Core session ID. */
+export async function originalOarStatus(
+  target: OriginalConversation,
+  token: string | undefined,
+  signal: AbortSignal,
+): Promise<OriginalOarStatus | null> {
+  if (!target.sessionId) return null;
+  const reply = await get(`${base}/${encodeURIComponent(target.sessionId)}/oar-status`, token, signal);
+  if (reply.session_id !== target.sessionId) throw new Error('OAR status session identity mismatch');
+  if (reply.observation === null || reply.observation === undefined) return null;
+  if (!object(reply.observation)) throw new Error('Invalid OAR status observation');
+  const obs = reply.observation;
+  if (obs.kind !== 'idle' && obs.kind !== 'running') throw new Error('Invalid OAR status kind');
+  const parsed: OriginalOarStatus = { kind: obs.kind };
+  if (typeof obs.phase === 'string' && VALID_OAR_PHASES.has(obs.phase)) {
+    parsed.phase = obs.phase as OriginalOarStatus['phase'];
+  }
+  if (typeof obs.last_outcome === 'string' && VALID_OAR_OUTCOMES.has(obs.last_outcome)) {
+    parsed.lastOutcome = obs.last_outcome as OriginalOarStatus['lastOutcome'];
+  }
+  if (typeof obs.context_percent === 'number' && Number.isFinite(obs.context_percent)
+    && obs.context_percent >= 0 && obs.context_percent <= 100) {
+    parsed.contextPercent = obs.context_percent;
+  }
+  if (obs.persistence_degraded === true) {
+    parsed.persistenceDegraded = true;
+  }
+  return parsed;
+}
+
 export interface OriginalTaskAttempt { todo: string; operation: string; declined?: true }
 
 export class OriginalTaskDeclined extends Error {}

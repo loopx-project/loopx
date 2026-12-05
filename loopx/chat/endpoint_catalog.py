@@ -69,7 +69,10 @@ def oar_chat_endpoints(*, include_unavailable: bool = False) -> list[dict[str, A
                 "resume": True,
                 "interrupt": True,
                 "tool_calls": True,
-                "trust_scope": "read_only",
+                # These OAR CLI runtimes refuse per-session native permission
+                # overrides and cannot enforce a read-only native tool sandbox.
+                "trust_scope": "unrestricted_native",
+                "read_only_enforced": False,
                 "source": "builtin_oar",
             }
         )

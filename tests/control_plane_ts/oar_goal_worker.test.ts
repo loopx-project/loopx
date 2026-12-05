@@ -12,6 +12,7 @@ import {
   isGoalTerminalNoFollowup,
   parseOarGoalWorkerArgs,
   runOarGoalWorker,
+  sanitizedStateName,
   shouldGoalRunNow,
   SOURCE_COMPLETENESS_SCHEMA_VERSION,
   TERMINAL_STATE_SCHEMA_VERSION,
@@ -135,7 +136,7 @@ test("goal worker lease admits one concurrent owner and preserves takeover owner
   await stores[winner]!.releaseLease("goal-shared", owners[winner]);
   assert.equal((await stores[loser]!.acquireLease("goal-shared", owners[loser])).acquired, true);
   await stores[winner]!.releaseLease("goal-shared", owners[winner]);
-  const lock = JSON.parse(await readFile(path.join(root, "goal-shared.lock.json"), "utf8"));
+  const lock = JSON.parse(await readFile(path.join(root, `${sanitizedStateName("goal-shared")}.lock.json`), "utf8"));
   assert.equal(lock.ownerId, owners[loser], "the old owner cannot delete its successor's lease");
 });
 
@@ -192,7 +193,7 @@ test("runOarGoalWorker executes multi-turn quota-gated loop on persistent OarSes
     assert.equal(saved.pausedReason, "validated_terminal_no_followup");
 
     if (process.platform !== "win32") {
-      const info = await stat(path.join(stateDir, "goal-oar-e2e.json"));
+      const info = await stat(path.join(stateDir, `${sanitizedStateName("goal-oar-e2e")}.json`));
       assert.equal(info.mode & 0o777, 0o600);
     }
   } finally {
@@ -635,7 +636,7 @@ test("runOarGoalWorker refreshes lease during prompts and waits and aborts immed
 
     // Part 2: Another worker steals the lock mid-prompt -> abort active turn, stop promptly,
     // and never delete the new owner's lock or commit stale state.
-    const lockPath = path.join(stateDir, "goal-heartbeat-stolen.lock.json");
+    const lockPath = path.join(stateDir, `${sanitizedStateName("goal-heartbeat-stolen")}.lock.json`);
     let abortCalled = 0;
     let releasePrompt!: () => void;
     const promptBlocked = new Promise<void>((resolve) => {
@@ -707,4 +708,172 @@ test("runOarGoalWorker refreshes lease during prompts and waits and aborts immed
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("distinct legal Goal IDs build.v1 and build_v1 never collide on state, lease, or force-resume", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-goal-collision-"));
+  const stateDir = path.join(dir, "state");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  assert.notEqual(sanitizedStateName("build.v1"), sanitizedStateName("build_v1"));
+
+  const probedGoals: string[] = [];
+  const promptsByGoal: Record<string, string[]> = {};
+  const makeHub = (nativeId: string) =>
+    ({
+      async openSession() {
+        return { session_key: `sk-${nativeId}`, native_session_id: nativeId };
+      },
+      async sendPrompt(params: { input: string }) {
+        (promptsByGoal[nativeId] ??= []).push(params.input);
+        return { kind: "ended", outcome: { kind: "completed" }, text: `done:${nativeId}` };
+      },
+      readRecords() {
+        return { records: [] };
+      },
+      async closeSession() {
+        return { closed: true };
+      },
+      async disposeAll() {
+        return 0;
+      },
+    }) as unknown as OarSessionHub;
+
+  let firstTurn = 0;
+  const res1 = await runOarGoalWorker({
+    hub: makeHub("native-dot"),
+    runtimeId: "scripted",
+    goalId: "build.v1",
+    directory: dir,
+    taskBody: "Task for build.v1",
+    stateDir,
+    quotaProbe: async (state) => {
+      probedGoals.push(state.goalId);
+      return firstTurn++ === 0 ? runNowDecision() : terminalDecision();
+    },
+    sleepImpl: async () => {},
+  });
+  assert.equal(res1.kind, "completed");
+  assert.equal(res1.goalId, "build.v1");
+  assert.equal(res1.sessionId, "native-dot");
+
+  let secondTurn = 0;
+  const res2 = await runOarGoalWorker({
+    hub: makeHub("native-underscore"),
+    runtimeId: "scripted",
+    goalId: "build_v1",
+    directory: dir,
+    taskBody: "Task for build_v1",
+    stateDir,
+    forceResume: true,
+    quotaProbe: async (state) => {
+      probedGoals.push(state.goalId);
+      return secondTurn++ === 0 ? runNowDecision() : terminalDecision();
+    },
+    sleepImpl: async () => {},
+  });
+  assert.equal(res2.kind, "completed");
+  assert.equal(res2.goalId, "build_v1");
+  assert.equal(res2.sessionId, "native-underscore");
+  assert.deepEqual(probedGoals, ["build.v1", "build.v1", "build_v1", "build_v1"]);
+  assert.deepEqual(promptsByGoal["native-dot"], ["Task for build.v1"]);
+  assert.deepEqual(promptsByGoal["native-underscore"], ["Task for build_v1"]);
+});
+
+test("runOarGoalWorker settles outer interrupted + inner completed without re-dispatching, and preserves inFlightDispatch when uncertain", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-goal-interrupted-"));
+  const stateDir = path.join(dir, "state");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // Case 1: outer kind="interrupted" with inner outcome.kind="completed"
+  const sentInputs: { input: string; inputId?: string; timeoutMs?: number }[] = [];
+  const racingHub = {
+    async openSession() {
+      return { session_key: "sk-race", native_session_id: "native-race" };
+    },
+    async sendPrompt(params: { input: string; inputId?: string; timeoutMs?: number }) {
+      sentInputs.push(params);
+      return {
+        kind: "interrupted",
+        interrupted_by: "timeout",
+        outcome: { kind: "completed" },
+        text: "completed just as timeout fired",
+      };
+    },
+    readRecords() {
+      return { records: [] };
+    },
+    async closeSession() {
+      return { closed: true };
+    },
+    async disposeAll() {
+      return 0;
+    },
+  } as unknown as OarSessionHub;
+
+  let cycle = 0;
+  const completedRes = await runOarGoalWorker({
+    hub: racingHub,
+    runtimeId: "scripted",
+    goalId: "goal-race-complete",
+    directory: dir,
+    taskBody: "Deliver initial task once",
+    stateDir,
+    maxDurationMs: 60_000,
+    quotaProbe: async () => (cycle++ === 0 ? runNowDecision() : terminalDecision()),
+    sleepImpl: async () => {},
+  });
+  assert.equal(completedRes.kind, "completed");
+  assert.equal(completedRes.turns, 1);
+  assert.equal(sentInputs.length, 1, "completed turn must never be re-dispatched");
+  assert.equal(sentInputs[0]?.input, "Deliver initial task once");
+  assert.ok(
+    typeof sentInputs[0]?.timeoutMs === "number" && sentInputs[0].timeoutMs <= 60_000,
+    `turn timeout must be clamped to remaining 60s duration budget, got ${String(sentInputs[0]?.timeoutMs)}`,
+  );
+
+  // Case 2: outer kind="interrupted" with non-completed outcome and no not_executed record ->
+  // must pause and preserve inFlightDispatch instead of re-dispatching with a second inputId.
+  const uncertainInputs: { inputId?: string }[] = [];
+  const uncertainHub = {
+    async openSession() {
+      return { session_key: "sk-uncertain", native_session_id: "native-uncertain" };
+    },
+    async sendPrompt(params: { inputId?: string }) {
+      uncertainInputs.push(params);
+      return {
+        kind: "interrupted",
+        interrupted_by: "timeout",
+        outcome: { kind: "aborted" },
+        text: "",
+      };
+    },
+    readRecords() {
+      return { records: [] };
+    },
+    async closeSession() {
+      return { closed: true };
+    },
+    async disposeAll() {
+      return 0;
+    },
+  } as unknown as OarSessionHub;
+
+  const pausedRes = await runOarGoalWorker({
+    hub: uncertainHub,
+    runtimeId: "scripted",
+    goalId: "goal-uncertain-interrupt",
+    directory: dir,
+    taskBody: "Do not duplicate me",
+    stateDir,
+    quotaProbe: async () => runNowDecision(),
+    sleepImpl: async () => {},
+  });
+  assert.equal(pausedRes.kind, "paused");
+  assert.equal(pausedRes.reason, "inflight_dispatch_reconciliation_required");
+  assert.equal(uncertainInputs.length, 1);
+  const store = createGoalWorkerStateStore({ root: stateDir });
+  const persisted = await store.read("goal-uncertain-interrupt");
+  assert.ok(persisted?.inFlightDispatch);
+  assert.equal(persisted?.inFlightDispatch?.inputId, uncertainInputs[0]?.inputId);
 });

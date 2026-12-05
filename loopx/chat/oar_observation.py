@@ -57,4 +57,10 @@ def conversation_oar_status(controller: ChatRuntimeController, session_id: str) 
     percent = context.get("percent") if isinstance(context, dict) else None
     if isinstance(percent, (int, float)) and not isinstance(percent, bool) and 0 <= percent <= 100:
         result["context_percent"] = percent
+    persistence = telemetry.get("persistence")
+    if isinstance(persistence, dict) and persistence.get("degraded") is True:
+        result["persistence_degraded"] = True
+        failed_count = persistence.get("failed_record_count")
+        if isinstance(failed_count, int) and not isinstance(failed_count, bool) and failed_count > 0:
+            result["failed_record_count"] = failed_count
     return result

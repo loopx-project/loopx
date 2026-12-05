@@ -48,7 +48,17 @@ from ..control_plane.runtime.private_permissions import (
 from ..file_lock import exclusive_file_lock
 
 OAR_HOST_INFO_SCHEMA = "loopx_oar_session_host_info_v0"
-OAR_TERMINAL_SESSION_REJECTIONS = frozenset({"runtime_exited", "session_released", "session_not_found", "disposed", "exited"})
+OAR_TERMINAL_SESSION_REJECTIONS = frozenset({
+    "runtime_exited",
+    "session_released",
+    "session_not_found",
+    "oar_session_not_found",
+    "oar_session_unavailable",
+    "oar_session_archived",
+    "transport_lost",
+    "disposed",
+    "exited",
+})
 OAR_EXECUTION_ENGINE_ENV = "LOOPX_EXECUTION_ENGINE"
 DEFAULT_RPC_TIMEOUT_SECONDS = 30.0
 STARTUP_WAIT_SECONDS = 15.0
@@ -732,7 +742,7 @@ class OarSessionClient:
 
     def prompt_stream(
         self,
-        params: dict[str, object],
+        params: dict[str, object] | Callable[[], dict[str, object]],
         *,
         on_event: StreamEventCallback | None = None,
         timeout: float | None | EllipsisType = ...,
@@ -741,6 +751,10 @@ class OarSessionClient:
     ) -> dict[str, object]:
         """Run ``oar.prompt_stream`` on a dedicated connection so concurrent ``abort``
         calls on the shared Keep-Alive transport never block behind an active turn.
+
+        When ``params`` is a callable, it is evaluated inside ``launch_guard`` right
+        before writing the prompt to the socket so prefetched context freshness
+        checks run immediately before dispatch.
 
         When ``idle_timeout`` is supplied, it is enforced against the timestamp of
         the most recent streamed event (inactivity timeout) independently of the
@@ -752,17 +766,23 @@ class OarSessionClient:
         connect_timeout = self._timeout if timeout is None else max(1.0, timeout)
         endpoint, sock = self._open_dedicated_socket(connect_timeout)
         buf = bytearray()
-        payload = {
-            "request_id": uuid.uuid4().hex,
-            "token": endpoint.auth_nonce,
-            "method": "oar.prompt_stream",
-            "params": params,
-            "keep_alive": False,
-        }
-        wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
-        session_key = str(params.get("sessionKey") or params.get("session_key") or "")
+        session_key = ""
         try:
             with launch_guard() if launch_guard is not None else nullcontext():
+                resolved_params = params() if callable(params) else params
+                session_key = str(
+                    resolved_params.get("sessionKey")
+                    or resolved_params.get("session_key")
+                    or ""
+                )
+                payload = {
+                    "request_id": uuid.uuid4().hex,
+                    "token": endpoint.auth_nonce,
+                    "method": "oar.prompt_stream",
+                    "params": resolved_params,
+                    "keep_alive": False,
+                }
+                wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
                 sock.sendall(wire)
             now = time.monotonic()
             hard_deadline = now + timeout if timeout is not None else None

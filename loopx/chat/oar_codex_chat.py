@@ -110,6 +110,12 @@ def is_ordinary_oar_codex_chat_eligible(
     oar_client: OarSessionClient | None,
 ) -> bool:
     """Return True only when no Codex app-server-only security/isolation hook is active."""
+    # Note: ``account_runtime_root`` is already evaluated by
+    # ``codex_auth.prepare_conversation_transport()`` before this check; when
+    # no operator API transport, retained transport, provider override, or
+    # host_config was activated, Dashboard's default ``account_runtime_root``
+    # must not exclude ordinary Codex Chat sessions from OAR.
+    del account_runtime_root
     if any(
         (
             permissions_profile is not None,
@@ -125,7 +131,6 @@ def is_ordinary_oar_codex_chat_eligible(
             codex_home is not None,
             compatibility_catalog_path is not None,
             fork_thread_id is not None,
-            account_runtime_root is not None,
             bool(host_config),
             execution_mode,
             has_history_import,

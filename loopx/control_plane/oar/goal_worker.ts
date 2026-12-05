@@ -8,7 +8,7 @@
  * of duplicating host-specific state machines per CLI.
  */
 import { execFile as execFileCallback } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -112,6 +112,7 @@ export interface GoalWorkerState {
 }
 
 export interface GoalWorkerLock {
+  readonly goalId?: string;
   readonly pid: number;
   readonly ownerId?: string;
   readonly acquiredAt: number;
@@ -199,9 +200,11 @@ export function continuationPrompt(directory?: string): string {
 }
 
 export function sanitizedStateName(value: string): string {
-  const text = String(value || "").replace(/[^A-Za-z0-9_-]/g, "_");
-  if (!text) throw new Error("goal id is required");
-  return text.slice(0, 160);
+  const raw = String(value || "");
+  if (!raw.trim()) throw new Error("goal id is required");
+  const prefix = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 120);
+  const digest = createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 16);
+  return `${prefix}__${digest}`;
 }
 
 export function defaultGoalWorkerStateRoot(): string {
@@ -372,13 +375,24 @@ export function createGoalWorkerStateStore(options: {
       try {
         const raw = await fs.readFile(statePath(goalId), "utf8");
         const parsed = JSON.parse(raw) as GoalWorkerState;
-        return parsed && typeof parsed === "object" ? parsed : null;
+        if (!parsed || typeof parsed !== "object") return null;
+        if (parsed.goalId !== goalId) {
+          throw new Error(
+            `goal worker state identity mismatch: expected '${goalId}', found '${String(parsed.goalId ?? "")}'`,
+          );
+        }
+        return parsed;
       } catch (error) {
         if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
         throw error;
       }
     },
     async write(goalId: string, state: GoalWorkerState): Promise<void> {
+      if (state.goalId !== goalId) {
+        throw new Error(
+          `goal worker state write mismatch: key '${goalId}' does not match state.goalId '${state.goalId}'`,
+        );
+      }
       await writeAtomicPrivateJson(statePath(goalId), { ...state, updatedAt: now() });
     },
     async acquireLease(
@@ -390,6 +404,11 @@ export function createGoalWorkerStateStore(options: {
         try {
           const raw = await fs.readFile(target, "utf8");
           const existing = JSON.parse(raw) as GoalWorkerLock;
+          if (existing.goalId !== undefined && existing.goalId !== goalId) {
+            throw new Error(
+              `goal worker lease identity mismatch: expected '${goalId}', found '${existing.goalId}'`,
+            );
+          }
           const ownedByOther =
             existing.ownerId !== undefined && ownerId !== undefined
               ? existing.ownerId !== ownerId
@@ -398,12 +417,16 @@ export function createGoalWorkerStateStore(options: {
             return { acquired: false, existing };
           }
         } catch (error) {
+          if (error instanceof Error && error.message.startsWith("goal worker lease identity mismatch")) {
+            throw error;
+          }
           if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
             // Malformed or unreadable lock is treated as stale and reclaimed.
           }
         }
         const ts = now();
         await writeAtomicPrivateJson(target, {
+          goalId,
           pid: process.pid,
           ...(ownerId !== undefined ? { ownerId } : {}),
           acquiredAt: ts,
@@ -424,6 +447,11 @@ export function createGoalWorkerStateStore(options: {
             `goal worker lease lock is missing or unreadable: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
+        if (existing.goalId !== undefined && existing.goalId !== goalId) {
+          throw new GoalWorkerLeaseLostError(
+            `goal worker lease identity mismatch: expected '${goalId}', found '${existing.goalId}'`,
+          );
+        }
         const ownedByOther =
           existing.ownerId !== undefined && ownerId !== undefined
             ? existing.ownerId !== ownerId
@@ -435,6 +463,7 @@ export function createGoalWorkerStateStore(options: {
         }
         const ts = now();
         await writeAtomicPrivateJson(target, {
+          goalId,
           pid: process.pid,
           ...(ownerId !== undefined
             ? { ownerId }
@@ -892,6 +921,27 @@ export async function runOarGoalWorker(
           }
         }
 
+        const remainingDurationMs = maxDurationMs - (now() - state.startedAt);
+        if (remainingDurationMs <= 0) {
+          state.paused = true;
+          state.pausedReason = "duration_budget_exhausted";
+          await store.write(state.goalId, state);
+          options.onNotice?.({
+            kind: "budget_exhausted",
+            message: "LoopX stopped this goal after the duration budget was exhausted.",
+          });
+          return {
+            kind: "budget_exhausted",
+            runtimeId: resolvedRuntime,
+            goalId: state.goalId,
+            sessionId: state.nativeSessionId,
+            turns: state.turns,
+            reason: state.pausedReason,
+            lastText,
+          };
+        }
+        const effectiveTurnTimeoutMs = Math.max(1, Math.min(turnTimeoutMs, remainingDurationMs));
+
         const isInitialTask = !state.initialTaskDelivered && Boolean(state.pendingTaskBody);
         const promptText = isInitialTask
           ? state.pendingTaskBody!
@@ -913,7 +963,7 @@ export async function runOarGoalWorker(
           sessionKey: openSessionKey,
           input: promptText,
           inputId,
-          timeoutMs: turnTimeoutMs,
+          timeoutMs: effectiveTurnTimeoutMs,
         });
         const settled = await Promise.race([
           promptPromise.then((runResult) => ({ kind: "settled" as const, runResult })),
@@ -970,29 +1020,61 @@ export async function runOarGoalWorker(
           continue;
         }
 
+        // Settle based on inner native terminal outcome BEFORE outer transport
+        // wrapper kind. OAR can validly return outer `kind: "interrupted"` with
+        // inner `outcome.kind === "completed"` when timeout/abort races completion.
+        if (outcomeKind === "completed") {
+          lastText = typeof runResult.text === "string" ? runResult.text : lastText;
+          state.turns += 1;
+          state.initialTaskDelivered = true;
+          state.pendingTaskBody = null;
+          state.inFlightDispatch = null;
+          state.dispatchRejectionCount = 0;
+          state.probeRetryCount = 0;
+          state.unchangedPolls = 0;
+          state.schedulerToken = "";
+          await store.write(state.goalId, state);
+          continue;
+        }
+
         if (resultKind === "handled") {
           return await pauseAfterNativeHandling();
         }
 
-        if (resultKind === "interrupted" || outcomeKind === "failed" || outcomeKind === "aborted") {
-          const failureClass = String(rawOutcome?.failure ?? resultKind);
-          const failureReason = String(rawOutcome?.reason ?? failureClass);
-          state.inFlightDispatch = null;
-          state.dispatchRejectionCount = (state.dispatchRejectionCount ?? 0) + 1;
-          options.onNotice?.({
-            kind: "turn_failed",
-            message: `Goal turn did not complete (${failureClass}): ${failureReason}`,
-          });
-          if (failureClass === "runtime_exited") {
-            await hub.closeSession(openSessionKey).catch(() => {});
-            openSessionKey = null;
-          }
-          if (state.dispatchRejectionCount >= maxDispatchRejections) {
-            state.paused = true;
-            state.pausedReason = `turn_failed:${failureClass}`;
+        if (outcomeKind !== "failed") {
+          // Outer interrupted / aborted / unknown outcome: reconcile from native
+          // records first, and preserve inFlightDispatch if execution is uncertain
+          // so we never silently re-dispatch an already-executed task.
+          const reconciled = state.inFlightDispatch
+            ? reconcileInFlightDispatchFromRecords(hub, openSessionKey, state.inFlightDispatch)
+            : "uncertain";
+          if (reconciled === "completed") {
+            lastText = typeof runResult.text === "string" ? runResult.text : lastText;
+            state.turns += 1;
+            state.initialTaskDelivered = true;
+            state.pendingTaskBody = null;
+            state.inFlightDispatch = null;
+            state.dispatchRejectionCount = 0;
+            state.probeRetryCount = 0;
+            state.unchangedPolls = 0;
+            state.schedulerToken = "";
             await store.write(state.goalId, state);
+            continue;
+          }
+          if (reconciled === "handled") {
+            return await pauseAfterNativeHandling();
+          }
+          if (reconciled !== "not_executed") {
+            state.paused = true;
+            state.pausedReason = "inflight_dispatch_reconciliation_required";
+            await store.write(state.goalId, state);
+            options.onNotice?.({
+              kind: "paused",
+              message:
+                "Paused goal worker because an interrupted turn has uncertain execution state; preserving inFlightDispatch for reconciliation.",
+            });
             return {
-              kind: "error",
+              kind: "paused",
               runtimeId: resolvedRuntime,
               goalId: state.goalId,
               sessionId: state.nativeSessionId,
@@ -1001,25 +1083,40 @@ export async function runOarGoalWorker(
               lastText,
             };
           }
-          const retry = computeGoalRetryPlan(state);
-          state.probeRetryCount = retry.probeRetryCount;
-          await store.write(state.goalId, state);
-          if (!(await sleepWithLeaseWatch(retry.minutes * 60_000))) {
-            return leaseLostResult(state);
-          }
-          continue;
         }
 
-        lastText = typeof runResult.text === "string" ? runResult.text : lastText;
-        state.turns += 1;
-        state.initialTaskDelivered = true;
-        state.pendingTaskBody = null;
+        const failureClass = String(rawOutcome?.failure ?? resultKind);
+        const failureReason = String(rawOutcome?.reason ?? failureClass);
         state.inFlightDispatch = null;
-        state.dispatchRejectionCount = 0;
-        state.probeRetryCount = 0;
-        state.unchangedPolls = 0;
-        state.schedulerToken = "";
+        state.dispatchRejectionCount = (state.dispatchRejectionCount ?? 0) + 1;
+        options.onNotice?.({
+          kind: "turn_failed",
+          message: `Goal turn did not complete (${failureClass}): ${failureReason}`,
+        });
+        if (failureClass === "runtime_exited") {
+          await hub.closeSession(openSessionKey).catch(() => {});
+          openSessionKey = null;
+        }
+        if (state.dispatchRejectionCount >= maxDispatchRejections) {
+          state.paused = true;
+          state.pausedReason = `turn_failed:${failureClass}`;
+          await store.write(state.goalId, state);
+          return {
+            kind: "error",
+            runtimeId: resolvedRuntime,
+            goalId: state.goalId,
+            sessionId: state.nativeSessionId,
+            turns: state.turns,
+            reason: state.pausedReason,
+            lastText,
+          };
+        }
+        const retry = computeGoalRetryPlan(state);
+        state.probeRetryCount = retry.probeRetryCount;
         await store.write(state.goalId, state);
+        if (!(await sleepWithLeaseWatch(retry.minutes * 60_000))) {
+          return leaseLostResult(state);
+        }
         continue;
       }
 

@@ -744,7 +744,7 @@ test("OarSessionHub.openSession surfaces real ACP config_options and confirmed m
       sessionKey: "acp-config-test",
       runtimeId: "kimi",
       cwd: "/tmp",
-      permissionMode: "read_only",
+      permissionMode: "unrestricted_explicit",
       model: "kimi-k2.5",
       effort: "high",
     });
@@ -791,7 +791,7 @@ test("OarSessionHub tracks active turnId, forwards images, and enforces expected
     sessionKey: "sess-steer",
     runtimeId: "scripted-steer",
     cwd: dir,
-    permissionMode: "read_only",
+    permissionMode: "unrestricted_explicit",
   });
 
   const decodedPrompt = decodeSendPromptParams({
@@ -904,13 +904,13 @@ test("OarSessionHub reserves explicit sessionKey across concurrent opens, releas
       sessionKey: "shared-explicit-key",
       runtimeId: "scripted-concurrent-open",
       cwd: dir,
-      permissionMode: "read_only",
+      permissionMode: "unrestricted_explicit",
     }),
     hub.openSession({
       sessionKey: "shared-explicit-key",
       runtimeId: "scripted-concurrent-open",
       cwd: dir,
-      permissionMode: "read_only",
+      permissionMode: "unrestricted_explicit",
     }),
   ]);
   const fulfilled = [r1, r2].filter((r) => r.status === "fulfilled");
@@ -939,7 +939,7 @@ test("OarSessionHub reserves explicit sessionKey across concurrent opens, releas
         sessionKey: "retry-after-fail",
         runtimeId: "scripted-concurrent-open",
         cwd: dir,
-        permissionMode: "read_only",
+        permissionMode: "unrestricted_explicit",
       }),
     (err: unknown) => (err as { code?: string }).code === "oar_runtime_unavailable",
   );
@@ -954,7 +954,7 @@ test("OarSessionHub reserves explicit sessionKey across concurrent opens, releas
         sessionKey: "retry-after-fail",
         runtimeId: "scripted-concurrent-open",
         cwd: dir,
-        permissionMode: "read_only",
+        permissionMode: "unrestricted_explicit",
       }),
     /simulated native session startup failure/,
   );
@@ -966,7 +966,7 @@ test("OarSessionHub reserves explicit sessionKey across concurrent opens, releas
     sessionKey: "retry-after-fail",
     runtimeId: "scripted-concurrent-open",
     cwd: dir,
-    permissionMode: "read_only",
+    permissionMode: "unrestricted_explicit",
   });
   assert.equal(retried.session_key, "retry-after-fail");
   assert.equal(hub.activeSessionCount, 1);
@@ -1025,13 +1025,13 @@ test("OarSessionHub reserves explicit sessionKey across concurrent opens, releas
       session_key: "tcp-concurrent-key",
       runtime_id: "scripted-concurrent-open",
       cwd: dir,
-      permission_mode: "read_only",
+      permission_mode: "unrestricted_explicit",
     }),
     rpc("oar.open_session", {
       session_key: "tcp-concurrent-key",
       runtime_id: "scripted-concurrent-open",
       cwd: dir,
-      permission_mode: "read_only",
+      permission_mode: "unrestricted_explicit",
     }),
   ]);
   const tcpOk = [tcp1, tcp2].filter((r) => r.ok);
@@ -1046,6 +1046,32 @@ test("OarSessionHub reserves explicit sessionKey across concurrent opens, releas
   assert.equal(tcpClosed.ok, true);
   assert.equal(hub.activeSessionCount, 0);
   assert.equal(liveNative, 0);
+});
+
+test("buildLoopxSessionOptions fails closed on locked Qwen, Grok, and Kimi runtimes when read_only is requested", async () => {
+  const { qwenRuntime } = await import("@botiverse/oar/runtimes/qwen");
+  const { grokRuntime } = await import("@botiverse/oar/runtimes/grok");
+  const { kimiRuntime } = await import("@botiverse/oar/runtimes/kimi");
+
+  for (const rt of [qwenRuntime, grokRuntime, kimiRuntime]) {
+    assert.throws(
+      () =>
+        buildLoopxSessionOptions(rt, {
+          cwd: "/tmp",
+          permissionMode: "read_only",
+        }),
+      (err: unknown) => (err as { code?: string }).code === "oar_unsupported_session_option",
+      `${rt.id} must fail closed for read_only instead of claiming yolo_overridden`,
+    );
+
+    const explicit = buildLoopxSessionOptions(rt, {
+      cwd: "/tmp",
+      permissionMode: "unrestricted_explicit",
+    });
+    assert.equal(explicit.securityBoundary.permission_enforced, false);
+    assert.equal(explicit.securityBoundary.yolo_overridden, false);
+    assert.equal(explicit.securityBoundary.enforcement_mechanism, null);
+  }
 });
 
 test("runtime_loader covers all 16 OAR built-in runtimes including cursor and pi-durable fail-closed probes", async t => {

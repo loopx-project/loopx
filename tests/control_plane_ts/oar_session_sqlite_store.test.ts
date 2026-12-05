@@ -551,3 +551,61 @@ test("LoopxControlPlaneMcpBridge enforces write grants and commits claim, task l
   assert.equal(afterRevoke.isError, true);
   assert.equal(afterRevoke.payload.error_code, "turn_capability_grant_revoked");
 });
+
+test("OarSessionHub exposes persistence degradation and failed record seqs when SQLite appendRecord fails", async (t) => {
+  const dir = await tempDir(t, "oar-sqlite-degraded-");
+  const dbPath = path.join(dir, "sessions.sqlite");
+  const store = new OarSessionSqliteStore(dbPath);
+  const failingStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+    appendRecord() {
+      throw new Error("simulated SQLITE_FULL write failure");
+    },
+  }) as OarSessionSqliteStore;
+
+  const runtime = scriptedRuntime({
+    turn: async (turn) => {
+      turn.say("live answer visible despite sqlite write failure");
+    },
+  });
+  const hub = new OarSessionHub({
+    runtimeResolver: async () => runtime,
+    sessionStore: failingStore,
+  });
+  t.after(async () => {
+    await hub.disposeAll();
+    store.close();
+  });
+
+  await hub.openSession({
+    sessionKey: "degraded-sess",
+    runtimeId: "scripted",
+    cwd: dir,
+    permissionMode: "read_only",
+  });
+  const res = await hub.sendPrompt({
+    sessionKey: "degraded-sess",
+    input: "hello",
+  });
+  assert.equal(res.text, "live answer visible despite sqlite write failure");
+  const persistence = res.persistence as {
+    degraded: boolean;
+    failed_record_count: number;
+    failed_record_seqs: number[];
+    turn_failed_record_seqs: number[];
+    last_error: string | null;
+  };
+  assert.equal(persistence.degraded, true);
+  assert.ok(persistence.failed_record_count > 0);
+  assert.ok(persistence.failed_record_seqs.length > 0);
+  assert.ok(persistence.turn_failed_record_seqs.length > 0);
+  assert.match(String(persistence.last_error), /SQLITE_FULL/);
+
+  const telemetry = await hub.sessionTelemetry("degraded-sess");
+  assert.equal((telemetry.persistence as { degraded: boolean }).degraded, true);
+
+  await hub.closeSession("degraded-sess");
+  const replay = hub.readRecords({ sessionKey: "degraded-sess" });
+  assert.equal(replay.source, "sqlite");
+  assert.equal((replay.persistence as { degraded: boolean }).degraded, true);
+  assert.ok((replay.persistence as { failed_record_count: number }).failed_record_count > 0);
+});

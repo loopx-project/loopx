@@ -781,6 +781,42 @@ def build_oar_codex_session_params(
     return params
 
 
+def _oar_codex_usage_observation(
+    prompt_result: Mapping[str, Any],
+    *,
+    model: str | None,
+) -> dict[str, Any] | None:
+    """Convert OAR ``TokenTotals`` or Codex usage dict into LoopX usage counters."""
+    raw = prompt_result.get("usage")
+    if not isinstance(raw, Mapping):
+        return None
+    if isinstance(raw.get("tokens"), Mapping):
+        raw = raw["tokens"]
+    elif isinstance(raw.get("total"), Mapping):
+        raw = raw["total"]
+    resolved_model = (
+        model.strip()
+        if isinstance(model, str) and model.strip()
+        else str(prompt_result.get("model") or "").strip()
+    )
+    if not resolved_model:
+        return None
+    normalized: dict[str, Any] = {}
+    if "input_tokens" in raw and "output_tokens" in raw:
+        normalized["input_tokens"] = raw["input_tokens"]
+        normalized["output_tokens"] = raw["output_tokens"]
+        if "cached_input_tokens" in raw:
+            normalized["cached_input_tokens"] = raw["cached_input_tokens"]
+    elif "input" in raw and "output" in raw:
+        normalized["input_tokens"] = raw["input"]
+        normalized["output_tokens"] = raw["output"]
+        if "cacheRead" in raw:
+            normalized["cached_input_tokens"] = raw["cacheRead"]
+    else:
+        return None
+    return _codex_exec_usage(normalized, resolved_model)
+
+
 def _run_codex_via_oar(
     request: Mapping[str, Any],
     *,
@@ -793,8 +829,8 @@ def _run_codex_via_oar(
     session_scope: str,
     mcp_server: Mapping[str, Any] | None,
     write_directory: Path | None,
+    write_context: Mapping[str, Any],
     lineage: Mapping[str, str],
-    input_text: str,
     result_schema: Mapping[str, Any],
     timeout_seconds: float | None,
     launch_guard: Callable[[], AbstractContextManager[None]],
@@ -807,6 +843,9 @@ def _run_codex_via_oar(
     child_observer: Any = None,
     invocation_id: str = "",
     goal_admission: FirstPartyHostGoalAdmission | None = None,
+    on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
+    finalize_request: HostRequestFinalizer | None = None,
+    input_text: str | None = None,
 ) -> dict[str, Any]:
     """Execute one bounded Codex Turn through LoopX's persistent ``OarSessionHost``."""
     mcp_env = collaboration_mcp_turn_environment(
@@ -829,7 +868,10 @@ def _run_codex_via_oar(
         open_params["scriptedTurns"] = scripted_turns
 
     observed_session: list[str] = []
-    with capture_codex_input_source(project, input_text, lineage["goal_id"], observed_session):
+    prepared_input: str | None = input_text
+    with capture_codex_input_source(
+        project, lambda: prepared_input, lineage["goal_id"], observed_session, resume_session_id=session_id,
+    ):
         try:
             with launch_guard():
                 opened = oar_client.open_session(open_params)
@@ -876,9 +918,16 @@ def _run_codex_via_oar(
             watcher = threading.Thread(target=_watch_admission, name="loopx-oar-codex-watch", daemon=True)
             watcher.start()
 
-        prompt_payload: dict[str, object] = {"sessionKey": session_key, "input": input_text}
-        if timeout_seconds is not None:
-            prompt_payload["timeoutMs"] = int(max(1.0, timeout_seconds) * 1000)
+        def _prepare_prompt_payload() -> dict[str, object]:
+            nonlocal prepared_input
+            if prepared_input is None:
+                source = finalize_request(request) if finalize_request is not None else request
+                prepared_input, _ = prepare_codex_cli_input(source, **write_context)
+            payload: dict[str, object] = {"sessionKey": session_key, "input": prepared_input}
+            if timeout_seconds is not None:
+                payload["timeoutMs"] = int(max(1.0, timeout_seconds) * 1000)
+            return payload
+
         observed_child_count = 0
 
         def _record_native_child(item: Mapping[str, Any]) -> None:
@@ -901,7 +950,7 @@ def _run_codex_via_oar(
 
         try:
             prompt_result = oar_client.prompt_stream(
-                prompt_payload,
+                _prepare_prompt_payload,
                 on_event=_on_oar_event if child_observer is not None else None,
                 timeout=(timeout_seconds + 15.0) if timeout_seconds is not None else None,
                 launch_guard=launch_guard,
@@ -921,7 +970,7 @@ def _run_codex_via_oar(
                 raise BuiltInHostError(
                     "codex_cli_timeout",
                     failure_kind="executor_timeout",
-                    recovery_kind=("resume_session" if observed_session else None),
+                    native_session_id=(observed_session[0] if observed_session else None),
                 ) from exc
             raise BuiltInHostError(
                 f"codex_cli_{exc.code}",
@@ -946,8 +995,9 @@ def _run_codex_via_oar(
         if observed_session:
             store_session(observed_session[0])
         raise BuiltInHostError(
-            "codex_cli_timeout", failure_kind="executor_timeout",
-            recovery_kind="resume_session" if observed_session else None,
+            "codex_cli_timeout",
+            failure_kind="executor_timeout",
+            native_session_id=(observed_session[0] if observed_session else None),
         )
     if prompt_result.get("kind") in {"rejected", "handled", "interrupted"} or outcome.get("kind") not in {"completed", "failed"}:
         raise BuiltInHostError("codex_cli_turn_not_completed", failure_kind="contract_rejected")
@@ -963,14 +1013,18 @@ def _run_codex_via_oar(
         raise BuiltInHostError(
             f"codex_cli_{failure_kind}",
             failure_kind=failure_kind,
-            recovery_kind=(
-                "resume_session"
-                if observed_session and recovery == "resume_session"
+            native_session_id=(
+                observed_session[0]
+                if observed_session and not session_invalidated and recovery == "resume_session"
                 else None
             ),
         )
     if observed_session:
         store_session(observed_session[0])
+    if on_usage_observed is not None:
+        observed_usage = _oar_codex_usage_observation(prompt_result, model=model)
+        if observed_usage is not None:
+            on_usage_observed(observed_usage)
 
     raw_text = str(prompt_result.get("text") or "").strip()
     try:
@@ -1213,8 +1267,10 @@ def run_codex_cli_host(
         oar_execution_engine_selected() and _codex_binary_supports_oar(resolved)
     )
     if use_oar:
-        source = finalize_request(request) if finalize_request is not None else request
-        oar_input_text, oar_result_schema = prepare_codex_cli_input(source, **write_context)
+        # Compute only the static output schema before opening the OAR session;
+        # defer finalize_request() until right before prompt_stream() inside
+        # launch_guard so prefetched context freshness matches legacy semantics.
+        initial_prompt, oar_result_schema = prepare_codex_cli_input(request, **write_context)
         return _run_codex_via_oar(
             request,
             project=project,
@@ -1226,8 +1282,8 @@ def run_codex_cli_host(
             session_scope=session_scope,
             mcp_server=mcp_server,
             write_directory=write_directory,
+            write_context=write_context,
             lineage=lineage,
-            input_text=oar_input_text,
             result_schema=oar_result_schema,
             timeout_seconds=timeout_seconds,
             launch_guard=launch_guard_cb,
@@ -1240,6 +1296,9 @@ def run_codex_cli_host(
             child_observer=child_observer,
             invocation_id=invocation_id,
             goal_admission=goal_admission,
+            on_usage_observed=on_usage_observed,
+            finalize_request=finalize_request,
+            input_text=initial_prompt if finalize_request is None else None,
         )
 
     return _run_codex_cli_exec_session(

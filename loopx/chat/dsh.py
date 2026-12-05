@@ -101,7 +101,9 @@ class DshChatAdapter:
             "trust_scope": "read_only",
         }
 
-    def _prompt(self, message: str) -> str:
+    def _prompt(self, message: str, *, include_history: bool = True) -> str:
+        if not include_history:
+            return _turn_prompt(message)
         history_lines = [
             f"{item.get('role', 'user')}: {str(item.get('content') or '').strip()}"
             for item in self.history[-HISTORY_LIMIT:]
@@ -140,7 +142,7 @@ class DshChatAdapter:
 
     def _run_oar_turn(
         self,
-        prompt: str,
+        message: str,
         budget: Mapping[str, Any],
         event_sink: EventSink,
         slot: _SegmentSlot,
@@ -151,6 +153,7 @@ class DshChatAdapter:
         dsh_home.mkdir(parents=True, exist_ok=True)
         with self._slot_lock:
             session_key = self._oar_session_key
+        reusing_session = session_key is not None
         if session_key is None:
             open_params = build_oar_dsh_session_params(
                 provider=self.provider,
@@ -179,6 +182,10 @@ class DshChatAdapter:
                     "events": [],
                     "_streamed_visible": False,
                 }
+        # Only prepend objective + prior visible history when opening a fresh
+        # or recovered OAR session; reused persistent sessions already hold the
+        # conversation transcript natively.
+        prompt = self._prompt(message, include_history=not reusing_session)
 
         display_filter = VisibleResponseStreamFilter(protected_paths=[self.work_dir])
         streamed_visible = False
@@ -330,11 +337,10 @@ class DshChatAdapter:
                 )
             event_sink("turn.started", {"upstream_turn_id": self.session_id})
             event_sink("agent.phase", {"phase": "managed_host_segment", "label": "正在托管宿主上处理"})
-            prompt = self._prompt(message)
             outcome = (
-                self._run_oar_turn(prompt, budget, event_sink, slot)
+                self._run_oar_turn(message, budget, event_sink, slot)
                 if self._uses_oar()
-                else self._run_custom_runner(prompt, budget, slot)
+                else self._run_custom_runner(self._prompt(message), budget, slot)
             )
             if terminal_error_reason(outcome) is not None:
                 raise CodexChatAgentError(

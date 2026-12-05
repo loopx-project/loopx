@@ -177,6 +177,13 @@ export interface CompactSessionParams {
   readonly timeoutMs?: number;
 }
 
+interface PersistenceHealth {
+  degraded: boolean;
+  failedRecordCount: number;
+  failedRecordSeqs: number[];
+  lastError: string | null;
+}
+
 interface ManagedSessionEntry {
   readonly sessionKey: string;
   readonly runtimeId: string;
@@ -196,6 +203,7 @@ interface ManagedSessionEntry {
   readonly expectedMaxTokens?: number;
   turnBudgetError: EffectRuntimeRequestError | null;
   readonly cleanupOverlay?: (() => void) | null;
+  readonly persistence: PersistenceHealth;
 }
 
 interface DshMaxTokensOverlay {
@@ -949,6 +957,7 @@ async function buildScriptedRuntimeForTest(
 export class OarSessionHub {
   private readonly sessions = new Map<string, ManagedSessionEntry>();
   private readonly pendingSessionKeys = new Set<string>();
+  private readonly persistenceBySession = new Map<string, PersistenceHealth>();
   private readonly resolveRuntime: RuntimeResolver;
   private readonly maxBufferedRecords: number;
   private readonly sessionStore: OarSessionSqliteStore | null;
@@ -1235,6 +1244,13 @@ export class OarSessionHub {
         }));
       }
       const records: RawEvent[] = [];
+      const persistence: PersistenceHealth = this.persistenceBySession.get(sessionKey) ?? {
+        degraded: false,
+        failedRecordCount: 0,
+        failedRecordSeqs: [],
+        lastError: null,
+      };
+      this.persistenceBySession.set(sessionKey, persistence);
       const entry: ManagedSessionEntry = {
         sessionKey,
         runtimeId: runtime.id,
@@ -1254,6 +1270,7 @@ export class OarSessionHub {
         turnBudgetError: null,
         expectedMaxTokens: !isScripted && runtime.id === "dsh" ? params.maxTokens : undefined,
         cleanupOverlay: dshBudgetOverlay?.cleanup ?? null,
+        persistence,
       };
 
       this.sessionStore?.upsertSession({
@@ -1288,8 +1305,15 @@ export class OarSessionHub {
           entry.tasks = reduceTaskState(entry.tasks, sanitized);
           try {
             this.sessionStore?.appendRecord(sessionKey, session.id, sanitized);
-          } catch {
-            // Persistence failure must never interrupt live session reduction.
+          } catch (error) {
+            // Persistence failure must never interrupt live session reduction,
+            // but callers MUST be able to observe which records failed to flush.
+            entry.persistence.degraded = true;
+            entry.persistence.failedRecordCount += 1;
+            if (entry.persistence.failedRecordSeqs.length < 1_000) {
+              entry.persistence.failedRecordSeqs.push(sanitized.seq);
+            }
+            entry.persistence.lastError = error instanceof Error ? error.message : String(error);
           }
         },
         { sessionId: session.id, afterSeq: -1 },
@@ -1360,6 +1384,7 @@ export class OarSessionHub {
     entry.activeTurnId = turnId;
     const normalizedInputId = normalizeOarInputId(params.inputId);
     const startSeq = entry.records.length > 0 ? entry.records[entry.records.length - 1]!.seq : -1;
+    const failedSeqStartIndex = entry.persistence.failedRecordSeqs.length;
     const nativeChildItems: Record<string, unknown>[] = [];
     const unsubscribeRaw = entry.session.rawEvents(
       (record: RawEvent) => {
@@ -1404,6 +1429,7 @@ export class OarSessionHub {
         signal: turnAbort.signal,
       });
       if (entry.turnBudgetError) throw entry.turnBudgetError;
+      const turnFailedSeqs = entry.persistence.failedRecordSeqs.slice(failedSeqStartIndex);
       return {
         schema_version: "loopx_oar_prompt_result_v0",
         session_key: entry.sessionKey,
@@ -1411,6 +1437,13 @@ export class OarSessionHub {
         turn_id: turnId,
         grant_id: grant?.grantId ?? null,
         native_child_items: nativeChildItems,
+        persistence: {
+          degraded: entry.persistence.degraded,
+          failed_record_count: entry.persistence.failedRecordCount,
+          failed_record_seqs: [...entry.persistence.failedRecordSeqs],
+          turn_failed_record_seqs: turnFailedSeqs,
+          last_error: entry.persistence.lastError,
+        },
         ...serializePromptRun(run, entry.session),
       };
     } catch (error) {
@@ -1691,6 +1724,12 @@ export class OarSessionHub {
       native_session_file: nativeSessionFile,
       graph: entry.session.graph(),
       tasks: entry.tasks,
+      persistence: {
+        degraded: entry.persistence.degraded,
+        failed_record_count: entry.persistence.failedRecordCount,
+        failed_record_seqs: [...entry.persistence.failedRecordSeqs],
+        last_error: entry.persistence.lastError,
+      },
     };
   }
 
@@ -1723,6 +1762,7 @@ export class OarSessionHub {
               tasks = reduceTaskState(tasks, rec);
             }
           }
+          const degradedState = this.persistenceBySession.get(persisted.session_key);
           return {
             schema_version: "loopx_oar_records_v0",
             session_key: persisted.session_key,
@@ -1733,6 +1773,12 @@ export class OarSessionHub {
             context_usage: null,
             last_seq: lastSeq,
             records,
+            persistence: {
+              degraded: degradedState?.degraded ?? false,
+              failed_record_count: degradedState?.failedRecordCount ?? 0,
+              failed_record_seqs: [...(degradedState?.failedRecordSeqs ?? [])],
+              last_error: degradedState?.lastError ?? null,
+            },
             ...(params.includeView ? { view, conversation } : {}),
             ...(params.includeConversation ? { conversation } : {}),
             ...(params.includeTasks ? { tasks } : {}),
@@ -1762,6 +1808,12 @@ export class OarSessionHub {
       context_usage: entry.session.contextUsage().value,
       last_seq: lastSeq,
       records: filtered,
+      persistence: {
+        degraded: entry.persistence.degraded,
+        failed_record_count: entry.persistence.failedRecordCount,
+        failed_record_seqs: [...entry.persistence.failedRecordSeqs],
+        last_error: entry.persistence.lastError,
+      },
       ...(params.includeView
         ? {
             view: entry.view,
