@@ -17,7 +17,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
-from ..extensions.process_runtime import remove_owned_tree, terminate_process_tree
+from ..extensions.process_runtime import _is_link_or_junction, remove_owned_tree, terminate_process_tree
 from .planner import (
     REPO_ROOT,
     build_catalog_canary_plan,
@@ -357,13 +357,23 @@ def _restore_tracked_paths(
     return result
 
 
+_SMOKE_RUNTIME_SCOPE_PREFIX = "loopx-smoke-runtime-"
+
+
 def _retire_fixture_runtimes(root: Path, *, timeout: float = 15) -> None:
     """Stop all source revisions in this newly created private smoke root."""
     from ..control_plane.effect_runtime import _read_info, _stop_effect_runtime
 
+    if _is_link_or_junction(os.fspath(root)):
+        raise OSError(f"refusing to retire runtimes through linked fixture root: {root}")
     deadline = time.monotonic() + timeout
-    for namespace in sorted(root.glob("loopx-effect-runtime-*")):
-        if namespace.is_symlink() or not namespace.is_dir():
+    namespaces = list(root.glob("loopx-effect-runtime-*"))
+    # The check owns these explicitly nested scopes even if it was interrupted.
+    for scope in root.glob(f"{_SMOKE_RUNTIME_SCOPE_PREFIX}*"):
+        if not _is_link_or_junction(os.fspath(scope)) and scope.is_dir():
+            namespaces.extend(scope.glob("loopx-effect-runtime-*"))
+    for namespace in sorted(namespaces):
+        if _is_link_or_junction(os.fspath(namespace)) or not namespace.is_dir():
             continue
         for path in sorted(namespace.glob("runtime-*.json")):
             # Never follow fixture links into an unrelated runtime namespace.
@@ -395,6 +405,16 @@ def _remove_fixture_root(root: Path) -> None:
     """
     _retire_fixture_runtimes(root)
     remove_owned_tree(root)
+
+
+@contextmanager
+def smoke_runtime_fixture() -> Iterator[Path]:
+    """Own a subprocess runtime scope and retire it before removing its files."""
+    root = Path(tempfile.mkdtemp(prefix=_SMOKE_RUNTIME_SCOPE_PREFIX)).resolve()
+    try:
+        yield root
+    finally:
+        _remove_fixture_root(root)
 
 
 def check_output_tail(output: str | bytes | None) -> str:
