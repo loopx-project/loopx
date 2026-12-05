@@ -16,19 +16,27 @@ from ..quota.turn_envelope import (
     COMPLETE_TURN_HOST_REQUEST_SCHEMA as COMPLETE_TURN_HOST_REQUEST_SCHEMA,
     LOOPX_TURN_HOST_REQUEST_SCHEMA as LOOPX_TURN_HOST_REQUEST_SCHEMA,
     assert_turn_envelope_consumer_version, turn_envelope_action_signature_document,
-    captured_turn_host_input, complete_turn_host_source, projected_host_model_input,
+    COMPLETE_TURN_PLAN_SCHEMA_VERSION, captured_turn_host_input, complete_turn_host_source,
+    projected_host_model_input, turn_host_source_check_wire, turn_plan_host_source,
     assert_turn_host_request_version as assert_turn_host_request_version,
 )
 from ..work_items.delivery_batch_scale import DELIVERY_BATCH_SCALE_CHOICES
 from ..work_items.delivery_outcome import DELIVERY_OUTCOME_CHOICES
 from .driver import selected_turn_todo
-from ..capability_hooks import capability_result_fields, host_context_projection
-from .executor import (
-    HOST_RESULT_EVIDENCE_LIMITS,
-)
+from ..capability_hooks import capability_result_fields, host_context_projection, project_turn_context
+from ..runtime.tcp_pool import encode_rpc_json
+from . import subagent_execution_topology as subagent
+from .journal_store import TURN_KEY_RE
+from .transaction import LOOPX_TURN_RESULT_SCHEMA_VERSION, TRANSACTION_PHASES
 
-LOOPX_TURN_RESULT_SCHEMA = "loopx_turn_result_v0"
+LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION = LOOPX_TURN_HOST_REQUEST_SCHEMA
+LOOPX_TURN_RESULT_SCHEMA = LOOPX_TURN_RESULT_SCHEMA_VERSION
 COMPLETED_PHASES = ["host_execute", "typed_result"]
+
+HOST_RESULT_EVIDENCE_LIMITS = {
+    "work_evidence": (8, 240, 1_200),
+    "validation_evidence": (8, 240, 1_200),
+}
 
 ACCEPTED_RESULT_KINDS = {
     "validated_progress",
@@ -60,6 +68,91 @@ TEXT_LIMITS = {
     "vision_unchanged_reason": 240,
     "summary": 400,
 }
+
+def build_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Deliver the plan's original source; decode saved v0 plans as recorded."""
+    return _complete_loopx_turn_host_request(_assemble_loopx_turn_host_request(plan))
+
+
+def _assemble_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]:
+    boundary = plan.get("boundary")
+    if isinstance(boundary, Mapping) and boundary.get("inspection_only") is True:
+        raise ValueError("LoopX Turn CLI inspection requires the explicit run-once execution surface")
+    transaction = (
+        plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {}
+    )
+    turn_key = str(transaction.get("turn_key") or "")
+    if not TURN_KEY_RE.fullmatch(turn_key):
+        raise ValueError("LoopX Turn plan has no valid transaction turn_key")
+    route = plan.get("route") if isinstance(plan.get("route"), dict) else {}
+    if route.get("would_invoke_host") is not True:
+        raise ValueError(str(plan.get("error") or "LoopX Turn route is not host executable"))
+    request = {
+        "schema_version": LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION,
+        "turn_key": turn_key,
+        "route": route.get("kind"),
+        "session": plan.get("session"),
+        "turn_envelope": plan.get("turn_envelope"),
+        "result_contract": {
+            "schema_version": LOOPX_TURN_RESULT_SCHEMA_VERSION,
+            "completed_phases": list(TRANSACTION_PHASES[:2]),
+            "stdout": "one public-safe JSON object",
+        },
+    }
+    if plan.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION:
+        request.pop("turn_envelope")
+        request.update(turn_plan_host_source(plan))
+    if "work_contract" in plan:
+        # Presence selects the current reader, including malformed values.
+        # The checked source below must refuse them, never select legacy input.
+        contract = plan["work_contract"]
+        request["work_contract"] = dict(contract) if isinstance(contract, Mapping) else contract
+    goal_ref = plan.get("goal_ref")
+    if isinstance(goal_ref, Mapping):
+        request["goal_ref"] = dict(goal_ref)
+    request.update(project_turn_context(plan))
+    request.update(subagent.subagent_host_request_projection(plan))
+    from ...extensions.codex_native_child import configured_native_child_limit
+
+    if configured_native_child_limit(request) is not None:
+        request["turn_instance_id"] = transaction.get("turn_instance_id") or turn_key
+    return request
+
+
+def _complete_loopx_turn_host_request(request: dict[str, Any]) -> dict[str, Any]:
+    if "work_contract" in request:
+        return complete_host_input(request)
+    return request
+
+
+class TurnHostReplayRequest:
+    """Reuse one verified source only within an explicit terminal replay."""
+
+    def __init__(self, *, explicit_replay: bool) -> None:
+        self.explicit_replay = explicit_replay
+        self.checked_wire: bytes | None = None
+
+    def initial(self, plan: Mapping[str, Any]) -> dict[str, Any]:
+        if not self.explicit_replay or plan.get("schema_version") != COMPLETE_TURN_PLAN_SCHEMA_VERSION:
+            return build_loopx_turn_host_request(plan)
+        # Do not retain caller-owned nested mappings as the checked source.
+        request = deepcopy(_assemble_loopx_turn_host_request(plan))
+        wire = encode_rpc_json(turn_host_source_check_wire(request, operation="host_context"))
+        checked = _complete_loopx_turn_host_request(request)
+        self.checked_wire = wire
+        return checked
+
+    def recorded(self, plan: Mapping[str, Any], *, stopped: bool) -> dict[str, Any]:
+        if not stopped or self.checked_wire is None or plan.get("schema_version") != COMPLETE_TURN_PLAN_SCHEMA_VERSION:
+            return build_loopx_turn_host_request(plan)
+        # Assemble under the journal lock, keeping the live context projection.
+        request = _assemble_loopx_turn_host_request(plan)
+        assert_turn_host_request_version(request)
+        wire = turn_host_source_check_wire(request, operation="host_context")
+        if encode_rpc_json(wire) == self.checked_wire:
+            return captured_turn_host_input(request)
+        return _complete_loopx_turn_host_request(request)
+
 
 def _bounded(value: Any, *, limit: int) -> str:
     text = str(value or "").strip()
