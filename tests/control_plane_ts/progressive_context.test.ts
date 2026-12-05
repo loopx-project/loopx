@@ -278,6 +278,15 @@ test("ready work defers exact settlement authoring to the original capture", () 
   const detailRoot = "/interaction_contract/cli_channel/settlement_plan/ordered_steps/0";
   assert.deepEqual(pendingInboxSettlementSelectors(pending), [detailRoot + "/vision_authoring",
     detailRoot + "/optional_attachments", "/scheduler_hint/app_automation/host_action", "/scheduler_hint/app_automation/ack_hint"]);
+  const steady = {host_surface: "codex_app", host_action: "none",
+    host_action_contract: "skip_automation_update_when_apply_needed_false",
+    stateful_backoff: {schema_version: "app_automation_stateful_backoff_v0", apply_needed: false, ack_needed: false}};
+  assert.deepEqual(pendingInboxSettlementSelectors({...pending, scheduler_hint: {app_automation: steady}}),
+    [detailRoot + "/vision_authoring", detailRoot + "/optional_attachments", "/scheduler_hint/app_automation/host_action"]);
+  for (const app of [{...steady, host_surface: "other"}, {...steady, ack_hint: observed.ack_hint},
+    {...steady, stateful_backoff: {...steady.stateful_backoff, apply_needed: true}},
+    {...steady, stateful_backoff: {...steady.stateful_backoff, ack_needed: true}}])
+    assert.equal(pendingInboxSettlementSelectors({...pending, scheduler_hint: {app_automation: app}}), undefined);
   for (const changed of [payload, {...pending, autonomous_replan_obligation: {}},
     {...pending, interaction_contract: payload.interaction_contract},
     {...pending, selected_todo: {todo_id: "different"}},

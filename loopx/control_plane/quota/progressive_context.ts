@@ -364,16 +364,23 @@ export function pendingInboxSettlementSelectors(context: JsonObject): string[] |
   const appPath = ["scheduler_hint", "app_automation"];
   const app = jsonObject(at(context, appPath)), ack = jsonObject(app?.ack_hint), args = jsonObject(ack?.args);
   const binding = jsonObject(ack?.route_binding), identity = jsonObject(plan.identity)!;
-  if (app?.host_action !== "ack_observed_rrule_without_update"
-      || app.host_action_contract !== "quota_scheduler_ack_from_matching_host_observation"
-      || ack?.schema_version !== "app_automation_scheduler_ack_hint_v0" || ack.after !== "matching_host_rrule_observed"
-      || binding?.registry_bound !== true || binding.runtime_root_bound !== true || binding.turn_instance_bound !== true
-      || ack.execute !== true || ack.no_spend !== true || args?.host_match_observed !== true
-      || args.goal_id !== identity.goal_id || args.agent_id !== identity.agent_id
-      || args.turn_instance_id !== identity.turn_instance_id) return undefined;
+  const backoff = jsonObject(app?.stateful_backoff);
+  const settledSchedule = app?.host_surface === "codex_app" && app.host_action === "none"
+    && app.host_action_contract === "skip_automation_update_when_apply_needed_false"
+    && backoff?.schema_version === "app_automation_stateful_backoff_v0"
+    && backoff.apply_needed === false && backoff.ack_needed === false
+    && app.ack_hint == null && app.failure_hint == null && app.fallback_hint == null;
+  const boundAck = app?.host_action === "ack_observed_rrule_without_update"
+    && app.host_action_contract === "quota_scheduler_ack_from_matching_host_observation"
+    && ack?.schema_version === "app_automation_scheduler_ack_hint_v0" && ack.after === "matching_host_rrule_observed"
+    && binding?.registry_bound === true && binding.runtime_root_bound === true && binding.turn_instance_bound === true
+    && ack.execute === true && ack.no_spend === true && args?.host_match_observed === true
+    && args.goal_id === identity.goal_id && args.agent_id === identity.agent_id
+    && args.turn_instance_id === identity.turn_instance_id;
+  if (!settledSchedule && !boundAck) return undefined;
   const attachments = [...vision.path.slice(0, -1), "optional_attachments"];
   return [pointer(vision.path), ...(at(context, attachments) !== undefined ? [pointer(attachments)] : []),
-    pointer([...appPath, "host_action"]), pointer([...appPath, "ack_hint"])];
+    pointer([...appPath, "host_action"]), ...(boundAck ? [pointer([...appPath, "ack_hint"])] : [])];
 }
 
 function deferReadySettlementAuthoring(payload: JsonObject, deferred: JsonObject[],
