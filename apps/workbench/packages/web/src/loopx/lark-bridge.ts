@@ -213,10 +213,24 @@ export function parsePrivateConnections(payload: unknown): {
   connections: LarkBridgeConnection[];
   stopRecoveries: LarkStopRecovery[];
 } {
-  const p = rec(payload);
-  const revision = int(p.revision);
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+    throw new LarkBridgeError(
+      502,
+      'bridge_invalid_readback',
+      'Core returned an invalid Lark Bridge settings response; refresh before retrying.',
+    );
+  }
+  const p = payload as Raw;
+  if (typeof p.revision !== 'number' || !Number.isInteger(p.revision) || p.revision < 0 || !Array.isArray(p.connections)) {
+    throw new LarkBridgeError(
+      502,
+      'bridge_invalid_readback',
+      'Core returned an incomplete Lark Bridge settings response; refresh before retrying.',
+    );
+  }
+  const revision = p.revision;
   const appStewardBindingId = str(p.app_steward_binding_id);
-  const rawList = Array.isArray(p.connections) ? p.connections : [];
+  const rawList = p.connections;
   const connections: LarkBridgeConnection[] = rawList.flatMap((entry) => {
     const r = rec(entry);
     const bindingId = str(r.binding_id);
@@ -309,13 +323,30 @@ async function callBridge<T>(
     ...init,
     headers: { ...headers, ...(init.headers as Record<string, string> | undefined) },
   });
-  const json = (await res.json().catch(() => ({}))) as Raw;
   if (!res.ok) {
+    const json = rec(await res.json().catch(() => ({})));
     const code = str(json.error_code) ?? str(json.error) ?? `http_${res.status}`;
     const message = str(json.message) ?? str(json.error) ?? `HTTP ${res.status}`;
     throw new LarkBridgeError(res.status, code, message);
   }
-  return json as T;
+  let parsed: unknown;
+  try {
+    parsed = await res.json();
+  } catch {
+    throw new LarkBridgeError(
+      502,
+      'bridge_invalid_response',
+      'Core returned an invalid or truncated JSON response; refresh before retrying.',
+    );
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new LarkBridgeError(
+      502,
+      'bridge_invalid_response',
+      'Core returned an unexpected JSON payload; refresh before retrying.',
+    );
+  }
+  return parsed as T;
 }
 
 const PRIVATE_CONVERSATIONS_PATH = '/api/chat/lark/private-conversations';
@@ -458,7 +489,15 @@ export async function connectLarkBridge(
     const message = err instanceof Error ? err.message : String(err);
     throw new LarkBridgeError(status, code, message, status >= 500);
   }
-  const after = await fetchLarkBridgeSnapshot(token);
+  let after: LarkBridgeSnapshot;
+  try {
+    after = await fetchLarkBridgeSnapshot(token);
+  } catch (err) {
+    const status = err instanceof LarkBridgeError ? err.status : 502;
+    const code = err instanceof LarkBridgeError ? err.code : 'bridge_readback_failed';
+    const message = err instanceof Error ? err.message : String(err);
+    throw new LarkBridgeError(status, code, message, true);
+  }
   const confirmed = after.connections.some(
     (row) =>
       row.appRef === input.appRef &&
@@ -495,7 +534,15 @@ export async function disconnectLarkBridge(
     const message = err instanceof Error ? err.message : String(err);
     throw new LarkBridgeError(status, code, message, status >= 500);
   }
-  const after = await fetchLarkBridgeSnapshot(token);
+  let after: LarkBridgeSnapshot;
+  try {
+    after = await fetchLarkBridgeSnapshot(token);
+  } catch (err) {
+    const status = err instanceof LarkBridgeError ? err.status : 502;
+    const code = err instanceof LarkBridgeError ? err.code : 'bridge_disconnect_readback_failed';
+    const message = err instanceof Error ? err.message : String(err);
+    throw new LarkBridgeError(status, code, message, true);
+  }
   if (after.connections.some((row) => row.bindingId === bindingId)) {
     throw new LarkBridgeError(
       409,

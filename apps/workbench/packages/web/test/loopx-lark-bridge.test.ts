@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import {
+  LarkBridgeError,
   connectLarkBridge,
   disconnectLarkBridge,
   fetchLarkBridgeSnapshot,
@@ -247,6 +248,150 @@ test('LoopxLarkBridgeSettings renders steward + goal connections, inline disconn
       await tick();
     });
     assert.ok(textOf(renderer!.root).includes(t('loopx.bridge.coreDown')));
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('disconnectLarkBridge fails closed on missing connections or truncated JSON and retains last known UI state', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+
+  const existingRow = {
+    binding_id: 'bind-1',
+    app_ref: 'team-bot',
+    context_kind: 'project',
+    project_ref: 'proj-1',
+    project_title: 'LoopX Core',
+    context_available: true,
+    executor_endpoint_id: 'codex',
+    grant: 'workspace_write',
+    audience: 'owner',
+    group_count: 0,
+    goal_count: 1,
+    listener_status: 'listening',
+    pending_count: 0,
+    recovery_count: 0,
+  };
+
+  try {
+    // 1. Valid readback still containing binding -> bridge_disconnect_unconfirmed (maybeApplied=true)
+    let deleteCount = 0;
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (method === 'DELETE') {
+        deleteCount++;
+        return Response.json({ ok: true });
+      }
+      if (url.endsWith('/api/loopx/api/chat/lark/private-conversations')) {
+        return Response.json({ ok: true, revision: 2, app_steward_binding_id: null, connections: [existingRow], stop_recoveries: [] });
+      }
+      return Response.json({ ok: true, connections: [] });
+    };
+    await assert.rejects(
+      () => disconnectLarkBridge('tok', 'bind-1', 1),
+      (err: unknown) => err instanceof LarkBridgeError && err.code === 'bridge_disconnect_unconfirmed' && err.maybeApplied === true,
+    );
+    assert.equal(deleteCount, 1);
+
+    // 2. HTTP 200 with valid revision but missing connections array -> bridge_invalid_readback (must NOT confirm disconnect)
+    deleteCount = 0;
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (method === 'DELETE') {
+        deleteCount++;
+        return Response.json({ ok: true });
+      }
+      if (url.endsWith('/api/loopx/api/chat/lark/private-conversations')) {
+        return Response.json({ ok: true, revision: 2, app_steward_binding_id: null });
+      }
+      return Response.json({ ok: true, connections: [] });
+    };
+    await assert.rejects(
+      () => disconnectLarkBridge('tok', 'bind-1', 1),
+      (err: unknown) => err instanceof LarkBridgeError && err.code === 'bridge_invalid_readback' && err.maybeApplied === true,
+    );
+    assert.equal(deleteCount, 1);
+
+    // 3. HTTP 200 with truncated JSON body -> bridge_invalid_response (must NOT confirm disconnect)
+    deleteCount = 0;
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (method === 'DELETE') {
+        deleteCount++;
+        return Response.json({ ok: true });
+      }
+      if (url.endsWith('/api/loopx/api/chat/lark/private-conversations')) {
+        return new Response('{"ok":true,"revision":2,"connections":[', {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return Response.json({ ok: true, connections: [] });
+    };
+    await assert.rejects(
+      () => disconnectLarkBridge('tok', 'bind-1', 1),
+      (err: unknown) => err instanceof LarkBridgeError && err.code === 'bridge_invalid_response' && err.maybeApplied === true,
+    );
+    assert.equal(deleteCount, 1);
+
+    // 4. Component readback failure retains previously visible connection and displays error without clearing to empty state
+    let readCount = 0;
+    let uiDeleteCount = 0;
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.endsWith('/api/loopx/api/chat/lark/private-conversations') && method === 'GET') {
+        readCount++;
+        if (readCount === 1) {
+          return Response.json({ ok: true, revision: 5, app_steward_binding_id: null, connections: [existingRow], stop_recoveries: [] });
+        }
+        return Response.json({ ok: true, revision: 6, app_steward_binding_id: null });
+      }
+      if (url.endsWith('/api/loopx/api/chat/lark/connections') && method === 'GET') {
+        return Response.json({ ok: true, connections: [] });
+      }
+      if (url.endsWith('/api/loopx/api/chat/lark/private-conversations?response=minimal') && method === 'DELETE') {
+        uiDeleteCount++;
+        return Response.json({ ok: true });
+      }
+      if (url.includes('/api/chat/lark/apps')) return Response.json({ ok: true, apps: [] });
+      if (url.endsWith('/api/loopx/api/chat/projects')) return Response.json({ ok: true, projects: [] });
+      if (url.endsWith('/api/loopx/api/chat/capabilities')) return Response.json({ ok: true, adapters: [], lark_cli: { available: true } });
+      throw new Error(`unexpected ${method} ${url}`);
+    };
+
+    await act(async () => {
+      renderer = create(React.createElement(LoopxLarkBridgeSettings, { token: 'tok', failed: false }));
+      await tick();
+      await tick();
+    });
+    assert.ok(textOf(renderer!.root).includes('LoopX Core'));
+
+    const disconnectBtn = renderer!.root.findAllByType('button').find(b => textOf(b) === t('loopx.bridge.disconnect'));
+    assert.ok(disconnectBtn);
+    await act(async () => {
+      disconnectBtn.props.onClick();
+      await tick();
+    });
+    const confirmBtn = renderer!.root.findAllByType('button').find(b => textOf(b) === t('loopx.bridge.disconnectConfirmBtn'));
+    assert.ok(confirmBtn);
+    await act(async () => {
+      confirmBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+
+    const afterText = textOf(renderer!.root);
+    assert.equal(uiDeleteCount, 1);
+    assert.ok(afterText.includes('LoopX Core'), 'last known connection must remain visible on readback failure');
+    assert.ok(!afterText.includes(t('loopx.bridge.empty')), 'UI must not fall back to empty state on incomplete readback');
+    assert.ok(afterText.includes('incomplete Lark Bridge settings response'), 'UI must surface readback failure error');
   } finally {
     renderer?.unmount();
     globalThis.fetch = saved;
