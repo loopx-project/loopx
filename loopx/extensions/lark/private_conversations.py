@@ -1396,10 +1396,22 @@ class LarkPrivateConversations(
                 store.events_after(sid, tid, None)
                 if turn.get("error_code") in {"host_gate", "response_timeout", "resume_failed"} else []
             )
+            has_attachments = bool(
+                turn.get("attachments") or native.get("attachments") or record.get("attachments")
+            )
+            recovery_meta = _mapping(native.get("context_recovery") or record.get("context_recovery"))
+            exhausted_preparation = any(
+                isinstance(recovery_meta.get(key), int)
+                and not isinstance(recovery_meta.get(key), bool)
+                and recovery_meta.get(key) >= 3
+                for key in ("preparation_attempt", "quota_attempt", "routing_attempt")
+            )
             preparation_recovery = (
                 _mapping(record["source"]).get("private_human_message") is True
                 and _mapping(selected["binding"]).get("context_kind") in {"project", "steward"}
                 and not native.get("agent_target")
+                and not has_attachments
+                and not exhausted_preparation
             )
             return manager_failure_reply(turn, phase_events=events, preparation_recovery=preparation_recovery)[1] + " 原会话已保留。", False, None
         if turn["status"] == "completed":
