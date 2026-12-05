@@ -52,6 +52,13 @@ _OAR_TERMINAL_SESSION_ERRORS = frozenset({
 })
 
 
+def _segment_timeout() -> CodexChatTimeoutError:
+    return CodexChatTimeoutError(
+        "The managed host did not finish this segment within the channel timeout.",
+        gate=None, error_code=MANAGED_HOST_CHAT_TIMEOUT,
+    )
+
+
 def managed_dsh_chat_binding(
     environ: dict[str, str] | None = None, *, verify_installation: bool = False,
     module_probe: Callable[[str], bool] | None = None,
@@ -247,18 +254,14 @@ class DshChatAdapter:
                 {
                     "sessionKey": session_key,
                     "input": prompt,
-                    "timeoutMs": int(max(1.0, self.timeout_sec) * 1000),
+                    "timeoutMs": max(1, round(self.timeout_sec * 1000)),
                 },
                 on_event=on_stream_event,
                 timeout=self.timeout_sec + 15.0,
             )
         except OarHostError as exc:
             if exc.code == "oar_prompt_timeout" or exc.failure_kind == "executor_timeout":
-                raise CodexChatTimeoutError(
-                    "The managed host did not finish this segment within the channel timeout.",
-                    gate=None,
-                    error_code=MANAGED_HOST_CHAT_TIMEOUT,
-                ) from exc
+                raise _segment_timeout() from exc
             if exc.code in _OAR_TERMINAL_SESSION_ERRORS or exc.failure_kind == "transport_lost":
                 self._invalidate_oar_session(session_key)
             raise CodexChatAgentError(
@@ -269,6 +272,8 @@ class DshChatAdapter:
 
         raw_outcome = res.get("outcome")
         outcome: dict[str, Any] = raw_outcome if isinstance(raw_outcome, dict) else {}
+        if not slot.interrupted and res.get("kind") == "interrupted" and res.get("interrupted_by") == "timeout":
+            raise _segment_timeout()
         if slot.interrupted or res.get("kind") == "interrupted" or outcome.get("kind") in {"aborted", "interrupted"}:
             with self._slot_lock:
                 slot.interrupted = True
@@ -347,11 +352,7 @@ class DshChatAdapter:
         worker.start()
         worker.join(self.timeout_sec)
         if worker.is_alive():
-            raise CodexChatTimeoutError(
-                "The managed host did not finish this segment within the channel timeout.",
-                gate=None,
-                error_code=MANAGED_HOST_CHAT_TIMEOUT,
-            )
+            raise _segment_timeout()
         if failure:
             error = failure[0]
             if isinstance(error, CodexChatAgentError):

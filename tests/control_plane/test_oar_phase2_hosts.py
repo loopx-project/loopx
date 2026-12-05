@@ -357,6 +357,7 @@ def test_resume_without_identity_rejects_before_open(tmp_path):
 
 def _write_fake_oar_dsh_binary(
     target: Path, *, ignore_extra_patches: bool = False, drift_during_long_turn: bool = False,
+    turn_behavior: str = "reply",
 ) -> Path:
     from loopx.control_plane.runtime.node_probe import probe_node
 
@@ -370,6 +371,7 @@ import {{ randomUUID }} from "node:crypto";
 
 const IGNORE_EXTRA = {str(ignore_extra_patches).lower()};
 const LONG_TURN_DRIFT = {str(drift_during_long_turn).lower()};
+const TURN_BEHAVIOR = {json.dumps(turn_behavior)};
 const argv = process.argv.slice(2);
 if (argv.includes("--help")) {{
   process.stdout.write("Usage: dsh [options]\\nDeepSeek Harness CLI\\n");
@@ -515,6 +517,13 @@ function makeAgent(session, route) {{
           adapterDefaults: proposed.maxTokens === undefined ? {{ maxTokens: true }} : {{}},
         }};
         append("request/header", {{ header, reason: "initial", startsSeries: true }});
+        if (TURN_BEHAVIOR === "silent" || TURN_BEHAVIOR === "partial") {{
+          if (TURN_BEHAVIOR === "partial") {{
+            emit("agent/assistant-stream", {{ agent, frame: {{ attemptId: randomUUID(),
+              chunk: {{ type: "text-delta", text: "Unfinished response." }} }} }});
+          }}
+          return;
+        }}
         if (LONG_TURN_DRIFT) {{
           // Fill the 4096-record observation buffer after the mismatched request.
           for (let i = 0; i < 4100; i++) append("fixture/progress", {{ i }});
@@ -619,6 +628,45 @@ process.stdin.on("end", () => {{
     target.write_text(f"#!/bin/sh\nexec '{node_bin}' '{script_js}' \"$@\"\n", encoding="utf-8")
     target.chmod(0o755)
     return target
+
+
+@pytest.mark.parametrize("turn_behavior", ["silent", "partial"])
+def test_steward_dsh_deadline_persists_timed_out_without_committing_partial_answer(
+    tmp_path: Path, turn_behavior: str,
+) -> None:
+    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat_store import ChatSessionStore
+
+    binary = _write_fake_oar_dsh_binary(tmp_path / "dsh", turn_behavior=turn_behavior)
+    client = _scripted_client(tmp_path)
+    adapter = chat_dsh.DshChatAdapter(
+        objective="Deadline regression", work_dir=tmp_path, provider="deepseek-official",
+        model="fixture-model", reasoning_effort="high", timeout_sec=1.0,
+        runtime_bin=str(binary), oar_client=client,
+    )
+    store = ChatSessionStore(tmp_path / "chat")
+    controller = ChatRuntimeController(store=store, codex_bin="unused")
+    session = store.create_session(goal_id="sample", agent_id="dsh", adapter_kind="deepseek_harness_segment",
+                                   upstream_thread_id=adapter.upstream_thread_id, upstream_mode="chat")
+    sid = session["session_id"]
+    controller.adapters[sid] = adapter
+    try:
+        turn, _ = controller.submit_turn(session_id=sid, client_turn_id="deadline", message="run",
+                                         work_dir=tmp_path, objective="Deadline regression")
+        saved = controller.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=30)
+        assert saved["status"] == "timed_out"
+        assert saved["error_code"] == chat_dsh.MANAGED_HOST_CHAT_TIMEOUT
+        assert saved.get("response") is None
+        kinds = [row["kind"] for row in store.events_after(sid, turn["turn_id"], None)]
+        assert "answer.final" not in kinds
+        session_key = client.list_sessions()["sessions"][0]["session_key"]
+        records = client.read_records(session_key)["records"]
+        assert ("Unfinished response." in json.dumps(records)) == (turn_behavior == "partial")
+        assert not adapter.history
+    finally:
+        controller.close()
+        client.shutdown()
+        client.close_transport()
 
 
 from test_local_delegation import service as _delegation_service  # noqa: E402
