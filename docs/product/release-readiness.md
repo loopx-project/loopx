@@ -1381,6 +1381,11 @@ path, and canary route rather than as a user-facing release baseline.
   check the installation owner, and read back an existing Goal after updating.
   [Versioned upgrade guide](https://github.com/loopx-project/loopx/blob/v2.4.0/docs/product/releases/v2.4.0.md#upgrade).
 
+- `v2.4.1` release at commit
+  `30ac30eff01f4df3fece1d401eb661de4f1f4f7b` (2026-11-25):
+  patch release inheriting the `v2.4.0` series evaluation baseline
+  ([Published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.1)).
+
 When a new public release is promoted, add it here only after the matching tag,
 release note, stable ref, update path, and focused release canary agree.
 
