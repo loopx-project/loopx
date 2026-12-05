@@ -14,7 +14,10 @@ test('workspace discovery intersects Core write grants with local candidates', a
   const writable = join(root, 'writable');
   const alias = join(root, 'alias');
   const unknown = join(root, 'unknown');
+  const parent = join(root, 'parent');
+  const readonlyChild = join(parent, 'restricted');
   mkdirSync(join(checkout, '.git'), { recursive: true });
+  mkdirSync(readonlyChild, { recursive: true });
   mkdirSync(writable);
   mkdirSync(unknown);
   symlinkSync(writable, alias);
@@ -23,6 +26,8 @@ test('workspace discovery intersects Core write grants with local candidates', a
     { goal_workspace_ref: workspaceRef(checkout), grant: 'workspace_read' },
     { goal_workspace_ref: workspaceRef(realpathSync(homedir())), grant: 'workspace_write' },
     { title: unknown, grant: 'workspace_write' },
+    { goal_workspace_ref: workspaceRef(parent), grant: 'workspace_write' },
+    { goal_workspace_ref: workspaceRef(readonlyChild), grant: 'workspace_read' },
   ];
   const server = createServer((req, res) => {
     assert.equal(req.url, '/api/chat/projects');
@@ -32,5 +37,5 @@ test('workspace discovery intersects Core write grants with local candidates', a
   t.after(() => server.close());
   const core = new URL('http://127.0.0.1:' + (server.address() as AddressInfo).port);
   const cli = { command: [], cwd: root };
-  assert.deepEqual(await discoverWorkbenchRoots(cli, core, checkout, [unknown, homedir(), alias, writable]), [writable]);
+  assert.deepEqual(await discoverWorkbenchRoots(cli, core, checkout, [unknown, homedir(), alias, writable, parent, readonlyChild]), [writable]);
 });
