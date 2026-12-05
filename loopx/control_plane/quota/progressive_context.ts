@@ -379,8 +379,13 @@ export function pendingInboxSettlementSelectors(context: JsonObject): string[] |
       || ack.execute !== true || ack.no_spend !== true || args?.host_match_observed !== true
       || args.goal_id !== identity.goal_id || args.agent_id !== identity.agent_id
       || args.turn_instance_id !== identity.turn_instance_id) return undefined;
-  const attachments = [...vision.path.slice(0, -1), "optional_attachments"];
-  return [pointer(vision.path), ...(at(context, attachments) !== undefined ? [pointer(attachments)] : []),
+  const attachmentsPath = [...vision.path.slice(0, -1), "optional_attachments"];
+  const attachments = at(context, attachmentsPath);
+  // The exact built-in optional attachment has its own supporting route.
+  // Unknown or required attachments keep their existing disclosure.
+  const includeAttachments = attachments !== undefined
+    && !isDeepStrictEqual(attachments, [exploreResultWritebackAffordance()]);
+  return [pointer(vision.path), ...(includeAttachments ? [pointer(attachmentsPath)] : []),
     pointer([...appPath, "host_action"]), pointer([...appPath, "ack_hint"])];
 }
 

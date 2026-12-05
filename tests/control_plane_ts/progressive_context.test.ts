@@ -276,8 +276,17 @@ test("ready work defers exact settlement authoring to the original capture", () 
       {kind: "operator_inbox", capability_id: "manager-context", ordering: "before_work",
         source: "turn_start_capability_hook", hook_id: "manager.context_inbox", command: "read inbox"}]}}};
   const detailRoot = "/interaction_contract/cli_channel/settlement_plan/ordered_steps/0";
-  assert.deepEqual(pendingInboxSettlementSelectors(pending), [detailRoot + "/vision_authoring",
-    detailRoot + "/optional_attachments", "/scheduler_hint/app_automation/host_action", "/scheduler_hint/app_automation/ack_hint"]);
+  const schedulerFields = ["/scheduler_hint/app_automation/host_action", "/scheduler_hint/app_automation/ack_hint"];
+  assert.deepEqual(pendingInboxSettlementSelectors(pending), [detailRoot + "/vision_authoring", ...schedulerFields]);
+  for (const optional_attachments of [[{...explore, required: true}], [{...explore, future_obligation: "Read before use."}]]) {
+    const otherStep = {...step, optional_attachments};
+    const cli = pending.interaction_contract.cli_channel;
+    const other = {...pending, interaction_contract: {...pending.interaction_contract, cli_channel: {
+      ...cli, settlement_plan: {...cli.settlement_plan, ordered_steps: [otherStep]},
+    }}};
+    assert.deepEqual(pendingInboxSettlementSelectors(other), [detailRoot + "/vision_authoring",
+      detailRoot + "/optional_attachments", ...schedulerFields]);
+  }
   for (const changed of [payload, {...pending, autonomous_replan_obligation: {}},
     {...pending, interaction_contract: payload.interaction_contract},
     {...pending, selected_todo: {todo_id: "different"}},
