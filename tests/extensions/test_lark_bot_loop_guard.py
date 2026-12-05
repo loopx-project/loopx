@@ -634,10 +634,14 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
     guard_state["cooldown_until"] = None
     state_file.write_text(json.dumps(guard_state), encoding="utf-8")
 
+    untimed_preexisting = {
+        key: value for key, value in preexisting_event.items() if key != "create_time"
+    }
+    assert "create_time" not in untimed_preexisting
     preexisting_replay = runtime.process_lark_goal_topic_event(
         target_payload=fixture["targets"],
         binding_payloads=fixture["manager_bindings"],
-        event=preexisting_event,
+        event=untimed_preexisting,
         runtime_root=runtime_root,
         answer=answer,
         reply_runner=runner,

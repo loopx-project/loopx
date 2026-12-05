@@ -786,41 +786,50 @@ def ingest_lark_event_inbox(
     if not config["enabled"]:
         raise ValueError("lark event inbox is not enabled")
     inbox = config["inbox_path"]
-    existing_message_ids = {
-        event["message_id"]
-        for path in sorted(inbox.glob("*.json"))
-        if inbox.is_dir()
-        if path.name != "processed.json"
-        if (event := _event_from_file(path)) is not None
-    }
-    accepted: dict[str, dict[str, Any]] = {}
-    invalid_count = 0
-    duplicate_count = 0
-    for payload in events:
-        event = _event_from_payload(
-            payload,
-            bot_display_name=str(config["reply"].get("bot_display_name") or ""),
-            bot_app_id=str(config["reply"].get("bot_app_id") or ""),
-            bot_open_id=str(config["reply"].get("bot_open_id") or ""),
-            allow_text_addressing=config["capture_scope"] == "addressed_only",
+    lock = (
+        exclusive_file_lock(
+            inbox / ".state" / "settlement",
+            operation="ingest_lark_event_inbox",
         )
-        if event is None:
-            invalid_count += 1
-            continue
-        message_id = event["message_id"]
-        if message_id in existing_message_ids or message_id in accepted:
-            duplicate_count += 1
-            continue
-        accepted[message_id] = event
-
-    if execute and accepted:
-        inbox.mkdir(parents=True, exist_ok=True)
-        os.chmod(inbox, 0o700)
-        for event in accepted.values():
-            path = inbox / f"{event['message_id']}.json"
-            write_private_json_atomic(
-                path, {"schema_version": EVENT_SCHEMA_VERSION, **event},
+        if execute
+        else nullcontext()
+    )
+    with lock:
+        existing_message_ids = {
+            event["message_id"]
+            for path in sorted(inbox.glob("*.json"))
+            if inbox.is_dir()
+            if path.name != "processed.json"
+            if (event := _event_from_file(path)) is not None
+        }
+        accepted: dict[str, dict[str, Any]] = {}
+        invalid_count = 0
+        duplicate_count = 0
+        for payload in events:
+            event = _event_from_payload(
+                payload,
+                bot_display_name=str(config["reply"].get("bot_display_name") or ""),
+                bot_app_id=str(config["reply"].get("bot_app_id") or ""),
+                bot_open_id=str(config["reply"].get("bot_open_id") or ""),
+                allow_text_addressing=config["capture_scope"] == "addressed_only",
             )
+            if event is None:
+                invalid_count += 1
+                continue
+            message_id = event["message_id"]
+            if message_id in existing_message_ids or message_id in accepted:
+                duplicate_count += 1
+                continue
+            accepted[message_id] = event
+
+        if execute and accepted:
+            inbox.mkdir(parents=True, exist_ok=True)
+            os.chmod(inbox, 0o700)
+            for event in accepted.values():
+                path = inbox / f"{event['message_id']}.json"
+                write_private_json_atomic(
+                    path, {"schema_version": EVENT_SCHEMA_VERSION, **event},
+                )
     return {
         "ok": True,
         "schema_version": "lark_event_inbox_ingest_v0",
