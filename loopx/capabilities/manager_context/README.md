@@ -751,6 +751,10 @@ Use the same registry, runtime root, Goal and Agent for every page. The scoped
 MCP equivalent is `read_context(cursor=<next_cursor>)`; a call without arguments
 still reads the first page. A cursor survives process restart and removal or
 completion of its anchor request. It is a navigation position, not a grant.
+When resuming from a known request identity, use `read_context(request_id=<id>)`
+or the CLI's `read --request-id <id>`. The same receiver scope checks apply.
+This returns the selected request and its current receipts. Use the request ID
+by itself to select an entry.
 When the MCP runs inside a managed work Turn, the host-bound Turn identity is
 used for result delivery and is never accepted from model tool arguments.
 Each call checks current registration and records reads only for returned requests.
