@@ -32,6 +32,8 @@ from .agent import (
     agent_profile_prompt_projection,
     agent_profile_scopes,
     build_peer_identity_required_error,
+    heartbeat_caller_guidance,
+    heartbeat_guidance_argument,
     normalize_agent_scopes,
     render_peer_agent_scope_instruction,
 )
@@ -73,6 +75,7 @@ from ...project_prompt import (
     render_quota_guard_command,
     render_quota_spend_command,
     render_refresh_state_command,
+    shell_arg_for_host,
 )
 
 FINE_GRAINED_TURN_RULE = (
@@ -161,6 +164,28 @@ def _heartbeat_regeneration_commands(
         f"{command_prefix} heartbeat-prompt --{mode}{suffix}"
         for mode in ("full", "compact", "brief", "thin")
     )
+
+
+def _bind_caller_guidance(
+    commands: dict[str, str | None], *, goal_id: str, agent_id: str | None, scopes: list[str],
+    cli_bin: str, thin: bool, compact: bool, renderer: Any, runtime_profile: str | None,
+    scheduler_context: Any, permission: str | None, material: str | None,
+) -> tuple[str, dict[str, bool]]:
+    """Bind the App guard and its visible instructions to the same current inputs."""
+    app = runtime_profile == SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT.value or (
+        isinstance(scheduler_context, dict) and scheduler_context.get("host_surface") == HostSurface.CODEX_APP.value
+    )
+    guidance = heartbeat_caller_guidance(scopes, permission, material) if app else {}
+    if guidance:
+        suffix = " " + shell_arg_for_host(heartbeat_guidance_argument(guidance))
+        for key in ("quota_guard_command", "task_body_quota_guard_command"):
+            commands[key] = str(commands[key]) + suffix
+    thin_guard = bool(guidance) and renderer is render_thin_heartbeat_task_body
+    scope = render_peer_agent_scope_instruction(
+        goal_id=goal_id, agent_id=agent_id, agent_scopes=scopes, cli_bin=cli_bin,
+        thin=thin, compact=compact, scope_in_guard=thin_guard,
+    )
+    return scope, {"rules_in_guard": True} if thin_guard and (permission or material) else {}
 
 
 def _heartbeat_prompt_commands(
@@ -528,14 +553,6 @@ def build_heartbeat_prompt(
     capability_args = render_available_capability_args(
         normalized_available_capabilities
     )
-    agent_scope_instruction = render_peer_agent_scope_instruction(
-        goal_id=goal_id,
-        agent_id=normalized_agent_id,
-        agent_scopes=normalized_agent_scopes,
-        cli_bin=cli_bin,
-        compact=compact or brief,
-        thin=thin,
-    )
     commands = _heartbeat_prompt_commands(
         goal_id=goal_id,
         cli_bin=cli_bin,
@@ -570,6 +587,12 @@ def build_heartbeat_prompt(
         compact=compact,
         resumed_codex_session=resumed_codex_session,
         turn_instance_id=normalized_turn_instance_id,
+    )
+    agent_scope_instruction, caller_rule_kwargs = _bind_caller_guidance(
+        commands, goal_id=goal_id, agent_id=normalized_agent_id, scopes=normalized_agent_scopes,
+        cli_bin=cli_bin, thin=thin, compact=compact or brief, renderer=task_body_renderer,
+        runtime_profile=runtime_profile, scheduler_context=scheduler_execution_context,
+        permission=permission_rule, material=material_queue_rule,
     )
     reward_memory_rule_kwargs = _reward_memory_rule_kwargs(
         full=full,
@@ -610,6 +633,7 @@ def build_heartbeat_prompt(
             if is_antigravity_app and not (traex_visible_goal or ark_managed_agent_goal or native_goal_host)
             else {}
         ),
+        **caller_rule_kwargs,
         **reward_memory_rule_kwargs,
     )
     task_body = _finalize_heartbeat_task_body(

@@ -1426,6 +1426,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   if (!attentionSources.length) include(...requiredReadsPath);
   const workQuestion = object(object(channel?.work_context)?.stride_meta_goal);
   const measuredQuestion = object(workQuestion?.meta_goal)?.measurement_basis !== undefined;
+  include(...work, "caller_guidance");
   include(...work, "instruction");
   if (normalWork && workQuestion && !measuredQuestion) {
     include(...work, "stride_meta_goal");
