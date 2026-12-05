@@ -5,6 +5,7 @@ from contextlib import nullcontext
 import json
 import queue
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -43,10 +44,11 @@ class ResultClient:
 
     def prompt_stream(self, _params, *, on_event=None, timeout=None, idle_timeout=None, launch_guard=None):
         self.read_timeout = timeout
-        self.prompt_timeout_ms = _params.get("timeoutMs") if isinstance(_params, dict) else None
         self.idle_timeout = idle_timeout
         with launch_guard() if launch_guard is not None else nullcontext():
             self.guarded_dispatch = launch_guard is not None
+            resolved = _params() if callable(_params) else _params
+            self.prompt_timeout_ms = resolved.get("timeoutMs")
         if isinstance(self.result, Exception):
             raise self.result
         if on_event and self.result.get("text"):
@@ -318,10 +320,111 @@ def test_acp_timeout_reports_the_stream_deadline_without_a_second_abort(tmp_path
     with pytest.raises(CodexChatTimeoutError) as caught:
         adapter.start_turn("Status", lambda *_args: None)
     assert caught.value.error_code == "idle_timeout"
-    assert client.read_timeout == hard_limit + 15
-    assert client.prompt_timeout_ms == int(hard_limit * 1000)
+    assert 0 < client.read_timeout <= hard_limit
+    assert 0 < client.prompt_timeout_ms <= hard_limit * 1000
     assert client.idle_timeout == 0.25
     assert client.aborted == []
+
+
+def test_dsh_chat_keeps_visible_history_when_its_first_dispatch_expires(tmp_path, monkeypatch):
+    from loopx.hosts import oar_deadline
+
+    now = [100.0]
+    monkeypatch.setattr(oar_deadline, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    sent = []
+
+    class SlowFirstOpen(ResultClient):
+        def open_session(self, params, *, timeout):
+            assert 0 < timeout <= 0.05
+            if not self.opens:
+                now[0] += 0.5
+            return super().open_session(params)
+
+        def prompt_stream(self, params, **kwargs):
+            sent.append(params()["input"])
+            return self.result
+
+    client = SlowFirstOpen({"kind": "ended", "outcome": {"kind": "completed"}, "text": "Ready."})
+    adapter = dsh.DshChatAdapter(work_dir=tmp_path, objective="Remember this project.", provider="deepseek-official",
+                                 model="fixture", reasoning_effort="high", timeout_sec=0.05, oar_client=client,
+                                 history=[{"role": "user", "content": "Prior request."}])
+    with pytest.raises(CodexChatTimeoutError) as timeout:
+        adapter.start_turn("Late question", lambda *_: None)
+    assert timeout.value.error_code == dsh.MANAGED_HOST_CHAT_TIMEOUT
+    assert client.closed == ["fixture-handle"] and sent == []
+    assert adapter.start_turn("Retry", lambda *_: None)["message"] == "Ready."
+    assert len(client.opens) == 2
+    assert len(sent) == 1 and "Prior request." in sent[0]
+
+
+@pytest.mark.parametrize("agent", ["acp", "dsh"])
+def test_chat_hard_limit_prevents_dispatch_after_a_slow_stream_connection(tmp_path, agent):
+    from loopx.hosts.oar_client import OarSessionClient
+
+    client = OarSessionClient(runtime_dir=tmp_path / "host", allow_scripted_runtime=True)
+    try:
+        opened = client.open_session({
+            "runtimeId": "scripted", "cwd": str(tmp_path),
+            "scriptedTurns": [{"text": "First native turn."}, {"text": "Second native turn."}],
+        })
+        native_id, key = str(opened["native_session_id"]), str(opened["session_key"])
+        if agent == "acp":
+            adapter = acp.ACPStdioAdapter(process=None, messages=queue.Queue(), session_id=native_id,
+                                          work_dir=tmp_path, agent_work_dir=tmp_path, agent_capabilities={},
+                                          _oar_client=client, _oar_session_key=key, hard_timeout_sec=0.05)
+            expected_timeout = "hard_timeout"
+        else:
+            adapter = dsh.DshChatAdapter(work_dir=tmp_path, objective="Help", provider="deepseek-official",
+                                         model="fixture", reasoning_effort="high", timeout_sec=0.05, oar_client=client)
+            adapter.session_id, adapter._oar_session_key = native_id, key
+            expected_timeout = dsh.MANAGED_HOST_CHAT_TIMEOUT
+        # Endpoint refresh is serialized across callers. A finite hard limit
+        # must also cover the wait for that shared connection.
+        client._endpoint_lock.acquire()
+        unlock = threading.Timer(0.45, client._endpoint_lock.release)
+        unlock.start()
+        try:
+            with pytest.raises(CodexChatTimeoutError) as timed_out:
+                adapter.start_turn("Should expire before dispatch", lambda *_: None)
+            assert timed_out.value.error_code == expected_timeout
+        finally:
+            unlock.join()
+        if agent == "acp":
+            adapter.hard_timeout_sec = 2
+        else:
+            adapter.timeout_sec = 2
+        assert adapter.start_turn("Retry", lambda *_: None)["message"] == "First native turn."
+    finally:
+        client.shutdown()
+        client.close_transport()
+
+
+def test_acp_stream_receipt_timeout_releases_the_native_turn_for_retry(tmp_path):
+    from loopx.hosts.oar_client import OarSessionClient
+
+    client = OarSessionClient(runtime_dir=tmp_path / "host", allow_scripted_runtime=True)
+    try:
+        opened = client.open_session({
+            "runtimeId": "scripted", "cwd": str(tmp_path),
+            "scriptedTurns": [{"thought": "working", "chunks": ["late"], "chunkDelayMs": 3_000},
+                              {"text": "Ready for the next question."}],
+        })
+        key = str(opened["session_key"])
+        adapter = acp.ACPStdioAdapter(process=None, messages=queue.Queue(), session_id=str(opened["native_session_id"]),
+                                      work_dir=tmp_path, agent_work_dir=tmp_path, agent_capabilities={},
+                                      _oar_client=client, _oar_session_key=key, idle_timeout_sec=6)
+
+        def timeout_on_native_activity(kind, payload):
+            if kind == "agent.phase" and payload["label"] == "ACP Agent 正在分析":
+                raise TimeoutError("event storage timed out")
+
+        with pytest.raises(CodexChatTimeoutError):
+            adapter.start_turn("First question", timeout_on_native_activity)
+        assert client.session_telemetry(key, status_only=True)["status"]["kind"] == "idle"
+        assert adapter.start_turn("Next question", lambda *_args: None)["message"] == "Ready for the next question."
+    finally:
+        client.shutdown()
+        client.close_transport()
 
 
 def test_custom_acp_arguments_retain_the_exact_stdio_invocation(tmp_path, monkeypatch):
@@ -659,12 +762,12 @@ def test_dsh_chat_does_not_duplicate_history_on_reused_oar_session(tmp_path):
     sent_prompts: list[str] = []
 
     class CapturingDshClient(ResultClient):
-        def open_session(self, _params):
+        def open_session(self, _params, *, timeout=None):
             return {"session_key": "dsh-sk-1", "native_session_id": "dsh-native-1"}
 
         def prompt_stream(self, params, *, on_event=None, timeout=None):
             del on_event, timeout
-            sent_prompts.append(str(params.get("input") or ""))
+            sent_prompts.append(str(params().get("input") or ""))
             return {
                 "kind": "ended",
                 "outcome": {"kind": "completed"},

@@ -896,7 +896,8 @@ class OarSessionClient:
         except TimeoutError as exc:
             raise OarHostError("oar_prompt_timeout", "OAR prompt connection timed out", failure_kind="executor_timeout") from exc
         buf = bytearray()
-        session_key = ""
+        dispatched_target: tuple[str, str] | None = None
+        timed_out = False
         try:
             with launch_guard() if launch_guard is not None else nullcontext():
                 if hard_deadline is not None:
@@ -922,6 +923,8 @@ class OarSessionClient:
                 wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
                 if hard_deadline is not None:
                     sock.settimeout(_rpc_timeout(self._timeout, hard_deadline))
+                if session_key and turn_id:
+                    dispatched_target = (session_key, turn_id)
                 sock.sendall(wire)
             now = time.monotonic()
             idle_deadline = (now + idle_timeout) if idle_timeout is not None else None
@@ -931,11 +934,7 @@ class OarSessionClient:
                 hard_expired = hard_deadline is not None and now >= hard_deadline
                 idle_expired = nl < 0 and idle_deadline is not None and now >= idle_deadline
                 if hard_expired or idle_expired:
-                    if session_key and turn_id:
-                        try:
-                            self.abort(session_key, expected_turn_id=turn_id, timeout=0.25)
-                        except Exception:
-                            pass
+                    timed_out = True
                     if hard_expired:
                         raise OarHostError(
                             "oar_prompt_timeout", "OAR prompt timed out waiting for turn completion",
@@ -981,6 +980,7 @@ class OarSessionClient:
                     continue
                 return _decode_result(decoded)
         except TimeoutError as exc:
+            timed_out = True
             raise OarHostError(
                 "oar_prompt_timeout",
                 "OAR prompt timed out waiting for turn completion",
@@ -988,6 +988,12 @@ class OarSessionClient:
             ) from exc
         finally:
             _close_quietly(sock)
+            if timed_out and dispatched_target is not None:
+                session_key, turn_id = dispatched_target
+                try:
+                    self.abort(session_key, expected_turn_id=turn_id, timeout=0.25)
+                except Exception:
+                    pass
 
     def health(self) -> dict[str, object]:
         return self._call_control("oar.health")

@@ -33,7 +33,7 @@ from ..chat_agent import (
     _host_tool_gate,
     _reader,
 )
-from ..hosts.oar_deadline import oar_timeout_ms
+from ..hosts.oar_deadline import OarTurnDeadline
 from ..hosts.oar_client import (
     OarHostError,
     OarSessionClient,
@@ -643,6 +643,7 @@ class ACPStdioAdapter:
 
     def _start_turn_via_oar(self, message: str, event_sink: EventSink) -> dict[str, Any]:
         assert self._oar_client is not None and self._oar_session_key is not None
+        deadline = OarTurnDeadline(self.hard_timeout_sec)
         event_sink("turn.started", {"upstream_turn_id": self.session_id})
         event_sink("agent.phase", {"label": f"正在连接 {self._oar_runtime_id or 'ACP'} Agent"})
         parts: list[str] = []
@@ -680,21 +681,19 @@ class ACPStdioAdapter:
             "sessionKey": self._oar_session_key,
             "input": _turn_prompt(message, execution_mode=self.execution_mode),
         }
-        if self.hard_timeout_sec is not None:
-            prompt_payload["timeoutMs"] = oar_timeout_ms(self.hard_timeout_sec)
-        started_at = time.monotonic()
-        stream_timeout = self.hard_timeout_sec + 15.0 if self.hard_timeout_sec is not None else None
         try:
             res = self._oar_client.prompt_stream(
-                prompt_payload,
+                (lambda: deadline.prompt_params(prompt_payload)) if self.hard_timeout_sec is not None else prompt_payload,
                 on_event=on_event,
-                timeout=stream_timeout,
+                timeout=deadline.remaining(),
                 idle_timeout=self.idle_timeout_sec,
             )
+            deadline.remaining()
         except OarHostError as exc:
             if exc.code == "oar_prompt_timeout" or exc.failure_kind == "executor_timeout":
                 # The streaming client has already handled cancellation for this turn.
-                hard_expired = self.hard_timeout_sec is not None and time.monotonic() - started_at >= self.hard_timeout_sec
+                hard_expired = (exc.code != "oar_idle_timeout" and deadline.expires_at is not None
+                                and time.monotonic() >= deadline.expires_at)
                 error_code = "hard_timeout" if hard_expired else "idle_timeout"
                 summary = "ACP Chat turn reached its hard time limit." if hard_expired else "ACP Chat turn stopped producing activity."
                 raise CodexChatTimeoutError(

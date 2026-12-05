@@ -134,7 +134,8 @@ def test_expired_prompt_sends_fenced_abort_with_shared_control_channel_busy(tmp_
         client.close_transport()
 
 
-def test_expired_reader_without_a_turn_id_leaves_the_next_clients_turn_running(tmp_path: Path) -> None:
+@pytest.mark.parametrize("receipt_timeout", [False, True])
+def test_expired_reader_without_a_turn_id_leaves_the_next_clients_turn_running(tmp_path: Path, receipt_timeout) -> None:
     first = OarSessionClient(runtime_dir=tmp_path, allow_scripted_runtime=True)
     second = OarSessionClient(runtime_dir=tmp_path, allow_scripted_runtime=True)
     held, release = threading.Event(), threading.Event()
@@ -143,6 +144,8 @@ def test_expired_reader_without_a_turn_id_leaves_the_next_clients_turn_running(t
         if event.get("kind") == "turn_ended":
             held.set()
             assert release.wait(5)
+            if receipt_timeout:
+                raise TimeoutError("event receipt timed out")
 
     try:
         session = first.open_session({

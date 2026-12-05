@@ -1094,13 +1094,13 @@ def test_dsh_chat_oar_tracks_active_slot_and_suppresses_interrupted_partial_text
     stream_calls: list[dict[str, object]] = []
 
     class BlockingOarClient:
-        def open_session(self, params: dict[str, object]) -> dict[str, object]:
-            del params
+        def open_session(self, params: dict[str, object], *, timeout=None) -> dict[str, object]:
+            del params, timeout
             return {"session_key": "dsh-oar-slot-1", "native_session_id": "dsh-native-slot-1"}
 
-        def prompt_stream(self, params: dict[str, object], *, on_event=None, timeout=None) -> dict[str, object]:
+        def prompt_stream(self, params, *, on_event=None, timeout=None) -> dict[str, object]:
             del timeout
-            stream_calls.append(dict(params))
+            stream_calls.append(params())
             started.set()
             release.wait(5.0)
             if on_event is not None:

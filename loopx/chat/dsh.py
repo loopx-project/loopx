@@ -31,6 +31,7 @@ from ..hosts.dsh.turn_host_adapter import (
     terminal_error_reason,
     terminal_output_budget_state,
 )
+from ..hosts.oar_deadline import OarTurnDeadline
 from ..hosts.oar_client import (
     OAR_TERMINAL_SESSION_REJECTIONS, OarHostError, OarSessionClient, default_oar_client,
     is_oar_root_event, oar_execution_engine_selected,
@@ -155,8 +156,10 @@ class DshChatAdapter:
         )
         return f"{self.objective.strip()}{history_block}\n\n{_turn_prompt(message)}"
 
-    def _claim_segment_slot(self) -> _SegmentSlot:
+    def _claim_segment_slot(self, turn_deadline: OarTurnDeadline | None) -> _SegmentSlot:
         deadline = time.monotonic() + SEGMENT_HANDOFF_GRACE_SEC
+        if turn_deadline is not None and turn_deadline.expires_at is not None:
+            deadline = min(deadline, turn_deadline.expires_at)
         while True:
             with self._slot_lock:
                 previous = self._slot
@@ -168,6 +171,8 @@ class DshChatAdapter:
                 prev_done = previous.done
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if turn_deadline is not None and deadline == turn_deadline.expires_at:
+                    raise _segment_timeout()
                 raise CodexChatAgentError(
                     "The managed host is still running the previous segment; "
                     "a second executor for this binding is refused.",
@@ -185,6 +190,7 @@ class DshChatAdapter:
         budget: Mapping[str, Any],
         event_sink: EventSink,
         slot: _SegmentSlot,
+        deadline: OarTurnDeadline,
     ) -> dict[str, Any]:
         client = self.oar_client or default_oar_client()
         segment_env = {**dict(self.credential or {}), **STEWARD_SEGMENT_ENV}
@@ -205,7 +211,7 @@ class DshChatAdapter:
                 runtime_bin=self.runtime_bin,
                 env=segment_env,
             )
-            opened = client.open_session(open_params)
+            opened = deadline.open(client, open_params, startup_timeout=65)
             session_key = str(opened["session_key"])
             native_id = str(opened.get("native_session_id") or "")
             with self._slot_lock:
@@ -243,19 +249,24 @@ class DshChatAdapter:
             elif kind == "reasoning":
                 event_sink("agent.phase", {"phase": "managed_host_segment", "label": "正在分析问题"})
 
+        prepared = False
+
+        def prepare_prompt() -> dict[str, object]:
+            nonlocal prepared
+            payload = deadline.prompt_params({"sessionKey": session_key, "input": prompt})
+            prepared = True
+            return payload
+
         try:
-            res = client.prompt_stream(
-                {
-                    "sessionKey": session_key,
-                    "input": prompt,
-                    "timeoutMs": max(1, round(self.timeout_sec * 1000)),
-                },
-                on_event=on_stream_event,
-                timeout=self.timeout_sec + 15.0,
-            )
+            res = client.prompt_stream(prepare_prompt, on_event=on_stream_event, timeout=deadline.remaining())
+            deadline.remaining()
         except OarHostError as exc:
-            if exc.code == "oar_prompt_timeout" or exc.failure_kind == "executor_timeout":
-                raise _segment_timeout() from exc
+            if exc.failure_kind == "executor_timeout" or exc.code == "oar_prompt_timeout":
+                if not reusing_session and not prepared:
+                    # A fresh session never received the visible history. Reopen
+                    # it on retry so the first submitted prompt still carries it.
+                    self._invalidate_oar_session(client, session_key, deadline=deadline)
+                raise
             if exc.code in OAR_TERMINAL_SESSION_REJECTIONS or exc.failure_kind == "transport_lost":
                 self._invalidate_oar_session(client, session_key)
             raise CodexChatAgentError(
@@ -359,7 +370,8 @@ class DshChatAdapter:
         return outcome
 
     def start_turn(self, message: str, event_sink: EventSink) -> dict[str, Any]:
-        slot = self._claim_segment_slot()
+        deadline = OarTurnDeadline(self.timeout_sec) if self._uses_oar() else None
+        slot = self._claim_segment_slot(deadline)
         try:
             budget = dsh_output_token_budget(self.max_tokens)
             if not budget["valid"]:
@@ -371,8 +383,8 @@ class DshChatAdapter:
             event_sink("turn.started", {"upstream_turn_id": self.session_id})
             event_sink("agent.phase", {"phase": "managed_host_segment", "label": "正在托管宿主上处理"})
             outcome = (
-                self._run_oar_turn(message, budget, event_sink, slot)
-                if self._uses_oar()
+                self._run_oar_turn(message, budget, event_sink, slot, deadline)
+                if deadline is not None
                 else self._run_custom_runner(self._prompt(message), budget, slot)
             )
             if terminal_error_reason(outcome) is not None:
@@ -411,6 +423,10 @@ class DshChatAdapter:
                 event_sink("answer.delta", {"text": str(response.get("message") or "")})
             event_sink("answer.final", {"response": response})
             return response
+        except OarHostError as exc:
+            if exc.failure_kind == "executor_timeout" or exc.code == "oar_prompt_timeout":
+                raise _segment_timeout() from exc
+            raise
         finally:
             with self._slot_lock:
                 slot.active = False
@@ -429,7 +445,9 @@ class DshChatAdapter:
             except Exception:
                 pass
 
-    def _invalidate_oar_session(self, client: OarSessionClient, session_key: str) -> None:
+    def _invalidate_oar_session(
+        self, client: OarSessionClient, session_key: str, *, deadline: OarTurnDeadline | None = None,
+    ) -> None:
         with self._slot_lock:
             if self._oar_session_key != session_key:
                 return
@@ -437,7 +455,10 @@ class DshChatAdapter:
             self._oar_unhealthy = True
         try:
             # The executor may have exited while its session is still registered on Core.
-            client.close_session(session_key, existing_host_only=True)
+            if deadline is None:
+                client.close_session(session_key, existing_host_only=True)
+            else:
+                deadline.close(client, session_key)
         except (OarHostError, OSError):
             pass
 
