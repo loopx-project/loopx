@@ -23,3 +23,21 @@ def test_code_mode_example_keeps_pending_handles_and_failed_output():
     completed = subprocess.run([node, "-e", script, json.dumps(results)],
                                capture_output=True, text=True, check=True, timeout=10)
     assert json.loads(completed.stdout) == [results[0]["output"], results[1], results[2]]
+
+
+def test_project_replan_semantics_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.work_items import replan_semantics_codec
+
+    revisions: list[object] = []
+
+    def _spy(method: str, params: dict, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"decision": "ok"}
+
+    monkeypatch.setattr(replan_semantics_codec, "effect_runtime_result", _spy)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    result = replan_semantics_codec.project_replan_semantics({"goal_id": "goal-1"})
+    assert result == {"decision": "ok"}
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
