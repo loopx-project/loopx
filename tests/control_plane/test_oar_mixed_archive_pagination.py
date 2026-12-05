@@ -9,6 +9,37 @@ from loopx.chat_store import ChatSessionStore
 from loopx.hosts.oar_client import OarHostError, OarSessionClient
 
 
+def test_degraded_archive_pages_native_records_with_its_failure_metadata(tmp_path: Path) -> None:
+    db = tmp_path / "state" / "sessions.sqlite"
+    client = OarSessionClient(runtime_dir=tmp_path / "host", sessions_db_path=db, allow_scripted_runtime=True)
+    try:
+        key = "partial"
+        opened = client.open_session({"sessionKey": key, "runtimeId": "scripted", "cwd": str(tmp_path)})
+        client.close_session(key)
+        native = opened["native_session_id"]
+        missing = list(range(1000))
+        health = {"degraded": True, "failedRecordCount": len(missing), "failedRecordSeqs": missing,
+                  "lastError": "storage unavailable"}
+        with sqlite3.connect(db) as saved:
+            saved.execute("DELETE FROM oar_records WHERE session_key = ?", (key,))
+            saved.execute("UPDATE oar_sessions SET archive_health = ? WHERE session_key = ?", (json.dumps(health), key))
+            for seq in (1000, 1001):
+                event = {"seq": seq, "sessionId": native, "agentPath": [], "kind": "frame",
+                         "body": {"native": {"text": "x" * (8 * 1024 * 1024 - 1024)}, "events": []}}
+                saved.execute("INSERT INTO oar_records VALUES (?, ?, ?, 'frame', ?, 0)",
+                              (key, seq, native, json.dumps(event, separators=(",", ":"))))
+        page = client.read_persisted_session(key)
+        assert [row["seq"] for row in page["records"]] == [1000]
+        assert page["next_after_seq"] == 1000
+        assert page["persistence"]["failed_record_seqs"] == missing
+        tail = client.read_persisted_session(key, after_seq=page["next_after_seq"])
+        assert [row["seq"] for row in tail["records"]] == [1001]
+        assert tail["next_after_seq"] is None
+        assert tail["persistence"] == page["persistence"]
+    finally:
+        client.shutdown()
+
+
 def test_imported_archive_pages_both_histories_independently(tmp_path: Path) -> None:
     chat = ChatSessionStore(tmp_path / "chat")
     key = "imported"

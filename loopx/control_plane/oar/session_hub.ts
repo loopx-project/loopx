@@ -1798,7 +1798,7 @@ export class OarSessionHub {
     for (const record of entry.records) if (record.seq > afterSeq) yield record;
   }
 
-  readRecords(params: ReadRecordsParams) {
+  readRecords(params: ReadRecordsParams, responseBudget?: number) {
     const afterSeq = params.afterSeq ?? -1;
     const limit = Math.max(1, Math.min(2_000, params.limit ?? 500));
     const entry = this.sessions.get(params.sessionKey);
@@ -1832,7 +1832,7 @@ export class OarSessionHub {
             ...(params.includeTasks ? { tasks } : {}),
           };
           const rows = this.sessionStore.recordJsonBetween(params.sessionKey, afterSeq, lastSeq);
-          return { ...metadata, ...oarRecordPage(rows, lastSeq, limit, remainingOarRecordBytes(metadata)) };
+          return { ...metadata, ...oarRecordPage(rows, lastSeq, limit, remainingOarRecordBytes(metadata, responseBudget)) };
         }
       }
       throw new EffectRuntimeRequestError(
@@ -1867,7 +1867,7 @@ export class OarSessionHub {
       ...(params.includeTasks ? { tasks: entry.tasks } : {}),
     };
     const rows = this.liveRecordStream(entry, afterSeq);
-    return { ...metadata, ...oarRecordPage(rows, lastSeq, limit, remainingOarRecordBytes(metadata)) };
+    return { ...metadata, ...oarRecordPage(rows, lastSeq, limit, remainingOarRecordBytes(metadata, responseBudget)) };
   }
 
   private archivePersistence(key: string) {
@@ -1911,6 +1911,7 @@ export class OarSessionHub {
     }
     const result = this.sessionStore.readSessionWithLegacyFallback(sessionKey, {
       legacyChatSessionsDir: options.legacyChatSessionsDir ?? this.legacyChatSessionsDir,
+      persistence: this.archivePersistence(sessionKey),
       legacyOffset: options.legacyOffset,
       afterSeq: options.afterSeq,
       limit: options.limit,
@@ -1921,7 +1922,7 @@ export class OarSessionHub {
         "oar_session_not_found",
       );
     }
-    return result.source === "sqlite" ? { ...result, persistence: this.archivePersistence(sessionKey) } : { ...result };
+    return { ...result };
   }
 
   async closeSession(sessionKey: string): Promise<Record<string, unknown>> {

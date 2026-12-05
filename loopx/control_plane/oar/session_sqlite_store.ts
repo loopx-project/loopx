@@ -52,6 +52,7 @@ export interface DualReadSessionResult {
   readonly session_key: string;
   readonly resumable_thread_id: string | null;
   readonly session: Record<string, unknown>;
+  readonly persistence?: Readonly<Record<string, unknown>>;
   readonly records: readonly RawEvent[];
   readonly next_after_seq: number | null;
   readonly legacy_messages: readonly Record<string, unknown>[];
@@ -583,7 +584,13 @@ export class OarSessionSqliteStore {
    */
   readSessionWithLegacyFallback(
     sessionKey: string,
-    options: { readonly legacyChatSessionsDir?: string; readonly afterSeq?: number; readonly limit?: number; readonly legacyOffset?: number } = {},
+    options: {
+      readonly legacyChatSessionsDir?: string;
+      readonly afterSeq?: number;
+      readonly limit?: number;
+      readonly legacyOffset?: number;
+      readonly persistence?: DualReadSessionResult["persistence"];
+    } = {},
   ): DualReadSessionResult | null {
     const { legacyChatSessionsDir: legacyRoot, legacyOffset } = options;
     const offset = legacyOffset ?? 0;
@@ -600,6 +607,7 @@ export class OarSessionSqliteStore {
       session_key: sessionKey,
       resumable_thread_id: sqlite ? sqlite.native_session_id : old!.upstreamThreadId,
       session: sqlite ? { ...sqlite } : old!.session,
+      ...(sqlite && options.persistence ? { persistence: options.persistence } : {}),
     } as const;
     const budget = remainingOarRecordBytes(base);
     const { records, next_after_seq } = sqlite && legacyOffset === undefined

@@ -539,7 +539,8 @@ function reconcileInFlightDispatchFromRecords(
   let afterSeq = -1;
   try {
     while (true) {
-      const page = hub.readRecords({ sessionKey, afterSeq, limit: 2_000 });
+      // Reconciliation runs in this process and can inspect native events larger than an RPC frame.
+      const page = hub.readRecords({ sessionKey, afterSeq, limit: 2_000 }, Infinity);
       if (page.native_session_id !== inFlight.sessionId) return "uncertain";
       records.push(...page.records);
       const lastRead = page.records.at(-1)?.seq;

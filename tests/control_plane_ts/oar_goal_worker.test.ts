@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { scriptedRuntime } from "@botiverse/oar/testing";
 
 import {
   buildGoalQuotaArgs,
@@ -570,6 +571,25 @@ test("runOarGoalWorker persists native session and inFlightDispatch before waiti
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("in-process goal reconciliation reads terminal evidence beyond an oversized native record", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-large-reconciliation-"));
+  const runtime = scriptedRuntime({ turn: turn => { turn.say("x".repeat(16 * 1024 * 1024)); } });
+  const hub = new OarSessionHub({ runtimeResolver: async () => runtime });
+  t.after(async () => { await hub.disposeAll(); await rm(dir, { recursive: true, force: true }); });
+  const send = hub.sendPrompt.bind(hub);
+  const dispatch = t.mock.method(hub, "sendPrompt", async (params: Parameters<typeof send>[0]) => {
+    await send(params);
+    return { kind: "interrupted", outcome: { kind: "interrupted" } };
+  });
+  let decisions = 0;
+  const result = await runOarGoalWorker({ hub, runtimeId: "scripted", goalId: "large-reconciliation",
+    directory: dir, stateDir: dir, taskBody: "report the result",
+    quotaProbe: async () => ++decisions === 1 ? runNowDecision() : terminalDecision() });
+  assert.equal(result.kind, "completed");
+  assert.equal(result.turns, 1);
+  assert.equal(dispatch.mock.callCount(), 1);
 });
 
 test("runOarGoalWorker refreshes lease during prompts and waits and aborts immediately when lease is lost", { timeout: 10_000 }, async (t) => {

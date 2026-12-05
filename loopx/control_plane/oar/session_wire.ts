@@ -9,8 +9,9 @@ export function encodeOarCollection(_key: string, value: unknown): unknown {
 
 // Leave envelope space below the Python client's 16 MiB NDJSON frame limit.
 export const OAR_RESPONSE_BUDGET = 16 * 1024 * 1024 - 1024;
-export function remainingOarRecordBytes(metadata: object): number {
-  const available = OAR_RESPONSE_BUDGET - Buffer.byteLength(JSON.stringify(metadata, encodeOarCollection));
+export function remainingOarRecordBytes(metadata: object, responseBudget = OAR_RESPONSE_BUDGET): number {
+  if (responseBudget === Infinity) return Infinity;
+  const available = responseBudget - Buffer.byteLength(JSON.stringify(metadata, encodeOarCollection));
   if (available <= 0) throw new EffectRuntimeRequestError("OAR response metadata or requested projections exceed the response limit", "response_too_large");
   return available;
 }
