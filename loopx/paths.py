@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
 import re
 import stat
@@ -22,6 +23,44 @@ RESTORED_RUNTIME_MARKER = ".loopx-restored-inert"
 GLOBAL_REGISTRY_FILENAME = "registry.global.json"
 SHELL_DEFAULT_GLOBAL_REGISTRY = '"$HOME/.loopx/registry.global.json"'
 SHELL_LEGACY_GLOBAL_REGISTRY = '"$HOME/.codex/loopx/registry.global.json"'
+OPERATION_DELIVERY_JOURNAL_DIR_ENV = "LOOPX_OPERATION_DELIVERY_JOURNAL_DIR"
+
+
+def operation_delivery_journal_roots(
+    runtime_root: Path, *, configured_directory: str | None = None,
+) -> tuple[Path, ...]:
+    """Return the historical location and the selected journal, in that order."""
+    runtime = runtime_root.expanduser().resolve()
+    legacy = runtime.parent / f".{runtime.name}-operation-delivery"
+    configured = (
+        os.environ.get(OPERATION_DELIVERY_JOURNAL_DIR_ENV, "")
+        if configured_directory is None else configured_directory
+    )
+    if not configured:
+        return (legacy,)
+    directory = Path(configured).expanduser()
+    if not directory.is_absolute():
+        raise ValueError(f"{OPERATION_DELIVERY_JOURNAL_DIR_ENV} must be an absolute directory")
+    namespace = hashlib.sha256(os.fsencode(runtime)).hexdigest()
+    selected = directory.resolve() / f"operation-delivery-{namespace}"
+    if selected.resolve().is_relative_to(runtime):
+        raise ValueError(f"{OPERATION_DELIVERY_JOURNAL_DIR_ENV} must retain the journal outside the runtime snapshot")
+    return legacy, selected
+
+
+def operation_delivery_journal_root(runtime_root: Path) -> Path:
+    """Locate the dispatch journal that must survive recovery of a runtime."""
+    return operation_delivery_journal_roots(runtime_root)[-1]
+
+
+def operation_delivery_route_directory(runtime_root: Path) -> Path:
+    """Locate the account's journal binding independently of the restored runtime."""
+    runtime = runtime_root.expanduser().resolve()
+    namespace = hashlib.sha256(os.fsencode(runtime)).hexdigest()
+    directory = Path.home().resolve() / ".loopx-operation-delivery-routes" / namespace
+    if directory.is_relative_to(runtime):
+        return runtime.parent / f".{runtime.name}-operation-delivery-route"
+    return directory
 
 
 class RuntimeRouteStatus(StrEnum):

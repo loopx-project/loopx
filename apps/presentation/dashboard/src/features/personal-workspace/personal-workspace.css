@@ -61,7 +61,7 @@
 .personal-sidebar-brand strong { font-size: var(--text-lead); line-height: var(--leading-lead); letter-spacing: 0.01em; }
 .personal-sidebar-brand small { color: var(--pw-muted); font-size: var(--text-caption); line-height: var(--leading-caption); }
 .personal-brand-mark, .personal-manager-icon { display: grid; place-items: center; color: #fff; background: linear-gradient(135deg, #2f66e9, #6f9bff); border-radius: 10px; box-shadow: 0 2px 6px rgb(47 102 233 / 28%); }
-.personal-brand-mark { width: 34px; height: 34px; }
+.personal-brand-mark { width: 34px; height: 34px; border: 1px solid #e0e7ff; background: linear-gradient(135deg, #ffffff, #eef2ff); box-shadow: 0 2px 6px rgb(79 70 229 / 12%); }
 .personal-manager-icon { width: 30px; height: 30px; color: var(--pw-blue-ink); background: var(--pw-blue-soft); box-shadow: none; }
 .personal-status-source { position: relative; display: grid; gap: 7px; padding: 12px 14px; border-bottom: 1px solid var(--pw-line); }
 .personal-status-source > header { display: flex; align-items: center; justify-content: space-between; padding: 0 3px; color: var(--pw-faint); font-size: var(--text-caption); line-height: var(--leading-caption); font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }
@@ -1704,7 +1704,7 @@ button.personal-execution-chip:focus-visible { outline: 2px solid #0070f3; outli
 .personal-workspace-shell[data-pw-theme="loopx"] .personal-select-trigger,
 .personal-workspace-shell[data-pw-theme="loopx"] .personal-select-option { border-radius: 6px; }
 .personal-workspace-shell[data-pw-theme="loopx"] .personal-workspace-drawer { box-shadow: none; }
-.personal-workspace-shell[data-pw-theme="loopx"] .personal-brand-mark { border-radius: 6px; background: #171717; box-shadow: none; }
+.personal-workspace-shell[data-pw-theme="loopx"] .personal-brand-mark { border: 1px solid #e0e7ff; border-radius: 8px; background: linear-gradient(135deg, #ffffff, #eef2ff); box-shadow: none; }
 .personal-workspace-shell[data-pw-theme="loopx"] .personal-manager-icon { border-radius: 6px; background: #f2f2f2; color: #171717; }
 .personal-workspace-shell[data-pw-theme="loopx"] .personal-manager-greeting > span { border: 1px solid #ebebeb; border-radius: 6px; background: #ffffff; color: #171717; }
 .personal-workspace-shell[data-pw-theme="loopx"] .personal-manager-link,
@@ -1871,6 +1871,8 @@ button.personal-execution-chip:focus-visible { outline: 2px solid #0070f3; outli
 .personal-workspace-shell[data-pw-theme="brutal"] .personal-workspace-sidebar { border-right: 2px solid #141414; background: #ffd91a; }
 .personal-workspace-shell[data-pw-theme="brutal"] .personal-sidebar-brand { border-bottom: 2px solid #141414; }
 .personal-workspace-shell[data-pw-theme="brutal"] .personal-brand-mark { border: 2px solid #141414; border-radius: 4px; background: #141414; color: #ffd91a; box-shadow: none; }
+.personal-workspace-shell[data-pw-theme="brutal"] .personal-brand-mark svg path { stroke: currentColor; }
+.personal-workspace-shell[data-pw-theme="brutal"] .personal-brand-mark svg circle { fill: currentColor; }
 .personal-workspace-shell[data-pw-theme="brutal"] .personal-manager-icon { border: 2px solid #141414; border-radius: 4px; background: #fff; color: #141414; }
 .personal-workspace-shell[data-pw-theme="brutal"] .personal-manager-link:hover, .personal-workspace-shell[data-pw-theme="brutal"] .personal-goal-link:hover, .personal-workspace-shell[data-pw-theme="brutal"] .personal-sidebar-utility:hover { background: rgb(255 255 255 / 55%); }
 .personal-workspace-shell[data-pw-theme="brutal"] .personal-manager-link[aria-current="page"], .personal-workspace-shell[data-pw-theme="brutal"] .personal-goal-link[aria-current="page"] { border: 2px solid #141414; border-radius: 4px; background: #ff8fd0; box-shadow: 3px 3px 0 #141414; font-weight: 600; }

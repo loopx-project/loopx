@@ -209,7 +209,22 @@ provider 上均能按原回执和租约代次重放。归档恢复到隔离目�
 File 和 SQLite 的回归覆盖结算后双向切换、原生命周期回执重放，以及新租约保有自己的代次。
 [链接租约恢复](../../../tests/control_plane/test_task_lease_argument_recovery.py)
 
-**遵守减法门禁。** 机制收敛遵循规范性的[减法门禁与反上下文重力规则](controller-executor-unified-contract-v0.zh-CN.md#subtraction-gate)（及其[小内核配套规则](monorepo-distribution-split-v0.zh-CN.md#subtraction-gate)）：只要统一门面仍与未退役的正常 producer、`raw_quota_turn_view` 类 `v0` 兼容适配器或永久关闭开关（`--context-delivery off`）并存，或验证通过组合式旧 × 新模式矩阵测试与数千行只增不减台账膨胀（如 `main@f15ebdd16b` 与 PR `#8266` 所测），收敛即未完成。每个过渡性适配器或 `legacy_fallback` 路径都必须写明活跃消费者与删除里程碑；每次重构切片都必须在删除被替代的 producer 及 Python/TS 重复包装的同时，完整保留 LoopX 的内核不变量（排他租约/围栏、默认拒绝的权限与 ACL 隔离、一次性幂等结算回执、同源反事实检查点）与失败反例测试集。
+**遵守减法门禁。** 按[减法门禁与反上下文重力规则](controller-executor-unified-contract-v0.zh-CN.md#subtraction-gate)
+和[小内核配套规则](monorepo-distribution-split-v0.zh-CN.md#subtraction-gate)
+退役重复的普通工作 producer，包括与替代实现并行生成决策的 `v0` 投影，
+并在同一切片收口重复的 Python/TypeScript 包装。
+[C9 规划](https://github.com/loopx-project/loopx/pull/10024) 的现行路径只接收
+Complete Turn 来源。已保存的执行尝试和受支持的回滚继续使用历史 envelope reader。
+
+`--context-delivery off` 将同一决策以完整内联形式输出。保留普通机器调用方以及
+[Codex 原准备态捕获恢复](../../../loopx/control_plane/turn_driver/codex_execution_preparation.py)
+的这一用法。后者通过 `quota context-project` 同时关闭两层交付。
+每条过渡适配器、模式或 `legacy_fallback` 路径都须具名活跃消费者和退役里程碑。
+移除前，以使用量、原记录重放和回滚证据验证替代路径。
+
+跨模式共用不变量检查，限制台账增长（参见对 `main@f15ebdd16b` 和 PR `#8266`
+的审计）。退役须保留排他租约与围栏、默认拒绝的权限及 ACL 隔离、一次性结算、
+同源反事实检查点和既有失败反例。
 
 ### 5.6 完整场景：预算改变，方法也应改变
 
@@ -646,8 +661,16 @@ Goal、Agent、Todo 与原启动配置，再建立绑定。需用安装版 CLI �
 [原生双角色预览](../../reference/protocols/loopx-turn-v0.md#repeatable-codex-cli-qualification)
 已接入 C1 内置 Codex 入口。两个角色沿用原 Turn 日志和 Host 尝试绑定，可按原作用域读回。
 独立校验、回执与扣额沿用原 Turn，失败或状态不明时保留原生观察供核对。CLI 接续候选已在
-有原始权威创建回执的 Goal 上验证新准入 Turn 复用原会话对。失去尝试后的自动重连、
-Workbench 安装版接入和完整成本对照仍待验证。
+有原始权威创建回执的 Goal 上验证新准入 Turn 复用原会话对。Workbench 本地构建安装同版
+Core 和 Workspace wheel 后，已在 File 和 SQLite 上接回原生 Controller。
+[C1 产品回归](controller-executor-unified-contract-v0.zh-CN.md#9-验证与验收)中，
+操作者在原 Worker 返回前提交五条补充。daemon 重启后仍按原顺序读回，后续 Controller
+决策采用补充要求，独立校验器验收了修订产物。失去尝试后的自动重连、发行版采用和完整成本对照
+仍待验证。
+
+Core 实装回归也能在 Controller 回应仍等待时读到原 Worker 返回。两种本地后端都先记录
+返回，再完成已接收的补充并评估原产物。这一轮验收操作者直接交流的边界。Router 修订转达
+仍需能执行工作的 Goal 配置和既有精确来源权限。目前精确 Source Session 配置只支持生命周期操作。
 
 **源码 checkpoint：普通执行关联（2026-11-15）。** 既有
 [`work Yardstick 读取模块`](../../../loopx/control_plane/work_items/yardstick_decision.ts)
