@@ -126,6 +126,29 @@ def _run_has_outcome_vision_checkpoint(run: dict[str, Any]) -> bool:
     )
 
 
+def _retain_monitor_checkpoint(context: dict[str, Any], run: dict[str, Any]) -> None:
+    ack = run["autonomous_replan_ack"]
+    delta = ack["semantic_delta"]
+    if (ack.get("source") != "refresh_state" or run.get("agent_id") != context["agent_id"]
+            or delta.get("trigger_kinds") != ["monitor_no_change_streak"]):
+        return
+    checkpoints = delta.get("trigger_checkpoints")
+    if not isinstance(checkpoints, list) or len(checkpoints) != 1:
+        return
+    checkpoint = checkpoints[0]
+    if not isinstance(checkpoint, dict) or checkpoint.get("kind") != "monitor_no_change_streak":
+        return
+    monitor_id = checkpoint.get("frontier_owned_identity")
+    revision = checkpoint.get("frontier_revision")
+    if isinstance(monitor_id, str) and monitor_id and isinstance(revision, str) and revision:
+        # Newest first. Keep the evidence needed to check the current obligation,
+        # independent of unrelated reviews, without retaining every poll or run.
+        context.setdefault("monitor_replan_checkpoints", {}).setdefault(monitor_id, {
+            "frontier_revision": revision, "obligation_id": delta.get("obligation_id"),
+            "outcomes": delta.get("outcomes"), "goal_id": run.get("goal_id"),
+        })
+
+
 def goal_semantic_history_from_runs(
     runs: list[dict[str, Any]],
 ) -> dict[str, Any]:
@@ -189,11 +212,9 @@ def goal_semantic_history_from_runs(
         ):
             context["latest_outcome_vision_checkpoint_run"] = run
 
-        if (
-            "latest_autonomous_replan_ack_run" not in context
-            and autonomous_replan_ack_recorded(run)
-        ):
-            context["latest_autonomous_replan_ack_run"] = run
+        if autonomous_replan_ack_recorded(run):
+            context.setdefault("latest_autonomous_replan_ack_run", run)
+            _retain_monitor_checkpoint(context, run)
 
         if "latest_replan_ack_feedback_run" not in context and isinstance(
             run.get("replan_ack_feedback"), dict
@@ -275,6 +296,8 @@ def compact_goal_semantic_history(
         if not agent_id:
             continue
         context: dict[str, Any] = {"agent_id": agent_id}
+        if raw_context.get("monitor_replan_checkpoints"):
+            context["monitor_replan_checkpoints"] = raw_context["monitor_replan_checkpoints"]
         retired_at = str(raw_context.get("vision_retired_at") or "").strip()
         if retired_at:
             context["vision_retired_at"] = retired_at
