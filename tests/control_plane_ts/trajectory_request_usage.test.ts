@@ -73,6 +73,25 @@ test('a new zero-token request after the final counter is still an uncovered tai
   if (c.status === 'unavailable') assert.match(c.reason, /last session-counter/);
 });
 
+test('a repeated Turn checkpoint with no new request withholds request coverage', () => {
+  for (const position of ['opening', 'tail']) {
+    const events = fixture();
+    const opening = position === 'opening';
+    // An uncheckpointed compaction from Turn a cannot cover a checkpoint in b.
+    events.splice(opening ? 8 : 10, 0, {
+      ...structuredClone(events[opening ? 3 : 9]),
+      timestamp: opening ? '2026-01-01T00:00:07.500Z' : '2026-01-01T00:00:09.500Z',
+    });
+    const usage = run(renumber(events));
+    assert.equal(usage.input_tokens, 140);
+    assert.equal(usage.output_tokens, 15);
+    assert.equal(usage.request_coverage?.status, 'unavailable', position);
+    if (usage.request_coverage?.status === 'unavailable') {
+      assert.match(usage.request_coverage.reason, /checkpoint/);
+    }
+  }
+});
+
 test('identical response and compaction mirrors are idempotent', () => {
   const es = fixture(); es.splice(3, 0, structuredClone(es[2]));
   const one = run(renumber(es)).request_coverage!;

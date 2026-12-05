@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from typing import Literal, overload
 
@@ -813,6 +814,18 @@ def _build_vision_acceptance_gap_obligation(
         }
         for gap in trigger_gaps
     ]
+    # Preserve the multiplicity of represented gap kinds without copying
+    # private descriptions or treating unseen kinds as reviewed.
+    omitted_counts: dict[str, int] = {}
+    if len(trigger_gaps) < len(compact_acceptance_gaps) and all(
+        gap.get("agent_id") == agent_id
+        and gap.get("progress_baseline") is None and gap.get("progress_window") is None
+        for gap in compact_acceptance_gaps
+    ):
+        kinds = Counter(str(gap.get("kind") or VISION_ACCEPTANCE_GAP_TRIGGER) for gap in compact_acceptance_gaps)
+        visible = Counter(str(trigger["kind"]) for trigger in triggers)
+        if kinds.keys() == visible.keys():
+            omitted_counts = dict(kinds - visible)
     hints = [str(gap["resolution_hint"]) for gap in compact_acceptance_gaps if gap.get("resolution_hint")]
     recommended_action = (
         " ".join(hints)
@@ -842,6 +855,7 @@ def _build_vision_acceptance_gap_obligation(
             )]
         ),
         stop_subject="the gap", recommended_action=recommended_action,
+        extra_fields={"omitted_trigger_kind_counts": omitted_counts} if omitted_counts else None,
         rearmed_after_obligation_id=_acknowledged_replan_obligation_id(latest_replan_ack or prior_rearm_ack),
     )
 
