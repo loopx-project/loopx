@@ -196,6 +196,7 @@ def codex_cli_session_binding(
     ordinary_dsh: bool = False,
     session_file: NativeSessionFile | None = None,
     include_native_session_digest: bool = False,
+    read_only: bool = False,
 ) -> dict[str, str] | None:
     """Read the original native session from one complete source.
 
@@ -229,6 +230,7 @@ def codex_cli_session_binding(
         goal_admission=goal_admission,
         host=host,
         session_file=session_file or DEFAULT_NATIVE_SESSION_FILE,
+        read_only=read_only,
     )
     if session is None:
         return None
@@ -640,6 +642,7 @@ def select_codex_cli_session(
     host: str = "codex-cli",
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
+    read_only: bool = False,
 ) -> dict[str, Any] | None:
     """Select through the existing Goal lifetime fence, then validate identity.
 
@@ -648,7 +651,7 @@ def select_codex_cli_session(
     """
     _, binding = _select_codex_cli_session_snapshot(
         runtime_root, lineage=lineage, session_scope=session_scope, host=host,
-        goal_admission=goal_admission, session_file=session_file,
+        goal_admission=goal_admission, session_file=session_file, read_only=read_only,
     )
     return binding
 
@@ -662,6 +665,7 @@ def _select_codex_cli_session_snapshot(
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
     fresh: bool = False,
+    read_only: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Return the document read at selection and the binding qualified for reuse."""
     session_identity_fields(session_scope)
@@ -696,6 +700,7 @@ def _select_codex_cli_session_snapshot(
                 session_scope=session_scope,
                 host=host,
             ),
+            read_only=read_only,
         )
         if goal_admission is not None
         else read()
