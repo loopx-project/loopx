@@ -108,7 +108,12 @@ case "${1:-start}" in
     esac;;
   start)
     if alive; then echo "already running pid $(cat "$PIDF")"; exit 0; fi
-    [ -d "$HERE/packages/daemon/dist" ] && [ -d "$HERE/packages/web/dist" ] || (cd "$HERE" && npm run build)
+    # Older builds only have index.js and cannot acknowledge this launcher's ready descriptor.
+    if [ ! -f "$HERE/packages/web/dist/index.html" ]; then
+      (cd "$HERE" && npm run build)
+    elif [ ! -f "$HERE/packages/daemon/dist/daemon-main.js" ]; then
+      (cd "$HERE" && npm run build -w @loopx/loochat)
+    fi
     cd "$HERE/packages/daemon"
     # Do not inherit an enclosing LooChat/Calli session's credentials, web build or hub wiring:
     # the UI served must be this checkout's own packages/web/dist, and no socket may point at
@@ -133,7 +138,7 @@ case "${1:-start}" in
     LOOCHAT_LOOPX_REGISTRY="${LOOCHAT_LOOPX_REGISTRY:-$HOME/.loopx/registry.global.json}" \
     LOOCHAT_ENV_FILE="$ENVF" LOOCHAT_HOST="${WORKBENCH_HOST:-127.0.0.1}" LOOCHAT_PORT="$PORT" LOOCHAT_PREVIEW_PORT=$((PORT+1)) \
     LOOCHAT_DATA_DIR="$STATE/data" LOOCHAT_SOCKET="$STATE/daemon.sock" \
-      detach node dist/index.js --discover-workdirs "$REPO_ROOT" --ready-fd=3 3>"$ready_file" > "$STATE/daemon.log" 2>&1 < /dev/null &
+      detach node dist/daemon-main.js --discover-workdirs "$REPO_ROOT" --ready-fd=3 3>"$ready_file" > "$STATE/daemon.log" 2>&1 < /dev/null &
     daemon_pid=$!
     echo "$daemon_pid" > "$PIDF"
     # Registry discovery has its own 20-second timeout. Fail promptly if the child exits.

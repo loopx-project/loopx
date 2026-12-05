@@ -424,6 +424,57 @@ def test_legacy_launcher_reports_bind_failure(workbench_tmp_path):
             occupied.accept()
 
 
+@pytest.mark.skipif(not (APP / "node_modules/.bin/tsc").exists(), reason="Requires Workbench build dependencies")
+def test_legacy_launcher_rebuilds_old_daemon_once(workbench_tmp_path):
+    root = workbench_tmp_path.resolve()
+    app = root / "checkout/apps/workbench"
+    daemon = app / "packages/daemon"
+    (app / "scripts").mkdir(parents=True)
+    shutil.copy(APP / "scripts/workbench.sh", app / "scripts")
+    shutil.copy(APP / "package.json", app)
+    shutil.copytree(APP / "packages/daemon/src", daemon / "src")
+    for name in ("package.json", "tsconfig.json"):
+        shutil.copy(APP / "packages/daemon" / name, daemon)
+    (app / "node_modules").symlink_to(APP / "node_modules", target_is_directory=True)
+    daemon_deps = APP / "packages/daemon/node_modules"
+    if daemon_deps.exists():
+        (daemon / "node_modules").symlink_to(daemon_deps, target_is_directory=True)
+    web = app / "packages/web/dist"
+    web.mkdir(parents=True)
+    (web / "index.html").write_text("retained web build")
+    (daemon / "dist").mkdir()
+    (daemon / "dist/index.js").write_text("throw new Error('started obsolete daemon');")
+    config = (
+        'LOOCHAT_TOKEN=isolated-workbench-test\nLOOCHAT_AGENTS_JSON={"agents":[]}\n'
+        'LOOCHAT_LOCAL_SCAN=off\nLOOCHAT_AUTO_JOIN=off\n'
+    )
+    env = {
+        "HOME": str(root), "PATH": os.environ["PATH"],
+        "WORKBENCH_EXTENSIONS": "", "WORKBENCH_WORKDIRS": str(app),
+    }
+    # Separate instances need separate PID files. Both use the same retained build.
+    entry = daemon / "dist/daemon-main.js"
+    built_at = None
+    for attempt in range(2):
+        instance = root / f"state-{attempt}"
+        instance.mkdir()
+        (instance / ".env").write_text(config)
+        env["WORKBENCH_STATE_DIR"] = str(instance)
+        env["WORKBENCH_PORT"] = str(free_port())
+        try:
+            started = subprocess.run(["npm", "start"], cwd=app, env=env, capture_output=True, text=True, timeout=60)
+            assert started.returncode == 0, started.stderr
+            link = next(line.split("#token=", 1)[1] for line in started.stdout.splitlines() if "#token=" in line)
+            assert api(f"http://127.0.0.1:{env['WORKBENCH_PORT']}", "/api/config", link)[0] == 200
+            if built_at is not None:
+                assert entry.stat().st_mtime_ns == built_at
+            built_at = entry.stat().st_mtime_ns
+        finally:
+            subprocess.run(["bash", str(app / "scripts/workbench.sh"), "stop"], cwd=app,
+                           env=env, check=True, capture_output=True, timeout=10)
+    assert (web / "index.html").read_text() == "retained web build"
+
+
 @pytest.mark.skipif(not (APP / "packages/daemon/dist/workbench-lifecycle.js").exists(), reason="Build Workbench before the real CLI integration check")
 def test_workbench_with_core_manages_owned_core_and_preserves_external_core(workbench_tmp_path):
     tmp_path = workbench_tmp_path
