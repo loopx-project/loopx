@@ -24,8 +24,8 @@ test('a plain autolink is left alone', () => {
 });
 
 test('trailing CJK punctuation is handed back to the text', () => {
-  const html = render('见 http://10.0.0.1:8899/，然后继续。');
-  assert.ok(html.includes('href="http://10.0.0.1:8899/"'), html);
+  const html = render('见 http://192.0.2.1:8899/，然后继续。');
+  assert.ok(html.includes('href="http://192.0.2.1:8899/"'), html);
   assert.ok(html.includes('8899/</a>，然后继续。'), html);
 });
 
