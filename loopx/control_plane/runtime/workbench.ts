@@ -312,8 +312,18 @@ export async function socketAlive(path: string): Promise<boolean> {
   });
 }
 
-function appDirectory(options: Options): string {
-  const explicit = options.appDir || process.env.LOOPX_WORKBENCH_DIR;
+type SavedLaunch = Partial<Options> & { appDirPinned?: boolean };
+
+function appDirectory(options: Options, saved: SavedLaunch) {
+  // Older launch records only stored the resolved path. A sibling release's
+  // bundled app follows the active release. Preserve external developer paths.
+  const oldRelease = saved.appDir && dirname(dirname(saved.appDir));
+  const legacyBundle = oldRelease && saved.appDir === join(oldRelease, 'apps/workbench')
+    && dirname(oldRelease) === dirname(options.sourceRoot)
+    && existsSync(join(options.sourceRoot, 'release.json'))
+    && (!existsSync(oldRelease) || existsSync(join(oldRelease, 'release.json')));
+  const keepSaved = saved.appDirPinned ?? !legacyBundle;
+  const explicit = options.appDir || process.env.LOOPX_WORKBENCH_DIR || (keepSaved ? saved.appDir : undefined);
   const candidates = explicit ? [explicit] : [
     ...(process.env.LOOCHAT_HOME ? [join(process.env.LOOCHAT_HOME, 'apps/workbench')] : []),
     join(options.sourceRoot, 'apps/workbench'),
@@ -321,7 +331,7 @@ function appDirectory(options: Options): string {
   ];
   const app = candidates.find(path => existsSync(join(path, 'packages/daemon/package.json')));
   if (!app) throw new Error('Workbench is installed separately. Follow apps/workbench/docs/install-agent.md, then pass --workbench-dir.');
-  return realpathSync(app);
+  return { app: realpathSync(app), appDirPinned: Boolean(explicit) };
 }
 
 /** Keep another Workbench/agent session's runtime wiring out of the new process. */
@@ -360,7 +370,7 @@ function builtEntry(app: string): string {
 export async function prepareLaunch(state: string, options: Options, initialize = false) {
   const savedPath = join(state, 'launch.json');
   const saved = existsSync(savedPath) ? JSON.parse(readFileSync(savedPath, 'utf8')) as Partial<Options> : {};
-  const app = appDirectory({ ...options, appDir: options.appDir || process.env.LOOPX_WORKBENCH_DIR || saved.appDir });
+  const { app } = appDirectory(options, saved);
   const entry = builtEntry(app);
   const envFile = resolve(options.envFile || saved.envFile || join(state, '.env'));
   if (!existsSync(envFile)) {
@@ -492,7 +502,7 @@ export async function workbench(options: Options): Promise<Report> {
   if (managed) await native.preflight();
   const savedPath = join(state, 'launch.json');
   const saved = existsSync(savedPath) ? JSON.parse(readFileSync(savedPath, 'utf8')) as Partial<Options> : {};
-  const app = appDirectory({ ...options, appDir: options.appDir || process.env.LOOPX_WORKBENCH_DIR || saved.appDir });
+  const { app, appDirPinned } = appDirectory(options, saved);
   const entry = builtEntry(app);
   // No implicit installs, builds, or extension enablement; Core is only managed when --with-core is passed.
   mkdirSync(state, { recursive: true, mode: 0o700 });
@@ -535,7 +545,7 @@ export async function workbench(options: Options): Promise<Report> {
       env.LOOCHAT_LOOPX_CORE_URL = managedCore.url;
     }
     if (managed) {
-      privateWrite(savedPath, JSON.stringify({ appDir: app, envFile, port }) + '\n');
+      privateWrite(savedPath, JSON.stringify({ appDir: app, appDirPinned, envFile, port }) + '\n');
       if (options.autostart) await native.install(env.LOOCHAT_HOST!);
       await native.start(Boolean(options.autostart));
       for (let i = 0; i < 150; i++) {
@@ -563,7 +573,7 @@ export async function workbench(options: Options): Promise<Report> {
       const ready = await observed();
       if (ready) {
         if (ready.pid !== child.pid) throw new Error('Another process answered startup; no ownership was assumed.');
-        privateWrite(savedPath, JSON.stringify({ appDir: app, envFile, port }) + '\n');
+        privateWrite(savedPath, JSON.stringify({ appDir: app, appDirPinned, envFile, port }) + '\n');
         child.unref();
         child = undefined;
         coreChild?.unref();
