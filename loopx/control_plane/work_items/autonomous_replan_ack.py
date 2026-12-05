@@ -6,7 +6,10 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
-from ..effect_runtime import effect_runtime_result as effect_runtime_result
+from ..effect_runtime import (
+    effect_runtime_request_scope,
+    effect_runtime_result as effect_runtime_result,
+)
 from ..runtime.time import parse_timestamp
 from .autonomous_replan_ack_history import (
     AckMapping,
@@ -87,12 +90,13 @@ def qualify_settlement_history(
         "settlement_identity", "delivery_outcome", "progress_observation",
         "autonomous_replan_ack", "vision_checkpoint", "blocked_retry",
     )
-    result = effect_runtime_result("quota.settlement.read", {
-        "schema_version": "loopx_quota_history_qualification_request_v0",
-        "observed_at": observed_at,
-        "runs": [{key: runs[index][key] for key in fields if key in runs[index]}
-                 for index in candidates],
-    }, large_local_snapshot=True)
+    with effect_runtime_request_scope():
+        result = effect_runtime_result("quota.settlement.read", {
+            "schema_version": "loopx_quota_history_qualification_request_v0",
+            "observed_at": observed_at,
+            "runs": [{key: runs[index][key] for key in fields if key in runs[index]}
+                     for index in candidates],
+        }, large_local_snapshot=True)
     result_map: AckMapping = result if isinstance(result, Mapping) else {}
 
     def indexes(field: str) -> frozenset[int]:

@@ -579,3 +579,28 @@ def test_same_turn_receipt_upgrade_keeps_writeback_after_original_admission() ->
     assert candidate["writeback_recorded_at"] == todo_event["recorded_at"]
     assert candidate["writeback_follows_admission"] is True
     assert candidate["writeback_obligation_id"] == LONG_CHAIN_OBLIGATION_ID
+
+
+def test_qualify_settlement_history_enters_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.work_items import autonomous_replan_ack as ack_mod
+
+    seen: list[object] = []
+
+    def _fake_read(_method: str, _payload: dict, **_kw: Any) -> dict[str, list[int]]:
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"accepted_indexes": [0], "active_retry_indexes": []}
+
+    monkeypatch.setattr(ack_mod, "effect_runtime_result", _fake_read)
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    empty = ack_mod.qualify_settlement_history([{"goal_id": GOAL_ID}])
+    assert empty.accepted_blocked_replans == frozenset() and seen == []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    qualified = ack_mod.qualify_settlement_history([{"replan_obligation_id": LONG_CHAIN_OBLIGATION_ID}])
+    assert qualified.accepted_blocked_replans == frozenset({0})
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert len(seen) == 1 and seen[0] is not None
