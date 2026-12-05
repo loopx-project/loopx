@@ -3008,6 +3008,7 @@ export class ThreadManager {
     if (alreadyQueued?.error) throw new HttpError(409, alreadyQueued.error);
     if (alreadyQueued) return { queued: true, id: alreadyQueued.id };
     const thread = this.getThread(threadId);
+    if (this.loopx) await this.loopx.requireOrdinaryTurn(thread);
     if (this.changingModes.has(threadId)) throw new HttpError(409, '模式正在切换，请稍后发送');
     if (input.workMode !== undefined) thread.workMode = this.validateWorkMode(thread.agent, input.workMode);
     const originalText = typeof input.text === 'string' ? input.text.trim() : '';
