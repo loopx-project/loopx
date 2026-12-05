@@ -320,6 +320,8 @@ function serveDownload(
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
   const pets = deps.pets ?? new PetService();
+  const withCurrentRoots = <T>(operation: () => Promise<T>) =>
+    manager.dirs ? manager.dirs.withCurrentRoots(operation) : operation();
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -382,6 +384,20 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, { revoked });
     }
 
+
+    const route = () => dispatch(req, res, url, bearer, signedReportPreviewRoute);
+    // Signed previews validate their own scope before touching files or Core.
+    // Downloads acquire current project roots at the point their signature has been checked.
+    const download = method === 'GET' && /^\/api\/threads\/[^/]+\/download$/.test(path);
+    if (signedFileRoute || signedReportPreviewRoute || download ||
+        ((method === 'GET' || method === 'HEAD') && corePath(path) !== null)) return route();
+    return withCurrentRoots(route);
+  };
+
+  const dispatch = async (req: IncomingMessage, res: ServerResponse, url: URL, bearer: string | undefined,
+    signedReportPreviewRoute: boolean): Promise<void> => {
+    const path = url.pathname;
+    const method = req.method ?? 'GET';
 
     // Local, read-only discovery works even when LoopX Core is unavailable.
     if (path === '/api/loopx/discover' || path === '/api/loopx/discover/dismiss') {
@@ -1990,7 +2006,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         if (!tokenMatches(bearer, token)) {
           checkDownloadGrant(token, threadId, typeof path === 'string' ? path : '', url.searchParams.get('exp'), url.searchParams.get('sig'));
         }
-        const file = manager.getThreadDownload(threadId, path);
+        const file = await withCurrentRoots(async () => manager.getThreadDownload(threadId, path));
         serveDownload(req, res, file, url.searchParams.get('dl') === '1');
         return;
       }

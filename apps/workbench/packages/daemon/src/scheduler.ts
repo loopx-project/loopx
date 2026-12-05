@@ -196,6 +196,11 @@ export class Scheduler {
 
   /** One pass of the clock. Awaiting fires is fine: a fire only starts a turn, it never waits for one. */
   async tick(now = new Date()): Promise<void> {
+    const run = () => this.runTick(now);
+    return this.manager.dirs ? this.manager.dirs.withCurrentRoots(run) : run();
+  }
+
+  private async runTick(now: Date): Promise<void> {
     for (const s of this.store.listSchedules()) {
       if (this.expired(s, now) || !s.enabled) continue;
       let fields: CronFields;

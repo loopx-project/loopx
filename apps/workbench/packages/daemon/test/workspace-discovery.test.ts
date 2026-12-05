@@ -5,7 +5,8 @@ import type { AddressInfo } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { discoverWorkbenchRoots, workspaceRef } from '../src/adapters/loopx/core.js';
+import { Workdirs, isWithinWorkdirs } from '../src/workdirs.js';
+import { currentWorkbenchRoots, workbenchCandidates, workspaceRef } from '../src/adapters/loopx/core.js';
 
 test('workspace discovery intersects Core write grants with local candidates', async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'workbench-discovery-')));
@@ -49,6 +50,39 @@ test('workspace discovery intersects Core write grants with local candidates', a
     command: [process.execPath, '-e', 'console.log(process.argv[1])', JSON.stringify({ ok: true, goals }), '--'],
     registry: join(root, 'registry.json'), cwd: root,
   };
-  assert.deepEqual(await discoverWorkbenchRoots(cli, core, checkout, [launch]), [nested]);
-  assert.deepEqual(await discoverWorkbenchRoots(cli, core, checkout, [unknown, homedir(), alias, writable, parent, readonlyChild]), [nested, writable]);
+  const load = currentWorkbenchRoots(await workbenchCandidates(cli, checkout, [launch]), core);
+  assert.deepEqual(await load(), [nested]);
+  assert.deepEqual(await currentWorkbenchRoots(await workbenchCandidates(cli, checkout, [unknown, homedir(), alias, writable, parent, readonlyChild]), core)(), [nested, writable]);
+  projects[0].grant = 'workspace_read';
+  assert.deepEqual(await load(), []);
+  projects.splice(0, projects.length);
+  assert.deepEqual(await load(), []);
+});
+
+test('overlapping admissions keep their own roots and release them when the operation returns', async () => {
+  const fixed = join(tmpdir(), 'fixed-project');
+  const project = join(tmpdir(), 'discovered-project');
+  let grants = [project];
+  const dirs = new Workdirs([fixed], null, null, async () => [...grants]);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let detached: Promise<string[]> | undefined;
+  const first = dirs.withCurrentRoots(async () => {
+    assert.ok(isWithinWorkdirs(project, dirs.all()));
+    detached = finish.promise.then(() => dirs.roots());
+    started.resolve();
+    await release.promise;
+    assert.deepEqual(dirs.roots(), [fixed, project]);
+  });
+  await started.promise;
+  grants = [];
+  await dirs.withCurrentRoots(async () => {
+    assert.deepEqual(dirs.roots(), [fixed]);
+    assert.equal(isWithinWorkdirs(project, dirs.all()), false);
+  });
+  release.resolve();
+  await first;
+  finish.resolve();
+  assert.deepEqual(await detached, [fixed]);
 });

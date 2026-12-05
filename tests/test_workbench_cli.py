@@ -12,6 +12,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import pytest
@@ -209,6 +210,67 @@ def test_packaged_cli_restart_preserves_conversation_and_external_core(workbench
         cli(state, "stop", "--force", env=env)
         core.shutdown()
         core.server_close()
+
+
+@pytest.mark.skipif(not (APP / "packages/daemon/dist/workbench-lifecycle.js").exists(), reason="Requires the built Workbench")
+def test_workbench_updates_discovered_projects_while_external_core_runs(workbench_tmp_path):
+    root = workbench_tmp_path.resolve()
+    home, state, fixed, changing, manual = (root / name for name in ("home", "state", "fixed", "changing", "manual"))
+    for directory in (home, state, fixed, changing, manual):
+        directory.mkdir()
+    grants = root / "projects.json"
+    grants.write_text(json.dumps([str(changing)]))
+    core_port = free_port()
+    core_url = f"http://127.0.0.1:{core_port}"
+    token = "isolated-workbench-test"
+    (state / ".env").write_text(
+        f"LOOCHAT_TOKEN={token}\nLOOCHAT_LOOPX_CORE_URL={core_url}\n"
+        'LOOCHAT_AUTO_JOIN=off\nLOOCHAT_LOCAL_SCAN=off\nLOOCHAT_AGENTS_JSON={"agents":[]}\n'
+    )
+    env = {"HOME": str(home), "LOOPX_RUNTIME_ROOT": str(home / ".loopx"),
+           "LOOPX_GOAL_WORKSPACES": f"{fixed},{changing}", "LOOPX_USAGE_PING": "0"}
+    core = subprocess.Popen(
+        [sys.executable, "-m", "loopx.entrypoint", "chat", "--global-registry", "--no-open",
+         "--host", "127.0.0.1", "--port", str(core_port), "--scan-path", str(fixed),
+         "--scan-roots-file", str(grants), "--assets-dir", str(APP / "packages/web/dist")],
+        cwd=ROOT, env={**os.environ, **env},
+    )
+    try:
+        for _ in range(100):
+            assert core.poll() is None
+            try:
+                api(core_url, "/healthz")
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            pytest.fail("Isolated external Core did not become healthy")
+        code, wb = cli(state, "start", "--port", str(free_port()), env=env)
+        assert code == 0, wb
+        assert wb["core"]["managed"] is False
+
+        def roots():
+            return set(json.loads(api(wb["url"], "/api/config", token)[1])["workdirs"])
+
+        assert {str(fixed), str(changing)} <= roots()
+        api(wb["url"], "/api/workdirs", token, {"path": str(manual)})
+        grants.write_text("[]")
+        remaining = roots()
+        assert str(changing) not in remaining
+        assert {str(fixed), str(manual)} <= remaining
+        for allowed in (fixed, manual):
+            assert api(wb["url"], "/api/directories?" + urlencode({"path": allowed}), token)[0] == 200
+        grants.write_text(json.dumps([str(changing)]))
+        assert {str(fixed), str(changing), str(manual)} <= roots()
+        assert cli(state, "status", env=env)[1]["instance_id"] == wb["instance_id"]
+        assert cli(state, "stop", env=env)[0] == 0
+        assert api(core_url, "/healthz")[0] == 200
+    finally:
+        try:
+            cli(state, "stop", "--force", env=env)
+        finally:
+            core.terminate()
+            core.wait(timeout=10)
 
 
 @pytest.mark.skipif(not (APP / "packages/daemon/dist/workbench-lifecycle.js").exists(), reason="Build Workbench before the real CLI integration check")

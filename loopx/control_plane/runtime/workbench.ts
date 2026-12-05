@@ -394,21 +394,19 @@ export async function prepareLaunch(state: string, options: Options, initialize 
   const selectedRegistry = registry || configuredRegistry ||
     (defaultRegistry && existsSync(defaultRegistry) ? defaultRegistry : undefined);
   if (selectedRegistry) env.LOOCHAT_LOOPX_REGISTRY = selectedRegistry;
+  delete env.LOOCHAT_WORKDIR_DISCOVERY;
   if (workdirs?.length) {
     env.LOOCHAT_WORKDIRS = [...new Set(workdirs.map(projectDirectory))].join(',');
   } else if (!config.LOOCHAT_WORKDIRS) {
     const checkout = dirname(dirname(app));
     const discoveryModule = join(app, 'packages/daemon/dist/adapters/loopx/core.js');
-    const discover = existsSync(discoveryModule)
-      ? (await import(pathToFileURL(discoveryModule).href)).discoverWorkbenchRoots : undefined;
-    const cli = { command: [join(options.sourceRoot, 'scripts/loopx')], registry: selectedRegistry, cwd: options.sourceRoot };
-    const core = options.corePort ? `http://127.0.0.1:${options.corePort}` : config.LOOCHAT_LOOPX_CORE_URL || DEFAULT_CORE_URL;
     const candidates = [discoveryCwd, ...(process.env.LOOPX_GOAL_WORKSPACES || '').split(',').filter(Boolean)];
-    const dirs: string[] = discover ? await discover(cli, new URL(core), checkout, candidates) :
-      (existsSync(join(checkout, '.git')) ? [projectDirectory(checkout)] : []);
+    const cli = { command: [join(options.sourceRoot, 'scripts/loopx')], registry: selectedRegistry, cwd: options.sourceRoot };
+    const collect = existsSync(discoveryModule) ? (await import(pathToFileURL(discoveryModule).href)).workbenchCandidates : undefined;
+    if (collect) env.LOOCHAT_WORKDIR_DISCOVERY = JSON.stringify(await collect(cli, checkout, candidates));
     const scratch = join(env.LOOCHAT_DATA_DIR!, 'scratch');
-    if (!dirs.length) mkdirSync(scratch, { recursive: true, mode: 0o700 });
-    env.LOOCHAT_WORKDIRS = dirs.length ? dirs.join(',') : scratch;
+    mkdirSync(scratch, { recursive: true, mode: 0o700 });
+    env.LOOCHAT_WORKDIRS = scratch;
   }
   // Auto-discovery consumes Core grants. Only explicitly configured directories
   // can independently grant a managed Core a static scan path.
