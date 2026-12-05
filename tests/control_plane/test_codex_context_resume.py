@@ -160,7 +160,7 @@ def test_native_resume_retains_only_replayed_complete_selections(tmp_path, monke
     event.update(transcript_path=str(history), model="fixture", permission_mode="bypassPermissions")
     append(history, "turn_context", {"cwd": str(tmp_path), "model": "fixture"})
     address = "/interaction_contract/agent_channel/work_context/sources/0/content/text"
-    narrative = "Preserve the current stop. " * 320
+    narrative = "Preserve the current stop. 保留停止条件。 " * 300
     payload = {"ok": True, "goal_id": "fixture", "selected_todo": {"todo_id": "todo_current"},
         "goal_boundary": {"stop_condition": "Keep the current stop."},
         "interaction_contract": {"schema_version": "loopx_interaction_contract_v0",
@@ -294,12 +294,36 @@ def test_native_resume_retains_only_replayed_complete_selections(tmp_path, monke
             context_directory=str(tmp_path), initial_read_plan=prepared.initial_read_plan))
         first_command = shlex.split(view["first_read_command"])
         opening = command(first_command[first_command.index("context-read"):])
-        assert opening["eof"] and payload["goal_boundary"]["stop_condition"] in opening["content"]
+        assert opening["ok"] and payload["goal_boundary"]["stop_condition"] in opening["content"]
         assert (address in opening.get("previously_delivered_fields", [])) is retained
-        assert (narrative in opening["content"]) is not retained
+        # Only the verified branch omits the deliberately oversized source.
+        assert opening["eof"] is retained
+
+        # Lost evidence must restore the complete source, even if the native
+        # output ceiling splits this initial selection across several pages.
+        chunks = []
+        offset = 0
+        page = opening
+        while True:
+            assert page["ok"] and page["reference_file"] == opening["reference_file"]
+            assert page["offset"] == offset and page["total_bytes"] == opening["total_bytes"]
+            content = page["content"].encode("utf-8")
+            chunks.append(content)
+            offset += len(content)
+            if page["eof"]:
+                assert offset == opening["total_bytes"]
+                break
+            assert content and page["next_offset"] == offset < opening["total_bytes"]
+            next_command = shlex.split(page["next_command"])
+            page = command(next_command[next_command.index("context-read"):])
+
+        selections = {entry["pointer"]: entry["value"]
+                      for entry in json.loads(b"".join(chunks))["selections"]}
         if retained:
+            assert address not in selections
             assert opening["total_bytes"] < len(narrative.encode("utf-8"))
         else:
+            assert selections[address] == narrative
             assert opening["total_bytes"] > len(narrative.encode("utf-8"))
 
 
