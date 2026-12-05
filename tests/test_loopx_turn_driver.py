@@ -5651,6 +5651,7 @@ def test_concurrent_guard_cannot_reserve_the_other_todos_start(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_settled_turn_does_not_reclaim_a_released_todo(tmp_path, monkeypatch, provider):
+    from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
     from tests.test_loopx_turn_codex_cli import _fake_codex
 
     if provider == "sqlite":
@@ -5683,16 +5684,45 @@ def test_settled_turn_does_not_reclaim_a_released_todo(tmp_path, monkeypatch, pr
         "--expected-version", str(lease["lease"]["version"])])
     assert code == 0, released
     _, before = invoke(inspection)
+    code, guard = invoke(["quota", "should-run", "--codex-app", "--context-delivery", "off",
+                          "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+                          "--turn-instance-id", "settled-preparation"])
+    assert code == 0 and guard["effective_action"] == "unsettled_host_turn_recovery", guard
+    for channel in (guard, guard["interaction_contract"]["agent_channel"], guard["interaction_contract"]["cli_channel"]):
+        assert "execution_preparation" not in channel
     code, refused = invoke(command)
     assert code == 1 and "--resume-turn-instance-id" in refused["error"], refused
+    assert refused["resume_turn_instance_id"] == "settled-preparation"
+    assert refused["resume_turn_key"] == first["resume_turn_key"]
+    assert refused["unsettled_host_turn_recovery"]["repair"] == "durable_writeback"
+    assert any("checkpoint-context" in action for action in refused["next_cli_actions"])
+    assert "claim_command" not in refused and all(value is False for value in refused["effects"].values())
     _, after = invoke(inspection)
     assert after["active"] is False and after["lease"] == before["lease"]
     assert len(log.read_text().splitlines()) == 1
     resume = [item for index, item in enumerate(command)
               if item != "--turn-instance-id" and (index == 0 or command[index - 1] != "--turn-instance-id")]
-    code, replay = invoke([*resume, "--resume-turn-key", first["resume_turn_key"]])
+    code, replay = invoke([*resume, "--resume-turn-instance-id", refused["resume_turn_instance_id"]])
     assert code == 0 and replay["replayed"] is True, replay
+    assert replay["resume_turn_key"] == first["resume_turn_key"]
     assert all(value is False for value in replay["effects"].values())
+    _, replayed_lease = invoke(inspection)
+    assert replayed_lease["active"] is False and replayed_lease["lease"] == before["lease"]
+    # An unavailable or ambiguous journal must not displace the authoritative
+    # checkpoint action with a guessed locator or an error from the lookup.
+    with monkeypatch.context() as patch:
+        from loopx.control_plane.turn_driver import journal_store
+
+        def conflicting_history(*args, **kwargs):
+            raise ValueError("ambiguous original journal")
+
+        patch.setattr(journal_store, "find_loopx_turn_key_by_instance", conflicting_history)
+        code, held = invoke(command)
+        assert code == 1 and held["next_cli_actions"] == refused["next_cli_actions"]
+        assert "resume_turn_key" not in held and "resume_turn_instance_id" not in held
+        assert all(value is False for value in held["effects"].values())
+    rows = load_rollout_events(rollout_event_log_path(runtime, "loopx-turn-fixture"))
+    assert sum(row.get("classification") == "quota_slot_spent" for row in rows) == 1
     assert len(log.read_text().splitlines()) == 1
 
 
