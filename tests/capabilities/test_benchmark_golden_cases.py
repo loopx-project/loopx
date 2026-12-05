@@ -485,3 +485,266 @@ def test_cli_golden_cases_commands_and_capability_catalog_registration(
     assert sel_md.returncode == 0, sel_md.stderr
     assert "# Golden Cases Selection" in sel_md.stdout
     assert "matched_study" in sel_md.stdout
+
+
+def test_selection_anchors_capability_probe_over_fast_gate_and_scopes_smoke_waves(
+    tmp_path: Path,
+) -> None:
+    isolated_catalog: dict[str, Any] = {
+        "schema_version": BENCHMARK_GOLDEN_CASES_CATALOG_SCHEMA_VERSION,
+        "catalog_id": "probe-vs-fast-gate",
+        "version": 1,
+        "updated_at": "2026-12-05T08:00:00Z",
+        "title": "Isolated Role-Balance Verification Catalog",
+        "selection_policy": "Verify second balanced anchor prefers uplift/probe over fast_gate and scopes smoke waves.",
+        "privacy_classification": "public_safe",
+        "producer_redaction_attested": True,
+        "cases": [
+            {
+                "benchmark_id": "bench_a",
+                "case_id": "sentinel_case",
+                "domain_axis": "planning",
+                "selection_role": "regression_sentinel",
+                "budget_tiers": ["smoke", "short"],
+                "harness_signal_axes": ["context_compaction"],
+                "primary_metric": {"name": "score", "unit": "pts", "higher_is_better": True},
+                "rationale": "Sentinel anchor.",
+                "historical_basis": {
+                    "status": "seeded",
+                    "run_count": 0,
+                    "matched_pair_count": 0,
+                    "observed_outcome_pattern": "untested_probe",
+                    "summary": "Seeded sentinel.",
+                    "limitations": "Needs matched pairs.",
+                    "evidence_refs": ["doc:benchmark/README.md"],
+                },
+            },
+            {
+                "benchmark_id": "bench_b",
+                "case_id": "probe_case",
+                "domain_axis": "systems",
+                "selection_role": "capability_probe",
+                "budget_tiers": ["smoke", "short"],
+                "harness_signal_axes": ["requirement_retention"],
+                "primary_metric": {"name": "score", "unit": "pts", "higher_is_better": True},
+                "rationale": "Capability probe with single signal axis.",
+                "historical_basis": {
+                    "status": "seeded",
+                    "run_count": 0,
+                    "matched_pair_count": 0,
+                    "observed_outcome_pattern": "untested_probe",
+                    "summary": "Seeded probe.",
+                    "limitations": "Needs matched pairs.",
+                    "evidence_refs": ["doc:benchmark/README.md"],
+                },
+            },
+            {
+                "benchmark_id": "bench_c",
+                "case_id": "heavy_signal_fast_gate",
+                "domain_axis": "invariants",
+                "selection_role": "fast_gate",
+                "budget_tiers": ["smoke", "short"],
+                "harness_signal_axes": [
+                    "axis_1",
+                    "axis_2",
+                    "axis_3",
+                    "axis_4",
+                    "axis_5",
+                    "axis_6",
+                ],
+                "primary_metric": {"name": "score", "unit": "pts", "higher_is_better": True},
+                "rationale": "Fast gate carrying many new signal axes that must not displace capability_probe.",
+                "historical_basis": {
+                    "status": "seeded",
+                    "run_count": 0,
+                    "matched_pair_count": 0,
+                    "observed_outcome_pattern": "untested_probe",
+                    "summary": "Seeded fast gate.",
+                    "limitations": "Diagnostic gate only.",
+                    "evidence_refs": ["doc:benchmark/README.md"],
+                },
+            },
+        ],
+    }
+    cat_file = tmp_path / "isolated_catalog.json"
+    cat_file.write_text(json.dumps(isolated_catalog), encoding="utf-8")
+
+    short_res = run_source_cli(
+        [
+            "--format",
+            "json",
+            "benchmark",
+            "golden-cases-select",
+            "--catalog-json",
+            str(cat_file),
+            "--budget-tier",
+            "short",
+            "--max-cases",
+            "2",
+        ]
+    )
+    assert short_res.returncode == 0, short_res.stderr
+    short_doc = json.loads(short_res.stdout)
+    assert [c["selection_role"] for c in short_doc["selected_cases"]] == [
+        "regression_sentinel",
+        "capability_probe",
+    ]
+    assert short_doc["coverage_summary"]["regression_sentinel_included"] is True
+    assert short_doc["coverage_summary"]["uplift_or_probe_included"] is True
+    assert short_doc["claim_scope_recommendation"] == "matched_study"
+
+    # Under smoke tier, even selecting 2 cases (sentinel + fast_gate) must recommend diagnostic_only:
+    smoke_res = run_source_cli(
+        [
+            "--format",
+            "json",
+            "benchmark",
+            "golden-cases-select",
+            "--catalog-json",
+            str(cat_file),
+            "--budget-tier",
+            "smoke",
+            "--max-cases",
+            "2",
+        ]
+    )
+    assert smoke_res.returncode == 0, smoke_res.stderr
+    smoke_doc = json.loads(smoke_res.stdout)
+    assert smoke_doc["claim_scope_recommendation"] == "diagnostic_only"
+    assert any("Smoke budget tier" in item for item in smoke_doc["limitations"])
+
+
+def test_curation_and_selection_preserve_untested_cases_across_planned_running_and_completed(
+    tmp_path: Path,
+) -> None:
+    seed = _load_seed_catalog()
+    target_key = "widesearch:ws_en_001"
+
+    # 1) Empty board -> target is untested with zero counts:
+    empty_cur = build_benchmark_golden_cases_curation([], catalog=seed)
+    empty_map = {u["case_key"]: u for u in empty_cur["untested_catalog_cases"]}
+    assert target_key in empty_map
+    assert empty_map[target_key]["total_runs"] == 0
+    assert empty_map[target_key]["planned_runs"] == 0
+    assert empty_map[target_key]["completed_runs"] == 0
+
+    # 2) Planned-only row -> still zero completed/terminal/score_countable runs, MUST stay in untested_catalog_cases:
+    planned_rows = [
+        _board_row(
+            benchmark_id="widesearch",
+            study_id="st-plan",
+            case_id="ws_en_001",
+            run_id="ws-plan-1",
+            arm_id="base",
+            arm_role="baseline",
+            score=0.0,
+            status="planned",
+            score_countable=False,
+            insight_status="pending",
+        )
+    ]
+    rows_path = tmp_path / "planned_rows.json"
+    rows_path.write_text(json.dumps(planned_rows), encoding="utf-8")
+
+    cur_planned_cli = run_source_cli(
+        [
+            "--format",
+            "json",
+            "benchmark",
+            "golden-cases-curate",
+            "--board-rows-json",
+            str(rows_path),
+            "--catalog-json",
+            str(SEED_CATALOG_PATH),
+        ]
+    )
+    assert cur_planned_cli.returncode == 0, cur_planned_cli.stderr
+    planned_doc = json.loads(cur_planned_cli.stdout)
+    planned_untested = {u["case_key"]: u for u in planned_doc["untested_catalog_cases"]}
+    assert target_key in planned_untested
+    assert planned_untested[target_key]["planned_runs"] == 1
+    assert planned_untested[target_key]["completed_runs"] == 0
+    assert planned_untested[target_key]["terminal_runs"] == 0
+    assert planned_untested[target_key]["score_countable_runs"] == 0
+
+    sel_planned_cli = run_source_cli(
+        [
+            "--format",
+            "json",
+            "benchmark",
+            "golden-cases-select",
+            "--board-rows-json",
+            str(rows_path),
+            "--catalog-json",
+            str(SEED_CATALOG_PATH),
+            "--budget-tier",
+            "short",
+            "--max-cases",
+            "6",
+        ]
+    )
+    assert sel_planned_cli.returncode == 0, sel_planned_cli.stderr
+    sel_planned_doc = json.loads(sel_planned_cli.stdout)
+    ws_sel = next(
+        c for c in sel_planned_doc["selected_cases"] if c["case_key"] == target_key
+    )
+    assert ws_sel["board_run_count"] == 1
+    assert ws_sel["board_planned_run_count"] == 1
+    assert ws_sel["board_completed_run_count"] == 0
+
+    # 3) Running + runner_invalid rows without completed result -> still in untested_catalog_cases:
+    in_flight_rows = [
+        _board_row(
+            benchmark_id="widesearch",
+            study_id="st-plan",
+            case_id="ws_en_001",
+            run_id="ws-run-1",
+            arm_id="base",
+            arm_role="baseline",
+            score=0.0,
+            status="running",
+            score_countable=False,
+            insight_status="pending",
+        ),
+        _board_row(
+            benchmark_id="widesearch",
+            study_id="st-plan",
+            case_id="ws_en_001",
+            run_id="ws-inv-1",
+            arm_id="treat",
+            arm_role="treatment",
+            anchor_run_id="ws-run-1",
+            score=0.0,
+            status="runner_invalid",
+            score_countable=False,
+            insight_status="not_required",
+        ),
+    ]
+    running_cur = build_benchmark_golden_cases_curation(in_flight_rows, catalog=seed)
+    running_untested = {u["case_key"]: u for u in running_cur["untested_catalog_cases"]}
+    assert target_key in running_untested
+    assert running_untested[target_key]["running_runs"] == 1
+    assert running_untested[target_key]["runner_invalid_runs"] == 1
+    assert running_untested[target_key]["completed_runs"] == 0
+
+    # 4) Once a completed run lands, target exits untested_catalog_cases:
+    completed_rows = in_flight_rows + [
+        _board_row(
+            benchmark_id="widesearch",
+            study_id="st-plan",
+            case_id="ws_en_001",
+            run_id="ws-done-1",
+            arm_id="base2",
+            arm_role="baseline",
+            score=0.82,
+            status="completed",
+            score_countable=True,
+        )
+    ]
+    done_cur = build_benchmark_golden_cases_curation(completed_rows, catalog=seed)
+    done_untested = {u["case_key"] for u in done_cur["untested_catalog_cases"]}
+    assert target_key not in done_untested
+    ws_obs = next(c for c in done_cur["observed_cases"] if c["case_key"] == target_key)
+    assert ws_obs["completed_runs"] == 1
+    assert ws_obs["running_runs"] == 1
+    assert ws_obs["runner_invalid_runs"] == 1

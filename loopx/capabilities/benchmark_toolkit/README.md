@@ -1735,11 +1735,16 @@ Each curated case declares its `benchmark_id`, `case_id`, `domain_axis`,
 `capability_probe`, or `fast_gate`), `budget_tiers` (`smoke`, `short`, `medium`,
 `long_horizon`), `harness_signal_axes`, `primary_metric`, `rationale`, and
 public-safe `historical_basis` with explicit `limitations`. Non-smoke selections
-with `max_cases >= 2` require at least one `regression_sentinel` alongside
-`uplift_discriminator` or `capability_probe` tasks unless
-`--allow-unbalanced-diagnostic` is explicitly passed (which downgrades
-`claim_scope_recommendation` to `diagnostic_only`). None of these read-only
-commands grant runner, launch, or score authority.
+with `max_cases >= 2` anchor both a `regression_sentinel` and an
+`uplift_discriminator` or `capability_probe` task (never letting `fast_gate`
+displace the second balanced role) unless `--allow-unbalanced-diagnostic` is
+explicitly passed; `claim_scope_recommendation` is `matched_study` only when the
+final selected wave is non-`smoke` and includes both role classes, otherwise
+`diagnostic_only`. In `golden-cases-curate`, catalog cases with only `planned`,
+`running`, or non-completed terminal rows remain in `untested_catalog_cases`
+with their board status counts until a `completed` or `score_countable` result
+exists. None of these read-only commands grant runner, launch, or score
+authority.
 
 ## Related commands
 

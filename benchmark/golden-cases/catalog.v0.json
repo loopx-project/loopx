@@ -121,8 +121,8 @@
       ],
       "primary_metric": {
         "name": "best_score",
-        "unit": "score",
-        "higher_is_better": true
+        "unit": "steps",
+        "higher_is_better": false
       },
       "rationale": "Sensitive sentinel for context-folding fidelity: premature folding that drops active local-search invariants degrades 3h scores even when 18h warm-start ceilings are high.",
       "historical_basis": {
@@ -339,8 +339,8 @@
       ],
       "primary_metric": {
         "name": "best_score",
-        "unit": "score",
-        "higher_is_better": true
+        "unit": "cycles",
+        "higher_is_better": false
       },
       "rationale": "Guards against control-plane ceremony interrupting tight cycle-accurate instruction-packing loops where baseline solvers already iterate rapidly.",
       "historical_basis": {

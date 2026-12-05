@@ -353,8 +353,12 @@ def _primary_score_from_row(row: PayloadView) -> float | None:
 @dataclass
 class _CaseStats:
     total_runs: int = 0
+    planned_runs: int = 0
+    running_runs: int = 0
     terminal_runs: int = 0
     completed_runs: int = 0
+    runner_invalid_runs: int = 0
+    cancelled_runs: int = 0
     score_countable_runs: int = 0
     insight_count: int = 0
     scores: list[float] = field(default_factory=list)
@@ -398,10 +402,19 @@ def build_benchmark_golden_cases_curation(
         key = (str(raw_row["benchmark_id"]), str(raw_row["case_id"]))
         bucket = stats_by_key.setdefault(key, _CaseStats())
         bucket.total_runs += 1
-        if benchmark_run_status_is_terminal(raw_row.get("status")):
+        row_status = raw_row.get("status")
+        if row_status == "planned":
+            bucket.planned_runs += 1
+        elif row_status == "running":
+            bucket.running_runs += 1
+        if benchmark_run_status_is_terminal(row_status):
             bucket.terminal_runs += 1
-        if raw_row.get("status") == "completed":
+        if row_status == "completed":
             bucket.completed_runs += 1
+        elif row_status == "runner_invalid":
+            bucket.runner_invalid_runs += 1
+        elif row_status == "cancelled":
+            bucket.cancelled_runs += 1
         countability = raw_row.get("countability")
         if isinstance(countability, Mapping) and countability.get("score_countable") is True:
             bucket.score_countable_runs += 1
@@ -472,10 +485,14 @@ def build_benchmark_golden_cases_curation(
             "case_id": key[1],
             "case_key": f"{key[0]}:{key[1]}",
             "total_runs": total_runs,
+            "planned_runs": bucket.planned_runs,
+            "running_runs": bucket.running_runs,
             "run_share": run_share,
             "overconcentrated": overconcentrated,
             "terminal_runs": terminal_runs,
             "completed_runs": completed_runs,
+            "runner_invalid_runs": bucket.runner_invalid_runs,
+            "cancelled_runs": bucket.cancelled_runs,
             "runner_completion_rate": (
                 round(completed_runs / terminal_runs, 4) if terminal_runs > 0 else None
             ),
@@ -522,18 +539,35 @@ def build_benchmark_golden_cases_curation(
             str(item["case_key"]),
         )
     )
-    untested_catalog_cases = [
-        {
-            "benchmark_id": str(item["benchmark_id"]),
-            "case_id": str(item["case_id"]),
-            "case_key": str(item["case_key"]),
-            "domain_axis": str(item["domain_axis"]),
-            "selection_role": str(item["selection_role"]),
-            "budget_tiers": item["budget_tiers"],
-        }
-        for key, item in sorted(catalog_by_key.items())
-        if key not in stats_by_key
-    ]
+    untested_catalog_cases: list[Payload] = []
+    for key, item in sorted(catalog_by_key.items()):
+        cat_stats = stats_by_key.get(key)
+        if cat_stats is not None and (
+            cat_stats.completed_runs > 0 or cat_stats.score_countable_runs > 0
+        ):
+            continue
+        untested_catalog_cases.append(
+            {
+                "benchmark_id": str(item["benchmark_id"]),
+                "case_id": str(item["case_id"]),
+                "case_key": str(item["case_key"]),
+                "domain_axis": str(item["domain_axis"]),
+                "selection_role": str(item["selection_role"]),
+                "budget_tiers": item["budget_tiers"],
+                "total_runs": cat_stats.total_runs if cat_stats is not None else 0,
+                "planned_runs": cat_stats.planned_runs if cat_stats is not None else 0,
+                "running_runs": cat_stats.running_runs if cat_stats is not None else 0,
+                "terminal_runs": cat_stats.terminal_runs if cat_stats is not None else 0,
+                "completed_runs": cat_stats.completed_runs if cat_stats is not None else 0,
+                "runner_invalid_runs": (
+                    cat_stats.runner_invalid_runs if cat_stats is not None else 0
+                ),
+                "cancelled_runs": cat_stats.cancelled_runs if cat_stats is not None else 0,
+                "score_countable_runs": (
+                    cat_stats.score_countable_runs if cat_stats is not None else 0
+                ),
+            }
+        )
 
     return {
         "ok": True,
@@ -621,12 +655,27 @@ def select_benchmark_golden_cases(
     excluded = _parse_case_key_filter(exclude_cases)
 
     board_counts: dict[str, int] = {}
+    board_completed_counts: dict[str, int] = {}
+    board_planned_counts: dict[str, int] = {}
+    board_running_counts: dict[str, int] = {}
     if rows is not None:
         board = build_benchmark_experiment_board(rows)
         for raw_row in board["runs"] if isinstance(board["runs"], list) else []:
             if isinstance(raw_row, Mapping):
                 ck = f"{raw_row['benchmark_id']}:{raw_row['case_id']}"
                 board_counts[ck] = board_counts.get(ck, 0) + 1
+                row_status = raw_row.get("status")
+                countability = raw_row.get("countability")
+                is_evaluated = row_status == "completed" or (
+                    isinstance(countability, Mapping)
+                    and countability.get("score_countable") is True
+                )
+                if is_evaluated:
+                    board_completed_counts[ck] = board_completed_counts.get(ck, 0) + 1
+                elif row_status == "planned":
+                    board_planned_counts[ck] = board_planned_counts.get(ck, 0) + 1
+                elif row_status == "running":
+                    board_running_counts[ck] = board_running_counts.get(ck, 0) + 1
 
     all_cases = [
         item
@@ -684,9 +733,12 @@ def select_benchmark_golden_cases(
     selected: list[Payload] = []
 
     def _score_candidate(
-        candidate: PayloadView, *, mandatory_role: str | None = None
+        candidate: PayloadView, *, mandatory_roles: frozenset[str] | None = None
     ) -> tuple[float, str, str]:
-        if mandatory_role is not None and candidate["selection_role"] != mandatory_role:
+        if (
+            mandatory_roles is not None
+            and str(candidate["selection_role"]) not in mandatory_roles
+        ):
             return (1e9, str(candidate["benchmark_id"]), str(candidate["case_id"]))
         bench = str(candidate["benchmark_id"])
         dom = str(candidate["domain_axis"])
@@ -708,22 +760,26 @@ def select_benchmark_golden_cases(
             gain += 25.0
         gain += 15.0 * sum(1 for s in sigs if s not in seen_signals)
         if prefer_underexplored and rows is not None:
-            gain += 20.0 / (1.0 + float(board_counts.get(str(candidate["case_key"]), 0)))
+            gain += 20.0 / (
+                1.0 + float(board_completed_counts.get(str(candidate["case_key"]), 0))
+            )
         return (-gain, bench, str(candidate["case_id"]))
 
     target_count = min(limit, len(remaining))
     for step_idx in range(target_count):
-        mandatory: str | None = None
+        mandatory_roles: frozenset[str] | None = None
         if require_sentinel and step_idx == 0:
-            mandatory = "regression_sentinel"
-        elif (
-            require_sentinel
-            and step_idx == 1
-            and any(c["selection_role"] == "uplift_discriminator" for c in remaining)
-        ):
-            mandatory = "uplift_discriminator"
+            mandatory_roles = frozenset({"regression_sentinel"})
+        elif require_sentinel and step_idx == 1:
+            if any(c["selection_role"] == "uplift_discriminator" for c in remaining):
+                mandatory_roles = frozenset({"uplift_discriminator"})
+            else:
+                mandatory_roles = frozenset({"capability_probe"})
 
-        best = min(remaining, key=lambda c: _score_candidate(c, mandatory_role=mandatory))
+        best = min(
+            remaining,
+            key=lambda c: _score_candidate(c, mandatory_roles=mandatory_roles),
+        )
         remaining.remove(best)
         bench = str(best["benchmark_id"])
         dom = str(best["domain_axis"])
@@ -737,8 +793,8 @@ def select_benchmark_golden_cases(
             )
         ]
         reasons: list[str] = []
-        if mandatory is not None:
-            reasons.append(f"role_anchor:{mandatory}")
+        if mandatory_roles is not None:
+            reasons.append(f"role_anchor:{role}")
         if bench not in seen_benchmarks:
             reasons.append(f"new_benchmark:{bench}")
         if dom not in seen_domains:
@@ -746,8 +802,9 @@ def select_benchmark_golden_cases(
         new_sigs = [s for s in sigs if s not in seen_signals]
         if new_sigs:
             reasons.append("new_signals:" + ",".join(new_sigs[:3]))
+        ck = str(best["case_key"])
         if prefer_underexplored and rows is not None:
-            reasons.append(f"board_runs:{board_counts.get(str(best['case_key']), 0)}")
+            reasons.append(f"board_runs:{board_completed_counts.get(ck, 0)}")
 
         seen_benchmarks.add(bench)
         seen_domains.add(dom)
@@ -758,25 +815,42 @@ def select_benchmark_golden_cases(
                 "selection_index": step_idx + 1,
                 "benchmark_id": bench,
                 "case_id": str(best["case_id"]),
-                "case_key": str(best["case_key"]),
+                "case_key": ck,
                 "domain_axis": dom,
                 "selection_role": role,
                 "budget_tiers": best["budget_tiers"],
                 "harness_signal_axes": sigs,
                 "primary_metric": best["primary_metric"],
-                "board_run_count": board_counts.get(str(best["case_key"]), 0)
-                if rows is not None
-                else None,
+                "board_run_count": board_counts.get(ck, 0) if rows is not None else None,
+                "board_completed_run_count": (
+                    board_completed_counts.get(ck, 0) if rows is not None else None
+                ),
+                "board_planned_run_count": (
+                    board_planned_counts.get(ck, 0) if rows is not None else None
+                ),
+                "board_running_run_count": (
+                    board_running_counts.get(ck, 0) if rows is not None else None
+                ),
                 "selection_reasons": reasons or ["deterministic_tie_break"],
             }
         )
 
     sentinel_included = any(c["selection_role"] == "regression_sentinel" for c in selected)
+    uplift_or_probe_included = any(
+        c["selection_role"] in {"uplift_discriminator", "capability_probe"}
+        for c in selected
+    )
+    smoke_only_wave = tier_filter == "smoke" or all(
+        isinstance(c["budget_tiers"], list) and set(c["budget_tiers"]) == {"smoke"}
+        for c in selected
+    )
     multi_bench = len(seen_benchmarks) >= 2
     claim_scope = (
         "matched_study"
         if len(selected) >= 2
         and sentinel_included
+        and uplift_or_probe_included
+        and not smoke_only_wave
         and not allow_unbalanced_diagnostic
         else "diagnostic_only"
     )
@@ -785,9 +859,17 @@ def select_benchmark_golden_cases(
         limitations.append(
             "Single-benchmark slice: cross-benchmark generalization remains unverified."
         )
+    if smoke_only_wave:
+        limitations.append(
+            "Smoke budget tier selected: treat results as diagnostic_only fast-gate checks, not matched_study."
+        )
     if not sentinel_included:
         limitations.append(
             "No regression_sentinel selected: treat results as diagnostic_only, not net uplift."
+        )
+    if not uplift_or_probe_included:
+        limitations.append(
+            "No uplift_discriminator or capability_probe selected: treat results as diagnostic_only."
         )
     if allow_unbalanced_diagnostic:
         limitations.append("Explicit allow_unbalanced_diagnostic override active.")
@@ -822,6 +904,7 @@ def select_benchmark_golden_cases(
                 for role in sorted(_SELECTION_ROLES)
             },
             "regression_sentinel_included": sentinel_included,
+            "uplift_or_probe_included": uplift_or_probe_included,
         },
         "claim_scope_recommendation": claim_scope,
         "limitations": limitations,
