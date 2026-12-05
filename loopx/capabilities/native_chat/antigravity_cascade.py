@@ -75,6 +75,10 @@ _NON_TOOL_STEP_TYPES = frozenset({
     "CORTEX_STEP_TYPE_CHECKPOINT",
     "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
 })
+_CONTINUATION_BOUNDARY_SYSTEM_STEPS = frozenset({
+    "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+    "CORTEX_STEP_TYPE_CHECKPOINT",
+})
 
 
 class CascadeReader(Protocol):
@@ -130,6 +134,24 @@ def _is_transient_continue_input(step: JsonMap) -> bool:
     )
 
 
+def _is_continuation_boundary_system_step(step: JsonMap) -> bool:
+    """Return True for a settled host-injected system/checkpoint step at retry boundaries."""
+    source = _subdict(step, "metadata").get("source")
+    return (
+        step.get("type") in _CONTINUATION_BOUNDARY_SYSTEM_STEPS
+        and step.get("status") in _SETTLED_STEP_STATUSES
+        and source in (None, "CORTEX_STEP_SOURCE_SYSTEM")
+    )
+
+
+def _trailing_effective_step(steps: Sequence[IndexedStep]) -> IndexedStep | None:
+    """Return the last step ignoring settled host-injected boundary system steps."""
+    for idx, step in reversed(steps):
+        if not _is_continuation_boundary_system_step(step):
+            return idx, step
+    return None
+
+
 def _split_turn_segments(current_steps: Sequence[IndexedStep]) -> list[list[IndexedStep]] | None:
     """Split a turn across bounded transient-continuation USER_INPUT boundaries."""
     if not current_steps:
@@ -137,11 +159,12 @@ def _split_turn_segments(current_steps: Sequence[IndexedStep]) -> list[list[Inde
     segments: list[list[IndexedStep]] = [[]]
     for pos, (idx, step) in enumerate(current_steps):
         if pos > 0 and step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT":
+            effective = _trailing_effective_step(segments[-1])
             if (
                 not _is_transient_continue_input(step)
                 or len(segments) > ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES
-                or not segments[-1]
-                or segments[-1][-1][1].get("type") != "CORTEX_STEP_TYPE_ERROR_MESSAGE"
+                or effective is None
+                or effective[1].get("type") != "CORTEX_STEP_TYPE_ERROR_MESSAGE"
             ):
                 return None
             segments.append([(idx, step)])
@@ -193,6 +216,11 @@ def _turn_steps_allow_completion(
             (idx for idx, step in seg if step.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"),
             default=None,
         )
+        next_seg_exec: str | None = None
+        if not is_final_seg:
+            raw_next = _subdict(segments[seg_idx + 1][0][1], "metadata").get("executionId")
+            if isinstance(raw_next, str) and raw_next:
+                next_seg_exec = raw_next
         for idx, step in seg:
             if (
                 step is not final
@@ -202,6 +230,13 @@ def _turn_steps_allow_completion(
                 and step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
             ):
                 continue
+            if (
+                not is_final_seg
+                and last_error_idx is not None
+                and idx > last_error_idx
+                and not _is_continuation_boundary_system_step(step)
+            ):
+                return False
             if is_final_seg:
                 if not _step_allows_completed_turn(step, final=final):
                     return False
@@ -216,7 +251,19 @@ def _turn_steps_allow_completion(
                     "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
                     "CORTEX_STEP_TYPE_CHECKPOINT",
                 }
-                if step_exec != seg_exec and not (allow_none and step_exec is None):
+                allow_next_exec = (
+                    not is_final_seg
+                    and last_error_idx is not None
+                    and idx > last_error_idx
+                    and _is_continuation_boundary_system_step(step)
+                    and next_seg_exec is not None
+                    and step_exec == next_seg_exec
+                )
+                if (
+                    step_exec != seg_exec
+                    and not (allow_none and step_exec is None)
+                    and not allow_next_exec
+                ):
                     return False
     return True
 
@@ -786,11 +833,17 @@ def _verify_idle_terminal(
 ) -> bool:
     """Evaluate terminal idle status, tolerating cleared retries until answer settles."""
     final = current_steps[-1][1] if current_steps else {}
-    final_is_error = final.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"
-    error_message = _subdict(final, "errorMessage") if final_is_error else {}
+    effective = _trailing_effective_step(current_steps)
+    error_step = (
+        effective[1]
+        if effective is not None and effective[1].get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"
+        else {}
+    )
+    final_is_error = bool(error_step)
+    error_message = _subdict(error_step, "errorMessage") if final_is_error else {}
     cleared_retry = (
         final_is_error
-        and final.get("status") == "CORTEX_STEP_STATUS_CLEARED"
+        and error_step.get("status") == "CORTEX_STEP_STATUS_CLEARED"
         and error_message.get("shouldShowUser") is not True
     )
     if final_is_error and not cleared_retry:
@@ -807,7 +860,7 @@ def _verify_idle_terminal(
         )
         error.native_error_info = detail if _is_dict(detail) else str(detail)
         if (
-            final.get("status") == "CORTEX_STEP_STATUS_DONE"
+            error_step.get("status") == "CORTEX_STEP_STATUS_DONE"
             and all(step.get("status") in _SETTLED_STEP_STATUSES for _, step in current_steps)
         ):
             on_retire_active_turn()

@@ -3642,3 +3642,513 @@ def test_observe_interrupted_answer_handles_antigravity_2_37_trajectories_and_re
             {"commandLine": "rg missing", "exitCode": 1, "combinedOutput": ""},
         ]
         assert "internal thinking" not in json.dumps(observed)
+
+
+def test_transient_retry_survives_interleaved_system_message_and_trailing_system_step(
+    tmp_path, monkeypatch
+) -> None:
+    from loopx.capabilities.native_chat import antigravity_cascade as cascade_mod
+    from loopx.capabilities.native_chat.antigravity_adapter import (
+        ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT,
+    )
+
+    monkeypatch.setattr(cascade_mod, "ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC", 0.0)
+    state: dict[str, Any] = {"steps": [], "sends": [], "polls": 0}
+    transient_err = {
+        "error": {
+            "userErrorMessage": "There was a network issue connecting to the server, please try again.",
+            "shortError": 'Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF',
+        }
+    }
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0")) or 0) or "{}")
+            method = self.path.rsplit("/", 1)[-1]
+            if method == "GetCascadeModelConfigData":
+                resp = {
+                    "clientModelConfigs": [
+                        {"modelId": "gemini-4-argon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}}
+                    ]
+                }
+            elif method == "StartCascade":
+                state["steps"] = []
+                state["sends"] = []
+                state["polls"] = 0
+                resp = {"cascadeId": "sys-boundary-cascade"}
+            elif method == "SendUserCascadeMessage":
+                text = body["items"][0]["text"]
+                state["sends"].append(text)
+                base = len(state["steps"])
+                if len(state["sends"]) == 1:
+                    # 1. Initial prompt ends IDLE with ERROR_MESSAGE followed by a settled SYSTEM_MESSAGE
+                    # (e.g. a completed background-command notification flushed by the host).
+                    state["steps"].extend(
+                        [
+                            {
+                                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "metadata": {"executionId": "exec-1", "sourceTrajectoryStepInfo": {"stepIndex": base}},
+                                "userInput": {"items": [{"text": text}]},
+                            },
+                            {
+                                "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "metadata": {"executionId": "exec-1", "sourceTrajectoryStepInfo": {"stepIndex": base + 1}},
+                                "errorMessage": transient_err,
+                            },
+                            {
+                                "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "metadata": {
+                                    "source": "CORTEX_STEP_SOURCE_SYSTEM",
+                                    "executionId": "exec-1",
+                                    "sourceTrajectoryStepInfo": {"stepIndex": base + 2},
+                                },
+                                "systemMessage": {"message": "background task 1 completed"},
+                            },
+                        ]
+                    )
+                else:
+                    # 2. Before dispatching the transient-continue USER_INPUT, the host injects another
+                    # SYSTEM_MESSAGE stamped with the retry's executionId ("exec-2").
+                    state["steps"].extend(
+                        [
+                            {
+                                "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "metadata": {
+                                    "source": "CORTEX_STEP_SOURCE_SYSTEM",
+                                    "executionId": "exec-2",
+                                    "sourceTrajectoryStepInfo": {"stepIndex": base},
+                                },
+                                "systemMessage": {"message": "background task 2 completed"},
+                            },
+                            {
+                                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "metadata": {"executionId": "exec-2", "sourceTrajectoryStepInfo": {"stepIndex": base + 1}},
+                                "userInput": {"items": [{"text": text}]},
+                            },
+                            {
+                                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "metadata": {"executionId": "exec-2", "sourceTrajectoryStepInfo": {"stepIndex": base + 2}},
+                                "plannerResponse": {
+                                    "response": "Recovered cleanly after interleaved host system message.",
+                                    "stopReason": "STOP_REASON_STOP_PATTERN",
+                                },
+                            },
+                        ]
+                    )
+                resp = {}
+            elif method == "GetCascadeTrajectory":
+                state["polls"] += 1
+                resp = {
+                    "trajectory": {"cascadeId": "sys-boundary-cascade"},
+                    "numTotalSteps": len(state["steps"]),
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                }
+            elif method == "GetCascadeTrajectorySteps":
+                offset = int(body.get("stepOffset") or 0)
+                end = int(body.get("endIndex") or len(state["steps"]))
+                resp = {"steps": state["steps"][offset:end]}
+            else:
+                raise AssertionError(method)
+            raw = json.dumps(resp).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    monkeypatch.setenv("ANTIGRAVITY_LS_URL", f"http://127.0.0.1:{srv.server_port}")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok")
+    try:
+        events: list[tuple[str, dict[str, Any]]] = []
+        result = adapter_for(tmp_path, runtime_profile="trusted_owner").start_turn(
+            "deliver roadmap fix", lambda k, p: events.append((k, p))
+        )
+        assert result["message"] == "Recovered cleanly after interleaved host system message."
+        assert len(state["sends"]) == 2
+        assert "deliver roadmap fix" in state["sends"][0]
+        assert state["sends"][1] == ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT
+        assert [p["attempt"] for k, p in events if k == "agent.phase" and p.get("method") == "native/retry"] == [1]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thr.join(timeout=2)
+
+
+def test_exhausted_transient_retries_ending_with_system_message_fail_fast_and_retire(
+    tmp_path, monkeypatch
+) -> None:
+    from loopx.capabilities.native_chat import antigravity_cascade as cascade_mod
+    from loopx.capabilities.native_chat.antigravity_adapter import ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES
+    from loopx.chat_agent import CodexChatAgentError
+
+    monkeypatch.setattr(cascade_mod, "ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC", 0.0)
+    state: dict[str, Any] = {"steps": [], "sends": [], "polls": 0}
+    transient_err = {
+        "error": {
+            "userErrorMessage": "There was a network issue connecting to the server, please try again.",
+            "shortError": 'Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF',
+        }
+    }
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0")) or 0) or "{}")
+            method = self.path.rsplit("/", 1)[-1]
+            if method == "GetCascadeModelConfigData":
+                resp = {
+                    "clientModelConfigs": [
+                        {"modelId": "gemini-4-argon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}}
+                    ]
+                }
+            elif method == "StartCascade":
+                resp = {"cascadeId": "exhaust-sys-cascade"}
+            elif method == "SendUserCascadeMessage":
+                text = body["items"][0]["text"]
+                state["sends"].append(text)
+                base = len(state["steps"])
+                exec_id = f"exec-{len(state['sends'])}"
+                state["steps"].extend(
+                    [
+                        {
+                            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                            "status": "CORTEX_STEP_STATUS_DONE",
+                            "metadata": {"executionId": exec_id, "sourceTrajectoryStepInfo": {"stepIndex": base}},
+                            "userInput": {"items": [{"text": text}]},
+                        },
+                        {
+                            "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+                            "status": "CORTEX_STEP_STATUS_DONE",
+                            "metadata": {"executionId": exec_id, "sourceTrajectoryStepInfo": {"stepIndex": base + 1}},
+                            "errorMessage": transient_err,
+                        },
+                        {
+                            "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+                            "status": "CORTEX_STEP_STATUS_DONE",
+                            "metadata": {
+                                "source": "CORTEX_STEP_SOURCE_SYSTEM",
+                                "executionId": exec_id,
+                                "sourceTrajectoryStepInfo": {"stepIndex": base + 2},
+                            },
+                            "systemMessage": {"message": "background notice"},
+                        },
+                    ]
+                )
+                resp = {}
+            elif method == "GetCascadeTrajectory":
+                state["polls"] += 1
+                resp = {
+                    "trajectory": {"cascadeId": "exhaust-sys-cascade"},
+                    "numTotalSteps": len(state["steps"]),
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                }
+            elif method == "GetCascadeTrajectorySteps":
+                offset = int(body.get("stepOffset") or 0)
+                end = int(body.get("endIndex") or len(state["steps"]))
+                resp = {"steps": state["steps"][offset:end]}
+            else:
+                raise AssertionError(method)
+            raw = json.dumps(resp).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    monkeypatch.setenv("ANTIGRAVITY_LS_URL", f"http://127.0.0.1:{srv.server_port}")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok")
+    try:
+        adapter = adapter_for(tmp_path, runtime_profile="trusted_owner")
+        with pytest.raises(CodexChatAgentError) as raised:
+            adapter.start_turn("failing task")
+        assert raised.value.error_code == "antigravity_step_error"
+        assert len(state["sends"]) == 1 + ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES
+        assert adapter._active_turn_id is None
+        assert state["polls"] <= 8
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thr.join(timeout=2)
+
+
+def test_continuation_boundary_system_step_validation_stays_fail_closed(
+    tmp_path, language_server, monkeypatch
+) -> None:
+    from loopx.capabilities.native_chat.antigravity_cascade import (
+        ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT,
+        _split_turn_segments,
+        _turn_steps_allow_completion,
+    )
+    from loopx.chat_agent import CodexChatAgentError
+
+    # 1. Foreign executionId on boundary SYSTEM_MESSAGE fails completion check.
+    foreign_exec_steps = [
+        (
+            0,
+            {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"executionId": "exec-1"},
+                "userInput": {"items": [{"text": "original"}]},
+            },
+        ),
+        (
+            1,
+            {
+                "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"executionId": "exec-1"},
+                "errorMessage": {"error": {"shortError": "EOF"}},
+            },
+        ),
+        (
+            2,
+            {
+                "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"source": "CORTEX_STEP_SOURCE_SYSTEM", "executionId": "foreign-exec"},
+            },
+        ),
+        (
+            3,
+            {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"executionId": "exec-2"},
+                "userInput": {"items": [{"text": ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT}]},
+            },
+        ),
+        (
+            4,
+            {
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"executionId": "exec-2"},
+                "plannerResponse": {"response": "ok", "stopReason": "STOP_REASON_STOP_PATTERN"},
+            },
+        ),
+    ]
+    assert not _turn_steps_allow_completion(
+        foreign_exec_steps,
+        final=foreign_exec_steps[-1][1],
+        require_execution_id="exec-1",
+    )
+
+    # 2. Non-system source on SYSTEM_MESSAGE or intermediate tool step stays rejected by segment splitter.
+    non_system_steps = [
+        foreign_exec_steps[0],
+        foreign_exec_steps[1],
+        (
+            2,
+            {
+                "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"source": "CORTEX_STEP_SOURCE_USER_EXPLICIT", "executionId": "exec-1"},
+            },
+        ),
+        foreign_exec_steps[3],
+        foreign_exec_steps[4],
+    ]
+    assert _split_turn_segments(non_system_steps) is None
+
+    # 3. Full adapter fails closed on an interleaved RUN_COMMAND before transient continuation input.
+    bad_steps = [
+        {
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
+            "userInput": {"items": [{"text": "original"}]},
+        },
+        {
+            "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}},
+            "errorMessage": {"error": {"shortError": "EOF"}},
+        },
+        {
+            "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 2}},
+            "runCommand": {"commandLine": "echo unexpected", "exitCode": 0},
+        },
+        {
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 3}},
+            "userInput": {"items": [{"text": ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT}]},
+        },
+    ]
+    _native_clock(monkeypatch, language_server, [{"at": 1.0, "steps": bad_steps, "status": "CASCADE_RUN_STATUS_RUNNING"}])
+    with pytest.raises(CodexChatAgentError) as raised:
+        adapter_for(tmp_path).start_turn("original")
+    assert raised.value.error_code == "upstream_transport_failure"
+    assert "native Antigravity input changed" in str(raised.value)
+
+
+def test_completed_and_interrupted_answer_observations_handle_boundary_system_steps(
+    tmp_path, monkeypatch
+) -> None:
+    import hashlib
+    from loopx.capabilities.native_chat import antigravity_adapter as native
+    from loopx.capabilities.native_chat.antigravity_adapter import ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT
+
+    prompt = "Original Steward ask"
+    target_uri = (tmp_path / "notes.md").as_uri()
+    completed_steps = [
+        {
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "createdAt": "2026-12-05T03:37:00Z",
+                "executionId": "exec-1",
+                "sourceTrajectoryStepInfo": {"stepIndex": 0},
+            },
+            "userInput": {"items": [{"text": prompt}]},
+        },
+        {
+            "type": "CORTEX_STEP_TYPE_VIEW_FILE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "createdAt": "2026-12-05T03:38:00Z",
+                "executionId": "exec-1",
+                "sourceTrajectoryStepInfo": {"stepIndex": 1},
+            },
+            "viewFile": {"absolutePathUri": target_uri, "content": "checked content"},
+        },
+        {
+            "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "createdAt": "2026-12-05T04:58:37Z",
+                "executionId": "exec-1",
+                "sourceTrajectoryStepInfo": {"stepIndex": 2},
+            },
+            "errorMessage": {"error": {"shortError": "EOF"}},
+        },
+        {
+            "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "createdAt": "2026-12-05T04:58:39Z",
+                "source": "CORTEX_STEP_SOURCE_SYSTEM",
+                "executionId": "exec-2",
+                "sourceTrajectoryStepInfo": {"stepIndex": 3},
+            },
+            "systemMessage": {"message": "background task finished"},
+        },
+        {
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "createdAt": "2026-12-05T04:58:40Z",
+                "executionId": "exec-2",
+                "sourceTrajectoryStepInfo": {"stepIndex": 4},
+            },
+            "userInput": {"items": [{"text": ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT}]},
+        },
+        {
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "createdAt": "2026-12-05T04:59:10Z",
+                "executionId": "exec-2",
+                "sourceTrajectoryStepInfo": {"stepIndex": 5},
+            },
+            "plannerResponse": {
+                "response": "Recovered full answer cleanly.",
+                "stopReason": "STOP_REASON_STOP_PATTERN",
+            },
+        },
+    ]
+
+    interrupted_steps = [
+        *completed_steps[:-1],
+        {
+            "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "createdAt": "2026-12-05T04:59:20Z",
+                "executionId": "exec-2",
+                "sourceTrajectoryStepInfo": {"stepIndex": 5},
+            },
+            "errorMessage": {"error": {"shortError": "EOF"}},
+        },
+        {
+            "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "createdAt": "2026-12-05T04:59:21Z",
+                "source": "CORTEX_STEP_SOURCE_SYSTEM",
+                "executionId": "exec-2",
+                "sourceTrajectoryStepInfo": {"stepIndex": 6},
+            },
+            "systemMessage": {"message": "trailing background notice"},
+        },
+    ]
+
+    monkeypatch.setattr(native, "discover_antigravity_language_server", lambda: {"url": "http://127.0.0.1:1", "csrf_token": "tok"})
+    monkeypatch.setattr(native, "manager_input_matches", lambda text, **_: text == prompt)
+
+    active_steps = completed_steps
+
+    def fake_rpc(_url, _token, method, body, **_kw):
+        if method == "GetCascadeTrajectory":
+            return {
+                "trajectory": {"cascadeId": "obs-cascade"},
+                "numTotalSteps": len(active_steps),
+                "status": "CASCADE_RUN_STATUS_IDLE",
+            }
+        assert method == "GetCascadeTrajectorySteps"
+        offset = int(body.get("stepOffset") or 0)
+        end = int(body.get("endIndex") or len(active_steps))
+        return {"steps": deepcopy(active_steps[offset:end])}
+
+    monkeypatch.setattr(native, "_rpc_post", fake_rpc)
+    anchor = {
+        "thread_id": "obs-cascade",
+        "start_step_index": 0,
+        "input_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+    }
+
+    completed = native.AntigravityAdapter.completed_result_observation(
+        cascade_id="obs-cascade",
+        request_ref="c" * 24,
+        message="Original ask",
+        started_at="2026-12-05T03:36:00Z",
+        completed_at="2026-12-05T05:00:00Z",
+        work_dir=tmp_path,
+        input_anchor=anchor,
+    )
+    assert completed is not None
+    assert completed["response"]["message"] == "Recovered full answer cleanly."
+    assert completed["normal_terminal_verified"] is True
+
+    active_steps = interrupted_steps
+    interrupted = native.AntigravityAdapter.interrupted_answer_observation(
+        cascade_id="obs-cascade",
+        request_ref="c" * 24,
+        message="Original ask",
+        started_at="2026-12-05T03:36:00Z",
+        completed_at="2026-12-05T05:00:00Z",
+        input_anchor=anchor,
+    )
+    assert interrupted is not None
+    assert interrupted["visible_results"] == [{"file_uri": target_uri, "content": "checked content"}]
+    assert interrupted["end_step_index"] == len(interrupted_steps)
