@@ -33,6 +33,7 @@ import json
 import os
 from collections.abc import Iterator
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Mapping, MutableMapping, cast
 
@@ -50,6 +51,10 @@ _BASELINE_INT_FIELDS = ("input_tokens", "output_tokens", "cache_tokens", "durati
 
 class CodexSessionUsageError(UsageRowError):
     """Fail-closed diagnostic for unreadable or unusable Codex rollouts."""
+
+
+class _UnobservedCodexUsage(CodexSessionUsageError):
+    """A bound source lacks a token snapshot or the snapshot's model."""
 
 
 def _parse_timestamp(value: Any) -> datetime | None:
@@ -76,7 +81,40 @@ def read_codex_session_usage(rollout_path: Path) -> dict[str, Any]:
     return _read_codex_session_usage(rollout_path)[0]
 
 
-def _rollout_records(path: Path) -> Iterator[dict[str, Any]]:
+def read_captured_codex_session_usage(
+    rollout_path: Path, capture: bytes, *, expected_session_id: str,
+) -> dict[str, Any] | None:
+    """Read the same complete bytes that backed an exact native source receipt.
+
+    Bad session provenance raises. A bound capture without usable usage can
+    still back source-size estimates.
+    """
+    try:
+        usage, _ = _read_codex_session_usage(
+            rollout_path, capture=capture, expected_session_id=expected_session_id,
+        )
+    except _UnobservedCodexUsage:
+        return None
+    return usage
+
+
+def _captured_counters_are_consistent(
+    totals: Mapping[str, Any], previous: Mapping[str, Any] | None,
+) -> bool:
+    prior = previous or {}
+    for key in ("input_tokens", "output_tokens", "cached_input_tokens"):
+        count = totals.get(key)
+        before = prior.get(key)
+        if key == "cached_input_tokens" and count is None and before is None:
+            continue
+        if type(count) is not int or not 0 <= count <= 2**53 - 1:
+            return False
+        if before is not None and count < before:
+            return False
+    return (totals.get("cached_input_tokens") or 0) <= totals["input_tokens"]
+
+
+def _rollout_records(path: Path, *, capture: bytes | None = None) -> Iterator[dict[str, Any]]:
     """Scan the opening byte extent, without sampling or retaining transcripts.
 
     Accounting needs every record, unlike discovery's bounded head sample.
@@ -85,8 +123,8 @@ def _rollout_records(path: Path) -> Iterator[dict[str, Any]]:
     a later observation sees appended usage under its usual snapshot identity.
     """
     try:
-        with path.open("rb") as stream:
-            remaining = os.fstat(stream.fileno()).st_size
+        with (path.open("rb") if capture is None else BytesIO(capture)) as stream:
+            remaining = os.fstat(stream.fileno()).st_size if capture is None else len(capture)
             line_number = 0
             pending_corrupt_line: int | None = None
             while remaining:
@@ -97,6 +135,8 @@ def _rollout_records(path: Path) -> Iterator[dict[str, Any]]:
                     )
                 remaining -= len(line)
                 line_number += 1
+                if capture is not None and not line.endswith(b"\n"):
+                    raise CodexSessionUsageError(f"captured rollout has an incomplete record: {path}")
                 if not line.strip():
                     continue
                 if pending_corrupt_line is not None:
@@ -106,7 +146,7 @@ def _rollout_records(path: Path) -> Iterator[dict[str, Any]]:
                 try:
                     text = line.decode("utf-8")
                 except UnicodeDecodeError as exc:
-                    if remaining == 0 and exc.reason == "unexpected end of data":
+                    if capture is None and remaining == 0 and exc.reason == "unexpected end of data":
                         # A writer may be partway through a final UTF-8 codepoint.
                         # Other encoding damage, including a terminated record,
                         # must never be mistaken for an incomplete append.
@@ -116,13 +156,21 @@ def _rollout_records(path: Path) -> Iterator[dict[str, Any]]:
                     ) from exc
                 try:
                     item = json.loads(text)
-                except json.JSONDecodeError:
+                except json.JSONDecodeError as exc:
+                    if capture is not None:
+                        raise CodexSessionUsageError(
+                            f"captured rollout line {line_number} is corrupt: {path}"
+                        ) from exc
                     # Defer until the next nonblank line: only malformed final
                     # JSON is tolerated. No later event may hide interior damage.
                     pending_corrupt_line = line_number
                     continue
                 if isinstance(item, dict):
                     yield item
+                elif capture is not None:
+                    raise CodexSessionUsageError(
+                        f"captured rollout line {line_number} is not an object: {path}"
+                    )
     except OSError as exc:
         raise CodexSessionUsageError(
             f"cannot read codex session rollout: {exc}"
@@ -130,7 +178,7 @@ def _rollout_records(path: Path) -> Iterator[dict[str, Any]]:
 
 
 def _read_codex_session_usage(
-    rollout_path: Path,
+    rollout_path: Path, *, capture: bytes | None = None, expected_session_id: str | None = None,
 ) -> tuple[dict[str, Any], list[tuple[str, str]]]:
     path = Path(rollout_path).expanduser()
     session_id = ""
@@ -139,11 +187,14 @@ def _read_codex_session_usage(
     last_totals: Mapping[str, Any] | None = None
     last_totals_at = ""
     last_totals_model = ""
+    consistent_capture = True
     trailing_models: list[tuple[str, str]] = []
-    for item in _rollout_records(path):
+    for item in _rollout_records(path, capture=capture):
         kind = str(item.get("type") or "")
         raw_payload = item.get("payload")
         payload = raw_payload if isinstance(raw_payload, dict) else {}
+        if expected_session_id is not None and not session_id and kind != "session_meta":
+            raise CodexSessionUsageError(f"captured rollout must start with session_meta: {path}")
         if kind == "session_meta":
             metadata_session_id = str(
                 payload.get("session_id") or payload.get("id") or ""
@@ -152,6 +203,8 @@ def _read_codex_session_usage(
                 raise CodexSessionUsageError(
                     f"codex session rollout has no session_meta id: {path}"
                 )
+            if expected_session_id is not None and metadata_session_id != expected_session_id:
+                raise CodexSessionUsageError(f"captured rollout belongs to a different session: {path}")
             if session_id and metadata_session_id != session_id:
                 raise CodexSessionUsageError(
                     f"codex session rollout has conflicting session_meta ids: {path}"
@@ -176,6 +229,8 @@ def _read_codex_session_usage(
                     raise CodexSessionUsageError(
                         f"codex session rollout has usage before session_meta: {path}"
                     )
+                if capture is not None and consistent_capture:
+                    consistent_capture = _captured_counters_are_consistent(totals, last_totals)
                 last_totals = totals
                 last_totals_at = str(item.get("timestamp") or "").strip()
                 # The model labels this cumulative snapshot only if it was
@@ -188,12 +243,14 @@ def _read_codex_session_usage(
         raise CodexSessionUsageError(
             f"codex session rollout has no session_meta id: {path}"
         )
+    if not consistent_capture:
+        raise _UnobservedCodexUsage(f"captured rollout has inconsistent token counters: {path}")
     if last_totals is None:
-        raise CodexSessionUsageError(
+        raise _UnobservedCodexUsage(
             f"codex session rollout has no token_count usage events: {path}"
         )
     if not last_totals_model:
-        raise CodexSessionUsageError(
+        raise _UnobservedCodexUsage(
             f"codex session rollout has no turn_context model id: {path}"
         )
 

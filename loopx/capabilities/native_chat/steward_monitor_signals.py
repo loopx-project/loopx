@@ -134,6 +134,11 @@ def _persist_signal_snapshot(
             **({"signal_scope": signal_scope} if signal_scope is not None else {}),
             "result_hash": observation["result_hash"],
             "material_change": observation["material_change"],
+            **(
+                {"approval_source_buckets": observation["approval_source_buckets"]}
+                if isinstance(observation.get("approval_source_buckets"), Mapping)
+                else {}
+            ),
             "observed_at": observed_at,
             "repository_snapshot": persisted_repo_snapshot,
             "inbox_items": inbox_items,
