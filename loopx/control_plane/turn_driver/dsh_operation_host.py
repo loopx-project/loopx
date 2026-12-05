@@ -28,6 +28,7 @@ from ...hosts.dsh.turn_host_adapter import (
     terminal_error_reason,
     terminal_output_budget_state,
 )
+from ..effect_runtime import effect_runtime_request_scope
 from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from . import managed_operation_host as operations
 from .operation_requests import operation_request_source, request_reference_instruction
@@ -159,6 +160,57 @@ def _run_dsh_operation_host(
     owner: OwnedDshOperationHost,
 ) -> dict[str, Any]:
     """One owned SDK run; final prose cannot create an operation outcome."""
+    with effect_runtime_request_scope():
+        return _run_dsh_operation_host_scoped(
+            request,
+            runtime_root=runtime_root,
+            registry_path=registry_path,
+            project=project,
+            dsh_home=dsh_home,
+            operation_module=operation_module,
+            provider=provider,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            max_tokens=max_tokens,
+            timeout_seconds=timeout_seconds,
+            cordis=cordis,
+            source_route=source_route,
+            goal_admission=goal_admission,
+            confirmed_operation_id=confirmed_operation_id,
+            operation_request_file=operation_request_file,
+            operation_request_sha256=operation_request_sha256,
+            on_notification=on_notification,
+            runtime_bin=runtime_bin,
+            env=env,
+            owner=owner,
+        )
+
+
+def _run_dsh_operation_host_scoped(
+    request: Mapping[str, Any],
+    *,
+    runtime_root: Path,
+    registry_path: Path,
+    project: Path,
+    dsh_home: Path,
+    operation_module: Path,
+    provider: str,
+    model: str,
+    reasoning_effort: str,
+    max_tokens: int,
+    timeout_seconds: float = 120,
+    cordis: Path | None = None,
+    source_route: Mapping[str, str] | None = None,
+    goal_admission: FirstPartyHostGoalAdmission | None = None,
+    confirmed_operation_id: str | None = None,
+    operation_request_file: Path | None = None,
+    operation_request_sha256: str | None = None,
+    on_notification: Any = None,
+    runtime_bin: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    owner: OwnedDshOperationHost,
+) -> dict[str, Any]:
+    """Execute one owned SDK run within the active effect-runtime scope."""
     assert_turn_host_request_version(request)
     authority = extract_turn_authority(request, include_session_lineage=True)
     if not all(

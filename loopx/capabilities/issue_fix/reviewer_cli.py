@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...control_plane.reward_memory import reward_memory_goal_policy
 from ...domain_packs.issue_fix import (
     default_issue_fix_domain_state_ledger_path,
@@ -408,6 +409,27 @@ def render_issue_fix_reviewer_notification_drain_markdown(
 
 
 def handle_issue_fix_reviewer_command(
+    args: argparse.Namespace,
+    *,
+    registry_path: Path | None,
+    generated_at: str,
+    delivery_observed_at: str,
+    reviewer_provider_hooks_factory: (
+        IssueFixReviewerProviderHooksFactory | None
+    ) = None,
+) -> tuple[dict[str, Any], Renderer] | None:
+    """Dispatch issue-fix reviewer commands inside a single request scope."""
+    with effect_runtime_request_scope():
+        return _handle_issue_fix_reviewer_command_scoped(
+            args,
+            registry_path=registry_path,
+            generated_at=generated_at,
+            delivery_observed_at=delivery_observed_at,
+            reviewer_provider_hooks_factory=reviewer_provider_hooks_factory,
+        )
+
+
+def _handle_issue_fix_reviewer_command_scoped(
     args: argparse.Namespace,
     *,
     registry_path: Path | None,
