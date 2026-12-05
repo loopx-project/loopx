@@ -9,20 +9,24 @@ import { type AgentSession, type OarSessionObservation, type TurnHooks, type Tur
 interface BridgeCommand { python: string; entry: string; env: NodeJS.ProcessEnv }
 
 /** Supplied by the Core launcher on the execution machine. A partial deployment must fail closed. */
-export function coreOarBridge(): BridgeCommand | undefined {
-  const python = process.env.LOOCHAT_OAR_CORE_PYTHON;
-  const entry = process.env.LOOCHAT_OAR_CORE_ENTRY;
-  const snapshot = process.env.LOOCHAT_OAR_CORE_ENV;
+export function coreOarBridge(env: NodeJS.ProcessEnv = process.env): BridgeCommand | undefined {
+  const python = env.LOOCHAT_OAR_CORE_PYTHON;
+  const entry = env.LOOCHAT_OAR_CORE_ENTRY;
+  const snapshot = env.LOOCHAT_OAR_CORE_ENV;
   if (python === undefined && entry === undefined && snapshot === undefined) return undefined;
   if (!python || !entry || !isAbsolute(python) || !isAbsolute(entry)) {
     throw new Error('The managed OAR bridge requires absolute Core Python and entry paths.');
   }
-  const env: unknown = JSON.parse(snapshot ?? 'null');
-  if (!env || typeof env !== 'object' || Array.isArray(env) ||
-      Object.values(env).some(value => typeof value !== 'string')) {
+  const launchEnv: unknown = JSON.parse(snapshot ?? 'null');
+  if (!launchEnv || typeof launchEnv !== 'object' || Array.isArray(launchEnv) ||
+      Object.values(launchEnv).some(value => typeof value !== 'string')) {
     throw new Error('The managed OAR bridge requires its Core launch environment.');
   }
-  return { python, entry, env: env as NodeJS.ProcessEnv };
+  return { python, entry, env: launchEnv as NodeJS.ProcessEnv };
+}
+
+export function configuredOarSessionOwner(env: NodeJS.ProcessEnv = process.env): 'core' | 'standalone' {
+  return coreOarBridge(env) ? 'core' : 'standalone';
 }
 
 async function withDeadline<T>(result: Promise<T>, milliseconds: number, label: string): Promise<T> {

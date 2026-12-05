@@ -51,6 +51,7 @@ jobs:
     outputs:
       core_tests: ${{ steps.classify.outputs.core_tests }}
       backend_tests: ${{ steps.classify.outputs.backend_tests }}
+      workbench_oar_tests: ${{ steps.classify.outputs.workbench_oar_tests }}
       frontend_tests: ${{ steps.classify.outputs.frontend_tests }}
       compat_tests: ${{ steps.classify.outputs.compat_tests }}
       change_kind: ${{ steps.classify.outputs.change_kind }}
@@ -95,6 +96,16 @@ jobs:
           import json, os
           from pathlib import Path
           plan = json.loads(Path("impact-plan.json").read_text())
+          workbench_paths = (
+              "apps/workbench/", "loopx/control_plane/runtime/workbench", "loopx/control_plane/oar/",
+              "loopx/cli_commands/workbench.py", "loopx/hosts/workbench_oar.py", "loopx/hosts/oar_client.py",
+              "tests/test_workbench_cli.py", "tests/control_plane_ts/workbench",
+          )
+          workbench_oar = plan["compat_tests"] or any(
+              change["path"].startswith(workbench_paths) for change in plan["changes"]
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"workbench_oar_tests={str(workbench_oar).lower()}", file=output)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
               summary.write("## CI job exemptions\n\n")
               summary.write(f"Change kind: **{plan['change_kind']}**; Python shards: **{plan['python_shards']}**.\n\n")
@@ -404,6 +415,15 @@ jobs:
         run: |
           node --test scripts/ci/lint-external-transports.test.mjs
           node scripts/ci/lint-external-transports.mjs
+
+      - name: Verify upgraded Workbench uses the shared OAR session
+        if: matrix.shard == 1 && needs.changes.outputs.workbench_oar_tests == 'true'
+        run: |
+          npm ci --prefix apps/workbench --workspace @loopx/loochat --ignore-scripts
+          npm run --prefix apps/workbench build --workspace @loopx/loochat
+          test -f apps/workbench/packages/daemon/dist/adapters/oar.js
+          test -f node_modules/@botiverse/oar/package.json
+          python -m pytest -q tests/test_workbench_cli.py::test_upgraded_workbench_service_creates_one_session_on_the_shared_core
 
       - name: Type-check the TypeScript Effect core
         if: matrix.shard == 1

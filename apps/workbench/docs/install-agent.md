@@ -55,6 +55,13 @@ LOOCHAT_LOOPX_REGISTRY=/path/to/registry.global.json
 通过 `--env-file` 和 `--state-dir` 复用安装器的配置与数据。
 `status` 只读；`stop` 不删除数据，有正在运行的会话时需等结束或明确加 `--force`。
 
+**升级已有的 CLI 托管服务。** 系统登录启动时，旧版注册记录会从原先注册的 LoopX 安装位置恢复 Core。使用
+`loopx workbench status --format json` 查看 `oar_session_owner`，值为 `core` 表示 OAR 会话由共享 Core 管理。
+如果提示 daemon 版本过旧，等当前会话空闲后执行 `loopx workbench stop`，在对应版本的 `apps/workbench`
+目录执行 `npm ci && npm run build`，再用原来的状态目录执行 `loopx workbench start --autostart`。
+如果原 Core 安装已移动，先执行 `loopx workbench stop --disable-autostart` 移除旧服务注册，再用目标安装的
+`loopx workbench start --autostart` 重新注册。使用过自定义 `--state-dir` 时，以上每条 `loopx` 命令都传入该目录。
+
 ## 迁移已有本地会话与 Attached LoopX 目标
 
 Workbench 采用非侵入式叠加架构，不搬迁 `~/.codex`、`~/.claude`、`~/.gemini` 等原生目录，也不改写 `.loopx` 权威存储：

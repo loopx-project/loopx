@@ -5,7 +5,7 @@ import { connect } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, openSync, closeSync, writeFileSync, lstatSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseEnv } from 'node:util';
 import { WorkbenchAutostart, privateWrite } from './workbench_autostart.ts';
@@ -361,12 +361,18 @@ export function launchEnvironment(config: NodeJS.ProcessEnv, state: string, app:
   return env;
 }
 
-function builtEntry(app: string): string {
+async function builtEntry(app: string): Promise<string> {
   const entry = join(app, 'packages/daemon/dist/index.js');
+  const rebuild = `Workbench build is missing or predates shared Core OAR support. Run npm ci && npm run build in ${app}, then retry.`;
   if (!existsSync(entry) || !existsSync(join(app, 'packages/daemon/dist/workbench-lifecycle.js')) || !existsSync(join(app, 'packages/web/dist/index.html')))
-    throw new Error(`Workbench build is missing or predates this CLI. Run npm ci && npm run build in ${app}, then retry.`);
+    throw new Error(rebuild);
   if (!existsSync(join(app, 'node_modules')))
     throw new Error(`Workbench dependencies are missing. Run npm ci && npm run build in ${app}.`);
+  // This module was built by older releases too. An obsolete rebuild can
+  // leave newer adapter files in dist even when the running daemon ignores them.
+  const lifecycle = await import(pathToFileURL(join(app, 'packages/daemon/dist/workbench-lifecycle.js')).href)
+    .catch(() => undefined);
+  if (typeof lifecycle?.configuredOarSessionOwner !== 'function') throw new Error(rebuild);
   return entry;
 }
 
@@ -374,7 +380,7 @@ export async function prepareLaunch(state: string, options: Options, initialize 
   const savedPath = join(state, 'launch.json');
   const saved = existsSync(savedPath) ? JSON.parse(readFileSync(savedPath, 'utf8')) as Partial<Options> : {};
   const app = appDirectory({ ...options, appDir: options.appDir || process.env.LOOPX_WORKBENCH_DIR || saved.appDir });
-  const entry = builtEntry(app);
+  const entry = await builtEntry(app);
   const envFile = resolve(options.envFile || saved.envFile || join(state, '.env'));
   if (!existsSync(envFile)) {
     if (!initialize || options.envFile) throw new Error('The selected Workbench environment file does not exist.');
@@ -386,12 +392,12 @@ export async function prepareLaunch(state: string, options: Options, initialize 
   const port = options.port ?? Number(process.env.WORKBENCH_PORT || saved.port || config.LOOCHAT_PORT || 8796);
   if (!Number.isInteger(port) || port < 1 || port > 65534) throw new Error('Port must be between 1 and 65534 (preview uses the next port).');
   const env = launchEnvironment(config, state, app);
-  const oarHostEnv = options.pythonExecutable ? oarHostEnvironment(options.oarHostEnv ?? process.env) : undefined;
-  if (options.pythonExecutable) {
-    env.LOOCHAT_OAR_CORE_PYTHON = options.pythonExecutable;
-    env.LOOCHAT_OAR_CORE_ENTRY = join(options.sourceRoot, 'loopx/hosts/workbench_oar.py');
-    env.LOOCHAT_OAR_CORE_ENV = JSON.stringify(oarHostEnv);
-  }
+  if (!options.pythonExecutable || !isAbsolute(options.pythonExecutable) || !isAbsolute(options.sourceRoot))
+    throw new Error('Managed Workbench requires the Core interpreter and source location from the loopx workbench CLI.');
+  const oarHostEnv = oarHostEnvironment(options.oarHostEnv ?? process.env);
+  env.LOOCHAT_OAR_CORE_PYTHON = options.pythonExecutable;
+  env.LOOCHAT_OAR_CORE_ENTRY = join(options.sourceRoot, 'loopx/hosts/workbench_oar.py');
+  env.LOOCHAT_OAR_CORE_ENV = JSON.stringify(oarHostEnv);
   env.LOOCHAT_PORT = String(port);
   env.LOOCHAT_HOST = config.LOOCHAT_HOST || process.env.WORKBENCH_HOST || '127.0.0.1';
   return { app, entry, envFile, port, env, oarHostEnv };
@@ -413,6 +419,8 @@ export async function workbench(options: Options): Promise<Report> {
     const result = await localRequest(socket, '/status');
     if (result && (result.service !== 'loopx-workbench' || !result.instance_id))
       throw new Error('This socket is not a managed Workbench; no action taken.');
+    if (result && options.action === 'start' && result.oar_session_owner !== 'core')
+      throw new Error('The running Workbench has not confirmed shared Core OAR sessions. Stop it with loopx workbench stop, rebuild Workbench, and retry start using the same state directory.');
     return result;
   };
   const stopped = { ok: true, state: 'stopped', state_dir: state, log };
@@ -512,7 +520,7 @@ export async function workbench(options: Options): Promise<Report> {
   const savedPath = join(state, 'launch.json');
   const saved = existsSync(savedPath) ? JSON.parse(readFileSync(savedPath, 'utf8')) as Partial<Options> : {};
   const app = appDirectory({ ...options, appDir: options.appDir || process.env.LOOPX_WORKBENCH_DIR || saved.appDir });
-  const entry = builtEntry(app);
+  const entry = await builtEntry(app);
   // No implicit installs, builds, or extension enablement; Core is only managed when --with-core is passed.
   mkdirSync(state, { recursive: true, mode: 0o700 });
   const lock = join(state, 'lifecycle.lock');
