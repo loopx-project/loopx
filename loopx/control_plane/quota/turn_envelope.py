@@ -342,11 +342,17 @@ def read_turn_plan_work(plan: Mapping[str, Any]) -> dict[str, Any]:
     return _wire_mapping(plan.get("turn_envelope"))
 
 
-def read_recorded_turn_plan_lineage(plan: Mapping[str, Any]) -> dict[str, Any]:
-    """Check a recorded plan with the same source reader as journal inspection."""
+def read_recorded_turn_plan_lineage(
+    plan: Mapping[str, Any], *, execution_goal_id: str | None = None, agent_id: str | None = None,
+) -> dict[str, Any]:
+    """Check a saved source and optionally project its same-source execution context."""
     tokens = source_number_tokens(plan.get("work_contract"))
-    return _turn_envelope_result("recorded_plan_lineage", plan=plan,
-        **({"source_number_tokens": tokens} if tokens else {}))
+    options: dict[str, Any] = {"source_number_tokens": tokens} if tokens else {}
+    if execution_goal_id is not None:
+        options.update(include_execution_context=True, goal_id=execution_goal_id)
+        if agent_id is not None:
+            options["agent_id"] = agent_id
+    return _turn_envelope_result("recorded_plan_lineage", plan=plan, **options)
 
 
 def turn_host_lineage(request: Mapping[str, Any]) -> dict[str, str]:

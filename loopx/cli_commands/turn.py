@@ -19,9 +19,9 @@ from ..control_plane.runtime.runtime_projection_route import resolve_goal_comman
 from ..control_plane.runtime.status_projection_cache import (
     resolve_status_projection_cache_runtime_root,
 )
+from ..control_plane.turn_driver.journal_store import load_loopx_turn_resume_source
 from ..control_plane.turn_driver import (
     build_loopx_turn_plan,
-    load_loopx_turn_plan_from_journal,
     resolve_turn_session_scope,
 )
 from .turn_dsh_options import validate_dsh_turn_options
@@ -280,6 +280,7 @@ def _handle_turn_command_scoped(
                 "--operation-source-route-json requires --codex-operation-tools for codex-cli or --dsh-operation-module for dsh"
             )
         decision: dict[str, Any] | None = None
+        recorded_execution_context = None
         # A resumed Turn already chose its transaction. New work and context
         # belong to the next Turn, not to recovery of this journal.
         if args.turn_command == "run-once" and args.resume_turn_key:
@@ -292,11 +293,9 @@ def _handle_turn_command_scoped(
                 raise ValueError(
                     "--resume-turn-key cannot be combined with host session identity flags"
                 )
-            payload = load_loopx_turn_plan_from_journal(
-                runtime_root,
-                goal_id=args.goal_id,
-                turn_key=args.resume_turn_key,
-                agent_id=args.agent_id,
+            payload, recorded_execution_context = load_loopx_turn_resume_source(
+                runtime_root, goal_id=args.goal_id, turn_key=args.resume_turn_key,
+                agent_id=args.agent_id, prepare_execution=bool(args.execute),
             )
             goal_admission = FirstPartyHostGoalAdmission.for_plan(
                 registry_path=registry_path,
@@ -657,6 +656,7 @@ def _handle_turn_command_scoped(
                 native_host_runner=native_host_runner,
                 native_session_binding_resolver=native_session_binding_resolver,
                 native_completion_lease_resolver=native_completion_lease_resolver,
+                recorded_execution_context=recorded_execution_context,
                 native_task_validator=native_task_validator,
             )
         else:

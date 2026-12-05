@@ -1730,6 +1730,21 @@ const resolveViewWriteback = (
   payload: JsonObject, precision: ReplanReadPrecision | undefined, verifiedSourceHash: string,
 ): JsonObject => object(actionProjection(payload, false, precision, verifiedSourceHash).writeback);
 
+function turnExecutionContext(decision: JsonObject, projection: JsonObject): JsonObject {
+  const work = {selected_todo: object(projection.action).selected_todo,
+    task_orchestration_contract: projection.task_orchestration_contract};
+  const sha256 = completeTaskTextSha256(decision, selectedWorkTodoId(work) ?? "");
+  const preparation = object(decision.execution_preparation);
+  return {selected_todo: selectedWorkTodo(work), sha256,
+    selected_work_basis: selectedWorkLaunchBasis(decision, sha256),
+    effective_action: decision.effective_action ?? null,
+    writeback: object(projection.writeback),
+    task_lease_proof: object(preparation.lease_proof),
+    ...(preparation.lease_epoch == null ? {} : {task_lease_epoch: leaseEpoch(preparation)}),
+    replan_guard_scoped: Object.hasOwn(projection, "replan_action_packet"),
+    replan_action_packet: projection.replan_action_packet ?? null};
+}
+
 export function evaluateTurnEnvelope(value: unknown): JsonObject {
   let request = requireJsonObject(value, "turn envelope request");
   const operation = request.operation;
@@ -1744,10 +1759,14 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
   if (operation === "session_plan") return turnSessionPlan(request);
   if (operation === "planning_facts") return completePlanningFacts(request);
   if (operation === "recorded_plan_lineage") {
-    const {work, decision} = checkedTurnPlanSource(
-      requireJsonObject(request.plan, "recorded Turn plan"), request.source_number_tokens);
+    const plan = requireJsonObject(request.plan, "recorded Turn plan");
+    const {work, decision} = checkedTurnPlanSource(plan, request.source_number_tokens);
     const identity = decision === null ? work : completeSessionLineage(decision);
-    return {goal_id: identity.goal_id ?? null, agent_id: identity.agent_id ?? null};
+    return {goal_id: identity.goal_id ?? null, agent_id: identity.agent_id ?? null,
+      ...(request.include_execution_context === true && plan.schema_version === "loopx_turn_plan_v1"
+          && decision !== null && identity.goal_id === request.goal_id
+          && (request.agent_id === undefined || identity.agent_id === request.agent_id)
+        ? {execution_context: turnExecutionContext(decision, work)} : {})};
   }
   if (operation === "plan_work") {
     const {decision, projection} = completeHostSource(request);
@@ -1892,22 +1911,8 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
     return admittedDriverLineage(work, decision, completeWire, historical);
   }
   if (operation === "execution_context") {
-    // The CLI consumes one checked source for execution, not the historical
-    // adapter's layout. Reuse the projection already checked against that
-    // source for effect conditions; this is not another model-facing contract.
     const {decision, projection} = completeHostSource(request);
-    const work = {selected_todo: object(projection.action).selected_todo,
-      task_orchestration_contract: projection.task_orchestration_contract};
-    const sha256 = completeTaskTextSha256(decision, selectedWorkTodoId(work) ?? "");
-    const preparation = object(decision.execution_preparation);
-    return {selected_todo: selectedWorkTodo(work), sha256,
-      selected_work_basis: selectedWorkLaunchBasis(decision, sha256),
-      effective_action: decision.effective_action ?? null,
-      writeback: object(projection.writeback),
-      task_lease_proof: object(preparation.lease_proof),
-      ...(preparation.lease_epoch == null ? {} : {task_lease_epoch: leaseEpoch(preparation)}),
-      replan_guard_scoped: Object.hasOwn(projection, "replan_action_packet"),
-      replan_action_packet: projection.replan_action_packet ?? null};
+    return turnExecutionContext(decision, projection);
   }
   if (operation === "captured_todo_text") {
     const envelope = requireJsonObject(request.envelope, "Turn completion envelope");
