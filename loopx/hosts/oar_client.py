@@ -210,26 +210,16 @@ def _source_fingerprint() -> str:
     sources: list[Path] = []
     for directory, subdirectories, filenames in os.walk(control_plane_dir):
         subdirectories[:] = [name for name in subdirectories if name != "node_modules"]
-        sources.extend(Path(directory) / name for name in filenames if name.endswith(".ts"))
+        # Node also caches the JSON contracts imported by the authority reducers.
+        sources.extend(Path(directory) / name for name in filenames if name.endswith((".ts", ".json")))
+    sources.extend(path for path in (root / "package.json", root / "package-lock.json", oar_package_manifest_path())
+                   if path.is_file())
     for path in sorted(sources):
         rel = path.relative_to(root).as_posix()
         digest.update(rel.encode("utf-8"))
         digest.update(b"\0")
         digest.update(path.read_bytes())
         digest.update(b"\0")
-    for manifest in ("package.json", "package-lock.json"):
-        manifest_path = root / manifest
-        if manifest_path.is_file():
-            digest.update(manifest.encode("utf-8"))
-            digest.update(b"\0")
-            digest.update(manifest_path.read_bytes())
-            digest.update(b"\0")
-    for path in (_server_entrypoint().parent / "npm-runtime-manifest.json", oar_package_manifest_path()):
-        if path.is_file():
-            digest.update(path.relative_to(root).as_posix().encode("utf-8"))
-            digest.update(b"\0")
-            digest.update(path.read_bytes())
-            digest.update(b"\0")
     return digest.hexdigest()
 
 

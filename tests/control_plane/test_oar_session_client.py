@@ -683,6 +683,8 @@ def test_oar_source_fingerprint_tracks_shared_control_plane_and_lockfile(
     (fake_root / "loopx" / "control_plane" / "coordination").mkdir(parents=True)
     oar_file = fake_root / "loopx" / "control_plane" / "oar" / "session_hub.ts"
     shared_file = fake_root / "loopx" / "control_plane" / "coordination" / "sqlite_authority_store.ts"
+    contract_file = fake_root / "loopx" / "control_plane" / "turn_transaction_contract.json"
+    contract_file.write_text('{"phases":["host_execute"]}', encoding="utf-8")
     pkg_file = fake_root / "package.json"
     lock_file = fake_root / "package-lock.json"
     oar_file.write_text("export const a = 1;\n", encoding="utf-8")
@@ -700,6 +702,9 @@ def test_oar_source_fingerprint_tracks_shared_control_plane_and_lockfile(
     lock_file.write_text('{"lockfileVersion":3,"packages":{}}\n', encoding="utf-8")
     fp3 = oar_client._source_fingerprint()
     assert fp3 != fp2
+
+    contract_file.write_text('{"phases":["host_execute","validation"]}', encoding="utf-8")
+    assert oar_client._source_fingerprint() != fp3
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shutdown signals")
