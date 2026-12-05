@@ -9,7 +9,7 @@ import { blockedSuccessorDeadlines, projectTodoResumePlanning } from "../todos/r
 import { blockedFrontierIdentity } from "../quota/monitor_poll_codec.ts";
 import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { monitorIsActive } from "../todos/summary_lanes.ts";
-import { authorityUnicodeCompare } from "../coordination/authority_store_codec.ts";
+import { authorityUnicodeCompare, canonicalAuthoritySha256 } from "../coordination/authority_store_codec.ts";
 import { qualifySettlementHistory } from "../quota/settlement_phase.ts";
 import { MONITOR_TARGET_SCHEMA } from "../scheduler/monitor_successor.ts";
 
@@ -52,6 +52,9 @@ interface MonitorTodo {
   targetKey: string | null | undefined;
   watchOnly: boolean;
   count: number;
+  checkedAt: number | null;
+  resultHash: string | null;
+  generation: string | null;
   due: number | null;
   expiry: number | null;
 }
@@ -183,6 +186,9 @@ function decode(value: unknown): Request {
         targetKey: row.target_key === undefined ? undefined : optionalNonEmptyString(row.target_key, "monitor.target_key"),
         watchOnly: row.watch_only === undefined ? false : requireBoolean(row.watch_only, "watch_only"),
         count: integer(row.no_change_count, "no_change_count", Number.MIN_SAFE_INTEGER),
+        checkedAt: time(row.checked_at ?? null, "checked_at"),
+        resultHash: optionalNonEmptyString(row.result_hash, "result_hash"),
+        generation: optionalNonEmptyString(row.generation, "generation"),
         due: time(row.due_at, "due_at"), expiry: time(row.expires_at, "expires_at"),
       })),
       advancements: rows(todo.advancements, "advancements", row => ({
@@ -373,6 +379,13 @@ function monitorStreak(request: Request): Trigger | null {
   if (frontier) return {
     kind: "monitor_no_change_streak", section: "agent_todo_summary.monitor_open_items",
     text: `monitor ${stalled.target} recorded ${stalled.count} consecutive unchanged polls without selectable advancement`,
+    ...(stalled.checkedAt !== null && stalled.id && request.agent ? {
+      frontier_owned_identity: stalled.id,
+      frontier_revision: canonicalAuthoritySha256([
+        request.agent, stalled.id, stalled.target, stalled.checkedAt.toString(),
+        stalled.count, stalled.generation, stalled.resultHash,
+      ]),
+    } : {}),
     todo_id: stalled.id, monitor_target_id: stalled.target, run_count: stalled.count,
     threshold: request.streak, agent_id: request.agent,
   };

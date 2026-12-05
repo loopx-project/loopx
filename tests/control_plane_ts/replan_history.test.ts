@@ -351,6 +351,20 @@ test("legacy replan requests retain their clockless behavior and independent his
   }
 });
 
+test("a monitor review checkpoint tracks observations independently of schedule edits", () => {
+  const revision = (patch: JsonObject) => trigger([], {operation: "frontier_monitor_streak",
+    observed_at: 100, todos: {monitors: [monitorTodo({checked_at: 80, generation: "1",
+      result_hash: "result", ...patch})], advancements: [], resume: null}})?.frontier_revision;
+  const current = revision({});
+  assert.match(String(current), /^[0-9a-f]{64}$/);
+  assert.equal(revision({due_at: 120}), current);
+  for (const patch of [{checked_at: 81}, {generation: "2"}, {result_hash: "new"},
+                       {id: "todo_other"}, {target: "another-gate"}, {no_change_count: 6}]) {
+    assert.notEqual(revision(patch), current);
+  }
+  assert.equal(revision({checked_at: null}), undefined);
+});
+
 test("the current frontier uses the same expiry owner and preserves its public trigger and target tie order", () => {
   const todos = {monitors: [monitorTodo({target: "retired", expires_at: 100, no_change_count: 99}),
     monitorTodo({id: "todo_z", target: "z", expires_at: 101, no_change_count: 8}),

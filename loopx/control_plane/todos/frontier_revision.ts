@@ -66,7 +66,7 @@ const count = (value: unknown): number => {
 function triggerCheckpoint(value: unknown): TriggerCheckpoint | null {
   const row = object(value), kind = text(row.kind), revision = text(row.frontier_revision);
   if (!kind || !revision || row.frontier_revision_complete === false) return null;
-  const owned = kind === TRIGGER ? text(row.frontier_owned_identity) : "";
+  const owned = kind === TRIGGER || kind === "monitor_no_change_streak" ? text(row.frontier_owned_identity) : "";
   return {kind, frontier_revision: revision, ...(owned ? {frontier_owned_identity: owned} : {})};
 }
 
