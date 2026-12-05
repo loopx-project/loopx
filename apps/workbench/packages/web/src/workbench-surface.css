@@ -226,7 +226,14 @@
   --wb-accent-border: rgba(59, 99, 184, 0.28);
   --wb-amber: #b97336;
   --wb-amber-dot: #c98648;
-  --wb-border-card: #e2e2e7;
+  --wb-border-card: #e5e4ec;
+}
+
+@media (max-width: 899.98px) {
+  :root[data-palette='codex']:not([data-theme='dark']) {
+    --sidebar: #ffffff;
+    --below: #ffffff;
+  }
 }
 
 @media (prefers-color-scheme: dark) {
@@ -254,12 +261,14 @@
 [data-palette='codex'][data-theme='dark'] {
   --bg: #1b1a1f;
   --sidebar: #1b1a1f;
-  --surface: #222127;
-  --surface-2: #25242b;
+  --below: #1b1a1f;
+  --surface: #232227;
+  --surface-2: #1f1f24;
   --border: #2a2930;
-  --border-strong: #35343d;
-  --active: #29282d;
-  --user-bg: #292830;
+  --border-strong: #393842;
+  --active: #29282e;
+  --user-bg: #2d2c33;
+  --code-bg: #1f1f24;
 }
 
 /* Full-bleed edge-to-edge desktop canvas: one 1px hairline between sidebar and main */
@@ -296,8 +305,14 @@
     --column-shift: max(var(--lean-shift, 0px), clamp(0px, calc((1544px - var(--main-w, 0px)) / 2), 218px));
     --column-extra: 0px;
   }
+  .shell:has(> .wb-right-rail.is-collapsed) > .main.lean.overview-room {
+    --column-shift: max(var(--lean-shift, 0px), clamp(0px, calc((1488px - var(--main-w, 0px)) / 2), 190px));
+  }
   .app.sidebar-hidden .main.lean.overview-room {
     --column-shift: max(0px, calc(var(--content-w, 780px) / 2 + 408px - var(--main-w, 0px) / 2));
+  }
+  .app.sidebar-hidden .shell:has(> .wb-right-rail.is-collapsed) > .main.lean.overview-room {
+    --column-shift: max(0px, calc(var(--content-w, 780px) / 2 + 380px - var(--main-w, 0px) / 2));
   }
   .main.overview-room .steward-page.is-chat {
     width: calc(100% - 408px);
@@ -359,16 +374,24 @@
 }
 
 .topbar-breadcrumb-wrap {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 180px;
+}
+
+.topbar-breadcrumb-wrap .pop {
+  flex: none;
   min-width: 0;
+  max-width: 164px;
 }
 
 .topbar-breadcrumb-wrap .topbar-title-btn {
   padding: 2px 4px;
   border-radius: 5px;
   min-height: 0;
+  max-width: 100%;
   font-weight: 450;
   color: var(--muted);
 }
@@ -416,6 +439,51 @@
 
 .round-btn.on {
   background: var(--active) !important;
+}
+
+/* Clear pressed state for the activity bell across light/dark and desktop/mobile. */
+.sidebar-top-actions .round-btn.activity-btn.on {
+  background: var(--active) !important;
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--border-strong) !important;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .sidebar-top-actions .round-btn.activity-btn.on {
+    background: color-mix(in srgb, var(--text) 14%, var(--surface)) !important;
+    color: var(--text);
+    box-shadow: inset 0 0 0 1px var(--border-strong) !important;
+  }
+}
+
+:root[data-theme='dark'] .sidebar-top-actions .round-btn.activity-btn.on,
+[data-theme='dark'] .sidebar-top-actions .round-btn.activity-btn.on {
+  background: color-mix(in srgb, var(--text) 14%, var(--surface)) !important;
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--border-strong) !important;
+}
+
+.compact .sidebar-top {
+  min-height: 48px;
+  height: auto;
+  padding: 2px 14px 4px 18px;
+}
+
+.compact .brand {
+  font-size: 19px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  gap: 8px;
+}
+
+.compact .sidebar-top-actions {
+  gap: 4px;
+}
+
+.compact .sidebar-top-actions .round-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px !important;
 }
 
 /* ==========================================================================
@@ -875,11 +943,11 @@
 }
 
 .sidebar-scroll {
-  padding: 4px 10px 26px;
+  padding: 4px 8px 22px;
 }
 
 .compact .sidebar-scroll {
-  padding: 6px 12px 26px;
+  padding: 6px 12px 24px;
 }
 
 .sidebar-float {
@@ -895,7 +963,7 @@
   gap: 8px;
   background: var(--sidebar) !important;
   border-top: none !important;
-  padding: 8px 16px calc(12px + var(--safe-bottom)) !important;
+  padding: 8px 14px calc(12px + var(--safe-bottom)) !important;
   pointer-events: auto !important;
 }
 
@@ -906,7 +974,7 @@
   left: 0;
   right: 0;
   bottom: 100%;
-  height: 30px;
+  height: 28px;
   background: linear-gradient(
     to top,
     var(--sidebar) 18%,
@@ -922,6 +990,13 @@
   right: auto;
   bottom: auto;
   width: 100%;
+  padding: 8px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.45;
 }
 
 .sidebar-float-row {
@@ -940,33 +1015,89 @@
 }
 
 .compact .sidebar-float {
-  padding: 8px 16px calc(14px + var(--safe-bottom)) !important;
+  gap: 10px;
+  padding: 10px 16px calc(14px + var(--safe-bottom)) !important;
   background: var(--sidebar) !important;
 }
 
+.compact .sidebar-float .link-login-notice {
+  padding: 9px 12px;
+  border-radius: 12px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.compact .sidebar-float-row {
+  min-height: 40px;
+  padding: 0 2px;
+}
+
 .compact .sidebar-float .round-btn {
-  width: 34px !important;
-  height: 34px !important;
+  width: 38px !important;
+  height: 38px !important;
+  border-radius: 10px !important;
   margin-left: 0 !important;
 }
 
 /* ==========================================================================
-   4. Right-Edge Vertical Tool Rail (the thread's own tools, one narrow strip)
+   4. Collapsible Right-Edge Vertical Tool Rail & Standing Overview Dock
    ========================================================================== */
 .wb-right-rail {
-  position: absolute;
-  top: 14px;
+  position: fixed;
+  top: calc(var(--titlebar-row, 48px) + 8px);
   right: 14px;
   z-index: 34;
   width: 36px;
-  padding: 5px 0;
+  padding: 4px 0;
   border-radius: 10px;
-  background: var(--surface-2);
-  border: 1px solid var(--wb-border-card);
+  background: var(--surface);
+  border: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
+  transition: opacity 0.14s ease, border-color 0.14s ease;
+}
+
+.wb-right-rail.is-collapsed {
+  right: 0;
+  width: 22px;
+  padding: 0;
+  border-right: 0;
+  border-radius: 9px 0 0 9px;
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+.wb-rail-edge-toggle {
+  position: relative;
+  width: 22px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 9px 0 0 9px;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.wb-rail-edge-toggle:hover,
+.wb-rail-edge-toggle.attention,
+.wb-rail-edge-toggle.has-open {
+  color: var(--text);
+}
+
+.wb-rail-edge-toggle:hover {
+  background: var(--hover);
+}
+
+.wb-rail-edge-toggle:focus-visible {
+  outline: 2px solid var(--wb-accent);
+  outline-offset: -2px;
 }
 
 .wb-rail-btn {
@@ -983,6 +1114,11 @@
   justify-content: center;
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease;
+}
+
+.wb-rail-btn.wb-rail-collapse-btn {
+  height: 22px;
+  color: var(--faint);
 }
 
 .wb-rail-btn:hover {
@@ -1004,16 +1140,35 @@
   outline-offset: 1px;
 }
 
-/* What waits on the person, as one red dot on the tool that shows it. */
+/* Status dot shown on the collapsed edge arrow while items wait on the owner. */
 .wb-rail-dot {
   position: absolute;
-  top: 4px;
+  top: 5px;
   right: 4px;
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--warn);
-  box-shadow: 0 0 0 2px var(--surface-2);
+  box-shadow: 0 0 0 1.5px var(--surface);
+}
+
+/* Numeric count badge shown on the expanded overview button while items wait on the owner. */
+.wb-rail-badge {
+  position: absolute;
+  top: 1px;
+  right: 0;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--warn);
+  color: var(--on-color);
+  font-size: 9.5px;
+  font-weight: 650;
+  line-height: 14px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 0 0 1.5px var(--surface);
 }
 
 .wb-rail-sep {
@@ -1024,23 +1179,78 @@
   flex: none;
 }
 
-/* The standing overview panel is the top bar's, 340px wide off the window's right edge; with the
-   rail there it stands 44px further in, so the two never sit on top of each other. */
-.app:has(.wb-right-rail) > .pop-panel.overview-dock {
-  right: 64px;
+/* Standing overview card: crisp hairline, direct close button, smooth rail clearance. */
+@media (min-width: 641px) {
+  .pop-panel.overview-dock {
+    top: calc(var(--titlebar-row, 48px) + 8px);
+    right: 16px;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--surface);
+    transition: right 0.16s ease;
+  }
 }
 
-/* The side panels are the thread's own, laid out beside the reading column; with the rail on the
-   right edge they stop 46px short of it, and the rail sits in that strip. */
-@media (min-width: 641px) {
-  .main:has(> .wb-right-rail) > .files-panel,
-  .main:has(> .wb-right-rail) > .git-panel,
-  .main:has(> .wb-right-rail) > .trace-side {
+.overview-dock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 1px 2px 6px 7px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.overview-dock-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: -0.005em;
+}
+
+.overview-dock-close {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--muted);
+}
+
+.overview-dock-close:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.overview-dock .steward-overview {
+  max-height: min(var(--pop-height, calc(100dvh - 136px)), calc(100dvh - 136px));
+}
+
+.shell:has(> .wb-right-rail:not(.is-collapsed)) > .pop-panel.overview-dock {
+  right: 60px;
+}
+
+.shell:has(> .wb-right-rail.is-collapsed) > .pop-panel.overview-dock {
+  right: 30px;
+}
+
+/* Side panels stay strictly to the left of the rail (both expanded and collapsed) with zero overlap. */
+@media (min-width: 1240px) {
+  .shell:has(> .wb-right-rail:not(.is-collapsed)) > .files-panel,
+  .shell:has(> .wb-right-rail:not(.is-collapsed)) > .git-panel,
+  .shell:has(> .wb-right-rail:not(.is-collapsed)) > .trace-side,
+  .shell:has(> .wb-right-rail:not(.is-collapsed)) > .agent-panel {
     margin-right: 56px;
   }
-  /* The docked terminal fills the main; its head keeps clear of the rail. */
-  .main:has(> .wb-right-rail) > .term-panel.docked .panel-head {
-    padding-right: 48px;
+  .shell:has(> .wb-right-rail.is-collapsed) > .files-panel,
+  .shell:has(> .wb-right-rail.is-collapsed) > .git-panel,
+  .shell:has(> .wb-right-rail.is-collapsed) > .trace-side,
+  .shell:has(> .wb-right-rail.is-collapsed) > .agent-panel {
+    margin-right: 26px;
+  }
+}
+
+@media (max-width: 1239.98px) {
+  .wb-right-rail {
+    display: none;
   }
 }
 
@@ -1053,11 +1263,156 @@
   position: absolute;
   top: 4px;
   right: 4px;
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--warn);
-  box-shadow: 0 0 0 2px var(--bg);
+  box-shadow: 0 0 0 1.5px var(--sidebar);
+}
+
+.activity-btn.on .bell-dot {
+  box-shadow: 0 0 0 1.5px var(--active);
+}
+
+.compact .activity-btn .bell-dot {
+  top: 6px;
+  right: 6px;
+}
+
+/* ==========================================================================
+   4b. Reading Surface Craft: Framed Tables, Flush Code Edges, Bounded Trace
+   ========================================================================== */
+.bubble {
+  padding: 9px 14px;
+  border-radius: 15px;
+}
+
+/* Framed Markdown tables with hairline border, tinted header and clean horizontal scroll. */
+.markdown .md-table-wrap {
+  margin: 0 0 1em;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+}
+
+.markdown .md-table-wrap table {
+  display: table;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  border-collapse: collapse;
+  font-size: 13.5px;
+}
+
+.main.lean .thread .markdown .md-table-wrap,
+.main.lean .thread .markdown .code-block {
+  margin-right: 0;
+}
+
+.main.lean .thread .markdown .md-table-wrap table {
+  width: 100%;
+  max-width: none;
+}
+
+.markdown .md-table-wrap th {
+  padding: 9px 14px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.markdown .md-table-wrap td {
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.markdown .md-table-wrap tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+/* Flat quiet code cards aligned with the reading column. */
+.code-block {
+  border-radius: var(--radius);
+  background: var(--code-bg);
+}
+
+.code-head {
+  min-height: 34px;
+  padding: 5px 8px 0 14px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.markdown .code-block pre {
+  padding: 6px 14px 14px;
+}
+
+.code-block.bare .code-head {
+  background: linear-gradient(to right, transparent, var(--code-bg) 14px);
+  border-radius: 0 var(--radius) var(--radius) 0;
+}
+
+@media (min-width: 900px) {
+  .main .thread {
+    font-size: 14px;
+    line-height: 1.65;
+  }
+
+  .main .bubble {
+    padding: 8px 13px;
+    border-radius: 14px;
+    font-size: 14px;
+    line-height: 1.55;
+  }
+
+  .step-head {
+    min-height: 26px;
+    gap: 7px;
+    font-size: 12.5px;
+  }
+}
+
+@media (hover: hover) {
+  .row.message-actions {
+    opacity: 0.56;
+    transition: opacity 0.14s ease;
+  }
+
+  .row.message-actions:hover,
+  .row.message-actions:focus-within,
+  .row.assistant:hover + .row.message-actions {
+    opacity: 1;
+  }
+}
+
+/* Long turn trace timelines cap their height and scroll internally instead of pushing steps away. */
+.ov-plot {
+  max-height: min(168px, 26vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding-right: 2px;
+}
+
+.ov-tip.below {
+  top: calc(100% + 6px);
+  bottom: auto;
+}
+
+/* Prevent the Popover wrapper around the FilesPanel root selector from squeezing the folder label. */
+.files-toolbar > .pop:has(> .files-roots) {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 45%;
+}
+
+.files-toolbar .files-roots {
+  max-width: 100%;
 }
 
 /* ==========================================================================

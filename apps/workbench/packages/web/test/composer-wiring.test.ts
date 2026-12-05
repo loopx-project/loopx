@@ -23,6 +23,20 @@ test('the composer shows its controls inside the box for a new conversation and 
   assert.match(app, /const right = <ModelPicker \{\.\.\.modelPickerProps\} \/>;/, 'the model picker changes the model in place');
 });
 
+test('the new-thread agent picker offers only what this host can start, and a new loop only what can carry a goal', () => {
+  // The picker filters its own list; the app hands it the mode's condition and keeps the draft
+  // agent inside that list, so a stale or uninstalled choice never reaches the hub as an agent id.
+  assert.match(app, /<AgentPicker api=\{api\} agents=\{agents\} supports=\{draftMain \? loopAgentCapable : undefined\} teams=\{draftMain \? \[\] : teamDefinitions\}/, 'a loop narrows the picker the same way it hides the teams');
+  assert.match(app, /const goalAgent = useCallback\(\(agent: AgentInfo\) => goalCaps\.some\(\(cap\) => cap\.agent === agent\.id && cap\.available\), \[goalCaps\]\);/, 'goal capability is the answer of the Goal service, per agent');
+  assert.match(app, /const loopAgentCapable = useCallback\(\(agent: AgentInfo\) => !goalCaps\.length \|\| goalAgent\(agent\), \[goalCaps\.length, goalAgent\]\);/, 'before that answer has loaded, every installed agent is offered');
+  assert.match(app, /selectDraftAgent\(offeredAgent\(a, draftAgent, draftMain \? loopAgentCapable : undefined\), a\);/, 'the kept draft agent is checked against what is offered once the machine answers');
+  assert.match(app, /const kept = offeredAgent\(list, draftAgent, draftMain \? loopAgentCapable : undefined\);\n\s+if \(kept !== draftAgent\) selectDraftAgent\(kept, list\);/, 'a reloaded agent list moves a choice that is no longer offered');
+  assert.match(app, /const kept = offeredAgent\(freshList, draftAgent, draftMain \? loopAgentCapable : undefined\);\n\s+if \(kept !== draftAgent\) selectDraftAgent\(kept, freshList\);/, 'so does the list after onboarding');
+  assert.match(app, /const capable = offeredAgent\(agents, draftAgent, loopAgentCapable\);\n\s+if \(capable && capable !== draftAgent\) pickAgent\(capable\);/, 'opening a new loop prefers the kept agent when it qualifies, else the first one that does');
+  assert.match(app, /defaultAgent=\{goalCaps\.length \? offeredAgent\(agents, draftAgent, goalAgent\) : ''\}/, 'joining a Goal conversation names an installed, goal-capable agent or nothing');
+  assert.doesNotMatch(app, /x\.id === draftAgent && !x\.hidden\) \? draftAgent/, 'no fallback keeps an agent merely because the hub still lists it');
+});
+
 test('nothing sits under the composer any more, and no agent picker can start a handover on its own', () => {
   assert.doesNotMatch(app, /wb-composer-foot/, 'no footer strip under the box');
   assert.doesNotMatch(app, /LoopComposerFooter|ComposerOptionsPopover/, 'the footer strip components are gone from the app');
