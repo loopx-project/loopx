@@ -604,7 +604,6 @@ def load_index_snapshot(
             else:
                 positions[key] = len(records)
                 records.append(item)
-
     if include_artifact_status:
         observed_runs = runs_dir
         observed_goal = goal_id
@@ -742,13 +741,11 @@ def collect_history(
             runs = [run for run, stamp in dated_runs if stamp is not None
                     and (start is None or stamp >= start) and (end is None or stamp < end)]
         run_count += len(runs)
-        if not recent_runs:
-            recent_runs = runs[:recent_limit]
+        if recent_runs:
+            merged_runs = merge(recent_runs, runs, key=lambda item: _chronology_key(item.get("generated_at")), reverse=True)
+            recent_runs = list(islice(merged_runs, recent_limit))
         else:
-            recent_runs = list(islice(
-                merge(recent_runs, runs, key=lambda item: _chronology_key(item.get("generated_at")), reverse=True),
-                recent_limit,
-            ))
+            recent_runs = runs[:recent_limit]
 
         adapter = _as_mapping(meta.get("adapter"))
         raw_spawn_policy = meta.get("spawn_policy")
