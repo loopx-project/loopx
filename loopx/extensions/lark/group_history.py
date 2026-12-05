@@ -197,9 +197,8 @@ def _provider_page(payload: object) -> tuple[list[Mapping[str, Any]], bool, str 
             raise ValueError("Lark group-history thread replies are invalid")
         root_id = str(message.get("root_id") or message.get("message_id") or "")
         for reply in replies:
-            # The CLI expansion repeats the root as its first row.
-            if reply.get("message_id") == message.get("message_id"):
-                continue
+            # Keep repeated expanded observations in the stream so batch
+            # reconciliation merges complementary fields and rejects conflicts.
             if any(
                 reply.get(field) and message.get(field)
                 and reply[field] != message[field]
@@ -385,7 +384,7 @@ def _verify_inbox_events(
     verified_identities: Mapping[str, Mapping[str, str]] | None = None,
 ) -> int:
     inbox = route["inbox"]["inbox_path"]
-    verified = 0
+    verified_ids: set[str] = set()
     prior_times = verified_create_times or {}
     prior_identities = verified_identities or {}
     for event in events:
@@ -426,8 +425,8 @@ def _verify_inbox_events(
             )
         ):
             raise ValueError("Lark group-history inbox readback mismatch")
-        verified += 1
-    return verified
+        verified_ids.add(mid)
+    return len(verified_ids)
 
 
 def _replayed_receipt(*, route_key: str, state: Mapping[str, Any]) -> dict[str, Any]:

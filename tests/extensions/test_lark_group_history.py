@@ -2027,3 +2027,121 @@ def test_history_concurrent_capture_before_lock_preserves_supplemental_identity(
     assert page2_ok["ok"] is True
     assert page2_ok["status"] == "history_complete"
     assert page2_ok["readback"]["verified"] is True
+
+
+def test_history_expanded_duplicate_merges_complementary_reply_to(
+    tmp_path: Path,
+) -> None:
+    project, config = _project(tmp_path)
+    expanded_copy = {
+        **_message("om_exp_comp", "Root with expanded reply_to"),
+        "chat_id": "oc_fixture_a",
+        "thread_id": "omt_exp",
+        "reply_to": "om_parent_a",
+    }
+    top_level = {
+        **_message("om_exp_comp", "Root with expanded reply_to"),
+        "chat_id": "oc_fixture_a",
+        "thread_id": "omt_exp",
+        "thread_replies": [expanded_copy],
+    }
+    receipt = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [top_level], "has_more": False}]),
+        execute=True,
+    )
+    assert receipt["ok"] is True
+    assert receipt["status"] == "history_complete"
+    assert receipt["accepted_count"] == 1
+    assert receipt["duplicate_count"] == 1
+    assert receipt["readback"]["inbox_event_count_verified"] == 1
+    stored = json.loads(
+        (project / ".loopx" / "inbox" / "requirements-a" / "om_exp_comp.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert stored["parent_id"] == "om_parent_a"
+
+
+def test_history_expanded_identical_duplicate_writes_once(
+    tmp_path: Path,
+) -> None:
+    project, config = _project(tmp_path)
+    expanded_copy = {
+        **_message("om_exp_same", "Root with identical expanded copy"),
+        "chat_id": "oc_fixture_a",
+        "thread_id": "omt_same",
+        "reply_to": "om_parent_a",
+    }
+    top_level = {
+        **expanded_copy,
+        "thread_replies": [dict(expanded_copy)],
+    }
+    receipt = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [top_level], "has_more": False}]),
+        execute=True,
+    )
+    assert receipt["ok"] is True
+    assert receipt["status"] == "history_complete"
+    assert receipt["accepted_count"] == 1
+    assert receipt["duplicate_count"] == 1
+    assert receipt["readback"]["inbox_event_count_verified"] == 1
+    inbox = project / ".loopx" / "inbox" / "requirements-a"
+    assert sorted(p.name for p in inbox.glob("*.json")) == ["om_exp_same.json"]
+    stored = json.loads((inbox / "om_exp_same.json").read_text(encoding="utf-8"))
+    assert stored["parent_id"] == "om_parent_a"
+
+
+def test_history_expanded_conflicting_parent_rejects_and_preserves_cursor(
+    tmp_path: Path,
+) -> None:
+    project, config = _project(tmp_path)
+    prior_msg = {
+        **_message("om_exp_p1", "Page 1 baseline"),
+        "chat_id": "oc_fixture_a",
+    }
+    page1 = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [prior_msg], "has_more": True, "page_token": "page_2"}]),
+        execute=True,
+    )
+    assert page1["ok"] is True
+    assert page1["status"] == "page_captured"
+
+    top_level = {
+        **_message("om_exp_conflict", "Root with conflicting expanded parent"),
+        "chat_id": "oc_fixture_a",
+        "thread_id": "omt_conflict",
+        "reply_to": "om_parent_b",
+        "thread_replies": [
+            {
+                **_message("om_exp_conflict", "Root with conflicting expanded parent"),
+                "chat_id": "oc_fixture_a",
+                "thread_id": "omt_conflict",
+                "reply_to": "om_parent_a",
+            }
+        ],
+    }
+    conflict = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [top_level], "has_more": False}]),
+        execute=True,
+    )
+    assert conflict["ok"] is False
+    assert conflict["status"] == "group_history_inbox_readback_failed"
+    assert conflict["cursor_state_mutated"] is False
+    assert conflict["inbox_state_mutated"] is False
+    cursor = json.loads(
+        (project / ".loopx" / "inbox" / ".history" / "requirements-a.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert cursor["next_page_token"] == "page_2"
+    assert not (
+        project / ".loopx" / "inbox" / "requirements-a" / "om_exp_conflict.json"
+    ).exists()
