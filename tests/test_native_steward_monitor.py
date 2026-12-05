@@ -1991,3 +1991,86 @@ def test_disconnected_steward_goal_self_heals_and_preserves_handoff_unless_archi
         execution_allowed=lambda: True,
     )
     assert bad_res.get("context_handoff_receipt") is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_real_archive_blocks_steward_self_heal_while_preserving_prefix_and_lifecycle_boundaries(
+    steward, tmp_path, monkeypatch, provider,
+):
+    import json
+    from pathlib import Path
+    from loopx.agent_registry import load_goal_from_registry
+    from loopx.capabilities.native_chat.steward_managed_mode import StewardManagedMode
+    from loopx.control_plane.projects.registry_codec import mutate_project_registry
+    from loopx.runtime import archive_runtime_goal
+
+    _, runtime, _, _, binding, _, _ = steward
+    _, actor, monitor = prepared(steward, tmp_path, monkeypatch, provider)
+    goal_id = actor["goal_id"]
+    coord_root = runtime.coordination_runtime_root
+    managed = StewardManagedMode(runtime, runtime.project_contexts.conversation_bindings)
+
+    future_due = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+    for watch in monitor.todos(actor):
+        edit_local_watch(runtime, actor, watch["todo_id"], "--next-due-at", future_due)
+
+    goal_dir = coord_root / "goals" / goal_id
+    goal_dir.mkdir(parents=True, exist_ok=True)
+    (goal_dir / "rollout-event-log.jsonl").write_text(
+        json.dumps({"goal_id": goal_id, "event_kind": "test_seed"}) + "\n",
+        encoding="utf-8",
+    )
+
+    def _drop_goal(payload):
+        goals = payload.get("goals", [])
+        remaining = [row for row in goals if not (isinstance(row, dict) and row.get("id") == goal_id)]
+        if len(remaining) == len(goals):
+            return False
+        payload["goals"] = remaining
+        return True
+
+    # 1. Decoy archives for same-prefix other goals and different lifecycles do NOT block genuine disconnect healing.
+    assert mutate_project_registry(runtime.registry_path, operation="test_drop_for_decoy_heal", reducer=_drop_goal)
+    assert load_goal_from_registry(runtime.registry_path, goal_id) is None
+    archived_root = coord_root / "archived-goals"
+    same_prefix_other = archived_root / f"{goal_id}-other-20261205T010203Z"
+    same_prefix_other.mkdir(parents=True, exist_ok=True)
+    different_lifecycle = archived_root / f"{goal_id}-20261204T010203Z"
+    different_lifecycle.mkdir(parents=True, exist_ok=True)
+    (different_lifecycle / "manifest.json").write_text(
+        json.dumps({
+            "goal_id": goal_id,
+            "creation_operation_id": f"{actor['creation_operation_id']}-prior-lifecycle",
+        }),
+        encoding="utf-8",
+    )
+
+    runtime._steward_monitor_next_check = {}
+    assert pump_steward_monitors(runtime) == []
+    healed = load_goal_from_registry(runtime.registry_path, goal_id)
+    assert healed is not None
+    assert healed["creation_operation_id"] == actor["creation_operation_id"]
+    health = managed.health(binding["binding_id"])
+    assert health["available"] is True and health["prepared"] is True, health
+
+    # 2. Removing the Goal from registry and archiving via archive_runtime_goal (unique_archive_path) blocks re-registration.
+    assert mutate_project_registry(runtime.registry_path, operation="test_drop_before_real_archive", reducer=_drop_goal)
+    assert load_goal_from_registry(runtime.registry_path, goal_id) is None
+    archive_res = archive_runtime_goal(
+        registry_path=runtime.registry_path,
+        runtime_root_override=str(coord_root),
+        goal_id=goal_id,
+        archive_root=None,
+        allow_registered=False,
+        execute=True,
+    )
+    assert archive_res["archived"] is True
+    archive_path = Path(archive_res["archive_path"])
+    assert archive_path.is_dir() and archive_path.name.startswith(f"{goal_id}-")
+    assert not goal_dir.exists()
+
+    runtime._steward_monitor_next_check = {}
+    assert pump_steward_monitors(runtime) == []
+    assert load_goal_from_registry(runtime.registry_path, goal_id) is None
+    assert managed.heal_disconnected_goal(binding["binding_id"], binding=binding) is False
+    assert load_goal_from_registry(runtime.registry_path, goal_id) is None

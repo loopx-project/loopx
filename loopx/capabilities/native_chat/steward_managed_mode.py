@@ -28,6 +28,92 @@ def _registered_goal_identity(goal: dict[str, Any] | None) -> dict[str, Any] | N
             "registered_agents": registered_agent_ids_for_goal(goal)}
 
 
+def _archive_entry_identity(entry: Path) -> tuple[set[str], set[str], set[str]]:
+    """Inspect Goal identity tokens recorded inside an archived goal directory."""
+    import json
+
+    goal_ids: set[str] = set()
+    instance_ids: set[str] = set()
+    creation_ops: set[str] = set()
+
+    def _record_mapping(obj: object) -> None:
+        if not isinstance(obj, Mapping):
+            return
+        gid = obj.get("goal_id")
+        if isinstance(gid, str) and gid:
+            goal_ids.add(gid)
+        inst = obj.get("goal_instance_id")
+        if isinstance(inst, str) and inst:
+            instance_ids.add(inst)
+        op = obj.get("creation_operation_id")
+        if isinstance(op, str) and op:
+            creation_ops.add(op)
+
+    for json_name in ("goal.json", "archive.json", "manifest.json", "lifecycle.json", "meta.json"):
+        meta_path = entry / json_name
+        if not meta_path.is_file():
+            continue
+        try:
+            _record_mapping(json.loads(meta_path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+
+    for jsonl_name in ("closeout-ledger.jsonl", "rollout-event-log.jsonl"):
+        log_path = entry / jsonl_name
+        if not log_path.is_file():
+            continue
+        try:
+            with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+                for idx, raw_line in enumerate(handle):
+                    if idx >= 64:
+                        break
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        _record_mapping(json.loads(line))
+                    except ValueError:
+                        continue
+        except OSError:
+            continue
+
+    return goal_ids, instance_ids, creation_ops
+
+
+def _is_goal_archived(
+    coord_root: Path,
+    *,
+    goal_id: str,
+    goal_instance_id: Any,
+    creation_operation_id: str,
+) -> bool:
+    """Return True when archived-goals holds an archive matching this Goal identity/lifecycle."""
+    archived_root = coord_root / "archived-goals"
+    if not archived_root.is_dir():
+        return False
+    timestamped_re = re.compile(rf"^{re.escape(goal_id)}-\d{{8}}T\d{{6}}Z(?:-\d+)?$")
+    try:
+        entries = sorted(archived_root.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return False
+    for entry in entries:
+        is_exact = entry.name == goal_id
+        is_timestamped = entry.is_dir() and timestamped_re.fullmatch(entry.name) is not None
+        if not (is_exact or is_timestamped):
+            continue
+        if not entry.is_dir():
+            return True
+        seen_goal_ids, seen_instance_ids, seen_creation_ops = _archive_entry_identity(entry)
+        if seen_goal_ids and goal_id not in seen_goal_ids:
+            continue
+        if isinstance(goal_instance_id, str) and goal_instance_id and seen_instance_ids and goal_instance_id not in seen_instance_ids:
+            continue
+        if creation_operation_id and seen_creation_ops and creation_operation_id not in seen_creation_ops:
+            continue
+        return True
+    return False
+
+
 class StewardManagedMode:
     def __init__(self, controller: Any, bindings: Any) -> None:
         self.controller, self.bindings = controller, bindings
@@ -119,7 +205,12 @@ class StewardManagedMode:
         if load_goal_from_registry(registry_path, goal_id) is not None:
             return False
         coord_root = getattr(self.controller, "coordination_runtime_root", None)
-        if isinstance(coord_root, Path) and (coord_root / "archived-goals" / goal_id).exists():
+        if isinstance(coord_root, Path) and _is_goal_archived(
+            coord_root,
+            goal_id=goal_id,
+            goal_instance_id=actor.get("goal_instance_id"),
+            creation_operation_id=creation_operation_id,
+        ):
             return False
         try:
             session = self._session(binding_id, session_id)
