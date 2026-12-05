@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, cast
 
 from ..agents.runtime_model import normalized_peer_agent_ids
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..todos.contract import (
     normalize_required_capabilities,
     normalize_required_write_scopes,
@@ -118,32 +118,33 @@ def build_adaptive_task_orchestration_contract(
             normalize_todo_task_domain(value) for value in raw_domains
         ]
         allowed_domains = [domain for domain in normalized_domains if domain]
-    contract = effect_runtime_result(
-        "quota.task_orchestration.admit",
-        {
-            "agent_id": agent_id,
-            "items": items,
-            "user_items": [
-                {
-                    "unblocks_todo_id": str(item.get("unblocks_todo_id") or ""),
-                    "done": item.get("done"),
-                    "status": str(item.get("status") or "open"),
-                }
-                for item in _source_items(user_todo_source_items, raw_user_todo_summary)
-            ],
-            "registered_agents": normalized_peer_agent_ids(
-                agent_identity.get("registered_agents") or [agent_id]
-            ),
-            "goal_repository": normalize_todo_task_repository(
-                goal_boundary.get("task_repository")
-            ),
-            "goal_write_scope": normalize_required_write_scopes(
-                goal_boundary.get("write_scope")
-            ),
-            "allowed_domains": allowed_domains,
-            "available_capabilities": available_capabilities,
-            "parent_goal_id": parent_goal_id,
-            "max_children": int(max_children),
-        },
-    )
+    with effect_runtime_request_scope():
+        contract = effect_runtime_result(
+            "quota.task_orchestration.admit",
+            {
+                "agent_id": agent_id,
+                "items": items,
+                "user_items": [
+                    {
+                        "unblocks_todo_id": str(item.get("unblocks_todo_id") or ""),
+                        "done": item.get("done"),
+                        "status": str(item.get("status") or "open"),
+                    }
+                    for item in _source_items(user_todo_source_items, raw_user_todo_summary)
+                ],
+                "registered_agents": normalized_peer_agent_ids(
+                    agent_identity.get("registered_agents") or [agent_id]
+                ),
+                "goal_repository": normalize_todo_task_repository(
+                    goal_boundary.get("task_repository")
+                ),
+                "goal_write_scope": normalize_required_write_scopes(
+                    goal_boundary.get("write_scope")
+                ),
+                "allowed_domains": allowed_domains,
+                "available_capabilities": available_capabilities,
+                "parent_goal_id": parent_goal_id,
+                "max_children": int(max_children),
+            },
+        )
     return cast("dict[str, Any] | None", contract)

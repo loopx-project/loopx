@@ -25,3 +25,26 @@ def test_actionable_monitor_without_schedule_remains_a_schedule_gap() -> None:
     }
 
     assert monitor_todo_missing_schedule(monitor) is True
+
+
+def test_monitor_batch_receipts_plan_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.scheduler import monitor_batch_receipts
+
+    revisions: list[object] = []
+
+    def _spy(method: str, params: dict, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {
+            "schema_version": "loopx_monitor_batch_plan_result_v0",
+            "writeback": {"ok": True},
+        }
+
+    monkeypatch.setattr(monitor_batch_receipts, "effect_runtime_result", _spy)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    result = monitor_batch_receipts._plan(
+        {"goal_id": "goal-1"}, registered_agents=[], todos=[]
+    )
+    assert result["writeback"] == {"ok": True}
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
