@@ -257,25 +257,6 @@ def _prepare_quota_command_execution(
     return goal_ref, turn_start_hook_dispatch, context
 
 
-def _prepare_quota_result_context(
-    payload: dict[str, object],
-    args: argparse.Namespace,
-    *,
-    registry_path: Path,
-    heartbeat_turn_id: str | None,
-    attach_recall: bool = True,
-) -> tuple[dict[str, object], dict[str, Any]]:
-    from .quota_result_delivery import prepare_quota_result_context
-
-    return prepare_quota_result_context(
-        payload,
-        args,
-        registry_path=registry_path,
-        heartbeat_turn_id=heartbeat_turn_id,
-        attach_recall=attach_recall,
-    )
-
-
 def _emit_quota_result(
     payload: dict[str, object],
     args: argparse.Namespace,

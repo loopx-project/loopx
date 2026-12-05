@@ -70,6 +70,13 @@ inspect the local checkout before proceeding when the count is nonzero.
 Without `--execute`, the command is a dry-run plan and does not inspect or
 modify the local repository.
 
+When using `caller-repo-branch` as a Todo validator, supply `--execute` and
+a command that checks the case's acceptance criterion. A failed check returns
+exit status 1 and still writes the full report to stdout. Its top-level `ok`
+describes report construction. Read `caller_repo_branch.validation.passed`
+for the check result and `review_packet.ready` for PR review readiness. A
+successful dry run returns zero without running the check.
+
 ## Product Contract
 
 The user-facing value is the validated repair path:

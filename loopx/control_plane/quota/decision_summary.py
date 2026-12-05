@@ -12,6 +12,7 @@ from ..goals.goal_frontier import (
     goal_frontier_is_terminal_no_followup,
 )
 from ..effect_runtime import effect_runtime_result
+from .effective_action import EffectiveAction
 from .effect_program import ReceiptBoundReplayPhase
 from ..todos.contract import normalize_todo_claimed_by
 from ..work_items.work_lane import work_lane_contract_is_due_monitor_attempt
@@ -154,6 +155,18 @@ class QuotaRunDecision:
     goal_route_hint_override: dict[str, Any] | None = None
     agent_scope_frontier: dict[str, Any] | None = None
     vision_baseline_initialization: bool = False
+
+    def final_route_guidance(
+        self, effective_action: str, reason: str, selected_action: Any,
+    ) -> tuple[Any, dict[str, Any] | None]:
+        """Project the resolved route after receipt, lane and peer overrides."""
+        if effective_action == EffectiveAction.TERMINAL_NO_FOLLOWUP.value:
+            return reason, {
+                "route_decision": effective_action,
+                "reason": reason,
+                "omit_current_agent_next_action": True,
+            }
+        return selected_action, self.goal_route_hint_override
 
 
 def refine_quota_recommended_action(
