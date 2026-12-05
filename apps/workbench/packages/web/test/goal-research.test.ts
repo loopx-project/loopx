@@ -539,3 +539,58 @@ test('GoalResearch renders sole leader instead of tied leader when same candidat
     globalThis.fetch = saved;
   }
 });
+
+test('GoalResearch accepts candidate:a and fails closed without showing malformed candidate a as leader', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let candidateRef = 'candidate:a';
+
+  globalThis.fetch = async () => Response.json({
+    ok: true,
+    goal_id: 'g-res',
+    items: [makeFinding({
+      event_id: 'e-ref',
+      result_id: 'r-ref',
+      title: 'Ref validation arm',
+      measurements: [{
+        metric: 'score',
+        value: 9,
+        unit: 'pts',
+        higher_is_better: true,
+        comparison_scope: 'bench:ref',
+        input_revision: 'rev-1',
+        evaluation_ref: 'eval://ref',
+        candidate_ref: candidateRef,
+        evidence_ref: 'ev://ref',
+      }],
+    })],
+    total: 1,
+    next_cursor: null,
+  });
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+    const okJson = JSON.stringify(renderer!.toJSON());
+    assert.match(okJson, /candidate:a/);
+    assert.match(okJson, new RegExp(t('loopx.research.leader')));
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 0);
+    await act(async () => renderer!.unmount());
+
+    candidateRef = 'candidate a';
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+    const badJson = JSON.stringify(renderer!.toJSON());
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1);
+    assert.match(badJson, /requires an opaque reference/);
+    assert.doesNotMatch(badJson, /candidate a/);
+    assert.equal(renderer!.root.findAll(n => n.type === 'tr').length, 0);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});

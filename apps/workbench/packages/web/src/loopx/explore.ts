@@ -185,9 +185,11 @@ const requireSingleLineText = (entry: Record<string, unknown>, key: string, maxL
   return raw.trim();
 };
 
+const isExploreEvidenceRef = (value: string): boolean => /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/.test(value);
+
 const requireOpaqueRef = (entry: Record<string, unknown>, key: string): string => {
   const value = requireSingleLineText(entry, key, 128);
-  if (value.toLowerCase().startsWith('file:') || value.split('/').includes('..')) {
+  if (!isExploreEvidenceRef(value) || value.toLowerCase().startsWith('file:') || value.split('/').includes('..')) {
     throw new ActionError(502, 'bad_explore_event', `Explore measurement "${key}" requires an opaque reference`);
   }
   return value;

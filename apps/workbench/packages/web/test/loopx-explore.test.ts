@@ -358,3 +358,39 @@ test('projectExploreComparison computes leaderCount and tie status by distinct c
   assert.equal(abcGroup.hasTie, true);
   assert.ok(abcGroup.arms.filter(a => a.isLeader).every(a => a.isTiedLeader));
 });
+
+test('parseExploreHistoryPage enforces Core isExploreEvidenceRef grammar across all four opaque reference fields', () => {
+  const valid = parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [makeEvent({
+      measurements: [makeMeasurement({
+        comparison_scope: 'scope:read_path/v1',
+        evaluation_ref: 'eval:suite-1.0',
+        candidate_ref: 'candidate:a',
+        evidence_ref: 'result:ev_1/node-2',
+        value: 9,
+      })],
+    })],
+    total: 1,
+    next_cursor: null,
+  }, 'goal-1');
+  assert.equal(valid.items[0].measurements?.[0].candidate_ref, 'candidate:a');
+
+  for (const [field, badValue] of [
+    ['candidate_ref', 'candidate a'],
+    ['comparison_scope', 'scope with space'],
+    ['evaluation_ref', 'eval?query=1'],
+    ['evidence_ref', '/leading-slash'],
+  ] as const) {
+    assert.throws(() => parseExploreHistoryPage({
+      ok: true,
+      goal_id: 'goal-1',
+      items: [makeEvent({
+        measurements: [makeMeasurement({ [field]: badValue })],
+      })],
+      total: 1,
+      next_cursor: null,
+    }, 'goal-1'), /requires an opaque reference/);
+  }
+});
