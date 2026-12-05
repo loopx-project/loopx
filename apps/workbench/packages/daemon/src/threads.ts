@@ -53,7 +53,7 @@ import { isWithinWorkdirs, Workdirs } from './workdirs.js';
 import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type EventType, type StoredEvent, type TurnChannel } from './events.js';
 import type { ForkKind, SearchHit, SectionRecord, Store, ThreadRecord, ThreadWorktree, TodoProposal, TodoRecord, TodoUrgency } from './store.js';
 import { readBrief, type ThreadBrief } from './brief.js';
-import { urgencyOf } from './store.js';
+import { subscribedSignal, urgencyOf, type WorkerSignal } from './store.js';
 import { todoStages } from './todo-stage.js';
 import { batchShape, mergeBatches, type TurnBatch } from './turn-batch.js';
 import { buildTrace, type TurnTrace } from './trace.js';
@@ -165,7 +165,10 @@ export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
   failure?: { code: string | null; message: string; at: string } | null;
 };
 
+type SubscribedWorkerInput = WorkerSignal & { isCurrent: () => boolean };
+
 interface QueuedTurn {
+  [subscribedSignal]?: SubscribedWorkerInput;
   routerSignalKeys?: string[];
   assistantSay?: string;
   displayText?: string;
@@ -2984,13 +2987,26 @@ export class ThreadManager {
 
   private async startTurnReady(
     threadId: string,
-    input: { [routerSignalKeys]?: string[]; voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; expectedLastTurnId?: string | null },
+    input: { [routerSignalKeys]?: string[]; [subscribedSignal]?: SubscribedWorkerInput; voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; expectedLastTurnId?: string | null },
     delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void },
     fromQueue = false,
     reservedTurnId?: string,
     beforeStart?: (turnId: string) => void,
     personalControl?: { assistantSay: string; authorize?: () => void },
   ): Promise<{ turnId: string } | { queued: true; id: string }> {
+    const signal = input[subscribedSignal];
+    const acceptSignal = (state: 'queued' | 'started') => {
+      if (!signal) return;
+      const todo = this.store.getTodo(signal.matterId);
+      if (!todo || todo.done || todo.state === 'done' || !signal.isCurrent()
+          || signal.threadId !== threadId || !this.store.todoThreadIds(signal.matterId).includes(threadId)) {
+        throw new HttpError(409, 'signal no longer belongs to this work thread');
+      }
+      this.store.acceptWorkerSignal(signal, state);
+    };
+    const alreadyQueued = signal && this.queues.get(threadId)?.find(q => q.id === signal.turnId);
+    if (alreadyQueued?.error) throw new HttpError(409, alreadyQueued.error);
+    if (alreadyQueued) return { queued: true, id: alreadyQueued.id };
     const thread = this.getThread(threadId);
     if (this.changingModes.has(threadId)) throw new HttpError(409, '模式正在切换，请稍后发送');
     if (input.workMode !== undefined) thread.workMode = this.validateWorkMode(thread.agent, input.workMode);
@@ -3052,7 +3068,8 @@ export class ThreadManager {
       }
       if (queue.length >= MAX_QUEUED) throw new HttpError(409, `at most ${MAX_QUEUED} messages can wait in a thread`);
       this.attachments.check(rawImages); // a bad image is refused now, not when its turn comes
-      const queued: QueuedTurn = { ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: randomUUID(), text: reference.displayText, displayText: referenceDisplay(input.displayText ?? reference.displayText, reference.references), channel: input.channel, ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}), ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}) };
+      const queued: QueuedTurn = { ...(signal ? { [subscribedSignal]: signal } : {}), ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: signal?.turnId ?? randomUUID(), text: reference.displayText, displayText: referenceDisplay(input.displayText ?? reference.displayText, reference.references), channel: input.channel, ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}), ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}) };
+      acceptSignal('queued');
       if (signalKeys?.length) {
         this.store.transaction(() => this.store.routerSignals.record(signalKeys, threadId, queued.id, 'queued', thread.cwd));
         queued.routerSignalKeys = signalKeys;
@@ -3127,7 +3144,7 @@ export class ThreadManager {
     const promptBody = (context?.text ?? '') + goalContext + text + this.attachments.videoNote(threadId, storedVideos);
     const promptText = interruptedContext ? interruptedFollowupPrompt(interruptedContext, promptBody) : promptBody;
 
-    const turnId = delivery?.turnId ?? reservedTurnId ?? randomUUID();
+    const turnId = delivery?.turnId ?? signal?.turnId ?? reservedTurnId ?? randomUUID();
     if (askProgress) this.reportTurns.add(turnId);
     const restoreSeat = input.handoverFrom ? this.coordination?.handoverCheckpoint(input.handoverFrom) : undefined;
     try {
@@ -3141,6 +3158,7 @@ export class ThreadManager {
         personalControl?.authorize?.();
         this.assertExpectedLastTurn(threadId, input.expectedLastTurnId);
         beforeStart?.(turnId);
+        acceptSignal('started');
         context?.commit();
         // New work reopens a thread the person had marked done.
         if (thread.doneAt && !slashCommand) this.store.setThreadProgress(threadId, { doneAt: null });
@@ -3346,8 +3364,14 @@ export class ThreadManager {
       });
     }
     if (queue.length) {
+      // A subscription is bound to the original matter and Worker. Its durable receipt owns replay.
+      const transferable = queue.filter(item => {
+        if (!item[subscribedSignal]) return true;
+        this.store.stopQueuedWorkerSignal(item[subscribedSignal], 'unconfirmed');
+        return false;
+      });
       this.setQueue(id, []);
-      this.setQueue(fork.id, [...(this.queues.get(fork.id) ?? []), ...queue]);
+      this.setQueue(fork.id, [...(this.queues.get(fork.id) ?? []), ...transferable]);
       this.startNextQueued(fork.id);
     }
     return this.threadView(fork.id);
@@ -3360,6 +3384,7 @@ export class ThreadManager {
     const taken = queue.find((q) => q.id === queuedId);
     if (!taken) throw new HttpError(404, 'no such waiting message');
     const videos = this.attachments.videos(threadId, taken.videos);
+    if (taken[subscribedSignal]) this.store.stopQueuedWorkerSignal(taken[subscribedSignal], 'withdrawn');
     this.withdrawRouterSignals(threadId, [taken]);
     this.setQueue(threadId, queue.filter((q) => q.id !== queuedId));
     this.startNextQueued(threadId);
@@ -3409,7 +3434,7 @@ export class ThreadManager {
     this.dispatchingQueues.add(threadId);
     if (rest.length) this.queues.set(threadId, rest);
     else this.queues.delete(threadId);
-    const input = { [routerSignalKeys]: next.routerSignalKeys, workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, ...(next.expectedLastTurnId !== undefined ? { expectedLastTurnId: next.expectedLastTurnId } : {}) };
+    const input = { [subscribedSignal]: next[subscribedSignal], [routerSignalKeys]: next.routerSignalKeys, workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, ...(next.expectedLastTurnId !== undefined ? { expectedLastTurnId: next.expectedLastTurnId } : {}) };
     if (next.references !== undefined) this.queuedReferenceInputs.set(input, next.references);
     this.startTurn(threadId, input, undefined, true, undefined, undefined, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
       // The source archive retries the unclaimed remainder of a channel-only batch.
@@ -3444,6 +3469,9 @@ export class ThreadManager {
     if (!opts.keepQueue) {
       const keys = this.store.routerSignals.waiting(threadId);
       if (keys.length) this.store.transaction(() => this.store.routerSignals.withdraw(keys, threadId, this.getThread(threadId).cwd));
+      for (const item of this.queues.get(threadId) ?? []) {
+        if (item[subscribedSignal]) this.store.stopQueuedWorkerSignal(item[subscribedSignal], 'withdrawn');
+      }
       if (this.queues.has(threadId)) this.setQueue(threadId, []);
     }
     await this.stopTurn(threadId);

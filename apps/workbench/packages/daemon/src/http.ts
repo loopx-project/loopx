@@ -32,6 +32,7 @@ import {
   reportPreviewScope,
 } from './preview.js';
 import type { Scheduler } from './scheduler.js';
+import { needsRouterReview, type SignalRecord } from './store.js';
 import type { TerminalEvent, TerminalManager } from './terminals.js';
 import type { ThreadManager } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
@@ -527,13 +528,22 @@ export function createHttpServer(deps: HttpDeps): Server {
       if ((at !== null || key !== null) && (!review || !at || at.length > 64 || !Number.isFinite(Date.parse(at)) || !key || key.length > 240)) {
         throw new HttpError(400, 'invalid signal review cursor');
       }
-      const rows = manager.personal.store.listSignals({ matterId, unconfirmed: review, after: at && key ? { at, key } : undefined,
-        limit: review ? 51 : 50, materialScope: manager.lark.materialScope() });
-      const last = rows[49];
-      const nextCursor = rows.length > 50 ? { at: last.at, key: last.key } : null;
-      return sendJson(res, 200, { ...(review ? { nextCursor } : {}), signals: rows.slice(0, 50).map(({ payload, disposition, ...rest }) => {
+      const cursor = url.searchParams.get('cursor');
+      if (cursor !== null && (!matterId || review)) throw new HttpError(400, 'a signal cursor requires its matter');
+      const scope = manager.lark.materialScope();
+      let page: { signals: SignalRecord[]; nextCursor?: { at: string; key: string } | string | null };
+      if (review) {
+        const rows = manager.personal.store.listSignals({ matterId, unconfirmed: true,
+          after: at && key ? { at, key } : undefined, limit: 51, materialScope: scope });
+        const last = rows[49];
+        page = { signals: rows.slice(0, 50), nextCursor: rows.length > 50 ? { at: last.at, key: last.key } : null };
+      } else {
+        page = matterId ? manager.personal.store.matterSignalPage(matterId, scope, cursor)
+          : { signals: manager.personal.store.listSignals({ limit: 50, materialScope: scope }) };
+      }
+      return sendJson(res, 200, { ...page, signals: page.signals.map(({ payload, disposition, ...rest }) => {
         const signal = payload as { summary?: unknown; source?: unknown; meeting?: unknown };
-        return { ...rest, ...(disposition.outcome === 'unconfirmed' ? {
+        return { ...rest, ...(needsRouterReview(disposition) ? {
           review: { owner: 'me', route: 'personal-router', since: rest.at, ageMs: Math.max(0, Date.now() - Date.parse(rest.at)) },
         } : {}), summary: signal.summary ?? null, source: signal.source ?? null, ...(signal.meeting ? { meeting: signal.meeting } : {}), disposition };
       }) });
@@ -542,7 +552,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       let key: string;
       try { key = decodeURIComponent(parts[3]); } catch { throw new HttpError(400, 'invalid signal key'); }
       const record = manager.lark.reconcileSignal(key);
-      return sendJson(res, 200, { key: record.key, disposition: record.disposition });
+      return sendJson(res, 200, { key: record.key, disposition: record.disposition, routerNeedsReview: needsRouterReview(record.disposition) });
     }
     if (parts[1] === 'personal' && parts[2] === 'signals' && parts[3] && parts[4] === 'material' && parts.length === 5 && method === 'GET') {
       let key: string;
@@ -1500,7 +1510,9 @@ export function createHttpServer(deps: HttpDeps): Server {
         const counts = manager.personal.proactive.counts();
         const todos = manager.listTodos();
         const stages = todoStages(manager, todos);
-        return sendJson(res, 200, todos.map(todo => ({ ...todo, proactiveRunCount: counts[todo.id] ?? 0, stage: stages.get(todo.id) ?? null })));
+        const unconfirmed = manager.personal.store.unconfirmedWorkerCounts();
+        return sendJson(res, 200, todos.map(todo => ({ ...todo,
+          ...(unconfirmed.has(todo.id) ? { unconfirmedWorkerDeliveries: unconfirmed.get(todo.id) } : {}), proactiveRunCount: counts[todo.id] ?? 0, stage: stages.get(todo.id) ?? null })));
       }
       if (method === 'POST') {
         const body = await readJson(req);

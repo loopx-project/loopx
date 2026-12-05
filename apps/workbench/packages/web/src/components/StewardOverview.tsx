@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { Api, StewardGovernanceTier, StewardLedgerItem, StewardLedgerSnapshot, Thread } from '../api';
+import type { Api, StewardGovernanceTier, StewardLedgerItem, StewardLedgerSnapshot, Thread, Todo } from '../api';
 import { t } from '../i18n';
 import { joinGoalConversation } from '../loopx/join';
 import { goalConversation, hasGoalConversations, type GoalRequest, type GoalSection } from '../loopx/goal-navigation';
 import { needsYouGoalIds, type LoopxAttention, type LoopxGoal, type LoopxStatusFailure } from '../loopx/status';
 import { GoalDetails } from './GoalDetails';
 import { GoalLifecycle } from './GoalLifecycle';
+import { MatterSignals } from './MatterSignals';
 import { IconChevron, IconChevronRight, IconHand, IconPlay, IconRefresh, IconStop, IconCrab } from './icons';
 
 type LedgerFilter = 'all' | StewardGovernanceTier;
@@ -36,6 +37,7 @@ function tierBadgeText(tier: StewardGovernanceTier): string {
 
 /** The steward reads and manages Goals, supervised tasks, and local sessions in one unified ledger view. */
 export function StewardOverview({
+  workerReview,
   token,
   api,
   goals,
@@ -54,6 +56,7 @@ export function StewardOverview({
   ledger,
   onPeekSession,
 }: {
+  workerReview?: { api: Api; matters: Todo[]; retry?: () => void };
   token: string | undefined;
   api?: Api;
   goals: LoopxGoal[];
@@ -185,6 +188,12 @@ export function StewardOverview({
 
   return <div className="thread-overview steward-overview" data-ready="true" aria-busy={loading}>
     <div className="overview-content">
+      {workerReview && <section className="overview-group worker-review-matters" aria-label={t('desk.signal.workerReview')}>
+        <h3>{t('desk.signal.workerReview')}</h3>
+        {workerReview.retry && <p className="desk-signals-note problem" role="alert">{t('desk.signal.reviewUnavailable')} <button type="button" className="ghost" onClick={workerReview.retry}>{t('common.retry')}</button></p>}
+        {workerReview.matters.map(todo => <MatterSignals key={todo.id} api={workerReview.api} matterId={todo.id} label={todo.text} reviewCount={todo.unconfirmedWorkerDeliveries ?? 0} />)}
+      </section>}
+
       <div className="steward-tier-filters" role="tablist" aria-label={t('loopx.ledger.filter.all')}>
         {([
           ['all', totalCount],
