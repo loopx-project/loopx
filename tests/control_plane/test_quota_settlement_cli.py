@@ -7964,6 +7964,15 @@ def test_replan_reentry_after_outcome_work_refinement_keeps_original_turn(
         "todo_ids": [TODO_ID],
         "source": {"ref": "message:original", "summary": "The owner requested the artifact"}},
         "declare-outcome")
+    if vision_gap:
+        # More independent outcomes than the frontier's three detail slots.
+        for index in range(3):
+            refine({"outcome_id": f"companion-{index}", "owner_agent_id": AGENT_ID,
+                "objective": f"Validate companion artifact {index}",
+                "requirements": [{"id": "inspect", "description": "Read back the artifact"}],
+                "todo_ids": [TODO_ID],
+                "source": {"ref": "message:original", "summary": "Same delivery request"}},
+                f"declare-companion-{index}")
     call("todo", "complete", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
         "--todo-id", TODO_ID, "--no-follow-up", "--evidence", "artifact:initial-delivery")
     if vision_gap:
@@ -7994,6 +8003,8 @@ def test_replan_reentry_after_outcome_work_refinement_keeps_original_turn(
     first = call(*guard_args)
     assert first["decision"] == "autonomous_replan_required", first
     if vision_gap:
+        obligation = first["autonomous_replan_obligation"]
+        assert obligation["trigger_count"] > len(obligation["triggers"])
         assert {row["kind"] for row in first["autonomous_replan_obligation"]["triggers"]} == {
             "vision_acceptance_gap", "goal_outcome_uncovered"}
     identity = first["heartbeat_receipt"]["settlement_identity"]
@@ -8036,7 +8047,7 @@ def test_replan_reentry_after_outcome_work_refinement_keeps_original_turn(
     sources = fresh["interaction_contract"]["agent_channel"]["work_context"]["sources"]
     acceptance = next(row["content"] for row in sources if row.get("source") == "goal_acceptance")
     assert acceptance["goal_acceptance_contract"]["outcome_requirements"] == expected
-    original = expected["outcomes"][0]
+    original = next(outcome for outcome in expected["outcomes"] if outcome["id"] == "delivery")
     assert {row["id"] for row in original["requirements"]} == {"original", "recovery"}
     assert original["sources"][0]["ref"] == "message:original"
     assert _heartbeat_receipt_events(runtime, turn) == [receipt]
