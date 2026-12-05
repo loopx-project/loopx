@@ -344,9 +344,19 @@ def _acquire_steward_lane_slot(
                     soft_timeout_sec=soft_timeout_sec,
                 )
 
-            timer = threading.Timer(soft_timeout_sec, _on_soft_timeout)
-            timer.daemon = True
-            timer.start()
+            candidate_timer = threading.Timer(soft_timeout_sec, _on_soft_timeout)
+            candidate_timer.daemon = True
+            try:
+                candidate_timer.start()
+            except RuntimeError:
+                logging.getLogger(__name__).warning(
+                    "Steward foreground soft-timeout timer start failed; proceeding without soft timeout: session=%s turn=%s",
+                    session_id,
+                    turn_id,
+                    exc_info=True,
+                )
+            else:
+                timer = candidate_timer
         yield
     finally:
         if timer is not None:
@@ -569,6 +579,18 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                 # A failed error checkpoint must not kill this queue worker;
                 # the next iteration reconciles the original durable state.
                 controller.closed.wait(0.25)
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Steward lane setup failed before turn execution: session=%s turn=%s",
+                    session_id,
+                    turn_id,
+                    exc_info=True,
+                )
+                try:
+                    controller._fail_queue_preparation(session_id, turn_id, exc)
+                finally:
+                    controller._release_done_event((session_id, turn_id), done_event, drop_event=True)
+                continue
     finally:
         with controller.lock:
             worker = controller.session_queue_threads.get(session_id)

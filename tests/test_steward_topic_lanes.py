@@ -1315,13 +1315,8 @@ def test_steward_foreground_soft_timeout_graceful_handoff_prevents_lockup_and_pr
 def test_steward_lane_slot_released_when_soft_timeout_timer_start_fails(
     steward, monkeypatch  # noqa: F811
 ) -> None:
-    import pytest
-
     from loopx.capabilities.native_chat import session_queue as session_queue_mod
-    from loopx.capabilities.native_chat.session_queue import (
-        _acquire_steward_lane_slot,
-        _steward_lane_limiter,
-    )
+    from loopx.capabilities.native_chat.session_queue import _steward_lane_limiter
 
     store, runtime, provider, transport, binding, _, _ = steward
     runtime.max_steward_concurrent_lanes = 1
@@ -1329,7 +1324,8 @@ def test_steward_lane_slot_released_when_soft_timeout_timer_start_fails(
     limiter = _steward_lane_limiter(runtime)
 
     real_timer_cls = session_queue_mod.threading.Timer
-    first_start_failed = {"done": False}
+    lock = threading.Lock()
+    stats = {"starts": 0, "failures": 0}
 
     class _FailingOnceTimer:
         def __init__(self, interval: float, function: Any, args: Any = None, kwargs: Any = None) -> None:
@@ -1337,9 +1333,12 @@ def test_steward_lane_slot_released_when_soft_timeout_timer_start_fails(
             self.daemon = False
 
         def start(self) -> None:
-            if not first_start_failed["done"]:
-                first_start_failed["done"] = True
-                raise RuntimeError("cannot start timer")
+            with lock:
+                attempt = stats["starts"]
+                stats["starts"] += 1
+                if attempt == 0:
+                    stats["failures"] += 1
+                    raise RuntimeError("cannot start timer")
             self._inner.daemon = self.daemon
             self._inner.start()
 
@@ -1349,27 +1348,67 @@ def test_steward_lane_slot_released_when_soft_timeout_timer_start_fails(
     monkeypatch.setattr(session_queue_mod.threading, "Timer", _FailingOnceTimer)
 
     try:
-        failing_req = _admit_topic_message(transport, provider, binding, "timer-fail-qa", "Trigger timer setup failure")
-        session = store.load_session(failing_req["session_id"])
-        turn = store.load_turn(failing_req["session_id"], failing_req["turn_id"])
-        with pytest.raises(RuntimeError, match="cannot start timer"):
-            with _acquire_steward_lane_slot(
-                runtime,
-                session,
-                turn,
-                session_id=failing_req["session_id"],
-                turn_id=failing_req["turn_id"],
-            ):
-                pytest.fail("body must not run when timer.start() fails")
+        first_req = _admit_topic_message(transport, provider, binding, "timer-fail-qa", "Trigger timer setup failure")
+        assert finish(runtime, first_req)["status"] == "completed"
+        assert stats["failures"] == 1
+        assert store.load_session(first_req["session_id"])["active_turn_id"] is None
 
         with limiter._condition:
             assert limiter._active_count == 0
             assert limiter._fast_active == 0
             assert limiter._slow_active == 0
 
-        # The failed slot acquisition must not wedge the limiter (limit=1); subsequent turns run normally.
-        assert finish(runtime, failing_req)["status"] == "completed"
+        # Next queued turn uses the same limit=1 limiter cleanly and starts its soft-timeout timer normally.
         followup_req = _admit_topic_message(transport, provider, binding, "timer-recover-qa", "Subsequent healthy turn")
+        assert finish(runtime, followup_req)["status"] == "completed"
+        assert stats["starts"] >= 2 and stats["failures"] == 1
+        with limiter._condition:
+            assert limiter._active_count == 0
+            assert limiter._fast_active == 0
+            assert limiter._slow_active == 0
+    finally:
+        runtime.close()
+
+
+def test_steward_queue_worker_recovers_slot_and_turn_when_lane_setup_raises(
+    steward, monkeypatch  # noqa: F811
+) -> None:
+    from loopx.capabilities.native_chat import session_queue as session_queue_mod
+    from loopx.capabilities.native_chat.session_queue import _steward_lane_limiter
+
+    store, runtime, provider, transport, binding, _, _ = steward
+    runtime.max_steward_concurrent_lanes = 1
+    limiter = _steward_lane_limiter(runtime)
+
+    real_resolver = session_queue_mod._resolve_steward_foreground_soft_timeout_sec
+    lock = threading.Lock()
+    failed_once = {"done": False}
+
+    def _failing_once_resolver(controller: Any) -> float | None:
+        with lock:
+            if not failed_once["done"]:
+                failed_once["done"] = True
+                raise RuntimeError("simulated lane setup error")
+        return real_resolver(controller)
+
+    monkeypatch.setattr(
+        session_queue_mod,
+        "_resolve_steward_foreground_soft_timeout_sec",
+        _failing_once_resolver,
+    )
+
+    try:
+        failing_req = _admit_topic_message(transport, provider, binding, "lane-setup-fail", "First turn fails cleanly")
+        assert finish(runtime, failing_req)["status"] == "failed"
+        assert failed_once["done"] is True
+        assert store.load_session(failing_req["session_id"])["active_turn_id"] is None
+
+        with limiter._condition:
+            assert limiter._active_count == 0
+            assert limiter._fast_active == 0
+            assert limiter._slow_active == 0
+
+        followup_req = _admit_topic_message(transport, provider, binding, "lane-setup-ok", "Second turn succeeds")
         assert finish(runtime, followup_req)["status"] == "completed"
         with limiter._condition:
             assert limiter._active_count == 0
