@@ -478,6 +478,17 @@ def _event_from_payload(
         # unless recovery promotes it before any completion receipt exists.
         event["worker_co_addressed"] = True
         event["addressed_to_bot"] = False
+    if payload.get("bot_loop_guarded") is True:
+        # Keep provider mention counts for provenance, while recording that the
+        # cross-bot loop guard downgraded this manager item to non-authoritative
+        # context so subsequent authorized Turns can read it without reply urgency.
+        event["bot_loop_guarded"] = True
+        guard_reason = str(payload.get("bot_loop_guard_reason") or "").strip()
+        if guard_reason in {"bot_loop_hop_limit", "bot_loop_cooldown"}:
+            event["bot_loop_guard_reason"] = guard_reason
+        event["addressed_to_bot"] = False
+        event["reply_to_bot"] = False
+        event["reply_context_verified"] = False
     return event
 
 
@@ -536,6 +547,7 @@ def _event_attention_kind(
     if (
         event.get("historical_context_only") is True
         or event.get("worker_co_addressed") is True
+        or event.get("bot_loop_guarded") is True
     ):
         return None
     normalized = dict(event)
@@ -776,6 +788,9 @@ def ingest_lark_event_inbox(
     if not config["enabled"]:
         raise ValueError("lark event inbox is not enabled")
     inbox = config["inbox_path"]
+    # Perform full-directory duplicate pre-scan and payload normalization outside
+    # the settlement lock so historical backfill never stalls live intake; inside
+    # the lock we only do an O(1) per-message existence recheck before writing.
     existing_message_ids = {
         event["message_id"]
         for path in sorted(inbox.glob("*.json"))
@@ -783,7 +798,7 @@ def ingest_lark_event_inbox(
         if path.name != "processed.json"
         if (event := _event_from_file(path)) is not None
     }
-    accepted: dict[str, dict[str, Any]] = {}
+    candidates: dict[str, dict[str, Any]] = {}
     invalid_count = 0
     duplicate_count = 0
     for payload in events:
@@ -798,19 +813,30 @@ def ingest_lark_event_inbox(
             invalid_count += 1
             continue
         message_id = event["message_id"]
-        if message_id in existing_message_ids or message_id in accepted:
+        if message_id in existing_message_ids or message_id in candidates:
             duplicate_count += 1
             continue
-        accepted[message_id] = event
+        candidates[message_id] = event
 
-    if execute and accepted:
+    accepted: dict[str, dict[str, Any]] = {}
+    if execute and candidates:
         inbox.mkdir(parents=True, exist_ok=True)
         os.chmod(inbox, 0o700)
-        for event in accepted.values():
-            path = inbox / f"{event['message_id']}.json"
-            write_private_json_atomic(
-                path, {"schema_version": EVENT_SCHEMA_VERSION, **event},
-            )
+        for message_id, event in candidates.items():
+            path = inbox / f"{message_id}.json"
+            with exclusive_file_lock(
+                inbox / ".state" / "settlement",
+                operation="ingest_lark_event_inbox",
+            ):
+                if _event_from_file(path) is not None:
+                    duplicate_count += 1
+                    continue
+                write_private_json_atomic(
+                    path, {"schema_version": EVENT_SCHEMA_VERSION, **event},
+                )
+            accepted[message_id] = event
+    else:
+        accepted = candidates
     return {
         "ok": True,
         "schema_version": "lark_event_inbox_ingest_v0",
@@ -859,6 +885,63 @@ def promote_lark_event_inbox_co_addressed_item(
         path, {"schema_version": EVENT_SCHEMA_VERSION, **normalized}
     )
     return True
+
+
+def mark_lark_event_inbox_bot_loop_guarded(
+    *,
+    project: str | Path,
+    config_path: str | Path,
+    message_id: str,
+    reason: str,
+) -> bool:
+    """Persist loop-guard downgrade metadata onto an already-captured inbox item."""
+
+    if not MESSAGE_ID_PATTERN.fullmatch(message_id):
+        return False
+    config = load_lark_event_inbox_config(project=project, config_path=config_path)
+    if not config["enabled"]:
+        return False
+    inbox = Path(config["inbox_path"])
+    path = inbox / f"{message_id}.json"
+    if not path.is_file():
+        return False
+    with exclusive_file_lock(
+        inbox / ".state" / "settlement",
+        operation="mark_lark_event_inbox_bot_loop_guarded",
+    ):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        guard_reason = (
+            reason
+            if reason in {"bot_loop_hop_limit", "bot_loop_cooldown"}
+            else "bot_loop_cooldown"
+        )
+        if (
+            payload.get("bot_loop_guarded") is True
+            and payload.get("bot_loop_guard_reason") == guard_reason
+            and payload.get("addressed_to_bot") is False
+        ):
+            return False
+        updated = dict(payload)
+        updated["bot_loop_guarded"] = True
+        updated["bot_loop_guard_reason"] = guard_reason
+        normalized = _event_from_payload(
+            updated,
+            bot_display_name=str(config["reply"].get("bot_display_name") or ""),
+            bot_app_id=str(config["reply"].get("bot_app_id") or ""),
+            bot_open_id=str(config["reply"].get("bot_open_id") or ""),
+            allow_text_addressing=config["capture_scope"] == "addressed_only",
+        )
+        if normalized is None:
+            return False
+        write_private_json_atomic(
+            path, {"schema_version": EVENT_SCHEMA_VERSION, **normalized}
+        )
+        return True
 
 
 def inspect_lark_event_inbox(
@@ -1271,6 +1354,54 @@ def lark_event_inbox_contains_text(
         for path in (inbox.glob("*.json") if inbox.is_dir() else [])
         if path.name != "processed.json"
         if (event := _event_from_file(path)) is not None
+    )
+
+
+def is_lark_event_inbox_processed(
+    *,
+    project: str | Path,
+    config_path: str | Path,
+    message_id: str,
+) -> bool:
+    """Return True when ``message_id`` already has a processed ACK receipt."""
+
+    if not MESSAGE_ID_PATTERN.fullmatch(message_id):
+        return False
+    try:
+        config = load_lark_event_inbox_config(project=project, config_path=config_path)
+    except (OSError, ValueError):
+        return False
+    inbox = config.get("inbox_path")
+    if config.get("enabled") is not True or not isinstance(inbox, Path):
+        return False
+    return message_id in _load_processed(inbox / "processed.json")
+
+
+def existing_lark_event_inbox_bot_loop_guard(
+    *,
+    project: str | Path,
+    config_path: str | Path,
+    message_id: str,
+) -> str | None:
+    """Return the persisted loop-guard reason if ``message_id`` was already downgraded in this inbox."""
+
+    if not MESSAGE_ID_PATTERN.fullmatch(message_id):
+        return None
+    try:
+        config = load_lark_event_inbox_config(project=project, config_path=config_path)
+    except (OSError, ValueError):
+        return None
+    inbox = config.get("inbox_path")
+    if config.get("enabled") is not True or not isinstance(inbox, Path):
+        return None
+    event = _event_from_file(inbox / f"{message_id}.json")
+    if event is None or event.get("bot_loop_guarded") is not True:
+        return None
+    reason = str(event.get("bot_loop_guard_reason") or "").strip()
+    return (
+        reason
+        if reason in {"bot_loop_hop_limit", "bot_loop_cooldown"}
+        else "bot_loop_cooldown"
     )
 
 
