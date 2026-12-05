@@ -15,6 +15,7 @@ from ..coordination.local_authority import (
 )
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from ..todos.provider_projection import settle_canonical_todo_projection
@@ -29,21 +30,22 @@ def poll_canonical_monitor_if_promoted(
 ) -> dict[str, Any]:
     with authority_registry_source(registry_path) as registry_source:
         registered = registered_agent_ids_from_registry(registry_path, goal_id)
-    result = effect_runtime_result("coordination.local_authority.monitor_poll", {
-        "schema_version": ("loopx_coordination_monitor_poll_request_v4" if receipt_only
-            else "loopx_coordination_monitor_poll_request_v3" if gate_scope_guard
-            else "loopx_coordination_monitor_poll_request_v2"),
-        **({"lease_proof": lease_proof} if lease_proof is not None else {}),
-        **({"gate_scope_guard": True} if gate_scope_guard else {}),
-        **({"available_capabilities": available_capabilities} if available_capabilities is not None else {}),
-        **({"admitted_resume_when": admitted_resume_when} if admitted_resume_when is not None else {}),
-        "runtime_root": str(runtime_root.expanduser().resolve()), "goal_id": goal_id,
-        "operation_id": monitor_effect_id or f"monitor-poll:{goal_id}:{uuid4().hex}",
-        "actor_agent_id": agent_id,
-        "registered_agents": registered,
-        "registry_source": registry_source,
-        "dry_run": not execute, "observation": observation, "intent": intent,
-    }, timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS)
+    with effect_runtime_request_scope():
+        result = effect_runtime_result("coordination.local_authority.monitor_poll", {
+            "schema_version": ("loopx_coordination_monitor_poll_request_v4" if receipt_only
+                else "loopx_coordination_monitor_poll_request_v3" if gate_scope_guard
+                else "loopx_coordination_monitor_poll_request_v2"),
+            **({"lease_proof": lease_proof} if lease_proof is not None else {}),
+            **({"gate_scope_guard": True} if gate_scope_guard else {}),
+            **({"available_capabilities": available_capabilities} if available_capabilities is not None else {}),
+            **({"admitted_resume_when": admitted_resume_when} if admitted_resume_when is not None else {}),
+            "runtime_root": str(runtime_root.expanduser().resolve()), "goal_id": goal_id,
+            "operation_id": monitor_effect_id or f"monitor-poll:{goal_id}:{uuid4().hex}",
+            "actor_agent_id": agent_id,
+            "registered_agents": registered,
+            "registry_source": registry_source,
+            "dry_run": not execute, "observation": observation, "intent": intent,
+        }, timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS)
     if (not isinstance(result, dict)
         or result.get("status") not in {"applied", "replayed", "recovered", "planned"}
         or result.get("source_authority") not in LOCAL_AUTHORITY_SOURCES

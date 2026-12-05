@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from .contract import normalize_todo_metadata_for_write
 
 TODO_SUCCESSOR_DERIVATION_REQUEST_SCHEMA = "loopx_todo_successor_derivation_request_v0"
@@ -70,20 +70,21 @@ def derive_successor_proposals(
 ) -> list[dict[str, Any]]:
     """Call the TypeScript semantic owner and return provider-neutral proposals."""
 
-    result = effect_runtime_result(
-        "todo.successor.derive",
-        {
-            "schema_version": TODO_SUCCESSOR_DERIVATION_REQUEST_SCHEMA,
-            "command": command,
-            "predecessor": dict(predecessor),
-            "registered_agents": registered_agents,
-            "actor_agent_id": actor_agent_id,
-            "completion_policy": (
-                dict(completion_policy) if completion_policy is not None else None
-            ),
-            "successor_intents": successor_intents,
-        },
-    )
+    with effect_runtime_request_scope():
+        result = effect_runtime_result(
+            "todo.successor.derive",
+            {
+                "schema_version": TODO_SUCCESSOR_DERIVATION_REQUEST_SCHEMA,
+                "command": command,
+                "predecessor": dict(predecessor),
+                "registered_agents": registered_agents,
+                "actor_agent_id": actor_agent_id,
+                "completion_policy": (
+                    dict(completion_policy) if completion_policy is not None else None
+                ),
+                "successor_intents": successor_intents,
+            },
+        )
     if (
         not isinstance(result, Mapping)
         or result.get("schema_version") != TODO_SUCCESSOR_DERIVATION_RESULT_SCHEMA

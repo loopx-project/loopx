@@ -4,7 +4,11 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 
 
 @dataclass(frozen=True)
@@ -38,12 +42,13 @@ def require_monitor_metadata_scope(
 ) -> dict[str, Any]:
     """Create/line-codec adapter; update composes this owner in its field plan."""
     try:
-        result = effect_runtime_result("todo.monitor_metadata.plan", {
-            "schema_version": "loopx_todo_monitor_metadata_request_v0",
-            "existing": {}, "metadata": monitor_metadata, "role": role,
-            "task_class": task_class, "generated_at": generated_at,
-            "resume_when": resume_when, "enforce_boundedness": enforce_boundedness,
-        })
+        with effect_runtime_request_scope():
+            result = effect_runtime_result("todo.monitor_metadata.plan", {
+                "schema_version": "loopx_todo_monitor_metadata_request_v0",
+                "existing": {}, "metadata": monitor_metadata, "role": role,
+                "task_class": task_class, "generated_at": generated_at,
+                "resume_when": resume_when, "enforce_boundedness": enforce_boundedness,
+            })
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from None
     if (not isinstance(result, dict)

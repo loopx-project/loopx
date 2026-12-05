@@ -24,3 +24,32 @@ def test_completion_metadata_rejects_unknown_continuation_without_inventing_reco
     assert completion_state.require_todo_completion_metadata("completion_recovery", "") is None
     with pytest.raises(ValueError, match="completion_continuation must be one of"):
         completion_state.require_todo_completion_metadata("completion_continuation", "implicit")
+
+
+def test_derive_successor_proposals_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.todos import successor_derivation
+
+    revisions: list[object] = []
+
+    def _spy(method: str, params: dict, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {
+            "schema_version": successor_derivation.TODO_SUCCESSOR_DERIVATION_RESULT_SCHEMA,
+            "status": "derived",
+            "successors": [{"role": "agent", "text": "Next"}],
+        }
+
+    monkeypatch.setattr(successor_derivation, "effect_runtime_result", _spy)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    proposals = successor_derivation.derive_successor_proposals(
+        command="complete",
+        predecessor={"todo_id": "todo_1"},
+        registered_agents=["agent-1"],
+        actor_agent_id="agent-1",
+        completion_policy=None,
+        successor_intents=[{"role": "agent", "text": "Next"}],
+    )
+    assert proposals == [{"role": "agent", "text": "Next"}]
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
