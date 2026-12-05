@@ -55,9 +55,13 @@ def register_turn_commands(
         help="Inspect one canonical fenced Turn journal without executing effects.",
     )
     add_subcommand_format(inspect_journal)
-    inspect_journal.add_argument("--goal-id", required=True)
-    inspect_journal.add_argument("--agent-id", required=True)
-    inspect_journal.add_argument("--turn-key", required=True)
+    inspect_journal.add_argument("--goal-id")
+    inspect_journal.add_argument("--agent-id")
+    inspect_journal.add_argument("--turn-key")
+    inspect_journal.add_argument(
+        "--match-codex-controller-session",
+        help="Read the exact Turn, or discover it from its original Controller session.",
+    )
     inspect_journal.add_argument(
         "--retry-failed-turn",
         action="store_true",
@@ -81,6 +85,18 @@ def register_turn_commands(
         default=1.0,
         help="Seconds between journal reads while --watch is active (default: 1).",
     )
+
+    controller_input = command_sub.add_parser(
+        "submit-controller-input", help="Queue one operator input for the original C1 Worker call.",
+    )
+    add_subcommand_format(controller_input)
+    controller_input.add_argument("--goal-id", required=True)
+    controller_input.add_argument("--agent-id", required=True)
+    controller_input.add_argument("--turn-key", required=True)
+    controller_input.add_argument("--match-codex-controller-session", required=True)
+    controller_input.add_argument("--worker-sequence", type=int, required=True)
+    controller_input.add_argument("--operation-id", required=True)
+    controller_input.add_argument("--execute", action="store_true", required=True, help="Queue UTF-8 input from stdin.")
 
     plan = command_sub.add_parser(
         "plan",
@@ -342,6 +358,10 @@ def register_turn_commands(
     run_once.add_argument(
         "--codex-controller-worker-continue-from", metavar="TURN_KEY",
         help="Admit a new preview Turn using the verified role sessions of this committed Turn.",
+    )
+    run_once.add_argument(
+        "--codex-controller-input", action="store_true",
+        help="Allow one bounded operator exchange in this original Controller session.",
     )
     run_once.add_argument(
         "--epoch-prefetch-json",

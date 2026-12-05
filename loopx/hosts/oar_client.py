@@ -970,7 +970,7 @@ class OarSessionClient:
 
     def shutdown(self) -> dict[str, object]:
         try:
-            return self.call("oar.shutdown")
+            return self._call_control("oar.shutdown")
         finally:
             # On Windows, ensure the Job Object terminates any lingering child
             # processes and closes its handle cleanly after graceful shutdown.

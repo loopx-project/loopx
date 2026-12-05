@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ProductMark } from "../ProductMark";
 import { ArrowRight, CheckCircle2, RotateCcw } from "lucide-react";
 import { usePublicPageNavigation } from "../usePublicPageNavigation";
 import { budget, canReturn, fixturePlans, inspectPlan, orders, policies, regionCapacity, reviewIsCurrent, reviewPlan, stock, vectorCount, type Request, type Review } from "./allocation";
@@ -36,7 +37,7 @@ export default function DelegationLab() {
   return <div className="dl-page">
     <a className="skip-link" href="#experiment">{t("Skip to the exercise", "跳到交互练习")}</a>
     <header className="dl-header">
-      <a className="brand" href={base}><span className="product-mark" aria-hidden="true"><span /><span /><span /></span><span>LoopX</span></a>
+      <a className="brand" href={base}><ProductMark /><span>LoopX</span></a>
       <a className="dl-source-link" href={source}>{t("Reproduce with real Agents", "查看真实 Agent 复现方法")} <ArrowRight size={14} /></a>
       <div className="dl-languages" aria-label={t("Language", "语言")}>
         <button aria-pressed={language === "en"} onClick={() => setLanguage("en")}>EN</button>

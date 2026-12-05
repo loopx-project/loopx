@@ -190,7 +190,8 @@ export function TodosPage({ agents, personal, personalError, onPersonalChange, o
     setSummarizing(true);
     try {
       const now = new Date();
-      const thread = await api.summarizeTodos(summaryDays, t('todos.summaryTitle', summaryDays), t('todos.summaryHeading', now.getMonth() + 1, now.getDate()));
+      const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const thread = await api.summarizeTodos(summaryDays, t('todos.summaryTitle', summaryDays), t('todos.summaryHeading', now.getMonth() + 1, now.getDate()), day);
       setPendingSummary(false);
       setSummary({ threadId: thread.id, running: true, days: summaryDays, startedAt: now.toISOString() });
     } catch (e) {

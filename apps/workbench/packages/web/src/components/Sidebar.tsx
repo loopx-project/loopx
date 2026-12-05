@@ -1,5 +1,3 @@
-import brandIconLight from '../assets/loo-icon-paper.svg';
-import brandIconDark from '../assets/loo-icon-dark.svg';
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 
 const EMPTY_SET: Set<string> = new Set();
@@ -7,16 +5,16 @@ import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../a
 import type { AgentMarkInfo } from '../thread-cache';
 import { clockLabel } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
-import { attentionCount, threadMark, waitingLabel, type ThreadMark } from '../notices';
+import { threadMark, waitingLabel } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, externalThreadRow, locateThreadInSidebar, markTerms, navOverflow, projectDir, SEARCH_MIN, snoozed, snoozeTimeLabel, taggedAgents, withExternalSessions, type ForkSubchatItem, type HostSource } from '../sidebar';
+import { buildMerged, buildSidebar, filterThreadsByKind, isLoopxRow, markTerms, navOverflow, partitionSidebarStatusGroups, projectDir, SEARCH_MIN, snoozed, snoozeTimeLabel, taggedAgents, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter } from '../sidebar';
 import { timeAgo } from '../sessions';
-import { deliveredPreview } from '../timeline';
 import { HostSwitcher } from './Hosts';
 import { Menu } from './Menu';
 import type { HostIconName } from '@calli/extension-api';
 import { HostIcon } from '../extensions/ui';
-import { AgentMark, IconAgents, IconBell, IconCheck, IconChevron, IconCrab, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconFolder, IconList, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSideChat, IconSparkle, IconServer } from './icons';
+import { IconCheck, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconMore, IconPin, IconPlus, IconSearch, IconSidebar, IconSliders, IconSparkle, IconServer, LooMark } from './icons';
+import { LoopCycleIcon, type LoopCycleState } from './LoopCycleIcon';
 import { t } from '../i18n';
 import './fork-subchat.css';
 
@@ -54,6 +52,8 @@ interface Props {
   threads: Thread[];
   /** Each lead thread's team members, by the lead's id: rows under the lead instead of threads of their own. */
   members?: Map<string, Thread[]>;
+  /** Dispatched child agent threads owned by a Goal main conversation, nested under that main conversation. */
+  dispatchedChildren?: Map<string, Thread[]>;
   /** Grouped forked sub-conversations by their root thread id: merged into the parallel drawer under the lead. */
   forks?: Map<string, ForkSubchatItem[]>;
   /** Opens the one-step grouped sub-conversation fork dialog for a thread. */
@@ -64,6 +64,9 @@ interface Props {
   selectedId: string | null;
   onSelect: (id: string) => void;
   onNew: () => void;
+  /** Starts a new LoopX Goal main conversation. */
+  onNewMain?: () => void;
+  mainDraftActive?: boolean;
   /** Starts a new thread with a directory or section pre-filled, from a group's "+". */
   onNewIn: (opts: { cwd?: string; sectionId?: string; scratch?: boolean }) => void;
   onThreadMenu: (thread: Thread, x: number, y: number) => void;
@@ -158,6 +161,7 @@ export function Sidebar({
   showEmptySections = true,
   threads,
   members,
+  dispatchedChildren,
   forks,
   onForkSubchat,
   sections,
@@ -165,6 +169,8 @@ export function Sidebar({
   selectedId,
   onSelect,
   onNew,
+  onNewMain,
+  mainDraftActive = false,
   onNewIn,
   onThreadMenu,
   onSectionMenu,
@@ -216,12 +222,12 @@ export function Sidebar({
     return () => { stale = true; clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query]);
-  // A team is open on its own while a member works or waits, or is the one on screen; a click overrides that.
-  const [teamOpen, setTeamOpen] = useState<Map<string, boolean>>(new Map());
   // The search field is put away behind a button until it is asked for.
   const [searching, setSearching] = useState(false);
   // Where the nav's "more" pages menu opened from; null when closed.
   const [pagesMenu, setPagesMenu] = useState<[number, number] | null>(null);
+  // Where the unified top-bar "New" menu opened from; null when closed.
+  const [newMenu, setNewMenu] = useState<[number, number] | null>(null);
   const closeSearch = () => {
     setSearch('');
     setSearching(false);
@@ -230,51 +236,65 @@ export function Sidebar({
   const longPress = useLongPress<Thread>(onThreadMenu);
   const inTitlebar = useInTitlebar() && !compact;
   const [collapsed, toggle] = useStoredSet(`${storagePrefix}.collapsed`);
-  // The other way to read the list: by what is going on, not by where a thread is filed. Like Codex's activity view.
-  const [byActivity, setByActivity] = useStoredFlag(`${storagePrefix}.activity`);
+  const [subOpen, setSubOpen] = useState<Map<string, boolean>>(() => new Map());
   // Finished work folds away closed on arrival — it is storage, not news — the count still saying
   // how much is in there, and the choice sticking per device. Like T3's Settled shelf.
   const [doneOpen, setDoneOpen] = useStoredFlag(`${storagePrefix}.doneOpen`);
+  const [kindFilter, setKindFilter] = useState<SidebarKindFilter>(() => {
+    try {
+      const saved = localStorage.getItem(`${storagePrefix}.kindFilter`);
+      return saved === 'main' || saved === 'ordinary' ? saved : 'all';
+    } catch {
+      return 'all';
+    }
+  });
+  const [workspaceFilter, setWorkspaceFilter] = useState<string | null>(null);
+  const chooseKindFilter = (next: SidebarKindFilter) => {
+    setKindFilter(next);
+    try { localStorage.setItem(`${storagePrefix}.kindFilter`, next); } catch { /* ignore storage errors */ }
+  };
   const scrollRef = useRef<HTMLDivElement>(null);
   const pendingRevealRef = useRef<string | null>(null);
   const doneFoldOpen = () => Boolean(search.trim()) || doneOpen;
   // This machine's sessions that are not threads yet mix into the list by their time; every
   // machine's own list (the merged view) shows threads only.
   const everyRow = merged ? threads : withExternalSessions(threads, external);
-  const withExternal = everyRow;
-  const model = buildSidebar(withExternal, sections, search);
-  const mergedModel = merged ? buildMerged(merged, search, new Date(), selectedId) : null;
-  const activity = byActivity && !mergedModel ? buildActivity(withExternal, search, new Date(), selectedId) : null;
+  const kindFilteredRows = filterThreadsByKind(everyRow, kindFilter);
+  // Compact workspace chips (dot list): unique project roots present in the list.
+  const workspaceChips = (() => {
+    if (merged) return [] as Array<{ key: string; label: string }>;
+    const seen = new Map<string, string>();
+    for (const thread of kindFilteredRows) {
+      if (thread.doneAt || thread.scratch) continue;
+      const dir = projectDir(thread).cwd;
+      if (!dir || seen.has(dir)) continue;
+      seen.set(dir, dir === personalDirectory ? t('personal.private') : folderName(dir));
+    }
+    return [...seen.entries()].map(([key, label]) => ({ key, label }));
+  })();
+  const activeWsFilter = workspaceFilter && workspaceChips.some((c) => c.key === workspaceFilter) ? workspaceFilter : null;
+  const withExternal = activeWsFilter
+    ? kindFilteredRows.filter((thread) => !thread.scratch && projectDir(thread).cwd === activeWsFilter)
+    : kindFilteredRows;
+  const filteredMerged = merged
+    ? merged.map((source) => ({ ...source, threads: filterThreadsByKind(source.threads, kindFilter) }))
+    : null;
+  const mergedModel = filteredMerged ? buildMerged(filteredMerged, search, new Date(), selectedId) : null;
+  const statusPartition = !mergedModel && !search.trim()
+    ? partitionSidebarStatusGroups(withExternal, { selectedId, needsYouGoals, dispatchedChildren, members })
+    : null;
+  const model = buildSidebar(statusPartition ? statusPartition.rest : withExternal, sections, search);
+  const totalVisibleInDefault = model.count + (statusPartition ? statusPartition.need.length + statusPartition.working.length : 0);
   // Out of their project groups, rows say where they are and what was asked last.
-  const flat = byActivity || Boolean(mergedModel);
+  const flat = Boolean(mergedModel);
   // The machine on screen being down hides its list, unless every machine is listed.
   const down = hostDown && !mergedModel;
-  const wanted = attentionCount(threads, selectedId);
-  // The bell's red dot is for what waits on the person: a session asking, a Goal needing a decision. Unread results only count in the title.
-  const waitingOnYou = threads.filter((thread) => thread.waiting).length + needsYouGoals.size;
   // While searching, everything is expanded so matches are never hidden inside a closed group.
   const isOpen = (key: string) => Boolean(search.trim()) || !collapsed.has(key);
 
-  // Leaving activity view reveals the currently viewed thread in its project/section group, like Codex.
-  const toggleActivity = () => {
-    const next = !byActivity;
-    if (!next && !mergedModel && selectedId) {
-      const loc = locateThreadInSidebar(model, selectedId, members, forks);
-      if (loc) {
-        if (loc.groupKey && collapsed.has(loc.groupKey)) toggle(loc.groupKey);
-        if (loc.parallelParentId && teamOpen.get(loc.parallelParentId) === false) {
-          setTeamOpen((old) => new Map(old).set(loc.parallelParentId!, true));
-        }
-        if (loc.inDone && !doneOpen) setDoneOpen(true);
-        pendingRevealRef.current = selectedId;
-      }
-    }
-    setByActivity(next);
-  };
-
   useLayoutEffect(() => {
     const targetId = pendingRevealRef.current;
-    if (!targetId || byActivity) return;
+    if (!targetId) return;
     pendingRevealRef.current = null;
     const container = scrollRef.current;
     if (!container) return;
@@ -286,137 +306,97 @@ export function Sidebar({
     const tRect = target.getBoundingClientRect();
     const top = container.scrollTop + (tRect.top - cRect.top) - (cRect.height - tRect.height) / 2;
     container.scrollTop = Math.max(0, Math.min(container.scrollHeight - container.clientHeight, top));
-  }, [byActivity, doneOpen, collapsed, teamOpen]);
+  }, [doneOpen, collapsed]);
 
-  const MARK_LABELS = { waiting: t('notices.unknown.label'), running: t('status.running'), error: t('status.error'), unread: t('sidebar.unread'), draft: t('sidebar.draft') } as const;
   const hasDraft = (threadId: string, onHost: string | null = hostId) => Boolean(draftKeys?.has(onHost ? `host:${onHost}:${threadId}` : threadId));
   const agentById = new Map((agents ?? []).map((a) => [a.id, a]));
   const tagged = taggedAgents(agents ?? []);
 
-  /**
-   * The row's second line, the same grey small type for every conversation: where it came from and
-   * when, and for a LoopX Goal conversation the Goal first (struck through once the Goal is gone).
-   */
-  const subLine = (thread: Thread) => {
-    const info = thread.external ? thread.external.loopx : thread.loopxInfo;
-    const origin = thread.external ? thread.external.origin : thread.origin;
-    const agent = agentById.get(thread.agent)?.label ?? thread.agent;
-    const source = origin === 'app' ? t('sessions.sourceApp', agent) : origin === 'cli' ? t('sessions.sourceCli', agent) : agent;
-    const when = timeAgo(thread.updatedAt, Date.now());
-    return (
-      <span className="thread-sub">
-        {info && <>
-          <span className="thread-sub-crab" aria-hidden="true"><IconCrab size={11} /></span>
-          <span className={`thread-sub-goal${info.missing ? ' gone' : ''}`} title={info.missing ? t('sidebar.loopxDeleted') : info.goalTitle}>{info.goalTitle}</span>
-          <span className="thread-sub-sep" aria-hidden="true">·</span>
-        </>}
-        <span className="thread-sub-source">{source}</span>
-        {when && <><span className="thread-sub-sep" aria-hidden="true">·</span><span className="thread-sub-time">{when}</span></>}
-      </span>
-    );
+  const now = Date.now();
+  const compactRowTime = (iso: string) => {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const today = new Date(now);
+    const sameDay =
+      d.getFullYear() === today.getFullYear() &&
+      d.getMonth() === today.getMonth() &&
+      d.getDate() === today.getDate();
+    return sameDay ? clockLabel(iso, today) : timeAgo(iso, now);
   };
 
   /**
-   * `on`: in the merged list, the other machine the thread is on (named on the row), and how to open
-   * it there. The host routes menu actions to that same machine.
+   * Single-line quiet row: left status dot, single-line title, right status or time.
+   * single-line title, and right-aligned status word or compact time. Zero subtitle line or vendor icon stack.
    */
   const row = (thread: Thread, title = thread.title, preview = thread.preview, on?: Elsewhere) => {
     const open = on?.open;
     const mark = threadMark(thread, thread.id === selectedId, hasDraft(thread.id, on ? (on.hostId ?? null) : hostId));
     const offline = on?.offline ?? (!on && hostDown ? t('sidebar.hostDown') : undefined);
-    // A row of another machine is marked by that machine's agents, not by the ones on screen.
     const theirs = on && on.agents !== undefined;
-    const known = theirs ? on.agents !== null : agents !== null;
     const byId = theirs ? on.agents ?? new Map<string, AgentMarkInfo>() : agentById;
     const tags = theirs ? taggedAgents([...byId.values()]) : tagged;
     const agent = byId.get(thread.agent);
     const hint = [agent && tags.has(agent.id) ? agent.label : null, thread.worktree ? t('sidebar.inWorktree', thread.worktree.branch) : null, thread.forkedFrom ? t('sidebar.fork') : null, thread.schedule ? t('sidebar.scheduleRun', thread.schedule.name) : null].filter(Boolean).join(' · ');
-    // Filed by project, the list is for scanning: a title per row, as in Codex. The latest ask
-    // shows where it helps finding something, by activity and in a search. A thread that needs a
-    // hand says so in every view; one told to come back later says when.
     const detail = flat || query ? preview : null;
     const back = snoozed(thread);
-    const note = mark === 'waiting' ? waitingLabel(thread) : mark === 'error' ? t('sidebar.failed') : back ? t('sidebar.snoozedNote', snoozeTimeLabel(back)) : null;
+    const loopRow = isLoopxRow(thread);
+    const childList = loopRow ? (teamOf(thread) ?? []) : [];
+    const goalNeedsYou = Boolean(thread.loopxInfo?.goalId && needsYouGoals.has(thread.loopxInfo.goalId));
+    const isWaiting = mark === 'waiting' || goalNeedsYou || childList.some((c) => c.waiting);
+    const isRunning = !isWaiting && (thread.status === 'running' || childList.some((c) => c.status === 'running'));
+    const dotTone = isWaiting ? 'waiting' : mark === 'error' ? 'error' : isRunning ? 'running' : 'idle';
+    const rightMeta = offline ? (
+      <span className="thread-status-tag is-muted">{offline}</span>
+    ) : isWaiting ? (
+      <span className="thread-status-tag is-waiting" title={mark === 'waiting' ? waitingLabel(thread) : t('sidebar.statusPendingShort')}>
+        {t('sidebar.statusPendingShort')}
+      </span>
+    ) : mark === 'error' ? (
+      <span className="thread-status-tag is-error">{t('sidebar.failed')}</span>
+    ) : isRunning ? (
+      <span className="thread-status-tag is-running">{t('sidebar.statusRunningShort')}</span>
+    ) : back ? (
+      <span className="thread-status-tag is-muted">{t('sidebar.snoozedNote', snoozeTimeLabel(back))}</span>
+    ) : (
+      <time className="thread-time" dateTime={thread.updatedAt}>{compactRowTime(thread.updatedAt)}</time>
+    );
     return (
     <div
       key={thread.id}
       data-thread-id={thread.id}
-      className={`thread-row${thread.id === selectedId ? ' active' : ''}${mark === 'unread' || mark === 'waiting' ? ' attention' : ''}`}
+      className={`thread-row${thread.id === selectedId ? ' active' : ''}${mark === 'unread' || isWaiting ? ' attention' : ''}`}
       onContextMenu={(e) => {
         e.preventDefault();
         onThreadMenu(thread, e.clientX, e.clientY);
       }}
       {...longPress(thread)}
     >
-      {/* Two accounts of one agent share a mark; which one runs the thread shows on hover and in the
-          open thread's top bar, not as text on every row. */}
       <button className="thread-item" onClick={() => (open ? open() : onSelect(thread.id))} title={[on?.label && open ? t('sidebar.merged.openOn', on.label) : null, hint].filter(Boolean).join(' · ') || undefined}>
         <span className="thread-text">
           <span className="thread-head">
+            <span className={`thread-row-dot is-${dotTone}`} aria-hidden="true" />
             <span className="thread-title">{title}</span>
-            {/* Beside the title, so the row stays one line like the rest. The class follows the note's own kind, not the row's dot. */}
-            {note && <span className={`thread-note ${mark === 'waiting' || mark === 'error' ? mark : 'snoozed'}`}>{note}</span>}
-            {/* Out of its project group, a thread says where it is. */}
             {flat && on?.label && <span className="thread-host" title={on.label}>{on.label}</span>}
             {flat && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
           </span>
-          {subLine(thread)}
           {detail && <span className="thread-preview">{detail}</span>}
         </span>
-        <span className="thread-meta">
-          {agent?.icon ? (
-            <span className="agent-mark" role="img" aria-label={agent.label} title={agent.label}>
-              <AgentMark path={agent.icon} size={compact ? 13 : 12} />
-            </span>
-          ) : known ? (
-            // An agent without a mark, or one this machine no longer has: its name, as before.
-            <span className="agent-tag">{thread.agent}</span>
-          ) : null}
-          {offline ? <span className="dot offline" role="img" aria-label={offline} title={offline} /> : mark && <span className={`dot ${mark}`} role="img" aria-label={mark === 'waiting' ? waitingLabel(thread) : MARK_LABELS[mark]} title={mark === 'waiting' ? waitingLabel(thread) : MARK_LABELS[mark]} />}
-        </span>
+        <span className="thread-right-meta">{rightMeta}</span>
       </button>
-      {(
-        <button className="row-more" aria-label={t('sidebar.more', thread.title)} onClick={(e) => onThreadMenu(thread, ...below(e))}>
-          <IconMore size={16} />
-        </button>
-      )}
+      <button className="row-more" aria-label={t('sidebar.more', thread.title)} onClick={(e) => onThreadMenu(thread, ...below(e))}>
+        <IconMore size={15} />
+      </button>
     </div>
     );
   };
 
-  const now = Date.now();
-  /** Who in a team comes first: whoever is at work or waiting, then whoever was last heard from. */
-  const busy = (thread: Thread) => (thread.waiting ? 2 : thread.status === 'running' ? 1 : 0);
-  const teamOrder = (a: Thread, b: Thread) => busy(b) - busy(a) || b.updatedAt.localeCompare(a.updatedAt);
-
-  // One run of overlapping agent marks, the frontmost carrying the most urgency; the words stay in
-  // the button's label. Like Orca's crew stack. Null when any agent has no mark, so text takes over.
-  const stackLine = (list: Thread[], dimQuiet = true) => {
-    const chips = list.map((m) => ({ id: m.id, mark: agentById.get(m.agent)?.icon, quiet: busy(m) === 0 && !threadMark(m, m.id === selectedId) }));
-    if (chips.some((c) => !c.mark)) return null;
-    const shown = chips.slice(0, 3);
-    return <span className="stack-line">
-      {shown.map((c, i) => <span key={c.id} className={`stack-chip${dimQuiet && c.quiet ? ' dim' : ''}`} style={{ zIndex: shown.length - i }}><AgentMark path={c.mark as string} size={compact ? 14 : 13} /></span>)}
-      {chips.length > shown.length && <span className="stack-more" aria-hidden="true">+{chips.length - shown.length}</span>}
-    </span>;
-  };
-  // One dot stands for the whole run: waiting, then error, unread, running, draft; none when all is quiet.
-  const runDot = (list: Thread[]) => {
-    const marks = [...new Set(list.map((m) => threadMark(m, m.id === selectedId, hasDraft(m.id))).filter(Boolean))] as ThreadMark[];
-    const mark = (['waiting', 'error', 'unread', 'running', 'draft'] as const).find((m) => marks.includes(m));
-    return mark ? <span className={`dot ${mark}`} role="img" aria-label={MARK_LABELS[mark]} title={MARK_LABELS[mark]} /> : null;
-  };
-
   /**
    * A conversation an agent on this machine already has, sitting among the threads by its time.
-   * Quieter than a thread (nothing is running): reading it is free, opening it imports it, which
-   * takes a moment and can fail — both said on the row, in place.
    */
   const externalRow = (thread: Thread) => {
     const session = thread.external!;
     const key = `${session.agent}:${session.sessionId}`;
     const busy = importingExternal === key;
-    const agent = agentById.get(session.agent);
     return (
       <div key={thread.id} className="thread-row external">
         <button
@@ -427,157 +407,135 @@ export function Sidebar({
         >
           <span className="thread-text">
             <span className="thread-head">
+              <span className={`thread-row-dot is-${busy ? 'running' : 'idle'}`} aria-hidden="true" />
               <span className="thread-title">{thread.title}</span>
-              {busy && <span className="thread-note external">{t('sidebar.externalImporting')}</span>}
               {flat && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
             </span>
-            {subLine(thread)}
           </span>
-          <span className="thread-meta">
-            {agent?.icon ? (
-              <span className="agent-mark" role="img" aria-label={agent.label} title={agent.label}>
-                <AgentMark path={agent.icon} size={compact ? 13 : 12} />
-              </span>
-            ) : agents !== null ? (
-              <span className="agent-tag">{session.agent}</span>
-            ) : null}
-            {/* The one quiet mark that this is a conversation on disk, not a thread yet; the row's
-                tooltip says it in words. */}
-            <i className="external-dot" aria-hidden="true" />
+          <span className="thread-right-meta">
+            {busy ? (
+              <span className="thread-status-tag is-running">{t('sidebar.externalImporting')}</span>
+            ) : (
+              <time className="thread-time" dateTime={thread.updatedAt}>{compactRowTime(thread.updatedAt)}</time>
+            )}
           </span>
         </button>
       </div>
     );
   };
 
-  const teamOf = (thread: Thread) => members?.get(thread.id);
-  const forksOf = (list: Thread[], team: Thread[] = []): ForkSubchatItem[] => {
+  const teamOf = (thread: Thread) => {
+    const team = members?.get(thread.id) ?? [];
+    const dispatched = dispatchedChildren?.get(thread.id) ?? [];
+    if (!dispatched.length) return team.length ? team : undefined;
+    if (!team.length) return dispatched;
+    const seen = new Set(team.map((m) => m.id));
+    return [...team, ...dispatched.filter((d) => !seen.has(d.id))];
+  };
+  const forksOf = (thread: Thread, team: Thread[] = []): ForkSubchatItem[] => {
     if (!forks?.size) return [];
     const teamIds = new Set(team.map((m) => m.id));
     const seen = new Set<string>();
     const out: ForkSubchatItem[] = [];
-    for (const seg of list) {
-      for (const item of forks.get(seg.id) ?? []) {
-        if (seen.has(item.thread.id) || teamIds.has(item.thread.id)) continue;
-        seen.add(item.thread.id);
-        out.push(item);
-      }
+    for (const item of forks.get(thread.id) ?? []) {
+      if (seen.has(item.thread.id) || teamIds.has(item.thread.id)) continue;
+      seen.add(item.thread.id);
+      out.push(item);
     }
     return out;
   };
-  const parallelOpenFor = (keyId: string, items: Thread[]) =>
-    Boolean(search.trim()) || (teamOpen.get(keyId) ?? items.some((m) => busy(m) > 0 || m.id === selectedId));
-  /** Horizontal axis under a card: forked sub-conversations + team members in one drawer (orthogonal to vertical handover chain). */
-  const parallelToggle = (keyThread: Thread, forkItems: ForkSubchatItem[], team: Thread[], inline = false, onOpen?: () => void) => {
-    const allThreads = [...forkItems.map((f) => f.thread), ...team];
-    const sorted = [...allThreads].sort(teamOrder);
-    const open = parallelOpenFor(keyThread.id, sorted);
-    const working = sorted.filter((m) => m.status === 'running').length;
-    const waiting = sorted.filter((m) => m.waiting).length;
-    const stack = stackLine(sorted);
-    const label = forkItems.length > 0 ? t('sidebar.parallel', sorted.length) : t('sidebar.agents', sorted.length);
-    return <button className={`handover-toggle${inline ? ' inline' : ''}`} aria-expanded={open} onClick={() => { if (!open) onOpen?.(); setTeamOpen((old) => new Map(old).set(keyThread.id, !open)); }}
-      aria-label={[label, waiting ? t('sidebar.waitingCount', waiting) : working ? t('team.running', working) : null, open ? t('sidebar.collapseTeam', keyThread.title) : t('sidebar.expandTeam', keyThread.title)].filter(Boolean).join(' · ')}>
-      {inline && <span className="handover-toggle-kind">{forkItems.length > 0 ? <IconFork size={13} /> : <IconAgents size={13} />}</span>}
-      {stack ? <>
-        {runDot(sorted)}
-        {stack}
-      </> : <>
-        {runDot(sorted)}
-        {!inline && forkItems.length > 0 && <span className="fork-toggle-ico"><IconFork size={12} /></span>}
-        <span>{label}</span>
-        {(waiting || working) > 0 && <span className="team-note">{waiting ? t('sidebar.waitingCount', waiting) : t('team.running', working)}</span>}
-      </>}
-      {!inline && <IconChevron size={13} open={open} />}
-    </button>;
+  const subRowDotTone = (child: Thread) => {
+    const mark = threadMark(child, child.id === selectedId, hasDraft(child.id));
+    if (mark === 'waiting' || child.waiting) return 'waiting';
+    if (mark === 'error') return 'error';
+    if (child.status === 'running') return 'running';
+    return 'idle';
   };
-  const parallelList = (keyThread: Thread, forkItems: ForkSubchatItem[], team: Thread[]) => {
-    const allThreads = [...forkItems.map((f) => f.thread), ...team];
-    if (!parallelOpenFor(keyThread.id, allThreads)) return null;
-    const sortedForks = [...forkItems].sort((a, b) => Number(Boolean(a.thread.doneAt)) - Number(Boolean(b.thread.doneAt)));
-    const sortedTeam = [...team].sort(teamOrder);
-    const askPrefix = t('sideChat.threadTitle', '');
-    return <div className="handover-members">
-      {sortedForks.map(({ thread: f }) => {
-        const mark = threadMark(f, f.id === selectedId, hasDraft(f.id));
-        const kind = f.forkKind ?? (f.agentSessionId && f.forkedFrom ? 'fork' : 'handoff');
-        const kindLabel = kind === 'handoff' ? t('sidebar.kind.handoff') : kind === 'ask' ? t('sidebar.kind.ask') : t('sidebar.kind.fork');
-        const displayTitle = kind === 'ask' && askPrefix && f.title.startsWith(askPrefix)
-          ? f.title.slice(askPrefix.length) || f.title
-          : f.title;
-        return <button
-          key={f.id}
-          data-thread-id={f.id}
-          className={`handover-member${f.id === selectedId ? ' active' : ''}${f.doneAt ? ' is-done' : ''}`}
-          aria-current={f.id === selectedId ? 'true' : undefined}
-          title={f.forkTag ? `${kindLabel} · ${f.forkTag} · ${f.title}` : `${kindLabel} · ${f.title}`}
-          onClick={() => onSelect(f.id)}
-          onContextMenu={(e) => { e.preventDefault(); onThreadMenu(f, e.clientX, e.clientY); }}
-          {...longPress(f)}
-        >
-          {f.doneAt
-            ? <span className="fork-done-mark" role="img" aria-label={t('sidebar.done')} title={t('sidebar.done')}><IconCheck size={12} /></span>
-            : <span className={`dot ${mark ?? 'idle'}`} role="img" aria-label={mark === 'waiting' ? waitingLabel(f) : mark ? MARK_LABELS[mark] : t('status.idle')} />}
-          <span className="fork-kind-ico" role="img" aria-label={kindLabel} title={kindLabel}>
-            {kind === 'handoff' ? <IconHandover size={12} /> : kind === 'ask' ? <IconSideChat size={12} /> : <IconFork size={12} />}
-          </span>
-          {f.forkTag ? <span className="fork-tag-pill">{f.forkTag}</span> : null}
-          {(!f.forkTag || displayTitle !== f.forkTag) ? <span className="handover-member-name">{displayTitle}</span> : <span className="handover-member-name" />}
-          <time className="handover-member-time" dateTime={f.updatedAt}>{timeAgo(f.updatedAt, now)}</time>
-        </button>;
-      })}
-      {sortedTeam.map((m) => {
-        const agent = agentById.get(m.agent);
-        const mark = threadMark(m, m.id === selectedId, hasDraft(m.id));
-        return <button
-          key={m.id}
-          data-thread-id={m.id}
-          className={`handover-member${m.id === selectedId ? ' active' : ''}`}
-          aria-current={m.id === selectedId ? 'true' : undefined}
-          title={m.title}
-          onClick={() => onSelect(m.id)}
-          onContextMenu={(e) => { e.preventDefault(); onThreadMenu(m, e.clientX, e.clientY); }}
-          {...longPress(m)}
-        >
-          <span className={`dot ${mark ?? 'idle'}`} role="img" aria-label={mark === 'waiting' ? waitingLabel(m) : mark ? MARK_LABELS[mark] : t('status.idle')} />
-          <span className="fork-kind-ico" role="img" aria-label={t('sidebar.kind.team')} title={t('sidebar.kind.team')}><IconAgents size={12} /></span>
-          {agent?.icon ? <span className="agent-mark" role="img" aria-label={agent.label}><AgentMark path={agent.icon} size={compact ? 14 : 13} /></span> : null}
-          <span className="handover-member-name team-member-text">{deliveredPreview(m.coordination?.doing ?? '') || m.title}</span>
-          <time className="handover-member-time" dateTime={m.updatedAt}>{timeAgo(m.updatedAt, now)}</time>
-        </button>;
-      })}
-      {onForkSubchat && forkItems.length > 0 && (
-        <button type="button" className="fork-add-row" onClick={() => onForkSubchat(keyThread)}>
-          <IconPlus size={12} />
-          <span>{t('sidebar.addForkSubchat')}</span>
-        </button>
-      )}
-    </div>;
-  };
-  // Like Orca's agents under a task: the topic's row, then one line per forked conversation or member.
+  // Keep top-level rows serene; only render compact single-line dot sub-rows when a conversation actually has forks or team members.
   const entry = (thread: Thread, on?: Elsewhere) => {
     if (thread.external) return externalRow(thread);
-    const team = teamOf(thread) ?? [];
-    const forkItems = on?.open ? [] : forksOf([thread], team);
-    const allParallel = [...forkItems.map((f) => f.thread), ...team];
-    if (!allParallel.length || on?.open) return row(thread, thread.title, thread.preview, on);
-    const current = thread.id === selectedId || allParallel.some((m) => m.id === selectedId);
-    return <div key={thread.id} className={`handover-group team-group${parallelOpenFor(thread.id, allParallel) ? ' open' : ''}${current ? ' selected' : ''}`}>
-      {row(thread, thread.title, thread.preview, on)}
-      {parallelToggle(thread, forkItems, team)}
-      {parallelList(thread, forkItems, team)}
-    </div>;
+    const baseRow = row(thread, thread.title, thread.preview, on);
+    if (on?.open) return baseRow;
+    const team = !isLoopxRow(thread) ? (members?.get(thread.id) ?? []) : [];
+    const forkItems = forksOf(thread, team);
+    const childThreads = [...forkItems.map((f) => f.thread), ...team];
+    if (childThreads.length === 0) return baseRow;
+    const isExpanded =
+      Boolean(search.trim()) ||
+      (subOpen.get(thread.id) ??
+        childThreads.some((c) => c.id === selectedId || c.waiting || c.status === 'running'));
+    const label = forkItems.length > 0 ? t('sidebar.parallel', childThreads.length) : t('sidebar.agents', childThreads.length);
+    return (
+      <div key={thread.id} className="sidebar-thread-branch">
+        {baseRow}
+        <div className="sidebar-sub-wrap">
+          <button
+            type="button"
+            className="sidebar-sub-toggle"
+            aria-expanded={isExpanded}
+            aria-label={isExpanded ? t('sidebar.collapseTeam', thread.title) : t('sidebar.expandTeam', thread.title)}
+            onClick={() => setSubOpen((prev) => new Map(prev).set(thread.id, !isExpanded))}
+          >
+            <IconChevron size={11} open={isExpanded} />
+            <span>{label}</span>
+          </button>
+          {isExpanded && (
+            <div className="sidebar-subrows">
+              {childThreads.map((child) => (
+                <button
+                  key={child.id}
+                  type="button"
+                  data-thread-id={child.id}
+                  className={`sidebar-subrow${child.id === selectedId ? ' active' : ''}${child.doneAt ? ' is-done' : ''}`}
+                  aria-current={child.id === selectedId ? 'true' : undefined}
+                  title={child.title}
+                  onClick={() => onSelect(child.id)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    onThreadMenu(child, e.clientX, e.clientY);
+                  }}
+                  {...longPress(child)}
+                >
+                  <span className={`thread-row-dot is-${subRowDotTone(child)}`} aria-hidden="true" />
+                  <span className="sidebar-subrow-title">{child.title}</span>
+                  <time className="thread-time" dateTime={child.updatedAt}>{compactRowTime(child.updatedAt)}</time>
+                </button>
+              ))}
+              {onForkSubchat && forkItems.length > 0 && (
+                <button type="button" className="sidebar-sub-add" onClick={() => onForkSubchat(thread)}>
+                  <IconPlus size={11} />
+                  <span>{t('sidebar.addForkSubchat')}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    );
   };
 
   const groupedRows = (list: Thread[]) => list.map((thread) => entry(thread));
+
+  const statusGroup = (key: 'need' | 'working', label: string, list: Thread[]) => {
+    if (!list.length) return null;
+    const storageKey = `status:${key}`;
+    const open = isOpen(storageKey);
+    return (
+      <section key={storageKey} className="thread-group sidebar-status-group" data-status-group={key} aria-label={label}>
+        <div className="group-head-row">
+          <button className="group-head sidebar-status-head" aria-expanded={open} onClick={() => toggle(storageKey)}>
+            <span className="group-status-name">{label}</span>
+          </button>
+        </div>
+        {open && groupedRows(list)}
+      </section>
+    );
+  };
 
   const group = (key: string, head: React.ReactNode, list: Thread[], extra?: React.ReactNode, emptyHint?: string) => (
     <section key={key} className="thread-group">
       <div className="group-head-row">
         <button className="group-head" aria-expanded={isOpen(key)} onClick={() => toggle(key)}>
-          <span className="group-chevron">
-            <IconChevron size={13} open={isOpen(key)} />
-          </span>
           {head}
         </button>
         {extra}
@@ -586,18 +544,15 @@ export function Sidebar({
     </section>
   );
 
-  // The one bottom fold for finished threads, the same in every sidebar view. While folded, the
-  // thread on screen stays listed — the fold must not hide where you are.
+  // The one bottom fold for finished threads, the same in every sidebar view.
   const doneShown = (list: Thread[]) => (doneFoldOpen() ? list : list.filter((t) => t.id === selectedId));
   const doneFold = (count: number, rows: React.ReactNode) =>
     count > 0 && (
       <section className="thread-group">
         <div className="group-head-row">
           <button className="group-head" aria-expanded={doneFoldOpen()} onClick={() => setDoneOpen(!doneOpen)}>
-            <span className="group-chevron"><IconChevron size={13} open={doneFoldOpen()} /></span>
-            <IconCheck size={13} />
+            <IconCheck size={12} />
             <span className="group-name">{t('sidebar.done')}</span>
-            <span className="group-count">{count}</span>
           </button>
         </div>
         {rows}
@@ -662,83 +617,104 @@ export function Sidebar({
           )),
       )}
     </nav>
-  ) : activity ? (
-    <nav className="thread-groups activity" aria-label={t('sidebar.threadsByActivity')}>
-      {activity.count === 0 && empty}
-      {activity.groups.map((g) => (
-        <section key={g.key} className="thread-group" aria-label={g.label}>
-          <div className="group-label">{g.label}</div>
-          {groupedRows(g.threads)}
-        </section>
-      ))}
-      {doneFold(activity.done.length, groupedRows(doneShown(activity.done)))}
-    </nav>
-  ) : (
-    <nav className="thread-groups" aria-label={t('sidebar.threads')}>
-      {model.count === 0 && empty}
-
-      {model.pinned.length > 0 &&
-        group(
-          'pinned',
-          <>
-            <IconPin size={13} />
-            <span className="group-name">{t('sidebar.pinned')}</span>
-          </>,
-          model.pinned,
+  ) : (() => {
+    const recentCount =
+      model.sections.reduce((acc, s) => acc + s.threads.length, 0) +
+      model.projects.reduce((acc, p) => acc + p.threads.length, 0) +
+      model.scratch.length;
+    const recentOpen = isOpen('status:recent');
+    const renderFiledGroups = (showProjectsHeading: boolean) => (
+      <>
+        {model.sections.length > 0 && (
+          <div className="group-label-row">
+            <span className="group-label">{t('sidebar.sections')}</span>
+            <button className="group-add" aria-label={t('sidebar.newSection')} title={t('sidebar.newSection')} onClick={onNewSection}>
+              <IconPlus size={14} />
+            </button>
+          </div>
+        )}
+        {model.sections.map(({ section, threads: list }) =>
+          group(
+            `section:${section.id}`,
+            <span className="group-name">{section.name}</span>,
+            list,
+            <span className="group-head-actions">
+              <GroupAdd label={t('sidebar.newInSection', section.name)} onClick={() => onNewIn({ sectionId: section.id })} />
+              <button
+                className="row-more"
+                aria-label={t('sidebar.sectionMore', section.name)}
+                onClick={(e) => onSectionMenu(section, ...below(e))}
+              >
+                <IconMore size={16} />
+              </button>
+            </span>,
+            compact ? t('sidebar.sectionHintPhone') : t('sidebar.sectionHint'),
+          ),
         )}
 
-      {(model.sections.length > 0 || (showEmptySections && !search.trim())) && (
-        <div className="group-label-row">
-          <span className="group-label">{t('sidebar.sections')}</span>
-          <button className="group-add" aria-label={t('sidebar.newSection')} title={t('sidebar.newSection')} onClick={onNewSection}>
-            <IconPlus size={14} />
-          </button>
-        </div>
-      )}
-      {model.sections.map(({ section, threads: list }) =>
-        group(
-          `section:${section.id}`,
-          <span className="group-name">{section.name}</span>,
-          list,
-          <span className="group-head-actions">
-            <GroupAdd label={t('sidebar.newInSection', section.name)} onClick={() => onNewIn({ sectionId: section.id })} />
-            <button
-              className="row-more"
-              aria-label={t('sidebar.sectionMore', section.name)}
-              onClick={(e) => onSectionMenu(section, ...below(e))}
-            >
-              <IconMore size={16} />
-            </button>
-          </span>,
-          compact ? t('sidebar.sectionHintPhone') : t('sidebar.sectionHint'),
-        ),
-      )}
-      {showEmptySections && model.sections.length === 0 && !search.trim() && <p className="group-empty">{t('sidebar.noSections')}</p>}
-
-      {model.projects.length > 0 && <div className="group-label">{t('sidebar.projects')}</div>}
-      {model.projects.map((p) =>
-        group(
-          `project:${p.key}`,
-          <>
-            <IconFolder size={13} />
+        {showProjectsHeading && model.projects.length > 0 && <div className="group-label">{t('sidebar.projects')}</div>}
+        {model.projects.map((p) =>
+          group(
+            `project:${p.key}`,
             <span className="group-name" title={p.cwd}>
               {p.key === personalDirectory ? t('personal.private') : p.name}
-            </span>
-          </>,
-          p.threads,
-          <GroupAdd label={t('sidebar.newInProject', p.name)} onClick={() => onNewIn({ cwd: p.cwd })} />,
-        ),
-      )}
-      {model.scratch.length > 0 &&
-        group(
-          'scratch',
-          <span className="group-name">{t('projects.none')}</span>,
-          model.scratch,
-          <GroupAdd label={t('sidebar.newScratch')} onClick={() => onNewIn({ scratch: true })} />,
+            </span>,
+            p.threads,
+            <GroupAdd label={t('sidebar.newInProject', p.name)} onClick={() => onNewIn({ cwd: p.cwd })} />,
+          ),
         )}
-      {doneFold(model.done.length, groupedRows(doneShown(model.done)))}
-    </nav>
-  );
+        {model.scratch.length > 0 &&
+          group(
+            'scratch',
+            <span className="group-name">{t('projects.none')}</span>,
+            model.scratch,
+            <GroupAdd label={t('sidebar.newScratch')} onClick={() => onNewIn({ scratch: true })} />,
+          )}
+      </>
+    );
+
+    return (
+      <nav className="thread-groups" aria-label={t('sidebar.threads')}>
+        {totalVisibleInDefault === 0 && empty}
+
+        {statusPartition && statusGroup('need', t('sidebar.statusGroup.need'), statusPartition.need)}
+        {statusPartition && statusGroup('working', t('sidebar.statusGroup.working'), statusPartition.working)}
+
+        {model.pinned.length > 0 &&
+          group(
+            'pinned',
+            <>
+              <IconPin size={13} />
+              <span className="group-name">{t('sidebar.pinned')}</span>
+            </>,
+            model.pinned,
+          )}
+
+        {statusPartition ? (
+          recentCount > 0 ? (
+            <section className="sidebar-status-group sidebar-recent-group" data-status-group="recent">
+              <div className="group-head-row">
+                <button
+                  className="group-head sidebar-status-head"
+                  aria-expanded={recentOpen}
+                  onClick={() => toggle('status:recent')}
+                >
+                  <span className="group-status-name">{t('sidebar.statusGroup.recent')}</span>
+                </button>
+              </div>
+              {recentOpen && <div className="sidebar-recent-body">{renderFiledGroups(false)}</div>}
+            </section>
+          ) : (
+            model.sections.length > 0 && renderFiledGroups(false)
+          )
+        ) : (
+          renderFiledGroups(true)
+        )}
+
+        {doneFold(model.done.length, groupedRows(doneShown(model.done)))}
+      </nav>
+    );
+  })();
 
   // The pages after "Plans" and the pinned views: behind a "more" button, except the one on screen or one with a state to keep an eye on.
   const pages: NavPage[] = [
@@ -769,6 +745,17 @@ export function Sidebar({
     </button>
   );
 
+  const brandLoopState: LoopCycleState = (() => {
+    const all = merged ? merged.flatMap((m) => m.threads) : threads;
+    for (const th of all) {
+      if (!isLoopxRow(th)) continue;
+      if (th.status === 'running') return 'running';
+      const children = teamOf(th);
+      if (children?.some((c) => c.status === 'running')) return 'running';
+    }
+    return 'idle';
+  })();
+
   return (
     <div className={`sidebar-inner${compact ? ' compact' : ''}`}>
       {/* In the window's title bar, as in Codex: beside the system's buttons only the list's own
@@ -785,24 +772,57 @@ export function Sidebar({
           </label>
         ) : (
           <>
-            <span className="brand"><img className="brand-icon loo-light" src={brandIconLight} alt="" width="32" height="32" />
-              <img className="brand-icon loo-dark" src={brandIconDark} alt="" width="32" height="32" /><span>{t('app.name')}</span></span>
-            <span className="sidebar-top-actions">
-              {!inTitlebar && hideButton}
-              <button
-                className={`round-btn activity-btn${byActivity ? ' on' : ''}`}
-                aria-label={t('sidebar.byActivity')}
-                aria-pressed={byActivity}
-                title={byActivity ? t('sidebar.byProject') : waitingOnYou > 0 ? t('sidebar.byActivityUrgent', waitingOnYou) : wanted > 0 ? t('sidebar.byActivityCount', wanted) : t('sidebar.byActivity')}
-                onClick={toggleActivity}
-              >
-                <IconBell size={compact ? 20 : 16} />
-                {waitingOnYou > 0 && <span className="bell-dot" aria-hidden="true" />}
-              </button>
-              <button className="round-btn" aria-label={t('sidebar.search')} title={t('sidebar.search')} onClick={() => setSearching(true)}>
-                <IconSearch size={compact ? 20 : 16} />
-              </button>
+            <span className="brand">
+              <span className="brand-mobius" aria-hidden="true"><LoopCycleIcon state={brandLoopState} size={18} /></span>
+              <span>{t('app.name')}</span>
             </span>
+            <span className="sidebar-top-actions">
+              <button className="round-btn" aria-label={t('sidebar.search')} title={t('sidebar.search')} onClick={() => setSearching(true)}>
+                <IconSearch size={compact ? 19 : 15} />
+              </button>
+              {!down && (
+                <button
+                  type="button"
+                  className={`round-btn sidebar-new-btn${newMenu !== null || mainDraftActive ? ' on' : ''}`}
+                  data-testid="sidebar-new-btn"
+                  aria-label={t('sidebar.new')}
+                  title={t('sidebar.new')}
+                  aria-haspopup={onNewMain ? 'menu' : undefined}
+                  aria-expanded={onNewMain ? newMenu !== null : undefined}
+                  onMouseDown={(e) => {
+                    if (newMenu !== null) e.stopPropagation();
+                  }}
+                  onClick={(e) => {
+                    if (!onNewMain) {
+                      onNew();
+                      return;
+                    }
+                    if (newMenu !== null) {
+                      setNewMenu(null);
+                      return;
+                    }
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setNewMenu([rect.right, rect.bottom + 6]);
+                  }}
+                >
+                  <IconEdit size={compact ? 19 : 15} />
+                </button>
+              )}
+              {!inTitlebar && hideButton}
+            </span>
+            {newMenu && onNewMain && (
+              <Menu
+                label={t('sidebar.new')}
+                x={newMenu[0]}
+                y={newMenu[1]}
+                corner="top-right"
+                items={[
+                  { id: 'new-loop', label: t('sidebar.newMain'), icon: LooMark, onSelect: onNewMain },
+                  { id: 'new-thread', label: t('sidebar.newThread'), icon: IconEdit, onSelect: onNew },
+                ]}
+                onClose={() => setNewMenu(null)}
+              />
+            )}
           </>
         )}
       </div>
@@ -812,56 +832,53 @@ export function Sidebar({
         {onHost && !search.trim() && <HostSwitcher hosts={hosts} current={hostId} onPick={onHost} all={Boolean(mergedModel)} onAll={onAll} />}
         {down && <p className="group-empty top">{t('sidebar.hostDown')}</p>}
         {!down && !search.trim() && (
-          <div className="side-nav">
-            {(() => {
-              const links = [
-                // On a wide screen a new thread is the first row, like Codex; a phone keeps the floating button by the thumb.
-                !compact && (
-                  <button key="new" className="side-link" onClick={onNew}>
-                    <IconEdit size={17} /> {t('sidebar.newThread')}
+          <div className="sidebar-surface-controls">
+            <div className="sidebar-segment" role="group" aria-label={t('sidebar.kindFilter.label')} data-testid="sidebar-segment">
+              <button
+                type="button"
+                className={`sidebar-seg-btn${kindFilter !== 'main' ? ' active' : ''}`}
+                data-testid="sidebar-seg-chat"
+                aria-pressed={kindFilter !== 'main'}
+                onClick={() => chooseKindFilter('all')}
+              >
+                <span>{t('sidebar.modeChat')}</span>
+              </button>
+              <button
+                type="button"
+                className={`sidebar-seg-btn${kindFilter === 'main' ? ' active' : ''}`}
+                data-testid="sidebar-seg-loop"
+                aria-pressed={kindFilter === 'main'}
+                onClick={() => chooseKindFilter(kindFilter === 'main' ? 'all' : 'main')}
+              >
+                <span>{t('sidebar.modeLoop')}</span>
+              </button>
+            </div>
+            {workspaceChips.length >= 2 && (
+              <div className="sidebar-ws-block" aria-label={t('sidebar.workspaces')}>
+                <div className="sidebar-ws-heading">{t('sidebar.workspaces')}</div>
+                <div className="sidebar-ws-strip">
+                  <button
+                    type="button"
+                    className={`sidebar-ws-chip${activeWsFilter === null ? ' active' : ''}`}
+                    aria-pressed={activeWsFilter === null}
+                    onClick={() => setWorkspaceFilter(null)}
+                  >
+                    {t('sidebar.workspacesAll')}
                   </button>
-                ),
-                onOpenSteward && <button key="steward" className={`side-link${stewardActive ? ' active' : ''}`} aria-current={stewardActive ? 'page' : undefined} onClick={onOpenSteward}>
-                  <IconSparkle size={compact ? 21 : 17} /> {t('sidebar.steward')}
-                </button>,
-                // Views an extension pins (the board) keep a row of their own; the machines wait behind "more".
-                ...extensionNav.map((entry) => (
-                  <button key={entry.key} className={`side-link${entry.active ? ' active' : ''}`} aria-current={entry.active ? 'page' : undefined} onClick={entry.onOpen}>
-                    <HostIcon name={entry.icon} size={compact ? 21 : 17} /> {entry.label}
-                  </button>
-                )),
-                ...pagesShown.map((page) => (
-                  <button key={page.key} className={`side-link${page.active ? ' active' : ''}`} aria-current={page.active ? 'page' : undefined} title={page.live ? page.liveLabel : undefined} onClick={page.onOpen}>
-                    <page.icon size={compact ? 21 : 17} /> {page.label}
-                    {page.live && <span className="side-desktop-live" role="img" aria-label={page.liveLabel} />}
-                  </button>
-                )),
-              ].filter(Boolean);
-              if (!pagesHidden.length) return links;
-              const more = (
-                <button
-                  key="more"
-                  className="side-link side-more"
-                  aria-label={t('sidebar.morePages')}
-                  title={t('sidebar.morePages')}
-                  aria-haspopup="menu"
-                  aria-expanded={pagesMenu !== null}
-                  onClick={(e) => setPagesMenu(below(e))}
-                >
-                  <IconMore size={compact ? 20 : 17} />
-                </button>
-              );
-              // The "more" button shares the last row instead of taking one of its own.
-              return [...links.slice(0, -1), <div key="last" className="side-nav-row">{links.at(-1)}{more}</div>];
-            })()}
-            {pagesMenu && (
-              <Menu
-                label={t('sidebar.morePages')}
-                x={pagesMenu[0]}
-                y={pagesMenu[1]}
-                items={pagesHidden.map((page) => ({ id: page.key, label: page.label, icon: page.icon, onSelect: page.onOpen }))}
-                onClose={() => setPagesMenu(null)}
-              />
+                  {workspaceChips.map((ws, idx) => (
+                    <button
+                      key={ws.key}
+                      type="button"
+                      className={`sidebar-ws-chip${activeWsFilter === ws.key ? ' active' : ''}`}
+                      aria-pressed={activeWsFilter === ws.key}
+                      onClick={() => setWorkspaceFilter(activeWsFilter === ws.key ? null : ws.key)}
+                    >
+                      <span className={`sidebar-ws-dot dot-${idx % 4}`} aria-hidden="true" />
+                      <span>{ws.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
             )}
           </div>
         )}
@@ -917,23 +934,66 @@ export function Sidebar({
         {/* Standing business that must not scroll away with the sessions: the login-link notice.
             It sits above the buttons, on the float's own fade. */}
         {footerNotice}
-        {compact && !down && (
-          <button className="new-thread" onClick={onNew}>
-            <IconEdit size={19} /> {t('sidebar.newThread')}
+        <div className="sidebar-float-row">
+          <button
+            type="button"
+            className="round-btn sidebar-foot-btn"
+            data-testid="sidebar-settings-btn"
+            aria-label={t('sidebar.settings')}
+            title={t('sidebar.settings')}
+            onClick={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              onOpenSettings(rect.left, rect.top - 8);
+            }}
+          >
+            <IconSliders size={compact ? 18 : 16} />
           </button>
-        )}
-        {/* The look, the archive, importing and signing out are not everyday things: they live behind this. */}
-        <button
-          className="round-btn"
-          aria-label={t('sidebar.settings')}
-          title={t('sidebar.settings')}
-          onClick={(e) => {
-            const rect = e.currentTarget.getBoundingClientRect();
-            onOpenSettings(rect.right, rect.top - 8);
-          }}
-        >
-          <IconSettings size={compact ? 20 : 17} />
-        </button>
+          {(() => {
+            const extraNavItems = [
+              ...(onOpenSteward ? [{ id: 'steward', label: t('sidebar.steward'), icon: IconSparkle, onSelect: onOpenSteward }] : []),
+              ...extensionNav.map((nav) => ({
+                id: nav.key,
+                label: nav.label,
+                icon: (p: { size?: number }) => <HostIcon name={nav.icon} size={p.size ?? 15} />,
+                onSelect: nav.onOpen,
+              })),
+              ...pagesShown.map((page) => ({ id: page.key, label: page.label, icon: page.icon, onSelect: page.onOpen })),
+              ...pagesHidden.map((page) => ({ id: page.key, label: page.label, icon: page.icon, onSelect: page.onOpen })),
+              ...(showEmptySections && model.sections.length === 0
+                ? [{ id: 'new-section', label: t('sidebar.newSection'), icon: IconPlus, onSelect: onNewSection }]
+                : []),
+            ];
+            if (extraNavItems.length === 0) return null;
+            return (
+              <>
+                <button
+                  type="button"
+                  className={`round-btn sidebar-foot-btn${stewardActive ? ' on' : ''}`}
+                  data-testid="sidebar-more-btn"
+                  aria-label={t('sidebar.morePages')}
+                  title={t('sidebar.morePages')}
+                  aria-haspopup="menu"
+                  aria-expanded={pagesMenu !== null}
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setPagesMenu([rect.left, rect.top - 8]);
+                  }}
+                >
+                  <IconMore size={compact ? 18 : 16} />
+                </button>
+                {pagesMenu && (
+                  <Menu
+                    label={t('sidebar.morePages')}
+                    x={pagesMenu[0]}
+                    y={pagesMenu[1]}
+                    items={extraNavItems}
+                    onClose={() => setPagesMenu(null)}
+                  />
+                )}
+              </>
+            );
+          })()}
+        </div>
       </div>
     </div>
   );

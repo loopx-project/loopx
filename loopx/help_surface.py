@@ -572,6 +572,9 @@ def build_command_reference_payload(*, available_commands: Collection[str] | Non
         "summary": "Grouped LoopX command reference for operators and contributors.",
         "groups": groups,
         "more": more,
+        "features": {
+            "codex_controller_session_readback": available_commands is None or "turn" in available_commands,
+        },
     }
 
 

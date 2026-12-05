@@ -425,7 +425,8 @@ class ChatSessionLifecycleMixin:
             from ..capabilities.native_chat.codex_adapter import native_runtime_context, start_runtime_adapter
             native_context = native_runtime_context(
                 self, goal_id=goal_id, objective=objective, manager_profile=manager_profile,
-                project_coordination=project_coordination, execution_mode=execution_mode)
+                project_coordination=project_coordination, execution_mode=execution_mode,
+                work_dir=work_dir, agent_id=agent_id)
         if agent_id == "antigravity":
             from ..capabilities.native_chat.antigravity_adapter import AntigravityAdapter
             if execution_mode or project_context is not None or read_only_review:

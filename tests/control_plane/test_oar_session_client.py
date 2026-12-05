@@ -236,7 +236,7 @@ def test_run_codex_cli_host_executes_and_maps_failures_via_oar(tmp_path: Path) -
         client.close_transport()
 
 
-@pytest.mark.parametrize("control_method", ["abort", "close_session"])
+@pytest.mark.parametrize("control_method", ["abort", "close_session", "shutdown"])
 def test_oar_client_live_control_operations_do_not_block_behind_inflight_prompt(
     tmp_path: Path, control_method: str,
 ) -> None:
@@ -309,7 +309,7 @@ def test_oar_client_live_control_operations_do_not_block_behind_inflight_prompt(
         t = threading.Thread(target=run_prompt)
         t.start()
         assert prompt_started.wait(timeout=3.0)
-        controlled = getattr(client, control_method)("s1")
+        controlled = client.shutdown() if control_method == "shutdown" else getattr(client, control_method)("s1")
         assert controlled["outcome"] == {"kind": "accepted"}
         t.join(timeout=3.0)
         assert not t.is_alive()

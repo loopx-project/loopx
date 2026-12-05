@@ -135,7 +135,7 @@ def prepared_oar_bundle(root: Path) -> Iterator[Path | None]:
             shutil.copyfile(root / name, install / name)
         result = subprocess.run(
             [npm, "ci", "--omit=dev", "--omit=optional", "--ignore-scripts", "--no-audit", "--no-fund"],
-            cwd=install, capture_output=True, text=True, timeout=300,
+            cwd=install, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
         )
         if result.returncode:
             raise RuntimeError(f"Locked OAR dependency build failed:\n{result.stderr[-4000:]}")

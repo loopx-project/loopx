@@ -70,11 +70,15 @@ def observe_todo_acceptance(
 ) -> dict[str, Any]:
     from ..goals.acceptance import observe_canonical_goal_acceptance
 
-    acceptance = observe_canonical_goal_acceptance(
-        canonical, registry_path=registry_path, goal_id=goal_id)
     summary = fields.get("agent_todos")
     if isinstance(summary, dict) and "goal_acceptance_contract" in summary:
         from .summary_item import preserve_canonical_todo_source
+
+        # The complete Todo read has already joined rollout-backed resume facts
+        # to this snapshot. Add oracle freshness to that same planning view.
+        acceptance = observe_canonical_goal_acceptance(
+            {**canonical, "goal_acceptance_contract": summary["goal_acceptance_contract"]},
+            registry_path=registry_path, goal_id=goal_id)
         return {**fields, "agent_todos": preserve_canonical_todo_source(summary,
             {**summary, "goal_acceptance_contract": acceptance})}
     return fields

@@ -364,3 +364,79 @@ def test_acp_inactivity_timeout_resets_on_real_stream_events_and_aborts_on_silen
         adapter.close_session()
         client.shutdown()
         client.close_transport()
+
+
+def test_dsh_chat_invalidates_released_oar_session_and_recovers_on_next_message(
+    tmp_path, monkeypatch,
+):
+    from loopx.hosts.oar_client import OarSessionClient
+
+    client = OarSessionClient(runtime_dir=tmp_path / "oar-dsh-recovery", allow_scripted_runtime=True)
+
+    def scripted_open_params(**_kwargs):
+        return {
+            "runtimeId": "scripted",
+            "cwd": str(tmp_path),
+            "permissionMode": "read_only",
+            "scriptedTurns": [
+                {"text": "First answer."},
+                {"text": "Recovered answer."},
+            ],
+        }
+
+    monkeypatch.setattr(dsh, "build_oar_dsh_session_params", scripted_open_params)
+    adapter = dsh.DshChatAdapter(
+        objective="Status",
+        work_dir=tmp_path,
+        provider="deepseek-official",
+        model="fixture-model",
+        reasoning_effort="high",
+        oar_client=client,
+    )
+    try:
+        first = adapter.start_turn("Hello", lambda *_args: None)
+        assert first["message"] == "First answer."
+        assert adapter.healthcheck() is True
+        opened_key = adapter._oar_session_key
+        assert opened_key is not None
+
+        # Simulate the OAR host releasing the session independently.
+        client.close_session(opened_key)
+
+        # The failed turn surfaces the error and marks the adapter unhealthy so
+        # Chat evicts/rebinds instead of reusing the missing handle forever.
+        with pytest.raises(CodexChatAgentError):
+            adapter.start_turn("Second message", lambda *_args: None)
+        assert adapter.healthcheck() is False
+        assert adapter._oar_session_key is None
+
+        # A subsequent user message reopens a fresh session and recovers cleanly.
+        recovered = adapter.start_turn("Retry message", lambda *_args: None)
+        assert recovered["message"] == "First answer."
+        assert adapter.healthcheck() is True
+        assert adapter._oar_session_key is not None and adapter._oar_session_key != opened_key
+    finally:
+        adapter.close_session()
+        client.shutdown()
+        client.close_transport()
+
+
+def test_dsh_chat_keeps_session_healthy_on_transient_errors(tmp_path):
+    class TransientErrorClient(ResultClient):
+        def prompt_stream(self, _params, *, on_event, timeout):
+            del on_event, timeout
+            raise OarHostError("rate_limited", "temporary 429", failure_kind="rate_limited")
+
+    client = TransientErrorClient({"kind": "ended", "outcome": {"kind": "completed"}, "text": "unused"})
+    adapter = dsh.DshChatAdapter(
+        objective="Status",
+        work_dir=tmp_path,
+        provider="deepseek-official",
+        model="fixture-model",
+        reasoning_effort="high",
+        oar_client=client,
+    )
+    with pytest.raises(CodexChatAgentError):
+        adapter.start_turn("Status", lambda *_args: None)
+    assert adapter.healthcheck() is True
+    assert adapter._oar_session_key == "fixture-handle"
