@@ -1719,7 +1719,9 @@ def test_steward_monitor_gates_backfill_and_preserves_non_age_hashes(
     ("unreviewed", "lacks a verified exact-head APPROVE review"),
     ("unavailable", "当前宿主的确认入口不可用"),
 ])
-def test_steward_delivers_host_merge_preview_outcome(steward, tmp_path, monkeypatch, scenario, expected):
+def test_steward_delivers_host_merge_preview_outcome(
+    steward, tmp_path, monkeypatch, scenario, expected,  # noqa: F811
+):
     _, runtime, provider, transport, _, _, _ = _steward_with_repo(steward, tmp_path)
     actions = transport.core.actions
     if scenario == "ambiguous":
