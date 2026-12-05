@@ -2572,7 +2572,7 @@ def test_todo_complete_composition_passes_effective_runtime_root_to_hooks(
         return ()
 
     monkeypatch.setattr(
-        "loopx.capabilities.periodic_report.post_writeback_hook"
+        "loopx.capabilities.periodic_report.runtime_hooks"
         ".periodic_report_post_writeback_hooks_for_goal",
         capture_hooks,
     )
@@ -2617,7 +2617,7 @@ def test_refresh_state_composition_passes_effective_runtime_root_to_hooks(
         return ()
 
     monkeypatch.setattr(
-        "loopx.capabilities.periodic_report.post_writeback_hook.periodic_report_post_writeback_hooks_for_goal",
+        "loopx.capabilities.periodic_report.runtime_hooks.periodic_report_post_writeback_hooks_for_goal",
         capture_hooks,
     )
     monkeypatch.setattr(
