@@ -118,3 +118,52 @@ def test_real_quota_bundle_keeps_complete_rows_without_response_snapshots(monkey
         assert [row["todo_id"] for row in view] == [row["todo_id"] for row in rows]
         assert view == expected[name]
     assert source == original_source, "transport compression grants no source mutation"
+
+
+def test_project_todo_read_paginated_shares_single_effect_runtime_request_scope(monkeypatch):
+    expected = {
+        "schema_version": "todo_read_result_v0",
+        "fields": {"agent_todos": {"items": [{"todo_id": "todo_paginated", "note": "paged scope " * 20}]}},
+    }
+    decoded = json.dumps(expected, ensure_ascii=False).encode()
+    data = gzip.compress(decoded)
+    split = len(data) // 2
+    digest = hashlib.sha256(data).hexdigest()
+    page_1 = {
+        "schema_version": "todo_read_result_v0",
+        "result_piece": {
+            "offset": 0,
+            "byte_count": len(data),
+            "sha256": digest,
+            "content_encoding": "gzip",
+            "decoded_byte_count": len(decoded),
+            "data": b64encode(data[:split]).decode(),
+            "next": {"offset": split, "sha256": digest},
+        },
+    }
+    page_2 = {
+        "schema_version": "todo_read_result_v0",
+        "result_piece": {
+            "offset": split,
+            "byte_count": len(data),
+            "sha256": digest,
+            "content_encoding": "gzip",
+            "decoded_byte_count": len(decoded),
+            "data": b64encode(data[split:]).decode(),
+            "next": None,
+        },
+    }
+    packets = iter([page_1, page_2])
+    seen_revisions: list[str | None] = []
+
+    def spy_result(effect, request, **kwargs):
+        seen_revisions.append(runtime._REQUEST_RUNTIME_REVISION.get())
+        return next(packets)
+
+    monkeypatch.setattr(runtime, "effect_runtime_result", spy_result)
+    assert runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert project_todo_read({"kind": "source_fields"}) == expected
+    assert len(seen_revisions) == 2
+    assert all(revision is not None for revision in seen_revisions)
+    assert len(set(seen_revisions)) == 1
+    assert runtime._REQUEST_RUNTIME_REVISION.get() is None

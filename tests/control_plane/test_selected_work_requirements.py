@@ -1,6 +1,8 @@
 """Default heartbeat delivers current work and preserves progressive full Goal reads."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 import re
@@ -14,15 +16,87 @@ import pytest
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.testing.canary_harness import run_json_cli_result, write_fixture_registry
-from loopx.control_plane.effect_runtime import effect_runtime_result
+from loopx.control_plane.effect_runtime import effect_runtime_result, restart_effect_runtime
 from loopx.control_plane.todos.active_state_todo_parser import parse_todo_source
 from loopx.control_plane.todos.goal_todo_projection import retained_todo_summary_fields
 from loopx.control_plane.turn_driver.codex_cli import _prompt
 from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
 from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
+from loopx.entrypoint import main as entrypoint_main
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_effect_runtime_after_test(monkeypatch: pytest.MonkeyPatch):
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _run_in_process_cli(argv: list[str], *, env: dict[str, str] | None = None) -> tuple[int, str, str]:
+    stdout, stderr = io.StringIO(), io.StringIO()
+    saved_env: dict[str, str | None] = {}
+    if env is not None:
+        for key in ("LOOPX_REGISTRY", "LOOPX_CONTEXT_DELIVERY"):
+            if key in env:
+                saved_env[key] = os.environ.get(key)
+                os.environ[key] = env[key]
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                code = int(entrypoint_main(argv))
+            except SystemExit as exc:
+                raw_code = exc.code
+                code = 0 if raw_code is None else (int(raw_code) if isinstance(raw_code, int) else 1)
+    finally:
+        for key, prev in saved_env.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
+def _run_json_cli_fast(
+    *args: str,
+    registry_path: Path,
+    runtime_root: Path,
+    via_subprocess: bool = False,
+) -> tuple[int, dict]:
+    if via_subprocess:
+        return run_json_cli_result(
+            *args,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+        )
+    argv = [
+        "--registry",
+        str(registry_path),
+        "--runtime-root",
+        str(runtime_root),
+        "--format",
+        "json",
+        *args,
+    ]
+    code, out, err = _run_in_process_cli(argv, env={"LOOPX_CONTEXT_DELIVERY": "off"})
+    payload = json.loads(out) if out.strip() else {"raw_stdout": out, "raw_stderr": err}
+    return code, payload
+
+
+def _run_cli_tokens(
+    tokens: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    via_subprocess: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if via_subprocess:
+        return subprocess.run(tokens, cwd=REPO, env=env, capture_output=True, text=True, check=True)
+    argv = tokens[1:] if tokens and Path(tokens[0]).name.startswith("loopx") else list(tokens)
+    code, out, err = _run_in_process_cli(argv, env=env)
+    proc = subprocess.CompletedProcess(tokens, code, out, err)
+    proc.check_returncode()
+    return proc
 
 
 def test_selected_todo_refuses_unmigrated_source(tmp_path: Path) -> None:
@@ -84,7 +158,7 @@ def test_inline_user_context_preserves_full_scoped_gates_without_granting_delive
             state_path=state, provider=provider)
 
     def guard(*extra, expected_exit=0):
-        code, packet = run_json_cli_result("quota", "should-run", "--goal-id", "requirements-goal",
+        code, packet = _run_json_cli_fast("quota", "should-run", "--goal-id", "requirements-goal",
             "--agent-id", "agent-a",  *extra,
             registry_path=registry, runtime_root=runtime)
         assert code == expected_exit, json.dumps(packet, indent=2)
@@ -201,7 +275,7 @@ def test_current_work_requirements_reach_real_guard_and_host_without_display_los
     cli_bin = Path(sys.executable).parent / "loopx"
 
     def guard(*extra: str) -> dict:
-        code, packet = run_json_cli_result("--cli-bin", str(cli_bin),
+        code, packet = _run_json_cli_fast("--cli-bin", str(cli_bin),
             "quota", "should-run", "--goal-id", "requirements-goal",
             "--agent-id", "agent-a",  *extra,
             registry_path=registry, runtime_root=runtime)
@@ -212,7 +286,7 @@ def test_current_work_requirements_reach_real_guard_and_host_without_display_los
     envelope = guard()
     before = state.read_bytes()
     # Run the actual default product prompt's guard: no capture/envelope opt-in.
-    code, generated = run_json_cli_result("heartbeat-prompt", "--goal-id", "requirements-goal",
+    code, generated = _run_json_cli_fast("heartbeat-prompt", "--goal-id", "requirements-goal",
         "--agent-id", "agent-a", "--codex-app", "--cli-bin", str(cli_bin),
         registry_path=registry, runtime_root=runtime)
     assert code == 0 and generated["ok"], generated
@@ -263,12 +337,11 @@ def test_current_work_requirements_reach_real_guard_and_host_without_display_los
     assert tokens[tokens.index("--runtime-root") + 1] == str(runtime)
     assert tokens[tokens.index("--todo-id") + 1] == "todo_cursor_work"
 
-    def read_detail() -> dict:
-        result = subprocess.run(tokens, cwd=REPO, env=env,
-            capture_output=True, text=True, check=True)
+    def read_detail(*, via_subprocess: bool = False) -> dict:
+        result = _run_cli_tokens(tokens, env=env, via_subprocess=via_subprocess)
         return json.loads(result.stdout)
 
-    detail = read_detail()
+    detail = read_detail(via_subprocess=(provider == "sqlite"))
     assert detail["ok"] and detail["matched"] and detail["todo_count"] == 1
     assert detail["todo"]["text"] == expected
     assert not {"todos", "agent_todos", "user_todos"}.intersection(detail)
@@ -294,7 +367,7 @@ def test_current_work_requirements_reach_real_guard_and_host_without_display_los
     # A fresh CLI process must recover current requirements from the same owner,
     # including a changed last condition, rather than reusing a cached summary.
     replacement = expected.replace("retain cancellation", "retain cancellation and timeout behavior")
-    code, update = run_json_cli_result("todo", "update", "--goal-id", "requirements-goal",
+    code, update = _run_json_cli_fast("todo", "update", "--goal-id", "requirements-goal",
         "--todo-id", "todo_cursor_work", "--agent-id", "agent-a", "--text", replacement,
         registry_path=registry, runtime_root=runtime)
     assert code == 0, json.dumps(update)
@@ -321,8 +394,7 @@ def test_current_work_requirements_reach_real_guard_and_host_without_display_los
     # The old observation remains an observation, not a rewritten current brief.
     assert reads[-1]["content"]["todo"]["text"] == expected
     missing_tokens = ["todo_missing" if token == "todo_cursor_work" else token for token in tokens]
-    missing = subprocess.run(missing_tokens, cwd=REPO, env=env,
-        capture_output=True, text=True, check=True)
+    missing = _run_cli_tokens(missing_tokens, env=env)
     assert json.loads(missing.stdout)["not_found"] is True
     # Source reads are fresh, not snapshots of the earlier guard. Failure is
     # visible to the host and must not be mistaken for successful consumption.
@@ -380,7 +452,7 @@ def test_selected_todo_body_change_between_selection_and_readback_blocks_deliver
     def capture_projection(effect, request, **kwargs):
         nonlocal changed
         if effect == "work_item.context.project" and not changed:
-            update_code, update = run_json_cli_result(
+            update_code, update = _run_json_cli_fast(
                 "todo", "update", "--goal-id", "selected-race-goal",
                 "--todo-id", "todo_selected_work", "--agent-id", "agent-a",
                 "--text", changed_text, registry_path=registry, runtime_root=runtime,
@@ -415,7 +487,7 @@ def test_selected_todo_body_change_between_selection_and_readback_blocks_deliver
     assert packet["selected_todo"]["todo_id"] == "todo_selected_work"
     selected_revision = projected_request["selected_todo"]["content_revision"]
     assert selected_revision
-    current_code, current = run_json_cli_result(
+    current_code, current = _run_json_cli_fast(
         "todo", "list", "--goal-id", "selected-race-goal", "--todo-id", "todo_selected_work",
         registry_path=registry, runtime_root=runtime,
     )
@@ -451,7 +523,7 @@ def test_short_selected_todo_deduplicates_body_but_keeps_canonical_note(
     initialize_canonical_authority(runtime, "requirements-goal", snapshot,
         state_path=state, provider=provider)
 
-    code, turn = run_json_cli_result("quota", "should-run", "--goal-id", "requirements-goal",
+    code, turn = _run_json_cli_fast("quota", "should-run", "--goal-id", "requirements-goal",
         "--agent-id", "agent-a",
         registry_path=registry, runtime_root=runtime)
     assert code == 0 and turn["ok"], turn
@@ -463,7 +535,7 @@ def test_short_selected_todo_deduplicates_body_but_keeps_canonical_note(
     assert turn_source["content"]["authority_read"]["provider_revision"]
     assert json.dumps(turn_context).count(note) == 1
 
-    code, generated = run_json_cli_result("heartbeat-prompt", "--goal-id", "requirements-goal",
+    code, generated = _run_json_cli_fast("heartbeat-prompt", "--goal-id", "requirements-goal",
         "--agent-id", "agent-a", "--codex-app", "--cli-bin", str(Path(sys.executable).parent / "loopx"),
         registry_path=registry, runtime_root=runtime)
     assert code == 0 and generated["ok"], generated

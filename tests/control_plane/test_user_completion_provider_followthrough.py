@@ -1,6 +1,8 @@
 """The public completion caller must carry dependent effects across promotion."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import subprocess
 import sys
@@ -17,9 +19,36 @@ from loopx.control_plane.coordination.coordination_state_contract import (
     TODO_DOMAIN_RECORD_FIELDS,
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.effect_runtime import restart_effect_runtime
+from loopx.entrypoint import main as entrypoint_main
 from loopx.todos import add_goal_todo, complete_goal_todo, list_goal_todos, update_goal_todo
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_effect_runtime_after_test(monkeypatch: pytest.MonkeyPatch):
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _run_cli(args: list[str], *, via_subprocess: bool = False) -> subprocess.CompletedProcess[str]:
+    if via_subprocess:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *args],
+            capture_output=True,
+            text=True,
+            timeout=45,
+            cwd=REPO,
+        )
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        try:
+            code = int(entrypoint_main(args))
+        except SystemExit as exc:
+            raw_code = exc.code
+            code = 0 if raw_code is None else (int(raw_code) if isinstance(raw_code, int) else 1)
+    return subprocess.CompletedProcess(args, code, stdout.getvalue(), stderr.getvalue())
 
 
 def _initialize_authority(
@@ -118,11 +147,10 @@ def test_public_action_closure_and_cli_cancel(tmp_path: Path, monkeypatch, provi
     action = add_goal_todo(registry_path=registry, goal_id=GOAL_ID, role="user",
         text="Read the observation request", task_class="user_action", bound_agent=AGENT_ID,
         unblocks_todo_id=target["todo_id"])
-    base = [sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry),
+    base = ["--format", "json", "--registry", str(registry),
             "todo", "complete", "--goal-id", GOAL_ID, "--todo-id", action["todo_id"], "--role", "user"]
     for actor, outcome in [("codex-review", "cancel"), (AGENT_ID, "approve"), (AGENT_ID, "reject")]:
-        rejected = subprocess.run([*base, "--agent-id", actor, "--decision-outcome", outcome],
-                                  capture_output=True, text=True, timeout=45, cwd=REPO)
+        rejected = _run_cli([*base, "--agent-id", actor, "--decision-outcome", outcome])
         assert rejected.returncode != 0, rejected.stdout
         if actor == AGENT_ID:
             assert "decision_outcome is only valid" in rejected.stdout
@@ -130,7 +158,7 @@ def test_public_action_closure_and_cli_cancel(tmp_path: Path, monkeypatch, provi
     command = [*base, "--agent-id", AGENT_ID, "--evidence", "Synthetic ordinary observation"]
     if cancel:
         command += ["--decision-outcome", "cancel"]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=45, cwd=REPO)
+    result = _run_cli(command, via_subprocess=(provider == "sqlite" and not cancel))
     assert result.returncode == 0, result.stdout + result.stderr
     payload = json.loads(result.stdout)
     rows = {row["todo_id"]: row for row in list_goal_todos(
@@ -140,7 +168,7 @@ def test_public_action_closure_and_cli_cancel(tmp_path: Path, monkeypatch, provi
     assert rows[target["todo_id"]]["claimed_by"] == AGENT_ID
     assert not rows[target["todo_id"]].get("decision_scope_outcomes")
     assert payload["unblock_resume"]["state"] == ("decision_cancelled" if cancel else "resumed")
-    replay = subprocess.run(command, capture_output=True, text=True, timeout=45, cwd=REPO)
+    replay = _run_cli(command)
     assert replay.returncode == 0, replay.stdout + replay.stderr
     assert rows == {row["todo_id"]: row for row in list_goal_todos(
         registry_path=registry, goal_id=GOAL_ID)["todos"]}
@@ -167,14 +195,14 @@ def test_public_gate_closure_without_decision_preserves_existing_contract(
         registry, required_scopes=[PUBLISH_SCOPE], target_status="blocked",
     )
     before = list_goal_todos(registry_path=registry, goal_id=GOAL_ID)["todos"]
-    cli = [sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry), "todo"]
+    cli = ["--format", "json", "--registry", str(registry), "todo"]
     identity = ["--goal-id", GOAL_ID, "--todo-id", gate["todo_id"], "--agent-id", AGENT_ID]
     command = [*cli, method, *identity]
     if method == "complete":
         command += ["--role", "user", "--evidence", "Record closure without a decision"]
     else:
         command += ["--status", "done", "--no-follow-up", "--note", "Record closure without a decision"]
-    closed = subprocess.run(command, capture_output=True, text=True, timeout=45, cwd=REPO)
+    closed = _run_cli(command, via_subprocess=(provider == "sqlite" and method == "complete"))
     assert closed.returncode == 0, closed.stdout + closed.stderr
     payload = json.loads(closed.stdout)
     assert payload.get("decision_outcome") is None
@@ -184,7 +212,7 @@ def test_public_gate_closure_without_decision_preserves_existing_contract(
         registry_path=registry, goal_id=GOAL_ID)["todos"]}
     assert after[gate["todo_id"]]["status"] == "done"
     assert after[target["todo_id"]] == next(row for row in before if row["todo_id"] == target["todo_id"])
-    replay = subprocess.run(command, capture_output=True, text=True, timeout=45, cwd=REPO)
+    replay = _run_cli(command)
     assert replay.returncode == 0, replay.stdout + replay.stderr
     assert after == {row["todo_id"]: row for row in list_goal_todos(
         registry_path=registry, goal_id=GOAL_ID)["todos"]}

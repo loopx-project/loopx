@@ -918,3 +918,73 @@ def test_conflict_diagnostic_window_does_not_reduce_the_unreadable_count(api):
     later_page = _inventory(api, session["session_id"], view="history", offset=1)[1]
     assert later_page["coverage"] == value["coverage"]
     assert later_page["snapshot_digest"] == value["snapshot_digest"]
+
+
+def test_quota_pending_flags_shares_single_effect_runtime_request_scope(monkeypatch):
+    from loopx.capabilities.native_chat.external_conversations import (
+        ChatExternalConversations,
+        QUOTA_BACKLOG_BATCH_SIZE,
+    )
+    from loopx.control_plane import effect_runtime
+
+    seen_revisions: list[str | None] = []
+
+    def spy_result(effect, request, **kwargs):
+        assert effect == "collaboration.conversation.request"
+        seen_revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        observations = request["pending_observations"]
+        return {"pending_flags": [row["index"] % 2 == 0 for row in observations]}
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", spy_result)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert ChatExternalConversations._quota_pending_flags([]) == []
+    assert seen_revisions == []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    params = [{"index": idx} for idx in range(QUOTA_BACKLOG_BATCH_SIZE + 1)]
+    flags = ChatExternalConversations._quota_pending_flags(params)
+    assert flags == [idx % 2 == 0 for idx in range(QUOTA_BACKLOG_BATCH_SIZE + 1)]
+    assert len(seen_revisions) == 2
+    assert all(revision is not None for revision in seen_revisions)
+    assert len(set(seen_revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_inspect_original_request_batch_fallback_shares_single_effect_runtime_request_scope(monkeypatch, tmp_path):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration import goal_instance_scope
+
+    seen: list[tuple[str, str | None]] = []
+
+    def spy_result(effect, request, **kwargs):
+        seen.append((effect, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        if effect == "collaboration.goal_instance.inspect_original_requests":
+            raise effect_runtime.EffectRuntimeRejected("too large", diagnostic_code="request_too_large")
+        assert effect == "collaboration.goal_instance.decide"
+        return {"kind": "allow"}
+
+    monkeypatch.setattr(goal_instance_scope, "effect_runtime_result", spy_result)
+    scope = goal_instance_scope.CollaborationGoalScope(
+        registry_path=tmp_path / "registry.json",
+        goal_id="goal-a",
+        goal={"id": "goal-a"},
+        profile_id=None,
+        caller_goal_ref=None,
+        current_goal_ref=None,
+    )
+    deliveries = [
+        {"request": {"goal_ref": None}, "route": {"goal_ref": None}},
+        {"request": {"goal_ref": None}, "route": {"goal_ref": None}},
+    ]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    decisions = goal_instance_scope.inspect_original_request_batch(scope, deliveries)
+    assert decisions == [{"kind": "allow"}, {"kind": "allow"}]
+    assert [effect for effect, _ in seen] == [
+        "collaboration.goal_instance.inspect_original_requests",
+        "collaboration.goal_instance.decide",
+        "collaboration.goal_instance.decide",
+    ]
+    revisions = [revision for _, revision in seen]
+    assert all(revision is not None for revision in revisions)
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
