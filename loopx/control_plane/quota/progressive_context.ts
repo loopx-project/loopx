@@ -1307,7 +1307,7 @@ function requiredManagerAgenda(value: unknown, requiredReads: unknown[], deferre
     && !Object.hasOwn(agenda, "items");
   if ((!deferred && !Array.isArray(agenda.items))
       || !known(agenda, ["count_unit", deferred ? "supporting_material_pointer" : "items", "incoming_count", "outgoing_count", "omitted_count",
-        "return_attention", "scan_complete", "unavailable_count", "observed_at", "read_command", "instruction"])) return undefined;
+        "return_attention", "planning_request", "scan_complete", "unavailable_count", "observed_at", "read_command", "instruction"])) return undefined;
   return agenda;
 }
 

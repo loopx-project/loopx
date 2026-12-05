@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ApiError,
   type AgentInfo,
@@ -19,8 +19,9 @@ import {
   type LoopMatterState,
 } from '../loopx/supervision';
 import { GoalTasks } from './GoalTasks';
+import { Popover } from './Popover';
 import { CoreActionProposalCard } from './StewardInlineCards';
-import { IconClose, IconPlus } from './icons';
+import { IconClose, IconPlus, IconSliders } from './icons';
 
 export { filterMainDockApprovalCards };
 
@@ -39,6 +40,8 @@ export interface MainConversationDockProps {
   sharedState?: LoopMatterState;
   openTab?: MainDockTab | null;
   onOpenTabChange?: (tab: MainDockTab | null) => void;
+  /** When true, converges pending approvals into one pure-white 1px numbered inline decision card (1/2/3/Esc) and hides the 4 floating capsule pills. */
+  inlineDecision?: boolean;
   onOpenThread: (threadId: string) => void;
   onOpenGoal?: (goalId: string) => void;
   onChanged: () => void;
@@ -120,6 +123,7 @@ export function MainConversationDock({
   sharedState,
   openTab: controlledOpenTab,
   onOpenTabChange,
+  inlineDecision = false,
   onOpenThread,
   onOpenGoal,
   onChanged,
@@ -400,14 +404,372 @@ export function MainConversationDock({
     [inProgressTasks, waitingTasks],
   );
 
+  // Scoped index for cycling through multiple pending inline decision cards.
+  const [decisionIdxByScope, setDecisionIdxByScope] = useState<Record<string, number>>({});
+  const rawDecisionIdx = decisionIdxByScope[scopeKey] ?? 0;
+  const activeDecisionIdx = approvalCards.length > 0 ? Math.min(rawDecisionIdx, approvalCards.length - 1) : 0;
+  const activeDecisionCard = approvalCards[activeDecisionIdx] ?? null;
+
+  const setDecisionIdx = (next: number) => {
+    setDecisionIdxByScope((prev) => ({ ...prev, [scopeKey]: next }));
+  };
+
+  interface InlineDecisionOption {
+    keyNum: number;
+    label: string;
+    primary?: boolean;
+    isEsc?: boolean;
+    disabled?: boolean;
+    onSelect: () => void;
+  }
+
+  const inlineDecisionMeta = useMemo(() => {
+    if (!inlineDecision || !activeDecisionCard) return null;
+    const card = activeDecisionCard;
+    if (card.kind === 'thread_approval') {
+      const busy = approvalBusySet.has(card.approvalId);
+      const allowOnce = card.options.find((o) => o.kind === 'allow_once') ?? card.options.find((o) => o.kind.startsWith('allow'));
+      const allowAlways = card.options.find((o) => o.kind === 'allow_always') ?? allowOnce;
+      const rejectOpt = card.options.find((o) => o.kind.startsWith('reject')) ?? card.options.find((o) => !o.kind.startsWith('allow'));
+      const opts: InlineDecisionOption[] = [];
+      if (allowOnce) {
+        opts.push({
+          keyNum: 1,
+          label: allowOnce.name,
+          primary: true,
+          disabled: busy,
+          onSelect: () => {
+            void runScopedApprovalAction(card.approvalId, () =>
+              api.decide(card.approvalId, { optionId: allowOnce.optionId }),
+            );
+          },
+        });
+      }
+      if (allowAlways) {
+        opts.push({
+          keyNum: opts.length + 1,
+          label: t('mainConv.decision.allowAndSupervise'),
+          disabled: busy,
+          onSelect: () => {
+            void runScopedApprovalAction(card.approvalId, async () => {
+              await api.decide(card.approvalId, { optionId: allowAlways.optionId });
+              await state.runSupervision('supervise', 'top_bar');
+            });
+          },
+        });
+      }
+      if (rejectOpt) {
+        opts.push({
+          keyNum: opts.length + 1,
+          label: t('mainConv.decision.rejectEsc', rejectOpt.name),
+          isEsc: true,
+          disabled: busy,
+          onSelect: () => {
+            void runScopedApprovalAction(card.approvalId, () =>
+              api.decide(card.approvalId, { optionId: rejectOpt.optionId }),
+            );
+          },
+        });
+      }
+      return {
+        title: card.title || t('mainConv.decision.proceedTitle'),
+        sourceLabel: t('mainConv.decision.subtaskSource', card.threadTitle),
+        sourceThreadId: card.threadId,
+        preview: null as string | null,
+        options: opts,
+        coreProposal: null as Extract<StewardInlineCard, { kind: 'core_action_proposal' }> | null,
+      };
+    }
+    if (card.kind === 'plan_approval') {
+      const busyKey = `plan:${card.planId}`;
+      const busy = approvalBusySet.has(busyKey);
+      return {
+        title: card.title || t('mainConv.decision.proceedTitle'),
+        sourceLabel: card.ownerSteps.join(' · ') || t('mainConv.dock.status.waiting'),
+        sourceThreadId: null as string | null,
+        preview: card.ownerSteps.length ? card.ownerSteps.join('\n') : null,
+        options: [
+          {
+            keyNum: 1,
+            label: t('mainConv.dock.approve'),
+            primary: true,
+            disabled: busy,
+            onSelect: () => void runScopedApprovalAction(busyKey, () => api.stewardApprovePlan(card.planId)),
+          },
+          {
+            keyNum: 2,
+            label: t('mainConv.decision.rejectEsc', t('common.cancel')),
+            isEsc: true,
+            disabled: busy,
+            onSelect: () => void runScopedApprovalAction(busyKey, () => api.stewardRejectPlan(card.planId)),
+          },
+        ],
+        coreProposal: null,
+      };
+    }
+    if (card.kind === 'review_escalated') {
+      const busyKey = `review:${card.taskId}`;
+      const busy = approvalBusySet.has(busyKey);
+      return {
+        title: card.title,
+        sourceLabel: t('mainConv.dock.status.reviewing'),
+        sourceThreadId: card.threadId ?? null,
+        preview: card.summary || null,
+        options: [
+          {
+            keyNum: 1,
+            label: t('mainConv.dock.acceptReview'),
+            primary: true,
+            disabled: busy,
+            onSelect: () =>
+              void runScopedApprovalAction(busyKey, () =>
+                api.stewardReviewTask(card.taskId, { action: 'accept' }),
+              ),
+          },
+          {
+            keyNum: 2,
+            label: t('mainConv.decision.rejectEsc', t('mainConv.dock.reworkReview')),
+            isEsc: true,
+            disabled: busy,
+            onSelect: () =>
+              void runScopedApprovalAction(busyKey, () =>
+                api.stewardReviewTask(card.taskId, { action: 'rework' }),
+              ),
+          },
+        ],
+        coreProposal: null,
+      };
+    }
+    if (card.kind === 'thread_input') {
+      return {
+        title: card.title,
+        sourceLabel: t('mainConv.decision.subtaskSource', card.threadTitle),
+        sourceThreadId: card.threadId,
+        preview: null,
+        options: [
+          {
+            keyNum: 1,
+            label: `${t('mainConv.dock.goHandle')} ↗`,
+            primary: true,
+            onSelect: () => onOpenThread(card.threadId),
+          },
+        ],
+        coreProposal: null,
+      };
+    }
+    if (card.kind === 'free_text_question') {
+      const busyKey = `question:${card.threadId}`;
+      const busy = approvalBusySet.has(busyKey);
+      return {
+        title: card.question,
+        sourceLabel: t('mainConv.decision.subtaskSource', card.threadTitle),
+        sourceThreadId: card.threadId,
+        preview: null,
+        options: [
+          {
+            keyNum: 1,
+            label: `${t('mainConv.dock.goHandle')} ↗`,
+            primary: true,
+            onSelect: () => onOpenThread(card.threadId),
+          },
+          {
+            keyNum: 2,
+            label: t('mainConv.decision.rejectEsc', t('app.dismiss')),
+            isEsc: true,
+            disabled: busy,
+            onSelect: () =>
+              void runScopedApprovalAction(busyKey, () =>
+                api.stewardDismissFreeTextQuestion(card.threadId),
+              ),
+          },
+        ],
+        coreProposal: null,
+      };
+    }
+    if (card.kind === 'supervision_alert') {
+      const busyKey = `alert:${card.threadId}`;
+      const busy = approvalBusySet.has(busyKey);
+      return {
+        title: card.summary,
+        sourceLabel: t('mainConv.decision.subtaskSource', card.threadTitle),
+        sourceThreadId: card.threadId,
+        preview: card.detail || null,
+        options: [
+          {
+            keyNum: 1,
+            label: `${t('mainConv.dock.openChild')} ↗`,
+            primary: true,
+            onSelect: () => onOpenThread(card.threadId),
+          },
+          {
+            keyNum: 2,
+            label: t('mainConv.decision.rejectEsc', t('app.dismiss')),
+            isEsc: true,
+            disabled: busy,
+            onSelect: () =>
+              void runScopedApprovalAction(busyKey, () =>
+                api.stewardDismissAlert(card.threadId),
+              ),
+          },
+        ],
+        coreProposal: null,
+      };
+    }
+    if (card.kind === 'core_action_proposal') {
+      return {
+        title: card.summary,
+        sourceLabel: t('mainConv.dock.approvals'),
+        sourceThreadId: null,
+        preview: null,
+        options: [],
+        coreProposal: card,
+      };
+    }
+    return null;
+  }, [inlineDecision, activeDecisionCard, approvalBusySet, api, state, onOpenThread]);
+
+  const showInlineDecisionCard = Boolean(inlineDecision && inlineDecisionMeta && (!openTab || openTab === 'approvals'));
+  const decisionOptsRef = useRef<InlineDecisionOption[]>([]);
+  decisionOptsRef.current = showInlineDecisionCard && inlineDecisionMeta ? inlineDecisionMeta.options : [];
+
+  // Keyboard shortcuts 1 / 2 / 3 and Esc for the active inline decision card (safe outside text inputs/modals).
+  useEffect(() => {
+    if (!showInlineDecisionCard || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      const active = document.activeElement as HTMLElement | null;
+      if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT' || active.tagName === 'SELECT' || active.isContentEditable)) {
+        return;
+      }
+      if (
+        document.querySelector(
+          '[role="dialog"], .menu-float, .pop-panel, .wb-right-drawer, .dock-panel, .files-panel, .terminal-panel, .git-panel, .trace-panel',
+        )
+      ) {
+        return;
+      }
+      const opts = decisionOptsRef.current;
+      if (e.key === 'Escape') {
+        const escOpt = opts.find((o) => o.isEsc && !o.disabled);
+        if (escOpt) {
+          e.preventDefault();
+          e.stopPropagation();
+          escOpt.onSelect();
+        }
+        return;
+      }
+      if (e.key === '1' || e.key === '2' || e.key === '3') {
+        const match = opts.find((o) => String(o.keyNum) === e.key && !o.disabled);
+        if (match) {
+          e.preventDefault();
+          e.stopPropagation();
+          match.onSelect();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showInlineDecisionCard]);
+
   return (
     <section
-      className="main-dock"
+      className={`main-dock${inlineDecision ? ' is-inline' : ''}`}
       data-goal-id={goalId}
       data-thread-id={thread.id}
       aria-label={t('mainConv.dock.label')}
     >
-      {approvalCards.length > 0 && openTab !== 'approvals' && (
+      {showInlineDecisionCard && inlineDecisionMeta && (
+        <article
+          className="wb-decision-card"
+          data-testid="wb-inline-decision-card"
+          aria-label={t('mainConv.dock.approvals')}
+        >
+          {currentApproval.notice && (
+            <p className="main-dock-note" role="status">{currentApproval.notice}</p>
+          )}
+          {currentApproval.error && (
+            <p className="main-dock-error" role="alert">{currentApproval.error}</p>
+          )}
+          {inlineDecisionMeta.coreProposal ? (
+            <CoreActionProposalCard
+              proposal={toCoreActionProposal(inlineDecisionMeta.coreProposal)}
+              token={token}
+              onChanged={reloadNow}
+              onOpenGoal={onOpenGoal}
+              onDismiss={(proposalId) =>
+                runScopedApprovalAction(`proposal:${proposalId}`, () =>
+                  api.stewardDismissCoreAction(proposalId),
+                )
+              }
+            />
+          ) : (
+            <>
+              <div className="wb-decision-head">
+                <div className="wb-decision-heading">
+                  <div className="wb-decision-title">{inlineDecisionMeta.title}</div>
+                  <div className="wb-decision-sub">
+                    {inlineDecisionMeta.sourceThreadId ? (
+                      <button
+                        type="button"
+                        className="wb-decision-source-btn"
+                        data-testid="wb-decision-open-source"
+                        onClick={() => onOpenThread(inlineDecisionMeta.sourceThreadId!)}
+                      >
+                        {inlineDecisionMeta.sourceLabel} ↗
+                      </button>
+                    ) : (
+                      <span>{inlineDecisionMeta.sourceLabel}</span>
+                    )}
+                  </div>
+                </div>
+                {approvalCards.length > 1 && (
+                  <div className="wb-decision-pager">
+                    <button
+                      type="button"
+                      className="wb-decision-pager-btn"
+                      aria-label={t('mainConv.decision.prev')}
+                      disabled={activeDecisionIdx === 0}
+                      onClick={() => setDecisionIdx(Math.max(0, activeDecisionIdx - 1))}
+                    >
+                      ‹
+                    </button>
+                    <span>{t('mainConv.decision.counter', activeDecisionIdx + 1, approvalCards.length)}</span>
+                    <button
+                      type="button"
+                      className="wb-decision-pager-btn"
+                      aria-label={t('mainConv.decision.next')}
+                      disabled={activeDecisionIdx >= approvalCards.length - 1}
+                      onClick={() => setDecisionIdx(Math.min(approvalCards.length - 1, activeDecisionIdx + 1))}
+                    >
+                      ›
+                    </button>
+                  </div>
+                )}
+              </div>
+              {inlineDecisionMeta.preview && (
+                <div className="wb-decision-preview">{inlineDecisionMeta.preview}</div>
+              )}
+              <div className="wb-decision-options">
+                {inlineDecisionMeta.options.map((opt) => (
+                  <button
+                    key={opt.keyNum}
+                    type="button"
+                    className={`wb-decision-opt${opt.primary ? ' is-primary' : ''}`}
+                    data-testid={`wb-decision-opt-${opt.keyNum}`}
+                    disabled={opt.disabled}
+                    onClick={opt.onSelect}
+                  >
+                    <span className="wb-decision-num" aria-hidden="true">{opt.keyNum}</span>
+                    <span>{opt.label}</span>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+        </article>
+      )}
+
+      {!inlineDecision && approvalCards.length > 0 && openTab !== 'approvals' && (
         <div className="main-dock-alert" role="status" data-testid="main-dock-approval-banner">
           <span className="main-dock-alert-dot" aria-hidden="true" />
           <span className="main-dock-alert-text">
@@ -427,7 +789,7 @@ export function MainConversationDock({
         </div>
       )}
 
-      {openTab && (
+      {openTab && !(inlineDecision && openTab === 'approvals') && (
         <div className="main-dock-tray" data-testid={`main-dock-tray-${openTab}`}>
           <div className="main-dock-tray-head">
             <span className="main-dock-tray-title">
@@ -825,79 +1187,278 @@ export function MainConversationDock({
         </div>
       )}
 
-      <div className="main-dock-strip">
-        <div className="main-dock-capsules" role="tablist" aria-label={t('mainConv.dock.label')}>
-          <button
-            ref={(el) => { tabRefs.current.approvals = el; }}
-            type="button"
-            role="tab"
-            aria-selected={openTab === 'approvals'}
-            className={`main-dock-capsule${openTab === 'approvals' ? ' active' : ''}${approvalCards.length > 0 ? ' has-attention' : ''}`}
-            data-testid="main-dock-tab-approvals"
-            onClick={() => toggleTab('approvals')}
-          >
-            <span
-              className={`main-dock-cap-dot ${approvalCards.length > 0 ? 'is-att' : 'is-idle'}`}
-              aria-hidden="true"
-            />
-            <span>{t('mainConv.dock.approvals')}</span>
-            {approvalCards.length > 0 && (
-              <span className="main-dock-count is-attention">{approvalCards.length}</span>
-            )}
-          </button>
+      {!inlineDecision && (
+        <div className="main-dock-strip">
+          <div className="main-dock-capsules" role="tablist" aria-label={t('mainConv.dock.label')}>
+            <button
+              ref={(el) => { tabRefs.current.approvals = el; }}
+              type="button"
+              role="tab"
+              aria-selected={openTab === 'approvals'}
+              className={`main-dock-capsule${openTab === 'approvals' ? ' active' : ''}${approvalCards.length > 0 ? ' has-attention' : ''}`}
+              data-testid="main-dock-tab-approvals"
+              onClick={() => toggleTab('approvals')}
+            >
+              <span
+                className={`main-dock-cap-dot ${approvalCards.length > 0 ? 'is-att' : 'is-idle'}`}
+                aria-hidden="true"
+              />
+              <span>{t('mainConv.dock.approvals')}</span>
+              {approvalCards.length > 0 && (
+                <span className="main-dock-count is-attention">{approvalCards.length}</span>
+              )}
+            </button>
 
-          <button
-            ref={(el) => { tabRefs.current.dispatch = el; }}
-            type="button"
-            role="tab"
-            aria-selected={openTab === 'dispatch'}
-            className={`main-dock-capsule${openTab === 'dispatch' ? ' active' : ''}`}
-            data-testid="main-dock-tab-dispatch"
-            onClick={() => toggleTab('dispatch')}
-          >
-            {inProgressTasks.length > 0 && (
-              <svg className="main-dock-cap-arc" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                <path d="M2.2 6.6A4 4 0 0 0 6.8 9.8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-              </svg>
-            )}
-            <span>{t('mainConv.dock.inProgress')}</span>
-            {inProgressTasks.length > 0 && (
-              <span className="main-dock-count is-live">{inProgressTasks.length}</span>
-            )}
-          </button>
+            <button
+              ref={(el) => { tabRefs.current.dispatch = el; }}
+              type="button"
+              role="tab"
+              aria-selected={openTab === 'dispatch'}
+              className={`main-dock-capsule${openTab === 'dispatch' ? ' active' : ''}`}
+              data-testid="main-dock-tab-dispatch"
+              onClick={() => toggleTab('dispatch')}
+            >
+              {inProgressTasks.length > 0 && (
+                <svg className="main-dock-cap-arc" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                  <path d="M2.2 6.6A4 4 0 0 0 6.8 9.8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                </svg>
+              )}
+              <span>{t('mainConv.dock.inProgress')}</span>
+              {inProgressTasks.length > 0 && (
+                <span className="main-dock-count is-live">{inProgressTasks.length}</span>
+              )}
+            </button>
 
-          <button
-            ref={(el) => { tabRefs.current.done = el; }}
-            type="button"
-            role="tab"
-            aria-selected={openTab === 'done'}
-            className={`main-dock-capsule${openTab === 'done' ? ' active' : ''}`}
-            data-testid="main-dock-tab-done"
-            onClick={() => toggleTab('done')}
-          >
-            {doneTasks.length > 0 && (
-              <span className="main-dock-cap-dot is-moss" aria-hidden="true" />
-            )}
-            <span>{t('mainConv.dock.done')}</span>
-            {doneTasks.length > 0 && <span className="main-dock-count">{doneTasks.length}</span>}
-          </button>
+            <button
+              ref={(el) => { tabRefs.current.done = el; }}
+              type="button"
+              role="tab"
+              aria-selected={openTab === 'done'}
+              className={`main-dock-capsule${openTab === 'done' ? ' active' : ''}`}
+              data-testid="main-dock-tab-done"
+              onClick={() => toggleTab('done')}
+            >
+              {doneTasks.length > 0 && (
+                <span className="main-dock-cap-dot is-moss" aria-hidden="true" />
+              )}
+              <span>{t('mainConv.dock.done')}</span>
+              {doneTasks.length > 0 && <span className="main-dock-count">{doneTasks.length}</span>}
+            </button>
 
-          <button
-            ref={(el) => { tabRefs.current.todos = el; }}
-            type="button"
-            role="tab"
-            aria-selected={openTab === 'todos'}
-            className={`main-dock-capsule${openTab === 'todos' ? ' active' : ''}`}
-            data-testid="main-dock-tab-todos"
-            onClick={() => toggleTab('todos')}
-          >
-            <span>{t('mainConv.dock.todos')}</span>
-            {openTodosCount !== null && openTodosCount > 0 && (
-              <span className="main-dock-count">{openTodosCount}</span>
-            )}
-          </button>
+            <button
+              ref={(el) => { tabRefs.current.todos = el; }}
+              type="button"
+              role="tab"
+              aria-selected={openTab === 'todos'}
+              className={`main-dock-capsule${openTab === 'todos' ? ' active' : ''}`}
+              data-testid="main-dock-tab-todos"
+              onClick={() => toggleTab('todos')}
+            >
+              <span>{t('mainConv.dock.todos')}</span>
+              {openTodosCount !== null && openTodosCount > 0 && (
+                <span className="main-dock-count">{openTodosCount}</span>
+              )}
+            </button>
+          </div>
         </div>
-      </div>
+      )}
     </section>
+  );
+}
+
+export interface ComposerOptionRow {
+  key: string;
+  label: string;
+  control: ReactNode;
+}
+
+export interface ComposerOptionsPopoverProps {
+  label?: string;
+  openSignal?: number;
+  hasRows: boolean;
+  rows: (ctx: { close: () => void; openedBySignal: boolean }) => Array<ComposerOptionRow | false | null | undefined>;
+}
+
+function ComposerOptionsBody({
+  rows,
+  close,
+  openedBySignal,
+  onUnmount,
+}: {
+  rows: ComposerOptionsPopoverProps['rows'];
+  close: () => void;
+  openedBySignal: boolean;
+  onUnmount: () => void;
+}) {
+  useEffect(() => onUnmount, [onUnmount]);
+  const visibleRows = rows({ close, openedBySignal }).filter(
+    (row): row is ComposerOptionRow => Boolean(row),
+  );
+  if (visibleRows.length === 0) return null;
+  return (
+    <div className="wb-options-list" data-testid="composer-options-panel">
+      {visibleRows.map((row) => (
+        <div key={row.key} className="wb-option-row" data-option-key={row.key}>
+          <span className="wb-option-label">{row.label}</span>
+          <span className="wb-option-control">{row.control}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Quiet 12px sliders button beneath the composer holding low-frequency controls inside one pure-white 1px popover. */
+export function ComposerOptionsPopover({
+  label,
+  openSignal,
+  hasRows,
+  rows,
+}: ComposerOptionsPopoverProps) {
+  const [internalSignal, setInternalSignal] = useState(0);
+  const [openedBySignal, setOpenedBySignal] = useState(false);
+  const lastSignalRef = useRef(openSignal ?? 0);
+
+  useEffect(() => {
+    const next = openSignal ?? 0;
+    if (next > lastSignalRef.current) {
+      lastSignalRef.current = next;
+      setOpenedBySignal(true);
+      setInternalSignal((n) => n + 1);
+    }
+  }, [openSignal]);
+
+  const resetSignal = useCallback(() => setOpenedBySignal(false), []);
+
+  if (!hasRows) return null;
+  const triggerText = label ?? t('mainConv.footer.options');
+
+  return (
+    <span className="wb-foot-options" data-testid="composer-options-trigger">
+      <Popover
+        label={triggerText}
+        align="start"
+        placement="above"
+        openSignal={internalSignal}
+        panelClassName="wb-options-panel"
+        triggerClassName="wb-foot-btn wb-foot-options-btn"
+        triggerLabel={triggerText}
+        triggerTitle={triggerText}
+        trigger={<IconSliders size={12} />}
+      >
+        {(close) => (
+          <ComposerOptionsBody
+            rows={rows}
+            close={close}
+            openedBySignal={openedBySignal}
+            onUnmount={resetSignal}
+          />
+        )}
+      </Popover>
+    </span>
+  );
+}
+
+export interface LoopComposerFooterProps {
+  state: LoopMatterState;
+  attention: LoopxAttention | undefined;
+  agentSlot?: ReactNode;
+  modelSlot?: ReactNode;
+  usageSlot?: ReactNode;
+  workspaceLabel?: string;
+  onOpenSupervision: () => void;
+  onOpenSubtasks: () => void;
+  onOpenTodos: () => void;
+}
+
+/** Quiet 11.5px single-line status strip beneath the composer; low-frequency controls fold into the sliders popover. */
+export function LoopComposerFooter({
+  state,
+  attention,
+  agentSlot,
+  modelSlot,
+  usageSlot,
+  workspaceLabel,
+  onOpenSupervision,
+  onOpenSubtasks,
+  onOpenTodos,
+}: LoopComposerFooterProps) {
+  const pendingCount = state.approvalCards.length;
+  const activeGrantCount = state.activeGrantsByTaskId.size;
+  const isSupervising =
+    state.globalSupervisionEnabled && (activeGrantCount > 0 || Boolean(state.standingIntent)) && pendingCount === 0;
+  const supLabel =
+    pendingCount > 0
+      ? t('mainConv.decision.supervisionPaused')
+      : isSupervising
+        ? t('mainConv.decision.supervisionOn')
+        : t('mainConv.decision.supervisionOff');
+  const openTodos = attention ? attention.userTodos.open + attention.agentTodos.open : 0;
+  const totalTodos = attention ? attention.userTodos.total + attention.agentTodos.total : 0;
+  const doneTodos = Math.max(0, totalTodos - openTodos);
+  const subtaskCount = state.classifiedTasks.length;
+
+  const todoControl = totalTodos > 0 ? (
+    <button type="button" className="wb-foot-btn" onClick={onOpenTodos}>
+      <span>{t('mainConv.decision.footerTodosFraction', doneTodos, totalTodos)}</span>
+    </button>
+  ) : openTodos > 0 ? (
+    <button type="button" className="wb-foot-btn" onClick={onOpenTodos}>
+      <span>{t('mainConv.decision.footerTodos', openTodos)}</span>
+    </button>
+  ) : null;
+
+  const visibleItems = [
+    agentSlot ? <span key="agent" className="wb-foot-item wb-foot-agent">{agentSlot}</span> : null,
+    modelSlot ? <span key="model" className="wb-foot-item">{modelSlot}</span> : null,
+    workspaceLabel ? <span key="ws" className="wb-foot-item"><span className="wb-foot-ws">{workspaceLabel}</span></span> : null,
+    todoControl ? <span key="todos" className="wb-foot-item">{todoControl}</span> : null,
+  ].filter(Boolean);
+
+  return (
+    <div className="wb-composer-foot" data-testid="wb-composer-foot">
+      <div className="wb-foot-items">{visibleItems}</div>
+      <ComposerOptionsPopover
+        hasRows
+        rows={({ close }) => [
+          {
+            key: 'supervision',
+            label: t('mainConv.footer.supervision'),
+            control: (
+              <button
+                type="button"
+                className="wb-option-action"
+                onClick={() => {
+                  close();
+                  onOpenSupervision();
+                }}
+              >
+                {supLabel}
+              </button>
+            ),
+          },
+          subtaskCount > 0 && {
+            key: 'subtasks',
+            label: t('mainConv.footer.subtasks'),
+            control: (
+              <button
+                type="button"
+                className="wb-option-action"
+                onClick={() => {
+                  close();
+                  onOpenSubtasks();
+                }}
+              >
+                {t('mainConv.decision.footerTasks', subtaskCount)}
+              </button>
+            ),
+          },
+          Boolean(usageSlot) && {
+            key: 'usage',
+            label: t('pickers.contextUsage'),
+            control: <span className="wb-foot-usage">{usageSlot}</span>,
+          },
+        ]}
+      />
+    </div>
   );
 }
