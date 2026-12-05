@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { startDaemon, launchBrowser, openUi, api } from '../harness.mjs';
+import { startDaemon, launchBrowser, openUi, api, startNewThread } from '../harness.mjs';
 
 test('general startup preference is shared, respects recent activity and explicit navigation', async () => {
   const daemon = await startDaemon();
@@ -61,7 +61,7 @@ test('general startup preference is shared, respects recent activity and explici
       await page.locator('.topbar-title', { hasText: 'Latest conversation' }).waitFor();
       // An explicit new-thread action is not undone by subsequent list updates.
       if (mobile) await page.getByRole('button', { name: '打开对话列表', exact: true }).click();
-      await page.locator('.sidebar').getByRole('button', { name: '新对话', exact: true }).click();
+      await startNewThread(page);
       await page.locator('.topbar-title', { hasText: '新对话' }).waitFor();
       await page.goto(`${daemon.base}/#/thread/${older.id}`);
       await page.locator('.topbar-title', { hasText: 'Older pinned conversation' }).waitFor();
