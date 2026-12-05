@@ -4877,7 +4877,9 @@ def test_recovery_waits_for_inflight_capture_without_readmitting(ordinary, monke
         packets = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
         assert sum(packet["method"] == "turn/start" for packet in packets) == 1
         if group:
-            assert provider.topic_writes[0][:2] == (event["chat_id"], event["message_id"])
+            assert provider.topic_writes == []
+            assert not final_message.get("thread_id")
+            assert final_message["chat_id"] == event["chat_id"]
         visible_before = json.dumps(provider.messages, sort_keys=True)
         writes_before = list(provider.writes)
         assert transport.reconcile() == 0
@@ -5435,7 +5437,7 @@ def test_group_model_handoff_cannot_read_or_dispatch_to_a_private_goal(ordinary,
 def test_group_progress_queue_and_stop_remain_in_the_original_topic(ordinary, mentioned_stop):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
     with closing(runtime):
-        roots = [provider.topic(f"running-{i}", "wait for interrupt") for i in range(2)]
+        roots = [{**provider.topic(f"running-{i}", "wait for interrupt"), "chat_mode": "topic"} for i in range(2)]
         for root in roots:
             assert transport.admit("notes-app", root)["status"] == "durably_accepted"
         rows = [next(row for row in transport.core.pending() if row["source"] == lark_private_source(
@@ -5775,8 +5777,11 @@ def test_group_reply_uses_raw_ancestry_when_display_readback_omits_it(ordinary):
         assert transport.admit("notes-app", reply)["status"] == "durably_accepted"
         second = finish_group_turn(runtime, transport, message=reply["content"])
         assert second["session_id"] == first["session_id"]
-        assert all(topic == root["message_id"] for _, topic, _ in provider.topic_writes)
-        assert len([text for _, _, text in provider.topic_writes if text == "Runtime response."]) == 2
+        assert provider.topic_writes == [(reply["chat_id"], root["message_id"], "Runtime response.")]
+        assert [text for _, text in provider.writes if text == "Runtime response."] == [
+            "Runtime response.",
+            "Runtime response.",
+        ]
 
 
 @pytest.mark.parametrize("failure", ["unavailable", "code_error", "wrong_sender", "wrong_chat", "wrong_type", "wrong_root"])
@@ -9740,3 +9745,86 @@ def test_private_progress_edit_and_close_preserve_auto_topic_lane_placement(ordi
         assert closed["stream"]["closed"] is True
         assert closed["stream"]["edit_attempts"] == 2
         assert closed["stream"]["confirmed_text"] == "回答已生成，完整结果将单独发送。"
+
+
+def test_ordinary_group_flat_layout_and_three_point_voice_discipline(ordinary):  # noqa: F811
+    store, runtime, provider, transport = connect_group(ordinary)
+    with closing(runtime):
+        flat_event = provider.topic("flat-root", "wait for interrupt")
+        assert transport.admit("notes-app", flat_event)["status"] == "durably_accepted"
+        row = next(
+            item for item in transport.core.pending()
+            if item["source"] == lark_private_source(
+                provider_ref=transport._binding("notes-app")["provider_ref"],
+                event=flat_event,
+            )
+        )
+        deadline = time.monotonic() + 10
+        while store.load_turn(row["session_id"], row["turn_id"])["status"] != "running":
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+
+        # Queued quote-reply without thread_id emits concise queued ack and stays flat.
+        queued_quote = {
+            **provider.topic("flat-quote", "Follow up without creating a thread"),
+            "root_id": flat_event["message_id"],
+            "parent_id": flat_event["message_id"],
+            "chat_mode": "group",
+        }
+        provider.messages[queued_quote["message_id"]].update(
+            root_id=flat_event["message_id"],
+            parent_id=flat_event["message_id"],
+        )
+        assert transport.admit("notes-app", queued_quote)["status"] == "durably_accepted"
+
+        # Intermediate delta/reasoning must be suppressed in flat ordinary group mode.
+        store.append_event(row["session_id"], row["turn_id"], kind="answer.delta", payload={"text": "Intermediate chatter"})
+        store.append_event(row["session_id"], row["turn_id"], kind="agent.phase", payload={"method": "item/reasoning/textDelta", "label": "thinking"})
+        transport.reconcile()
+        assert all("Intermediate chatter" not in text for _, text in provider.writes)
+        assert any(text == "已收到，这条已排队。" for _, text in provider.writes)
+        assert all("--reply-in-thread" not in call for call in provider.calls)
+        assert provider.topic_writes == []
+
+        stop = {
+            **provider.topic("flat-stop", "@notes-app /stop"),
+            "root_id": flat_event["message_id"],
+            "parent_id": flat_event["message_id"],
+            "chat_mode": "group",
+        }
+        provider.messages[stop["message_id"]].update(
+            root_id=flat_event["message_id"],
+            parent_id=flat_event["message_id"],
+            body={"content": json.dumps({"text": "@_user_1 /stop"})},
+            mentions=[{"key": "@_user_1", "name": "notes-app", "id": "ou_notes_app_bot"}],
+        )
+        assert transport.admit("notes-app", stop)["status"] == "command_recorded"
+        assert runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=10)["status"] == "interrupted"
+
+        finish_group_turn(runtime, transport, message=queued_quote["content"])
+        assert provider.topic_writes == []
+        assert all("Intermediate chatter" not in text for _, text in provider.writes)
+        assert any(text == "已收到，这条已排队。" for _, text in provider.writes)
+        assert any(text == "本次执行已停止。" for _, text in provider.writes)
+        assert any(text == "Runtime response." for _, text in provider.writes)
+
+        # Explicit reply inside an existing thread (thread_id present) preserves thread placement + progress.
+        threaded_event = provider.topic("threaded-follow", "wait for interrupt", root=flat_event["message_id"])
+        assert transport.admit("notes-app", threaded_event)["status"] == "durably_accepted"
+        t_row = next(
+            item for item in transport.core.pending()
+            if item["request_ref"] == identity_ref(
+                transport._binding("notes-app")["provider_ref"],
+                threaded_event["message_id"],
+            )
+        )
+        deadline = time.monotonic() + 10
+        while store.load_turn(t_row["session_id"], t_row["turn_id"])["status"] != "running":
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+        store.append_event(t_row["session_id"], t_row["turn_id"], kind="answer.delta", payload={"text": "Threaded progress"})
+        transport.reconcile()
+        assert any(root_id == flat_event["message_id"] and "Threaded progress" in text for _, root_id, text in provider.topic_writes)
+        t_stop = provider.topic("threaded-stop", "/stop", root=flat_event["message_id"])
+        assert transport.admit("notes-app", t_stop)["status"] == "command_recorded"
+        assert runtime.wait_for_turn(session_id=t_row["session_id"], turn_id=t_row["turn_id"], timeout_sec=10)["status"] == "interrupted"

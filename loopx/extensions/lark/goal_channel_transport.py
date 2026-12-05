@@ -174,8 +174,8 @@ def call(
         # folding it into a bare failure the callers would read as a verdict.
         return {"returncode": 1, "stdout": "", "stderr": "", "timed_out": True}
     except (OSError, subprocess.SubprocessError):
-        # The command never started, so no provider write can have happened.
-        return {"returncode": 1, "stdout": "", "stderr": "", "spawn_failed": True}
+        # A wrapper can fail after dispatch. Only the launcher can attest that nothing started.
+        return {"returncode": 1, "stdout": "", "stderr": ""}
 
 
 def profile_args(profile: str | None) -> list[str]:

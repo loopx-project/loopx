@@ -8,6 +8,7 @@ import { GoalLifecycle } from '../src/components/GoalLifecycle.js';
 import { LoopxGoalGroup } from '../src/components/LoopxGoalGroup.js';
 import { StewardOverview } from '../src/components/StewardOverview.js';
 import type { Thread } from '../src/api.js';
+import type { GoalSection } from '../src/loopx/goal-navigation.js';
 import type { LoopxAttention, LoopxGoal } from '../src/loopx/status.js';
 import { t } from '../src/i18n/index.js';
 
@@ -235,7 +236,7 @@ test('opening a Goal files link expands LoopxGoalGroup and reads files once even
   let renderer: ReactTestRenderer | undefined;
   let focusSeq = 0;
   let remembered: { threadId: string; expanded: boolean; focusSeq: number } | null = { threadId: 't1', expanded: false, focusSeq: 0 };
-  let focus: { threadId: string | null; goalId: string | null; section?: 'files' | 'overview' | 'tasks' | 'acceptance' | 'conversations' | null; seq: number } | null = null;
+  let focus: { threadId: string | null; goalId: string | null; section?: GoalSection | null; seq: number } | null = null;
   const renderGroup = async () => {
     const initiallyExpanded = resolveGoalDetailsExpanded({
       threadId: 't1',
@@ -343,7 +344,7 @@ test('switching from thread A files link to thread B and manually expanding B ke
   let renderer: ReactTestRenderer | undefined;
   let focusSeq = 0;
   let remembered: { threadId: string; expanded: boolean; focusSeq: number } | null = null;
-  let focus: { threadId: string | null; goalId: string | null; section?: 'files' | 'overview' | 'tasks' | 'acceptance' | 'conversations' | null; seq: number } | null = null;
+  let focus: { threadId: string | null; goalId: string | null; section?: GoalSection | null; seq: number } | null = null;
 
   const renderFor = async (threadId: 'tA' | 'tB') => {
     const thread = threadsById[threadId]!;

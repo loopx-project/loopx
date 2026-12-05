@@ -9,11 +9,12 @@ import { GoalLifecycle } from './GoalLifecycle';
 import { IconCrab } from './icons';
 
 /** The current Goal stays compact and can be managed without leaving the conversation. */
-export function LoopxGoalGroup({ token, thread, goal, attention, onChanged, threads = [thread], onBrowseFiles = () => {}, initiallyExpanded = false, onExpandedChange, section = null }: {
+export function LoopxGoalGroup({ token, thread, goal, attention, onChanged, threads = [thread], onBrowseFiles = () => {}, initiallyExpanded = false, onExpandedChange, section = null, reportId = null }: {
   token: string | undefined; thread: Thread; goal?: LoopxGoal; attention?: LoopxAttention;
   onChanged: () => void; threads?: Thread[]; onBrowseFiles?: (threadId: string) => void; initiallyExpanded?: boolean; onExpandedChange?: (threadId: string, expanded: boolean) => void;
   /** The section a link named, open when the details open with it. */
   section?: GoalSection | null;
+  reportId?: string | null;
 }) {
   const info = thread.loopxInfo;
   const bound = Boolean(goalOf(thread));
@@ -68,7 +69,7 @@ export function LoopxGoalGroup({ token, thread, goal, attention, onChanged, thre
         {goal && (goal.activationState === 'active' || goal.activationState === 'stopped') && <GoalLifecycle token={token} goal={goal} onChanged={changed} />}
         <button type="button" className="overview-more loopx-group-open" aria-expanded={expanded} onClick={() => toggleExpanded(!expanded)}>{t(expanded ? 'loopx.panel.closeGoal' : 'loopx.panel.openGoal')}</button>
       </div>
-      {expanded && <GoalDetails key={info.goalId} token={token} goalId={info.goalId} goal={goal} threads={threads} refreshKey={revision} onBrowseFiles={onBrowseFiles} onOpenConversation={() => toggleExpanded(false)} section={expanded ? section : null} />}
+      {expanded && <GoalDetails key={info.goalId} token={token} goalId={info.goalId} goal={goal} threads={threads} refreshKey={revision} onBrowseFiles={onBrowseFiles} onOpenConversation={() => toggleExpanded(false)} section={expanded ? section : null} reportId={expanded ? reportId : null} onChanged={changed} />}
     </div>}
   </section>;
 }

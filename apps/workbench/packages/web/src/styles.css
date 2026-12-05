@@ -13711,6 +13711,14 @@ body:has(.chat-home) .pet { visibility: hidden; }
 .personal-setting-line small.personal-talk-hint, small.personal-talk-hint { display: block; margin: 2px 0 10px; color: var(--faint); font-size: 12px; line-height: 1.6; }
 .desk-signals-note { margin: 6px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
 .desk-signals-note.problem { color: var(--warn); }
+.worker-review-matters { padding: 12px 14px; }
+.topbar-chip.worker-review-entry { pointer-events: auto; cursor: pointer; }
+.worker-review-matters h3 { margin: 0 0 6px; font-size: 13px; }
+.worker-review-matters .desk-subscriptions-toggle { min-height: 38px; flex-wrap: wrap; text-align: start; color: var(--text); overflow-wrap: anywhere; }
+.worker-review-matters .desk-signals > ul { max-height: min(42dvh, 360px); overflow: auto; }
+.worker-review-matters .desk-signal-row { flex-wrap: wrap; }
+.worker-review-matters .desk-signal-summary { flex-basis: 100%; white-space: normal; overflow-wrap: anywhere; }
+.matter-signal-pages { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .desk-subscriptions.desk-signals > ul > li { display: block; color: var(--muted); }
 .desk-signal-row { display: flex; align-items: center; gap: 6px 10px; min-width: 0; }
 .desk-signals time { flex: none; color: var(--faint); }

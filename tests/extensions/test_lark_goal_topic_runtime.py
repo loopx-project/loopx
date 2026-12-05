@@ -202,7 +202,8 @@ def _reply_runner(state: dict[str, Any]):
             if "--dry-run" not in args:
                 mid = payload["data"]["message_id"]
                 state.setdefault("messages", {})[mid] = {
-                    "message_id": mid, "msg_type": state["reply_type"],
+                    "message_id": mid, "chat_id": "oc_public_fixture",
+                    "msg_type": state["reply_type"],
                     "body": {"content": state["reply_content"]},
                 }
         elif "+messages-mget" in args:
@@ -214,6 +215,7 @@ def _reply_runner(state: dict[str, Any]):
                     "items": [
                         {
                             "message_id": "om_reply_fixture",
+                            "chat_id": "oc_public_fixture",
                             "msg_type": state["reply_type"],
                             "body": {"content": state["reply_content"]},
                         }
