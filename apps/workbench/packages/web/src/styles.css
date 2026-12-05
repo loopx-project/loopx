@@ -401,19 +401,19 @@
  */
 [data-palette='codex'] {
   --p-bg: #ffffff;
-  --p-side: #f8f8f7;
-  --p-fg: #1c1c21;
-  --p-dim: #6e6e77;
-  --p-accent: #1c1c21;
+  --p-side: #f5f4f7;
+  --p-fg: #18181b;
+  --p-dim: #6e6e78;
+  --p-accent: #18181b;
   --p-accent-fg: #ffffff;
 }
 
 [data-palette='codex'][data-theme='dark'] {
   --p-bg: #1b1a1f;
   --p-side: #1b1a1f;
-  --p-fg: #ededf1;
-  --p-dim: #8e8e98;
-  --p-accent: #ededf1;
+  --p-fg: #ededf0;
+  --p-dim: #93929d;
+  --p-accent: #ededf0;
   --p-accent-fg: #1b1a1f;
 }
 
@@ -479,25 +479,31 @@
    terracotta ring a selected control wears. The :not is only there to out-rank the mixing above. */
 [data-palette='codex']:not([data-palette='paper']) {
   --surface: #ffffff;
-  --surface-2: #f8f8fa;
-  --border: #eaeae8;
-  --border-strong: #dedee3;
-  --hover: rgba(28, 28, 33, 0.045);
-  --active: #eae9ec;
-  --user-bg: #f2f2f4;
-  --code-bg: #f5f5f7;
-  --shadow-selected: inset 0 0 0 1px #dedee3;
+  --surface-2: #f9f9fb;
+  --faint: #9898a3;
+  --border: #eae9ef;
+  --border-strong: #dcdbe3;
+  --hover: rgba(24, 24, 27, 0.04);
+  --active: #e7e6eb;
+  --user-bg: #f1f1f4;
+  --code-bg: #f9f9fb;
+  --warn: #c76b30;
+  --below: #ffffff;
+  --shadow-selected: inset 0 0 0 1px #dcdbe3;
 }
 
 [data-palette='codex'][data-theme='dark']:not([data-palette='paper']) {
-  --surface: #222127;
-  --surface-2: #25242b;
+  --below: #1b1a1f;
+  --surface: #232227;
+  --surface-2: #1f1f24;
+  --faint: #64636e;
   --border: #2a2930;
-  --border-strong: #35343d;
-  --hover: rgba(255, 255, 255, 0.05);
-  --active: #29282d;
-  --user-bg: #292830;
-  --code-bg: #24232a;
+  --border-strong: #393842;
+  --hover: rgba(255, 255, 255, 0.045);
+  --active: #29282e;
+  --user-bg: #2d2c33;
+  --code-bg: #1f1f24;
+  --warn: #d9874c;
 }
 
 /* Only the Codex light composer shares its canvas. Other palettes and dark mode
@@ -1233,11 +1239,6 @@ html.list-open body {
   height: 32px;
   flex-shrink: 0;
 }
-
-/* The brand tile follows the theme: paper ink on light, light ink on dark. */
-.brand-icon.loo-dark { display: none; }
-[data-theme='dark'] .brand-icon.loo-light { display: none; }
-[data-theme='dark'] .brand-icon.loo-dark { display: block; }
 
 .sidebar-search {
   width: 100%;
@@ -15658,10 +15659,7 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   padding: 64px 0 calc(116px + 6vh);
   text-align: center;
 }
-.steward-greeting-mark { font-size: 0; line-height: 0; opacity: 0.92; margin-bottom: 2px; }
-.steward-greeting-mark .loo-dark { display: none; }
-[data-theme='dark'] .steward-greeting-mark .loo-light { display: none; }
-[data-theme='dark'] .steward-greeting-mark .loo-dark { display: inline; }
+.steward-greeting-mark { display: inline-flex; align-items: center; justify-content: center; margin-bottom: 2px; }
 .steward-greeting h2 { margin: 0; font-size: 19px; font-weight: 600; letter-spacing: -0.02em; }
 .steward-greeting-asks { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 6px; }
 .steward-ask {

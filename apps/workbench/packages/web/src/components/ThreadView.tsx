@@ -2,7 +2,7 @@ import { referencePreview, splitReferences, withReferences } from '../context-re
 import { parseReferenceDraft } from '../reference-drafts';
 import { ReferenceChips } from './ContextReferences';
 import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../scroll-anchor';
-import { MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
+import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
 import { ApiError, type Api } from '../api';
 import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type ResourceKind, type WorkFiles } from '../history';
@@ -28,6 +28,7 @@ import {
   buildTimeline,
   diffsOf,
   type DetailRef,
+  clockLabel,
   compactionLabel,
   durationLabel,
   firstSentence,
@@ -174,7 +175,6 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
     ...(onQuote ? [{ key: 'quote', label: t('references.quote'), icon: IconQuote, run: () => onQuote(text, turnId, historyThreadId) }] : []),
     ...(onHandToAssistant ? [{ key: 'assistant', label: t('messageActions.assistant'), icon: IconSparkle, run: () => onHandToAssistant(text, turnId, historyThreadId) }] : []),
     ...(onMessageContext ? [{ key: 'context', label: t('messageActions.context'), icon: IconPaperclip, run: () => onMessageContext(text, turnId, historyThreadId) }] : []),
-    ...(onFork && (forkAnyTurn || turnId === items[items.length - 1]?.turnId) ? [{ key: 'fork', label: t('sidebar.fork'), icon: IconFork, run: () => onFork(forkAnyTurn ? turnId : undefined) }] : []),
     ...(onHandoff ? [{ key: 'handoff', label: t('actions.handoffContinue'), icon: IconHandover, run: () => onHandoff() }] : []),
     { key: 'select', label: t('messageActions.select'), icon: IconRead, run: () => setSelection({ text, turnId }) },
     ...(element?.querySelector('.message-edit-btn') ? [{ key: 'edit', label: t('view.editMessage'), icon: IconEdit, run: () => element.querySelector<HTMLButtonElement>('.message-edit-btn')?.click() }] : []),
@@ -430,25 +430,31 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
             </div>
           );
         }
-        case 'actions': {
-          const moreActions = [
-            ...actionsFor(item.text, item.turnId).filter((a) => a.key !== 'fork'),
-            ...(onFork && (forkAnyTurn || item.key === lastActionsKey)
-              ? [{
-                  key: 'fork',
-                  label: item.key === lastActionsKey ? t('view.forkLast') : t('view.forkHere'),
-                  icon: IconFork,
-                  run: () => onFork(item.key === lastActionsKey ? undefined : item.turnId),
-                }]
-              : []),
-          ];
+        case 'actions':
           return (
             <div key={item.key} className="row message-actions">
               <CopyButton text={item.text} label={t('view.copyAnswer')} />
-              <MessageMore actions={moreActions} />
+              {onQuote && <button type="button" className="quiet-btn" aria-label={t('references.quote')} title={t('references.quote')} onClick={() => onQuote(item.text, item.turnId, historyThreadId)}><IconQuote size={15} /></button>}
+              {actionsFor(item.text, item.turnId).filter(action => action.key === 'assistant' || action.key === 'context').map(action => <MessageActionButton key={action.key} action={action} />)}
+              {onFork && (forkAnyTurn || item.key === lastActionsKey) && (
+                <button
+                  type="button"
+                  className="quiet-btn"
+                  aria-label={t('sidebar.fork')}
+                  title={item.key === lastActionsKey ? t('view.forkLast') : t('view.forkHere')}
+                  onClick={() => onFork(item.key === lastActionsKey ? undefined : item.turnId)}
+                >
+                  <IconFork size={15} />
+                </button>
+              )}
+              <MessageMore actions={actionsFor(item.text, item.turnId)} />
+              {item.at && (
+                <time className="message-time" dateTime={item.at} title={new Date(item.at).toLocaleString('zh-CN')}>
+                  {clockLabel(item.at)}
+                </time>
+              )}
             </div>
           );
-        }
         case 'error': return (
           <ErrorNotice key={item.key} item={item}>
             {item.planExhausted && item === items[items.length - 1] && (takeover || resume) && <div className="exhausted-actions">
@@ -1064,7 +1070,16 @@ function BreakableCode({ children, ...props }: ComponentProps<'code'>) {
   );
 }
 
-const MARKDOWN_COMPONENTS = { pre: CodeBlock, img: MarkdownImage, a: MarkdownLink, div: MarkdownDiv, code: BreakableCode };
+/** Wraps Markdown tables in a rounded hairline frame that scrolls cleanly on narrow screens. */
+function MarkdownTable({ node: _node, ...props }: ComponentProps<'table'> & { node?: unknown }) {
+  return (
+    <div className="md-table-wrap">
+      <table {...props} />
+    </div>
+  );
+}
+
+const MARKDOWN_COMPONENTS = { pre: CodeBlock, img: MarkdownImage, a: MarkdownLink, div: MarkdownDiv, code: BreakableCode, table: MarkdownTable };
 const MARKDOWN_PLUGINS = [remarkGfm, remarkLatexMath, trimAutolinkJunk, preserveNonHtmlTags];
 const QUOTE_REMARK_PLUGINS = [remarkGfm, preserveNonHtmlTags];
 
