@@ -85,7 +85,10 @@ def turn_lane_target(
 ) -> Path:
     """Return the lock target one lane's executing Turn holds."""
 
-    agent_id = turn_lane_agent_id(plan)
+    return _turn_lane_target(runtime_root=runtime_root, goal_id=goal_id, agent_id=turn_lane_agent_id(plan))
+
+
+def _turn_lane_target(*, runtime_root: Path, goal_id: str, agent_id: str) -> Path:
     readable = _LANE_NAME_UNSAFE.sub("_", agent_id)[:64] or TURN_LANE_UNATTRIBUTED_AGENT
     digest = hashlib.sha256(f"{goal_id}\0{agent_id}".encode()).hexdigest()[:12]
     return (
@@ -108,13 +111,19 @@ def turn_lane_singleflight(
     caller reports as the typed refusal instead of running a second executor.
     """
 
-    target = turn_lane_target(runtime_root=runtime_root, goal_id=goal_id, plan=plan)
-    with try_exclusive_file_lock(
-        target,
-        agent_id=turn_lane_agent_id(plan),
-        operation=TURN_LANE_OPERATION,
-    ) as lock_path:
+    with _turn_lane_lock(runtime_root=runtime_root, goal_id=goal_id, plan=plan) as (_, lock_path):
         yield lock_path
+
+
+@contextmanager
+def _turn_lane_lock(
+    *, runtime_root: Path, goal_id: str, plan: Mapping[str, Any]
+) -> Iterator[tuple[Path, Path | None]]:
+    # Resolve the signed owner once for the lock path, holder, and refusal.
+    agent_id = turn_lane_agent_id(plan)
+    target = _turn_lane_target(runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id)
+    with try_exclusive_file_lock(target, agent_id=agent_id, operation=TURN_LANE_OPERATION) as lock_path:
+        yield target, lock_path
 
 
 def _public_holder(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -224,11 +233,9 @@ def single_executor_per_turn_lane(
             goal_id = str(kwargs.get("goal_id") or "")
             if not kwargs.get("execute") or runtime_root is None or not goal_id:
                 return execute_turn(plan, *args, **kwargs)
-            root = Path(runtime_root)
-            target = turn_lane_target(runtime_root=root, goal_id=goal_id, plan=plan)
-            with turn_lane_singleflight(
-                runtime_root=root, goal_id=goal_id, plan=plan
-            ) as held:
+            with _turn_lane_lock(
+                runtime_root=Path(runtime_root), goal_id=goal_id, plan=plan
+            ) as (target, held):
                 if held is not None:
                     return execute_turn(plan, *args, **kwargs)
                 return execution_payload(
