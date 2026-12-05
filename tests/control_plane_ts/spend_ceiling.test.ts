@@ -232,3 +232,66 @@ test("configuring a weaker agent rule is rejected", () => withRoot(async root =>
     /cannot weaken the Goal ceiling/,
   );
 }));
+
+test("admit writes a reservation, replays it, and settle detects a breach", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const input = {
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-1",
+    observed: { unit: "tokens", observed: 20, coverage: "complete" },
+    launch_bound: { unit: "tokens", amount: 60, source: "host", readback_id: "r1" },
+  };
+  const first = await manageSpendCeiling(input);
+  assert.equal((first.decision as Record<string, unknown>).decision, "admit");
+  assert.equal((first.reservation as Record<string, unknown>).state, "reserved");
+  const replay = await manageSpendCeiling(input);
+  assert.equal(replay.replay, true);
+  const read = await manageSpendCeiling({ runtime_root: root, goal_id: goal, operation: "read" });
+  assert.equal((read.outstanding_reserved as unknown[]).length, 1);
+  const settled = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "settle", request_id: "req-1",
+    actual_amount: 75, terminal_evidence: "run usage row appended",
+  });
+  assert.equal((settled.reservation as Record<string, unknown>).state, "breached");
+  assert.equal(settled.reason_code, "spend_reservation_breach");
+  const replayed = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "settle", request_id: "req-1",
+    actual_amount: 75, terminal_evidence: "run usage row appended",
+  });
+  assert.equal(replayed.replayed, true);
+}));
+
+test("a second admission is denied while an unmatched reservation holds headroom", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const first = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-1",
+    observed: { unit: "tokens", observed: 20, coverage: "complete" },
+    launch_bound: { unit: "tokens", amount: 60, source: "host", readback_id: "r1" },
+  });
+  assert.equal((first.decision as Record<string, unknown>).decision, "admit");
+  const second = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-2",
+    observed: { unit: "tokens", observed: 20, coverage: "complete" },
+    launch_bound: { unit: "tokens", amount: 60, source: "host", readback_id: "r2" },
+  });
+  assert.equal((second.decision as Record<string, unknown>).decision, "deny");
+  assert.equal((second.decision as Record<string, unknown>).reason_code, "spend_ceiling_exceeded");
+  const released = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "release", request_id: "req-1",
+    terminal_evidence: "host confirmed the launch never started",
+  });
+  assert.equal((released.reservation as Record<string, unknown>).state, "released");
+  const retried = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-3",
+    observed: { unit: "tokens", observed: 20, coverage: "complete" },
+    launch_bound: { unit: "tokens", amount: 60, source: "host", readback_id: "r3" },
+  });
+  assert.equal((retried.decision as Record<string, unknown>).decision, "admit");
+}));

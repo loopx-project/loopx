@@ -7,8 +7,53 @@ from pathlib import Path
 from typing import Any
 
 from ..control_plane.effect_runtime import effect_runtime_result
-from ..history import load_registry
+from ..control_plane.quota.usage_summary import build_usage_summary
+from ..control_plane.runtime.time import parse_timestamp
+from ..history import load_index_snapshot, load_registry
 from ..paths import resolve_runtime_root
+
+
+def _observed_spend(
+    runtime_root: Path, goal_id: str, unit: str, window: str
+) -> dict[str, Any] | None:
+    """Read observed spend from the existing usage read model.
+
+    An unreadable index is not zero: the caller forwards ``unreadable`` so the
+    policy can fail closed instead of admitting on a hole.
+    """
+    index_path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
+    if not index_path.is_file():
+        return None
+    try:
+        snapshot = load_index_snapshot(
+            index_path,
+            tolerate_undecodable=True,
+            runs_dir=index_path.parent,
+            goal_id=goal_id,
+        )
+    except (OSError, ValueError):
+        return {"unit": unit, "observed": 0, "coverage": "unreadable"}
+    summary = build_usage_summary(
+        {"runs": snapshot.records},
+        parse_timestamp=parse_timestamp,
+        runtime_root=runtime_root,
+    )
+    bucket = summary.get(goal_id) if isinstance(summary.get(goal_id), dict) else summary
+    suffix = "24h" if window == "24h" else "7d"
+    if getattr(snapshot, "undecodable_count", 0):
+        return {"unit": unit, "observed": 0, "coverage": "partial"}
+    if unit == "tokens":
+        observed = int(bucket.get(f"input_tokens_{suffix}") or 0) + int(
+            bucket.get(f"output_tokens_{suffix}") or 0
+        )
+        coverage = "complete" if bucket.get("available", True) else "partial"
+    else:
+        cost = bucket.get(f"cost_usd_{suffix}")
+        if cost is None:
+            return {"unit": "usd", "observed": 0, "coverage": "partial"}
+        observed = float(cost)
+        coverage = "complete"
+    return {"unit": unit, "observed": observed, "coverage": coverage}
 
 
 def _render_spend_ceiling(result: dict[str, Any]) -> str:
@@ -80,6 +125,27 @@ def register_spend_ceiling_command(subparsers: Any, add_format: Any) -> None:
         help="Evaluate observed spend and an optional launch bound without writing.",
     )
     p.add_argument(
+        "--admit",
+        action="store_true",
+        help="Write a reservation when the ceiling admits this launch.",
+    )
+    p.add_argument(
+        "--settle",
+        action="store_true",
+        help="Settle a reservation with the actual spend.",
+    )
+    p.add_argument(
+        "--release",
+        action="store_true",
+        help="Release a reservation with recorded terminal evidence.",
+    )
+    p.add_argument("--request-id", help="Reservation identity for admit, settle and release.")
+    p.add_argument("--actual-amount", type=float, help="Actual spend for --settle.")
+    p.add_argument(
+        "--terminal-evidence",
+        help="Host proof for --settle or --release (never a bare timestamp).",
+    )
+    p.add_argument(
         "--observed-amount",
         type=float,
         help="Caller-supplied observed spend for --preview (use with --observed-unit).",
@@ -127,11 +193,27 @@ def handle_spend_ceiling_command(
             or args.mode is not None
             or args.window is not None
         )
-        if args.preview:
+        operations = [name for name in ("preview", "admit", "settle", "release") if getattr(args, name)]
+        if len(operations) > 1:
+            raise ValueError("choose one of --preview, --admit, --settle or --release")
+        operation_flag = operations[0] if operations else None
+        if operation_flag in {"settle", "release"}:
+            if configuring:
+                raise ValueError("--settle and --release do not configure policy")
+            if args.request_id is None:
+                raise ValueError(f"--{operation_flag} requires --request-id")
+            if operation_flag == "settle" and args.actual_amount is None:
+                raise ValueError("--settle requires --actual-amount")
+            if args.terminal_evidence is None:
+                raise ValueError(f"--{operation_flag} requires --terminal-evidence")
+            operation = operation_flag
+        elif operation_flag in {"preview", "admit"}:
             if configuring or args.execute:
                 raise ValueError("--preview does not write; do not combine it with configuration flags")
             if (args.observed_amount is None) != (args.observed_unit is None):
                 raise ValueError("--observed-amount and --observed-unit go together")
+            if args.admit and args.request_id is None:
+                raise ValueError("--admit requires --request-id")
             bound_flags = (
                 args.launch_bound_amount,
                 args.launch_bound_source,
@@ -141,7 +223,7 @@ def handle_spend_ceiling_command(
                 v is not None for v in bound_flags
             ):
                 raise ValueError("a launch bound requires amount, source and readback id")
-            operation = "preview"
+            operation = operation_flag or "preview"
         elif configuring:
             if args.amount is None and not args.remove:
                 raise ValueError("configuration requires --amount or --remove")
@@ -182,13 +264,25 @@ def handle_spend_ceiling_command(
                     "approve_reduction": args.approve_reduction,
                 }
             )
-        elif operation == "preview":
+        elif operation in {"preview", "admit"}:
             if args.observed_amount is not None:
                 payload["observed"] = {
                     "unit": args.observed_unit,
                     "observed": args.observed_amount,
                     "coverage": args.coverage or "complete",
                 }
+            else:
+                readback = effect_runtime_result(
+                    "quota.spend_ceiling.manage",
+                    {"runtime_root": str(root), "goal_id": args.goal_id,
+                     "agent_id": args.agent_id, "operation": "read"},
+                    retry_safe=True,
+                )
+                rule = readback.get("rule") or {}
+                if rule:
+                    payload["observed"] = _observed_spend(
+                        root, args.goal_id, str(rule.get("unit")), str(rule.get("window"))
+                    )
             if args.launch_bound_amount is not None:
                 payload["launch_bound"] = {
                     "unit": args.observed_unit,
@@ -196,6 +290,17 @@ def handle_spend_ceiling_command(
                     "source": args.launch_bound_source,
                     "readback_id": args.launch_bound_readback_id,
                 }
+            if operation == "admit":
+                payload["request_id"] = args.request_id
+        elif operation in {"settle", "release"}:
+            payload.update(
+                {
+                    "request_id": args.request_id,
+                    "terminal_evidence": args.terminal_evidence,
+                }
+            )
+            if operation == "settle":
+                payload["actual_amount"] = args.actual_amount
         result = effect_runtime_result(
             "quota.spend_ceiling.manage",
             payload,
