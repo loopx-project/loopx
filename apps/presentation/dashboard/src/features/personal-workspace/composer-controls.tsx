@@ -8,8 +8,8 @@ import { WorkspaceSelect } from "./workspace-select";
 import { useComposerMenuSpace } from "./use-composer-menu-space";
 
 /** Existing send controls keep their Session/configuration owners. */
-export function ComposerRuntimeControls({ agents, agentId, goalId, original, model, effort, readback, onAgent, onModel, onEffort, onDefaults }: {
-  agents: WorkspaceAgentOption[]; agentId: string; goalId?: string; original: boolean;
+export function ComposerRuntimeControls({ agents, agentId, goalId, projectRef, sessionId, original, model, effort, readback, onAgent, onModel, onEffort, onDefaults }: {
+  agents: WorkspaceAgentOption[]; agentId: string; goalId?: string; projectRef?: string; sessionId?: string; original: boolean;
   model?: string; effort?: string; readback?: ChatSessionSummary;
   onAgent: (id: string) => void; onModel?: (id: string) => void | Promise<void>;
   onEffort?: (effort: string) => void | Promise<void>; onDefaults?: () => void;
@@ -25,7 +25,7 @@ export function ComposerRuntimeControls({ agents, agentId, goalId, original, mod
           ...agents.filter(agent => agent.agentId !== "status-only").map(agent => ({value: agent.agentId,
             label: `${agent.label}${agent.available ? "" : ` · ${t("header.agentUnavailable")}`}`, disabled: !agent.available})),
         ]} />}
-    {!statusOnly ? <ChatModelMenu agentId={agentId} goalId={goalId} ordinary={!original}
+    {!statusOnly ? <ChatModelMenu agentId={agentId} goalId={goalId} projectRef={projectRef} sessionId={sessionId} ordinary={!original}
       model={model} effort={effort} readback={readback} onModel={onModel} onEffort={onEffort}
       onOpenDefaults={onDefaults} /> : null}
   </div>;

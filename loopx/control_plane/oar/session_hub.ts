@@ -2,11 +2,17 @@
  * Persistent TypeScript OAR Session Hub (`OarSessionHub`).
  *
  * Co-located with LoopX's TypeScript control plane (Node 24+), this hub owns
- * long-lived OAR `Session` handles, per-turn capability grant fences, bounded
- * `RawEvent` observation streams, and `reduceSessionView` / `reduceConversation`
- * projections across all OAR runtimes.
+ * long-lived OAR `Session` handles, per-turn capability grant fences, real-time
+ * event streaming, redacted `RawEvent` observation, full session control
+ * (`deliver`, `steerOrQueue`, `withdraw`, `abort`, `compact`, `stopTask`,
+ * `answerQuestion`, `syncGoal`, telemetry), and `reduceSessionView` /
+ * `reduceConversation` / `reduceTasks` projections across all OAR runtimes.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import type {
   AvailableInstallation,
   Runtime,
@@ -15,15 +21,23 @@ import {
   failureAdvice,
   initialConversation,
   initialSessionView,
+  initialTaskState,
   promptAndWait,
+  redactRecord,
   reduceConversation,
   reduceSessionView,
+  reduceTaskState,
   type ConversationState,
   type PromptRun,
   type SessionView,
+  type TaskState,
 } from "@botiverse/oar/observe";
 import type {
+  CompactionOutcome,
   ControlOutcome,
+  DeliverOptions,
+  Event,
+  InputImage,
   McpServer,
   RawEvent,
   Session,
@@ -35,29 +49,42 @@ import type {
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { requireNonEmptyString } from "../runtime_decode.ts";
 import {
+  createLoopbackCallbackTool,
   LoopxControlPlaneMcpBridge,
+  type LoopbackCallbackToolConfig,
   type TurnCapabilityGrantInput,
 } from "./control_plane_mcp.ts";
 import {
+  mapOarTurnOutcomeToLoopxFailure,
+  normalizeOarError,
+} from "./error_mapping.ts";
+import { postLoopbackJson } from "./loopback_http.ts";
+import {
   canAttachHttpMcp,
+  listOarRuntimeCatalog,
   loadOarRuntime,
   loadedOarRuntimeIds,
+  probeAllOarRuntimes,
   probeOarRuntime,
   resolveOarRuntimeId,
+  resolveRuntimeInstallation,
   type OarBuiltinRuntimeId,
 } from "./runtime_loader.ts";
 import {
   buildLoopxSessionOptions,
   type LoopxPermissionMode,
 } from "./session_policy.ts";
+import { OarSessionSqliteStore } from "./session_sqlite_store.ts";
 
 export interface OpenOarSessionParams {
   readonly sessionKey?: string;
   readonly runtimeId: string;
   readonly cwd: string;
   readonly permissionMode?: LoopxPermissionMode;
+  readonly provider?: string;
   readonly model?: string;
   readonly effort?: string;
+  readonly maxTokens?: number;
   readonly serviceTier?: string;
   readonly resume?: string;
   readonly fork?: SessionFork;
@@ -67,28 +94,60 @@ export interface OpenOarSessionParams {
   readonly outputSchema?: Readonly<Record<string, unknown>>;
   readonly additionalDirectories?: readonly string[];
   readonly disallowedTools?: readonly string[];
+  readonly toolScope?: "read_only" | "disabled" | "default";
+  readonly writeDirectory?: string;
+  readonly executablePath?: string;
   readonly env?: Readonly<Record<string, string | null>>;
   readonly launchArgs?: readonly string[];
   readonly mcpServers?: readonly McpServer[];
   readonly attachControlPlaneMcp?: boolean;
+  readonly callbackTools?: readonly LoopbackCallbackToolConfig[];
   readonly retainedBytes?: number;
   readonly goals?: boolean;
   readonly userQuestions?: "host";
   readonly endTurnProcessesOnAbort?: boolean;
+  readonly sessionLogUpload?: "off";
+  readonly nativeMemoryDefault?: "off";
+  readonly scriptedTurns?: readonly {
+    readonly text?: string;
+    readonly chunks?: readonly string[];
+    readonly thought?: string;
+    readonly toolCall?: { readonly name: string; readonly input: string };
+    readonly mcpCall?: { readonly name: string; readonly arguments?: Readonly<Record<string, unknown>> };
+    readonly mcpCalls?: readonly { readonly name: string; readonly arguments?: Readonly<Record<string, unknown>> }[];
+    readonly nativeChildItems?: readonly Readonly<Record<string, unknown>>[];
+    readonly failure?: string;
+    readonly exitCode?: number;
+    readonly delayMs?: number;
+    readonly chunkDelayMs?: number;
+    readonly echoAttachments?: boolean;
+  }[];
 }
 
 export interface SendPromptParams {
   readonly sessionKey: string;
   readonly input: string;
   readonly inputId?: string;
+  readonly turnId?: string;
+  readonly images?: readonly InputImage[];
   readonly timeoutMs?: number;
   readonly grant?: TurnCapabilityGrantInput;
+}
+
+export interface DeliverPromptParams {
+  readonly sessionKey: string;
+  readonly input: string;
+  readonly inputId?: string;
+  readonly when?: DeliverOptions["when"];
+  readonly maxWaitMs?: number;
 }
 
 export interface SteerOrQueueParams {
   readonly sessionKey: string;
   readonly input: string;
   readonly inputId?: string;
+  readonly expectedTurnId?: string;
+  readonly requireSteer?: boolean;
 }
 
 export interface ReadRecordsParams {
@@ -96,6 +155,8 @@ export interface ReadRecordsParams {
   readonly afterSeq?: number;
   readonly limit?: number;
   readonly includeView?: boolean;
+  readonly includeConversation?: boolean;
+  readonly includeTasks?: boolean;
 }
 
 export interface SyncGoalParams {
@@ -111,6 +172,11 @@ export interface AnswerQuestionParams {
   readonly answer: UserQuestionAnswer;
 }
 
+export interface CompactSessionParams {
+  readonly sessionKey: string;
+  readonly timeoutMs?: number;
+}
+
 interface ManagedSessionEntry {
   readonly sessionKey: string;
   readonly runtimeId: string;
@@ -122,16 +188,146 @@ interface ManagedSessionEntry {
   readonly maxBufferedRecords: number;
   view: SessionView;
   conversation: ConversationState;
+  tasks: TaskState;
   readonly openedAtMs: number;
   lastActivityMs: number;
   activeTurnAbort: AbortController | null;
+  activeTurnId: string | null;
+  readonly expectedMaxTokens?: number;
+  turnBudgetError: EffectRuntimeRequestError | null;
+  readonly cleanupOverlay?: (() => void) | null;
+}
+
+interface DshMaxTokensOverlay {
+  readonly wrapperCommand: string;
+  readonly appliedPath: string;
+  readonly cleanup: () => void;
+}
+
+function shellQuoteSingle(raw: string): string {
+  return `'${raw.replaceAll("'", "'\\''")}'`;
+}
+
+function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxTokensOverlay {
+  const dir = mkdtempSync(path.join(tmpdir(), "loopx-oar-dsh-budget-"));
+  const cleanup = (): void => {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of private temporary overlay directory.
+    }
+  };
+  try {
+    const appliedPath = path.join(dir, "applied.ok");
+    const pluginPath = path.join(dir, "budget-overlay.mjs");
+    const patchPath = path.join(dir, "budget-patch.json");
+    const pluginSource = [
+      'import { writeFileSync } from "node:fs";',
+      'export const name = "loopx-dsh-max-tokens";',
+      "export function apply(ctx, config) {",
+      "  const limit = config?.maxTokens;",
+      '  if (!Number.isSafeInteger(limit) || limit <= 0 || typeof ctx?.on !== "function") {',
+      '    throw new Error("loopx-dsh-max-tokens requires positive safe integer maxTokens and Cordis ctx.on");',
+      "  }",
+      '  ctx.on("agent/request", async (_payload, next) => {',
+      "    const resolved = await next();",
+      "    return { ...resolved, maxTokens: limit };",
+      "  });",
+      '  if (typeof config?.appliedPath === "string" && config.appliedPath.length > 0) {',
+      '    writeFileSync(config.appliedPath, `${String(limit)}\\n`, { mode: 0o600 });',
+      "  }",
+      "}",
+      "",
+    ].join("\n");
+    writeFileSync(pluginPath, pluginSource, { mode: 0o600 });
+    writeFileSync(
+      patchPath,
+      JSON.stringify([
+        {
+          insert: [
+            {
+              id: "loopx-dsh-max-tokens",
+              name: pathToFileURL(pluginPath).href,
+              config: { maxTokens, appliedPath },
+            },
+          ],
+        },
+      ]),
+      { mode: 0o600 },
+    );
+    const wrapperPath = path.join(dir, process.platform === "win32" ? "dsh-wrapper.cmd" : "dsh-wrapper");
+    if (process.platform === "win32") {
+      const cmdEscapedReal = command.replaceAll('"', '""');
+      const cmdEscapedPatch = patchPath.replaceAll('"', '""');
+      const helperPath = path.join(dir, "dsh-wrapper.mjs");
+      writeFileSync(
+        helperPath,
+        [
+          'import { spawnSync } from "node:child_process";',
+          `const real = ${JSON.stringify(command)};`,
+          `const patch = ${JSON.stringify(patchPath)};`,
+          "const argv = process.argv.slice(2);",
+          'const args = argv.includes("--profile") ? [...argv, "--patch", patch] : argv;',
+          'const res = spawnSync(real, args, { stdio: "inherit" });',
+          "process.exit(res.status ?? 1);",
+          "",
+        ].join("\n"),
+        { mode: 0o600 },
+      );
+      void cmdEscapedReal;
+      void cmdEscapedPatch;
+      writeFileSync(
+        wrapperPath,
+        `@echo off\r\n"${process.execPath}" "${helperPath}" %*\r\n`,
+        { mode: 0o700 },
+      );
+    } else {
+      const quotedReal = shellQuoteSingle(command);
+      const quotedPatch = shellQuoteSingle(patchPath);
+      const wrapperSource = [
+        "#!/bin/sh",
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "--profile" ]; then',
+        `    exec ${quotedReal} "$@" --patch ${quotedPatch}`,
+        "  fi",
+        "done",
+        `exec ${quotedReal} "$@"`,
+        "",
+      ].join("\n");
+      writeFileSync(wrapperPath, wrapperSource, { mode: 0o700 });
+    }
+    return { wrapperCommand: wrapperPath, appliedPath, cleanup };
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+function dshRequestBudgetError(record: RawEvent, expectedMaxTokens: number): EffectRuntimeRequestError | null {
+  if (record.kind !== "frame" || record.body.type !== "session/event:request/header") return null;
+  const native = record.body.native as {
+    readonly data?: { readonly header?: { readonly config?: { readonly maxTokens?: unknown } } };
+  } | null;
+  const observed = native?.data?.header?.config?.maxTokens;
+  if (observed === expectedMaxTokens) return null;
+  return new EffectRuntimeRequestError(
+    `DSH request header reported maxTokens=${String(observed)} instead of requested ${String(expectedMaxTokens)}`,
+    "oar_dsh_output_token_limit_unsupported",
+  );
 }
 
 export type RuntimeResolver = (runtimeId: string) => Promise<Runtime>;
+export type StreamEventSink = (event: Record<string, unknown>) => void;
 
 const DEFAULT_MAX_BUFFERED_RECORDS = 4_096;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const VALID_PERMISSION_MODES = new Set<string>(["read_only", "workspace_write", "full_access"]);
+const VALID_PERMISSION_MODES = new Set<string>([
+  "read_only",
+  "workspace_write",
+  "inherit",
+  "unrestricted_explicit",
+]);
+const VALID_TOOL_SCOPES = new Set<string>(["read_only", "disabled", "default"]);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -224,14 +420,47 @@ export function decodeOpenSessionParams(raw: Record<string, unknown>): OpenOarSe
   if (rawFork !== undefined && rawFork !== null && !isPlainRecord(rawFork)) {
     throw new EffectRuntimeRequestError("fork must be an object", "invalid_request");
   }
+  const rawToolScope = optionalStringField(raw, "tool_scope", "toolScope");
+  if (rawToolScope !== undefined && !VALID_TOOL_SCOPES.has(rawToolScope)) {
+    throw new EffectRuntimeRequestError(
+      `Unsupported tool_scope '${rawToolScope}'`,
+      "invalid_request",
+    );
+  }
+  const rawSessionLogUpload = optionalStringField(raw, "session_log_upload", "sessionLogUpload");
+  if (rawSessionLogUpload !== undefined && rawSessionLogUpload !== "off") {
+    throw new EffectRuntimeRequestError(
+      `Unsupported session_log_upload '${rawSessionLogUpload}'`,
+      "invalid_request",
+    );
+  }
+  const rawNativeMemoryDefault = optionalStringField(raw, "native_memory_default", "nativeMemoryDefault");
+  if (rawNativeMemoryDefault !== undefined && rawNativeMemoryDefault !== "off") {
+    throw new EffectRuntimeRequestError(
+      `Unsupported native_memory_default '${rawNativeMemoryDefault}'`,
+      "invalid_request",
+    );
+  }
+  const rawCallbackTools = raw.callback_tools !== undefined ? raw.callback_tools : raw.callbackTools;
+  if (rawCallbackTools !== undefined && rawCallbackTools !== null && !Array.isArray(rawCallbackTools)) {
+    throw new EffectRuntimeRequestError("callback_tools must be an array", "invalid_request");
+  }
+  const rawScriptedTurns = raw.scripted_turns !== undefined ? raw.scripted_turns : raw.scriptedTurns;
+  if (rawScriptedTurns !== undefined && rawScriptedTurns !== null && !Array.isArray(rawScriptedTurns)) {
+    throw new EffectRuntimeRequestError("scripted_turns must be an array", "invalid_request");
+  }
 
   return {
     ...(sessionKey !== undefined ? { sessionKey } : {}),
     runtimeId,
     cwd,
     ...(rawPermissionMode !== undefined ? { permissionMode: rawPermissionMode as LoopxPermissionMode } : {}),
+    ...(optionalStringField(raw, "provider") !== undefined ? { provider: optionalStringField(raw, "provider") } : {}),
     ...(optionalStringField(raw, "model") !== undefined ? { model: optionalStringField(raw, "model") } : {}),
     ...(optionalStringField(raw, "effort") !== undefined ? { effort: optionalStringField(raw, "effort") } : {}),
+    ...(optionalNumberField(raw, "max_tokens", "maxTokens") !== undefined
+      ? { maxTokens: optionalNumberField(raw, "max_tokens", "maxTokens") }
+      : {}),
     ...(optionalStringField(raw, "service_tier", "serviceTier") !== undefined
       ? { serviceTier: optionalStringField(raw, "service_tier", "serviceTier") }
       : {}),
@@ -251,6 +480,15 @@ export function decodeOpenSessionParams(raw: Record<string, unknown>): OpenOarSe
     ...(optionalStringArrayField(raw, "disallowed_tools", "disallowedTools") !== undefined
       ? { disallowedTools: optionalStringArrayField(raw, "disallowed_tools", "disallowedTools") }
       : {}),
+    ...(rawToolScope !== undefined
+      ? { toolScope: rawToolScope as "read_only" | "disabled" | "default" }
+      : {}),
+    ...(optionalStringField(raw, "write_directory", "writeDirectory") !== undefined
+      ? { writeDirectory: optionalStringField(raw, "write_directory", "writeDirectory") }
+      : {}),
+    ...(optionalStringField(raw, "executable_path", "executablePath") !== undefined
+      ? { executablePath: optionalStringField(raw, "executable_path", "executablePath") }
+      : {}),
     ...(env !== undefined ? { env } : {}),
     ...(optionalStringArrayField(raw, "launch_args", "launchArgs") !== undefined
       ? { launchArgs: optionalStringArrayField(raw, "launch_args", "launchArgs") }
@@ -259,6 +497,9 @@ export function decodeOpenSessionParams(raw: Record<string, unknown>): OpenOarSe
     ...(optionalBooleanField(raw, "attach_control_plane_mcp", "attachControlPlaneMcp") !== undefined
       ? { attachControlPlaneMcp: optionalBooleanField(raw, "attach_control_plane_mcp", "attachControlPlaneMcp") }
       : {}),
+    ...(Array.isArray(rawCallbackTools)
+      ? { callbackTools: rawCallbackTools as readonly LoopbackCallbackToolConfig[] }
+      : {}),
     ...(optionalNumberField(raw, "retained_bytes", "retainedBytes") !== undefined
       ? { retainedBytes: optionalNumberField(raw, "retained_bytes", "retainedBytes") }
       : {}),
@@ -266,6 +507,11 @@ export function decodeOpenSessionParams(raw: Record<string, unknown>): OpenOarSe
     ...(rawUserQuestions === "host" ? { userQuestions: "host" as const } : {}),
     ...(optionalBooleanField(raw, "end_turn_processes_on_abort", "endTurnProcessesOnAbort") !== undefined
       ? { endTurnProcessesOnAbort: optionalBooleanField(raw, "end_turn_processes_on_abort", "endTurnProcessesOnAbort") }
+      : {}),
+    ...(rawSessionLogUpload === "off" ? { sessionLogUpload: "off" as const } : {}),
+    ...(rawNativeMemoryDefault === "off" ? { nativeMemoryDefault: "off" as const } : {}),
+    ...(Array.isArray(rawScriptedTurns)
+      ? { scriptedTurns: rawScriptedTurns as OpenOarSessionParams["scriptedTurns"] }
       : {}),
   };
 }
@@ -284,6 +530,7 @@ function decodeTurnGrantInput(raw: unknown): TurnCapabilityGrantInput {
   const goalInstanceId = optionalStringField(raw, "goal_instance_id", "goalInstanceId");
   const leaseEpoch = optionalNumberField(raw, "lease_epoch", "leaseEpoch");
   const sqliteAuthorityDir = optionalStringField(raw, "sqlite_authority_dir", "sqliteAuthorityDir");
+  const registeredAgents = optionalStringArrayField(raw, "registered_agents", "registeredAgents");
   return {
     goalId,
     ...(goalInstanceId !== undefined ? { goalInstanceId } : {}),
@@ -292,6 +539,7 @@ function decodeTurnGrantInput(raw: unknown): TurnCapabilityGrantInput {
     ...(leaseEpoch !== undefined ? { leaseEpoch } : {}),
     allowWrite,
     ...(sqliteAuthorityDir !== undefined ? { sqliteAuthorityDir } : {}),
+    ...(registeredAgents !== undefined ? { registeredAgents } : {}),
   };
 }
 
@@ -302,15 +550,37 @@ export function decodeSendPromptParams(raw: Record<string, unknown>): SendPrompt
   );
   const input = requireNonEmptyString(raw.input, "input");
   const inputId = optionalStringField(raw, "input_id", "inputId");
+  const turnId = optionalStringField(raw, "turn_id", "turnId");
   const timeoutMs = optionalNumberField(raw, "timeout_ms", "timeoutMs");
   if (timeoutMs !== undefined && timeoutMs <= 0) {
     throw new EffectRuntimeRequestError("timeout_ms must be a positive number", "invalid_request");
+  }
+  let images: InputImage[] | undefined;
+  const rawImages = raw.images;
+  if (rawImages !== undefined && rawImages !== null) {
+    if (!Array.isArray(rawImages)) {
+      throw new EffectRuntimeRequestError("images must be an array", "invalid_request");
+    }
+    images = [];
+    for (const item of rawImages) {
+      if (!isPlainRecord(item)) {
+        throw new EffectRuntimeRequestError("each image must be an object", "invalid_request");
+      }
+      const imgPath = requireNonEmptyString(item.path, "images[].path");
+      const mediaType = optionalStringField(item, "media_type", "mediaType");
+      images.push({
+        path: imgPath,
+        ...(mediaType !== undefined ? { mediaType } : {}),
+      });
+    }
   }
   const grant = raw.grant !== undefined && raw.grant !== null ? decodeTurnGrantInput(raw.grant) : undefined;
   return {
     sessionKey,
     input,
     ...(inputId !== undefined ? { inputId } : {}),
+    ...(turnId !== undefined ? { turnId } : {}),
+    ...(images !== undefined && images.length > 0 ? { images } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(grant !== undefined ? { grant } : {}),
   };
@@ -394,14 +664,72 @@ function failureAdviceSummary(outcome: TurnOutcome): unknown {
   return null;
 }
 
+function extractAcpHandshakeMetadata(records: readonly RawEvent[]): {
+  readonly configOptions: readonly unknown[] | null;
+  readonly models: Readonly<Record<string, unknown>> | null;
+  readonly agentCapabilities: Readonly<Record<string, unknown>> | null;
+} {
+  let configOptions: readonly unknown[] | null = null;
+  let models: Readonly<Record<string, unknown>> | null = null;
+  let agentCapabilities: Readonly<Record<string, unknown>> | null = null;
+  for (const record of records) {
+    const body = (record as unknown as { readonly body?: unknown }).body;
+    if (!isPlainRecord(body)) continue;
+    const native = body.native;
+    if (!isPlainRecord(native)) continue;
+    if (body.type === "initialize" && isPlainRecord(native.agentCapabilities)) {
+      agentCapabilities = native.agentCapabilities;
+    }
+    if (Array.isArray(native.configOptions)) {
+      configOptions = native.configOptions;
+    } else if (isPlainRecord(native.update) && Array.isArray(native.update.configOptions)) {
+      configOptions = native.update.configOptions;
+    }
+    if (isPlainRecord(native.models)) {
+      models = native.models;
+    }
+  }
+  return { configOptions, models, agentCapabilities };
+}
+
+function assertCodexResumePermissions(params: OpenOarSessionParams, session: Session): void {
+  if (params.resume === undefined
+    || params.permissionMode === "inherit"
+    || params.permissionMode === "unrestricted_explicit") return;
+  // OAR preserves native rollout permissions on resume/fork ahead of CLI -c
+  // overrides. Admit only a native readback within the requested boundary.
+  const frames = session.records();
+  let sandbox: Record<string, unknown> | null = null;
+  for (const record of frames) {
+    const body = (record as unknown as { body?: unknown }).body;
+    if (!isPlainRecord(body) || !["thread/resume", "thread/fork"].includes(String(body.type))) continue;
+    if (isPlainRecord(body.native) && isPlainRecord(body.native.sandbox)) sandbox = body.native.sandbox;
+  }
+  if (sandbox?.type === "readOnly") return;
+  if (params.permissionMode !== "read_only" && !params.writeDirectory && sandbox?.type === "workspaceWrite") {
+    const allowed = [params.cwd, ...(params.additionalDirectories ?? [])].map((dir) => path.resolve(params.cwd, dir));
+    const roots = sandbox.writableRoots;
+    if (Array.isArray(roots) && roots.every((root) => typeof root === "string" && allowed.some((dir) => {
+      const relative = path.relative(dir, path.resolve(params.cwd, root));
+      return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+    }))) return;
+  }
+  throw new EffectRuntimeRequestError(
+    "Codex resume did not confirm the requested permissions; start a new session with the intended permissionMode",
+    "oar_unsupported_session_option",
+  );
+}
+
 function serializePromptRun(run: PromptRun, session: Session): Record<string, unknown> {
   const usage = session.usage();
   const status = session.status();
+  const contextUsage = session.contextUsage();
   const base = {
     kind: run.kind,
     seq: usage.seq,
     status: status.value,
     usage: usage.value,
+    context_usage: contextUsage.value,
     model: session.model().value,
     effort: session.effort().value,
   };
@@ -410,12 +738,14 @@ function serializePromptRun(run: PromptRun, session: Session): Record<string, un
       ...base,
       code: run.code,
       reason: run.reason,
+      loopx_failure: null,
     };
   }
   if (run.kind === "handled") {
     return {
       ...base,
       disposition: run.disposition,
+      loopx_failure: null,
     };
   }
   return {
@@ -424,7 +754,196 @@ function serializePromptRun(run: PromptRun, session: Session): Record<string, un
     text: run.text,
     outcome: run.outcome,
     failure_advice: failureAdviceSummary(run.outcome),
+    loopx_failure: mapOarTurnOutcomeToLoopxFailure(run.outcome),
   };
+}
+
+function serializeLiveEvent(event: Event): Record<string, unknown> {
+  return { ...(event as unknown as Record<string, unknown>) };
+}
+
+const NATIVE_CHILD_ITEM_TYPES = new Set(["collabAgentToolCall", "collab_tool_call"]);
+const NATIVE_CHILD_ALLOWED_KEYS = [
+  "type",
+  "id",
+  "tool",
+  "status",
+  "senderThreadId",
+  "sender_thread_id",
+  "receiverThreadIds",
+  "receiver_thread_ids",
+  "agentsStates",
+  "agents_states",
+] as const;
+
+/**
+ * Extract and sanitize a Codex native child collaboration item from an OAR raw
+ * frame. Only opaque identities and completion states are forwarded; private
+ * prompts and arbitrary raw fields are stripped at the OAR Session Host seam.
+ */
+export function extractSanitizedNativeChildItem(
+  record: RawEvent,
+): Record<string, unknown> | null {
+  if (record.kind !== "frame") return null;
+  const native = record.body.native;
+  if (typeof native !== "object" || native === null || Array.isArray(native)) {
+    return null;
+  }
+  const nativeRecord = native as Record<string, unknown>;
+  let candidate: unknown = null;
+  if (record.body.type === "item/completed" || record.body.type === "item.completed") {
+    candidate = nativeRecord.item ?? nativeRecord;
+  } else if (record.body.type === "scripted/tool_end") {
+    candidate = nativeRecord.output;
+  }
+  if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) {
+    return null;
+  }
+  const item = candidate as Record<string, unknown>;
+  if (typeof item.type !== "string" || !NATIVE_CHILD_ITEM_TYPES.has(item.type)) {
+    return null;
+  }
+  const sanitized: Record<string, unknown> = {};
+  for (const key of NATIVE_CHILD_ALLOWED_KEYS) {
+    if (key in item && item[key] !== undefined) {
+      sanitized[key] = item[key];
+    }
+  }
+  return sanitized;
+}
+
+async function callAttachedHttpMcp(
+  mcpServers: readonly McpServer[] | undefined,
+  toolName: string,
+  args: Readonly<Record<string, unknown>>,
+  signal: AbortSignal,
+): Promise<string> {
+  const httpServer = (mcpServers ?? []).find(
+    (entry): entry is Extract<McpServer, { readonly type: "http" }> =>
+      "type" in entry && entry.type === "http",
+  );
+  if (!httpServer) {
+    throw new Error("no HTTP MCP server attached to scripted session");
+  }
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+    ...(httpServer.headers ?? {}),
+  };
+  const initRes = await postLoopbackJson(httpServer.url, {
+    headers,
+    body: {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "scripted", version: "1" } },
+    },
+    signal,
+  });
+  const sessionId = initRes.headers["mcp-session-id"];
+  const callHeaders = sessionId ? { ...headers, "mcp-session-id": sessionId } : headers;
+  const callRes = await postLoopbackJson(httpServer.url, {
+    headers: callHeaders,
+    body: {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: toolName, arguments: args },
+    },
+    signal,
+  });
+  return callRes.text;
+}
+
+async function buildScriptedRuntimeForTest(
+  turns: OpenOarSessionParams["scriptedTurns"],
+): Promise<Runtime> {
+  const { scriptedRuntime } = await import("@botiverse/oar/testing");
+  const items = turns && turns.length > 0 ? turns : [{ text: "ok" }];
+  let cursor = 0;
+  return scriptedRuntime({
+    id: "scripted",
+    turn: async (turn) => {
+      const item = items[Math.min(cursor, items.length - 1)]!;
+      cursor += 1;
+      if (typeof item.delayMs === "number" && item.delayMs > 0) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, item.delayMs);
+          turn.signal.addEventListener("abort", () => {
+            clearTimeout(timer);
+            resolve();
+          }, { once: true });
+        });
+        if (turn.signal.aborted) return;
+      }
+      if (typeof item.thought === "string" && item.thought.length > 0) {
+        turn.think(item.thought);
+      }
+      if (item.toolCall) {
+        await turn.tool(item.toolCall.name, item.toolCall.input);
+      }
+      const mcpInvocations = [
+        ...(item.mcpCall ? [item.mcpCall] : []),
+        ...(Array.isArray(item.mcpCalls) ? item.mcpCalls : []),
+      ];
+      for (const invocation of mcpInvocations) {
+        const invocationArgs = invocation.arguments ?? {};
+        await turn.tool(
+          invocation.name,
+          JSON.stringify(invocationArgs),
+          async () =>
+            callAttachedHttpMcp(
+              turn.options.mcpServers,
+              invocation.name,
+              invocationArgs,
+              turn.signal,
+            ),
+        );
+      }
+      if (Array.isArray(item.nativeChildItems)) {
+        for (const childItem of item.nativeChildItems) {
+          await turn.tool("__loopx_native_child__", "", async () => childItem);
+        }
+      }
+      if (Array.isArray(item.chunks) && item.chunks.length > 0) {
+        const chunkDelayMs = typeof item.chunkDelayMs === "number" && item.chunkDelayMs > 0 ? item.chunkDelayMs : 0;
+        for (const chunk of item.chunks) {
+          if (chunkDelayMs > 0) {
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, chunkDelayMs);
+              turn.signal.addEventListener("abort", () => {
+                clearTimeout(timer);
+                resolve();
+              }, { once: true });
+            });
+            if (turn.signal.aborted) return;
+          }
+          turn.say(chunk);
+        }
+      } else if (item.echoAttachments === true) {
+        const imageSummary = turn.images.map((img) => ({
+          exists: existsSync(img.path),
+          size: existsSync(img.path) ? readFileSync(img.path).length : 0,
+          mediaType: img.mediaType ?? null,
+        }));
+        turn.say(
+          JSON.stringify({
+            inputBase64: Buffer.from(turn.input, "utf8").toString("base64"),
+            images: imageSummary,
+          }),
+        );
+      } else if (typeof item.text === "string" && item.text.length > 0) {
+        turn.say(item.text);
+      }
+      if (typeof item.exitCode === "number") {
+        turn.exit(item.exitCode);
+        return;
+      }
+      if (typeof item.failure === "string" && item.failure.length > 0) {
+        throw new Error(item.failure);
+      }
+    },
+  });
 }
 
 export class OarSessionHub {
@@ -432,11 +951,15 @@ export class OarSessionHub {
   private readonly pendingSessionKeys = new Set<string>();
   private readonly resolveRuntime: RuntimeResolver;
   private readonly maxBufferedRecords: number;
+  private readonly sessionStore: OarSessionSqliteStore | null;
+  private readonly legacyChatSessionsDir: string | undefined;
   private readonly startedAtMs = Date.now();
 
   constructor(options: {
     readonly runtimeResolver?: RuntimeResolver;
     readonly maxBufferedRecords?: number;
+    readonly sessionStore?: OarSessionSqliteStore | null;
+    readonly legacyChatSessionsDir?: string;
   } = {}) {
     this.resolveRuntime = options.runtimeResolver ?? (async (rawId: string): Promise<Runtime> => {
       const id: OarBuiltinRuntimeId | null = resolveOarRuntimeId(rawId);
@@ -449,6 +972,8 @@ export class OarSessionHub {
       return loadOarRuntime(id);
     });
     this.maxBufferedRecords = Math.max(64, options.maxBufferedRecords ?? DEFAULT_MAX_BUFFERED_RECORDS);
+    this.sessionStore = options.sessionStore ?? null;
+    this.legacyChatSessionsDir = options.legacyChatSessionsDir;
   }
 
   get activeSessionCount(): number {
@@ -478,18 +1003,85 @@ export class OarSessionHub {
       loaded_runtimes: loadedOarRuntimeIds(),
       rss_bytes: mem.rss,
       heap_used_bytes: mem.heapUsed,
+      sessions_db_path: this.sessionStore?.dbPath ?? null,
+      process_containment: {
+        platform: process.platform,
+        windows_job_object_supported: process.platform === "win32",
+        posix_process_group: process.platform !== "win32",
+      },
+    };
+  }
+
+  listRuntimes(): Record<string, unknown> {
+    return {
+      schema_version: "loopx_oar_runtime_catalog_v0",
+      runtimes: listOarRuntimeCatalog(),
+      loaded_runtimes: loadedOarRuntimeIds(),
+    };
+  }
+
+  listSessions(): Record<string, unknown> {
+    const items = [...this.sessions.values()].map((entry) => ({
+      session_key: entry.sessionKey,
+      runtime_id: entry.runtimeId,
+      native_session_id: entry.session.id,
+      placement: entry.session.placement,
+      status: entry.session.status().value,
+      exited: entry.view.exited,
+      model: entry.session.model().value,
+      effort: entry.session.effort().value,
+      mcp_attached: entry.mcpAttached,
+      opened_at_ms: entry.openedAtMs,
+      last_activity_ms: entry.lastActivityMs,
+      buffered_records: entry.records.length,
+    }));
+    return {
+      schema_version: "loopx_oar_session_list_v0",
+      active_sessions: items.length,
+      sessions: items,
     };
   }
 
   async probeRuntime(
     runtimeId: string,
-    options: { readonly cwd?: string; readonly includeModels?: boolean } = {},
+    options: {
+      readonly cwd?: string;
+      readonly includeModels?: boolean;
+      readonly executablePath?: string;
+    } = {},
   ): Promise<Record<string, unknown>> {
-    const runtime = await this.resolveRuntime(runtimeId);
-    const result = await probeOarRuntime(runtime, options);
+    try {
+      const runtime = await this.resolveRuntime(runtimeId);
+      const result = await probeOarRuntime(runtime, options);
+      return {
+        ...result.probe,
+        ...(result.models !== undefined ? { models: result.models } : {}),
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
+  }
+
+  async probeAllRuntimes(options: {
+    readonly runtimeIds?: readonly string[];
+    readonly cwd?: string;
+    readonly includeModels?: boolean;
+  } = {}): Promise<Record<string, unknown>> {
+    const resolvedIds = options.runtimeIds
+      ?.map((raw) => resolveOarRuntimeId(raw))
+      .filter((id): id is OarBuiltinRuntimeId => id !== null);
+    const probes = await probeAllOarRuntimes({
+      runtimeIds: resolvedIds,
+      cwd: options.cwd,
+      includeModels: options.includeModels,
+    });
     return {
-      ...result.probe,
-      ...(result.models !== undefined ? { models: result.models } : {}),
+      schema_version: "loopx_oar_runtime_probe_all_v0",
+      count: probes.length,
+      runtimes: probes.map((item) => ({
+        ...item.probe,
+        ...(item.models !== undefined ? { models: item.models } : {}),
+      })),
     };
   }
 
@@ -504,15 +1096,48 @@ export class OarSessionHub {
         "oar_session_exists",
       );
     }
+    if (
+      params.maxTokens !== undefined &&
+      (!Number.isSafeInteger(params.maxTokens) || params.maxTokens <= 0)
+    ) {
+      throw new EffectRuntimeRequestError(
+        "maxTokens must be a positive safe integer",
+        "invalid_request",
+      );
+    }
+
     this.pendingSessionKeys.add(sessionKey);
 
     let mcpBridge: LoopxControlPlaneMcpBridge | null = null;
     let openedSession: Session | null = null;
+    let dshBudgetOverlay: DshMaxTokensOverlay | null = null;
+    let persistedSessionRow = false;
+    let legacySessionId: string | null = null;
     try {
-      const runtime = await this.resolveRuntime(params.runtimeId);
-      const installation = runtime.installation
-        ? await runtime.installation()
-        : ({ kind: "available", via: "bundled" } as AvailableInstallation);
+      if (params.sessionKey && this.sessionStore) {
+        const saved = this.sessionStore.getSession(sessionKey);
+        const legacy = !saved && this.legacyChatSessionsDir
+          ? this.sessionStore.readLegacySessionMetadata(sessionKey, this.legacyChatSessionsDir)
+          : null;
+        const savedKeyUnavailable = saved &&
+          (saved.legacy_session_id === null || saved.status === "open" || saved.native_session_id !== params.resume);
+        if (savedKeyUnavailable || (legacy && legacy.upstreamThreadId !== params.resume)) {
+          throw new EffectRuntimeRequestError(
+            `OAR session key '${sessionKey}' already belongs to a persisted stream`,
+            "oar_session_exists",
+          );
+        }
+        legacySessionId = legacy ? sessionKey : null;
+      }
+      const isScripted =
+        params.runtimeId === "scripted" &&
+        process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME === "1";
+
+      const runtime = isScripted
+        ? await buildScriptedRuntimeForTest(params.scriptedTurns)
+        : await this.resolveRuntime(params.runtimeId);
+      const installation = await resolveRuntimeInstallation(runtime, params.executablePath);
+
       if (installation.kind !== "available") {
         throw new EffectRuntimeRequestError(
           `OAR runtime '${runtime.id}' is not available (${installation.kind})`,
@@ -522,13 +1147,21 @@ export class OarSessionHub {
 
       let mcpAttached = false;
       const mcpServers: McpServer[] = [...(params.mcpServers ?? [])];
+      const callbackHostTools = (params.callbackTools ?? []).map((spec) =>
+        createLoopbackCallbackTool(spec),
+      );
 
-      if (params.attachControlPlaneMcp === true) {
-        if (canAttachHttpMcp(runtime, installation)) {
-          mcpBridge = new LoopxControlPlaneMcpBridge();
+      if (params.attachControlPlaneMcp === true || callbackHostTools.length > 0) {
+        if (isScripted || canAttachHttpMcp(runtime, installation)) {
+          mcpBridge = new LoopxControlPlaneMcpBridge({ extraTools: callbackHostTools });
           const served = await mcpBridge.start();
           mcpServers.push(served.server);
           mcpAttached = true;
+        } else if (callbackHostTools.length > 0) {
+          throw new EffectRuntimeRequestError(
+            `OAR runtime '${runtime.id}' cannot attach HTTP MCP callback tools`,
+            "oar_mcp_unavailable",
+          );
         }
       }
 
@@ -537,8 +1170,9 @@ export class OarSessionHub {
         {
           cwd: params.cwd,
           permissionMode: params.permissionMode ?? "workspace_write",
+          provider: params.provider,
           model: params.model,
-          effort: params.effort,
+          effort: isScripted ? undefined : params.effort,
           serviceTier: params.serviceTier,
           resume: params.resume,
           fork: params.fork,
@@ -548,6 +1182,8 @@ export class OarSessionHub {
           outputSchema: params.outputSchema,
           additionalDirectories: params.additionalDirectories,
           disallowedTools: params.disallowedTools,
+          toolScope: params.toolScope,
+          writeDirectory: params.writeDirectory,
           env: params.env,
           launchArgs: params.launchArgs,
           mcpServers: mcpServers.length > 0 ? mcpServers : undefined,
@@ -555,12 +1191,49 @@ export class OarSessionHub {
           goals: params.goals,
           userQuestions: params.userQuestions,
           endTurnProcessesOnAbort: params.endTurnProcessesOnAbort,
+          sessionLogUpload: params.sessionLogUpload,
+          nativeMemoryDefault: params.nativeMemoryDefault,
         },
         installation,
       );
 
-      const session = await runtime.session(installation, built.sessionOptions);
+      let effectiveInstallation = installation;
+      if (!isScripted && runtime.id === "dsh" && params.maxTokens !== undefined) {
+        if (installation.via !== "executable") {
+          throw new EffectRuntimeRequestError(
+            "DSH runtime installation cannot accept a per-request maxTokens overlay",
+            "oar_dsh_output_token_limit_unsupported",
+          );
+        }
+        dshBudgetOverlay = prepareDshMaxTokensOverlay(installation.command, params.maxTokens);
+        effectiveInstallation = { ...installation, command: dshBudgetOverlay.wrapperCommand };
+      }
+
+      const session = await runtime.session(effectiveInstallation, built.sessionOptions);
       openedSession = session;
+      if (legacySessionId && session.id !== params.resume) {
+        throw new EffectRuntimeRequestError("OAR did not resume the archived native session", "oar_session_exists");
+      }
+      if (runtime.id === "codex") assertCodexResumePermissions(params, session);
+      if (dshBudgetOverlay !== null) {
+        const applied =
+          existsSync(dshBudgetOverlay.appliedPath) &&
+          readFileSync(dshBudgetOverlay.appliedPath, "utf8").trim() === String(params.maxTokens);
+        if (!applied) {
+          throw new EffectRuntimeRequestError(
+            "DSH runtime did not apply the requested per-request maxTokens limit",
+            "oar_dsh_output_token_limit_unsupported",
+          );
+        }
+      }
+      if (mcpBridge) {
+        mcpBridge.setUsageProvider(() => ({
+          usage: session.usage().value,
+          context_usage: session.contextUsage().value,
+          model: session.model().value,
+          effort: session.effort().value,
+        }));
+      }
       const records: RawEvent[] = [];
       const entry: ManagedSessionEntry = {
         sessionKey,
@@ -573,26 +1246,62 @@ export class OarSessionHub {
         maxBufferedRecords: this.maxBufferedRecords,
         view: initialSessionView(session.id),
         conversation: initialConversation(),
+        tasks: initialTaskState(),
         openedAtMs: Date.now(),
         lastActivityMs: Date.now(),
         activeTurnAbort: null,
+        activeTurnId: null,
+        turnBudgetError: null,
+        expectedMaxTokens: !isScripted && runtime.id === "dsh" ? params.maxTokens : undefined,
+        cleanupOverlay: dshBudgetOverlay?.cleanup ?? null,
       };
+
+      this.sessionStore?.upsertSession({
+        sessionKey,
+        runtimeId: runtime.id,
+        nativeSessionId: session.id,
+        cwd: params.cwd,
+        permissionMode: params.permissionMode ?? "workspace_write",
+        model: session.model().value ?? params.model ?? null,
+        effort: session.effort().value ?? params.effort ?? null,
+        serviceTier: session.serviceTier().value ?? params.serviceTier ?? null,
+        openedAtMs: entry.openedAtMs,
+        legacySessionId,
+        openStream: true,
+      });
+      persistedSessionRow = this.sessionStore !== null;
 
       const unsub = session.rawEvents(
         (record: RawEvent) => {
           entry.lastActivityMs = Date.now();
-          entry.records.push(record);
+          // A long turn may evict its native request header before settlement.
+          if (entry.activeTurnAbort && entry.expectedMaxTokens !== undefined && !entry.turnBudgetError) {
+            entry.turnBudgetError = dshRequestBudgetError(record, entry.expectedMaxTokens);
+          }
+          const sanitized = redactRecord(record);
+          entry.records.push(sanitized);
           if (entry.records.length > entry.maxBufferedRecords) {
             entry.records.splice(0, entry.records.length - entry.maxBufferedRecords);
           }
-          entry.view = reduceSessionView(entry.view, record, session.id);
-          entry.conversation = reduceConversation(entry.conversation, record, session.id);
+          entry.view = reduceSessionView(entry.view, sanitized, session.id);
+          entry.conversation = reduceConversation(entry.conversation, sanitized, session.id);
+          entry.tasks = reduceTaskState(entry.tasks, sanitized);
+          try {
+            this.sessionStore?.appendRecord(sessionKey, session.id, sanitized);
+          } catch {
+            // Persistence failure must never interrupt live session reduction.
+          }
         },
         { sessionId: session.id, afterSeq: -1 },
       );
       (entry as { unsubscribe: () => void }).unsubscribe = unsub;
       this.sessions.set(sessionKey, entry);
       openedSession = null;
+      persistedSessionRow = false;
+
+      const snapshotRecords =
+        typeof session.records === "function" ? session.records() : entry.records;
+      const acpMeta = extractAcpHandshakeMetadata(snapshotRecords);
 
       return {
         schema_version: "loopx_oar_session_opened_v0",
@@ -603,21 +1312,40 @@ export class OarSessionHub {
         capabilities: session.capabilities,
         mcp_attached: mcpAttached,
         security_boundary: built.securityBoundary,
+        model: session.model().value,
+        effort: session.effort().value,
+        service_tier: session.serviceTier().value,
+        ...(acpMeta.configOptions !== null ? { config_options: acpMeta.configOptions } : {}),
+        ...(acpMeta.models !== null ? { models: acpMeta.models } : {}),
+        ...(acpMeta.agentCapabilities !== null
+          ? { agent_capabilities: acpMeta.agentCapabilities }
+          : {}),
       };
     } catch (error) {
       if (openedSession) {
         await openedSession.dispose().catch(() => {});
       }
+      if (persistedSessionRow) {
+        try {
+          this.sessionStore?.markSessionClosed(sessionKey);
+        } catch {
+          // Best-effort cleanup of half-opened session row.
+        }
+      }
+      dshBudgetOverlay?.cleanup();
       if (mcpBridge) {
         await mcpBridge.close().catch(() => {});
       }
-      throw error;
+      throw normalizeOarError(error);
     } finally {
       this.pendingSessionKeys.delete(sessionKey);
     }
   }
 
-  async sendPrompt(params: SendPromptParams): Promise<Record<string, unknown>> {
+  async sendPrompt(
+    params: SendPromptParams,
+    onEvent?: StreamEventSink,
+  ): Promise<Record<string, unknown>> {
     const entry = this.requireEntry(params.sessionKey);
     if (entry.activeTurnAbort !== null) {
       throw new EffectRuntimeRequestError(
@@ -627,33 +1355,104 @@ export class OarSessionHub {
     }
     entry.lastActivityMs = Date.now();
     const turnAbort = new AbortController();
+    const turnId = (params.turnId ?? `oar-turn-${randomUUID().replaceAll("-", "").slice(0, 12)}`).trim();
     entry.activeTurnAbort = turnAbort;
+    entry.activeTurnId = turnId;
+    const normalizedInputId = normalizeOarInputId(params.inputId);
+    const startSeq = entry.records.length > 0 ? entry.records[entry.records.length - 1]!.seq : -1;
+    const nativeChildItems: Record<string, unknown>[] = [];
+    const unsubscribeRaw = entry.session.rawEvents(
+      (record: RawEvent) => {
+        const childItem = extractSanitizedNativeChildItem(record);
+        if (!childItem) return;
+        nativeChildItems.push(childItem);
+        if (onEvent) {
+          try {
+            onEvent({ kind: "native_child_item", item: childItem });
+          } catch {
+            // Sink write errors must not tear down the session fold.
+          }
+        }
+      },
+      { sessionId: entry.session.id, afterSeq: startSeq },
+    );
+    const unsubscribeEvents = onEvent
+      ? entry.session.events(
+          (event: Event) => {
+            try {
+              onEvent(serializeLiveEvent(event));
+            } catch {
+              // Sink write errors must not tear down the session fold.
+            }
+          },
+          {
+            cursor: { sessionId: entry.session.id, afterSeq: startSeq },
+            coalesceText: { maxHoldMs: 40 },
+          },
+        )
+      : null;
+    entry.turnBudgetError = null;
     let grant: ReturnType<LoopxControlPlaneMcpBridge["issueTurnGrant"]> | null = null;
     try {
       grant = params.grant && entry.mcpBridge
         ? entry.mcpBridge.issueTurnGrant(params.grant)
         : null;
-      const normalizedInputId = normalizeOarInputId(params.inputId);
       const run = await promptAndWait(entry.session, params.input, {
         ...(normalizedInputId !== undefined ? { inputId: normalizedInputId } : {}),
+        ...(params.images !== undefined && params.images.length > 0 ? { images: params.images } : {}),
         ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
         signal: turnAbort.signal,
       });
+      if (entry.turnBudgetError) throw entry.turnBudgetError;
       return {
         schema_version: "loopx_oar_prompt_result_v0",
         session_key: entry.sessionKey,
         native_session_id: entry.session.id,
+        turn_id: turnId,
         grant_id: grant?.grantId ?? null,
+        native_child_items: nativeChildItems,
         ...serializePromptRun(run, entry.session),
       };
+    } catch (error) {
+      throw normalizeOarError(error);
     } finally {
+      unsubscribeRaw();
+      unsubscribeEvents?.();
       if (grant && entry.mcpBridge) {
         entry.mcpBridge.revokeGrantIfMatching(grant.grantId, "turn_completed");
       }
       if (entry.activeTurnAbort === turnAbort) {
         entry.activeTurnAbort = null;
+        entry.activeTurnId = null;
       }
       entry.lastActivityMs = Date.now();
+    }
+  }
+
+  async deliver(params: DeliverPromptParams): Promise<Record<string, unknown>> {
+    const entry = this.requireEntry(params.sessionKey);
+    entry.lastActivityMs = Date.now();
+    const normalizedInputId = normalizeOarInputId(params.inputId);
+    try {
+      const deliverOptions: DeliverOptions =
+        params.when === "interrupt"
+          ? {
+              ...(normalizedInputId !== undefined ? { inputId: normalizedInputId } : {}),
+              when: "interrupt",
+              maxWaitMs: params.maxWaitMs ?? 5_000,
+            }
+          : {
+              ...(normalizedInputId !== undefined ? { inputId: normalizedInputId } : {}),
+              ...(params.when !== undefined ? { when: params.when } : {}),
+            };
+      const result = await entry.session.deliver(params.input, deliverOptions);
+      return {
+        schema_version: "loopx_oar_deliver_result_v0",
+        session_key: entry.sessionKey,
+        result,
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
     }
   }
 
@@ -661,15 +1460,98 @@ export class OarSessionHub {
     const entry = this.requireEntry(params.sessionKey);
     entry.lastActivityMs = Date.now();
     const normalizedInputId = normalizeOarInputId(params.inputId);
-    const result = await entry.session.steerOrQueue(
-      params.input,
-      normalizedInputId !== undefined ? { inputId: normalizedInputId } : undefined,
-    );
+    const activeTurnId = entry.activeTurnId;
+    if (params.expectedTurnId !== undefined) {
+      if (activeTurnId === null || activeTurnId !== params.expectedTurnId) {
+        throw new EffectRuntimeRequestError(
+          `Expected active turn '${params.expectedTurnId}' does not match current turn '${activeTurnId ?? "none"}'`,
+          "oar_turn_mismatch",
+        );
+      }
+    }
+    const reservationId = this.sessionStore?.createSteeringReservation({
+      sessionKey: entry.sessionKey,
+      inputId: normalizedInputId ?? null,
+      expectedTurnId: params.expectedTurnId ?? activeTurnId ?? null,
+    }) ?? null;
+    let result: Awaited<ReturnType<Session["steerOrQueue"]>>;
+    try {
+      if (params.requireSteer === true) {
+        if (typeof entry.session.steer !== "function") {
+          throw new EffectRuntimeRequestError(
+            `Session '${entry.sessionKey}' does not support live steering`,
+            "oar_steer_unavailable",
+          );
+        }
+        const outcome = await entry.session.steer(
+          params.input,
+          normalizedInputId !== undefined ? { inputId: normalizedInputId } : undefined,
+        );
+        if (outcome.kind !== "accepted") {
+          throw new EffectRuntimeRequestError(
+            `Live steering rejected: ${"reason" in outcome && typeof outcome.reason === "string" ? outcome.reason : outcome.kind}`,
+            "oar_steer_not_accepted",
+          );
+        }
+        if (params.expectedTurnId !== undefined && entry.activeTurnId !== params.expectedTurnId) {
+          throw new EffectRuntimeRequestError(
+            `Active turn changed while steering '${params.expectedTurnId}'`,
+            "oar_turn_mismatch",
+          );
+        }
+        result = { landed: "steered", result: outcome };
+      } else {
+        result = await entry.session.steerOrQueue(
+          params.input,
+          normalizedInputId !== undefined ? { inputId: normalizedInputId } : undefined,
+        );
+      }
+    } catch (error) {
+      if (reservationId) {
+        try {
+          this.sessionStore?.settleSteeringReservation(reservationId, "rejected");
+        } catch {
+          // Never mask the original steering error.
+        }
+      }
+      throw normalizeOarError(error);
+    }
+    if (reservationId) {
+      try {
+        this.sessionStore?.settleSteeringReservation(reservationId, result.landed);
+      } catch {
+        // Delivery already happened. Leave the reservation pending for reconciliation.
+      }
+    }
     return {
       schema_version: "loopx_oar_steer_result_v0",
       session_key: entry.sessionKey,
+      turn_id: activeTurnId,
       result,
     };
+  }
+
+  async withdraw(sessionKey: string, inputId: string): Promise<Record<string, unknown>> {
+    const entry = this.requireEntry(sessionKey);
+    entry.lastActivityMs = Date.now();
+    if (typeof entry.session.withdraw !== "function") {
+      throw new EffectRuntimeRequestError(
+        `Session '${entry.sessionKey}' does not support queue withdraw`,
+        "oar_withdraw_unavailable",
+      );
+    }
+    const normalizedInputId = normalizeOarInputId(inputId) ?? inputId;
+    try {
+      const outcome = await entry.session.withdraw(normalizedInputId);
+      return {
+        schema_version: "loopx_oar_withdraw_result_v0",
+        session_key: entry.sessionKey,
+        input_id: normalizedInputId,
+        outcome,
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
   }
 
   async abortTurn(sessionKey: string): Promise<Record<string, unknown>> {
@@ -679,13 +1561,62 @@ export class OarSessionHub {
     // tool call can commit while cancellation propagates.
     const grantRevoked = entry.mcpBridge?.revokeActiveGrant("turn_aborted") ?? false;
     entry.activeTurnAbort?.abort(new Error("turn_aborted"));
-    const outcome: ControlOutcome = await entry.session.abort();
-    return {
-      schema_version: "loopx_oar_abort_result_v0",
-      session_key: entry.sessionKey,
-      grant_revoked: grantRevoked,
-      outcome,
-    };
+    try {
+      const outcome: ControlOutcome = await entry.session.abort();
+      return {
+        schema_version: "loopx_oar_abort_result_v0",
+        session_key: entry.sessionKey,
+        grant_revoked: grantRevoked,
+        outcome,
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
+  }
+
+  async stopTask(sessionKey: string, taskId: string): Promise<Record<string, unknown>> {
+    const entry = this.requireEntry(sessionKey);
+    entry.lastActivityMs = Date.now();
+    if (typeof entry.session.stopTask !== "function") {
+      throw new EffectRuntimeRequestError(
+        `Session '${entry.sessionKey}' does not support single-task stop`,
+        "oar_stop_task_unavailable",
+      );
+    }
+    try {
+      const outcome = await entry.session.stopTask(taskId);
+      return {
+        schema_version: "loopx_oar_stop_task_result_v0",
+        session_key: entry.sessionKey,
+        task_id: taskId,
+        outcome,
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
+  }
+
+  async compactSession(params: CompactSessionParams): Promise<Record<string, unknown>> {
+    const entry = this.requireEntry(params.sessionKey);
+    entry.lastActivityMs = Date.now();
+    if (typeof entry.session.compact !== "function") {
+      throw new EffectRuntimeRequestError(
+        `Session '${entry.sessionKey}' does not support manual compaction`,
+        "oar_compaction_unavailable",
+      );
+    }
+    try {
+      const outcome: CompactionOutcome = await entry.session.compact(
+        params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : undefined,
+      );
+      return {
+        schema_version: "loopx_oar_compact_result_v0",
+        session_key: entry.sessionKey,
+        outcome,
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
   }
 
   async answerQuestion(params: AnswerQuestionParams): Promise<Record<string, unknown>> {
@@ -697,12 +1628,16 @@ export class OarSessionHub {
         "oar_user_questions_unavailable",
       );
     }
-    const outcome = await entry.session.answerQuestion(params.requestId, params.answer);
-    return {
-      schema_version: "loopx_oar_answer_question_result_v0",
-      session_key: entry.sessionKey,
-      outcome,
-    };
+    try {
+      const outcome = await entry.session.answerQuestion(params.requestId, params.answer);
+      return {
+        schema_version: "loopx_oar_answer_question_result_v0",
+        session_key: entry.sessionKey,
+        outcome,
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
   }
 
   async syncGoal(params: SyncGoalParams): Promise<Record<string, unknown>> {
@@ -710,40 +1645,172 @@ export class OarSessionHub {
     entry.lastActivityMs = Date.now();
     if (!entry.session.goal) {
       throw new EffectRuntimeRequestError(
-        `Session '${entry.sessionKey}' does not expose native goal control`,
-        "oar_goal_control_unavailable",
+        `Session '${entry.sessionKey}' was not opened with native goals enabled`,
+        "oar_goals_unavailable",
       );
     }
-    const outcome = await entry.session.goal.set({
-      objective: params.objective,
-      ...(params.status !== undefined ? { status: params.status } : {}),
-      ...(params.tokenBudget !== undefined ? { tokenBudget: params.tokenBudget } : {}),
-    });
+    try {
+      const outcome = await entry.session.goal.set({
+        objective: params.objective,
+        ...(params.status !== undefined ? { status: params.status } : {}),
+        ...(params.tokenBudget !== undefined ? { tokenBudget: params.tokenBudget } : {}),
+      });
+      const goal = await entry.session.goal.read();
+      return {
+        schema_version: "loopx_oar_sync_goal_result_v0",
+        session_key: entry.sessionKey,
+        outcome,
+        goal,
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
+  }
+
+  async sessionTelemetry(sessionKey: string): Promise<Record<string, unknown>> {
+    const entry = this.requireEntry(sessionKey);
+    entry.lastActivityMs = Date.now();
+    const resources = typeof entry.session.resources === "function"
+      ? await entry.session.resources().catch(() => null)
+      : null;
+    const nativeSessionFile = typeof entry.session.nativeSessionFile === "function"
+      ? await entry.session.nativeSessionFile().catch(() => null)
+      : null;
     return {
-      schema_version: "loopx_oar_goal_sync_result_v0",
+      schema_version: "loopx_oar_session_telemetry_v0",
       session_key: entry.sessionKey,
-      outcome,
+      runtime_id: entry.runtimeId,
+      native_session_id: entry.session.id,
+      status: entry.session.status().value,
+      model: entry.session.model().value,
+      effort: entry.session.effort().value,
+      service_tier: entry.session.serviceTier().value,
+      usage: entry.session.usage().value,
+      context_usage: entry.session.contextUsage().value,
+      resources,
+      native_session_file: nativeSessionFile,
+      graph: entry.session.graph(),
+      tasks: entry.tasks,
     };
   }
 
-  readRecords(params: ReadRecordsParams): Record<string, unknown> {
-    const entry = this.requireEntry(params.sessionKey);
+  readRecords(params: ReadRecordsParams) {
     const afterSeq = params.afterSeq ?? -1;
     const limit = Math.max(1, Math.min(2_000, params.limit ?? 500));
-    const filtered = entry.records.filter((r) => r.seq > afterSeq);
-    const slice = filtered.slice(0, limit);
+    const entry = this.sessions.get(params.sessionKey);
+    if (!entry) {
+      if (this.sessionStore) {
+        const persisted = this.sessionStore.getSession(params.sessionKey);
+        if (persisted) {
+          const { records, lastSeq } = this.sessionStore.readRecords(params.sessionKey, {
+            afterSeq,
+            limit,
+          });
+          let view: SessionView | undefined;
+          let conversation: ConversationState | undefined;
+          let tasks: TaskState | undefined;
+          if (params.includeView || params.includeConversation || params.includeTasks) {
+            const allRecords =
+              afterSeq === -1 && (records.at(-1)?.seq ?? -1) === lastSeq
+                ? records
+                : this.sessionStore.recordsThrough(params.sessionKey, lastSeq);
+            view = initialSessionView(persisted.native_session_id);
+            conversation = initialConversation();
+            tasks = initialTaskState();
+            for (const rec of allRecords) {
+              view = reduceSessionView(view, rec, persisted.native_session_id);
+              conversation = reduceConversation(conversation, rec, persisted.native_session_id);
+              tasks = reduceTaskState(tasks, rec);
+            }
+          }
+          return {
+            schema_version: "loopx_oar_records_v0",
+            session_key: persisted.session_key,
+            native_session_id: persisted.native_session_id,
+            source: "sqlite",
+            status: persisted.status,
+            usage: null,
+            context_usage: null,
+            last_seq: lastSeq,
+            records,
+            ...(params.includeView ? { view, conversation } : {}),
+            ...(params.includeConversation ? { conversation } : {}),
+            ...(params.includeTasks ? { tasks } : {}),
+          };
+        }
+      }
+      throw new EffectRuntimeRequestError(
+        `OAR session '${params.sessionKey}' is not open`,
+        "oar_session_not_found",
+      );
+    }
+    entry.lastActivityMs = Date.now();
+    let filtered = entry.records.filter((record) => record.seq > afterSeq).slice(0, limit);
+    const firstBuffered = entry.records[0];
+    if (this.sessionStore && firstBuffered && afterSeq < firstBuffered.seq - 1) {
+      const archived = this.sessionStore.readRecords(params.sessionKey, { afterSeq, limit }).records;
+      filtered = [...archived.filter(record => record.seq < firstBuffered.seq), ...filtered].slice(0, limit);
+    }
     const lastSeq = entry.records.length > 0 ? entry.records[entry.records.length - 1]!.seq : -1;
     return {
       schema_version: "loopx_oar_records_v0",
       session_key: entry.sessionKey,
       native_session_id: entry.session.id,
-      last_seq: lastSeq,
-      has_more: filtered.length > slice.length,
+      source: "live",
       status: entry.session.status().value,
       usage: entry.session.usage().value,
-      records: slice,
-      ...(params.includeView === true ? { view: entry.view, conversation: entry.conversation } : {}),
+      context_usage: entry.session.contextUsage().value,
+      last_seq: lastSeq,
+      records: filtered,
+      ...(params.includeView
+        ? {
+            view: entry.view,
+            conversation: entry.conversation,
+          }
+        : {}),
+      ...(params.includeConversation ? { conversation: entry.conversation } : {}),
+      ...(params.includeTasks ? { tasks: entry.tasks } : {}),
     };
+  }
+
+  listPersistedSessions(
+    options: { readonly limit?: number; readonly status?: "open" | "closed" } = {},
+  ): Record<string, unknown> {
+    const sessions = this.sessionStore ? this.sessionStore.listSessions(options) : [];
+    return {
+      schema_version: "loopx_oar_persisted_sessions_v0",
+      store_enabled: this.sessionStore !== null,
+      count: sessions.length,
+      sessions,
+    };
+  }
+
+  readPersistedSession(
+    sessionKey: string,
+    options: {
+      readonly afterSeq?: number;
+      readonly limit?: number;
+      readonly legacyChatSessionsDir?: string;
+    } = {},
+  ): Record<string, unknown> {
+    if (!this.sessionStore) {
+      throw new EffectRuntimeRequestError(
+        "OAR SQLite session store is not enabled on this host",
+        "oar_session_store_disabled",
+      );
+    }
+    const result = this.sessionStore.readSessionWithLegacyFallback(sessionKey, {
+      legacyChatSessionsDir: options.legacyChatSessionsDir ?? this.legacyChatSessionsDir,
+      afterSeq: options.afterSeq,
+      limit: options.limit,
+    });
+    if (!result) {
+      throw new EffectRuntimeRequestError(
+        `Persisted OAR session '${sessionKey}' not found`,
+        "oar_session_not_found",
+      );
+    }
+    return { ...result };
   }
 
   async closeSession(sessionKey: string): Promise<Record<string, unknown>> {
@@ -759,15 +1826,17 @@ export class OarSessionHub {
     entry.mcpBridge?.revokeActiveGrant("session_closed");
     entry.activeTurnAbort?.abort(new Error("session_closed"));
     try {
-      entry.unsubscribe();
-    } catch {
-      // ignore
-    }
-    try {
       await entry.session.dispose();
     } finally {
+      entry.unsubscribe();
+      entry.cleanupOverlay?.();
       if (entry.mcpBridge) {
         await entry.mcpBridge.close();
+      }
+      try {
+        this.sessionStore?.markSessionClosed(sessionKey);
+      } catch {
+        // Best-effort status update during session disposal.
       }
     }
     return {
@@ -780,11 +1849,7 @@ export class OarSessionHub {
   async disposeAll(): Promise<number> {
     const keys = [...this.sessions.keys()];
     for (const key of keys) {
-      try {
-        await this.closeSession(key);
-      } catch {
-        // continue cleaning remaining sessions
-      }
+      await this.closeSession(key).catch(() => {});
     }
     return keys.length;
   }

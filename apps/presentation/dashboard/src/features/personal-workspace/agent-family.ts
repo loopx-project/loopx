@@ -20,11 +20,25 @@ export const AGENT_FAMILY_ROOTS = [
   "coco",
   "openai",
   "anthropic",
+  "dsh",
+  "pi",
+  "opencode",
+  "antigravity",
+  "agy",
+  "kimi",
+  "qwen",
+  "devin",
+  "factory",
+  "grok",
+  "codebuddy",
+  "qoder",
+  "cursor",
+  "bottega",
 ] as const;
 
 export type AgentFamilyRoot = (typeof AGENT_FAMILY_ROOTS)[number];
 
-const GENERIC_ADAPTER_KINDS = new Set(["acp", "status_projection"]);
+const GENERIC_ADAPTER_KINDS = new Set(["acp", "oar_runtime", "status_projection"]);
 
 /** Return the bounded family root for an id, or the normalized id itself. */
 export function agentFamily(agentId: string): string {

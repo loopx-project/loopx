@@ -1,11 +1,14 @@
 /**
- * Lazy per-runtime loader and live capability projection over `@botiverse/oar`.
+ * Lazy per-runtime loader, brand catalog, ACP command resolver, and live
+ * capability projection over `@botiverse/oar`.
  *
  * Imports individual `@botiverse/oar/runtimes/<id>` subpaths on demand (1-2.5 MB
  * heap each instead of ~50 MB for the root barrel) and enforces isolated process
  * placement so no runtime shares a Node isolate or working directory with the
  * LoopX control plane.
  */
+import path from "node:path";
+import { runtimeBrands } from "@botiverse/oar/brands";
 import {
   installedSessionCapabilities,
   type AvailableInstallation,
@@ -13,12 +16,16 @@ import {
   type Runtime,
   type SessionCapabilityDeclaration,
 } from "@botiverse/oar/capabilities";
+import type { PiDurableRuntimeOptions } from "@botiverse/oar/pi-durable";
+
+import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 
 export type OarBuiltinRuntimeId =
   | "codex"
   | "claude"
   | "dsh"
   | "pi"
+  | "pi-durable"
   | "opencode"
   | "antigravity"
   | "kimi"
@@ -28,13 +35,15 @@ export type OarBuiltinRuntimeId =
   | "grok"
   | "codebuddy"
   | "qoder"
-  | "bottega";
+  | "bottega"
+  | "cursor";
 
 export const OAR_BUILTIN_RUNTIME_IDS: readonly OarBuiltinRuntimeId[] = [
   "codex",
   "claude",
   "dsh",
   "pi",
+  "pi-durable",
   "opencode",
   "antigravity",
   "kimi",
@@ -45,7 +54,10 @@ export const OAR_BUILTIN_RUNTIME_IDS: readonly OarBuiltinRuntimeId[] = [
   "codebuddy",
   "qoder",
   "bottega",
+  "cursor",
 ];
+
+export const OAR_CURSOR_SDK_MODULE_ENV = "LOOPX_OAR_CURSOR_SDK_MODULE";
 
 const ALIAS_MAP: Readonly<Record<string, OarBuiltinRuntimeId>> = {
   codex: "codex",
@@ -60,6 +72,8 @@ const ALIAS_MAP: Readonly<Record<string, OarBuiltinRuntimeId>> = {
   deepseek_harness_segment: "dsh",
   pi: "pi",
   "pi-cli": "pi",
+  "pi-durable": "pi-durable",
+  pi_durable: "pi-durable",
   opencode: "opencode",
   opencode2: "opencode",
   antigravity: "antigravity",
@@ -67,6 +81,7 @@ const ALIAS_MAP: Readonly<Record<string, OarBuiltinRuntimeId>> = {
   antigravity_cli: "antigravity",
   agy: "antigravity",
   kimi: "kimi",
+  "kimi-cli": "kimi",
   qwen: "qwen",
   devin: "devin",
   factory: "factory",
@@ -74,18 +89,173 @@ const ALIAS_MAP: Readonly<Record<string, OarBuiltinRuntimeId>> = {
   grok: "grok",
   codebuddy: "codebuddy",
   qoder: "qoder",
+  qodercli: "qoder",
   bottega: "bottega",
+  cursor: "cursor",
+  "cursor-cli": "cursor",
+  cursor_cli: "cursor",
+};
+
+/** Default CLI binary name for process-backed OAR runtimes (null for SDK/hosted runtimes). */
+export const OAR_RUNTIME_DEFAULT_BINARY: Readonly<Partial<Record<OarBuiltinRuntimeId, string>>> = {
+  codex: "codex",
+  claude: "claude",
+  dsh: "dsh",
+  pi: "pi",
+  opencode: "opencode",
+  antigravity: "agy",
+  kimi: "kimi",
+  qwen: "qwen",
+  devin: "devin",
+  factory: "droid",
+  grok: "grok",
+  codebuddy: "codebuddy",
+  qoder: "qodercli",
+};
+
+/** Environment variable each OAR runtime uses to locate an explicit executable override. */
+export const OAR_RUNTIME_BIN_ENV: Readonly<Partial<Record<OarBuiltinRuntimeId, string>>> = {
+  codex: "OAR_CODEX_BIN",
+  claude: "OAR_CLAUDE_BIN",
+  dsh: "OAR_DSH_BIN",
+  pi: "OAR_PI_BIN",
+  opencode: "OAR_OPENCODE_BIN",
+  antigravity: "OAR_ANTIGRAVITY_BIN",
+  kimi: "OAR_KIMI_BIN",
+  qwen: "OAR_QWEN_BIN",
+  devin: "OAR_DEVIN_BIN",
+  factory: "OAR_FACTORY_BIN",
+  grok: "OAR_GROK_BIN",
+  codebuddy: "OAR_CODEBUDDY_BIN",
+  qoder: "OAR_QODER_BIN",
 };
 
 const runtimeCache = new Map<OarBuiltinRuntimeId, Promise<Runtime>>();
+let registeredPiDurableOptions: PiDurableRuntimeOptions | null = null;
+let registeredPiDurableFactory: ((options: PiDurableRuntimeOptions) => Runtime) | null = null;
+const installationQueues = new Map<string, Promise<void>>();
+
+async function serializeRuntimeInstallation<T>(
+  lockKey: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = installationQueues.get(lockKey) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => gate);
+  installationQueues.set(lockKey, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (installationQueues.get(lockKey) === tail) {
+      installationQueues.delete(lockKey);
+    }
+  }
+}
 
 export function resolveOarRuntimeId(raw: string): OarBuiltinRuntimeId | null {
   const normalized = raw.trim().toLowerCase();
   return ALIAS_MAP[normalized] ?? null;
 }
 
+/**
+ * Detect whether a CLI command argv invokes a first-class OAR built-in runtime
+ * (for example `["kimi", "acp"]`, `["opencode", "acp"]`, `["agy", "acp"]`).
+ * Returns null for unknown/custom ACP binaries (such as `kiro-cli acp` or test
+ * fixture scripts) so callers route those through the generic ACP runtime.
+ */
+export function resolveOarRuntimeFromCommand(
+  command: readonly string[],
+): OarBuiltinRuntimeId | null {
+  if (!command.length) return null;
+  const executable = command[0]?.trim() ?? "";
+  if (!executable) return null;
+  const base = path.basename(executable).replace(/\.(exe|cmd|bat|sh)$/iu, "").toLowerCase();
+  return ALIAS_MAP[base] ?? null;
+}
+
+export interface OarRuntimeCatalogEntry {
+  readonly runtime_id: OarBuiltinRuntimeId;
+  readonly display_name: string;
+  readonly aliases: readonly string[];
+  readonly bin_env_var: string | null;
+  readonly default_binary: string | null;
+}
+
+export function listOarRuntimeCatalog(): readonly OarRuntimeCatalogEntry[] {
+  const brandRecord = runtimeBrands as unknown as Record<string, { readonly name?: string } | undefined>;
+  return OAR_BUILTIN_RUNTIME_IDS.map((id) => {
+    const aliases = Object.entries(ALIAS_MAP)
+      .filter(([alias, target]) => target === id && alias !== id)
+      .map(([alias]) => alias);
+    const brand = brandRecord[id];
+    return {
+      runtime_id: id,
+      display_name: typeof brand?.name === "string" && brand.name ? brand.name : id,
+      aliases,
+      bin_env_var: OAR_RUNTIME_BIN_ENV[id] ?? null,
+      default_binary: OAR_RUNTIME_DEFAULT_BINARY[id] ?? null,
+    };
+  });
+}
+
 function enforceIsolatedPlacement(runtime: Runtime): Runtime {
   return runtime.execution === "process" ? runtime.withPlacement("isolated") : runtime;
+}
+
+function unavailableRuntimeStub(id: OarBuiltinRuntimeId, reason: string): Runtime {
+  const stub = {
+    id,
+    execution: "process" as const,
+    placement: { kind: "isolated" as const },
+    withPlacement() {
+      return stub;
+    },
+    installation: async () => ({ kind: "unsupported" as const, reason }),
+    session: async () => {
+      throw new EffectRuntimeRequestError(
+        `OAR runtime '${id}' is not available: ${reason}`,
+        "oar_runtime_unavailable",
+      );
+    },
+  };
+  return stub as unknown as Runtime;
+}
+
+function resolveCursorSdkModule(): string | null {
+  const configured = process.env[OAR_CURSOR_SDK_MODULE_ENV]?.trim();
+  if (configured) return configured;
+  try {
+    return import.meta.resolve("@cursor/sdk");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Register a host-owned `@earendil-works/pi-durable` Harness for the
+ * `pi-durable` OAR runtime. Calling this invalidates any cached `pi-durable`
+ * probe stub so subsequent loads bind the live Harness.
+ */
+export function registerPiDurableRuntime(
+  options: PiDurableRuntimeOptions,
+  extra: { readonly factory?: (opts: PiDurableRuntimeOptions) => Runtime } = {},
+): Promise<Runtime> {
+  registeredPiDurableOptions = options;
+  registeredPiDurableFactory = extra.factory ?? null;
+  runtimeCache.delete("pi-durable");
+  return loadOarRuntime("pi-durable");
+}
+
+/** Clear any registered `pi-durable` runtime binding (for tests and teardown). */
+export function clearPiDurableRuntime(): void {
+  registeredPiDurableOptions = null;
+  registeredPiDurableFactory = null;
+  runtimeCache.delete("pi-durable");
 }
 
 async function importBuiltinRuntime(id: OarBuiltinRuntimeId): Promise<Runtime> {
@@ -105,6 +275,25 @@ async function importBuiltinRuntime(id: OarBuiltinRuntimeId): Promise<Runtime> {
     case "pi": {
       const mod = await import("@botiverse/oar/runtimes/pi");
       return enforceIsolatedPlacement(mod.createPiRuntime({ execution: "subprocess" }));
+    }
+    case "pi-durable": {
+      if (!registeredPiDurableOptions) {
+        return unavailableRuntimeStub(
+          "pi-durable",
+          "pi-durable requires a host-owned Harness registered via registerPiDurableRuntime()",
+        );
+      }
+      if (registeredPiDurableFactory) {
+        return enforceIsolatedPlacement(registeredPiDurableFactory(registeredPiDurableOptions));
+      }
+      try {
+        const mod = await import("@botiverse/oar/pi-durable");
+        return enforceIsolatedPlacement(mod.createPiDurableRuntime(registeredPiDurableOptions));
+      } catch (error) {
+        const reason =
+          error instanceof Error ? error.message : "pi-durable optional peers are not installed";
+        return unavailableRuntimeStub("pi-durable", reason);
+      }
     }
     case "opencode": {
       const mod = await import("@botiverse/oar/runtimes/opencode");
@@ -146,6 +335,19 @@ async function importBuiltinRuntime(id: OarBuiltinRuntimeId): Promise<Runtime> {
       const mod = await import("@botiverse/oar/runtimes/bottega");
       return enforceIsolatedPlacement(mod.bottegaRuntime);
     }
+    case "cursor": {
+      const sdkModule = resolveCursorSdkModule();
+      if (!sdkModule) {
+        return unavailableRuntimeStub(
+          "cursor",
+          `@cursor/sdk is not installed (install @cursor/sdk or set ${OAR_CURSOR_SDK_MODULE_ENV})`,
+        );
+      }
+      const mod = await import("@botiverse/oar/runtimes/cursor");
+      return enforceIsolatedPlacement(
+        mod.createCursorRuntime({ execution: "subprocess", sdkModule }),
+      );
+    }
   }
 }
 
@@ -162,6 +364,40 @@ export function loadOarRuntime(id: OarBuiltinRuntimeId): Promise<Runtime> {
 
 export function loadedOarRuntimeIds(): readonly OarBuiltinRuntimeId[] {
   return [...runtimeCache.keys()];
+}
+
+/**
+ * Resolve an OAR runtime installation, optionally honoring a caller-specified
+ * explicit executable path via that runtime's `OAR_*_BIN` environment hook.
+ *
+ * All installation probes for a given runtime (both override and default
+ * lookups) are serialized per runtime env key so concurrent callers never
+ * observe or corrupt each other's temporary `process.env[OAR_*_BIN]` state.
+ */
+export async function resolveRuntimeInstallation(
+  runtime: Runtime,
+  executablePath?: string,
+): Promise<Awaited<ReturnType<NonNullable<Runtime["installation"]>>>> {
+  const probe = runtime.installation;
+  if (!probe) {
+    return { kind: "available", via: "bundled" } as AvailableInstallation;
+  }
+  const trimmed = executablePath?.trim();
+  const envVar = OAR_RUNTIME_BIN_ENV[runtime.id as OarBuiltinRuntimeId];
+  const lockKey = envVar ?? runtime.id;
+  return serializeRuntimeInstallation(lockKey, async () => {
+    if (!trimmed || !envVar) {
+      return await probe();
+    }
+    const previous = process.env[envVar];
+    process.env[envVar] = trimmed;
+    try {
+      return await probe();
+    } finally {
+      if (previous === undefined) delete process.env[envVar];
+      else process.env[envVar] = previous;
+    }
+  });
 }
 
 export interface LoopxOarRuntimeCapabilityProjection {
@@ -186,6 +422,7 @@ export interface LoopxOarRuntimeCapabilityProjection {
     readonly output_schema: boolean;
     readonly fork: boolean;
     readonly native_permissions_inherit: boolean;
+    readonly session_log_upload_control: boolean;
   };
   readonly refused_session_options: Readonly<Record<string, string>>;
 }
@@ -249,6 +486,7 @@ export function projectOarCapabilities(
       output_schema: !refused.outputSchema,
       fork: !refused.fork,
       native_permissions_inherit: !refused.nativePermissions,
+      session_log_upload_control: !refused.sessionLogUpload,
     },
     refused_session_options: refused,
   };
@@ -256,7 +494,11 @@ export function projectOarCapabilities(
 
 export async function probeOarRuntime(
   runtimeOrId: OarBuiltinRuntimeId | Runtime,
-  options: { readonly cwd?: string; readonly includeModels?: boolean } = {},
+  options: {
+    readonly cwd?: string;
+    readonly includeModels?: boolean;
+    readonly executablePath?: string;
+  } = {},
 ): Promise<{
   readonly probe: LoopxOarRuntimeCapabilityProjection;
   readonly models?: unknown;
@@ -264,9 +506,7 @@ export async function probeOarRuntime(
   const runtime = typeof runtimeOrId === "string"
     ? await loadOarRuntime(runtimeOrId)
     : runtimeOrId;
-  const inst = runtime.installation
-    ? await runtime.installation()
-    : ({ kind: "available", via: "bundled" } as AvailableInstallation);
+  const inst = await resolveRuntimeInstallation(runtime, options.executablePath);
 
   if (inst.kind !== "available") {
     const installedVersion = "version" in inst && typeof inst.version === "string"
@@ -294,4 +534,54 @@ export async function probeOarRuntime(
     return { probe, models };
   }
   return { probe };
+}
+
+export async function probeAllOarRuntimes(options: {
+  readonly runtimeIds?: readonly OarBuiltinRuntimeId[];
+  readonly cwd?: string;
+  readonly includeModels?: boolean;
+} = {}): Promise<readonly { readonly probe: LoopxOarRuntimeCapabilityProjection; readonly models?: unknown }[]> {
+  const targets = options.runtimeIds && options.runtimeIds.length > 0
+    ? options.runtimeIds
+    : OAR_BUILTIN_RUNTIME_IDS;
+  const results = await Promise.all(
+    targets.map(async (id) => {
+      try {
+        return await probeOarRuntime(id, {
+          cwd: options.cwd,
+          includeModels: options.includeModels,
+        });
+      } catch (error) {
+        return {
+          probe: {
+            schema_version: "loopx_oar_runtime_probe_v0" as const,
+            runtime_id: id,
+            execution: "process" as const,
+            min_version: null,
+            available: false,
+            installation_kind: "probe_error",
+            installed_version: null,
+            unavailable_reason: error instanceof Error ? error.message : String(error),
+            capabilities: {
+              steer: false,
+              images: false,
+              mcp_transports: [],
+              http_mcp_with_headers: false,
+              stop_task: false,
+              manual_compaction: false,
+              native_goals: false,
+              end_turn_processes_on_abort: false,
+              user_questions: false,
+              output_schema: false,
+              fork: false,
+              native_permissions_inherit: false,
+              session_log_upload_control: false,
+            },
+            refused_session_options: {},
+          },
+        };
+      }
+    }),
+  );
+  return results;
 }

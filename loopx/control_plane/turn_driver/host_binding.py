@@ -30,6 +30,9 @@ reject.
 
 from __future__ import annotations
 
+from ...hosts.oar_client import oar_execution_engine_selected
+
+import argparse
 import importlib.util
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -61,8 +64,11 @@ TURN_HOST_SOURCE_NO_OPERATOR_CREDENTIAL = "no_operator_credential"
 MANAGED_EXECUTOR_BINDING_SCHEMA_VERSION = "managed_executor_binding_v0"
 DSH_OUTPUT_TOKEN_BUDGET_SCHEMA_VERSION = "dsh_output_token_budget_v0"
 DEFAULT_DSH_OUTPUT_TOKEN_LIMIT = 16_384
+MAX_DSH_OPERATION_OUTPUT_TOKENS = 32_768
+OAR_OPERATION_SELECTOR = "oar"
 OUTPUT_TOKEN_LIMIT_SCOPE = "per_model_request"
 INVALID_OUTPUT_TOKEN_LIMIT = "invalid_output_token_limit"
+OAR_DSH_OUTPUT_LIMIT_UNSUPPORTED = "oar_dsh_output_token_limit_unsupported"
 # Executor kinds name where a Turn's model work is billed and bounded rather
 # than which adapter is launched: a managed executor runs on an
 # operator-supplied credential, an individual executor on one person's own CLI
@@ -73,9 +79,7 @@ EXECUTOR_KIND_GENERIC = "generic"
 INDIVIDUAL_CLI_HOSTS = frozenset({INDIVIDUAL_TURN_HOST, "claude-code"})
 MANAGED_HOST = MANAGED_TURN_HOST
 
-# The built-in dsh host launches the DeepSeek Harness runtime unless the caller
-# supplies the explicit runner hook, so that module being importable is the
-# launchability fact this projection checks without side effects.
+# SDK-backed callers can check the Python package without launching it.
 DSH_RUNTIME_MODULE = "deepseek_harness"
 DSH_RUNTIME_UNAVAILABLE = "dsh_runtime_unavailable"
 # Module availability is scoped to this interpreter, not the whole machine.
@@ -131,7 +135,7 @@ def _configured_env_name(name: str, environ: Mapping[str, str] | None) -> str | 
 def dsh_runtime_importable(
     module_probe: Callable[[str], bool] | None = None,
 ) -> bool:
-    """Whether the DeepSeek Harness runtime the built-in dsh host launches exists."""
+    """Whether this interpreter can import the DeepSeek Harness SDK."""
 
     if module_probe is not None:
         return bool(module_probe(DSH_RUNTIME_MODULE))
@@ -152,6 +156,8 @@ def _managed_unavailable_remediation(reason: str | None) -> list[str]:
 
     if reason is None:
         return []
+    if reason == OAR_DSH_OUTPUT_LIMIT_UNSUPPORTED:
+        return ["select_budget_capable_operation_transport"]
     remedy_by_reason = {
         DSH_RUNTIME_UNAVAILABLE: REMEDY_CONFIGURE_DSH_RUNTIME,
         OPERATOR_CREDENTIAL_UNCONFIGURED: REMEDY_CONFIGURE_OPERATOR_CREDENTIAL,
@@ -162,10 +168,24 @@ def _managed_unavailable_remediation(reason: str | None) -> list[str]:
     ]
 
 
-def dsh_output_token_budget(max_tokens: int | None = None) -> dict[str, Any]:
+def dsh_operation_module_path(selector: str, cordis: str | None = None) -> Path | None:
+    """Resolve the CLI selector without treating a module path as built-in tools."""
+    if selector == OAR_OPERATION_SELECTOR:
+        if cordis:
+            raise ValueError("--dsh-cordis requires an absolute native DSH operation module")
+        return None
+    path = Path(selector)
+    if not path.is_absolute():
+        raise ValueError("--dsh-operation-module must be an absolute compiled module path or 'oar'")
+    return path
+
+
+def dsh_output_token_budget(max_tokens: int | None = None, *, operation: bool = False) -> dict[str, Any]:
     """Resolve the per-request limit shared by execution and its readback."""
     limit = DEFAULT_DSH_OUTPUT_TOKEN_LIMIT if max_tokens is None else max_tokens
     valid = isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+    if operation:
+        valid = type(limit) is int and 1 <= limit <= MAX_DSH_OPERATION_OUTPUT_TOKENS
     return {
         "schema_version": DSH_OUTPUT_TOKEN_BUDGET_SCHEMA_VERSION,
         "scope": OUTPUT_TOKEN_LIMIT_SCOPE,
@@ -186,11 +206,12 @@ def _with_operation_transport(
     sandbox: str,
     model: str | None,
     reasoning_effort: str | None,
-    dsh_operation_module_configured: bool,
-    dsh_operation_module_path: str | None,
-    dsh_runner_configured: bool,
+    dsh_operation_module_configured: bool = False,
+    dsh_oar_tools: bool = False,
+    dsh_module_valid: bool = True,
+    dsh_runner_configured: bool = False,
 ) -> dict[str, Any]:
-    if codex_operation_tools or dsh_operation_module_configured or dsh_operation_module_path:
+    if codex_operation_tools or dsh_operation_module_configured:
         from ..effect_runtime import effect_runtime_result
 
         observed = effect_runtime_result(
@@ -199,10 +220,9 @@ def _with_operation_transport(
                 "host": host,
                 "sandbox": sandbox,
                 "codex_operation_tools": codex_operation_tools,
-                "dsh_operation_module_configured": dsh_operation_module_configured or bool(dsh_operation_module_path),
-                "dsh_operation_module_absolute": (
-                    Path(dsh_operation_module_path).is_absolute() if dsh_operation_module_path else None
-                ),
+                "dsh_operation_module_configured": dsh_operation_module_configured,
+                "dsh_oar_tools": dsh_oar_tools,
+                "dsh_module_valid": dsh_module_valid,
                 "dsh_runner_configured": dsh_runner_configured,
                 "model": model,
                 "reasoning_effort": reasoning_effort,
@@ -222,13 +242,15 @@ def managed_executor_binding(
     environ: Mapping[str, str] | None = None,
     dsh_runner_configured: bool = False,
     module_probe: Callable[[str], bool] | None = None,
+    ordinary_dsh_uses_oar: bool = False,
     provider: str | None = None,
     model: str | None = None,
     reasoning_effort: str | None = None,
     max_tokens: int | None = None,
     codex_operation_tools: bool = False,
     dsh_operation_module_configured: bool = False,
-    dsh_operation_module_path: str | None = None,
+    dsh_operation_module: str | None = None,
+    dsh_cordis: str | None = None,
     codex_sandbox: str = "read-only",
 ) -> dict[str, Any]:
     """Project the executor one planned Turn would run on.
@@ -249,12 +271,26 @@ def managed_executor_binding(
     machine-level fact.
     """
 
+    dsh_oar_tools = dsh_operation_module == OAR_OPERATION_SELECTOR
+    dsh_module_valid = True
+    if dsh_operation_module:
+        dsh_operation_module_configured = True
+        try:
+            dsh_operation_module_path(dsh_operation_module, dsh_cordis)
+        except ValueError:
+            dsh_module_valid = False
     if host == MANAGED_HOST:
         credential_env = configured_operator_credential(environ)
-        runtime_available = bool(
-            dsh_runner_configured or dsh_runtime_importable(module_probe)
-        )
-        operator_credential_bound = bool(credential_env or dsh_runner_configured)
+        # OAR checks its executable when opening a session. A passive plan
+        # cannot infer its availability from the legacy Python SDK.
+        runner_selected = dsh_runner_configured and not dsh_operation_module_configured
+        if runner_selected:
+            runtime_available = True
+        elif dsh_oar_tools or (ordinary_dsh_uses_oar and not dsh_operation_module_configured):
+            runtime_available = None
+        else:
+            runtime_available = dsh_runtime_importable(module_probe)
+        operator_credential_bound = bool(credential_env or runner_selected)
         profile = managed_execution_profile(
             environ,
             provider=provider,
@@ -262,13 +298,15 @@ def managed_executor_binding(
             reasoning_effort=reasoning_effort,
         )
         profile_reason = managed_profile_unavailable_reason(profile)
-        output_token_budget = dsh_output_token_budget(max_tokens)
-        if not runtime_available:
+        output_token_budget = dsh_output_token_budget(max_tokens, operation=dsh_operation_module_configured)
+        if runtime_available is False:
             unavailable_reason: str | None = DSH_RUNTIME_UNAVAILABLE
         elif not operator_credential_bound:
             unavailable_reason = OPERATOR_CREDENTIAL_UNCONFIGURED
         elif not output_token_budget["valid"]:
             unavailable_reason = INVALID_OUTPUT_TOKEN_LIMIT
+        elif dsh_oar_tools and profile_reason is None:
+            unavailable_reason = OAR_DSH_OUTPUT_LIMIT_UNSUPPORTED
         else:
             unavailable_reason = profile_reason
         binding = {
@@ -283,15 +321,15 @@ def managed_executor_binding(
             # operator-credential-bound only when the credential or an explicit
             # runner hook is configured here.
             "operator_credential_bound": operator_credential_bound,
-            "available": unavailable_reason is None,
+            "available": runtime_available if unavailable_reason is None else False,
             "unavailable_reason": unavailable_reason,
             "unavailable_remediation": _managed_unavailable_remediation(
                 unavailable_reason
             ),
-            "runtime_probe": {
+            "runtime_probe": None if runtime_available is None else {
                 "schema_version": MANAGED_RUNTIME_PROBE_SCHEMA_VERSION,
-                "scope": "configured_runner" if dsh_runner_configured else RUNTIME_PROBE_SCOPE_INTERPRETER,
-                "module": None if dsh_runner_configured else DSH_RUNTIME_MODULE,
+                "scope": "configured_runner" if runner_selected else RUNTIME_PROBE_SCOPE_INTERPRETER,
+                "module": None if runner_selected else DSH_RUNTIME_MODULE,
                 "available": runtime_available,
             },
         }
@@ -299,7 +337,8 @@ def managed_executor_binding(
             binding, codex_operation_tools=codex_operation_tools, host=host,
             sandbox=codex_sandbox, model=profile["model"], reasoning_effort=profile["reasoning_effort"],
             dsh_operation_module_configured=dsh_operation_module_configured,
-            dsh_operation_module_path=dsh_operation_module_path, dsh_runner_configured=dsh_runner_configured,
+            dsh_oar_tools=dsh_oar_tools, dsh_module_valid=dsh_module_valid,
+            dsh_runner_configured=dsh_runner_configured,
         )
     individual_profile: str | None = None
     if host == INDIVIDUAL_TURN_HOST and (model or reasoning_effort):
@@ -329,7 +368,8 @@ def managed_executor_binding(
         binding, codex_operation_tools=codex_operation_tools, host=host,
         sandbox=codex_sandbox, model=model, reasoning_effort=reasoning_effort,
         dsh_operation_module_configured=dsh_operation_module_configured,
-        dsh_operation_module_path=dsh_operation_module_path, dsh_runner_configured=dsh_runner_configured,
+        dsh_oar_tools=dsh_oar_tools, dsh_module_valid=dsh_module_valid,
+        dsh_runner_configured=dsh_runner_configured,
     )
 
 
@@ -368,11 +408,22 @@ def managed_executor_binding_from_host_args(
     """
 
     host = turn_host_arg_option(host_args, "--host") or "unknown"
-    module_path = turn_host_arg_option(host_args, "--dsh-operation-module", strip=False)
+    operation_module = turn_host_arg_option(host_args, "--dsh-operation-module", strip=False)
+    max_tokens = None
+    if host == MANAGED_HOST:
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+        parser.add_argument("--dsh-max-tokens", type=int)
+        try:
+            options, _ = parser.parse_known_args(host_args)
+            max_tokens = options.dsh_max_tokens
+        except argparse.ArgumentError:
+            max_tokens = 0  # Report an invalid explicit limit through the budget owner.
     return managed_executor_binding(
         host,
         environ=environ,
         module_probe=module_probe,
+        ordinary_dsh_uses_oar=oar_execution_engine_selected(dict(environ) if environ is not None else None),
+        dsh_runner_configured=bool(turn_host_arg_option(host_args, "--dsh-runner", strip=False)),
         provider=(
             turn_host_arg_option(host_args, "--dsh-provider")
             if host == MANAGED_HOST
@@ -393,10 +444,9 @@ def managed_executor_binding_from_host_args(
             else None
         ),
         codex_operation_tools="--codex-operation-tools" in host_args,
-        dsh_operation_module_path=module_path,
-        # A custom runner conflicts with the native module. Leave ordinary
-        # delegation readiness on its existing probe and credential checks.
-        dsh_runner_configured=bool(module_path and turn_host_arg_option(host_args, "--dsh-runner", strip=False)),
+        dsh_operation_module=operation_module,
+        dsh_cordis=turn_host_arg_option(host_args, "--dsh-cordis", strip=False),
+        max_tokens=max_tokens,
         codex_sandbox=turn_host_arg_option(host_args, "--codex-sandbox") or "read-only",
     )
 

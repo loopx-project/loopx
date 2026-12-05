@@ -8,9 +8,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Mapping
-from importlib.machinery import ModuleSpec
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1911,13 +1909,14 @@ def _write_live_fixture(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch, provider):
+    from types import SimpleNamespace
+
     from loopx.cli_commands import turn_dsh_host
     from loopx.control_plane.turn_driver.codex_sessions import (
         _session_path,
         _store_codex_cli_session,
         load_codex_cli_session,
     )
-    from loopx.control_plane.runtime.document_io import atomic_write_private_json
     from loopx.hosts.dsh import session_profile
 
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
@@ -1958,35 +1957,18 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch,
     }
     created = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
     assert created is not None and created.store_created is not None
-    another = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
-    assert another is not None and another.session_id != created.session_id
-    assert created.session_id is not None
-    with pytest.raises(BuiltInHostError, match="dsh_session_binding_changed"):
-        created.store_created("unselected-session")
-    assert session_action() == "start_new"
-    created.store_created(created.session_id)
+    created.store_created("native-assigned-session")
 
     assert session_action() == "resume"
     request["session"]["action"] = "resume"
     restored = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
-    assert restored is not None and restored.confirm_resume is not None
-    assert restored.session_id == created.session_id
+    assert restored is not None and restored.session_id == "native-assigned-session"
+    assert restored.confirm_resume is not None
     restored.confirm_resume()
-
-    # Historical bindings used the lineage ID itself. A replacement during
-    # restore must invalidate the prior selection even if both are valid.
-    binding_path = _session_path(runtime, lineage, session_file=turn_dsh_host.DSH_SDK_SESSION_FILE)
-    binding = json.loads(binding_path.read_text())
-    atomic_write_private_json(binding_path, {**binding, "session_id": profile["session_id"]})
+    ordinary_path = _session_path(runtime, lineage, session_file=turn_dsh_host.DSH_SDK_SESSION_FILE)
+    ordinary_path.unlink()
     with pytest.raises(turn_dsh_host.BuiltInHostError, match="dsh_session_binding_changed"):
         restored.confirm_resume()
-    legacy = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
-    assert legacy is not None and legacy.session_id == profile["session_id"]
-    assert legacy.confirm_resume is not None
-    legacy.confirm_resume()
-    atomic_write_private_json(binding_path, {**binding, "session_id": "another-lineage-" + "0" * 32})
-    with pytest.raises(turn_dsh_host.BuiltInHostError, match="dsh_session_binding_changed"):
-        turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
     assert session_action("--iteration-context", "fresh") == "start_new"
     assert operation_path.read_bytes() == original_operation
     assert load_codex_cli_session(runtime, lineage=lineage, host="dsh")["session_id"] == "operation-session"
@@ -2050,32 +2032,33 @@ def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider
     interrupted = outcome != "typed-stop"
     submissions = []
 
-    class FixtureHarness:
-        def __init__(self, _config):
-            pass
+    from loopx.control_plane.turn_driver import host_binding
+    from loopx.hosts.dsh import turn_host_adapter
 
-        def __enter__(self):
-            return self
+    class FixtureOarClient:
+        def open_session(self, params):
+            return {"session_key": "fixture-session", "native_session_id": "fixture-native"}
 
-        def __exit__(self, *_):
-            pass
-
-        def run(self, prompt, **_kwargs):
-            submissions.append(prompt)
+        def prompt_stream(self, payload, *, timeout):
+            assert payload["sessionKey"] == "fixture-session"
+            submissions.append(payload["input"])
             if interrupted:
                 raise KeyboardInterrupt
-            return json.dumps({
-                "result_kind": "iteration_failed",
-                "classification": "fixture_iteration_failed",
-                "summary": "The fixture iteration did not complete.",
-                "next_action": "Await a new controller decision.",
-            })
+            return {
+                "outcome": {"kind": "completed"},
+                "text": json.dumps({
+                    "result_kind": "iteration_failed",
+                    "classification": "fixture_iteration_failed",
+                    "summary": "The fixture iteration did not complete.",
+                    "next_action": "Await a new controller decision.",
+                }),
+            }
 
-    monkeypatch.setitem(sys.modules, "deepseek_harness", SimpleNamespace(
-        __spec__=ModuleSpec("deepseek_harness", loader=None),
-        DeepSeekHarness=FixtureHarness,
-        DeepSeekHarnessConfig=dict,
-    ))
+        def close_session(self, session_key):
+            assert session_key == "fixture-session"
+
+    monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _probe=None: True)
+    monkeypatch.setattr(turn_host_adapter, "default_oar_client", FixtureOarClient)
     cli = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     lineage = ["--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture"]
     host = [*lineage, "--host", "dsh", "--iteration-context", "fresh"]
@@ -3454,13 +3437,14 @@ def test_builtin_dsh_session_selection_after_failed_start(tmp_path, monkeypatch,
     session_options = []
 
     def start(**arguments):
-        session_options.append((arguments["session_id"], arguments.get("resume_existing", False)))
+        native_id = arguments["session_id"] or f"oar-dsh-native-{len(session_options) + 1}"
+        session_options.append((arguments["session_id"], native_id, arguments.get("resume_existing", False)))
         if len(session_options) == 1:
             raise BuiltInHostError("fixture_capacity", failure_kind="provider_capacity")
         if confirm := arguments.get("confirm_resume"):
             confirm()
         if store := arguments.get("store_created_session"):
-            store(arguments["session_id"])
+            store(native_id)
         return json.dumps({"result_kind": "iteration_failed", "classification": "fixture_stop",
                            "summary": "Fixture completed its observation.", "next_action": "Await next Turn."})
 
@@ -3482,12 +3466,12 @@ def test_builtin_dsh_session_selection_after_failed_start(tmp_path, monkeypatch,
         assert code == 0 and result["status"] == "stopped", result
         assert not result["effects"]["quota_spent"]
     if profile is None:
-        assert session_options == [(None, False)] * 3
+        assert [(req_id, resume) for req_id, _native, resume in session_options] == [(None, False)] * 3
     else:
         first, retry, successor = session_options
-        assert first[0] and retry[0] and first[0] != retry[0]
-        assert not first[1] and not retry[1]
-        assert successor == (retry[0], True)
+        assert first[1] != retry[1]
+        assert not first[2] and not retry[2]
+        assert (successor[0], successor[2]) == (retry[1], True)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native pages use a verified private POSIX capture")

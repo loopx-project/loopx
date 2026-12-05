@@ -1,22 +1,29 @@
 """Thin persistent Keep-Alive Python client for LoopX's TS OarSessionHost daemon.
 
-Phase 1 foundation of the LoopX x OAR (@botiverse/oar@0.142.0) deep fusion:
-- Launches and connects to the standalone Node 24 ``oar_session_host_server.ts``
-  daemon over loopback NDJSON/TCP with persistent Keep-Alive connections.
-- Keeps Python thin (~270 LOC): session lifecycle, OAR runtime probing,
-  ``serveMcpTools`` Control Plane MCP, and OAR RecordEnvelope observation live
-  in TypeScript alongside ``loopx/control_plane/**/*.ts``.
-- Controlled via ``LOOPX_EXECUTION_ENGINE=oar`` during phased rollout.
+Deep fusion of LoopX x OAR (@botiverse/oar@0.142.0):
+- Launches and reuses the standalone Node 24 ``session_host_server.ts`` daemon
+  over loopback NDJSON/TCP with persistent Keep-Alive connections.
+- Supports both unary RPCs and live NDJSON streaming RPCs (``prompt_stream``)
+  plus complete OAR session controls (``deliver``, ``steer_or_queue``,
+  ``withdraw``, ``abort``, ``stop_task``, ``compact``, ``answer_question``,
+  ``sync_goal``, ``session_telemetry``, ``read_records``).
+- Exposes a process-wide shared ``default_oar_client()`` singleton and
+  ``collect_oar_runtime_readiness()`` for ``loopx doctor``.
 """
 from __future__ import annotations
 
 import atexit
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
 import errno
 import hashlib
 import json
 import os
+from pathlib import Path
 import secrets
 import select
+import signal
 import socket
 import stat
 import subprocess
@@ -24,9 +31,9 @@ import sys
 import tempfile
 import threading
 import time
+from types import EllipsisType
 import uuid
-from dataclasses import dataclass
-from pathlib import Path
+from typing import Protocol
 
 from ..control_plane.runtime.node_probe import (
     MINIMUM_NODE_VERSION_TEXT,
@@ -41,18 +48,30 @@ from ..control_plane.runtime.private_permissions import (
 from ..file_lock import exclusive_file_lock
 
 OAR_HOST_INFO_SCHEMA = "loopx_oar_session_host_info_v0"
+OAR_TERMINAL_SESSION_REJECTIONS = frozenset({"runtime_exited", "session_released", "session_not_found", "disposed", "exited"})
 OAR_EXECUTION_ENGINE_ENV = "LOOPX_EXECUTION_ENGINE"
 DEFAULT_RPC_TIMEOUT_SECONDS = 30.0
 STARTUP_WAIT_SECONDS = 15.0
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
+StreamEventCallback = Callable[[dict[str, object]], None]
+
 
 class OarHostError(RuntimeError):
     """Typed error returned by the LoopX OAR Session Host."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        failure_kind: str | None = None,
+        recovery_kind: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.failure_kind = failure_kind
+        self.recovery_kind = recovery_kind
 
 
 @dataclass(frozen=True)
@@ -65,9 +84,22 @@ class OarHostEndpoint:
     info_path: Path
 
 
+def is_oar_root_event(event: Mapping[str, object], native_session_id: str | None) -> bool:
+    """Match the root event lane used by OAR's promptAndWait result."""
+    return (
+        bool(native_session_id)
+        and event.get("sessionId") == native_session_id
+        and event.get("agentPath") == []
+    )
+
+
 def oar_execution_engine_selected(environ: dict[str, str] | None = None) -> bool:
+    """Return True unless explicitly opted out via ``LOOPX_EXECUTION_ENGINE=legacy``."""
     env = os.environ if environ is None else environ
-    return env.get(OAR_EXECUTION_ENGINE_ENV, "").strip().lower() == "oar"
+    raw = env.get(OAR_EXECUTION_ENGINE_ENV, "").strip().lower()
+    if not raw:
+        return True
+    return raw == "oar"
 
 
 def _repo_root() -> Path:
@@ -88,7 +120,8 @@ def _source_fingerprint() -> str:
     root = _repo_root()
     control_plane_dir = root / "loopx" / "control_plane"
     digest = hashlib.sha256()
-    digest.update(b"loopx_oar_host_fingerprint_v1\0")
+    # Older locators can refer to a daemon with different inherited storage.
+    digest.update(b"loopx_oar_host_fingerprint_v2\0")
     digest.update(os.fsencode(os.path.normcase(os.fspath(root.resolve()))))
     digest.update(b"\0")
     sources = []
@@ -115,6 +148,17 @@ def _source_fingerprint() -> str:
             digest.update(path.read_bytes())
             digest.update(b"\0")
     return digest.hexdigest()
+
+
+def _storage_path(override: Path | None, env_key: str) -> Path | None:
+    if override is None:
+        value = os.environ.get(env_key, "").strip()
+        if not value:
+            return None
+        # The daemon runs from the package root, including for relative env paths.
+        override = _repo_root() / value
+    # Leave symlinks visible for the daemon's storage permission checks.
+    return Path(os.path.abspath(override))
 
 
 def _default_runtime_dir() -> Path:
@@ -235,8 +279,119 @@ def _close_quietly(sock: socket.socket | None) -> None:
         pass
 
 
+def _decode_error(decoded: dict[str, object]) -> OarHostError:
+    raw_err = decoded.get("error")
+    err: dict[str, object] = raw_err if isinstance(raw_err, dict) else {}
+    code = str(err.get("code") or "oar_host_error")
+    message = str(err.get("message") or "OAR Session Host request failed")
+    failure_kind: str | None = None
+    if code in {"oar_session_not_found", "oar_resume_cwd_mismatch"}:
+        failure_kind = "session_missing"
+    elif code in {"oar_unsupported_session_option", "oar_model_confirmation_failed", "invalid_request"}:
+        failure_kind = "contract_rejected"
+    elif code in {"oar_runtime_unavailable", "oar_dsh_output_token_limit_unsupported"}:
+        failure_kind = "contract_rejected"
+    return OarHostError(code, message, failure_kind=failure_kind)
+
+
+class _WindowsJobHandle(Protocol):
+    name: str
+
+    def assign(self, process: subprocess.Popen[bytes]) -> None: ...
+
+    def finish(self) -> None: ...
+
+    def __exit__(self, *exc: object) -> None: ...
+
+
+class _OarDaemonContainment:
+    """Cross-platform process-tree containment for the spawned OarSessionHost daemon.
+
+    - On Windows (``nt``): assigns the Node daemon process to a non-inherited,
+      non-breakaway ``WindowsHostJob`` (``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``)
+      immediately after spawn so no OAR child CLI processes survive daemon crash
+      or parent exit.
+    - On POSIX: starts the daemon in its own process group (``start_new_session``)
+      and falls back to ``os.killpg(pgid, SIGTERM)`` when graceful RPC shutdown
+      fails or times out.
+    """
+
+    def __init__(
+        self,
+        *,
+        platform_name: str | None = None,
+        windows_job_factory: Callable[[], _WindowsJobHandle] | None = None,
+    ) -> None:
+        self._platform_name = os.name if platform_name is None else platform_name
+        self._windows_job_factory = windows_job_factory
+        self._lock = threading.Lock()
+        self._windows_job: _WindowsJobHandle | None = None
+        self._spawned_pid: int | None = None
+
+    @property
+    def mode(self) -> str:
+        return "windows_job_object" if self._platform_name == "nt" else "posix_process_group"
+
+    def popen_kwargs(self) -> dict[str, object]:
+        if self._platform_name == "nt":
+            create_no_window = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+            create_new_group = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
+            return {"creationflags": create_no_window | create_new_group}
+        return {"start_new_session": True}
+
+    def _create_windows_job(self) -> _WindowsJobHandle:
+        if self._windows_job_factory is not None:
+            return self._windows_job_factory()
+        from ..control_plane.turn_driver.windows_host_job import WindowsHostJob
+
+        return WindowsHostJob()  # type: ignore[return-value]
+
+    def attach(self, proc: subprocess.Popen[bytes]) -> None:
+        with self._lock:
+            self._release_locked(terminate=False)
+            self._spawned_pid = proc.pid
+            if self._platform_name == "nt":
+                job = self._create_windows_job()
+                try:
+                    job.assign(proc)
+                except BaseException:
+                    try:
+                        job.__exit__(None, None, None)
+                    except Exception:
+                        pass
+                    raise
+                self._windows_job = job
+
+    def terminate_and_close(self) -> None:
+        with self._lock:
+            self._release_locked(terminate=True)
+
+    def _release_locked(self, *, terminate: bool) -> None:
+        job = self._windows_job
+        pid = self._spawned_pid
+        self._windows_job = None
+        self._spawned_pid = None
+        if job is not None:
+            try:
+                if terminate:
+                    job.finish()
+            finally:
+                try:
+                    job.__exit__(None, None, None)
+                except Exception:
+                    pass
+            return
+        if terminate and pid is not None and self._platform_name != "nt":
+            try:
+                pgid = os.getpgid(pid)
+                if pgid == pid:
+                    os.killpg(pgid, signal.SIGTERM)
+            except (OSError, ProcessLookupError):
+                pass
+
+
 class OarSessionClient:
-    """Thread-safe persistent Keep-Alive client for ``oar_session_host_server.ts``."""
+    """Thread-safe persistent Keep-Alive client for ``session_host_server.ts``."""
 
     def __init__(
         self,
@@ -244,10 +399,24 @@ class OarSessionClient:
         runtime_dir: Path | None = None,
         idle_ms: int | None = None,
         timeout_seconds: float = DEFAULT_RPC_TIMEOUT_SECONDS,
+        allow_scripted_runtime: bool = False,
+        sessions_db_path: Path | None = None,
+        legacy_chat_sessions_dir: Path | None = None,
+        _platform_name: str | None = None,
+        _windows_job_factory: Callable[[], _WindowsJobHandle] | None = None,
     ) -> None:
         self._runtime_dir = runtime_dir or _default_runtime_dir()
         self._idle_ms = idle_ms
         self._timeout = timeout_seconds
+        self._allow_scripted_runtime = allow_scripted_runtime
+        self._sessions_db_path = _storage_path(sessions_db_path, "LOOPX_OAR_SESSIONS_DB")
+        self._legacy_chat_sessions_dir = _storage_path(
+            legacy_chat_sessions_dir, "LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR"
+        )
+        self._containment = _OarDaemonContainment(
+            platform_name=_platform_name,
+            windows_job_factory=_windows_job_factory,
+        )
         self._endpoint_lock = threading.Lock()
         self._lock = threading.Lock()
         self._control_lock = threading.Lock()
@@ -279,7 +448,18 @@ class OarSessionClient:
     def _ensure_daemon(self) -> OarHostEndpoint:
         fingerprint = _source_fingerprint()
         _ensure_private_runtime_dir(self._runtime_dir)
-        info_path = self._runtime_dir / f"oar-host-{fingerprint[:16]}.json"
+        suffix = "-scripted" if self._allow_scripted_runtime else ""
+        if self._sessions_db_path is not None:
+            db_hash = hashlib.sha256(
+                os.fsencode(os.fspath(self._sessions_db_path))
+            ).hexdigest()[:10]
+            suffix = f"{suffix}-db-{db_hash}"
+        if self._legacy_chat_sessions_dir is not None:
+            legacy_hash = hashlib.sha256(
+                os.fsencode(os.fspath(self._legacy_chat_sessions_dir))
+            ).hexdigest()[:8]
+            suffix = f"{suffix}-lg-{legacy_hash}"
+        info_path = self._runtime_dir / f"oar-host-{fingerprint[:16]}{suffix}.json"
 
         existing = _read_locator(info_path, fingerprint)
         if existing is not None:
@@ -310,6 +490,7 @@ class OarSessionClient:
                 raise OarHostError(
                     probe.diagnostic_code or "node_unavailable",
                     probe.failure_message,
+                    failure_kind="contract_rejected",
                 )
 
             auth_nonce = secrets.token_hex(24)
@@ -317,6 +498,10 @@ class OarSessionClient:
             env["LOOPX_OAR_HOST_TOKEN"] = auth_nonce
             if self._idle_ms is not None:
                 env["LOOPX_OAR_HOST_IDLE_MS"] = str(self._idle_ms)
+            if self._allow_scripted_runtime:
+                env["LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME"] = "1"
+            env["LOOPX_OAR_SESSIONS_DB"] = str(self._sessions_db_path or "")
+            env["LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR"] = str(self._legacy_chat_sessions_dir or "")
 
             cmd = [
                 probe.executable,
@@ -337,8 +522,13 @@ class OarSessionClient:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                start_new_session=True,
+                **self._containment.popen_kwargs(),
             )
+            try:
+                self._containment.attach(proc)
+            except BaseException:
+                proc.kill()
+                raise
 
             deadline = time.monotonic() + STARTUP_WAIT_SECONDS
             while time.monotonic() < deadline:
@@ -346,9 +536,11 @@ class OarSessionClient:
                     stderr_text = ""
                     if proc.stderr is not None:
                         stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                    self._containment.terminate_and_close()
                     raise OarHostError(
                         "oar_host_startup_failed",
                         f"OAR Session Host exited during startup (code={proc.returncode}): {stderr_text[:300]}",
+                        failure_kind="transport_lost",
                     )
                 endpoint = _read_locator(info_path, fingerprint)
                 if endpoint is not None and endpoint.auth_nonce == auth_nonce:
@@ -363,7 +555,12 @@ class OarSessionClient:
                 time.sleep(0.025)
 
             proc.kill()
-            raise OarHostError("oar_host_startup_timeout", "Timed out waiting for OAR Session Host locator")
+            self._containment.terminate_and_close()
+            raise OarHostError(
+                "oar_host_startup_timeout",
+                "Timed out waiting for OAR Session Host locator",
+                failure_kind="executor_timeout",
+            )
 
     def _ping_endpoint(self, endpoint: OarHostEndpoint) -> None:
         with socket.create_connection((endpoint.host, endpoint.port), timeout=2.0) as conn:
@@ -403,7 +600,22 @@ class OarSessionClient:
                 raise OSError("OAR Session Host closed connection")
             buf.extend(chunk)
             if len(buf) > _MAX_RESPONSE_BYTES:
-                raise OarHostError("response_too_large", "OAR Session Host response exceeded byte limit")
+                raise OarHostError(
+                    "response_too_large",
+                    "OAR Session Host response exceeded byte limit",
+                    failure_kind="transport_lost",
+                )
+
+    def _open_dedicated_socket(self, timeout: float) -> tuple[OarHostEndpoint, socket.socket]:
+        endpoint = self._get_or_start_endpoint()
+        try:
+            sock = socket.create_connection((endpoint.host, endpoint.port), timeout=timeout)
+        except OSError:
+            endpoint = self._get_or_start_endpoint(force_refresh=True)
+            sock = socket.create_connection((endpoint.host, endpoint.port), timeout=timeout)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.settimeout(timeout)
+        return endpoint, sock
 
     def _exchange(
         self,
@@ -412,6 +624,7 @@ class OarSessionClient:
         *,
         timeout: float | None,
         control_channel: bool,
+        launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> dict[str, object]:
         req_timeout = self._timeout if timeout is None else timeout
         keep_alive = method != "oar.shutdown"
@@ -450,7 +663,8 @@ class OarSessionClient:
             }
             wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
             try:
-                sock.sendall(wire)
+                with launch_guard() if launch_guard is not None else nullcontext():
+                    sock.sendall(wire)
                 line = self._read_line_from(sock, buf)
             except Exception:
                 _close_quietly(sock)
@@ -484,12 +698,7 @@ class OarSessionClient:
         if not isinstance(decoded, dict):
             raise OarHostError("invalid_response", "OAR Session Host returned non-object frame")
         if decoded.get("ok") is not True:
-            raw_err = decoded.get("error")
-            err: dict[str, object] = raw_err if isinstance(raw_err, dict) else {}
-            raise OarHostError(
-                str(err.get("code") or "oar_host_error"),
-                str(err.get("message") or "OAR Session Host request failed"),
-            )
+            raise _decode_error(decoded)
         result = decoded.get("result")
         if not isinstance(result, dict):
             raise OarHostError("invalid_response", "OAR Session Host returned non-object result")
@@ -501,8 +710,15 @@ class OarSessionClient:
         params: dict[str, object] | None = None,
         *,
         timeout: float | None = None,
+        launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> dict[str, object]:
-        return self._exchange(method, params, timeout=timeout, control_channel=False)
+        return self._exchange(
+            method,
+            params,
+            timeout=timeout,
+            control_channel=False,
+            launch_guard=launch_guard,
+        )
 
     def _call_control(
         self,
@@ -514,8 +730,153 @@ class OarSessionClient:
         """Send live control RPCs on a dedicated socket independent of in-flight prompts."""
         return self._exchange(method, params, timeout=timeout, control_channel=True)
 
+    def prompt_stream(
+        self,
+        params: dict[str, object],
+        *,
+        on_event: StreamEventCallback | None = None,
+        timeout: float | None | EllipsisType = ...,
+        idle_timeout: float | None = None,
+        launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
+    ) -> dict[str, object]:
+        """Run ``oar.prompt_stream`` on a dedicated connection so concurrent ``abort``
+        calls on the shared Keep-Alive transport never block behind an active turn.
+
+        When ``idle_timeout`` is supplied, it is enforced against the timestamp of
+        the most recent streamed event (inactivity timeout) independently of the
+        absolute ``timeout`` limit. Explicit None disables the absolute limit.
+        An omitted timeout uses the client default when there is no idle limit.
+        """
+        if isinstance(timeout, EllipsisType):
+            timeout = self._timeout if idle_timeout is None else None
+        connect_timeout = self._timeout if timeout is None else max(1.0, timeout)
+        endpoint, sock = self._open_dedicated_socket(connect_timeout)
+        buf = bytearray()
+        payload = {
+            "request_id": uuid.uuid4().hex,
+            "token": endpoint.auth_nonce,
+            "method": "oar.prompt_stream",
+            "params": params,
+            "keep_alive": False,
+        }
+        wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        session_key = str(params.get("sessionKey") or params.get("session_key") or "")
+        try:
+            with launch_guard() if launch_guard is not None else nullcontext():
+                sock.sendall(wire)
+            now = time.monotonic()
+            hard_deadline = now + timeout if timeout is not None else None
+            idle_deadline = (now + idle_timeout) if idle_timeout is not None else None
+            while True:
+                nl = buf.find(b"\n")
+                while nl < 0:
+                    now = time.monotonic()
+                    if hard_deadline is not None and now >= hard_deadline:
+                        if session_key:
+                            try:
+                                self.abort(session_key)
+                            except Exception:
+                                pass
+                        raise OarHostError(
+                            "oar_prompt_timeout",
+                            "OAR prompt timed out waiting for turn completion",
+                            failure_kind="executor_timeout",
+                        )
+                    if idle_deadline is not None and now >= idle_deadline:
+                        if session_key:
+                            try:
+                                self.abort(session_key)
+                            except Exception:
+                                pass
+                        raise OarHostError(
+                            "oar_idle_timeout",
+                            "OAR prompt stopped producing activity",
+                            failure_kind="executor_timeout",
+                        )
+                    deadlines = [d for d in (hard_deadline, idle_deadline) if d is not None]
+                    remaining = (min(deadlines) - now) if deadlines else 0.25
+                    sock.settimeout(max(0.01, min(0.25, remaining)))
+                    try:
+                        chunk = sock.recv(65536)
+                    except TimeoutError:
+                        continue
+                    if not chunk:
+                        raise OarHostError(
+                            "oar_stream_closed",
+                            "OAR Session Host closed stream before turn finished",
+                            failure_kind="transport_lost",
+                        )
+                    buf.extend(chunk)
+                    if len(buf) > _MAX_RESPONSE_BYTES:
+                        raise OarHostError(
+                            "response_too_large",
+                            "OAR Session Host stream exceeded byte limit",
+                            failure_kind="transport_lost",
+                        )
+                    nl = buf.find(b"\n")
+                raw_line = bytes(buf[:nl])
+                del buf[: nl + 1]
+                decoded = json.loads(raw_line.decode("utf-8"))
+                if not isinstance(decoded, dict):
+                    raise OarHostError("invalid_response", "OAR Session Host returned non-object frame")
+                if decoded.get("stream") is True:
+                    if idle_timeout is not None:
+                        idle_deadline = time.monotonic() + idle_timeout
+                    event = decoded.get("event")
+                    if on_event is not None and isinstance(event, dict):
+                        on_event(event)
+                    continue
+                if decoded.get("ok") is not True:
+                    raise _decode_error(decoded)
+                result = decoded.get("result")
+                if not isinstance(result, dict):
+                    raise OarHostError("invalid_response", "OAR Session Host returned non-object result")
+                return result
+        except TimeoutError as exc:
+            raise OarHostError(
+                "oar_prompt_timeout",
+                "OAR prompt timed out waiting for turn completion",
+                failure_kind="executor_timeout",
+            ) from exc
+        finally:
+            _close_quietly(sock)
+
     def health(self) -> dict[str, object]:
         return self._call_control("oar.health")
+
+    def list_runtimes(self) -> dict[str, object]:
+        return self.call("oar.list_runtimes")
+
+    def list_sessions(self) -> dict[str, object]:
+        return self.call("oar.list_sessions")
+
+    def list_persisted_sessions(
+        self,
+        *,
+        limit: int = 100,
+        status: str | None = None,
+    ) -> dict[str, object]:
+        params: dict[str, object] = {"limit": limit}
+        if status is not None:
+            params["status"] = status
+        return self._call_control("oar.list_persisted_sessions", params)
+
+    def read_persisted_session(
+        self,
+        session_key: str,
+        *,
+        after_seq: int = -1,
+        limit: int = 500,
+        legacy_chat_sessions_dir: str | None = None,
+    ) -> dict[str, object]:
+        params: dict[str, object] = {
+            "session_key": session_key,
+            "after_seq": after_seq,
+            "limit": limit,
+        }
+        if legacy_chat_sessions_dir is not None:
+            params["legacy_chat_sessions_dir"] = legacy_chat_sessions_dir
+        return self._call_control("oar.read_persisted_session", params)
 
     def probe_runtime(
         self,
@@ -523,17 +884,56 @@ class OarSessionClient:
         *,
         cwd: str | None = None,
         include_models: bool = False,
+        executable_path: str | None = None,
     ) -> dict[str, object]:
         params: dict[str, object] = {"runtime_id": runtime_id, "include_models": include_models}
         if cwd is not None:
             params["cwd"] = cwd
+        if executable_path is not None:
+            params["executable_path"] = executable_path
         return self.call("oar.probe_runtime", params)
 
-    def open_session(self, params: dict[str, object]) -> dict[str, object]:
-        return self.call("oar.open_session", params)
+    def probe_all_runtimes(
+        self,
+        *,
+        runtime_ids: list[str] | None = None,
+        cwd: str | None = None,
+        include_models: bool = False,
+        timeout: float | None = 60.0,
+    ) -> dict[str, object]:
+        params: dict[str, object] = {"include_models": include_models}
+        if runtime_ids is not None:
+            params["runtime_ids"] = runtime_ids
+        if cwd is not None:
+            params["cwd"] = cwd
+        return self.call("oar.probe_all_runtimes", params, timeout=timeout)
 
-    def prompt(self, params: dict[str, object], *, timeout: float | None = None) -> dict[str, object]:
-        return self.call("oar.prompt", params, timeout=timeout)
+    def open_session(self, params: dict[str, object], *, timeout: float | None = 65.0) -> dict[str, object]:
+        return self.call("oar.open_session", params, timeout=timeout)
+
+    def prompt(
+        self,
+        params: dict[str, object],
+        *,
+        timeout: float | None = None,
+        launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
+    ) -> dict[str, object]:
+        return self.call("oar.prompt", params, timeout=timeout, launch_guard=launch_guard)
+
+    def deliver(
+        self,
+        session_key: str,
+        text: str,
+        *,
+        input_id: str | None = None,
+        when: str | None = None,
+    ) -> dict[str, object]:
+        params: dict[str, object] = {"session_key": session_key, "input": text}
+        if input_id is not None:
+            params["input_id"] = input_id
+        if when is not None:
+            params["when"] = when
+        return self.call("oar.deliver", params)
 
     def steer_or_queue(
         self,
@@ -541,11 +941,20 @@ class OarSessionClient:
         text: str,
         *,
         input_id: str | None = None,
+        expected_turn_id: str | None = None,
+        require_steer: bool = False,
     ) -> dict[str, object]:
         params: dict[str, object] = {"session_key": session_key, "input": text}
         if input_id is not None:
             params["input_id"] = input_id
+        if expected_turn_id is not None:
+            params["expected_turn_id"] = expected_turn_id
+        if require_steer:
+            params["require_steer"] = True
         return self._call_control("oar.steer_or_queue", params)
+
+    def withdraw(self, session_key: str, input_id: str) -> dict[str, object]:
+        return self.call("oar.withdraw", {"session_key": session_key, "input_id": input_id})
 
     def abort(self, session_key: str) -> dict[str, object]:
         return self._call_control("oar.abort", {"session_key": session_key})
@@ -565,6 +974,18 @@ class OarSessionClient:
             },
         )
 
+    def stop_task(self, session_key: str, task_id: str) -> dict[str, object]:
+        return self._call_control("oar.stop_task", {"session_key": session_key, "task_id": task_id})
+
+    def compact(self, session_key: str, *, timeout_ms: int | None = None) -> dict[str, object]:
+        params: dict[str, object] = {"session_key": session_key}
+        if timeout_ms is not None:
+            params["timeout_ms"] = timeout_ms
+        return self.call("oar.compact", params, timeout=60.0)
+
+    def session_telemetry(self, session_key: str) -> dict[str, object]:
+        return self._call_control("oar.session_telemetry", {"session_key": session_key})
+
     def read_records(
         self,
         session_key: str,
@@ -572,6 +993,8 @@ class OarSessionClient:
         after_seq: int = -1,
         limit: int = 500,
         include_view: bool = False,
+        include_conversation: bool = False,
+        include_tasks: bool = False,
     ) -> dict[str, object]:
         return self._call_control(
             "oar.read_records",
@@ -580,6 +1003,8 @@ class OarSessionClient:
                 "after_seq": after_seq,
                 "limit": limit,
                 "include_view": include_view,
+                "include_conversation": include_conversation,
+                "include_tasks": include_tasks,
             },
         )
 
@@ -602,7 +1027,31 @@ class OarSessionClient:
         return self._call_control("oar.close_session", {"session_key": session_key})
 
     def shutdown(self) -> dict[str, object]:
-        return self._call_control("oar.shutdown")
+        try:
+            return self._call_control("oar.shutdown")
+        finally:
+            # On Windows, ensure the Job Object terminates any lingering child
+            # processes and closes its handle cleanly after graceful shutdown.
+            if self._containment.mode == "windows_job_object":
+                self._containment.terminate_and_close()
+
+    def terminate_contained_processes(self) -> None:
+        """Force-terminate any daemon process tree owned by this client."""
+        self.close_transport()
+        self._containment.terminate_and_close()
+
+
+_DEFAULT_CLIENT_LOCK = threading.Lock()
+_DEFAULT_CLIENT: OarSessionClient | None = None
+
+
+def default_oar_client() -> OarSessionClient:
+    """Return the process-wide persistent Keep-Alive OAR client."""
+    global _DEFAULT_CLIENT
+    with _DEFAULT_CLIENT_LOCK:
+        if _DEFAULT_CLIENT is None:
+            _DEFAULT_CLIENT = OarSessionClient()
+        return _DEFAULT_CLIENT
 
 
 def collect_oar_runtime_readiness() -> dict[str, object]:
@@ -625,4 +1074,7 @@ def collect_oar_runtime_readiness() -> dict[str, object]:
         "detected_node_version": probe.version,
         "oar_package_installed": oar_version is not None,
         "oar_version": oar_version,
+        "process_containment": (
+            "windows_job_object" if os.name == "nt" else "posix_process_group"
+        ),
     }

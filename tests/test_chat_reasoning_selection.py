@@ -277,3 +277,47 @@ def test_setting_validation_preserves_the_real_endpoint_readiness_error(tmp_path
         assert error.value.error_code == "agent_endpoint_unavailable"
         assert "api_key_not_set" in str(error.value)
         assert not runtime.store.list_sessions()
+
+
+def test_oar_grok_form_uses_local_catalog_and_confirms_first_session(tmp_path, monkeypatch):
+    from loopx.chat.oar_chat_adapter import OarChatAdapter
+
+    returned_model = "native-model"
+    listing = {"kind": "ok", "models": [
+        {"id": returned_model, "displayName": "Native model", "effortLevels": ["low", "high"], "default": True},
+        {"id": "retired", "disabled": {"reason": "Unavailable"}},
+    ]}
+    probes = []
+
+    def probe(runtime_id, **options):
+        probes.append((runtime_id, options))
+        return {"available": True, "models": listing}
+
+    store = ChatSessionStore(tmp_path / "runtime")
+    with closing(ChatRuntimeController(store=store, codex_bin="codex")) as controller:
+        monkeypatch.setattr(controller, "capabilities", lambda: [
+            {"agent_id": "grok", "adapter_kind": "oar_runtime", "oar_runtime_id": "grok", "available": True}])
+        monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client",
+                            lambda: SimpleNamespace(probe_runtime=probe))
+        catalog = controller.inspect_agent_model_options("grok", work_dir=tmp_path)
+        assert probes == [("grok", {"cwd": str(tmp_path), "include_models": True})]
+        assert catalog["oar_runtime_id"] == "grok" and catalog["model"]["options"] == [
+            {"value": returned_model, "label": "Native model", "reasoning_efforts": ["low", "high"]}]
+        assert not store.list_sessions()
+        listing.update(kind="unauthenticated")
+        with pytest.raises(CodexChatAgentError, match="Sign in"):
+            controller.inspect_agent_model_options("grok", work_dir=tmp_path)
+        listing.update(kind="ok", models=[])
+        assert not controller.inspect_agent_model_options("grok", work_dir=tmp_path)["supported"]
+
+        adapter = OarChatAdapter("grok", "Grok", tmp_path, "native-session",
+                                 resolved_model=returned_model, resolved_reasoning_effort="high")
+        monkeypatch.setattr(controller, "_start_adapter", lambda **kwargs: adapter)
+        opened, _ = controller.open_session(goal_id="test-goal", agent_id="grok", mode="new", work_dir=tmp_path,
+                                            objective="", agent_model_id=returned_model, agent_reasoning_effort="high")
+        assert store.public_session(opened)["agent_model_id"] == returned_model
+        assert store.public_session(opened)["agent_reasoning_effort"] == "high"
+        with pytest.raises(CodexChatAgentError, match="did not confirm"):
+            controller.open_session(goal_id="test-goal", agent_id="grok", mode="new", work_dir=tmp_path,
+                                    objective="", agent_model_id="different")
+        assert len(store.list_sessions()) == 1

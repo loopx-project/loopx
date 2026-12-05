@@ -1,0 +1,442 @@
+"""Migration parity at the shipped host/Chat entrypoints and OAR wire boundary."""
+from __future__ import annotations
+
+from contextlib import nullcontext
+import json
+import queue
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from loopx.chat import acp, dsh, providers
+from loopx.chat_agent import CodexChatAgentError, CodexChatTimeoutError
+from loopx.cli_commands import turn_dsh_host
+from loopx.control_plane.turn_driver import codex_cli, host_binding
+from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+from loopx.hosts.dsh import session_profile, turn_host_adapter
+from loopx.hosts.oar_client import OarHostError
+from tests.test_dsh_goal_mode import _signed_request
+from tests.test_loopx_turn_codex_cli import _request
+
+
+ANSWER = json.dumps({"result_kind": "wait", "classification": "fixture_wait", "summary": "Await the next instruction."})
+
+
+class ResultClient:
+    def __init__(self, result):
+        self.result = result
+        self.opens = []
+        self.closed = []
+        self.aborted = []
+        self.guarded_dispatch = False
+        self.read_timeout = ...
+        self.idle_timeout = None
+
+    def open_session(self, params, **_kwargs):
+        self.opens.append(params)
+        return {"session_key": "fixture-handle", "native_session_id": "fixture-native"}
+
+    def prompt(self, _params, **_kwargs):
+        return self.result
+
+    def prompt_stream(self, _params, *, on_event=None, timeout=None, idle_timeout=None, launch_guard=None):
+        self.read_timeout = timeout
+        self.idle_timeout = idle_timeout
+        with launch_guard() if launch_guard is not None else nullcontext():
+            self.guarded_dispatch = launch_guard is not None
+        if isinstance(self.result, Exception):
+            raise self.result
+        if on_event and self.result.get("text"):
+            on_event({"sessionId": "fixture-native", "agentPath": [], "kind": "text_delta", "text": self.result["text"]})
+        return self.result
+
+    def close_session(self, key):
+        self.closed.append(key)
+
+    def abort(self, key):
+        self.aborted.append(key)
+
+
+def install_sdk(monkeypatch):
+    calls = []
+
+    class Harness:
+        def __init__(self, config):
+            calls.append(("config", config))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def run(self, prompt, session_id=None):
+            calls.append(("run", session_id))
+            return SimpleNamespace(final_response=ANSWER, finish_reason="stop", events=[], session_id=session_id)
+
+        def resume_session(self, session_id):
+            calls.append(("resume", session_id))
+            return SimpleNamespace(id=session_id, run=lambda prompt: self.run(prompt, session_id))
+
+    monkeypatch.setitem(sys.modules, "deepseek_harness", SimpleNamespace(
+        DeepSeekHarness=Harness, DeepSeekHarnessConfig=lambda **kwargs: kwargs,
+    ))
+    monkeypatch.setattr(session_profile, "version", lambda _name: "0.2.1a3")
+    return calls
+
+
+@pytest.mark.parametrize("engine", ["legacy", "oar"])
+def test_ordinary_dsh_host_uses_the_selected_engine(tmp_path, monkeypatch, engine):
+    calls = install_sdk(monkeypatch)
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", engine)
+    client = ResultClient({"kind": "ended", "outcome": {"kind": "completed"}, "text": ANSWER})
+    monkeypatch.setattr(turn_host_adapter, "default_oar_client", lambda: client)
+    config = turn_host_adapter.DshHostConfig(workspace=tmp_path)
+    result = turn_host_adapter.run_dsh_host(_signed_request(), config=config)
+    assert result["result_kind"] == "wait"
+    assert bool(client.opens) is (engine == "oar")
+    assert bool(calls) is (engine == "legacy")
+
+
+def test_legacy_dsh_restores_sdk_identity_and_profile_without_oar(tmp_path, monkeypatch):
+    calls = install_sdk(monkeypatch)
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "legacy")
+    monkeypatch.setattr(turn_host_adapter, "default_oar_client", lambda: pytest.fail("rollback launched OAR"))
+    runtime = tmp_path / "runtime"
+    lineage = {"goal_id": "fixture-goal", "agent_id": "fixture-agent", "todo_id": "todo_fixture"}
+    request = {"work_contract": {}, "session": {"action": "start_new", "context_policy": {"mode": "resume"}}}
+    arguments = dict(provider="deepseek-official", model="fixture-model", reasoning_effort="high", max_tokens=2048,
+                     workspace=tmp_path, session_root=tmp_path / "dsh", session_id="fixture-lineage", env={})
+    assert turn_dsh_host.dsh_session_profile_digest(arguments) == session_profile.dsh_session_profile_digest(arguments)
+    created = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, arguments)
+    assert created is not None and created.session_id.startswith("fixture-lineage-")
+    turn_host_adapter.run_dsh_turn(
+        **{**arguments, "session_id": created.session_id}, prompt="First task", cordis=None,
+        runtime_bin=None, request_timeout_seconds=10, store_created_session=created.store_created,
+    )
+    request["session"]["action"] = "resume"
+    restored = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, arguments)
+    assert restored.session_id == created.session_id
+    turn_host_adapter.run_dsh_turn(
+        **{**arguments, "session_id": restored.session_id}, prompt="Continue", cordis=None,
+        runtime_bin=None, request_timeout_seconds=10, resume_existing=True,
+        confirm_resume=restored.confirm_resume,
+    )
+    assert ("resume", created.session_id) in calls
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+    with pytest.raises(BuiltInHostError, match="dsh_session_binding_changed"):
+        turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, arguments)
+
+
+def test_legacy_dsh_chat_uses_sdk_with_read_only_env(tmp_path, monkeypatch):
+    calls = install_sdk(monkeypatch)
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "legacy")
+    monkeypatch.setattr(dsh, "default_oar_client", lambda: pytest.fail("rollback launched OAR"))
+    adapter = dsh.DshChatAdapter(objective="Status", work_dir=tmp_path, provider="deepseek-official",
+                                 model="fixture-model", reasoning_effort="high")
+    events = []
+    adapter.start_turn("Status", lambda kind, _payload: events.append(kind))
+    assert "answer.final" in events
+    assert calls[0][1]["env"]["DSH_PERMISSION_MODE"] == "read-only"
+    assert adapter.capabilities()["streaming"] is False
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_legacy_dsh_cli_readiness_uses_sdk_probe(available):
+    binding = host_binding.managed_executor_binding_from_host_args(
+        ["--host", "dsh"],
+        environ={"LOOPX_EXECUTION_ENGINE": "legacy", "DEEPSEEK_API_KEY": "fixture-token"},
+        module_probe=lambda _name: available,
+    )
+    assert binding["available"] is available
+    assert binding["runtime_probe"]["module"] == "deepseek_harness"
+
+
+def test_claude_legacy_switch_preserves_real_stdio_start_and_resume(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "legacy")
+    monkeypatch.setattr(providers, "default_oar_client", lambda: pytest.fail("rollback launched OAR"))
+    binary = tmp_path / "claude"
+    record = tmp_path / "args.jsonl"
+    binary.write_text(
+        f"#!{sys.executable}\nimport json, sys\n"
+        f"with open({str(record)!r}, 'a') as out: out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "print(json.dumps({'type': 'result', 'session_id': 'fixture-claude', 'result': 'Complete answer.'}))\n"
+    )
+    binary.chmod(0o700)
+    adapter = providers.ClaudeCodeAdapter.start(claude_bin=str(binary), work_dir=tmp_path)
+    for _ in range(2):
+        assert adapter.start_turn("Question", lambda *_args: None)["message"] == "Complete answer."
+    invocations = [json.loads(line) for line in record.read_text().splitlines()]
+    assert "--session-id" in invocations[0]
+    assert invocations[1][invocations[1].index("--resume") + 1] == "fixture-claude"
+    assert all(row[row.index("--permission-mode") + 1] == "plan" for row in invocations)
+
+
+INCOMPLETE = [
+    {"kind": "rejected", "code": "busy"},
+    {"kind": "handled", "disposition": {}},
+    {"kind": "ended", "outcome": {"kind": "aborted"}},
+    {"kind": "interrupted", "outcome": {"kind": "completed"}, "interrupted_by": "signal"},
+]
+
+
+@pytest.mark.parametrize("terminal", INCOMPLETE)
+def test_dsh_host_never_accepts_partial_json_from_noncompleted_turn(tmp_path, monkeypatch, terminal):
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+    client = ResultClient({**terminal, "text": ANSWER})
+    monkeypatch.setattr(turn_host_adapter, "default_oar_client", lambda: client)
+    with pytest.raises(BuiltInHostError):
+        turn_host_adapter.run_dsh_host(_signed_request(), config=turn_host_adapter.DshHostConfig(workspace=tmp_path))
+    assert client.closed == ["fixture-handle"]
+
+
+@pytest.mark.parametrize("adapter_kind", ["dsh", "acp", "claude"])
+@pytest.mark.parametrize("terminal", INCOMPLETE)
+def test_chat_never_finalizes_noncompleted_oar_output(tmp_path, adapter_kind, terminal):
+    client = ResultClient({**terminal, "text": "Partial answer."})
+    if adapter_kind == "dsh":
+        adapter = dsh.DshChatAdapter(objective="Status", work_dir=tmp_path, provider="deepseek-official",
+                                     model="fixture-model", reasoning_effort="high", oar_client=client)
+    elif adapter_kind == "acp":
+        adapter = acp.ACPStdioAdapter(process=None, messages=queue.Queue(), session_id="fixture-native",
+                                     work_dir=tmp_path, agent_work_dir=tmp_path, agent_capabilities={},
+                                     _oar_client=client, _oar_session_key="fixture-handle")
+    else:
+        adapter = providers.ClaudeCodeAdapter(claude_bin="fixture-claude", work_dir=tmp_path,
+                                              session_id="fixture-native", oar_client=client)
+    events = []
+    try:
+        adapter.start_turn("Status", lambda kind, _payload: events.append(kind))
+    except CodexChatAgentError:
+        pass
+    assert "answer.final" not in events
+    if adapter_kind == "dsh":
+        assert adapter.history == []
+
+
+@pytest.mark.parametrize("adapter_kind", ["dsh", "acp", "claude"])
+def test_chat_streams_only_text_from_the_current_root_session(tmp_path, adapter_kind):
+    class MixedSessionClient(ResultClient):
+        def prompt_stream(self, _params, *, on_event, timeout, idle_timeout=None):
+            self.read_timeout = timeout
+            for lane in [
+                {"sessionId": "other", "agentPath": []},
+                {"sessionId": "fixture-native", "agentPath": ["worker"]},
+                {},
+            ]:
+                on_event({**lane, "kind": "text_delta", "text": "Unrelated output."})
+            on_event({"sessionId": "fixture-native", "agentPath": [], "kind": "text_delta", "text": "Root answer."})
+            return self.result
+
+    client = MixedSessionClient({"kind": "ended", "outcome": {"kind": "completed"}, "text": "Root answer."})
+    if adapter_kind == "dsh":
+        adapter = dsh.DshChatAdapter(objective="Status", work_dir=tmp_path, provider="deepseek-official",
+                                     model="fixture-model", reasoning_effort="high", oar_client=client)
+    elif adapter_kind == "acp":
+        adapter = acp.ACPStdioAdapter(process=None, messages=queue.Queue(), session_id="fixture-native",
+                                     work_dir=tmp_path, agent_work_dir=tmp_path, agent_capabilities={},
+                                     _oar_client=client, _oar_session_key="fixture-handle")
+    else:
+        adapter = providers.ClaudeCodeAdapter(claude_bin="fixture-claude", work_dir=tmp_path,
+                                              session_id="fixture-native", oar_client=client)
+    deltas = []
+    def record_delta(kind, data):
+        if kind == "answer.delta":
+            deltas.append(data["text"])
+
+    response = adapter.start_turn("Status", record_delta)
+    assert response["message"] == "Root answer."
+    assert "".join(deltas) == "Root answer."
+    if adapter_kind == "acp":
+        assert client.read_timeout is None
+
+
+@pytest.mark.parametrize(("timeout", "read_timeout"), [(None, None), (2.0, 17.0)])
+def test_dsh_oar_uses_the_configured_turn_deadline(tmp_path, monkeypatch, timeout, read_timeout):
+    client = ResultClient({"kind": "ended", "outcome": {"kind": "completed"}, "text": ANSWER})
+    monkeypatch.setattr(turn_host_adapter, "default_oar_client", lambda: client)
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+    result = turn_host_adapter.run_dsh_host(
+        _signed_request(),
+        config=turn_host_adapter.DshHostConfig(workspace=tmp_path, request_timeout_seconds=timeout),
+    )
+    assert result["result_kind"] == "wait"
+    assert client.read_timeout == read_timeout
+
+
+@pytest.mark.parametrize("terminal", INCOMPLETE)
+def test_bounded_codex_never_accepts_partial_json_from_noncompleted_turn(tmp_path, terminal):
+    client = ResultClient({**terminal, "text": ANSWER})
+    with pytest.raises(BuiltInHostError, match="codex_cli_turn_not_completed"):
+        codex_cli.run_codex_cli_host(_request(), runtime_root=tmp_path / "runtime", project=tmp_path, oar_client=client)
+    assert client.guarded_dispatch is True
+    assert client.closed == ["fixture-handle"]
+
+
+@pytest.mark.parametrize(("timeout", "read_timeout"), [(None, None), (2.0, 17.0)])
+def test_codex_oar_stream_respects_the_requested_turn_deadline(tmp_path, timeout, read_timeout):
+    client = ResultClient({"kind": "ended", "outcome": {"kind": "completed"}, "text": ANSWER})
+    codex_cli.run_codex_cli_host(
+        _request(), runtime_root=tmp_path / "runtime", project=tmp_path,
+        oar_client=client, timeout_seconds=timeout,
+    )
+    assert client.read_timeout == read_timeout
+
+
+def test_bounded_codex_native_timeout_retains_the_recoverable_session(tmp_path):
+    client = ResultClient({"kind": "interrupted", "interrupted_by": "timeout",
+                           "outcome": {"kind": "aborted"}, "text": ANSWER})
+    with pytest.raises(BuiltInHostError, match="codex_cli_timeout") as caught:
+        codex_cli.run_codex_cli_host(_request(), runtime_root=tmp_path / "runtime", project=tmp_path, oar_client=client)
+    assert caught.value.failure_kind == "executor_timeout"
+    assert caught.value.recovery_kind == "resume_session"
+    assert client.closed == ["fixture-handle"]
+
+
+def test_dsh_oar_rejects_unsupported_cordis_instead_of_dropping_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+    monkeypatch.setattr(turn_host_adapter, "default_oar_client", lambda: pytest.fail("unsupported overlay launched OAR"))
+    config = turn_host_adapter.DshHostConfig(workspace=tmp_path, cordis=tmp_path / "custom-patch.json")
+    with pytest.raises(BuiltInHostError, match="dsh_cordis_requires_legacy_engine"):
+        turn_host_adapter.run_dsh_host(_signed_request(), config=config)
+
+
+def test_acp_idle_limit_is_a_stream_read_deadline_and_aborts_the_turn(tmp_path):
+    client = ResultClient(OarHostError("oar_prompt_timeout", "idle", failure_kind="executor_timeout"))
+    adapter = acp.ACPStdioAdapter(process=None, messages=queue.Queue(), session_id="fixture-native",
+                                 work_dir=tmp_path, agent_work_dir=tmp_path, agent_capabilities={},
+                                 _oar_client=client, _oar_session_key="fixture-handle",
+                                 idle_timeout_sec=0.25, hard_timeout_sec=60)
+    with pytest.raises(CodexChatTimeoutError) as caught:
+        adapter.start_turn("Status", lambda *_args: None)
+    assert caught.value.error_code == "idle_timeout"
+    assert client.read_timeout == 75
+    assert client.idle_timeout == 0.25
+    assert client.aborted == ["fixture-handle"]
+
+
+def test_custom_acp_arguments_retain_the_exact_stdio_invocation(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+    monkeypatch.setattr(acp, "default_oar_client", lambda: pytest.fail("custom arguments were discarded"))
+    executable = tmp_path / "opencode"
+    executable.touch()
+    observed = []
+
+    def launch(argv, **_kwargs):
+        observed.append(argv)
+        raise OSError("fixture stops before native process launch")
+
+    monkeypatch.setattr(acp.subprocess, "Popen", launch)
+    with pytest.raises(CodexChatAgentError):
+        acp.ACPStdioAdapter.start(command=(str(executable), "acp", "--profile", "work"), work_dir=tmp_path)
+    assert observed == [(str(executable), "acp", "--profile", "work")]
+
+
+@pytest.mark.parametrize("hard_timeout_sec", [None, 10])
+def test_acp_inactivity_timeout_resets_on_real_stream_events_and_aborts_on_silence(tmp_path, hard_timeout_sec):
+    from loopx.hosts.oar_client import OarSessionClient
+
+    client = OarSessionClient(runtime_dir=tmp_path / "oar-host", allow_scripted_runtime=True)
+    opened = client.open_session({
+        "runtimeId": "scripted", "cwd": str(tmp_path), "permissionMode": "read_only",
+        "scriptedTurns": [
+            # Total duration exceeds the idle budget, but each chunk is activity.
+            {"chunks": ["one ", "two ", "three ", "four"], "chunkDelayMs": 120},
+            {"delayMs": 2_000, "text": "Should never be finalized."},
+        ],
+    })
+    adapter = acp.ACPStdioAdapter(process=None, messages=queue.Queue(), session_id=str(opened["native_session_id"]),
+                                 work_dir=tmp_path, agent_work_dir=tmp_path, agent_capabilities={},
+                                 _oar_client=client, _oar_session_key=str(opened["session_key"]),
+                                 idle_timeout_sec=0.35, hard_timeout_sec=hard_timeout_sec)
+    events = []
+    try:
+        reply = adapter.start_turn("Stream slowly.", lambda kind, _payload: events.append(kind))
+        assert reply["message"] == "one two three four"
+        assert "answer.final" in events
+        events.clear()
+        with pytest.raises(CodexChatTimeoutError) as caught:
+            adapter.start_turn("Go silent.", lambda kind, _payload: events.append(kind))
+        assert caught.value.error_code == "idle_timeout"
+        assert "answer.final" not in events
+    finally:
+        adapter.close_session()
+        client.shutdown()
+        client.close_transport()
+
+
+def test_dsh_chat_invalidates_released_oar_session_and_recovers_on_next_message(
+    tmp_path, monkeypatch,
+):
+    from loopx.hosts.oar_client import OarSessionClient
+
+    client = OarSessionClient(runtime_dir=tmp_path / "oar-dsh-recovery", allow_scripted_runtime=True)
+
+    def scripted_open_params(**_kwargs):
+        return {
+            "runtimeId": "scripted",
+            "cwd": str(tmp_path),
+            "permissionMode": "read_only",
+            "scriptedTurns": [
+                {"text": "First answer."},
+                {"text": "Recovered answer."},
+            ],
+        }
+
+    monkeypatch.setattr(dsh, "build_oar_dsh_session_params", scripted_open_params)
+    adapter = dsh.DshChatAdapter(
+        objective="Status",
+        work_dir=tmp_path,
+        provider="deepseek-official",
+        model="fixture-model",
+        reasoning_effort="high",
+        oar_client=client,
+    )
+    try:
+        first = adapter.start_turn("Hello", lambda *_args: None)
+        assert first["message"] == "First answer."
+        assert adapter.healthcheck() is True
+        opened_key = adapter._oar_session_key
+        assert opened_key is not None
+
+        # Simulate the OAR host releasing the session independently.
+        client.close_session(opened_key)
+
+        # The failed turn surfaces the error and marks the adapter unhealthy so
+        # Chat evicts/rebinds instead of reusing the missing handle forever.
+        with pytest.raises(CodexChatAgentError):
+            adapter.start_turn("Second message", lambda *_args: None)
+        assert adapter.healthcheck() is False
+        assert adapter._oar_session_key is None
+
+        # A subsequent user message reopens a fresh session and recovers cleanly.
+        recovered = adapter.start_turn("Retry message", lambda *_args: None)
+        assert recovered["message"] == "First answer."
+        assert adapter.healthcheck() is True
+        assert adapter._oar_session_key is not None and adapter._oar_session_key != opened_key
+    finally:
+        adapter.close_session()
+        client.shutdown()
+        client.close_transport()
+
+
+def test_dsh_chat_keeps_session_healthy_on_transient_errors(tmp_path):
+    class TransientErrorClient(ResultClient):
+        def prompt_stream(self, _params, *, on_event, timeout):
+            del on_event, timeout
+            raise OarHostError("rate_limited", "temporary 429", failure_kind="rate_limited")
+
+    client = TransientErrorClient({"kind": "ended", "outcome": {"kind": "completed"}, "text": "unused"})
+    adapter = dsh.DshChatAdapter(
+        objective="Status",
+        work_dir=tmp_path,
+        provider="deepseek-official",
+        model="fixture-model",
+        reasoning_effort="high",
+        oar_client=client,
+    )
+    with pytest.raises(CodexChatAgentError):
+        adapter.start_turn("Status", lambda *_args: None)
+    assert adapter.healthcheck() is True
+    assert adapter._oar_session_key == "fixture-handle"

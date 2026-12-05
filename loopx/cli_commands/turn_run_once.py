@@ -1009,6 +1009,32 @@ def execute_turn_run_once(
                     )
 
                 session_binding_resolver = resolve_dsh_session
+        elif args.host == "oar":
+            from ..control_plane.turn_driver.oar_turn_host import (
+                build_oar_turn_host_runner,
+                oar_turn_session_file,
+            )
+
+            host_runner = build_oar_turn_host_runner(
+                args,
+                runtime_root=runtime_root,
+                registry_path=registry_path,
+                project=project,
+                goal_ref=goal_ref,
+                goal_admission=goal_admission,
+                current_launch_decision=current_launch_decision,
+            )
+
+            def resolve_oar_session(envelope: Mapping[str, Any]) -> dict[str, str] | None:
+                return codex_cli_session_binding(
+                    runtime_root, goal_admission=goal_admission, host="oar",
+                    session_file=oar_turn_session_file(args.oar_runtime),
+                    include_native_session_digest=True,
+                    **({"work_contract": payload["work_contract"]} if "work_contract" in payload
+                       else {"turn_envelope": envelope}),
+                )
+
+            session_binding_resolver = resolve_oar_session
 
         request_locator = payload.get("delegation_operation_locator")
         settlement_admission = None
