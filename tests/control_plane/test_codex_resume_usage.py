@@ -30,9 +30,9 @@ def _tokens(input_tokens, cached_input_tokens, output_tokens):
     return dict(input_tokens=input_tokens, cached_input_tokens=cached_input_tokens, output_tokens=output_tokens)
 
 
-def _request(response, usage, turn, thread):
+def _request(response, usage, turn, thread, *, turn_id=TURN):
     return _row("token_usage_record", {
-        "session_id": SESSION, "thread_id": SESSION, "turn_id": TURN, "root_turn_id": TURN,
+        "session_id": SESSION, "thread_id": SESSION, "turn_id": turn_id, "root_turn_id": turn_id,
         "response_id": response, "usage": _tokens(*usage), "turn_token_usage": _tokens(*turn),
         "thread_token_usage": _tokens(*thread),
     })
@@ -120,3 +120,99 @@ def test_wrong_header_and_archived_source_cannot_supply_an_opening(tmp_path, ind
         connection.execute("UPDATE threads SET archived=1 WHERE id=?", (SESSION,))
         connection.commit()
     assert CodexResumeUsageCapture.before_launch(tmp_path, SESSION) is None
+
+
+def _token_count_event(total, last):
+    return _event("token_count", info={
+        "total_token_usage": _tokens(*total),
+        "last_token_usage": _tokens(*last),
+    })
+
+
+def test_compaction_turn_and_subsequent_resumed_turns_preserve_billed_usage_and_reject_tampering(
+    tmp_path, indexed_rollout,
+):
+    """Codex excludes compaction requests from event_msg token_count totals while including them in token_usage_record."""
+    # Turn 1: triggers mid-turn compaction (compact_req = 250 in / 0 cache / 5 out excluded from token_count total).
+    capture_compacting = CodexResumeUsageCapture.before_launch(tmp_path, SESSION)
+    assert capture_compacting is not None
+
+    turn1_rows = [
+        _event("task_started", turn_id=TURN, root_turn_id=TURN),
+        _row("turn_context", {"turn_id": TURN, "model": "fixture-model"}),
+        _row("response_item", {"type": "message", "role": "user",
+                               "content": [{"type": "input_text", "text": PROMPT}]}),
+        _request("c1", (400, 300, 20), (400, 300, 20), (1600, 600, 100)),
+        _token_count_event((1600, 600, 100), (400, 300, 20)),
+        # Internal compaction LLM call advances token_usage_record, followed by compacted + zero-delta token_count.
+        _request("c_compact", (250, 0, 5), (650, 300, 25), (1850, 600, 105)),
+        _row("compacted", {"message": "", "replacement_history": []}),
+        _row("turn_context", {"turn_id": TURN, "model": "fixture-model"}),
+        _token_count_event((1600, 600, 100), (0, 0, 0)),
+        # Post-compaction normal response advances both streams by (120, 80, 10).
+        _request("c2", (120, 80, 10), (770, 380, 35), (1970, 680, 115)),
+        _token_count_event((1720, 680, 110), (120, 80, 10)),
+        _token_count_event((1720, 680, 110), (120, 80, 10)),  # duplicate notification tolerated
+        _event("task_complete", turn_id=TURN, root_turn_id=TURN),
+    ]
+    with indexed_rollout.open("ab") as stream:
+        stream.write(_encoded(turn1_rows))
+
+    terminal_turn1 = {"input_tokens": 1720, "cache_tokens": 680, "output_tokens": 110, "model": "fixture-model"}
+    observed_turn1 = capture_compacting.read_attempt(PROMPT, terminal_turn1)
+    assert observed_turn1 == {
+        "input_tokens": 770,
+        "cache_tokens": 380,
+        "output_tokens": 35,
+        "model": "fixture-model",
+    }
+    # Spoofed terminal still fails closed even when compaction occurred.
+    assert capture_compacting.read_attempt(PROMPT, {**terminal_turn1, "input_tokens": 1721}) is None
+
+    # Turn 2: subsequent normal resumed turn in the same thread inherits the (250, 0, 5) compaction offset.
+    capture_next = CodexResumeUsageCapture.before_launch(tmp_path, SESSION)
+    assert capture_next is not None
+    next_turn_id = "fixture-post-compaction-turn"
+    next_prompt = "Continue optimization after compaction."
+    turn2_rows = [
+        _event("task_started", turn_id=next_turn_id, root_turn_id=next_turn_id),
+        _row("turn_context", {"turn_id": next_turn_id, "model": "fixture-model"}),
+        _row("response_item", {"type": "message", "role": "user",
+                               "content": [{"type": "input_text", "text": next_prompt}]}),
+        _request("n1", (300, 260, 15), (300, 260, 15), (2270, 940, 130), turn_id=next_turn_id),
+        _token_count_event((2020, 940, 125), (300, 260, 15)),
+        _request("n2", (200, 180, 12), (500, 440, 27), (2470, 1120, 142), turn_id=next_turn_id),
+        _token_count_event((2220, 1120, 137), (200, 180, 12)),
+        _event("task_complete", turn_id=next_turn_id, root_turn_id=next_turn_id),
+    ]
+    with indexed_rollout.open("ab") as stream:
+        stream.write(_encoded(turn2_rows))
+
+    terminal_turn2 = {"input_tokens": 2220, "cache_tokens": 1120, "output_tokens": 137, "model": "fixture-model"}
+    observed_turn2 = capture_next.read_attempt(next_prompt, terminal_turn2)
+    assert observed_turn2 == {
+        "input_tokens": 500,
+        "cache_tokens": 440,
+        "output_tokens": 27,
+        "model": "fixture-model",
+    }
+
+    # Turn 3 (negative): an unexplained gap growth without a compacted record must still be rejected.
+    capture_unexplained = CodexResumeUsageCapture.before_launch(tmp_path, SESSION)
+    assert capture_unexplained is not None
+    bad_turn_id = "fixture-unexplained-gap-turn"
+    bad_rows = [
+        _event("task_started", turn_id=bad_turn_id, root_turn_id=bad_turn_id),
+        _row("turn_context", {"turn_id": bad_turn_id, "model": "fixture-model"}),
+        _row("response_item", {"type": "message", "role": "user",
+                               "content": [{"type": "input_text", "text": next_prompt}]}),
+        _request("b1", (100, 50, 8), (100, 50, 8), (2570, 1170, 150), turn_id=bad_turn_id),
+        _request("b_unexplained", (50, 0, 2), (150, 50, 10), (2620, 1170, 152), turn_id=bad_turn_id),
+        _token_count_event((2320, 1170, 145), (100, 50, 8)),
+        _event("task_complete", turn_id=bad_turn_id, root_turn_id=bad_turn_id),
+    ]
+    with indexed_rollout.open("ab") as stream:
+        stream.write(_encoded(bad_rows))
+    assert capture_unexplained.read_attempt(
+        next_prompt, {"input_tokens": 2320, "cache_tokens": 1170, "output_tokens": 145, "model": "fixture-model"}
+    ) is None

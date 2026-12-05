@@ -102,10 +102,12 @@ class CodexResumeUsageCapture:
             turns = _one_completed_turn(self._read_append(), prompt, terminal["model"])
             if turns is None or "cache_tokens" not in terminal:
                 return None
-            turn_id, root_id, requests = turns
+            turn_id, root_id, requests, token_counts, compacted_count = turns
             counters = _reconcile_requests(
                 requests, session=self.session_id, turn_id=turn_id, root_id=root_id,
                 terminal={key: terminal[key] for key in _COUNTER_FIELDS},
+                token_counts=token_counts,
+                compacted_count=compacted_count,
             )
             return {**counters, "model": terminal["model"]} if counters is not None else None
         except (OSError, ValueError, RuntimeError):
@@ -124,11 +126,52 @@ def _prompt_matches(payload: Mapping[str, Any], prompt: str) -> bool:
     )
 
 
+def _token_count_pair(payload: Mapping[str, Any]) -> tuple[dict[str, int], dict[str, int]] | None:
+    info = payload.get("info")
+    if not isinstance(info, Mapping):
+        return None
+    total = codex_usage_counts(info.get("total_token_usage"))
+    last = codex_usage_counts(info.get("last_token_usage"))
+    if (
+        total is None
+        or last is None
+        or "cache_tokens" not in total
+        or "cache_tokens" not in last
+        or any(total[key] < last[key] for key in _COUNTER_FIELDS)
+    ):
+        return None
+    return total, last
+
+
+def _reconcile_token_counts(
+    token_counts: list[tuple[dict[str, int], dict[str, int]]],
+    *,
+    terminal: dict[str, int],
+) -> dict[str, int] | None:
+    """Verify monotonic native token_count notifications and return pre-turn baseline."""
+    first_total, first_last = token_counts[0]
+    before = {key: first_total[key] - first_last[key] for key in _COUNTER_FIELDS}
+    prev_total, prev_last = first_total, first_last
+    for cur_total, cur_last in token_counts[1:]:
+        if (cur_total, cur_last) == (prev_total, prev_last):
+            continue
+        if all(cur_last[key] == 0 for key in _COUNTER_FIELDS) and cur_total == prev_total:
+            prev_total, prev_last = cur_total, cur_last
+            continue
+        if {key: prev_total[key] + cur_last[key] for key in _COUNTER_FIELDS} == cur_total:
+            prev_total, prev_last = cur_total, cur_last
+            continue
+        return None
+    return before if prev_total == terminal else None
+
+
 def _one_completed_turn(
     raw: bytes, prompt: str, model: str,
-) -> tuple[str, str, list[dict[str, Any]]] | None:
+) -> tuple[str, str, list[dict[str, Any]], list[tuple[dict[str, int], dict[str, int]]], int] | None:
     marks = []
     requests = []
+    token_counts: list[tuple[dict[str, int], dict[str, int]]] = []
+    compacted_count = 0
     matching_inputs = 0
     matched_context = False
     with BytesIO(raw) as stream:
@@ -144,6 +187,17 @@ def _one_completed_turn(
                 if len(marks) != 1:
                     return None
                 requests.append(payload)
+            if record_type == "compacted":
+                if len(marks) != 1:
+                    return None
+                compacted_count += 1
+            if record_type == "event_msg" and payload.get("type") == "token_count":
+                if len(marks) != 1:
+                    return None
+                pair = _token_count_pair(payload)
+                if pair is None:
+                    return None
+                token_counts.append(pair)
             if len(marks) != 1:
                 continue
             if record_type == "response_item" and _prompt_matches(payload, prompt):
@@ -161,15 +215,23 @@ def _one_completed_turn(
             or end.get("turn_id") != turn_id or end.get("root_turn_id") != root_id
             or end.get("error")):
         return None
-    return turn_id, root_id, requests
+    return turn_id, root_id, requests, token_counts, compacted_count
 
 
 def _reconcile_requests(
-    requests: list[dict[str, Any]], *, session: str, turn_id: str, root_id: str, terminal: dict[str, int],
+    requests: list[dict[str, Any]],
+    *,
+    session: str,
+    turn_id: str,
+    root_id: str,
+    terminal: dict[str, int],
+    token_counts: list[tuple[dict[str, int], dict[str, int]]] | None = None,
+    compacted_count: int = 0,
 ) -> dict[str, int] | None:
     seen: dict[str, tuple[dict[str, int], ...]] = {}
     total = dict.fromkeys(_COUNTER_FIELDS, 0)
     thread: dict[str, int] | None = None
+    thread_before: dict[str, int] | None = None
     for row in requests:
         response = row.get("response_id")
         if (
@@ -190,6 +252,8 @@ def _reconcile_requests(
             if seen[response] != measurement:
                 return None
             continue
+        if thread_before is None:
+            thread_before = {key: observed_thread[key] - own[key] for key in _COUNTER_FIELDS}
         total = {key: total[key] + own[key] for key in _COUNTER_FIELDS}
         if cumulative != total or any(observed_thread[key] < total[key] for key in _COUNTER_FIELDS):
             return None
@@ -197,6 +261,18 @@ def _reconcile_requests(
             return None
         seen[response] = measurement
         thread = observed_thread
-    if thread == terminal and (total["input_tokens"] or total["output_tokens"]):
-        return total
-    return None
+    if thread is None or thread_before is None or not (total["input_tokens"] or total["output_tokens"]):
+        return None
+    if not token_counts:
+        return total if compacted_count == 0 and thread == terminal else None
+    tc_before = _reconcile_token_counts(token_counts, terminal=terminal)
+    if tc_before is None:
+        return None
+    prior_gap = {key: thread_before[key] - tc_before[key] for key in _COUNTER_FIELDS}
+    end_gap = {key: thread[key] - terminal[key] for key in _COUNTER_FIELDS}
+    if any(prior_gap[key] < 0 or end_gap[key] < 0 for key in _COUNTER_FIELDS):
+        return None
+    turn_compaction_delta = {key: end_gap[key] - prior_gap[key] for key in _COUNTER_FIELDS}
+    if compacted_count == 0:
+        return total if all(value == 0 for value in turn_compaction_delta.values()) else None
+    return total if all(value >= 0 for value in turn_compaction_delta.values()) else None
