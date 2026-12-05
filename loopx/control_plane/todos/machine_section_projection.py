@@ -199,7 +199,8 @@ _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 def _created_at_micros(record: Mapping[str, object]) -> tuple[int, int]:
     # Same instant rule as the TypeScript read codec (parseTodoTimestampMicros):
-    # exact microseconds, naive times as UTC, missing or invalid last.
+    # exact microseconds, naive times as UTC. Missing and invalid times share
+    # one last bucket, so they tie with each other instead of sorting apart.
     parsed = parse_timestamp(record.get("created_at")) if isinstance(record.get("created_at"), str) else None
     if parsed is None:
         return (1, 0)
@@ -209,6 +210,8 @@ def _created_at_micros(record: Mapping[str, object]) -> tuple[int, int]:
 def _record_sort_key(record: Mapping[str, object]) -> tuple[int, tuple[int, int], str]:
     # A native record has no persisted index and its id is a content hash, so
     # creation time keeps a planner's equal-priority steps in written order.
+    # Equal instants and unusable times then break ties by todo_id, the same
+    # fallback the TypeScript read codec uses.
     raw_index = record.get("index")
     try:
         index = int(raw_index) if isinstance(raw_index, (str, int)) else 2**31 - 1
