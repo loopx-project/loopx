@@ -246,11 +246,6 @@ def codex_cli_result_schema(
     return _result_schema(request)
 
 
-def serialize_codex_cli_result_schema(schema: Mapping[str, Any]) -> str:
-    """Serialize a Codex --output-schema payload deterministically for KV-cache stability."""
-    return json.dumps(schema, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
 def _result_schema(
     request: Mapping[str, Any] | None, *, checked: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1260,7 +1255,7 @@ def run_codex_cli_host(
             defer_binding = fresh_iteration and _mapping(source.get("epoch_prefetch")).get("operator") == "EpochReset"
             prompt, result_schema = prepare_codex_cli_input(source, **write_context)
             schema_path.write_text(
-                serialize_codex_cli_result_schema(result_schema),
+                json.dumps(result_schema, ensure_ascii=False, separators=(",", ":")),
                 encoding="utf-8",
             )
             prepared_input = prompt

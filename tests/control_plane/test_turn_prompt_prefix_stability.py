@@ -1,313 +1,494 @@
-"""Regression tests for bounded capture-read routing and KV-cache prefix stability."""
+"""Verify Codex schema/prompt determinism and real v1 bound-replan prefix stability."""
 
 from __future__ import annotations
 
 import json
 import re
+import shlex
+import subprocess
 from pathlib import Path
 
 import pytest
 
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.turn_driver.codex_cli import (
-    _codex_command,
-    _render_prompt,
     codex_cli_result_schema,
-    serialize_codex_cli_result_schema,
+    codex_cli_session_binding,
+    prepare_codex_cli_input,
+    run_codex_cli_host,
 )
+from loopx.control_plane.turn_driver.codex_roles import _object_schema
+from loopx.control_plane.turn_driver.decision_capture import (
+    prepare_turn_decision_capture,
+)
+from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
+from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
 from loopx.control_plane.turn_driver.host_candidate import (
-    render_prompt,
-    replan_prompt_instruction,
+    render_prompt as render_generic_prompt,
 )
-from loopx.control_plane.turn_driver.prefix_stability import (
-    measure_codex_turn_prefix_stability,
-    measure_host_prompt_prefix_stability,
+from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.host_process_fixture import write_python_host_fixture
+from tests.control_plane.test_quota_settlement_cli import (
+    AGENT_ID,
+    GOAL_ID,
+    SELECTED_REPLAN_TODO_ID,
+    _bind_selected_replan_guard,
+    _configure_selected_todo_replan_fixture,
+    _initialize_fixture_authority,
+    _initialize_git_checkout,
+    _write_fixture,
 )
+from tests.control_plane.test_turn_host_context_delivery import _run_guard_cli
 
 
-def _sample_codex_request(*, turn_key: str) -> dict[str, object]:
-    return {
+@pytest.fixture(autouse=True)
+def _cleanup_effect_runtime_after_test():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _capturing_fake_codex(tmp_path: Path) -> Path:
+    """Create a disposable fake codex binary that records exact argv, stdin, and --output-schema bytes."""
+    executable = tmp_path / "fake-codex-capture"
+    source = """#!/usr/bin/env python3
+import base64
+import json
+import os
+import pathlib
+import re
+import sys
+
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+schema_path = pathlib.Path(args[args.index("--output-schema") + 1])
+schema_bytes = schema_path.read_bytes()
+schema = json.loads(schema_bytes.decode("utf-8"))
+output_path = pathlib.Path(args[args.index("--output-last-message") + 1])
+
+capture_path = pathlib.Path(os.environ["FAKE_CODEX_CAPTURE_JSON"])
+capture_path.write_text(
+    json.dumps(
+        {
+            "argv": args,
+            "prompt": prompt,
+            "schema_b64": base64.b64encode(schema_bytes).decode("ascii"),
+        },
+        ensure_ascii=False,
+    ),
+    encoding="utf-8",
+)
+
+turn_key_match = re.search(r'"turn_key":"([^"]+)"', prompt)
+turn_key = turn_key_match.group(1) if turn_key_match else "sha256:" + "0" * 64
+print(json.dumps({"type": "thread.started", "thread_id": "session-prefix-0001"}), flush=True)
+print(json.dumps({"type": "turn.started"}), flush=True)
+
+result = {
+    "schema_version": "loopx_turn_result_v0",
+    "turn_key": turn_key,
+    "result_kind": "validated_progress",
+    "completed_phases": ["host_execute", "typed_result"],
+    "classification": "fixture_progress",
+    "recommended_action": "Continue fixture",
+    "next_action": "Verify output",
+    "delivery_batch_scale": "implementation",
+    "delivery_outcome": "outcome_progress",
+    "vision_unchanged_reason": "Objective unchanged.",
+    "path_delta_mode": "",
+    "agent_vision_json": "",
+    "progress_observation_json": "",
+    "replan_successor_json": "",
+    "summary": "Fixture completed.",
+    "work_evidence": ["artifact:fixture-work"],
+    "validation_evidence": ["check:fixture-check"],
+}
+extra = json.loads(os.environ.get("FAKE_CODEX_EXTRA_FIELDS", "{}"))
+for field in schema.get("required", []):
+    if field not in result:
+        result[field] = extra.get(field, "")
+
+output_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+print(json.dumps({"type": "turn.completed"}), flush=True)
+"""
+    return write_python_host_fixture(executable, source)
+
+
+def _v0_codex_request(
+    *,
+    turn_key: str,
+    capability_result_fields: dict[str, object] | None = None,
+) -> dict[str, object]:
+    request: dict[str, object] = {
         "schema_version": "loopx_turn_host_request_v0",
         "turn_key": turn_key,
-        "goal_ref": {
-            "goal_id": "fixture-goal",
-            "goal_instance_id": "ginst_" + "a" * 32,
-        },
+        "route": "ready_for_host",
         "session": {
-            "action": "resume",
-            "context_policy": {"mode": "resume", "binding_scope": "agent"},
+            "schema_version": "loopx_turn_session_binding_v0",
+            "action": "start_new",
         },
         "turn_envelope": {
             "schema_version": "loopx_turn_envelope_v0",
             "goal_id": "fixture-goal",
-            "agent_id": "agent-alpha",
+            "agent_id": "codex-fixture",
             "action": {
-                "primary_action": "Implement the bounded check and run tests.",
                 "selected_todo": {
                     "todo_id": "todo_fixture0001",
-                    "text": "Implement the bounded check and run tests.",
-                },
+                    "text": "Advance fixture",
+                }
             },
-            "boundary": {
-                "write_scope": "loopx/control_plane/**",
-                "workspace_guard": "worktree_only",
-            },
-            "required_reads": [],
+        },
+        "result_contract": {
+            "schema_version": "loopx_turn_result_v0",
+            "completed_phases": ["host_execute", "typed_result"],
         },
     }
+    if capability_result_fields is not None:
+        request["capability_result_fields"] = capability_result_fields
+    return request
 
 
-def test_unstaged_replan_uses_bounded_context_read_instead_of_full_decision() -> None:
-    """When detail_ref.context_read is bound, unstaged replan must not prompt full_decision."""
-
-    detail_with_reader = {
-        "context_read": "loopx quota context-read --capture-file capture.json --capture-sha256 "
-        + "a" * 64,
-        "full_decision": "cat -- capture.json",
-        "captured_decision": {
-            "path": "capture.json",
-            "sha256": "a" * 64,
-            "turn_key": "sha256:" + "1" * 64,
-        },
-        "replan_action_packet": {
-            "schema_version": "replan_action_packet_v0",
-            "obligation_id": "replan-0001",
-            "required": True,
-        },
-    }
-
-    instruction = replan_prompt_instruction(
-        detail_with_reader, packet_path="detail_ref.replan_action_packet"
-    )
-    assert "detail_ref.context_read" in instruction
-    assert "--select '/autonomous_replan_obligation/replan_context'" in instruction
-    assert "detail_ref.full_decision" not in instruction
-
-    # Full render_prompt on v1 model_input emits NO contradictory full_decision cold reread.
-    authority_t1 = {
-        "_model_input": {
-            "schema_version": "loopx_turn_host_model_context_v1",
-            "turn_key": "sha256:" + "1" * 64,
-            "detail_ref": detail_with_reader,
-            "task_context": {
-                "selected_todo": {"todo_id": "todo_001", "text": "Review replan"}
-            },
-        }
-    }
-    authority_t2 = {
-        "_model_input": {
-            **authority_t1["_model_input"],
-            "turn_key": "sha256:" + "2" * 64,
-        }
-    }
-    prompt_t1 = render_prompt(authority_t1)
-    prompt_t2 = render_prompt(authority_t2)
-    report = measure_host_prompt_prefix_stability(prompt_t1, prompt_t2)
-    assert report["instruction_prefix_identical"] is True
-    assert report["context_read_prompted"] is True
-    assert report["full_decision_cold_reread_prompted"] is False
-    assert report["request_top_level_diff_keys"] == ["turn_key"]
-    assert report["gate_passed"] is True
-
-    # Legacy/Windows fallback without context_read preserves detail_ref.full_decision.
-    detail_legacy = {
-        key: value
-        for key, value in detail_with_reader.items()
-        if key != "context_read"
-    }
-    legacy_instruction = replan_prompt_instruction(
-        detail_legacy, packet_path="detail_ref.replan_action_packet"
-    )
-    assert "detail_ref.full_decision" in legacy_instruction
-    assert "detail_ref.context_read" not in legacy_instruction
-
-
-def test_legacy_authority_render_prompt_prefers_bounded_context_read_when_present() -> None:
-    """agent_context and vision_continuation_audit branches avoid full_decision when context_read exists."""
-
-    base_authority = {
-        "primary_action": "Review capability and acceptance evidence.",
-        "required_reads": [],
-        "agent_context": {"detail_ref": "agent_context_ref"},
-        "vision_continuation_audit": {"required": True},
-        "replan_action_packet": {"obligation_id": "replan-0002", "required": True},
-        "detail_ref": {
-            "captured_decision": {"path": "capture.json", "sha256": "b" * 64},
-            "full_decision": "cat -- capture.json",
-        },
-    }
-
-    with_reader = {
-        **base_authority,
-        "detail_ref": {
-            **base_authority["detail_ref"],
-            "context_read": "loopx quota context-read --capture-file capture.json --capture-sha256 "
-            + "b" * 64,
-        },
-    }
-    prompt_with_reader = render_prompt(with_reader)
-    prefix_with_reader = prompt_with_reader.split("\nTurn request:\n", 1)[0]
-    assert "detail_ref.context_read" in prefix_with_reader
-    assert "detail_ref.full_decision" not in prefix_with_reader
-
-    prompt_legacy = render_prompt(base_authority)
-    prefix_legacy = prompt_legacy.split("\nTurn request:\n", 1)[0]
-    assert "detail_ref.full_decision" in prefix_legacy
-    assert "detail_ref.context_read" not in prefix_legacy
-
-
-def test_consecutive_codex_turns_keep_byte_identical_prefix_schema_and_isolate_argv_profile(
+def test_codex_cli_launch_emits_byte_identical_output_schema_for_reversed_capability_fields(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Consecutive turns share byte-identical prefix/schema; random loopx_<hex> stays in argv only."""
+    """Real run_codex_cli_host launches preserve built-in order and stabilize capability fields + required."""
+    import base64
 
-    req1 = _sample_codex_request(turn_key="sha256:" + "1" * 64)
-    req2 = _sample_codex_request(turn_key="sha256:" + "2" * 64)
+    project = tmp_path / "project"
+    project.mkdir()
+    executable = _capturing_fake_codex(tmp_path)
 
-    report = measure_codex_turn_prefix_stability(req1, req2)
-    assert report["instruction_prefix_identical"] is True
-    assert report["schema_identical"] is True
-    assert report["request_top_level_diff_keys"] == ["turn_key"]
-    assert report["gate_passed"] is True
-    assert int(report["instruction_prefix_bytes_first"]) > 0
-    assert int(report["schema_bytes_first"]) > 0
-
-    # Random permissions profile minted in _codex_command() only appears in CLI argv.
-    write_dir = tmp_path / "src"
-    write_dir.mkdir()
-    cmd1 = _codex_command(
-        codex_bin="codex",
-        project=tmp_path,
-        schema_path=tmp_path / "schema.json",
-        output_path=tmp_path / "out.json",
-        sandbox="read-only",
-        model=None,
-        reasoning_effort=None,
-        session_id="sess_1",
-        mcp_server=None,
-        mcp_turn_environment={},
-        write_directory=write_dir,
+    # 1. Baseline launch with no capability extensions preserves exact built-in key order.
+    baseline_capture = tmp_path / "capture-baseline.json"
+    monkeypatch.setenv("FAKE_CODEX_CAPTURE_JSON", str(baseline_capture))
+    monkeypatch.setenv("FAKE_CODEX_EXTRA_FIELDS", "{}")
+    baseline_result = run_codex_cli_host(
+        _v0_codex_request(turn_key="sha256:" + "1" * 64),
+        runtime_root=tmp_path / "runtime-baseline",
+        project=project,
+        codex_bin=str(executable),
+        timeout_seconds=10,
     )
-    cmd2 = _codex_command(
-        codex_bin="codex",
-        project=tmp_path,
-        schema_path=tmp_path / "schema.json",
-        output_path=tmp_path / "out.json",
-        sandbox="read-only",
-        model=None,
-        reasoning_effort=None,
-        session_id="sess_1",
-        mcp_server=None,
-        mcp_turn_environment={},
-        write_directory=write_dir,
+    assert baseline_result["result_kind"] == "validated_progress"
+    baseline_schema_bytes = base64.b64decode(json.loads(baseline_capture.read_text())["schema_b64"])
+    baseline_schema = json.loads(baseline_schema_bytes.decode("utf-8"))
+    # Built-in Structured Outputs property ordering must stay intact (not alphabetically reordered).
+    assert list(baseline_schema["properties"])[:4] == [
+        "schema_version",
+        "turn_key",
+        "result_kind",
+        "completed_phases",
+    ]
+    assert baseline_schema["required"] == list(baseline_schema["properties"])
+
+    # 2. Two real capability contributions supplied in opposite order (with reversed nested schema keys).
+    cap_fields_order_a: dict[str, object] = {
+        "reward_memory_reflection_json": {"maxLength": 2400, "type": "string"},
+        "context_strategy_proposal_json": {"type": "string", "maxLength": 1600},
+    }
+    cap_fields_order_b: dict[str, object] = {
+        "context_strategy_proposal_json": {"maxLength": 1600, "type": "string"},
+        "reward_memory_reflection_json": {"type": "string", "maxLength": 2400},
+    }
+    extra_fields = {
+        "context_strategy_proposal_json": '{"operator":"KeepRaw"}',
+        "reward_memory_reflection_json": '{"lessons":[]}',
+    }
+    monkeypatch.setenv("FAKE_CODEX_EXTRA_FIELDS", json.dumps(extra_fields))
+
+    capture_a = tmp_path / "capture-a.json"
+    monkeypatch.setenv("FAKE_CODEX_CAPTURE_JSON", str(capture_a))
+    result_a = run_codex_cli_host(
+        _v0_codex_request(
+            turn_key="sha256:" + "2" * 64,
+            capability_result_fields=cap_fields_order_a,
+        ),
+        runtime_root=tmp_path / "runtime-a",
+        project=project,
+        codex_bin=str(executable),
+        timeout_seconds=10,
     )
-    profiles1 = [m.group(0) for arg in cmd1 for m in re.finditer(r"loopx_[0-9a-f]{32}", arg)]
-    profiles2 = [m.group(0) for arg in cmd2 for m in re.finditer(r"loopx_[0-9a-f]{32}", arg)]
-    assert len(profiles1) >= 1 and len(profiles2) >= 1
-    assert profiles1[0] != profiles2[0]
 
-    prompt1 = _render_prompt(req1, checked=None)
-    schema_text = serialize_codex_cli_result_schema(codex_cli_result_schema(req1))
-    assert profiles1[0] not in prompt1
-    assert profiles1[0] not in schema_text
+    capture_b = tmp_path / "capture-b.json"
+    monkeypatch.setenv("FAKE_CODEX_CAPTURE_JSON", str(capture_b))
+    result_b = run_codex_cli_host(
+        _v0_codex_request(
+            turn_key="sha256:" + "3" * 64,
+            capability_result_fields=cap_fields_order_b,
+        ),
+        runtime_root=tmp_path / "runtime-b",
+        project=project,
+        codex_bin=str(executable),
+        timeout_seconds=10,
+    )
+
+    schema_bytes_a = base64.b64decode(json.loads(capture_a.read_text())["schema_b64"])
+    schema_bytes_b = base64.b64decode(json.loads(capture_b.read_text())["schema_b64"])
+    assert schema_bytes_a == schema_bytes_b
+
+    parsed_a = json.loads(schema_bytes_a.decode("utf-8"))
+    parsed_b = json.loads(schema_bytes_b.decode("utf-8"))
+    assert parsed_a["required"] == parsed_b["required"]
+    assert list(parsed_a["properties"]) == parsed_a["required"]
+    assert parsed_a["required"][: len(baseline_schema["required"])] == baseline_schema["required"]
+    assert parsed_a["required"][len(baseline_schema["required"]) :] == [
+        "context_strategy_proposal_json",
+        "reward_memory_reflection_json",
+    ]
+    assert result_a["context_strategy_proposal_json"] == extra_fields["context_strategy_proposal_json"]
+    assert result_b["reward_memory_reflection_json"] == extra_fields["reward_memory_reflection_json"]
 
 
-def test_schema_and_keep_raw_serialization_are_key_order_deterministic() -> None:
-    """Canonical sort_keys=True keeps --output-schema and KeepRaw prompts byte-identical."""
-
-    schema_a = {
-        "type": "object",
-        "properties": {
-            "z_field": {"type": "string", "maxLength": 100},
-            "a_field": {"maxLength": 50, "type": "string"},
+def test_codex_shared_schema_determinism_across_roles_and_operation_host() -> None:
+    """Shared schema generation yields byte-identical schemas for codex_roles and codex_operation_host."""
+    req_a = _v0_codex_request(
+        turn_key="sha256:" + "4" * 64,
+        capability_result_fields={
+            "reward_memory_reflection_json": {"maxLength": 2400, "type": "string"},
+            "context_strategy_proposal_json": {"type": "string", "maxLength": 1600},
         },
-        "required": ["z_field", "a_field"],
-        "additionalProperties": False,
-    }
-    schema_b = {
-        "additionalProperties": False,
-        "required": ["z_field", "a_field"],
-        "properties": {
-            "a_field": {"type": "string", "maxLength": 50},
-            "z_field": {"maxLength": 100, "type": "string"},
+    )
+    req_b = _v0_codex_request(
+        turn_key="sha256:" + "4" * 64,
+        capability_result_fields={
+            "context_strategy_proposal_json": {"maxLength": 1600, "type": "string"},
+            "reward_memory_reflection_json": {"type": "string", "maxLength": 2400},
         },
-        "type": "object",
-    }
-    assert serialize_codex_cli_result_schema(schema_a) == serialize_codex_cli_result_schema(
-        schema_b
     )
 
-    fold_a = {
-        "operator": "KeepRaw",
-        "fallback_reason": "unverified_receipt",
-        "preserved_failure_facts": [{"b": 2, "a": 1}],
-        "preserved_open_obligations": [{"y": "keep", "x": "open"}],
-    }
-    fold_b = {
-        "operator": "KeepRaw",
-        "fallback_reason": "unverified_receipt",
-        "preserved_failure_facts": [{"a": 1, "b": 2}],
-        "preserved_open_obligations": [{"x": "open", "y": "keep"}],
-    }
-    codex_a = _render_prompt(
-        {**_sample_codex_request(turn_key="sha256:" + "a" * 64), "semantic_unit_fold": fold_a},
-        checked=None,
+    _, schema_a = prepare_codex_cli_input(req_a)
+    _, schema_b = prepare_codex_cli_input(req_b)
+    assert schema_a == codex_cli_result_schema(req_a)
+    assert json.dumps(schema_a, ensure_ascii=False, separators=(",", ":")) == json.dumps(
+        schema_b, ensure_ascii=False, separators=(",", ":")
     )
-    codex_b = _render_prompt(
-        {**_sample_codex_request(turn_key="sha256:" + "a" * 64), "semantic_unit_fold": fold_b},
-        checked=None,
-    )
-    assert codex_a == codex_b
+    assert schema_a["required"] == schema_b["required"]
 
-    host_a = render_prompt(
+    # codex_roles.py wraps result_schema in decision_schema and writes json.dumps(schema).
+    role_schema_a = _object_schema(
         {
-            "_model_input": {
-                "schema_version": "loopx_turn_host_model_context_v1",
-                "turn_key": "sha256:" + "a" * 64,
-                "semantic_unit_fold": fold_a,
-            }
+            "instruction": {"type": ["string", "null"]},
+            "result": {"anyOf": [schema_a, {"type": "null"}]},
         }
     )
-    host_b = render_prompt(
+    role_schema_b = _object_schema(
         {
-            "_model_input": {
-                "schema_version": "loopx_turn_host_model_context_v1",
-                "turn_key": "sha256:" + "a" * 64,
-                "semantic_unit_fold": fold_b,
-            }
+            "instruction": {"type": ["string", "null"]},
+            "result": {"anyOf": [schema_b, {"type": "null"}]},
         }
     )
-    assert host_a == host_b
+    assert json.dumps(role_schema_a) == json.dumps(role_schema_b)
+
+    # codex_operation_host.py passes result_schema directly as JSON-RPC outputSchema.
+    assert json.dumps({"outputSchema": schema_a}) == json.dumps({"outputSchema": schema_b})
 
 
-def test_prefix_stability_probe_catches_prefix_schema_and_cold_reread_regressions() -> None:
-    """Gate fails closed on prefix drift, schema drift, or contradictory cold-reread instructions."""
+def test_real_bound_v1_replan_turns_keep_identical_static_prefix_and_schema(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two real File-backed v1 replan turns launch Codex with identical static prefix and schema bytes."""
+    import base64
 
-    body_1 = json.dumps({"turn_key": "t1"}, sort_keys=True)
-    body_2 = json.dumps({"turn_key": "t2"}, sort_keys=True)
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_fixture(tmp_path)
+    _configure_selected_todo_replan_fixture(project, registry)
+    _initialize_git_checkout(project)
+    _initialize_fixture_authority(project, runtime, provider="file")
+    executable = _capturing_fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_EXTRA_FIELDS", "{}")
 
-    prefix_drift = measure_host_prompt_prefix_stability(
-        f"Static instruction v1\nTurn request:\n{body_1}",
-        f"Static instruction v2\nTurn request:\n{body_2}",
+    captures: list[dict[str, object]] = []
+    review_commands: list[str] = []
+    expected_context_ids: list[str] = []
+    for index, turn_id in enumerate(("turn_prefix_replan_0001", "turn_prefix_replan_0002"), start=1):
+        code, initial = _run_guard_cli(
+            registry,
+            runtime,
+            "quota",
+            "should-run",
+            "--goal-id",
+            GOAL_ID,
+            "--agent-id",
+            AGENT_ID,
+            "--turn-instance-id",
+            turn_id,
+            "--codex-app",
+            cwd=project,
+        )
+        assert code == 0 and initial["decision"] == "autonomous_replan_required", initial
+        _bind_selected_replan_guard(registry, runtime, project, turn_id)
+        capture_dir = tmp_path / f"capture-{index}"
+        code, emitted = _run_guard_cli(
+            registry,
+            runtime,
+            "quota",
+            "should-run",
+            "--goal-id",
+            GOAL_ID,
+            "--agent-id",
+            AGENT_ID,
+            "--todo-id",
+            SELECTED_REPLAN_TODO_ID,
+            "--turn-instance-id",
+            turn_id,
+            "--codex-app",
+            "--decision-output-dir",
+            str(capture_dir),
+            cwd=project,
+        )
+        assert code == 0, emitted
+        source = json.loads((capture_dir / "decision.json").read_bytes())
+        assert emitted == source and source["schema_version"] == "loopx_turn_envelope_v1"
+
+        existing_session = codex_cli_session_binding(
+            runtime,
+            work_contract=source,
+            session_scope="agent",
+        )
+        plan = build_loopx_turn_plan(
+            source,
+            host="codex-cli",
+            execution_mode="isolated-headless",
+            session_binding=existing_session,
+            turn_instance_id=turn_id,
+        )
+        assert plan["session"]["action"] == ("start_new" if index == 1 else "resume")
+        plan = prepare_turn_decision_capture(
+            plan,
+            journal_path=tmp_path / f"turn-{index}" / "journal.json",
+            decision=plan["work_contract"],
+            existing_journal=False,
+        )
+        assert plan["route"]["kind"] == "replan_required"
+        request = build_loopx_turn_host_request(plan)
+
+        capture_file = tmp_path / f"codex-launch-{index}.json"
+        monkeypatch.setenv("FAKE_CODEX_CAPTURE_JSON", str(capture_file))
+        result = run_codex_cli_host(
+            request,
+            runtime_root=runtime,
+            project=project,
+            codex_bin=str(executable),
+            registry_path=registry,
+            timeout_seconds=10,
+        )
+        assert result["result_kind"] == "validated_progress"
+        captured = json.loads(capture_file.read_text(encoding="utf-8"))
+        captures.append(captured)
+
+        prompt_text = str(captured["prompt"])
+        model_payload, _ = json.JSONDecoder().raw_decode(prompt_text.split("Turn request:\n", 1)[1])
+        review_commands.append(str(model_payload["detail_ref"]["replan_action_packet"]["review"]))
+        expected_context_ids.append(str(source["autonomous_replan_obligation"]["replan_context"]["context_id"]))
+
+    prefix_1 = str(captures[0]["prompt"]).split("\nTurn request:\n", 1)[0]
+    prefix_2 = str(captures[1]["prompt"]).split("\nTurn request:\n", 1)[0]
+    assert prefix_1 == prefix_2
+    assert "Read detail_ref.replan_action_packet.review" in prefix_1
+    assert "before reading detail_ref.replan_action_packet.writeback" in prefix_1
+    assert re.search(r"loopx_[0-9a-f]{12,}", prefix_1) is None
+    assert base64.b64decode(str(captures[0]["schema_b64"])) == base64.b64decode(
+        str(captures[1]["schema_b64"])
     )
-    assert prefix_drift["instruction_prefix_identical"] is False
-    assert prefix_drift["gate_passed"] is False
 
-    schema_drift = measure_host_prompt_prefix_stability(
-        f"Static instruction\nTurn request:\n{body_1}",
-        f"Static instruction\nTurn request:\n{body_2}",
-        first_schema={"type": "object", "properties": {"a": {"type": "string"}}},
-        second_schema={"type": "object", "properties": {"a": {"type": "integer"}}},
+    # Execute the delivered staged replan review reader without mutating runtime state.
+    before_runtime = {path: path.read_bytes() for path in runtime.rglob("*") if path.is_file()}
+    review_proc = subprocess.run(
+        shlex.split(review_commands[0]),
+        capture_output=True,
+        text=True,
+        check=True,
     )
-    assert schema_drift["schema_identical"] is False
-    assert schema_drift["gate_passed"] is False
+    assert json.loads(review_proc.stdout)["context_id"] == expected_context_ids[0]
+    assert {path: path.read_bytes() for path in runtime.rglob("*") if path.is_file()} == before_runtime
 
-    cold_reread_contradiction = measure_host_prompt_prefix_stability(
-        f"Use detail_ref.context_read and also detail_ref.full_decision\nTurn request:\n{body_1}",
-        f"Use detail_ref.context_read and also detail_ref.full_decision\nTurn request:\n{body_2}",
+    # Tampering the expected source hash on the reader command must fail closed.
+    tampered_args = shlex.split(review_commands[0])
+    hash_flag_index = tampered_args.index("--source-hash")
+    tampered_args[hash_flag_index + 1] = "sha256:" + "0" * 64
+    tampered_proc = subprocess.run(tampered_args, capture_output=True, text=True, check=False)
+    assert tampered_proc.returncode != 0
+
+
+def test_keep_raw_prompt_determinism_for_epoch_prefetch_and_semantic_unit_fold() -> None:
+    """Both epoch_prefetch.KeepRaw and semantic_unit_fold.KeepRaw render deterministically and keep all facts."""
+    base_request = _v0_codex_request(turn_key="sha256:" + "5" * 64)
+    failure_a = {"z_detail": "exit 1", "a_failure_id": "fail-001"}
+    failure_b = {"a_failure_id": "fail-001", "z_detail": "exit 1"}
+    obligation_a = {"z_owner": "worker-1", "a_obligation_id": "obl-001"}
+    obligation_b = {"a_obligation_id": "obl-001", "z_owner": "worker-1"}
+
+    # 1. epoch_prefetch.KeepRaw in codex_cli._render_prompt
+    epoch_req_a = {
+        **base_request,
+        "epoch_prefetch": {
+            "operator": "KeepRaw",
+            "fallback_reason": "hydration_digest_mismatch",
+            "preserved_failure_facts": [failure_a],
+            "preserved_open_obligations": [obligation_a],
+        },
+    }
+    epoch_req_b = {
+        **base_request,
+        "epoch_prefetch": {
+            "operator": "KeepRaw",
+            "fallback_reason": "hydration_digest_mismatch",
+            "preserved_failure_facts": [failure_b],
+            "preserved_open_obligations": [obligation_b],
+        },
+    }
+    epoch_prompt_a, _ = prepare_codex_cli_input(epoch_req_a)
+    epoch_prompt_b, _ = prepare_codex_cli_input(epoch_req_b)
+    assert epoch_prompt_a == epoch_prompt_b
+    assert '"a_failure_id": "fail-001", "z_detail": "exit 1"' in epoch_prompt_a
+    assert '"a_obligation_id": "obl-001", "z_owner": "worker-1"' in epoch_prompt_a
+
+    # 2. semantic_unit_fold.KeepRaw in both prepare_codex_cli_input and host_candidate.render_prompt
+    fold_req_a = {
+        **base_request,
+        "semantic_unit_fold": {
+            "operator": "KeepRaw",
+            "fallback_reason": "boundary_mismatch",
+            "preserved_failure_facts": [failure_a],
+            "preserved_open_obligations": [obligation_a],
+        },
+    }
+    fold_req_b = {
+        **base_request,
+        "semantic_unit_fold": {
+            "operator": "KeepRaw",
+            "fallback_reason": "boundary_mismatch",
+            "preserved_failure_facts": [failure_b],
+            "preserved_open_obligations": [obligation_b],
+        },
+    }
+    codex_fold_a, _ = prepare_codex_cli_input(fold_req_a)
+    codex_fold_b, _ = prepare_codex_cli_input(fold_req_b)
+    assert codex_fold_a == codex_fold_b
+    assert '"a_failure_id": "fail-001", "z_detail": "exit 1"' in codex_fold_a
+    assert '"a_obligation_id": "obl-001", "z_owner": "worker-1"' in codex_fold_a
+
+    generic_fold_a = render_generic_prompt(
+        {
+            **base_request,
+            "_model_input": {
+                "schema_version": "loopx_turn_model_context_v0",
+                "turn_key": base_request["turn_key"],
+                "semantic_unit_fold": fold_req_a["semantic_unit_fold"],
+            },
+        }
     )
-    assert cold_reread_contradiction["context_read_prompted"] is True
-    assert cold_reread_contradiction["full_decision_cold_reread_prompted"] is True
-    assert cold_reread_contradiction["gate_passed"] is False
-
-    with pytest.raises(ValueError, match="Turn request separator"):
-        measure_host_prompt_prefix_stability("no separator", "also no separator")
+    generic_fold_b = render_generic_prompt(
+        {
+            **base_request,
+            "_model_input": {
+                "schema_version": "loopx_turn_model_context_v0",
+                "turn_key": base_request["turn_key"],
+                "semantic_unit_fold": fold_req_b["semantic_unit_fold"],
+            },
+        }
+    )
+    assert generic_fold_a == generic_fold_b
+    assert '"a_failure_id": "fail-001", "z_detail": "exit 1"' in generic_fold_a
+    assert '"a_obligation_id": "obl-001", "z_owner": "worker-1"' in generic_fold_a
