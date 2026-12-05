@@ -223,6 +223,91 @@ test('GoalTasks review_periodic_report button opens GoalReports directly on that
     await act(async () => { openBtn.props.onClick(); await flush(); });
     assert.ok(renderer!.root.findByProps({ 'data-report-id': 'todo_rep1' }));
     assert.match(JSON.stringify(renderer!.toJSON()), /Deep linked markdown/);
+
+    // Going back clears selectedReportId in GoalDetails so clicking the same task button again reopens the reader.
+    const backBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.back')))[0];
+    await act(async () => { backBtn.props.onClick(); await flush(); });
+    assert.equal(renderer!.root.findAllByProps({ 'data-report-id': 'todo_rep1' }).length, 0);
+
+    await act(async () => { renderer!.root.findByProps({ 'data-open-report': 'todo_rep1' }).props.onClick(); await flush(); });
+    assert.equal(renderer!.root.findAllByProps({ 'data-report-id': 'todo_rep1' }).length, 1);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalReports isolates revision feedback drafts across reports A and B', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const previewNotes: { todoId: unknown; note: unknown }[] = [];
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+    if (url.includes('/api/loopx/api/chat/report-reviews/todo_repA')) {
+      return Response.json({
+        ok: true,
+        goal_id: 'g',
+        review: { todo_id: 'todo_repA', bundle_sha256: 'a'.repeat(64), title: 'Report A', status: 'open', created_by: 'analyst', bound_agent: 'analyst' },
+        todo: { todo_id: 'todo_repA', status: 'open' },
+        artifacts: [{ artifact_id: 'md', renderer_id: 'markdown_v0', renderer_kind: 'markdown', content: '# Report A' }],
+      });
+    }
+    if (url.includes('/api/loopx/api/chat/report-reviews/todo_repB')) {
+      return Response.json({
+        ok: true,
+        goal_id: 'g',
+        review: { todo_id: 'todo_repB', bundle_sha256: 'b'.repeat(64), title: 'Report B', status: 'open', created_by: 'analyst', bound_agent: 'analyst' },
+        todo: { todo_id: 'todo_repB', status: 'open' },
+        artifacts: [{ artifact_id: 'md', renderer_id: 'markdown_v0', renderer_kind: 'markdown', content: '# Report B' }],
+      });
+    }
+    if (url.includes('/api/loopx/api/chat/report-reviews?goal_id=g')) {
+      return Response.json({
+        ok: true,
+        items: [
+          { todo_id: 'todo_repA', bundle_sha256: 'a'.repeat(64), title: 'Report A', status: 'open', created_by: 'analyst', bound_agent: 'analyst' },
+          { todo_id: 'todo_repB', bundle_sha256: 'b'.repeat(64), title: 'Report B', status: 'open', created_by: 'analyst', bound_agent: 'analyst' },
+        ],
+        total: 2,
+        next_cursor: null,
+      });
+    }
+    if (url.endsWith('/api/loopx/api/actions/preview')) {
+      const params = body?.normalized_parameters as Record<string, unknown>;
+      previewNotes.push({ todoId: params.todo_id, note: params.note });
+      return Response.json({ proposal: { proposal_id: 'p-b', action_kind: 'todo.update', summary: 'Reject', status: 'preview_ready', validation_evidence: [] } }, { status: 201 });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalReports, { token: 'tok', goalId: 'g', availableAgents: ['analyst'] }));
+      await flush();
+    });
+
+    // Type draft feedback on Report A, return to list, and open Report B.
+    await act(async () => { renderer!.root.findByProps({ 'data-report-row': 'todo_repA' }).props.onClick(); await flush(); });
+    await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: 'Only for Report A' } }); });
+    const backBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.back')))[0];
+    await act(async () => { backBtn.props.onClick(); });
+
+    await act(async () => { renderer!.root.findByProps({ 'data-report-row': 'todo_repB' }).props.onClick(); await flush(); });
+    assert.equal(renderer!.root.findByType('textarea').props.value, '', 'Report B must start with empty feedback draft');
+
+    // Rejecting Report B with empty feedback must fail validation and never submit Report A's draft.
+    const rejectBtnB = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.action.reject')))[0];
+    await act(async () => { rejectBtnB.props.onClick(); await flush(); });
+    assert.equal(previewNotes.length, 0);
+    assert.match(JSON.stringify(renderer!.root.findByProps({ role: 'alert' }).children), new RegExp(t('loopx.reports.feedbackRequired')));
+
+    // Returning to Report A keeps A's own draft intact.
+    const backBtnB = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.back')))[0];
+    await act(async () => { backBtnB.props.onClick(); });
+    await act(async () => { renderer!.root.findByProps({ 'data-report-row': 'todo_repA' }).props.onClick(); await flush(); });
+    assert.equal(renderer!.root.findByType('textarea').props.value, 'Only for Report A');
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;

@@ -29,6 +29,10 @@ function reportStatusLabel(status: string): string {
   return status === 'done' ? t('loopx.reports.status.accepted') : t('loopx.reports.status.pending');
 }
 
+function reportDraftKey(goalId: string, row: { todoId: string; bundleSha256: string }): string {
+  return `${goalId}:${row.todoId}:${row.bundleSha256}`;
+}
+
 function reportTimestamp(row: ReportReviewRow): string | null {
   const value = row.completedAt ?? row.updatedAt ?? row.createdAt;
   return value && Number.isFinite(Date.parse(value)) ? formatDateTime(value) : null;
@@ -62,10 +66,13 @@ export function GoalReports({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [feedback, setFeedback] = useState('');
+  const [feedbackByKey, setFeedbackByKey] = useState<Record<string, string>>({});
   const [pending, setPending] = useState<PendingDecision | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  const activeDraftKey = detail ? reportDraftKey(goalId, detail.row) : null;
+  const feedback = activeDraftKey ? (feedbackByKey[activeDraftKey] ?? '') : '';
 
   const generation = useRef(0);
   const autoOpenedId = useRef<string | null>(null);
@@ -109,7 +116,8 @@ export function GoalReports({
       setViewMode(nextMode);
       setPreviewFallbackNotice(fallbackNotice);
       // Local passive session marker only; reading never calls Core mutation.
-      setViewedIds(prev => (prev[row.todoId] ? prev : { ...prev, [row.todoId]: true }));
+      const viewedKey = reportDraftKey(goalId, read.row);
+      setViewedIds(prev => (prev[viewedKey] ? prev : { ...prev, [viewedKey]: true }));
       onSelectReport?.(row.todoId);
     } catch (cause) {
       if (!stillCurrent()) return;
@@ -152,7 +160,6 @@ export function GoalReports({
     setPage(null);
     setDetail(null);
     setPending(null);
-    setFeedback('');
     setActionError(null);
     let active = true;
     void (async () => {
@@ -177,7 +184,13 @@ export function GoalReports({
     };
   }, [goalId, initialReportId, loadList, openReport]);
 
+  useEffect(() => {
+    setFeedbackByKey({});
+    setViewedIds({});
+  }, [goalId]);
+
   const closeReader = () => {
+    autoOpenedId.current = null;
     setDetail(null);
     setPreviewUrl(null);
     setPreviewFallbackNotice(false);
@@ -211,8 +224,10 @@ export function GoalReports({
       setActionError(t('loopx.reports.actorMissing'));
       return;
     }
-    const note = kind === 'reject' ? buildReportRevisionNote(feedback, t('loopx.reports.rejectPrefix')) : undefined;
-    if (kind === 'reject' && !feedback.trim()) {
+    const draftKey = reportDraftKey(goalId, detail.row);
+    const currentFeedback = feedbackByKey[draftKey] ?? '';
+    const note = kind === 'reject' ? buildReportRevisionNote(currentFeedback, t('loopx.reports.rejectPrefix')) : undefined;
+    if (kind === 'reject' && !currentFeedback.trim()) {
       setActionError(t('loopx.reports.feedbackRequired'));
       return;
     }
@@ -255,8 +270,15 @@ export function GoalReports({
         setPending(null);
         return;
       }
+      const completedKey = reportDraftKey(goalId, detail.row);
       setPending(null);
-      if (pending.kind === 'reject') setFeedback('');
+      if (pending.kind === 'reject') {
+        setFeedbackByKey(prev => {
+          const next = { ...prev };
+          delete next[completedKey];
+          return next;
+        });
+      }
       const refreshedList = await fetchReportReviews(token, goalId);
       setPage(refreshedList);
       const updatedRow = refreshedList.items.find(item => item.todoId === detail.row.todoId) ?? detail.row;
@@ -338,7 +360,7 @@ export function GoalReports({
               >
                 {reportStatusLabel(detail.row.status)}
               </span>
-              {viewedIds[detail.row.todoId] ? (
+              {viewedIds[reportDraftKey(goalId, detail.row)] ? (
                 <span className="goal-report-pill is-viewed" data-report-viewed="true">
                   {t('loopx.reports.status.viewed')}
                 </span>
@@ -392,7 +414,9 @@ export function GoalReports({
                   placeholder={t('loopx.reports.feedbackPlaceholder')}
                   disabled={actionBusy}
                   onChange={e => {
-                    setFeedback(e.target.value);
+                    if (!activeDraftKey) return;
+                    const value = e.target.value;
+                    setFeedbackByKey(prev => ({ ...prev, [activeDraftKey]: value }));
                     setActionError(null);
                   }}
                 />
