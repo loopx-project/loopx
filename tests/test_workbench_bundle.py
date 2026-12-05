@@ -26,7 +26,7 @@ def test_upgrade_reuses_verified_workspaces_and_rebuilds_changed_input_or_output
     (source / "build.mjs").write_text("""
 import { mkdirSync, writeFileSync } from 'node:fs';
 writeFileSync(new URL('./node_modules/.loopx-web-inputs.json', import.meta.url), JSON.stringify(['shared.ts']));
-for (const path of ['daemon/dist/index.js', 'daemon/dist/workbench-lifecycle.js', 'web/dist/index.html']) {
+for (const path of ['daemon/dist/index.js', 'daemon/dist/daemon-main.js', 'daemon/dist/workbench-lifecycle.js', 'web/dist/index.html']) {
   const file = new URL('./packages/' + path, import.meta.url);
   mkdirSync(new URL('.', file), { recursive: true });
   writeFileSync(file, 'built');

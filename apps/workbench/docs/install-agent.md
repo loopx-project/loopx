@@ -59,7 +59,7 @@ LOOCHAT_LOOPX_REGISTRY=/path/to/registry.global.json
 
 要手动选择目录，可以运行 `loopx workbench start --workdir ./project-a --workdir ./project-b --registry ./goals.json`。CLI 会保存显式选择，重启后继续使用。需要切换时先停止该 Workbench，再用新的参数启动。已有配置文件里的 `LOOCHAT_WORKDIRS` 和 `LOOCHAT_LOOPX_REGISTRY` 也可继续使用，显式 CLI 选择优先。
 
-从源码运行兼容入口 `npm start` 时，工作台也按 Core 当前授权发现项目。要固定目录，可在该实例的 `.env` 中设置 `LOOCHAT_WORKDIRS`。启动时显式传入的 `WORKBENCH_WORKDIRS` 优先。
+从源码运行兼容入口 `npm start` 时，工作台也按 Core 当前授权发现项目。要固定目录，可在该实例的 `.env` 中设置 `LOOCHAT_WORKDIRS`。启动时显式传入的 `WORKBENCH_WORKDIRS` 优先。 从旧源码版本更新后，若保留的 daemon 构建不支持启动就绪通知，首次启动会用本地构建依赖重建 daemon。已有的网页构建和实例配置继续使用。
 
 ## 迁移已有本地会话与 Attached LoopX 目标
 

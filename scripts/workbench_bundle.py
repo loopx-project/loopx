@@ -15,7 +15,7 @@ RECEIPT = ".loopx-workbench-build.json"
 # The browser runs bundled assets. Only the daemon and its shipped extensions load npm
 # packages at run time; npm resolves their complete production dependency graph.
 RUNTIME_WORKSPACES = ["packages/daemon", "packages/ext-*", "packages/extension-api"]
-REQUIRED = ("node_modules", "packages/daemon/dist/index.js",
+REQUIRED = ("node_modules", "packages/daemon/dist/index.js", "packages/daemon/dist/daemon-main.js",
             "packages/daemon/dist/workbench-lifecycle.js", "packages/web/dist/index.html")
 
 
