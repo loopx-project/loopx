@@ -1099,6 +1099,17 @@ def _require_codex_session_identity(
         raise BuiltInHostError("codex_cli_resume_session_identity_changed")
 
 
+def _read_codex_cli_output(request: Mapping[str, Any], output_path: Path) -> dict[str, Any]:
+    """Read and normalize the final native Codex result object."""
+    try:
+        result = json.loads(output_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BuiltInHostError("codex_cli_final_result_missing") from exc
+    if not isinstance(result, dict):
+        raise BuiltInHostError("codex_cli_final_result_not_object")
+    return normalize_codex_result(request, result)
+
+
 def run_codex_cli_host(
     request: Mapping[str, Any],
     *,
@@ -1361,13 +1372,7 @@ def run_codex_cli_host(
                     else None
                 ),
             )
-        try:
-            result = json.loads(output_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise BuiltInHostError("codex_cli_final_result_missing") from exc
-        if not isinstance(result, dict):
-            raise BuiltInHostError("codex_cli_final_result_not_object")
-        normalized = normalize_codex_result(request, result)
+        normalized = _read_codex_cli_output(request, output_path)
         if defer_binding and observed_session and not output_observation_incomplete:
             return HostResultWithSessionCandidate(normalized, {
                 "lineage": lineage,
