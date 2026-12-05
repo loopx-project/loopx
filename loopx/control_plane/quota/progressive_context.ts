@@ -221,6 +221,16 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
   if (!Array.isArray(sources)) return fields;
   const selectedId = jsonObject(context.selected_todo)?.todo_id;
   const selectedSources = sources.filter(value => jsonObject(value)?.source === "selected_todo").length;
+  const plan = jsonObject(at(context, SETTLEMENT_PLAN_PATH));
+  const identity = interaction ? readySettlementIdentity(context, interaction, plan) : undefined;
+  const identityAgent = jsonObject(context.agent_identity)?.agent_id;
+  const agent = context.agent_id ?? identityAgent;
+  const readyForWorkReuse = interaction?.schema_version === "loopx_interaction_contract_v0"
+    && identity !== undefined && orderedSettlementSteps(plan) !== undefined
+    && context.ok === true && context.should_run === true
+    && jsonObject(interaction.user_channel)?.action_required === false
+    && typeof context.goal_id === "string" && context.goal_id === identity.goal_id
+    && typeof agent === "string" && agent === identity.agent_id && (identityAgent === undefined || identityAgent === agent);
   return [...fields, ...sources.flatMap<ReusableReadField>((value, i) => {
     const source = jsonObject(value), content = jsonObject(source?.content);
     if (!content) return [];
@@ -237,7 +247,7 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
       const route = [context.goal_id, context.registry, context.runtime_root];
       if (selectedSources !== 1 || work?.selected_todo_text_verified !== true ||
           typeof selectedId !== "string" || !selectedId ||
-          typeof todo?.note !== "string" || authority?.decision_read_from_provider !== true ||
+          !todo || authority?.decision_read_from_provider !== true ||
           authority.legacy_fallback_used !== false || typeof authority.source_authority !== "string" ||
           !authority.source_authority || !route.every((part): part is string => typeof part === "string" && !!part)) return [];
       const full = content.ok === true && content.matched === true && content.ambiguous === false &&
@@ -247,8 +257,19 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
       const compact = work.selected_todo_ref === "selected_todo" &&
         known(content, ["todo", "authority_read"]) && (todo.todo_id === undefined || todo.todo_id === selectedId);
       if (!full && !compact) return [];
-      return [{path: [...path, "todo", "note"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
-        sourceIdentity: [...route, authority.source_authority, selectedId], appendText: true}];
+      const sourceIdentity = [...route, authority.source_authority, selectedId];
+      const bodies: ReusableReadField[] = [];
+      if (typeof todo.note === "string") {
+        bodies.push({path: [...path, "todo", "note"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
+          sourceIdentity, appendText: true});
+      }
+      // Reuse only the previously read requirements. Current readiness,
+      // source revision, lane decision and settlement route stay in the opening.
+      if (typeof todo.text === "string" && readyForWorkReuse) {
+        bodies.push({path: [...path, "todo", "text"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
+          sourceIdentity});
+      }
+      return bodies;
     }
     if (source?.kind === "agent_preferences")
       return [{path, freshKeys: ["ok", "revision", "instruction"], minimumBytes: MIN_REUSABLE_BODY_BYTES}];
@@ -257,17 +278,11 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
       return [{path: [...path, "current", "instructions"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES}];
     if (source?.source !== "goal_acceptance") return [];
     const acceptanceFields: ReusableReadField[] = [];
-    const identity = interaction && readySettlementIdentity(context, interaction, jsonObject(at(context, SETTLEMENT_PLAN_PATH)));
-    const identityAgent = jsonObject(context.agent_identity)?.agent_id;
-    const agent = context.agent_id ?? identityAgent;
     const authority = content.source_authority;
     const route = [context.registry, context.runtime_root, context.goal_id, agent, authority, source.command];
     // Only the already observed instructions can carry forward. The current
     // acceptance, adoption, source status and any outstanding read stay current.
-    if (identity && context.ok === true && context.should_run === true
-        && jsonObject(interaction?.user_channel)?.action_required === false
-        && context.goal_id === identity.goal_id && agent === identity.agent_id
-        && (identityAgent === undefined || identityAgent === agent)
+    if (readyForWorkReuse
         && route.every((part): part is string => typeof part === "string" && part.length > 0)
         && source.ordering === "before_work" && typeof source.reason === "string"
         && content.ok !== false && content.status === "loaded" && content.read_complete !== false
