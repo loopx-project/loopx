@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ...file_lock import exclusive_cross_runtime_file_lock
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..projects.registry_codec import (
     SOURCE_SESSION_PROFILE_ID,
     source_session_registry_transaction,
@@ -132,21 +132,22 @@ def _commit_project_session_operation(
                 receipts,
                 operation_id=request.operation_id,
             )
-            decision = effect_runtime_result(
-                f"goal.source_session.{operation}.decide",
-                {
-                    "profile_id": registry["profile_id"],
-                    "operation_id": request.operation_id,
-                    "request_digest": request_digest,
-                    "session_id": request.session_id,
-                    "requested_goal_ref": requested_goal_ref,
-                    "current_goal_ref": active_goal_ref,
-                    "current_binding": current_binding,
-                    "prior_receipt": prior_receipt,
-                    "binding_count": len(bindings),
-                    "receipt_count": len(receipts),
-                },
-            )
+            with effect_runtime_request_scope():
+                decision = effect_runtime_result(
+                    f"goal.source_session.{operation}.decide",
+                    {
+                        "profile_id": registry["profile_id"],
+                        "operation_id": request.operation_id,
+                        "request_digest": request_digest,
+                        "session_id": request.session_id,
+                        "requested_goal_ref": requested_goal_ref,
+                        "current_goal_ref": active_goal_ref,
+                        "current_binding": current_binding,
+                        "prior_receipt": prior_receipt,
+                        "binding_count": len(bindings),
+                        "receipt_count": len(receipts),
+                    },
+                )
             if not isinstance(decision, dict):
                 raise RuntimeError("source-session decision must be an object")
             if decision.get("kind") == "reject":

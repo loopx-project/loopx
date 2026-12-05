@@ -50,3 +50,77 @@ def test_lark_kanban_preserves_sync_receipt_compatibility_exports() -> None:
     assert (
         kanban.render_lark_kanban_markdown is sync_receipt.render_lark_kanban_markdown
     )
+
+
+def test_commit_project_session_operation_pins_request_runtime_revision(
+    tmp_path, monkeypatch
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.goals import source_session_binding
+
+    revisions = []
+
+    def spy_effect_runtime_result(name, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {
+            "kind": "replay",
+            "receipt": {
+                "goal_ref": {"goal_id": "g1", "goal_instance_id": f"ginst_{'0' * 32}"},
+                "changed": False,
+            },
+            "project_id": "proj-1",
+        }
+
+    monkeypatch.setattr(
+        source_session_binding,
+        "exclusive_cross_runtime_file_lock",
+        lambda *_args, **_kwargs: nullcontext(),
+    )
+    monkeypatch.setattr(
+        source_session_binding,
+        "source_session_registry_transaction",
+        lambda *_args, **_kwargs: nullcontext(
+            SimpleNamespace(
+                payload_copy=lambda: {
+                    "profile_id": "prof",
+                    "bindings": [],
+                    "receipts": [],
+                }
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        source_session_binding,
+        "current_goal_ref",
+        lambda *_args, **_kwargs: (
+            {"goal_id": "g1", "goal_instance_id": f"ginst_{'0' * 32}"},
+            {"project_id": "proj-1"},
+        ),
+    )
+    monkeypatch.setattr(
+        source_session_binding, "session_binding_records", lambda *_args, **_kwargs: []
+    )
+    monkeypatch.setattr(
+        source_session_binding, "required_list", lambda *_args, **_kwargs: []
+    )
+    monkeypatch.setattr(
+        source_session_binding, "prior_operation_receipt", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        source_session_binding, "effect_runtime_result", spy_effect_runtime_result
+    )
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    req = source_session_binding.SessionBindingRequest(
+        registry_path=tmp_path / "registry.json",
+        session_id="sess-1",
+        goal_id="g1",
+        goal_instance_id=f"ginst_{'0' * 32}",
+        operation_id="op-1",
+    )
+    res = source_session_binding._commit_project_session_operation(req, operation="bind")
+    assert res["replayed"] is True
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

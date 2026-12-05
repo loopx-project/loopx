@@ -45,3 +45,24 @@ def test_partition_and_full_capture_share_one_record_contract():
     assert partition == {key: full[key] for key in ("handoff_mode", "todos")}
     assert "succession_evaluation" in source[0]
     assert "succession_evaluation" not in full["todos"][0]
+
+
+def test_project_succession_pins_request_runtime_revision(monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.todos import succession_warning
+
+    revisions = []
+    original = succession_warning.effect_runtime_result
+
+    def spy_effect_runtime_result(name, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(name, payload, **kwargs)
+
+    monkeypatch.setattr(
+        succession_warning, "effect_runtime_result", spy_effect_runtime_result
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    rows = succession_warning.project_succession([TODO])
+    assert len(rows) == 1
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
