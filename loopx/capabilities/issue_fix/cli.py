@@ -802,7 +802,7 @@ def register_issue_fix_commands(
     caller_parser.add_argument(
         "--execute",
         action="store_true",
-        help="Actually inspect the approved repo, create or claim the issue branch, and run the caller-declared validation.",
+        help="Inspect the approved repo, create or claim the issue branch, and run the declared validation. A failed check returns a nonzero exit status.",
     )
     _add_generated_at_arg(caller_parser, artifact="the artifact")
 
@@ -1665,4 +1665,8 @@ def handle_issue_fix_command(
         )
     payload.pop("origin_request", None)
     print_payload(payload, output_format(args), renderer)
-    return 0 if payload.get("ok") else 1
+    if not payload.get("ok"):
+        return 1
+    if command == "caller-repo-branch" and args.execute:
+        return 0 if payload["caller_repo_branch"]["validation"]["passed"] else 1
+    return 0

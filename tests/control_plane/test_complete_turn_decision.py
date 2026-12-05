@@ -284,35 +284,24 @@ def test_complete_readers_refuse_invalid_diagnostic_references_with_valid_hashes
             read()
 
 
-@pytest.mark.parametrize("case", ["historical", "complete", "future_adapter",
-    "tampered_source", "forged_adapter", "null_contract"])
+@pytest.mark.parametrize("case", ["historical", "complete", "future_source", "tampered_source"])
 def test_plan_uses_one_complete_source_check_without_weakening_refusal(monkeypatch, case):
     from loopx.control_plane.quota import turn_envelope as transport
-    from loopx.control_plane.quota.turn_envelope import (
-        build_turn_envelope, turn_envelope_action_signature_document,
-    )
+    from loopx.control_plane.quota.turn_envelope import build_turn_envelope
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
     from tests.test_turn_envelope import _full_decision
 
     source = _full_decision()
     contract = compose_turn_decision(source)
-    envelope = build_turn_envelope(source if case == "historical" else contract)
     error = None
-    if case == "future_adapter":
-        envelope["schema_version"] = "future_envelope"
-        error = "unsupported TurnEnvelope schema_version"
+    if case == "future_source":
+        contract["schema_version"] = "future_envelope"
+        error = "complete Turn decision"
     elif case == "tampered_source":
         contract["reason"] = "different original facts"
         error = "integrity mismatch"
-    elif case == "forged_adapter":
-        envelope["action"]["primary_action"] = "Substitute a different action."
-        digest = _canonical_digest(turn_envelope_action_signature_document(envelope))
-        envelope["action_signature"].update(source_hash=digest, envelope_hash=digest, matches=True)
-        error = "executor projection differs"
-    elif case == "null_contract":
-        contract = None
-        error = "complete Turn decision"
-    original = copy.deepcopy((envelope, contract))
+    planning_source = build_turn_envelope(source) if case == "historical" else contract
+    original = copy.deepcopy(planning_source)
     calls = []
     invoke = transport.effect_runtime_projection_result
 
@@ -328,9 +317,8 @@ def test_plan_uses_one_complete_source_check_without_weakening_refusal(monkeypat
     monkeypatch.setattr(transport, "effect_runtime_projection_result", observed)
 
     def plan():
-        return build_loopx_turn_plan(envelope, host="dsh", execution_mode="isolated-headless",
-            turn_instance_id="original-turn",
-            **({} if case == "historical" else {"work_contract": contract}))
+        return build_loopx_turn_plan(planning_source, host="dsh", execution_mode="isolated-headless",
+            turn_instance_id="original-turn")
 
     if error:
         with pytest.raises(RuntimeError, match=error):
@@ -343,7 +331,7 @@ def test_plan_uses_one_complete_source_check_without_weakening_refusal(monkeypat
     if not error:
         expected.append("session_plan")
     assert calls == expected
-    assert (envelope, contract) == original
+    assert planning_source == original
 
 
 @pytest.mark.parametrize("transfer", ["host_request", "staged_capture"])
@@ -372,9 +360,8 @@ def test_host_transports_preserve_complete_contract_presence(tmp_path, transfer,
     contract = compose_turn_decision(source)
     historical = case == "historical"
     observation = source if historical else contract
-    plan = build_loopx_turn_plan(build_turn_envelope(observation), host="codex-cli",
-        execution_mode="isolated-headless", turn_instance_id="original-turn",
-        **({} if historical else {"work_contract": contract}))
+    plan = build_loopx_turn_plan(build_turn_envelope(source) if historical else contract,
+        host="codex-cli", execution_mode="isolated-headless", turn_instance_id="original-turn")
     malformed = {"null": None, "false": False, "zero": 0, "list": [],
         "text": "unreadable-contract", "empty_object": {},
         "invalid_hash": {**contract, "reason": "different original facts"}}
@@ -437,8 +424,9 @@ def test_pending_goal_capture_remains_readable_but_cannot_dispatch_business_work
     before = copy.deepcopy(contract)
     plan = build_loopx_turn_plan(
         build_turn_envelope(contract) if historical_adapter else contract,
-        **({"work_contract": contract} if historical_adapter else {}),
         host="dsh", execution_mode="isolated-headless", turn_instance_id="original-turn")
+    if historical_adapter:
+        plan["work_contract"] = contract
     request = build_loopx_turn_host_request(plan)
     assert isinstance(execution_profile_present(request), bool)
     with pytest.raises(RuntimeError, match="Goal source"):
@@ -509,6 +497,45 @@ def test_replan_reader_refuses_invalid_complete_contract_even_with_matching_file
     digest = _source_digest(contract)
     with pytest.raises(RuntimeError, match="version|integrity|binding"):
         _turn_envelope_result("replan_view", payload=contract, source_hash=digest, stage="review")
+
+
+@pytest.mark.parametrize(("binding", "conflicting_plan", "shows_measurements"), [
+    ("heartbeat_receipt", False, True),
+    ("pending_action_selection", False, False),
+    ("heartbeat_receipt", True, False),
+])
+def test_staged_replan_keeps_measurements_for_the_receipt_bound_todo(binding, conflicting_plan, shows_measurements):
+    from tests.control_plane.test_replan_host_context_projection import _quota_payload
+
+    source = _quota_payload()
+    todo = "todo_measured_build"
+    other_todo = "todo_other_build"
+    source["selected_todo"] = {"todo_id": todo, "selection_binding": binding}
+    cli = source["interaction_contract"]["cli_channel"]
+    cli.pop("settlement_plan", None)
+    if conflicting_plan:
+        cli["settlement_plan"] = {"identity": {
+            "todo_id": other_todo, "goal_id": source["goal_id"], "agent_id": source["agent_identity"]["agent_id"],
+        }}
+    context = source["autonomous_replan_obligation"]["replan_context"]
+    evidence = [
+        {"evidence_ref": "proof:latest", "verification_result": {"value": 114}},
+        {"evidence_ref": "proof:passing", "verification_result": {"value": 95}},
+    ]
+    context["todo_meta_goals"] = [
+        {"meta_goal": {"todo_id": todo}, "evidence": evidence},
+        {"meta_goal": {"todo_id": other_todo}, "evidence": [
+            {"evidence_ref": "proof:other", "verification_result": {"value": 88}},
+        ]},
+    ]
+    contract = compose_turn_decision(source)
+
+    view = _turn_envelope_result("replan_view", payload=contract, source_hash=_source_digest(contract), stage="review")
+
+    selected, unrelated = view["todo_meta_goals"]
+    expected = evidence if shows_measurements else [{"evidence_ref": row["evidence_ref"]} for row in evidence]
+    assert selected["evidence"] == expected
+    assert unrelated["evidence"] == [{"evidence_ref": "proof:other"}]
 
 
 @pytest.mark.parametrize("successor", [False, True])

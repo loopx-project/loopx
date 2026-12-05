@@ -419,6 +419,7 @@ def test_task_validation_stage_reads_result_kind_through_effect_turn(
             snapshot,
         ),
         effects={},
+        defer_progress_settlement=None,
     )
 
     assert completed == list(TRANSACTION_PHASES[:3])

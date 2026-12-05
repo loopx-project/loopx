@@ -34,6 +34,8 @@ from .antigravity_cascade import (
     ANTIGRAVITY_IDLE_TIMEOUT_SEC,
     ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD,
     ANTIGRAVITY_MAX_CASCADE_STEPS,
+    ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES,
+    ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT,
     _MISSING_STEPS,
     _check_hard_timeout,
     _check_positive_timeout,
@@ -75,11 +77,13 @@ __all__ = [
     "ANTIGRAVITY_IDLE_TIMEOUT_SEC",
     "ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD",
     "ANTIGRAVITY_MAX_CASCADE_STEPS",
+    "ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES",
     "ANTIGRAVITY_MODEL_OPTIONS",
     "ANTIGRAVITY_MODEL_PLACEHOLDERS",
     "ANTIGRAVITY_ROLLOVER_MAX_ITEM_CHARS",
     "ANTIGRAVITY_ROLLOVER_MAX_MESSAGES",
     "ANTIGRAVITY_ROLLOVER_MAX_TOTAL_CHARS",
+    "ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT",
     "AntigravityActivity",
     "AntigravityAdapter",
     "discover_antigravity_language_server",
@@ -260,6 +264,7 @@ class AntigravityAdapter:
         initial_history: list[dict[str, str]] | None = None,
         resumed: bool = False, idle_timeout_sec: float | None = None,
         hard_timeout_sec: float | None = None, max_cascade_steps: int | None = None,
+        workspace_instructions_loaded: bool = False,
     ) -> None:
         self.work_dir = work_dir.resolve()
         _check_positive_timeout(idle_timeout_sec, "idle")
@@ -285,6 +290,8 @@ class AntigravityAdapter:
             _max_cascade_steps() if max_cascade_steps is None else max_cascade_steps
         )
         self._system_primed = False
+        self.workspace_instructions_loaded = workspace_instructions_loaded
+        self._primed_turn_prompt_mode: str | None = None
         self._closed = False
         self.idle_timeout_sec = idle_timeout_sec
         self.hard_timeout_sec = hard_timeout_sec
@@ -316,7 +323,7 @@ class AntigravityAdapter:
         history: list[dict[str, str]] | None = None, runtime_profile: str = "restricted",
         team_plan_context: JsonDict | None = None, executor_model: JsonMap | None = None,
         env: Mapping[str, str] | None = None, idle_timeout_sec: float | None = None,
-        hard_timeout_sec: float | None = None,
+        hard_timeout_sec: float | None = None, workspace_instructions_loaded: bool = False,
     ) -> "AntigravityAdapter":
         if runtime_profile not in {"restricted", "trusted_owner"}:
             raise ValueError("unsupported Antigravity Chat runtime profile")
@@ -396,6 +403,7 @@ class AntigravityAdapter:
             team_plan_context=team_plan_context, initial_history=history, resumed=resumed,
             idle_timeout_sec=idle_timeout_sec, hard_timeout_sec=hard_timeout_sec,
             max_cascade_steps=max_steps,
+            workspace_instructions_loaded=workspace_instructions_loaded,
         )
 
     def _build_turn_prompt(self, message: str, *, isolated_cascade: bool = False, raw_prompt: bool = False) -> str:
@@ -413,10 +421,19 @@ class AntigravityAdapter:
                 "Previous visible Chat messages (JSON history; retain applicable constraints, "
                 "do not replay completed actions):\n" + json.dumps(history, ensure_ascii=False)
             )
+        effective_profile = "restricted" if self._read_only_review else self.runtime_profile
+        is_primed = (
+            not isolated_cascade
+            and not self._read_only_review
+            and self._system_primed
+            and self._primed_turn_prompt_mode == effective_profile
+        )
         parts.append(
             _turn_prompt(
                 message,
-                runtime_profile="restricted" if self._read_only_review else self.runtime_profile,
+                runtime_profile=effective_profile,
+                workspace_instructions_loaded=self.workspace_instructions_loaded and not self._read_only_review,
+                session_primed=is_primed,
             )
         )
         return "\n\n".join(parts)
@@ -546,6 +563,7 @@ class AntigravityAdapter:
                 self.upstream_thread_id = target_cascade_id
                 start_step_index = 0
                 self._system_primed = False
+                self._primed_turn_prompt_mode = None
                 self._pending_history = list(self._recent_history)
         full_prompt = self._build_turn_prompt(
             message, isolated_cascade=isolated_cascade, raw_prompt=raw_prompt,
@@ -595,16 +613,13 @@ class AntigravityAdapter:
         last_summary_key: tuple[object, ...] | None = None
         last_steps_poll_at = last_progress_at
         poll_count = 0
-        deadline = (
-            last_progress_at + self.hard_timeout_sec
-            if self.hard_timeout_sec is not None
-            else None
-        )
+        deadline = last_progress_at + self.hard_timeout_sec if self.hard_timeout_sec is not None else None
         previous_progress: list[tuple[object, ...]] | None = None
         saw_running_or_new_step = False
         observed_native_errors: set[int] = set()
         incomplete_running_polls = 0
         observation_limit = 10.0
+        retry_state: dict[str, int | None] = {"count": 0, "last_error_idx": None, "await_total": None, "idle_polls": 0}
 
         def timeout(kind: str) -> None:
             limit = (
@@ -728,6 +743,10 @@ class AntigravityAdapter:
                     continue
             status = str(traj.get("status") or "")
             total_steps = _as_int(traj.get("numTotalSteps"))
+            if _obs._awaiting_transient_continuation(
+                retry_state, status=status, total_steps=total_steps, final_read_deadline=final_read_deadline,
+            ):
+                continue
             if status == "CASCADE_RUN_STATUS_RUNNING" or total_steps > start_step_index:
                 saw_running_or_new_step = True
 
@@ -807,18 +826,24 @@ class AntigravityAdapter:
                 (effective_idle_timeout is not None and now - last_progress_at >= effective_idle_timeout)
                 or (idle_status_since is not None and now - idle_status_since >= idle_grace)
             )
-            if (
-                saw_running_or_new_step
-                and status == "CASCADE_RUN_STATUS_IDLE"
-                and observed_total == total_steps
-            ):
+            if saw_running_or_new_step and status == "CASCADE_RUN_STATUS_IDLE" and observed_total == total_steps:
+                if _obs._try_continue_transient_step_error(
+                    current_steps, cascade_id=target_cascade_id, total_steps=total_steps,
+                    full_prompt=full_prompt, read_only_review=self._read_only_review, raw_prompt=raw_prompt,
+                    idle_expired=idle_expired, deadline=deadline, retry_state=retry_state,
+                    send_lock=self._send_lock, post_fn=self._post,
+                    cascade_config_fn=self._build_cascade_config, wait_fn=self._interrupted.wait,
+                    check_interrupted_fn=self._check_interrupted, monotonic_fn=lambda: time.monotonic(),
+                    timeout_fn=timeout, event_sink=event_sink,
+                ):
+                    stream_filter, latest_response_text = VisibleResponseStreamFilter(), ""
+                    if not emitted_visible_delta:
+                        emitted_text_by_step.clear()
+                    idle_status_since, last_summary_key, last_progress_at = None, None, time.monotonic()
+                    continue
                 if _cascade._verify_idle_terminal(
-                    current_steps,
-                    full_prompt=full_prompt,
-                    read_only_review=self._read_only_review,
-                    idle_expired=idle_expired,
-                    timeout_fn=timeout,
-                    on_retire_active_turn=self._retire_active_turn,
+                    current_steps, full_prompt=full_prompt, read_only_review=self._read_only_review,
+                    idle_expired=idle_expired, timeout_fn=timeout, on_retire_active_turn=self._retire_active_turn,
                 ):
                     break
             elif idle_expired:
@@ -846,6 +871,7 @@ class AntigravityAdapter:
             latest_response_text, work_dir=self.work_dir, team_plan_context=self.team_plan_context,
         )
         if not isolated_cascade and not self._read_only_review:
+            self._primed_turn_prompt_mode = self.runtime_profile
             self._recent_history = _rollover_history([
                 *self._recent_history,
                 {"role": "user", "content": message},
