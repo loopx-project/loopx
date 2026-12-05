@@ -683,3 +683,42 @@ def test_prequota_observes_blocked_and_transitive_peer_pr_dependencies(tmp_path,
     assert list_goal_todos(registry_path=registry, goal_id="goal-a", todo_id=peer_prereq_id)["todo"]["resume_ready"] is True
     assert list_goal_todos(registry_path=registry, goal_id="goal-a", todo_id=unrelated_peer_id)["todo"]["resume_ready"] is False
     assert list_goal_todos(registry_path=registry, goal_id="goal-a", todo_id=monitor_peer_id)["todo"]["resume_ready"] is False
+
+
+def test_reconcile_pr_wait_dependencies_enters_effect_runtime_request_scope(
+    tmp_path, monkeypatch,
+):
+    from loopx.capabilities.issue_fix import pr_lifecycle
+    from loopx.capabilities.issue_fix.pr_wait_reconcile import reconcile_pr_wait_dependencies
+    from loopx.control_plane import effect_runtime
+
+    registry, runtime, _, _, _ = _native_wait_turn(tmp_path, monkeypatch, "sqlite")
+    monkeypatch.setattr(
+        pr_lifecycle,
+        "fetch_github_pr_lifecycle_payload",
+        lambda *_args, **_kwargs: {
+            "state": "OPEN",
+            "url": "https://github.com/owner/repo/pull/42",
+        },
+    )
+
+    real_request = effect_runtime.effect_runtime_request
+    seen = []
+
+    def spy_request(method, payload, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return real_request(method, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    result = reconcile_pr_wait_dependencies(
+        registry_path=registry, runtime_root_arg=str(runtime),
+        goal_id="goal-a", agent_id="agent-a",
+    )
+
+    assert "todo.pr_wait_observation.plan" in [m for m, _ in seen]
+    assert isinstance(result, dict)
+    assert all(scope is not None for _, scope in seen)
+    assert len({id(scope) for _, scope in seen}) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

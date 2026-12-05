@@ -136,3 +136,32 @@ def test_ordinary_short_answer_needs_no_work_record_and_external_remainder_is_sc
         report(root, "research", "worker", rid, "conclusion", "Safe visible answer", remaining_work={
             "summary": "/Users/private/customer/raw.txt", "resume_when": "Ready"})
     assert not (_root(root) / "replies" / rid / "conclusion.json").exists()
+
+
+def test_read_delegation_inventory_enters_effect_runtime_request_scope(flow, tmp_path, monkeypatch):
+    from loopx.collaboration_mcp import Delegations
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration.delegation_inventory import read_delegation_inventory
+
+    root, registry, _, _ = flow
+    service = Delegations(root, registry, "research", "worker", tmp_path / "config.json")
+    real_request = effect_runtime.effect_runtime_request
+    seen = []
+
+    def spy_request(method, payload, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return real_request(method, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    page = read_delegation_inventory(service, limit=5)
+
+    assert isinstance(page, dict)
+    assert [m for m, _ in seen] == [
+        "collaboration.delegation.inventory_query",
+        "collaboration.delegation.inventory_page",
+    ]
+    assert all(scope is not None for _, scope in seen)
+    assert len({id(scope) for _, scope in seen}) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -4,7 +4,11 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from ...feedback import validate_public_safe_text
-from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ...control_plane.effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 
 
 CHANGE_QUALITY_RESULT_SCHEMA_VERSION = "change_quality_agent_result_v2"
@@ -483,6 +487,7 @@ def normalize_change_quality_result(
     }
 
 
+@effect_runtime_request_scope()
 def derive_change_quality_guardrails(
     result: dict[str, Any], *, expected_scope: dict[str, Any] | None = None,
 ) -> dict[str, Any]:

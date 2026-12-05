@@ -11,7 +11,7 @@ from subprocess import TimeoutExpired
 from typing import Any
 
 from ...agent_registry import registered_agent_ids_from_registry
-from ...control_plane.effect_runtime import effect_runtime_result
+from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ...control_plane.runtime.time import now_utc_iso
 from ...control_plane.todos.resume_condition import compact_todo_resume_items
 from ...control_plane.projects.registry_codec import load_registry
@@ -24,6 +24,7 @@ from ...control_plane.todos.list_readback import list_goal_todos
 from .pr_lifecycle_rollout import append_pr_merge_rollout_event
 
 
+@effect_runtime_request_scope()
 def reconcile_pr_wait_dependencies(
     *, registry_path: Path, runtime_root_arg: str | None, goal_id: str,
     agent_id: str, fetch_timeout_seconds: int = 10,
