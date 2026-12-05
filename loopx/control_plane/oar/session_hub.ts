@@ -136,6 +136,7 @@ export interface SendPromptParams {
   readonly input: string;
   readonly inputId?: string;
   readonly turnId?: string;
+  readonly codexChatAnswer?: boolean;
   readonly images?: readonly InputImage[];
   readonly timeoutMs?: number;
   readonly grant?: TurnCapabilityGrantInput;
@@ -593,6 +594,7 @@ export function decodeSendPromptParams(raw: Record<string, unknown>): SendPrompt
     input,
     ...(inputId !== undefined ? { inputId } : {}),
     ...(turnId !== undefined ? { turnId } : {}),
+    ...(optionalBooleanField(raw, "codex_chat_answer", "codexChatAnswer") ? { codexChatAnswer: true } : {}),
     ...(images !== undefined && images.length > 0 ? { images } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(grant !== undefined ? { grant } : {}),
@@ -773,6 +775,21 @@ function serializePromptRun(run: PromptRun, session: Session): Record<string, un
 
 function serializeLiveEvent(event: Event): Record<string, unknown> {
   return { ...(event as unknown as Record<string, unknown>) };
+}
+
+/** Codex may identify commentary only on completion, after sending unphased deltas. */
+function completedCodexChatAnswer(record: RawEvent, rootId: string, previous: string | undefined): string | undefined {
+  if (record.kind !== "frame" || record.sessionId !== rootId || record.agentPath.length ||
+      record.body.type !== "item/completed" || !isPlainRecord(record.body.native)) return previous;
+  const item = record.body.native.item;
+  if (!isPlainRecord(item) || item.type !== "agentMessage") return previous;
+  if (item.phase === "commentary") return previous ?? "";
+  if (item.phase != null && item.phase !== "final_answer") return "";
+  if (Array.isArray(item.content)) {
+    return item.content.filter((part) => isPlainRecord(part) && (part.type === "text" || part.type === "outputText"))
+      .map((part) => typeof part.text === "string" ? part.text : "").join("");
+  }
+  return typeof item.text === "string" ? item.text : "";
 }
 
 const NATIVE_CHILD_ITEM_TYPES = new Set(["collabAgentToolCall", "collab_tool_call"]);
@@ -1421,8 +1438,12 @@ export class OarSessionHub {
     const startSeq = entry.records.length > 0 ? entry.records[entry.records.length - 1]!.seq : -1;
     const failedSeqStartIndex = entry.persistence.failedRecordSeqs.length;
     const nativeChildItems: Record<string, unknown>[] = [];
+    let completedAnswer: string | undefined;
     const unsubscribeRaw = entry.session.rawEvents(
       (record: RawEvent) => {
+        if (params.codexChatAnswer && entry.runtimeId === "codex") {
+          completedAnswer = completedCodexChatAnswer(record, entry.session.id, completedAnswer);
+        }
         const childItem = extractSanitizedNativeChildItem(record);
         if (!childItem) return;
         nativeChildItems.push(childItem);
@@ -1480,6 +1501,7 @@ export class OarSessionHub {
           last_error: entry.persistence.lastError,
         },
         ...serializePromptRun(run, entry.session),
+        ...(run.kind === "ended" && completedAnswer !== undefined ? { text: completedAnswer } : {}),
       };
     } catch (error) {
       throw normalizeOarError(error);
