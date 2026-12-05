@@ -2148,6 +2148,68 @@ def test_pinned_value_pages_replay_the_resolved_paths(tmp_path, monkeypatch):
     ]
 
 
+def test_native_packed_selection_keeps_exact_order_values_and_original_recovery(tmp_path):
+    from loopx.control_plane.turn_driver.decision_capture import (
+        read_context_read_reference, write_context_read_reference, write_decision_capture,
+        write_initial_context_read_reference,
+    )
+
+    parent = "long/~ repeated source"
+    encoded_parent = "long~1~0 repeated source"
+    nested = {f"case-{i}": f"当前事实 {i}。" * 20 for i in range(35)}
+    payload = {parent: nested, "distinct": [9007199254740993, {"space": "unchanged"}]}
+    capture = tmp_path / "decision.json"
+    digest = write_decision_capture(capture, payload)
+    selections = [
+        {"pointer": "/distinct/1/space", "path": ["distinct", 1, "space"]},
+        *[
+            {"pointer": f"/{encoded_parent}/{key}", "path": [parent, key]}
+            for key in reversed(nested)
+        ],
+        {"pointer": "/distinct/0", "path": ["distinct", 0]},
+    ]
+    legacy, flat = write_initial_context_read_reference(capture, digest, payload, selections)
+    packed, raw = write_initial_context_read_reference(
+        capture, digest, payload, selections, prefix_layout_minimum_bytes=2000,
+    )
+    assert len(raw) < len(flat)
+    document = json.loads(raw)
+    assert document["schema_version"] == "context_capture_selection_v2"
+    rows = []
+    for index, suffix, value, *presentation in document["selections"]:
+        rows.append({"pointer": document["pointer_prefixes"][index] + suffix,
+                     "value": value, **(presentation[0] if presentation else {})})
+    assert rows == json.loads(flat)["selections"]
+
+    def page(reference: Path, offset: int = 0, **options):
+        return read_context_capture(Namespace(reference_file=str(reference), format="json",
+            offset=offset, page_bytes=2000, max_page_output_bytes=3500, **options))
+
+    for reference, expected in [(legacy, flat), (packed, raw)]:
+        result = page(reference)
+        parts = []
+        while True:
+            assert result["ok"]
+            parts.append(result["content"])
+            if result["eof"]:
+                break
+            result = page(reference, result["next_offset"])
+        assert "".join(parts).encode("utf-8") == expected
+
+    _, metadata = read_context_read_reference(str(packed))
+    layout = metadata["selection_paths"]
+    altered = write_context_read_reference(capture, digest, selection=metadata["selection"],
+        selection_paths={**layout, "schema_version": "unknown"})
+    assert "layout is unsupported" in page(altered)["reason"]
+    wrong_layout = write_context_read_reference(capture, digest, selection=metadata["selection"],
+        selection_paths=layout["paths"])
+    assert "digest changed" in page(wrong_layout)["reason"]
+    full = write_context_read_reference(capture, digest)
+    recovered = page(full, select=["/distinct/0"])
+    assert recovered["ok"] and recovered["eof"]
+    assert json.loads(recovered["content"])["selections"] == [{"pointer": "/distinct/0", "value": payload["distinct"][0]}]
+
+
 @pytest.mark.parametrize("damage", ["different_path", "wrong_key_type", "view_digest", "capture_digest"])
 def test_pinned_value_page_rejects_changed_path_or_bytes(tmp_path, damage):
     from loopx.control_plane.turn_driver.decision_capture import (

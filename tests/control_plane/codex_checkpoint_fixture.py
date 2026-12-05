@@ -22,8 +22,14 @@ def selected_context_values(content):
             for key, child in children:
                 visit(pointer + "/" + str(key).replace("~", "~0").replace("/", "~1"), child)
 
-    for item in json.loads(content)["selections"]:
-        visit(item["pointer"], item["value"])
+    view = json.loads(content)
+    if view.get("schema_version") == "context_capture_selection_v2":
+        prefixes = view["pointer_prefixes"]
+        for prefix, suffix, value, *_ in view["selections"]:
+            visit(prefixes[prefix] + suffix, value)
+    else:
+        for item in view["selections"]:
+            visit(item["pointer"], item["value"])
     return values
 
 

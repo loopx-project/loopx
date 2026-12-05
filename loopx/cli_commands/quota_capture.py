@@ -150,14 +150,16 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
     # when the optional pinned selection cannot be published.
     stateless_first_read = progressive_enabled and page_attached and captured_recovery is not None
 
-    def pin_initial_selection(plan: dict[str, Any], *, opening_context_instruction: str | None = None) -> None:
+    def pin_initial_selection(plan: dict[str, Any], *, opening_context_instruction: str | None = None,
+                              prefix_layout_minimum_bytes: int | None = None) -> None:
         nonlocal initial_read_pointers, initial_read_reference, initial_read_content
         selections = plan["selections"]
         initial_read_pointers = [item["pointer"] for item in selections]
         try:
             initial_read_reference, initial_read_content = write_initial_context_read_reference(
                 Path(current["path"]), current["sha256"], current_document, selections,
-                opening_context_instruction=opening_context_instruction)
+                opening_context_instruction=opening_context_instruction,
+                prefix_layout_minimum_bytes=prefix_layout_minimum_bytes)
         except OSError:
             # Read-only capture roots keep the existing initial recipe;
             # metadata is optional and never a read/authority receipt.
@@ -191,7 +193,15 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
         try:
             initial, plan = initial_read_plan["initial"], initial_read_plan["plan"]
             if initial:
-                pin_initial_selection(plan, opening_context_instruction=initial_read_plan.get("opening_context_instruction"))
+                # A linked opening compares the literal flat control rows and
+                # keeps its existing encoding, as do explicit and stateless reads.
+                use_prefix_layout = (
+                    context_directory is not None and include_work_opening and not page_attached
+                    and current_document.get("normal_delivery_allowed") is True
+                    and not include_vision_detail and not initial_read_plan.get("linked_opening_detail")
+                )
+                pin_initial_selection(plan, opening_context_instruction=initial_read_plan.get("opening_context_instruction"),
+                    prefix_layout_minimum_bytes=first_output_bytes if use_prefix_layout else None)
             else:
                 field_index = _context_index_fields(current_document, plan["selections"][0]["children"])
         except (EffectRuntimeRemoteError, EffectRuntimeStartupError):
