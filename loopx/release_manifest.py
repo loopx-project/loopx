@@ -5,6 +5,7 @@ from importlib.metadata import Distribution, PackageNotFoundError, distribution
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -285,11 +286,49 @@ def release_runtime_identity(release_root: Path | None = None) -> dict[str, str 
     loaded = load_release_manifest(root)
     manifest = loaded.get("manifest") if loaded.get("available") else None
     manifest = manifest if isinstance(manifest, dict) else {}
+    identity = _manifest_runtime_identity(manifest)
+    if not identity["release_id"] and root.resolve() == Path(__file__).resolve().parents[1]:
+        fingerprint = _distribution_runtime_fingerprint()
+        if fingerprint is not None:
+            identity["package_fingerprint"] = fingerprint
+    return identity
+
+
+def installed_source_runtime_identity() -> dict[str, str | None] | None:
+    """Read source provenance from the installed snapshot containing this module."""
+    try:
+        root = Path(__file__).resolve().parents[1]
+        manifest = load_release_manifest(root).get("manifest")
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("schema_version") != RELEASE_MANIFEST_SCHEMA_VERSION
+            or manifest.get("release_id") != root.name
+            or (root / ".git").exists()
+        ):
+            return None
+    except (OSError, RuntimeError, UnicodeError):
+        return None
+    package, source = manifest.get("package"), manifest.get("source")
+    if not isinstance(package, dict) or package.get("version") != __version__ or not isinstance(source, dict):
+        return None
+    archive_digest = source.get("archive_sha256")
+    clean_archive = (
+        source.get("git_dirty") is None
+        and source.get("kind") == "github_archive"
+        and isinstance(archive_digest, str)
+        and re.fullmatch(r"[0-9a-f]{64}", archive_digest) is not None
+    )
+    if source.get("git_dirty") is not False and not clean_archive:
+        return None
+    return _manifest_runtime_identity(manifest)
+
+
+def _manifest_runtime_identity(manifest: dict[str, Any]) -> dict[str, str | None]:
     package = manifest.get("package")
     package = package if isinstance(package, dict) else {}
     source = manifest.get("source")
     source = source if isinstance(source, dict) else {}
-    identity = {
+    return {
         "schema_version": RUNTIME_IDENTITY_SCHEMA_VERSION,
         "package_version": (
             package.get("version")
@@ -307,11 +346,6 @@ def release_runtime_identity(release_root: Path | None = None) -> dict[str, str 
             else None
         ),
     }
-    if not identity["release_id"] and root.resolve() == Path(__file__).resolve().parents[1]:
-        fingerprint = _distribution_runtime_fingerprint()
-        if fingerprint is not None:
-            identity["package_fingerprint"] = fingerprint
-    return identity
 
 
 _CORE_COMPANION_DISTRIBUTIONS = (
