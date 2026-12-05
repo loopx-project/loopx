@@ -3819,6 +3819,7 @@ export const en: Messages = {
   'mainConv.dock.alreadyHandled': 'This approval was already handled elsewhere; status refreshed.',
   'sidebar.workspaces': 'Workspaces',
   'sidebar.workspacesAll': 'All',
+  'sidebar.workspacesMore': (count: number) => `${count} more workspaces`,
   'sidebar.statusPendingShort': 'Needs input',
   'sidebar.statusRunningShort': 'Running',
   'sidebar.modeChat': 'Chat',

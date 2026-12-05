@@ -7,7 +7,7 @@ import { clockLabel } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel } from '../notices';
 import { folderName } from '../paths';
-import { buildMerged, buildSidebar, filterThreadsByKind, isLoopxRow, markTerms, navOverflow, partitionSidebarStatusGroups, projectDir, SEARCH_MIN, snoozed, snoozeTimeLabel, taggedAgents, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter } from '../sidebar';
+import { buildMerged, buildSidebar, buildWorkspaceChips, filterThreadsByKind, isLoopxRow, markTerms, navOverflow, partitionSidebarStatusGroups, projectDir, SEARCH_MIN, snoozed, snoozeTimeLabel, taggedAgents, visibleWorkspaceChips, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { HostSwitcher } from './Hosts';
 import { Menu } from './Menu';
@@ -260,19 +260,21 @@ export function Sidebar({
   // machine's own list (the merged view) shows threads only.
   const everyRow = merged ? threads : withExternalSessions(threads, external);
   const kindFilteredRows = filterThreadsByKind(everyRow, kindFilter);
-  // Compact workspace chips (dot list): unique project roots present in the list.
-  const workspaceChips = (() => {
-    if (merged) return [] as Array<{ key: string; label: string }>;
-    const seen = new Map<string, string>();
-    for (const thread of kindFilteredRows) {
-      if (thread.doneAt || thread.scratch) continue;
-      const dir = projectDir(thread).cwd;
-      if (!dir || seen.has(dir)) continue;
-      seen.set(dir, dir === personalDirectory ? t('personal.private') : folderName(dir));
-    }
-    return [...seen.entries()].map(([key, label]) => ({ key, label }));
-  })();
+  // Compact workspace chips: the project roots in the list, real projects first, so one row
+  // can show the few that matter and fold the rest into a menu.
+  const workspaceChips = merged ? [] : buildWorkspaceChips(kindFilteredRows, {
+    personalDirectory,
+    label: (cwd) => (cwd === personalDirectory ? t('personal.private') : folderName(cwd)),
+    needsYouGoals,
+    members,
+  });
   const activeWsFilter = workspaceFilter && workspaceChips.some((c) => c.key === workspaceFilter) ? workspaceFilter : null;
+  // Two folders fit beside "All" when the row also carries the overflow button; a third when it does not.
+  const wsHasMore = workspaceChips.length > 3;
+  const wsSlots = wsHasMore ? 2 : 3;
+  const wsVisible = visibleWorkspaceChips(workspaceChips, activeWsFilter, wsSlots);
+  const wsHidden = workspaceChips.filter((c) => !wsVisible.some((v) => v.key === c.key));
+  const [wsMenu, setWsMenu] = useState<[number, number] | null>(null);
   const withExternal = activeWsFilter
     ? kindFilteredRows.filter((thread) => !thread.scratch && projectDir(thread).cwd === activeWsFilter)
     : kindFilteredRows;
@@ -854,9 +856,8 @@ export function Sidebar({
               </button>
             </div>
             {workspaceChips.length >= 2 && (
-              <div className="sidebar-ws-block" aria-label={t('sidebar.workspaces')}>
-                <div className="sidebar-ws-heading">{t('sidebar.workspaces')}</div>
-                <div className="sidebar-ws-strip">
+              <div className="sidebar-ws-block" role="group" aria-label={t('sidebar.workspaces')}>
+                <div className="sidebar-ws-strip" data-testid="sidebar-ws-strip">
                   <button
                     type="button"
                     className={`sidebar-ws-chip${activeWsFilter === null ? ' active' : ''}`}
@@ -865,19 +866,64 @@ export function Sidebar({
                   >
                     {t('sidebar.workspacesAll')}
                   </button>
-                  {workspaceChips.map((ws, idx) => (
+                  {wsVisible.map((ws) => (
                     <button
                       key={ws.key}
                       type="button"
                       className={`sidebar-ws-chip${activeWsFilter === ws.key ? ' active' : ''}`}
                       aria-pressed={activeWsFilter === ws.key}
+                      title={ws.label}
                       onClick={() => setWorkspaceFilter(activeWsFilter === ws.key ? null : ws.key)}
                     >
-                      <span className={`sidebar-ws-dot dot-${idx % 4}`} aria-hidden="true" />
-                      <span>{ws.label}</span>
+                      {ws.waiting && <span className="sidebar-ws-dot is-waiting" aria-hidden="true" />}
+                      {!ws.waiting && ws.running && <span className="sidebar-ws-dot is-running" aria-hidden="true" />}
+                      <span className="sidebar-ws-chip-label">{ws.label}</span>
                     </button>
                   ))}
+                  {wsHidden.length > 0 && (
+                    <button
+                      type="button"
+                      className={`sidebar-ws-chip sidebar-ws-more${wsMenu !== null ? ' on' : ''}`}
+                      data-testid="sidebar-ws-more"
+                      aria-haspopup="menu"
+                      aria-expanded={wsMenu !== null}
+                      aria-label={t('sidebar.workspacesMore', wsHidden.length)}
+                      onClick={(e) => {
+                        if (wsMenu !== null) { setWsMenu(null); return; }
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        setWsMenu([rect.right, rect.bottom + 6]);
+                      }}
+                    >
+                      <span>+{wsHidden.length}</span>
+                      <IconChevron size={12} open={wsMenu !== null} />
+                    </button>
+                  )}
                 </div>
+                {wsMenu && (
+                  <Menu
+                    label={t('sidebar.workspaces')}
+                    x={wsMenu[0]}
+                    y={wsMenu[1]}
+                    corner="top-right"
+                    dense
+                    items={[
+                      ...wsHidden.filter((c) => c.primary).map((c) => ({
+                        id: c.key,
+                        label: c.label,
+                        checked: activeWsFilter === c.key,
+                        onSelect: () => setWorkspaceFilter(activeWsFilter === c.key ? null : c.key),
+                      })),
+                      ...(wsHidden.some((c) => c.primary) && wsHidden.some((c) => !c.primary) ? ['separator' as const] : []),
+                      ...wsHidden.filter((c) => !c.primary).map((c) => ({
+                        id: c.key,
+                        label: c.label,
+                        checked: activeWsFilter === c.key,
+                        onSelect: () => setWorkspaceFilter(activeWsFilter === c.key ? null : c.key),
+                      })),
+                    ]}
+                    onClose={() => setWsMenu(null)}
+                  />
+                )}
               </div>
             )}
           </div>
