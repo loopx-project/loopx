@@ -9,6 +9,9 @@ if __name__ == "__main__":
 
     raise SystemExit(_entrypoint_main())
 
+from .cli_commands.spend_ceiling import (
+    register_spend_ceiling_command, handle_spend_ceiling_command,
+)
 from .cli_commands.automation_cadence import (
     register_automation_cadence_command, handle_automation_cadence_command,
 )
@@ -325,6 +328,7 @@ def build_parser() -> LoopXArgumentParser:
     register_todo_command(sub, add_subcommand_format)
     register_coordination_shadow_command(sub, add_subcommand_format)
     register_automation_cadence_command(sub, add_subcommand_format)
+    register_spend_ceiling_command(sub, add_subcommand_format)
     register_authority_archive_command(sub, add_subcommand_format)
     register_task_lease_command(sub, add_subcommand_format)
     register_authority_shadow_command(sub, add_subcommand_format)
@@ -782,6 +786,13 @@ def _dispatch_parsed_cli(args: argparse.Namespace, raw_argv: list[str]) -> int:
     )
     if cadence_result is not None:
         return cadence_result
+
+    spend_result = handle_spend_ceiling_command(
+        args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
+        print_payload=print_payload, output_format=output_format,
+    )
+    if spend_result is not None:
+        return spend_result
 
     authority_shadow_result = handle_authority_shadow_command(
         args,
