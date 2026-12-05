@@ -34,8 +34,10 @@ from .antigravity_discovery import (
     _is_strict_int,
     _opt_dict,
     _rpc_post,
+    _start_cascade as _start_cascade,
     _subdict,
     discover_antigravity_language_server,
+    resolve_initial_cascade as resolve_initial_cascade,
 )
 from .manager_input import manager_input_matches
 
@@ -98,33 +100,6 @@ def _max_cascade_steps(env: Mapping[str, str] | None = None) -> int:
     except ValueError:
         return ANTIGRAVITY_MAX_CASCADE_STEPS
     return parsed if parsed >= 0 else ANTIGRAVITY_MAX_CASCADE_STEPS
-
-
-def _start_cascade(
-    ls_url: str,
-    csrf_token: str,
-    work_dir: Path,
-    *,
-    rpc_post_fn: RpcPostFn = _rpc_post,
-) -> str:
-    started = rpc_post_fn(
-        ls_url,
-        csrf_token,
-        "StartCascade",
-        {
-            "source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
-            "workspaceUris": [work_dir.resolve().as_uri()],
-        },
-        timeout=10.0,
-    )
-    cascade_id = str(started.get("cascadeId") or "").strip()
-    if not cascade_id:
-        raise CodexChatAgentError(
-            f"StartCascade did not return a cascadeId: {started}",
-            gate=None,
-            error_code="antigravity_start_failed",
-        )
-    return cascade_id
 
 
 def _is_transient_continue_input(step: JsonMap) -> bool:
@@ -929,3 +904,29 @@ def _verify_idle_terminal(
             error_code="upstream_transport_failure",
         )
     return True
+
+
+def build_cascade_config(model_placeholder: str, *, restricted: bool) -> JsonDict:
+    """Construct the Antigravity plannerConfig payload for one turn."""
+    return {
+        "plannerConfig": {
+            "planModel": model_placeholder,
+            "requestedModel": {"model": model_placeholder},
+            "conversational": {
+                "plannerMode": (
+                    "CONVERSATIONAL_PLANNER_MODE_READ_ONLY"
+                    if restricted
+                    else "CONVERSATIONAL_PLANNER_MODE_DEFAULT"
+                ),
+                "agenticMode": not restricted,
+            },
+            **(
+                {
+                    "toolConfig": {"forceDisableToolCalling": True},
+                    "customizationDiscoveryConfig": {"hooks": {"inheritUser": False}},
+                }
+                if restricted
+                else {}
+            ),
+        }
+    }
