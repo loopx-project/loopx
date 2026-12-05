@@ -557,6 +557,11 @@ def _safe_error_text(value: object) -> str:
 
 
 def _render(payload: dict[str, object]) -> str:
+    if payload.get("schema_version") == "lark_group_history_catch_up_v0" and not payload["ok"]:
+        lines = ["# Lark Group History", "", f"- status: {payload['status']}"]
+        if action := payload.get("recommended_action"):
+            lines.append(f"- {action}")
+        return "\n".join(lines) + "\n"
     if payload.get("schema_version") == "lark_event_inbox_error_v0":
         lines = [
             "# LoopX Lark Event Inbox Error",
