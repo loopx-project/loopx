@@ -298,6 +298,15 @@ export async function openCollaboration(page) {
   await page.getByRole('menu', { name: '协作', exact: true }).waitFor();
 }
 
+/** Starts a new ordinary conversation via the sidebar's unified top-bar "新建" entry (direct or menu). */
+export async function startNewThread(page) {
+  const btn = page.locator('.sidebar').getByRole('button', { name: '新建', exact: true });
+  await btn.click();
+  if ((await btn.getAttribute('aria-haspopup')) === 'menu') {
+    await page.getByRole('menuitem', { name: '新对话', exact: true }).click();
+  }
+}
+
 /** Register a node and connect its real relay client to this test hub. */
 export async function linkDaemon(hub, node, label = 'devbox') {
   const response = await api(hub, '/api/hosts', { method: 'POST', body: JSON.stringify({ label }) });
