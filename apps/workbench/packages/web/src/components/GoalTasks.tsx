@@ -32,7 +32,7 @@ import {
 import { failureLabel, loopxFailureOf, type LoopxStatusFailure } from '../loopx/status';
 import { Popover } from './Popover';
 import { IconCheck, IconChevron } from './icons';
-import { GoalTodoInspector } from './GoalTodoInspector';
+import { GoalTodoInspector, localizeTodoMutationError } from './GoalTodoInspector';
 import { GoalDeliveryWorkMap } from './GoalDeliveryWorkMap';
 
 const REFRESH_MS = 15000;
@@ -686,7 +686,7 @@ const sumHidden = (g: TaskGroup, kind: 'open' | 'done') => (kind === 'open' ? g.
  * The Goal's Tasks surface: grouped list or dependency work map, reviewed todo creation,
  * per-card lifecycle mutations, on-demand canonical detail inspector and paginated completed history search.
  */
-export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, renderActions, onChanged }: {
+export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, renderActions, onOpenReport, onChanged }: {
   token: string | undefined;
   goalId: string;
   /** Bump to reload the rows after a write. */
@@ -695,6 +695,8 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
   readOnly?: boolean;
   /** Optional extra per-card action buttons. */
   renderActions?: (task: Task) => ReactNode;
+  /** Open a periodic report review inside GoalReports. */
+  onOpenReport?: (todoId: string) => void;
   /** Called after any todo creation or mutation succeeds so parent summaries refresh. */
   onChanged?: () => void;
 }) {
@@ -703,6 +705,23 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
   const { data, failure, loading } = useGoalTasks(token, goalId, effectiveRefresh);
   const [browse, setBrowse] = useState<Browse>(() => ({ ...DEFAULT_BROWSE, view: 'list' }));
   const [mode, setMode] = useState<DisplayMode>('list');
+  const laneRenderActions = (onOpenReport || renderActions)
+    ? (task: Task): ReactNode => (
+      <>
+        {task.role === 'user' && task.actionKind === 'review_periodic_report' && onOpenReport ? (
+          <button
+            type="button"
+            className="goal-task-btn"
+            data-open-report={task.id}
+            onClick={() => onOpenReport(task.id)}
+          >
+            {t('loopx.reports.openHtml')}
+          </button>
+        ) : null}
+        {renderActions ? renderActions(task) : null}
+      </>
+    )
+    : undefined;
   const [expanded, setExpanded] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [inspected, setInspected] = useState<{ todoId: string; role?: TaskRole } | null>(null);
@@ -749,7 +768,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
       task,
       kind,
       decision,
-      agentId: defaultTodoActorAgent(task, actorAgents),
+      agentId: defaultTodoActorAgent(task, actorAgents, data?.registeredAgents !== undefined),
       note: '',
       resumeWhen: kind === 'defer' && !task.resumeWhen && task.role === 'user' ? nextMorningResumeWhen() : (task.resumeWhen ?? ''),
       proposal: null,
@@ -759,15 +778,21 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
     });
   };
 
+  const noRegisteredAgents = data?.registeredAgents !== undefined && data.registeredAgents.length === 0;
+
   const previewCardMutation = async () => {
     if (!cardMutation) return;
     const { task, kind, decision, agentId, note, resumeWhen } = cardMutation;
+    if (kind === 'claim' && noRegisteredAgents && !agentId.trim()) {
+      setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.noRegisteredAgents'), gate: null } : prev));
+      return;
+    }
     if (kind === 'claim' && !agentId.trim()) {
       setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.ownerRequired'), gate: null } : prev));
       return;
     }
     if (task.role === 'user' && kind !== 'archive' && !agentId.trim()) {
-      setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.actorRequired'), gate: null } : prev));
+      setCardMutation(prev => (prev ? { ...prev, error: noRegisteredAgents ? t('loopx.tasks.validation.noRegisteredAgents') : t('loopx.tasks.validation.actorRequired'), gate: null } : prev));
       return;
     }
     if (kind === 'block' && !note.trim()) {
@@ -779,6 +804,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
       return;
     }
     setCardMutation(prev => (prev ? { ...prev, busy: true, error: null, gate: null } : prev));
+    const errorCtx = { availableAgents: actorAgents, boundAgent: task.boundAgent, owner: task.owner };
     try {
       const proposal = await previewTodoMutation(token, {
         goalId,
@@ -792,11 +818,18 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
         note: note.trim() || undefined,
         resumeWhen: resumeWhen.trim() || undefined,
       });
-      setCardMutation(prev => (prev ? { ...prev, proposal, busy: false, error: proposal.error, gate: null } : prev));
+      const failed = Boolean(proposal.error) || proposal.status === 'failed';
+      setCardMutation(prev => (prev ? {
+        ...prev,
+        proposal: failed ? null : proposal,
+        busy: false,
+        error: localizeTodoMutationError(proposal.error, errorCtx),
+        gate: null,
+      } : prev));
     } catch (cause) {
       const gate = cause instanceof TodoApiError ? cause.gate : null;
-      const message = cause instanceof Error ? cause.message : String(cause);
-      setCardMutation(prev => (prev ? { ...prev, busy: false, error: gate ? null : message, gate } : prev));
+      const raw = cause instanceof Error ? cause.message : String(cause);
+      setCardMutation(prev => (prev ? { ...prev, busy: false, error: gate ? null : localizeTodoMutationError(raw, errorCtx), gate } : prev));
     }
   };
 
@@ -919,7 +952,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
               onPreviewMutation={() => void previewCardMutation()}
               onApplyMutation={() => void applyCardMutation()}
               onCancelMutation={() => setCardMutation(null)}
-              renderActions={renderActions}
+              renderActions={laneRenderActions}
               empty={t('loopx.tasks.empty.needsYou')}
             />
           ) : null}
@@ -941,7 +974,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
               onPreviewMutation={() => void previewCardMutation()}
               onApplyMutation={() => void applyCardMutation()}
               onCancelMutation={() => setCardMutation(null)}
-              renderActions={renderActions}
+              renderActions={laneRenderActions}
               empty={t('loopx.tasks.empty.todo')}
             />
           ) : null}
@@ -985,7 +1018,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
               onPreviewMutation={() => void previewCardMutation()}
               onApplyMutation={() => void applyCardMutation()}
               onCancelMutation={() => setCardMutation(null)}
-              renderActions={renderActions}
+              renderActions={laneRenderActions}
               empty={t('loopx.tasks.empty.done')}
               footer={
                 <CompletedHistoryPanel
@@ -1012,6 +1045,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
         role={inspected.role}
         readOnly={readOnly}
         availableAgents={actorAgents}
+        hasExplicitRegisteredAgents={data?.registeredAgents !== undefined}
         knownTaskIds={knownTaskIds}
         onClose={() => setInspected(null)}
         onMutated={triggerReload}

@@ -459,6 +459,54 @@ cross-owner capture consistency, recover volatile work, or reactivate a Goal.
 命令不会自动删除部分输出，也不会因文件存在就宣称成功。这不证明跨 owner 一致性
 或恢复后的执行权限。
 
+### Goal Channel operation delivery journal
+
+Goal Channel keeps dispatch evidence separately from the action store snapshot.
+The default journal is beside the runtime directory. If that parent is read-only,
+set `LOOPX_OPERATION_DELIVERY_JOURNAL_DIR` to a writable absolute directory on
+persistent storage outside the runtime. LoopX selects a subdirectory for each
+resolved runtime path. Apply the same setting to the CLI and every host that
+prepares or delivers operations for that runtime.
+
+To inspect the journal and its route binding directory, run this in the Python environment where
+LoopX is installed with the intended environment setting.
+
+```sh
+python - /path/to/runtime <<'PY'
+from pathlib import Path
+import sys
+from loopx.paths import operation_delivery_journal_root, operation_delivery_route_directory
+
+runtime = Path(sys.argv[1])
+print(operation_delivery_journal_root(runtime))
+print(operation_delivery_route_directory(runtime))
+PY
+```
+
+Preparation previews check the journal route without creating directories or
+proposals. The first preparation or dispatch binds the runtime to its journal.
+When upgrading an existing runtime, keep its current journal setting until
+LoopX binds it. To move a bound journal, stop its writers and move the entire
+directory, including its hidden identity file. Remove the original directory
+before enabling the new setting. A mismatched route blocks preparation and
+dispatch with `delivery_outcome_unknown`.
+
+Use the same persistent account home and resolved runtime path for every
+writer. LoopX keeps the binding under `~/.loopx-operation-delivery-routes/`,
+or beside the runtime when the runtime contains that account directory.
+Full-state backups exclude the binding directory and the default, configured
+and last bound journals. Preserve both the binding and the journal when
+restoring a runtime snapshot.
+
+中文：Goal Channel 的派发日志默认位于 runtime 的同级目录。若父目录只读，把
+`LOOPX_OPERATION_DELIVERY_JOURNAL_DIR` 配到 runtime 之外可写的绝对持久目录，
+并为该 runtime 的 CLI 和宿主统一配置。首次准备或派发会绑定日志，预览只核验。
+升级现有 runtime 时，先沿用原配置完成绑定。迁移时先停止写入，移动完整目录及其中的隐藏标识文件，
+确认原目录已移走后再启用新配置。路由不匹配时，准备和派发均返回 `delivery_outcome_unknown`。
+所有写入进程需使用同一持久账户主目录和同一 runtime 路径。绑定保存在
+`~/.loopx-operation-delivery-routes/` 下。如果 runtime 包含此目录，绑定保存在 runtime 同级。
+完整备份排除绑定、默认日志、当前配置的日志和上次绑定的日志。恢复时需保留绑定和原日志。
+
 ## Inspect a complete backup without activating it
 
 In **Settings → Capability Center → device defaults → Configuration backup and

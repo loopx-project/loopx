@@ -806,6 +806,31 @@
 .goal-detail-lark-channels { list-style: none; margin: 6px 0; padding: 0; display: grid; gap: 4px; font-size: 12.5px; color: var(--muted); }
 .goal-detail-lark-channels li { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 
+/* Async HTML Report Center: monochrome editorial hierarchy + isolated preview iframe. */
+.goal-reports { display: grid; gap: 10px; }
+.goal-reports-list { margin: 0; }
+.goal-report-row { width: 100%; }
+.goal-report-row-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
+.goal-report-reader { display: grid; gap: 12px; }
+.goal-report-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.goal-report-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.goal-report-header { display: grid; gap: 6px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.goal-report-header h3 { margin: 0; font-size: 15px; line-height: 1.4; overflow-wrap: anywhere; }
+.goal-report-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; }
+.goal-report-meta { color: var(--muted); font-size: 12px; }
+.goal-report-pill { padding: 1px 8px; border: 1px solid var(--border); border-radius: 999px; font-size: 11.5px; line-height: 1.5; background: var(--surface-2); color: var(--text); }
+.goal-report-pill.is-pending { border-color: var(--loopx-blue); color: var(--loopx-blue); background: var(--loopx-blue-soft); font-weight: 500; }
+.goal-report-pill.is-accepted { color: var(--text); }
+.goal-report-pill.is-viewed { color: var(--muted); }
+.goal-report-note { margin: 2px 0 0; padding: 6px 10px; border-left: 2px solid var(--border); background: var(--surface-2); font-size: 12.5px; overflow-wrap: anywhere; }
+.goal-report-frame { width: 100%; max-width: 100%; min-height: 520px; border: 1px solid var(--border); border-radius: 8px; background: #fff; display: block; }
+.goal-report-markdown { padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.goal-report-decisions { display: grid; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+.goal-report-confirm-note { color: var(--text); font-weight: 500; overflow-wrap: anywhere; }
+@media (max-width: 520px) {
+  .goal-report-frame { min-height: 380px; }
+}
+
 /* Compact Alma-style sidebar navigation, unified top-bar create button, on-demand kind filter & real-data status groups */
 .sidebar-top-actions .sidebar-new-btn {
   background: var(--hover);

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
   applyTodoMutation,
+  classifyTodoScopeError,
   defaultTodoActorAgent,
   fetchGoalTodoDetail,
   isUserGateTask,
@@ -15,6 +16,25 @@ import {
   type TodoDetail,
   type TodoMutationKind,
 } from '../loopx/tasks';
+
+/** Map raw Core Todo scope/owner rejections into actionable localized guidance naming valid actors. */
+export function localizeTodoMutationError(
+  message: string | null,
+  context: { availableAgents: readonly string[]; boundAgent?: string | null; owner?: string | null },
+): string | null {
+  if (!message) return null;
+  const kind = classifyTodoScopeError(message);
+  if (kind === 'actor_scope') {
+    return t('loopx.tasks.error.actorScope', context.availableAgents.join(', '), context.boundAgent ?? undefined);
+  }
+  if (kind === 'owner_mismatch') {
+    return t('loopx.tasks.error.ownerMismatch', context.owner ?? undefined);
+  }
+  if (kind === 'lease_required') {
+    return t('loopx.tasks.validation.leaseRequired');
+  }
+  return message;
+}
 
 interface PendingActionState {
   kind: TodoMutationKind;
@@ -40,6 +60,7 @@ export function GoalTodoInspector({
   role,
   readOnly = false,
   availableAgents,
+  hasExplicitRegisteredAgents = false,
   knownTaskIds,
   onClose,
   onMutated,
@@ -51,6 +72,7 @@ export function GoalTodoInspector({
   role?: TaskRole;
   readOnly?: boolean;
   availableAgents: string[];
+  hasExplicitRegisteredAgents?: boolean;
   knownTaskIds: string[];
   onClose: () => void;
   onMutated: () => void;
@@ -91,7 +113,7 @@ export function GoalTodoInspector({
     setPending({
       kind,
       decision,
-      agentId: defaultTodoActorAgent(detail, availableAgents),
+      agentId: defaultTodoActorAgent(detail, availableAgents, hasExplicitRegisteredAgents),
       note: '',
       resumeWhen: kind === 'defer' && !detail.resumeWhen && detail.role === 'user' ? nextMorningResumeWhen() : (detail.resumeWhen ?? ''),
       proposal: null,
@@ -101,14 +123,20 @@ export function GoalTodoInspector({
     });
   };
 
+  const noRegisteredAgents = hasExplicitRegisteredAgents && availableAgents.length === 0;
+
   const runPreview = async () => {
     if (!detail || !pending) return;
+    if (pending.kind === 'claim' && noRegisteredAgents && !pending.agentId.trim()) {
+      setPending(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.noRegisteredAgents'), gate: null } : prev));
+      return;
+    }
     if (pending.kind === 'claim' && !pending.agentId.trim()) {
       setPending(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.ownerRequired'), gate: null } : prev));
       return;
     }
     if (detail.role === 'user' && pending.kind !== 'archive' && !pending.agentId.trim()) {
-      setPending(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.actorRequired'), gate: null } : prev));
+      setPending(prev => (prev ? { ...prev, error: noRegisteredAgents ? t('loopx.tasks.validation.noRegisteredAgents') : t('loopx.tasks.validation.actorRequired'), gate: null } : prev));
       return;
     }
     if (pending.kind === 'block' && !pending.note.trim()) {
@@ -120,6 +148,7 @@ export function GoalTodoInspector({
       return;
     }
     setPending(prev => (prev ? { ...prev, busy: true, error: null, gate: null } : prev));
+    const errorCtx = { availableAgents, boundAgent: detail.boundAgent, owner: detail.owner };
     try {
       const proposal = await previewTodoMutation(token, {
         goalId,
@@ -133,11 +162,18 @@ export function GoalTodoInspector({
         note: pending.note.trim() || undefined,
         resumeWhen: pending.resumeWhen.trim() || undefined,
       });
-      setPending(prev => (prev ? { ...prev, proposal, busy: false, error: proposal.error, gate: null } : prev));
+      const failed = Boolean(proposal.error) || proposal.status === 'failed';
+      setPending(prev => (prev ? {
+        ...prev,
+        proposal: failed ? null : proposal,
+        busy: false,
+        error: localizeTodoMutationError(proposal.error, errorCtx),
+        gate: null,
+      } : prev));
     } catch (cause) {
       const gate = cause instanceof TodoApiError ? cause.gate : null;
-      const message = cause instanceof TodoApiError || cause instanceof Error ? cause.message : String(cause);
-      setPending(prev => (prev ? { ...prev, busy: false, error: gate ? null : message, gate } : prev));
+      const raw = cause instanceof TodoApiError || cause instanceof Error ? cause.message : String(cause);
+      setPending(prev => (prev ? { ...prev, busy: false, error: gate ? null : localizeTodoMutationError(raw, errorCtx), gate } : prev));
     }
   };
 
