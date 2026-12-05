@@ -28,6 +28,7 @@ import {
   type DeliverPromptParams,
   type StreamEventSink,
 } from "./session_hub.ts";
+import { OarSessionSqliteStore } from "./session_sqlite_store.ts";
 
 export const OAR_HOST_INFO_SCHEMA = "loopx_oar_session_host_info_v0";
 const STARTUP_ERROR_SCHEMA = "loopx_oar_session_host_startup_error_v0";
@@ -73,8 +74,11 @@ const infoPath = parseArg("--info");
 const fingerprint = parseArg("--fingerprint");
 const token = requireNonEmptyString(process.env.LOOPX_OAR_HOST_TOKEN, "OAR host token");
 const idleMs = parseIdleMs(process.env.LOOPX_OAR_HOST_IDLE_MS);
+const sessionsDbPath = process.env.LOOPX_OAR_SESSIONS_DB?.trim() || undefined;
+const legacyChatSessionsDir = process.env.LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR?.trim() || undefined;
 
-const hub = new OarSessionHub();
+const sessionStore = sessionsDbPath ? new OarSessionSqliteStore(sessionsDbPath) : null;
+const hub = new OarSessionHub({ sessionStore, legacyChatSessionsDir });
 let shutdownRequested = false;
 let pendingRequests = 0;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -121,6 +125,36 @@ async function handleMethod(
       return hub.listRuntimes();
     case "oar.list_sessions":
       return hub.listSessions();
+    case "oar.list_persisted_sessions": {
+      const statusRaw = typeof params.status === "string" ? params.status : undefined;
+      if (statusRaw !== undefined && statusRaw !== "open" && statusRaw !== "closed") {
+        throw new EffectRuntimeRequestError(
+          "status must be 'open' or 'closed'",
+          "invalid_request",
+        );
+      }
+      return hub.listPersistedSessions({
+        ...(typeof params.limit === "number" ? { limit: params.limit } : {}),
+        ...(statusRaw ? { status: statusRaw } : {}),
+      });
+    }
+    case "oar.read_persisted_session":
+      return hub.readPersistedSession(
+        requireNonEmptyString(params.session_key ?? params.sessionKey, "session_key"),
+        {
+          ...(typeof (params.after_seq ?? params.afterSeq) === "number"
+            ? { afterSeq: Number(params.after_seq ?? params.afterSeq) }
+            : {}),
+          ...(typeof params.limit === "number" ? { limit: params.limit } : {}),
+          ...(typeof (params.legacy_chat_sessions_dir ?? params.legacyChatSessionsDir) === "string"
+            ? {
+                legacyChatSessionsDir: String(
+                  params.legacy_chat_sessions_dir ?? params.legacyChatSessionsDir,
+                ),
+              }
+            : {}),
+        },
+      );
     case "oar.probe_runtime":
       return hub.probeRuntime(requireNonEmptyString(params.runtime_id, "runtime_id"), {
         ...(typeof params.cwd === "string" ? { cwd: params.cwd } : {}),
@@ -160,6 +194,10 @@ async function handleMethod(
         ...(typeof (params.input_id ?? params.inputId) === "string"
           ? { inputId: String(params.input_id ?? params.inputId) }
           : {}),
+        ...(typeof (params.expected_turn_id ?? params.expectedTurnId) === "string"
+          ? { expectedTurnId: String(params.expected_turn_id ?? params.expectedTurnId) }
+          : {}),
+        ...((params.require_steer ?? params.requireSteer) === true ? { requireSteer: true } : {}),
       });
     case "oar.withdraw":
       return hub.withdraw(
@@ -222,6 +260,12 @@ async function handleMethod(
   }
 }
 
+function encodeOarCollection(_key: string, value: unknown): unknown {
+  if (value instanceof Map) return Object.fromEntries(value);
+  if (value instanceof Set) return [...value];
+  return value;
+}
+
 async function processLine(
   rawLine: string,
   socket: Socket,
@@ -256,7 +300,7 @@ async function processLine(
         : undefined;
     const result = await handleMethod(method, params, streamSink);
     return {
-      frame: `${JSON.stringify({ ok: true, request_id: requestId, result })}\n`,
+      frame: `${JSON.stringify({ ok: true, request_id: requestId, result }, encodeOarCollection)}\n`,
       keepAlive: keepAlive && !shutdownRequested,
     };
   } catch (error) {
@@ -381,15 +425,35 @@ server.on("close", () => {
   clearTimeout(idleTimer);
   idleTimer = undefined;
   void (async () => {
+    // Abort active prompts before waiting for their RPC handlers to drain.
+    // Destroying a transport alone does not cancel native model/tool execution.
+    await hub.disposeAll();
     if (pendingRequests > 0) {
       await new Promise<void>((resolve) => {
         resolveDrain = resolve;
       });
     }
+    // An already-dispatched open may have completed during the drain.
     await hub.disposeAll();
+    sessionStore?.close();
     await retireRuntime({ infoPath, token, pid: process.pid, fingerprint });
   })().finally(() => process.exit(0));
 });
+
+const handleShutdownSignal = (): void => {
+  if (shutdownRequested) return;
+  shutdownRequested = true;
+  clearTimeout(idleTimer);
+  idleTimer = undefined;
+  if (server.listening) {
+    server.close();
+  }
+  for (const sock of sockets) {
+    sock.destroy();
+  }
+};
+process.once("SIGTERM", handleShutdownSignal);
+process.once("SIGINT", handleShutdownSignal);
 
 server.once("error", (error: Error) => {
   const { code } = effectRuntimeErrorPayload(error);

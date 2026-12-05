@@ -16,6 +16,7 @@ import threading
 from typing import Any
 import uuid
 
+from ...extensions.codex_native_child import native_child_observer
 from ...hosts.dsh.turn_host_adapter import (
     build_result,
     extract_turn_authority,
@@ -106,6 +107,76 @@ class _LoopbackOperationCallbackServer:
 
     def __exit__(self, *_args: object) -> None:
         self.close()
+
+
+def _send_oar_operation_prompt(
+    client: OarSessionClient,
+    prompt_payload: dict[str, object],
+    *,
+    timeout_seconds: float,
+    child_observer: Any,
+    session_id: str,
+    invocation_id: str,
+    goal_admission: FirstPartyHostGoalAdmission | None,
+    launch_guard: Callable[[], Any],
+) -> dict[str, object]:
+    """Dispatch the admitted prompt and retain native-child stream evidence."""
+    observed_child_count = 0
+
+    def record_native_child(item: Mapping[str, Any]) -> None:
+        if child_observer is None:
+            return
+
+        def commit() -> None:
+            child_observer.observe(item, session_id=session_id, invocation_id=invocation_id)
+
+        if goal_admission is None:
+            commit()
+        else:
+            goal_admission.accept_result(commit)
+
+    def on_oar_event(event: Mapping[str, Any]) -> None:
+        nonlocal observed_child_count
+        if event.get("kind") == "native_child_item" and isinstance(event.get("item"), Mapping):
+            observed_child_count += 1
+            record_native_child(event["item"])
+
+    if child_observer is not None:
+        if isinstance(client, OarSessionClient):
+            prompt_result = client.prompt_stream(
+                prompt_payload,
+                on_event=on_oar_event,
+                timeout=timeout_seconds + 15.0,
+                launch_guard=launch_guard,
+            )
+        else:
+            with launch_guard():
+                pass
+            prompt_result = client.prompt_stream(
+                prompt_payload,
+                on_event=on_oar_event,
+                timeout=timeout_seconds + 15.0,
+            )
+        if observed_child_count == 0:
+            raw_children = prompt_result.get("native_child_items")
+            if isinstance(raw_children, list):
+                for item in raw_children:
+                    if isinstance(item, Mapping):
+                        record_native_child(item)
+    elif isinstance(client, OarSessionClient):
+        prompt_result = client.prompt(
+            prompt_payload,
+            timeout=timeout_seconds + 15.0,
+            launch_guard=launch_guard,
+        )
+    else:
+        with launch_guard():
+            pass
+        prompt_result = client.prompt(
+            prompt_payload,
+            timeout=timeout_seconds + 15.0,
+        )
+    return prompt_result
 
 
 def run_oar_operation_host(
@@ -201,9 +272,6 @@ def run_oar_operation_host(
     )
 
     session_id = str(binding["session_id"]) if binding else f"oar-op-{uuid.uuid4().hex}"
-    route = operations.operation_executor_route(
-        lineage, host=host, session_id=session_id, profile_digest=profile_digest,
-    )
     handler = operations.operation_tool_handler(
         runtime_root=runtime_root,
         registry_path=registry_path,
@@ -224,7 +292,7 @@ def run_oar_operation_host(
 
     client = oar_client or default_oar_client()
     with _LoopbackOperationCallbackServer(handler) as callback, ExitStack() as cleanup:
-        open_params = {
+        open_params: dict[str, object] = {
             "runtimeId": runtime_id,
             "cwd": str(project.resolve()),
             "permissionMode": "read_only" if sandbox == "read-only" else "workspace_write",
@@ -263,9 +331,6 @@ def run_oar_operation_host(
             raise ValueError("OAR did not return the selected native operation session")
         if not binding:
             session_id = native_session_id
-            route = operations.operation_executor_route(
-                lineage, host=host, session_id=session_id, profile_digest=profile_digest,
-            )
             handler = operations.operation_tool_handler(
                 runtime_root=runtime_root,
                 registry_path=registry_path,
@@ -285,6 +350,9 @@ def run_oar_operation_host(
             )
             callback._handler = handler
 
+        route = operations.operation_executor_route(
+            lineage, host=host, session_id=session_id, profile_digest=profile_digest,
+        )
         host_turn_id = f"oar-{uuid.uuid4().hex[:12]}"
         callback.set_native_context(thread_id=session_id, host_turn_id=host_turn_id)
         selection.store(session_id)
@@ -313,6 +381,16 @@ def run_oar_operation_host(
             + json.dumps(continuations, sort_keys=True)
             + request_reference_instruction(request_source is not None)
         )
+        child_observer = (
+            native_child_observer(
+                request,
+                runtime_root=runtime_root,
+                lineage=lineage,
+                registry_path=goal_admission.registry_path if goal_admission is not None else None,
+            )
+            if host == "codex-cli"
+            else None
+        )
         prompt_result = _execute_watched_oar_operation_prompt(
             client=client,
             admission=admission,
@@ -321,8 +399,11 @@ def run_oar_operation_host(
             prompt=prompt,
             lineage=lineage,
             turn_key=str(request["turn_key"]),
-            sandbox=sandbox,
             timeout_seconds=timeout_seconds,
+            child_observer=child_observer,
+            session_id=session_id,
+            invocation_id=host_turn_id,
+            goal_admission=goal_admission,
         )
 
     raw_outcome = prompt_result.get("outcome")
@@ -347,8 +428,11 @@ def _execute_watched_oar_operation_prompt(
     prompt: str,
     lineage: Mapping[str, str],
     turn_key: str,
-    sandbox: str,
     timeout_seconds: float,
+    child_observer: Any = None,
+    session_id: str = "",
+    invocation_id: str = "",
+    goal_admission: FirstPartyHostGoalAdmission | None = None,
 ) -> dict[str, Any]:
     prompt_payload: dict[str, object] = {
         "sessionKey": session_key,
@@ -358,7 +442,8 @@ def _execute_watched_oar_operation_prompt(
             "goalId": lineage["goal_id"],
             "turnId": turn_key,
             "actorId": lineage["agent_id"],
-            "allowWrite": sandbox != "read-only",
+            # Managed operations use the approval-bound callback.
+            "allowWrite": False,
         },
     }
     admission_rejected: list[FirstPartyHostRuntimeRejected] = []
@@ -402,19 +487,16 @@ def _execute_watched_oar_operation_prompt(
 
     try:
         watcher.start()
-        if isinstance(client, OarSessionClient):
-            prompt_result = client.prompt(
-                prompt_payload,
-                timeout=timeout_seconds + 15.0,
-                launch_guard=turn_start_guard,
-            )
-        else:
-            with turn_start_guard():
-                pass
-            prompt_result = client.prompt(
-                prompt_payload,
-                timeout=timeout_seconds + 15.0,
-            )
+        prompt_result = _send_oar_operation_prompt(
+            client,
+            prompt_payload,
+            timeout_seconds=timeout_seconds,
+            child_observer=child_observer,
+            session_id=session_id,
+            invocation_id=invocation_id,
+            goal_admission=goal_admission,
+            launch_guard=turn_start_guard,
+        )
     except FirstPartyHostRuntimeRejected:
         stop_watch.set()
         watcher.join(timeout=5.0)

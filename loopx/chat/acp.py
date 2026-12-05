@@ -681,16 +681,13 @@ class ACPStdioAdapter:
         if self.hard_timeout_sec is not None:
             prompt_payload["timeoutMs"] = int(max(1.0, self.hard_timeout_sec) * 1000)
         started_at = time.monotonic()
-        read_timeout = (
-            self.idle_timeout_sec
-            if self.idle_timeout_sec is not None
-            else (self.hard_timeout_sec + 15.0) if self.hard_timeout_sec is not None else None
-        )
+        stream_timeout = self.hard_timeout_sec + 15.0 if self.hard_timeout_sec is not None else None
         try:
             res = self._oar_client.prompt_stream(
                 prompt_payload,
                 on_event=on_event,
-                timeout=read_timeout,
+                timeout=stream_timeout,
+                idle_timeout=self.idle_timeout_sec,
             )
         except OarHostError as exc:
             if exc.code == "oar_prompt_timeout" or exc.failure_kind == "executor_timeout":

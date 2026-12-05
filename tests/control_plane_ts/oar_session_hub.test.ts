@@ -19,8 +19,12 @@ import {
   normalizeOarError,
 } from "../../loopx/control_plane/oar/error_mapping.ts";
 import {
+  clearPiDurableRuntime,
   listOarRuntimeCatalog,
   loadOarRuntime,
+  OAR_BUILTIN_RUNTIME_IDS,
+  probeOarRuntime,
+  registerPiDurableRuntime,
   resolveOarRuntimeFromCommand,
   resolveOarRuntimeId,
   resolveRuntimeInstallation,
@@ -753,6 +757,100 @@ test("OarSessionHub.openSession surfaces real ACP config_options and confirmed m
   }
 });
 
+test("OarSessionHub tracks active turnId, forwards images, and enforces expectedTurnId + requireSteer", async t => {
+  const dir = await tempDir(t, "oar-steer-images-");
+  const imgPath = path.join(dir, "sample.png");
+  await writeFile(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+  let releaseTurn!: () => void;
+  const turnGate = new Promise<void>((resolve) => {
+    releaseTurn = resolve;
+  });
+  let notifyTurnStarted!: () => void;
+  const turnStarted = new Promise<void>((resolve) => {
+    notifyTurnStarted = resolve;
+  });
+  let receivedImages: readonly { path: string; mediaType?: string }[] = [];
+
+  const runtime = scriptedRuntime({
+    id: "scripted-steer",
+    turn: async (turn) => {
+      receivedImages = turn.images;
+      notifyTurnStarted();
+      await turnGate;
+      turn.say(`steered:${turn.steered.join(",")}`);
+    },
+  });
+
+  const hub = new OarSessionHub({
+    runtimeResolver: async () => runtime,
+  });
+  t.after(() => hub.disposeAll());
+
+  await hub.openSession({
+    sessionKey: "sess-steer",
+    runtimeId: "scripted-steer",
+    cwd: dir,
+    permissionMode: "read_only",
+  });
+
+  const decodedPrompt = decodeSendPromptParams({
+    session_key: "sess-steer",
+    input: "inspect image",
+    turn_id: "turn-alpha",
+    images: [{ path: imgPath, media_type: "image/png" }],
+  });
+  assert.equal(decodedPrompt.turnId, "turn-alpha");
+  assert.deepEqual(decodedPrompt.images, [{ path: imgPath, mediaType: "image/png" }]);
+
+  const turnPromise = hub.sendPrompt(decodedPrompt);
+  await turnStarted;
+
+  await assert.rejects(
+    () =>
+      hub.steerOrQueue({
+        sessionKey: "sess-steer",
+        input: "stale steer",
+        expectedTurnId: "turn-wrong",
+        requireSteer: true,
+      }),
+    (err: unknown) => {
+      assert.equal((err as { code?: string }).code, "oar_turn_mismatch");
+      return true;
+    },
+  );
+
+  const steered = await hub.steerOrQueue({
+    sessionKey: "sess-steer",
+    input: "stay focused",
+    expectedTurnId: "turn-alpha",
+    requireSteer: true,
+  });
+  assert.equal(steered.turn_id, "turn-alpha");
+  assert.equal((steered.result as { landed: string }).landed, "steered");
+
+  releaseTurn();
+  const completed = await turnPromise;
+  assert.equal(completed.turn_id, "turn-alpha");
+  assert.equal(completed.text, "steered:stay focused");
+  assert.deepEqual(receivedImages, [{ path: imgPath, mediaType: "image/png" }]);
+
+  // After turn completion, expectedTurnId must reject because no turn is active.
+  await assert.rejects(
+    () =>
+      hub.steerOrQueue({
+        sessionKey: "sess-steer",
+        input: "late steer",
+        expectedTurnId: "turn-alpha",
+        requireSteer: true,
+      }),
+    (err: unknown) => {
+      assert.equal((err as { code?: string }).code, "oar_turn_mismatch");
+      return true;
+    },
+  );
+});
+
 test("OarSessionHub reserves explicit sessionKey across concurrent opens, releases on failure, and closes to zero live sessions", async t => {
   const dir = await tempDir(t, "oar-concurrent-open-");
   let createdNative = 0;
@@ -950,6 +1048,69 @@ test("OarSessionHub reserves explicit sessionKey across concurrent opens, releas
   assert.equal(liveNative, 0);
 });
 
+test("runtime_loader covers all 16 OAR built-in runtimes including cursor and pi-durable fail-closed probes", async t => {
+  t.after(() => clearPiDurableRuntime());
+
+  assert.equal(OAR_BUILTIN_RUNTIME_IDS.length, 16);
+  assert.equal(resolveOarRuntimeId("cursor"), "cursor");
+  assert.equal(resolveOarRuntimeId("cursor-cli"), "cursor");
+  assert.equal(resolveOarRuntimeId("pi-durable"), "pi-durable");
+  assert.equal(resolveOarRuntimeId("pi_durable"), "pi-durable");
+  assert.equal(resolveOarRuntimeId("qodercli"), "qoder");
+
+  const catalog = listOarRuntimeCatalog();
+  assert.equal(catalog.length, 16);
+  const cursorEntry = catalog.find((entry) => entry.runtime_id === "cursor");
+  const piDurableEntry = catalog.find((entry) => entry.runtime_id === "pi-durable");
+  const kimiEntry = catalog.find((entry) => entry.runtime_id === "kimi");
+  assert.ok(cursorEntry);
+  assert.equal(cursorEntry.default_binary, null);
+  assert.ok(piDurableEntry);
+  assert.equal(piDurableEntry.default_binary, null);
+  assert.equal(kimiEntry?.default_binary, "kimi");
+
+  // Unregistered pi-durable probes cleanly as unavailable without crashing.
+  clearPiDurableRuntime();
+  const piDurableProbe = await probeOarRuntime("pi-durable");
+  assert.equal(piDurableProbe.probe.runtime_id, "pi-durable");
+  assert.equal(piDurableProbe.probe.available, false);
+  assert.equal(piDurableProbe.probe.installation_kind, "unsupported");
+  assert.match(String(piDurableProbe.probe.unavailable_reason ?? ""), /registerPiDurableRuntime/);
+
+  // Cursor without @cursor/sdk in root node_modules probes cleanly as unavailable.
+  const cursorProbe = await probeOarRuntime("cursor");
+  assert.equal(cursorProbe.probe.runtime_id, "cursor");
+  assert.equal(typeof cursorProbe.probe.available, "boolean");
+
+  // Registering a host-owned pi-durable Harness binds cleanly (and fails closed if optional peers are absent).
+  const fakeHarness = {
+    listSessions: async () => [],
+  } as never;
+  const bound = await registerPiDurableRuntime(
+    { harness: fakeHarness, models: [] as never },
+    { factory: () => scriptedRuntime({ id: "pi-durable", turn: (turn) => { turn.say(turn.input); } }) },
+  );
+  assert.equal(bound.id, "pi-durable");
+  clearPiDurableRuntime();
+  const afterClear = await loadOarRuntime("pi-durable");
+  const afterClearInst = await afterClear.installation?.();
+  assert.equal(afterClearInst?.kind, "unsupported");
+
+  // Without optional peer packages installed, default pi-durable import also fails closed as unsupported.
+  const withoutPeers = await registerPiDurableRuntime({ harness: fakeHarness, models: [] as never });
+  assert.equal(withoutPeers.id, "pi-durable");
+  const withoutPeersInst = await withoutPeers.installation?.();
+  assert.equal(withoutPeersInst?.kind, "unsupported");
+  clearPiDurableRuntime();
+
+  // Hub health reports cross-platform process containment posture.
+  const hub = new OarSessionHub();
+  const health = hub.health();
+  const containment = health.process_containment as Record<string, unknown>;
+  assert.equal(containment.platform, process.platform);
+  assert.equal(containment.windows_job_object_supported, process.platform === "win32");
+  assert.equal(containment.posix_process_group, process.platform !== "win32");
+});
 
 test("loopback callbacks never forward their payload or authentication through redirects", async (t) => {
   let redirectedCalls = 0;

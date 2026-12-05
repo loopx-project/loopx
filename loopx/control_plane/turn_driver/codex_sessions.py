@@ -40,7 +40,7 @@ _ABSENT_EXECUTOR_ADAPTER = object()
 def _host_session_schema(host: str) -> str:
     if host == "codex-cli":
         return CODEX_CLI_SESSION_SCHEMA_VERSION
-    if host == "dsh":
+    if host in {"dsh", "oar"}:
         return MANAGED_CLI_SESSION_SCHEMA_VERSION
     raise ValueError("unsupported managed session host")
 

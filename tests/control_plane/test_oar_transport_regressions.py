@@ -31,6 +31,7 @@ class ResultClient:
         self.aborted = []
         self.guarded_dispatch = False
         self.read_timeout = ...
+        self.idle_timeout = None
 
     def open_session(self, params, **_kwargs):
         self.opens.append(params)
@@ -39,8 +40,9 @@ class ResultClient:
     def prompt(self, _params, **_kwargs):
         return self.result
 
-    def prompt_stream(self, _params, *, on_event=None, timeout=None, launch_guard=None):
+    def prompt_stream(self, _params, *, on_event=None, timeout=None, idle_timeout=None, launch_guard=None):
         self.read_timeout = timeout
+        self.idle_timeout = idle_timeout
         with launch_guard() if launch_guard is not None else nullcontext():
             self.guarded_dispatch = launch_guard is not None
         if isinstance(self.result, Exception):
@@ -216,7 +218,7 @@ def test_chat_never_finalizes_noncompleted_oar_output(tmp_path, adapter_kind, te
 @pytest.mark.parametrize("adapter_kind", ["dsh", "acp", "claude"])
 def test_chat_streams_only_text_from_the_current_root_session(tmp_path, adapter_kind):
     class MixedSessionClient(ResultClient):
-        def prompt_stream(self, _params, *, on_event, timeout):
+        def prompt_stream(self, _params, *, on_event, timeout, idle_timeout=None):
             self.read_timeout = timeout
             for lane in [
                 {"sessionId": "other", "agentPath": []},
@@ -309,7 +311,8 @@ def test_acp_idle_limit_is_a_stream_read_deadline_and_aborts_the_turn(tmp_path):
     with pytest.raises(CodexChatTimeoutError) as caught:
         adapter.start_turn("Status", lambda *_args: None)
     assert caught.value.error_code == "idle_timeout"
-    assert client.read_timeout == 0.25
+    assert client.read_timeout == 75
+    assert client.idle_timeout == 0.25
     assert client.aborted == ["fixture-handle"]
 
 
@@ -330,22 +333,31 @@ def test_custom_acp_arguments_retain_the_exact_stdio_invocation(tmp_path, monkey
     assert observed == [(str(executable), "acp", "--profile", "work")]
 
 
-def test_acp_idle_timeout_cancels_a_real_oar_stream(tmp_path):
+@pytest.mark.parametrize("hard_timeout_sec", [None, 10])
+def test_acp_inactivity_timeout_resets_on_real_stream_events_and_aborts_on_silence(tmp_path, hard_timeout_sec):
     from loopx.hosts.oar_client import OarSessionClient
 
     client = OarSessionClient(runtime_dir=tmp_path / "oar-host", allow_scripted_runtime=True)
     opened = client.open_session({
         "runtimeId": "scripted", "cwd": str(tmp_path), "permissionMode": "read_only",
-        "scriptedTurns": [{"delayMs": 2_000, "text": "Should never be finalized."}],
+        "scriptedTurns": [
+            # Total duration exceeds the idle budget, but each chunk is activity.
+            {"chunks": ["one ", "two ", "three ", "four"], "chunkDelayMs": 120},
+            {"delayMs": 2_000, "text": "Should never be finalized."},
+        ],
     })
     adapter = acp.ACPStdioAdapter(process=None, messages=queue.Queue(), session_id=str(opened["native_session_id"]),
                                  work_dir=tmp_path, agent_work_dir=tmp_path, agent_capabilities={},
                                  _oar_client=client, _oar_session_key=str(opened["session_key"]),
-                                 idle_timeout_sec=0.1, hard_timeout_sec=10)
+                                 idle_timeout_sec=0.35, hard_timeout_sec=hard_timeout_sec)
     events = []
     try:
+        reply = adapter.start_turn("Stream slowly.", lambda kind, _payload: events.append(kind))
+        assert reply["message"] == "one two three four"
+        assert "answer.final" in events
+        events.clear()
         with pytest.raises(CodexChatTimeoutError) as caught:
-            adapter.start_turn("Status", lambda kind, _payload: events.append(kind))
+            adapter.start_turn("Go silent.", lambda kind, _payload: events.append(kind))
         assert caught.value.error_code == "idle_timeout"
         assert "answer.final" not in events
     finally:

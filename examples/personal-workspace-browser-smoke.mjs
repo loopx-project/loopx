@@ -10,6 +10,7 @@ import {researchToolContextScenario} from "./personal-workspace-browser/research
 import { zcodeGoalScenario } from "./personal-workspace-browser/zcode-goal.mjs";
 import {goalWorkspaceCreateScenario} from "./personal-workspace-browser/goal-workspace-create.mjs";
 import {agentModelSelectionScenario} from "./personal-workspace-browser/agent-model-selection.mjs";
+import {grokModelSelectionScenario} from "./personal-workspace-browser/grok-model-selection.mjs";
 import {goalWorkspaceM2Scenario} from "./personal-workspace-browser/goal-workspace-m2.mjs";
 import {goalWorkspaceSelectionScenario} from "./personal-workspace-browser/goal-workspace-selection.mjs";
 import {sinceYouLookedScenario} from "./personal-workspace-browser/since-you-looked.mjs";
@@ -172,6 +173,7 @@ scenarioCatalog.push(managedAgentSessionsScenario);
 scenarioCatalog.push(conversationDocumentRequestScenario);
 scenarioCatalog.push(completedHistoryIsolationScenario);
 scenarioCatalog.push(agentModelSelectionScenario);
+scenarioCatalog.push(grokModelSelectionScenario);
 export { scenarioCatalog };
 
 export function requireBackendReadback(scenario, result) {

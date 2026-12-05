@@ -482,6 +482,17 @@ def _history_batches(items: list[JsonDict]) -> list[list[JsonDict]]:
 def _restore_native_history(session: CodexChatAgentSession, history_items: list[JsonDict], *,
                             hard_timeout_sec: float | None, history_check: Callable[[], None] | None,
                             always_check_history: bool) -> None:
+    if getattr(session, "_oar_session_key", None) is not None:
+        if history_items:
+            raise CodexChatAgentError(
+                "OAR Codex sessions do not support direct native history item injection.",
+                error_code="unsupported_configuration",
+                gate=None,
+            )
+        materialize_codex_thread(session, name="LoopX Chat")
+        if history_check is not None and always_check_history:
+            history_check()
+        return
     materialize_codex_thread(session, name="LoopX Chat")
     batches = _history_batches(history_items)
     restore_deadline = time.monotonic() + hard_timeout_sec if hard_timeout_sec is not None else None
@@ -1035,6 +1046,9 @@ class CodexAppServerAdapter:
         dynamic_tools: list[JsonDict] | None = None, account_runtime_root: Path | None = None,
         account_consumer: str = "worker", history_check: Callable[[], None] | None = None,
         working_continuation: NativeWorkingContinuation | None = None,
+        requires_native_turn_options: bool = False,
+        oar_client: object = None, oar_runtime_id: str = "codex",
+        oar_scripted_turns: list[JsonDict] | None = None,
         workspace_instructions_loaded: bool = False,
     ) -> CodexAppServerAdapter:
         if working_continuation is not None:
@@ -1069,6 +1083,12 @@ class CodexAppServerAdapter:
                     expected_native_provider=working_continuation.provider if working_continuation is not None else None,
                     fork_thread_id=(working_continuation.thread_id
                                     if working_continuation is not None and working_continuation.suffix else None),
+                    has_history_import=bool(history_items),
+                    requires_native_turn_options=requires_native_turn_options,
+                    thread_name="LoopX Chat" if not resume_thread_id else None,
+                    oar_client=oar_client,
+                    oar_runtime_id=oar_runtime_id,
+                    oar_scripted_turns=oar_scripted_turns,
                     workspace_instructions_loaded=workspace_instructions_loaded,
                 )
                 if not resume_thread_id:
@@ -1189,7 +1209,11 @@ class CodexAppServerAdapter:
             self.session.close()
 
     def healthcheck(self) -> bool:
-        return self.session.process.poll() is None
+        if getattr(self.session, "_oar_session_key", None) is not None:
+            from ...chat.oar_codex_chat import healthcheck_oar_codex_chat
+
+            return healthcheck_oar_codex_chat(self.session)
+        return self.session.process is not None and self.session.process.poll() is None
 
 
 def start_attachment_turn(adapter: object, session: JsonDict, turn: JsonMap, message: str,
@@ -1375,7 +1399,7 @@ def start_runtime_adapter(controller: ChatRuntimeController, *, work_dir: Path, 
         history=history, history_check=history_check, working_continuation=working_continuation,
         resume_thread_id=resume_thread_id, startup_timeout_sec=controller.startup_timeout_sec,
         idle_timeout_sec=controller.idle_timeout_sec, hard_timeout_sec=controller.hard_timeout_sec,
-        execution_mode=execution_mode,
+        execution_mode=execution_mode, requires_native_turn_options=managed_read_default,
         sandbox="read-only" if review_context else str(manager_profile["sandbox"]) if manager_profile is not None else None,
         project_context=project_context, read_only_review=read_only_review,
         metadata_review_context=metadata_review_context, answer_review_context=answer_review_context,
