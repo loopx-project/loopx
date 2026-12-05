@@ -201,6 +201,61 @@ assert "REPOSITORY_PATTERN = " in standalone_source()
     assert checked.returncode == 0, (checked.stdout, checked.stderr)
 
 
+def test_installed_core_antigravity_watchdog_uses_the_packaged_transport(core_python, tmp_path):
+    script = """
+import argparse, json, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from loopx.hosts.agy import host_runtime
+from loopx.paths import global_registry_path
+
+host_runtime._discover_endpoint = lambda: None
+assert host_runtime.heartbeat_tick(argparse.Namespace())['reason'] == 'language_server_unavailable'
+
+runtime = Path.cwd() / 'runtime'
+runtime.mkdir()
+registry = global_registry_path(runtime)
+registry.write_text(json.dumps({'goals': [{'id': 'review', 'repo': str(Path.cwd()), 'coordination': {
+    'registered_agents': ['reviewer'],
+    'thread_agent_bindings': [{'host_surface': 'agy', 'thread_id': 'fixture-thread', 'agent_id': 'reviewer'}],
+}}]}), encoding='utf-8')
+args = argparse.Namespace(registry='@host-global', runtime_root=str(runtime), goal_id='review',
+                          agent_id='reviewer', conversation_id='fixture-thread')
+route = host_runtime._watchdog_route(args)
+assert route.registry == registry and route.runtime_root == runtime
+args.conversation_id = 'unbound-thread'
+assert host_runtime._watchdog_route(args) is None
+
+received = []
+
+class LanguageServer(BaseHTTPRequestHandler):
+    def do_POST(self):
+        assert self.path.endswith('/SendUserCascadeMessage')
+        received.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{}')
+
+with ThreadingHTTPServer(('127.0.0.1', 0), LanguageServer) as server:
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        host_runtime._send_wake_message(f'http://127.0.0.1:{server.server_port}',
+                                        'synthetic-csrf', 'fixture-thread', 'fixture wake')
+    finally:
+        server.shutdown()
+        worker.join(timeout=5)
+assert received == [{'cascadeId': 'fixture-thread', 'items': [{'text': 'fixture wake'}]}]
+assert 'loopx.chat_agent' not in sys.modules
+assert 'loopx.chat' not in sys.modules
+"""
+    checked = subprocess.run(
+        [core_python, "-I", "-c", script], cwd=tmp_path,
+        env=_environment(core_python), capture_output=True, text=True, timeout=15,
+    )
+    assert checked.returncode == 0, (checked.stdout, checked.stderr)
+
+
 @pytest.fixture
 def core_python(tmp_path):
     value = os.environ.get("LOOPX_CORE_TEST_PYTHON")
