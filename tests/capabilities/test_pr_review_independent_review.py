@@ -151,7 +151,7 @@ def rest_review(row):
         "submitted_at": row["submittedAt"], "commit_id": row["commit"]["oid"], "body": row["body"]}
 
 
-def provider(pages, *, unavailable=False, after_head=HEAD, commits=None,
+def provider(pages, *, unavailable=False, after_head=HEAD, commits=None, head_commit=None,
              review_decision="CHANGES_REQUESTED"):
     """Metadata substitutes GitHub IO, never the typed policy under test."""
     snapshot = review()
@@ -171,6 +171,10 @@ def provider(pages, *, unavailable=False, after_head=HEAD, commits=None,
             if args[args.index("--json") + 1] == "headRefOid,baseRefOid":
                 return {"headRefOid": after_head, "baseRefOid": pr["baseRefOid"]}
             return deepcopy(pr)
+        if args == ["api", f"repos/owner/repo/git/commits/{HEAD}"]:
+            if head_commit is None:
+                raise OSError("Head commit temporarily unavailable")
+            return deepcopy(head_commit)
         assert args[:4] == ["api", "--paginate", "--slurp", "repos/owner/repo/pulls/42/reviews?per_page=100"]
         if unavailable:
             raise OSError("Review history temporarily unavailable")
@@ -233,6 +237,26 @@ def test_provider_review_cannot_cover_a_head_committed_after_it(head_committed_a
         {"oid": HEAD, "committedDate": head_committed_at, "authoredDate": "2026-10-01T00:00:04Z"},
     ])
     row = source_packet(run)["pull_requests"][0]
+    assert row["review_action_kind"] == action
+    assert ("independent_review" in row) == (action is None)
+    assert row["review_conclusion"]["valid"] is False
+
+
+@pytest.mark.parametrize(("head_commit", "action"), [
+    ({"sha": HEAD, "committer": {"date": "2026-10-01T00:00:02Z"}}, "review_pull_request_exact_head"),
+    ({"sha": HEAD, "committer": {"date": "2026-10-01T00:00:00Z"}}, None),
+    ({"sha": OLD, "committer": {"date": "2026-10-01T00:00:00Z"}}, "review_pull_request_exact_head"),
+    ({"sha": HEAD, "committer": {"date": "invalid"}}, "review_pull_request_exact_head"),
+    (None, "review_pull_request_exact_head"),
+])
+def test_provider_reads_exact_head_when_truncated_commits_omit_it(head_commit, action):
+    commits = [{"oid": f"{index:040x}", "committedDate": "2026-09-30T11:00:00Z"} for index in range(100)]
+    run, calls = provider([[rest_review(review(state="APPROVED"))]], review_decision="APPROVED",
+                          commits=commits, head_commit=head_commit)
+    result = source_packet(run)
+    row = result["pull_requests"][0]
+    assert calls.count(["api", f"repos/owner/repo/git/commits/{HEAD}"]) == 1
+    assert result["result_completeness"]["complete"]
     assert row["review_action_kind"] == action
     assert ("independent_review" in row) == (action is None)
     assert row["review_conclusion"]["valid"] is False

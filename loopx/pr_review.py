@@ -696,7 +696,15 @@ def _checks(pr: dict[str, Any]) -> dict[str, Any]:
         for item in _as_list(pr.get("statusCheckRollup"))
         if isinstance(item, dict)
     ]
-    items, superseded = latest_check_attempts(raw_items)
+    replaced_urls = {
+        url for url in _as_list(pr.get("superseded_cancelled_check_urls")) if isinstance(url, str)
+    }
+    current_items = [item for item in raw_items if not (
+        item.get("__typename") == "CheckRun" and item.get("conclusion") == "CANCELLED"
+        and isinstance(url := item.get("detailsUrl"), str) and url in replaced_urls
+    )]
+    items, _ = latest_check_attempts(current_items)
+    superseded = len(raw_items) - len(items)
     counts: dict[str, int] = {}
     failures: list[str] = []
     pending: list[str] = []
