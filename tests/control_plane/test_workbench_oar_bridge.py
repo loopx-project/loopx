@@ -3,6 +3,8 @@
 import json
 import socket
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from unittest.mock import Mock, call
 
@@ -73,7 +75,7 @@ def test_eof_releases_only_the_handle_owned_by_the_pipe(client):
         }
     assert client.method_calls == [
         call.open_session({**OPEN, "workbenchEnvironment": True}),
-        call.close_session("owned-handle"),
+        call.close_session("owned-handle", existing_host_only=True),
         call.close_transport(),
     ]
 
@@ -90,21 +92,21 @@ def test_open_and_prompt_cannot_select_a_foreign_handle(client, key_field):
         send(stream, 3, "prompt", input="Continue", **foreign)
         assert "error" in reply(stream, 3)
         client.prompt_stream.assert_not_called()
-    client.close_session.assert_called_once_with("owned-handle")
+    client.close_session.assert_called_once_with("owned-handle", existing_host_only=True)
 
 
 def test_a_mismatched_resumed_native_id_never_becomes_the_pipe_session(client):
     with connection(client) as stream:
         send(stream, 1, "open", resume="another-native-thread", **OPEN)
         assert "error" in reply(stream, 1)
-        client.close_session.assert_called_once_with("owned-handle")
+        client.close_session.assert_called_once_with("owned-handle", existing_host_only=True)
         send(stream, 2, "status")
         assert "error" in reply(stream, 2)
         send(stream, 3, "prompt", input="Continue")
         assert "error" in reply(stream, 3)
     client.session_telemetry.assert_not_called()
     client.prompt_stream.assert_not_called()
-    client.close_session.assert_called_once_with("owned-handle")
+    client.close_session.assert_called_once_with("owned-handle", existing_host_only=True)
 
 
 def test_status_is_projected_from_the_owned_handle_and_rejects_a_sibling_reading(
@@ -179,3 +181,72 @@ def test_cancel_before_prompt_dispatch_sends_no_prompt_or_abort_to_the_shared_ho
         }
     assert sent == []
     client.abort.assert_not_called()
+
+
+def test_late_workbench_abort_preserves_another_clients_turn(tmp_path, monkeypatch):
+    owner = OarSessionClient(runtime_dir=tmp_path / "oar", allow_scripted_runtime=True)
+    other = OarSessionClient(runtime_dir=tmp_path / "oar", allow_scripted_runtime=True)
+    open_session = owner.open_session
+    prompt_stream = owner.prompt_stream
+    settled, deliver_reply = threading.Event(), threading.Event()
+
+    def open_with_fixture(params):
+        return open_session({**params, "scriptedTurns": [
+            {"text": "first"}, {"delayMs": 600, "text": "second"},
+        ]})
+
+    def delay_settled_reply(*args, **kwargs):
+        result = prompt_stream(*args, **kwargs)
+        settled.set()
+        assert deliver_reply.wait(5)
+        return result
+
+    def reply_after_events(stream, request_id):
+        while True:
+            frame = json.loads(stream.readline())
+            if frame.get("method") != "event":
+                assert frame["id"] == request_id
+                return frame["result"]
+
+    monkeypatch.setattr(owner, "open_session", open_with_fixture)
+    monkeypatch.setattr(owner, "prompt_stream", delay_settled_reply)
+    try:
+        with connection(owner) as stream, ThreadPoolExecutor(max_workers=1) as pool:
+            send(stream, 1, "open", **{**OPEN, "runtimeId": "scripted", "cwd": str(tmp_path)})
+            assert "result" in reply(stream, 1)
+            key = other.list_sessions()["sessions"][0]["session_key"]
+            send(stream, 2, "prompt", input="first")
+            assert settled.wait(5)
+            try:
+                second = pool.submit(other.prompt_stream, {"sessionKey": key, "input": "second"})
+                deadline = time.monotonic() + 3
+                while other.session_telemetry(key)["status"]["kind"] != "running":
+                    assert time.monotonic() < deadline
+                    time.sleep(.01)
+                send(stream, 3, "abort")
+                outcome = reply_after_events(stream, 3)["outcome"]
+                assert second.result(timeout=3)["outcome"]["kind"] == "completed"
+                assert outcome["code"] == "no_active_turn"
+            finally:
+                deliver_reply.set()
+            assert reply_after_events(stream, 2)["text"] == "first"
+    finally:
+        deliver_reply.set()
+        other.shutdown()
+        other.close_transport()
+
+
+def test_workbench_disconnect_after_host_loss_does_not_restart_it(tmp_path, monkeypatch):
+    owner = OarSessionClient(runtime_dir=tmp_path / "oar", allow_scripted_runtime=True)
+    other = OarSessionClient(runtime_dir=tmp_path / "oar", allow_scripted_runtime=True)
+    try:
+        with connection(owner) as stream:
+            send(stream, 1, "open", **{**OPEN, "runtimeId": "scripted", "cwd": str(tmp_path)})
+            assert "result" in reply(stream, 1)
+            other.shutdown()
+            restart = Mock(side_effect=AssertionError("cleanup must stay on its original host"))
+            monkeypatch.setattr(owner, "_ensure_daemon", restart)
+        restart.assert_not_called()
+    finally:
+        owner.close_transport()
+        other.close_transport()

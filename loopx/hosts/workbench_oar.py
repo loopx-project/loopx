@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TextIO
+from uuid import uuid4
 
 # The Workbench launcher supplies this installed script to Python -I. Source
 # checkouts and wheels must import the same Core that selected the interpreter.
@@ -40,6 +41,7 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
     prompt_done = threading.Event()
     prompt_done.set()
     dispatch_lock = threading.Lock()
+    turn_id: str | None = None
     sent = False
     cancelled = False
     output_lock = threading.Lock()
@@ -81,15 +83,23 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
 
     def cancel(session_key: str) -> dict[str, object]:
         nonlocal cancelled
+        inactive: dict[str, object] = {"outcome": {"kind": "rejected", "code": "no_active_turn"}}
         with dispatch_lock:
+            if prompt_done.is_set() or turn_id is None:
+                return inactive
             cancelled = True
-            if not sent and not prompt_done.is_set():
+            if not sent:
                 return {"outcome": {"kind": "accepted"}}
         # The control socket can reach the host before the prompt socket. Only
         # retry no_active_turn while this pipe still owns that specific prompt.
         deadline = time.monotonic() + 2
         while True:
-            reply = client.abort(session_key)
+            try:
+                reply = client.abort(session_key, expected_turn_id=turn_id)
+            except OarHostError as exc:
+                if exc.code == "oar_turn_mismatch":
+                    return inactive
+                raise
             outcome = reply.get("outcome")
             if (
                 not isinstance(outcome, dict)
@@ -176,7 +186,7 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
                         or (params.get("resume") and observed_id != params["resume"])
                         or not isinstance(opened.get("capabilities"), dict)
                     ):
-                        client.close_session(session_key)
+                        client.close_session(session_key, existing_host_only=True)
                         raise ValueError(
                             "OAR did not confirm the requested native session identity or capabilities"
                         )
@@ -188,7 +198,7 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
                     }
                 elif method == "close":
                     if key:
-                        client.close_session(key)
+                        client.close_session(key, existing_host_only=True)
                         key = None
                     write({"id": request_id, "result": {}})
                     break
@@ -203,6 +213,8 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
                         )
                     with dispatch_lock:
                         cancelled = sent = False
+                    turn_id = uuid4().hex
+                    params = {**params, "turnId": turn_id}
                     prompt_done.clear()
                     prompt_thread = threading.Thread(
                         target=prompt, args=(request_id, key, params), daemon=True
@@ -225,7 +237,11 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
     finally:
         try:
             if key is not None:
-                client.close_session(key)
+                client.close_session(key, existing_host_only=True)
+        except (OarHostError, OSError):
+            # Closing the owner socket releases the session even if the host
+            # can no longer acknowledge the explicit close.
+            pass
         finally:
             client.close_transport()
 
