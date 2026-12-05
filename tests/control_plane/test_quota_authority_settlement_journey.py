@@ -7,11 +7,13 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 import test_quota_settlement_cli as cli
+from test_declared_terminal_settlement_cli import _fixture as _repository_worktree_fixture
 from canonical_authority_fixture import initialize_canonical_authority
 from codex_checkpoint_fixture import read_cli_policy_payload, selected_context_values
 
@@ -1209,6 +1211,201 @@ def test_unscoped_completion_guard_normalizes_the_agent_id(hard_lease_todo_cli):
     assert code == 0 and completed["completion_identity_source"] == "turn_settlement", completed
     code, refreshed = _refresh(project, runtime, registry)
     assert code == 0 and refreshed["appended"], refreshed
+
+
+def _repository_turn(tmp_path, monkeypatch, provider):
+    """Admit the fixture Turn for a validated repository Todo from its independent worktree."""
+    project, workspace, runtime, registry, run, lease, marker, _, todo = _repository_worktree_fixture(
+        tmp_path, monkeypatch, provider,
+    )
+    code, guard = run("quota", "should-run", "--codex-app", "--goal-id", cli.GOAL_ID,
+                      "--agent-id", cli.AGENT_ID, "--todo-id", cli.TODO_ID, "--turn-instance-id", cli.TURN_ID,
+                      "--available-capability", "shell", "--available-capability", "filesystem_write")
+    assert code == 0 and guard["normal_delivery_allowed"], guard
+    complete = ("todo", "complete", "--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID,
+                "--agent-id", cli.AGENT_ID, *lease, "--evidence", "evidence:fixture-complete")
+    return project, workspace, runtime, registry, marker, todo["task_repository"], complete
+
+
+def _complete_in_turn_and_settle(workspace, runtime, registry, complete, marker=None):
+    """Run the retry a refusal names from `workspace`, then close the Turn out with one spend."""
+    code, completed = cli._run_cli(registry, runtime, *complete, "--turn-instance-id", cli.TURN_ID, cwd=workspace)
+    assert code == 0 and completed["completion_identity_source"] == "turn_settlement", completed
+    if marker is not None:  # the Todo's own declared check ran exactly once
+        assert completed["validation_receipt"]["passed"] is True and marker.read_text() == "run\n", completed
+    code, refreshed = _refresh(workspace, runtime, registry)
+    assert code == 0 and refreshed["appended"], refreshed
+    code, spent = _execute(refreshed["settlement_owed"]["command"], workspace, runtime, registry)
+    assert code == 0 and spent["settlement_progress"]["state"] == "settled", spent
+    assert cli._spend_run_count(runtime) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_of_a_repository_todo_in_its_worktree_is_refused_and_the_turn_settles(
+    tmp_path, monkeypatch, provider,
+):
+    _, workspace, runtime, registry, marker, _, complete = _repository_turn(tmp_path, monkeypatch, provider)
+
+    # The Turn-scoped retry validates from this worktree, so name it as usual.
+    code, refused = cli._run_cli(registry, runtime, *complete, cwd=workspace)
+    assert code == 1 and not refused.get("ok"), refused
+    assert ("Complete it inside that Turn: rerun with "
+            f"--agent-id {cli.AGENT_ID} --turn-instance-id {cli.TURN_ID}") in refused["error"], refused
+    assert not marker.exists()
+    _complete_in_turn_and_settle(workspace, runtime, registry, complete, marker)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("blocked", ["canonical_checkout", "dirty_worktree"])
+def test_unscoped_completion_of_a_repository_todo_names_the_worktree_its_retry_needs(
+    tmp_path, monkeypatch, provider, blocked,
+):
+    project, workspace, runtime, registry, marker, repository, complete = _repository_turn(
+        tmp_path, monkeypatch, provider,
+    )
+    cwd, status = (project, "workspace_receipt_mismatch") if blocked == "canonical_checkout" else (
+        workspace, "workspace_dirty")
+    untracked = workspace / "untracked.txt"
+    if blocked == "dirty_worktree":
+        untracked.write_text("pending\n")
+
+    # Completing here would strand the Turn from any directory, and its retry
+    # cannot validate here: refuse, and name the worktree before the retry.
+    code, refused = cli._run_cli(registry, runtime, *complete, cwd=cwd)
+    assert code == 1 and not refused.get("ok"), refused
+    assert f"cannot run from the current directory ({status})" in refused["error"], refused
+    assert (f"clean independent git worktree of {repository}. From such a worktree, rerun with "
+            f"--agent-id {cli.AGENT_ID} --turn-instance-id {cli.TURN_ID}") in refused["error"], refused
+    assert "Complete it inside that Turn" not in refused["error"], refused
+    # The validation owner the refusal asked rejects that retry from here too.
+    code, rejected = cli._run_cli(registry, runtime, *complete, "--turn-instance-id", cli.TURN_ID, cwd=cwd)
+    assert code == 1, rejected
+    assert rejected["validation_failure"]["validation_receipt"]["status"] == status, rejected
+    assert not marker.exists()
+
+    untracked.unlink(missing_ok=True)
+    _complete_in_turn_and_settle(workspace, runtime, registry, complete, marker)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_of_a_repository_todo_without_validation_is_refused_as_usual(tmp_path, provider):
+    project, runtime, registry, _, _ = _source(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+        extra=f"claimed_by={cli.AGENT_ID} task_repository=git:github.com/example/read-only-settlement-fixture",
+    )
+    cli._initialize_git_checkout(project)
+
+    def run(*args):
+        return cli._run_cli(registry, runtime, *args, "--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, cwd=project)
+
+    _, complete = _prepared_turn((project, runtime, registry, run))
+
+    # No declared validation, so the retry needs no particular worktree.
+    code, refused = run(*complete)
+    assert code == 1 and "Complete it inside that Turn: rerun with " in refused["error"], refused
+    _complete_in_turn_and_settle(
+        project, runtime, registry, (*complete, "--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID),
+    )
+
+
+def _goal_acceptance_repository_turn(tmp_path, provider):
+    """Admit the fixture Turn, from an independent worktree, for a repository Todo bound to an owner criterion."""
+    repository = "git:github.com/example/read-only-settlement-fixture"
+    project, runtime, registry, _, _ = _source(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+        extra=f"claimed_by={cli.AGENT_ID} task_repository={repository}",
+    )
+    cli._initialize_git_checkout(project)
+    subprocess.run(["git", "add", ".codex"], cwd=project, check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=LoopX Test", "-c", "user.email=loopx-test@example.invalid",
+                    "commit", "--quiet", "-m", "settlement fixture"], cwd=project, check=True, capture_output=True)
+    workspace = tmp_path / "independent-worktree"
+    subprocess.run(["git", "worktree", "add", "--quiet", "--detach", str(workspace)],
+                   cwd=project, check=True, capture_output=True)
+
+    def run(*args, cwd=workspace):
+        return cli._run_cli(registry, runtime, *args, "--goal-id", cli.GOAL_ID, cwd=cwd)
+
+    # The Todo declares no check of its own; an owner criterion bound to it validates its completion.
+    document = tmp_path / "acceptance.json"
+    document.write_text(json.dumps({
+        "scope": {"kind": "selected_work", "todo_ids": [cli.TODO_ID]}, "objective": "Deliver the fixture",
+        "non_goals": [], "criteria": [{"id": "fixture", "description": "The fixture is verified",
+                                        "validation_argv": [sys.executable, "-c", "pass"]}],
+        "bindings": [{"todo_id": cli.TODO_ID, "criterion_ids": ["fixture"]}],
+    }))
+    code, inspected = run("goal-acceptance", "inspect")
+    assert code == 0, inspected
+    code, configured = run("goal-acceptance", "configure", "--document", str(document),
+                           "--expected-provider-revision", inspected["provider_revision"],
+                           "--operation-id", "confirm-owner", "--execute")
+    assert code == 0, configured
+    code, claim = run("todo", "claim", "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
+    assert code == 0 and claim["ok"], claim
+    code, guard = _guard(workspace, runtime, registry)
+    assert code == 0 and guard["normal_delivery_allowed"], guard
+    complete = ("todo", "complete", "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID,
+                "--claim-operation-id", claim["claim_operation_id"], "--evidence", "evidence:fixture-complete")
+    return project, workspace, runtime, registry, run, repository, complete
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_of_a_goal_acceptance_repository_todo_names_the_worktree(tmp_path, provider):
+    project, workspace, runtime, registry, run, repository, complete = _goal_acceptance_repository_turn(
+        tmp_path, provider,
+    )
+
+    code, refused = run(*complete, cwd=project)
+    assert code == 1 and not refused.get("ok"), refused
+    assert "cannot run from the current directory (workspace_receipt_mismatch)" in refused["error"], refused
+    assert f"clean independent git worktree of {repository}" in refused["error"], refused
+    # The acceptance check rejects the retry from the canonical checkout too.
+    code, rejected = run(*complete, "--turn-instance-id", cli.TURN_ID, cwd=project)
+    assert code == 1 and "workspace_receipt_mismatch" in json.dumps(rejected), rejected
+
+    _complete_in_turn_and_settle(workspace, runtime, registry, (*complete, "--goal-id", cli.GOAL_ID))
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_blocked_by_goal_acceptance_keeps_its_own_error(tmp_path, provider):
+    project, _, _, _, run, _, complete = _goal_acceptance_repository_turn(tmp_path, provider)
+    # Changing the work after owner confirmation makes its acceptance association stale.
+    code, updated = run("todo", "update", "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID,
+                        complete[complete.index("--claim-operation-id")], complete[complete.index("--claim-operation-id") + 1],
+                        "--text", "Deliver the clarified fixture.")
+    assert code == 0, updated
+
+    # Acceptance rejects the completion before any write, with or without the Turn.
+    for scope in ((), ("--turn-instance-id", cli.TURN_ID)):
+        code, rejected = run(*complete, *scope, cwd=project)
+        assert code == 1 and rejected.get("error_code") == "goal_acceptance_stale", rejected
+        assert "held by the prepared lease" not in rejected["error"], rejected
+
+
+@pytest.mark.parametrize("provider", ["file"])
+def test_unscoped_completion_guard_reads_the_retry_workspace_and_fails_open(tmp_path, monkeypatch, provider):
+    from argparse import Namespace
+
+    from loopx.cli_commands import todo_settlement
+    from loopx.control_plane.todos import completion_validation
+
+    project, workspace, runtime, registry, _, repository, _ = _repository_turn(tmp_path, monkeypatch, provider)
+    args = Namespace(goal_id=cli.GOAL_ID, todo_id=cli.TODO_ID, agent_id=cli.AGENT_ID)
+
+    def holding():
+        return todo_settlement._unsettled_turn_holding_todo(args, registry_path=registry, runtime_root=runtime)
+
+    monkeypatch.chdir(workspace)
+    assert holding()[3] is None
+    monkeypatch.chdir(project)
+    assert holding()[3] == ("workspace_receipt_mismatch", repository)
+
+    # An unreadable workspace is a failed read before any write: complete as before.
+    def unreadable(**_kwargs):
+        raise RuntimeError("TypeScript delivery workspace result shape mismatch")
+
+    monkeypatch.setattr(completion_validation, "completion_validation_workspace_status", unreadable)
+    assert holding() is None
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

@@ -14,6 +14,7 @@ from ..capabilities.todo_replan_cadence.machine_defaults import (
 from ..control_plane.agents.capability_gate import (
     runtime_capabilities_for_cli_projection,
 )
+from ..control_plane.agents.workspace_guard import capture_delivery_workspace
 from ..control_plane.capability_hooks import PostWritebackHookRegistration
 from ..control_plane.coordination.local_authority import (
     read_canonical_todo_fields_if_promoted,
@@ -74,18 +75,27 @@ def _read_todo_turn_settlement(
     return readback
 
 
+def _turn_completion_delivery_workspace() -> dict[str, Any] | None:
+    """Snapshot the caller's worktree for a Turn-scoped completion that precedes its writeback."""
+    return capture_delivery_workspace(
+        Path.cwd(),
+        peer_independent_worktree_required=True,
+        repository_source="todo.complete.turn_settlement",
+    )
+
+
 def _unsettled_turn_holding_todo(
     args: argparse.Namespace,
     *,
     registry_path: Path,
     runtime_root: Path,
-) -> tuple[str, str, list[str]] | None:
+) -> tuple[str, str, list[str], tuple[str, str] | None] | None:
     """Name the agent's open Turn whose prepared lease an unscoped completion would release.
 
     An unscoped `todo complete` releases the hard lease without writing a
     Turn-scoped completion receipt, so the Turn that prepared that lease can no
-    longer settle. Return `(turn_instance_id, agent_id, missing_receipts)` only
-    when all of these hold:
+    longer settle. Return `(turn_instance_id, agent_id, missing_receipts,
+    workspace_blocker)` only when all of these hold:
     - the agent holds the Todo's live hard lease;
     - the two-stage closeout owner names the agent's newest unsettled Turn,
       bound to this advancement Todo (a monitor cycle closes by its lifecycle,
@@ -95,13 +105,18 @@ def _unsettled_turn_holding_todo(
       the Turn passes its first-writeback lease check. A later generation is
       left alone: whether the Turn can take it over depends on the full
       completed-lease takeover rule, which this check does not duplicate;
-    - the Todo declares no `task_repository`. Before the first writeback,
-      Turn-scoped completion validation of such a Todo requires an independent
-      git worktree, so the retry could fail where an unscoped completion would not;
     - the Goal is not stopped (a stopped Goal owes no prior-Turn closeout, and
       its Turns can no longer write back), the request targets an agent Todo,
       and it does not hand the claim to another agent (the Turn's first
-      writeback then finds no retired lease proof).
+      writeback then finds no retired lease proof);
+    - Goal acceptance does not already block the Todo's completion.
+    `workspace_blocker` is `(status, task_repository)` when the Todo declares a
+    `task_repository`, its completion runs validation (its own declared check
+    or Goal acceptance criteria bound to it), and the validation-workspace
+    owner would reject the caller's directory for the Turn-scoped retry: before
+    its first writeback that retry validates in a clean independent git
+    worktree of the repository. The completion is still refused, since it would
+    strand the Turn from any directory; the caller names the worktree first.
     The check is best effort: its queries are read-only and run before any
     write, so a query that is unavailable, times out, or finds unreadable or
     conflicting history fails open. The completion then proceeds as it would
@@ -114,6 +129,9 @@ def _unsettled_turn_holding_todo(
         agent_holds_live_hard_lease,
     )
     from ..control_plane.quota.unsettled_host_turn import owed_host_turn_recovery
+    from ..control_plane.todos.completion_validation import (
+        completion_validation_workspace_status,
+    )
     from ..control_plane.todos.contract import normalize_todo_claimed_by
     from ..control_plane.todos.list_readback import list_goal_todos
 
@@ -144,7 +162,12 @@ def _unsettled_turn_holding_todo(
             state_file=Path(args.state_file).expanduser() if getattr(args, "state_file", None) else None,
             runtime_root_arg=str(runtime_root),
         ).get("todo")
-        if not isinstance(todo, dict) or todo.get("task_repository"):
+        if not isinstance(todo, dict):
+            return None
+        acceptance = todo.get("goal_acceptance_guard")
+        if isinstance(acceptance, dict) and acceptance.get("allowed") is False:
+            # Goal acceptance rejects this completion before any write, with
+            # or without the Turn, so the lease stays; leave that error to it.
             return None
         recovery = owed_host_turn_recovery(
             registry_path=registry_path,
@@ -185,11 +208,36 @@ def _unsettled_turn_holding_todo(
             )
         ):
             return None
+        workspace_blocker = None
+        task_repository = todo.get("task_repository")
+        if task_repository and (
+            todo.get("completion_validation_required") is True
+            or isinstance(acceptance, dict)
+        ):
+            # The snapshot the Turn-scoped completion takes before its first
+            # writeback, judged by the owner that will validate the retry.
+            status = completion_validation_workspace_status(
+                registry_path=registry_path,
+                goal_id=args.goal_id,
+                task_repository=str(task_repository),
+                delivery_workspace=_turn_completion_delivery_workspace(),
+                validation_workspace_path=Path.cwd(),
+            )
+            if status == "workspace_unavailable":
+                # No Goal repository: validation fails with or without the Turn.
+                return None
+            if status is not None:
+                workspace_blocker = (status, str(task_repository))
     except (OSError, RuntimeError, TypeError, ValueError):
         # Read-only and before any write, as in the execution-preparation read.
         return None
     missing = recovery.get("missing_receipts")
-    return turn_instance_id, agent_id, [str(name) for name in missing] if isinstance(missing, list) else []
+    return (
+        turn_instance_id,
+        agent_id,
+        [str(name) for name in missing] if isinstance(missing, list) else [],
+        workspace_blocker,
+    )
 
 
 def _completion_settlement_error(
