@@ -177,6 +177,56 @@ def test_windows_job_finish_failure_still_releases_launch_resources(
     assert not marker.exists()
 
 
+def _shared_job_members(name: str) -> set[int]:
+    """Observe process identity, not only the Job's accounting counter."""
+    import ctypes
+    from ctypes import wintypes
+
+    from loopx.control_plane.turn_driver.windows_host_job import _checked, _kernel
+
+    class ProcessIds(ctypes.Structure):
+        _fields_ = [
+            ("assigned", wintypes.DWORD),
+            ("returned", wintypes.DWORD),
+            ("pids", ctypes.c_size_t * 64),
+        ]
+
+    handle = _checked(_kernel.OpenJobObjectW(0x0004, False, name))
+    try:
+        info = ProcessIds()
+        # JobObjectBasicProcessIdList = 3; the fixture expects at most three.
+        _checked(_kernel.QueryInformationJobObject(handle, 3, ctypes.byref(info), ctypes.sizeof(info), None))
+        assert info.assigned == info.returned <= len(info.pids), "Incomplete Job membership snapshot"
+        return set(info.pids[:info.returned])
+    finally:
+        _checked(_kernel.CloseHandle(handle))
+
+
+def _job_membership_mismatch(name: str, expected: set[int]) -> str | None:
+    from loopx.control_plane.turn_driver.windows_host_job import active_job_processes
+
+    actual = _shared_job_members(name)
+    count = active_job_processes(name)
+    if actual == expected and count == len(expected):
+        return None
+    unexpected = {}
+    for pid in sorted(actual - expected):
+        try:
+            result = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=3,
+            )
+            unexpected[pid] = result.stdout.strip() or result.stderr.strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            unexpected[pid] = str(exc)
+    detail = (
+        f"expected={sorted(expected)}, actual={sorted(actual)}, "
+        f"accounting_count={count}, unexpected_images={unexpected}"
+    )
+    print(detail, flush=True)
+    return detail
+
+
 def test_shared_oar_job_lives_with_daemon_after_launcher_exits(tmp_path: Path) -> None:
     from loopx.control_plane.runtime.node_probe import probe_node
     from loopx.control_plane.turn_driver.windows_host_job import active_job_processes
@@ -237,20 +287,26 @@ if (role === 'daemon') {
                              encoding="utf-8", errors="replace", timeout=15)
     daemon_pid, name = json.loads(started.stdout)
     drained = False
+    mismatches: list[str] = []
     try:
         deadline = time.monotonic() + 8
         while not daemon_pid_file.exists() and time.monotonic() < deadline:
             time.sleep(.02)
         assert daemon_pid_file.exists(), "Daemon did not survive launcher exit"
         assert int(daemon_pid_file.read_text()) == daemon_pid, "Launcher did not attach the actual Node process"
-        assert active_job_processes(name) == 1
+        initial = _job_membership_mismatch(name, {daemon_pid})
+        if initial is not None:
+            mismatches.append("after launcher exit: " + initial)
         ready.touch()
         deadline = time.monotonic() + 8
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(.02)
         assert marker.exists(), "Second client's work never executed"
-        assert len({daemon_pid, int(host_pid.read_text()), int(child_pid.read_text())}) == 3
-        assert active_job_processes(name) == 3
+        expected = {daemon_pid, int(host_pid.read_text()), int(child_pid.read_text())}
+        assert len(expected) == 3
+        running = _job_membership_mismatch(name, expected)
+        if running is not None:
+            mismatches.append("after second-client work: " + running)
         stop.touch()
         deadline = time.monotonic() + 5
         while active_job_processes(name) not in (0, None) and time.monotonic() < deadline:
@@ -260,6 +316,9 @@ if (role === 'daemon') {
         time.sleep(.2)
         assert marker.read_bytes() == before, "A descendant escaped the Job and continued writing"
         drained = True
+        # Do not let a count mismatch prevent exercising descendant cleanup.
+        # Still fail qualification if either exact membership check failed.
+        assert not mismatches, "\n".join(mismatches)
     finally:
         stop.touch()
         if not drained:
