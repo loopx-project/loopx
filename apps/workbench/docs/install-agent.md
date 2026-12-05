@@ -55,7 +55,7 @@ LOOCHAT_LOOPX_REGISTRY=/path/to/registry.global.json
 通过 `--env-file` 和 `--state-dir` 复用安装器的配置与数据。
 `status` 只读；`stop` 不删除数据，有正在运行的会话时需等结束或明确加 `--force`。
 
-从本仓库构建的 CLI 首次启动时会查找当前运行时的全局 Goal 注册表（默认 `~/.loopx/registry.global.json`）。它将活跃 Goal 的本地目录和启动目录与现有本机 Core 的项目授权核对。已登记的活跃 Goal 位于 Core 授予 `workspace_write` 的项目之内时，Workbench 会列出该 Goal 的具体目录。仅登记的 Goal 可在 Goal 列表中查看。开发源码检出可作为默认项目，显式只读授权仍优先。安装版本找不到可写项目时使用状态目录下的 `data/scratch`。
+从本仓库构建的 CLI 首次启动时会查找当前运行时的全局 Goal 注册表（默认 `~/.loopx/registry.global.json`）。它将活跃 Goal 的本地目录和启动目录与现有本机 Core 的项目授权核对。已登记的活跃 Goal 位于 Core 授予 `workspace_write` 的项目之内时，Workbench 会列出该 Goal 的具体目录。仅登记的 Goal 可在 Goal 列表中查看。每次新的工作台请求都会按 Core 当前授权核对候选目录；撤回项目写授权后，目录会从项目列表移除。Core 不可用时仅保留显式选择的目录和工作台自身目录。开发源码检出在 Core 可达且未接管其授权时可作为默认项目。安装版本找不到可写项目时使用状态目录下的 `data/scratch`。
 
 要手动选择目录，可以运行 `loopx workbench start --workdir ./project-a --workdir ./project-b --registry ./goals.json`。CLI 会保存显式选择，重启后继续使用。需要切换时先停止该 Workbench，再用新的参数启动。已有配置文件里的 `LOOCHAT_WORKDIRS` 和 `LOOCHAT_LOOPX_REGISTRY` 也可继续使用，显式 CLI 选择优先。
 

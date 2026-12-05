@@ -83,14 +83,16 @@ test('stopped launches follow the active release and retain saved external pins'
     // Even when discovery supplies a real project, it is not a static Core grant.
     const discovery = join(app(active), 'packages/daemon/dist/adapters/loopx');
     mkdirSync(discovery, { recursive: true });
-    writeFileSync(join(discovery, 'core.js'), 'export const discoverWorkbenchRoots = async (_cli, _core, _checkout, candidates) => candidates;');
+    writeFileSync(join(discovery, 'core.js'), 'export const workbenchCandidates = async (_cli, checkout, candidates) => ({ checkout, registered: [], candidates });');
     const selected = realpathSync(join(root, 'development'));
     const options = { action: 'start' as const, sourceRoot: active, appDir: app(active), discoveryCwd: selected };
     const inferred = await prepareLaunch(state, options);
-    assert.ok(inferred.env.LOOCHAT_WORKDIRS!.split(',').includes(selected));
+    assert.ok(JSON.parse(inferred.env.LOOCHAT_WORKDIR_DISCOVERY!).candidates.includes(selected));
+    assert.equal(inferred.env.LOOCHAT_WORKDIRS, join(state, 'data', 'scratch'));
     assert.deepEqual(inferred.coreScanRoots, []);
     const explicit = await prepareLaunch(state, { ...options, workdirs: [selected] });
     assert.deepEqual(explicit.coreScanRoots, [selected]);
+    assert.equal(explicit.env.LOOCHAT_WORKDIR_DISCOVERY, undefined);
     writeFileSync(join(state, '.env'), 'LOOCHAT_WORKDIRS=' + selected);
     assert.deepEqual((await prepareLaunch(state, options)).coreScanRoots, [selected]);
   } finally {

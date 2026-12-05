@@ -30,6 +30,7 @@ import { Scheduler } from './scheduler.js';
 import { Store } from './store.js';
 import { TerminalManager } from './terminals.js';
 import { ThreadManager } from './threads.js';
+import { currentWorkbenchRoots } from './adapters/loopx/core.js';
 import { Workdirs } from './workdirs.js';
 import { BorrowingService } from './borrowing.js';
 import { borrowingServer } from './borrowing-server.js';
@@ -132,7 +133,9 @@ async function main(): Promise<void> {
   }) : null;
   // Directories added from the page are kept next to the hub's data; threads in no project work in
   // a scratch area there too.
-  const dirs = new Workdirs(workdirs, join(config.dataDir, 'workdirs.json'), join(config.dataDir, 'scratch'));
+  const discovery = process.env.LOOCHAT_WORKDIR_DISCOVERY;
+  const dirs = new Workdirs(discovery ? [] : workdirs, join(config.dataDir, 'workdirs.json'), join(config.dataDir, 'scratch'),
+    discovery ? currentWorkbenchRoots(JSON.parse(discovery)) : undefined);
   const manager = new ThreadManager(store, adapters, dirs, new AttachmentStore(config.dataDir), () => registry.list().map((item) => {
     const activeLogin = registry.activeLogin(item.id);
     return activeLogin ? { ...item, activeLogin } : item;

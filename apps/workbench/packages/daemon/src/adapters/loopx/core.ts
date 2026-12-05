@@ -73,16 +73,38 @@ function* directoryAndParents(path: string): Generator<string> {
   }
 }
 
-/** Match local paths to opaque Core grants. Never turn an HTTP label into a host path. */
-export async function discoverWorkbenchRoots(cli: LoopxCli, core: URL, checkout: string, candidates: string[]): Promise<string[]> {
-  const localCore = ['127.0.0.1', 'localhost', '[::1]'].includes(core.hostname) && core.protocol === 'http:';
-  const [goals, response] = await Promise.all([
-    registeredGoals(cli).catch(() => []),
-    localCore ? coreJson<{ projects: CoreProject[] }>('/api/chat/projects', { timeoutMs: 1800, redirect: 'error' }, core).catch(() => null) : null,
-  ]);
-  const projects = Array.isArray(response?.projects) ? response.projects : [];
-  const grants = new Map(projects.filter(p => typeof p?.goal_workspace_ref === 'string').map(p => [p.goal_workspace_ref, p.grant]));
-  const registered = new Set(goals.filter(g => g?.status === 'active' && typeof g.repo === 'string').map(g => g.repo!));
+export interface WorkbenchCandidates {
+  checkout: string;
+  registered: string[];
+  candidates: string[];
+}
+
+export async function workbenchCandidates(cli: LoopxCli, checkout: string, candidates: string[]): Promise<WorkbenchCandidates> {
+  const goals = await registeredGoals(cli).catch(() => []);
+  const registered = goals.flatMap(g => g?.status === 'active' && typeof g.repo === 'string' ? [g.repo] : []);
+  return { checkout, registered: [...new Set(registered)], candidates: [...new Set(candidates)] };
+}
+
+/** Candidate paths are local. The Core owns their current grants. */
+export function currentWorkbenchRoots(discovery: WorkbenchCandidates, core = coreUrl()): () => Promise<string[]> {
+  const { checkout, candidates } = discovery;
+  const registered = new Set(discovery.registered);
+  let checkoutFallback = true;
+  return async () => {
+    if (!['127.0.0.1', 'localhost', '[::1]'].includes(core.hostname) || core.protocol !== 'http:') return [];
+    const response = await coreJson<{ projects: CoreProject[] }>('/api/chat/projects', { timeoutMs: 1800, redirect: 'error' }, core).catch(() => null);
+    if (!Array.isArray(response?.projects)) return [];
+    const grants = new Map(response.projects.filter(p => typeof p?.goal_workspace_ref === 'string').map(p => [p.goal_workspace_ref, p.grant]));
+    // Once Core has governed the checkout, removing its grant must not restore the developer fallback.
+    for (const dir of directoryAndParents(realPath(checkout))) {
+      if (grants.has(workspaceRef(dir))) checkoutFallback = false;
+    }
+    return matchWorkbenchRoots(checkout, candidates, registered, grants, checkoutFallback);
+  };
+}
+
+function matchWorkbenchRoots(checkout: string, candidates: string[], registered: Set<string>,
+  grants: Map<string | undefined, string | undefined>, checkoutFallback: boolean): string[] {
   const result = new Set<string>();
   const restrictedAncestors = new Set<string>();
   const homeAndParents = new Set(directoryAndParents(realPath(homedir())));
@@ -108,7 +130,7 @@ export async function discoverWorkbenchRoots(cli: LoopxCli, core: URL, checkout:
         }
         if (dir === real || registered.has(path)) writable = true;
       }
-      if (!restricted && (writable || (path === checkout && existsSync(join(real, '.git'))))) result.add(real);
+      if (!restricted && (writable || (checkoutFallback && path === checkout && existsSync(join(real, '.git'))))) result.add(real);
     } catch { /* A removed or inaccessible local candidate is not an available workspace. */ }
   }
   return [...result].filter(dir => !restrictedAncestors.has(dir));
