@@ -645,6 +645,14 @@ def test_steward_dsh_deadline_persists_timed_out_without_committing_partial_answ
         model="fixture-model", reasoning_effort="high", timeout_sec=1.0,
         runtime_bin=str(binary), oar_client=client,
     )
+    # Exercise a dispatched turn even when cold startup takes the entire turn budget.
+    opened = client.open_session(turn_host_adapter.build_oar_dsh_session_params(
+        provider=adapter.provider, model=adapter.model, reasoning_effort=adapter.reasoning_effort,
+        workspace=tmp_path, dsh_home=tmp_path / "dsh-home", max_tokens=None, cordis=None,
+        runtime_bin=str(binary), env=chat_dsh.STEWARD_SEGMENT_ENV,
+    ))
+    adapter._oar_session_key = str(opened["session_key"])
+    adapter.session_id = str(opened["native_session_id"])
     store = ChatSessionStore(tmp_path / "chat")
     controller = ChatRuntimeController(store=store, codex_bin="unused")
     session = store.create_session(goal_id="sample", agent_id="dsh", adapter_kind="deepseek_harness_segment",
@@ -660,8 +668,7 @@ def test_steward_dsh_deadline_persists_timed_out_without_committing_partial_answ
         assert saved.get("response") is None
         kinds = [row["kind"] for row in store.events_after(sid, turn["turn_id"], None)]
         assert "answer.final" not in kinds
-        session_key = client.list_sessions()["sessions"][0]["session_key"]
-        records = client.read_records(session_key)["records"]
+        records = client.read_records(str(opened["session_key"]))["records"]
         assert ("Unfinished response." in json.dumps(records)) == (turn_behavior == "partial")
         assert not adapter.history
     finally:
