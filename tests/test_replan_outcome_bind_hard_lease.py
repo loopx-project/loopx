@@ -932,6 +932,234 @@ def test_blocked_published_successor_repairs_outcome_binding_preserving_blocked_
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_archived_published_successor_repairs_outcome_binding_preserving_archive_without_duplicate_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Completing and archiving a published successor before records migration must repair outcome binding without reopening or mutating the archived Todo."""
+    runtime, registry, succ_id, locator_path = _run_capacity_rejected_periodic_replan(
+        tmp_path, monkeypatch, provider=provider, turn_prefix="cap-archived-replan",
+    )
+
+    rc_claim, claim_out = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "claim", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+        "--agent-id", "codex-fixture", "--claimed-by", "codex-fixture",
+        "--task-lease-idempotency-key", f"claim-archived-succ-{provider}",
+    ])
+    assert rc_claim == 0 and claim_out.get("ok") is True, claim_out
+    lease_ver = str(claim_out["lease"]["version"])
+
+    rc_done, done_out = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "complete", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+        "--role", "agent", "--agent-id", "codex-fixture", "--claimed-by", "codex-fixture",
+        "--evidence", "Completed optimization slice before outcome storage migration.",
+        "--note", "Verified exact output.",
+        "--no-follow-up",
+        "--task-lease-idempotency-key", f"claim-archived-succ-{provider}",
+        "--task-lease-expected-version", lease_ver,
+    ])
+    assert rc_done == 0 and done_out.get("ok") is True, done_out
+
+    rc_arch, arch_out = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "archive-completed", "--goal-id", "loopx-turn-fixture",
+        "--max-active-done", "0", "--execute",
+    ])
+    assert rc_arch == 0 and arch_out.get("ok") is True, arch_out
+
+    _, active_pre = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture",
+    ])
+    assert all(t["todo_id"] != succ_id for t in active_pre["todos"])
+
+    _, exact_pre = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id, "--include-archived",
+    ])
+    assert exact_pre["todo"]["archive_state"] == "archive"
+    assert exact_pre["todo"]["status"] == "done"
+    todo_snapshot_pre = exact_pre["todo"]
+    todo_read_model_pre = exact_pre["authority_read"]["todo_read_model"]
+    rev_pre = exact_pre["authority_read"]["provider_revision"]
+
+    # Before storage_format migration: reconciliation keeps locator, leaves outcome unbound, and preserves archived Todo.
+    reconciled_pre = reconcile_settled_replan_successors(
+        registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        goal_id="loopx-turn-fixture", agent_id="codex-fixture",
+    )
+    assert reconciled_pre == []
+    assert locator_path.is_file()
+
+    _, exact_pre_after_reconcile = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id, "--include-archived",
+    ])
+    assert exact_pre_after_reconcile["authority_read"]["provider_revision"] == rev_pre
+
+    pre_acc = cast(
+        dict[str, Any],
+        public_goal_acceptance(
+            inspect_goal_acceptance(registry_path=registry, goal_id="loopx-turn-fixture", runtime_root=str(runtime))
+        ),
+    )
+    primary_pre = next(
+        o for o in pre_acc["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
+        if o["id"] == "outcome_primary"
+    )
+    assert succ_id not in primary_pre["todo_ids"]
+
+    refine_goal_outcome(
+        registry_path=registry,
+        goal_id="loopx-turn-fixture",
+        refinement={"outcome_id": "outcome_primary", "storage_format": "records"},
+        expected_provider_revision=str(pre_acc["provider_revision"]),
+        operation_id="migrate-to-records-archived",
+        runtime_root=str(runtime),
+        execute=True,
+    )
+
+    # First post-migration reconciliation binds the archived successor, removes locator, and leaves Todo untouched.
+    reconciled_first = reconcile_settled_replan_successors(
+        registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        goal_id="loopx-turn-fixture", agent_id="codex-fixture",
+    )
+    assert reconciled_first == [succ_id]
+    assert not locator_path.exists()
+
+    _, active_after = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture",
+    ])
+    assert all(t["todo_id"] != succ_id for t in active_after["todos"])
+
+    _, exact_1 = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id, "--include-archived",
+    ])
+    assert exact_1["todo"]["archive_state"] == "archive"
+    assert exact_1["todo"]["status"] == "done"
+    assert exact_1["todo"] == todo_snapshot_pre
+    assert exact_1["authority_read"]["todo_read_model"] == todo_read_model_pre
+    todo_rev_1 = exact_1["authority_read"]["provider_revision"]
+
+    acc_1 = cast(
+        dict[str, Any],
+        public_goal_acceptance(
+            inspect_goal_acceptance(registry_path=registry, goal_id="loopx-turn-fixture", runtime_root=str(runtime))
+        ),
+    )
+    primary_1 = next(
+        o for o in acc_1["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
+        if o["id"] == "outcome_primary"
+    )
+    assert succ_id in primary_1["todo_ids"]
+    acc_rev_1 = str(acc_1["provider_revision"])
+
+    # Repeated reconciliation performs zero additional writes on Todos or Outcomes.
+    reconciled_second = reconcile_settled_replan_successors(
+        registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        goal_id="loopx-turn-fixture", agent_id="codex-fixture",
+    )
+    assert reconciled_second == []
+
+    _, exact_2 = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id, "--include-archived",
+    ])
+    assert exact_2["authority_read"]["provider_revision"] == todo_rev_1
+    acc_2 = cast(
+        dict[str, Any],
+        public_goal_acceptance(
+            inspect_goal_acceptance(registry_path=registry, goal_id="loopx-turn-fixture", runtime_root=str(runtime))
+        ),
+    )
+    assert str(acc_2["provider_revision"]) == acc_rev_1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_archived_successor_outcome_repair_enforces_goal_agent_obligation_and_committed_turn_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Archived successor outcome repair must enforce Goal, Agent, obligation, and committed Turn verification."""
+    runtime, registry, succ_id, locator_path = _run_capacity_rejected_periodic_replan(
+        tmp_path, monkeypatch, provider=provider, turn_prefix="cap-arch-guard",
+    )
+
+    rc_claim, claim_out = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "claim", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+        "--agent-id", "codex-fixture", "--claimed-by", "codex-fixture",
+        "--task-lease-idempotency-key", f"claim-arch-guard-{provider}",
+    ])
+    assert rc_claim == 0 and claim_out.get("ok") is True, claim_out
+    rc_done, done_out = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "complete", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+        "--role", "agent", "--agent-id", "codex-fixture", "--claimed-by", "codex-fixture",
+        "--evidence", "Completed slice.", "--note", "Done.", "--no-follow-up",
+        "--task-lease-idempotency-key", f"claim-arch-guard-{provider}",
+        "--task-lease-expected-version", str(claim_out["lease"]["version"]),
+    ])
+    assert rc_done == 0 and done_out.get("ok") is True, done_out
+    rc_arch, arch_out = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "archive-completed", "--goal-id", "loopx-turn-fixture",
+        "--max-active-done", "0", "--execute",
+    ])
+    assert rc_arch == 0 and arch_out.get("ok") is True, arch_out
+
+    pre_acc = cast(
+        dict[str, Any],
+        public_goal_acceptance(
+            inspect_goal_acceptance(registry_path=registry, goal_id="loopx-turn-fixture", runtime_root=str(runtime))
+        ),
+    )
+    refine_goal_outcome(
+        registry_path=registry,
+        goal_id="loopx-turn-fixture",
+        refinement={"outcome_id": "outcome_primary", "storage_format": "records"},
+        expected_provider_revision=str(pre_acc["provider_revision"]),
+        operation_id="migrate-to-records-arch-guard",
+        runtime_root=str(runtime),
+        execute=True,
+    )
+
+    orig_locator_bytes = locator_path.read_bytes()
+    orig_locator = json.loads(orig_locator_bytes.decode("utf-8"))
+    j_path = turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=str(orig_locator["turn_key"]))
+    orig_journal_bytes = j_path.read_bytes()
+    orig_journal = json.loads(orig_journal_bytes.decode("utf-8"))
+
+    for bad_locator in (
+        {**orig_locator, "goal_id": "other-goal"},
+        {**orig_locator, "agent_id": "other-agent"},
+        {**orig_locator, "replan_obligation_id": "replan-ffffffffffffffff"},
+    ):
+        locator_path.write_text(json.dumps(bad_locator, indent=2) + "\n", encoding="utf-8")
+        assert reconcile_settled_replan_successors(
+            registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+            goal_id="loopx-turn-fixture",
+        ) == []
+
+    locator_path.write_bytes(orig_locator_bytes)
+    j_path.write_text(json.dumps({**orig_journal, "status": "failed"}, indent=2) + "\n", encoding="utf-8")
+    assert reconcile_settled_replan_successors(
+        registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        goal_id="loopx-turn-fixture", agent_id="codex-fixture",
+    ) == []
+    assert locator_path.is_file()
+
+    j_path.write_bytes(orig_journal_bytes)
+    assert reconcile_settled_replan_successors(
+        registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        goal_id="loopx-turn-fixture", agent_id="codex-fixture",
+    ) == [succ_id]
+    assert not locator_path.exists()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("handoff_mode", ["hard_lease", "soft_claim"])
 def test_writeback_abort_preserves_concurrently_blocked_successor_across_claim_modes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, handoff_mode: str,

@@ -518,6 +518,7 @@ def _read_candidate_todo_with_revision(
     goal_id: str,
     todo_id: str,
     status: str | None = "deferred",
+    include_archived: bool = False,
 ) -> tuple[Mapping[str, Any] | None, str | None]:
     if not todo_id:
         return None, None
@@ -528,6 +529,7 @@ def _read_candidate_todo_with_revision(
         status=status,
         todo_id=todo_id,
         runtime_root_arg=runtime_root_arg,
+        include_archived=include_archived,
         read_scope="active",
         include_acceptance=False,
     )
@@ -539,14 +541,21 @@ def _read_candidate_todo_with_revision(
     )
     todo = listed.get("todo")
     if isinstance(todo, Mapping):
-        matched = todo if todo.get("todo_id") == todo_id and todo.get("archive_state") != "archive" else None
+        matched = (
+            todo
+            if todo.get("todo_id") == todo_id
+            and (include_archived or todo.get("archive_state") != "archive")
+            else None
+        )
         return matched, provider_revision
     todos = listed.get("todos") or []
     matched = next(
         (
             t
             for t in todos
-            if isinstance(t, Mapping) and t.get("todo_id") == todo_id and t.get("archive_state") != "archive"
+            if isinstance(t, Mapping)
+            and t.get("todo_id") == todo_id
+            and (include_archived or t.get("archive_state") != "archive")
         ),
         None,
     )
@@ -587,12 +596,16 @@ def _is_published_replan_successor_candidate(
     todo: Mapping[str, Any] | None,
     *,
     replan_obligation_id: str | None = None,
+    include_archived: bool = False,
 ) -> bool:
+    if not isinstance(todo, Mapping) or todo.get("role") != "agent":
+        return False
+    is_archived = todo.get("archive_state") == "archive"
+    if is_archived and not include_archived:
+        return False
     return (
-        isinstance(todo, Mapping)
-        and todo.get("role") == "agent"
-        and todo.get("archive_state") != "archive"
-        and todo.get("status") in {"open", "deferred", "blocked", "done"}
+        todo.get("status") in {"open", "deferred", "blocked", "done"}
+        and (not is_archived or todo.get("done") is True or todo.get("status") == "done")
         and not _is_staged_deferred_candidate(todo)
         and bool(todo.get("replan_obligation_id"))
         and (replan_obligation_id is None or todo.get("replan_obligation_id") == replan_obligation_id)
@@ -706,6 +719,7 @@ def publish_settled_replan_successor(
         goal_id=settlement_identity.goal_id,
         todo_id=target_id,
         status="deferred" if dry_run else None,
+        include_archived=not dry_run,
     )
     if not isinstance(current, Mapping):
         return None
@@ -716,7 +730,9 @@ def publish_settled_replan_successor(
         goal_id=settlement_identity.goal_id,
     )
     if not dry_run and _is_published_replan_successor_candidate(
-        current, replan_obligation_id=settlement_identity.replan_obligation_id
+        current,
+        replan_obligation_id=settlement_identity.replan_obligation_id,
+        include_archived=True,
     ):
         resolved_oid = _requested_outcome_id_from_journal_or_locator(
             effective_runtime,
@@ -736,10 +752,14 @@ def publish_settled_replan_successor(
             turn_key=turn_key,
             resolved_oid=resolved_oid,
             todo_changed=False,
-            todo_opened=current.get("status") == "open",
+            todo_opened=(
+                current.get("status") == "open"
+                and current.get("archive_state") != "archive"
+            ),
         )
     if (
-        current.get("status") != "deferred"
+        current.get("archive_state") == "archive"
+        or current.get("status") != "deferred"
         or current.get("resume_when") != STAGED_REPLAN_SUCCESSOR_RESUME_WHEN
         or not expected_provider_revision
     ):
@@ -933,9 +953,12 @@ def reconcile_settled_replan_successors(
                 goal_id=goal_id,
                 todo_id=loc_todo_id,
                 status=None,
+                include_archived=True,
             )
             if _is_published_replan_successor_candidate(
-                published_todo, replan_obligation_id=str(loc_doc["replan_obligation_id"])
+                published_todo,
+                replan_obligation_id=str(loc_doc["replan_obligation_id"]),
+                include_archived=True,
             ):
                 assert isinstance(published_todo, Mapping)
                 candidates_by_id[loc_todo_id] = published_todo
