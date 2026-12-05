@@ -168,6 +168,61 @@ test("selected Todo append proofs require an exact current-source prefix", () =>
     {pointer: address, prefix_bytes: Buffer.byteLength(note)}), undefined);
 });
 
+test("ready native work reuses exact Todo requirements with the same authoritative source", () => {
+  const text = "Preserve the exact validation and stop requirements. ".repeat(60);
+  const taskId = "todo-1";
+  const identity = {effect_id: "effect-1", todo_id: taskId};
+  const context = {
+    ok: true, should_run: true, goal_id: "goal-1", registry: "registry", runtime_root: "runtime",
+    effective_action: "normal_run", normal_delivery_allowed: true,
+    selected_todo: {todo_id: taskId}, heartbeat_receipt: {settlement_identity: identity},
+    interaction_contract: {
+      schema_version: "loopx_interaction_contract_v0",
+      agent_channel: {delivery_allowed: true, work_context: {selected_todo_text_verified: true, sources: [{
+        source: "selected_todo", content: {ok: true, matched: true, ambiguous: false,
+          source: "provider", todo: {todo_id: taskId, text},
+          authority_read: {decision_read_from_provider: true, legacy_fallback_used: false,
+            source_authority: "provider", provider_revision: "rev-1"}},
+      }]}},
+      cli_channel: {
+        execution_preparation: {state: "ready", todo_id: taskId, lease_epoch: 1},
+        settlement_plan: {schema_version: "quota_settlement_plan_v2", identity, ordered_steps: []},
+      },
+    },
+  };
+  const path = ["interaction_contract", "agent_channel", "work_context", "sources", 0, "content", "todo", "text"];
+  const address = "/" + path.join("/");
+  const seen = contextReadSectionDigests({context}, [path.slice(0, -1)]);
+  assert.match(seen[address], /^[a-f0-9]{64}$/);
+  const opened = (current: typeof context, observed = seen) => {
+    const request = {
+      scope: {goal_id: "goal-1", agent_id: "agent-1", session_id: "session-1", context_epoch: "epoch-1"},
+      capture_id: "capture-2", surface: "quota_packet", context: current,
+      include_initial_read_plan: true, observe_first_read: true, consumed_pointers: observed,
+      native_projection: {path: "capture.json", sha256: "a".repeat(64)},
+    };
+    const {changes} = prepareProgressiveContextDelivery(request, [], ["ok", "effective_action", "selected_todo"]) as {
+      changes: {path: (string | number)[]; value?: unknown}[];
+    };
+    return changes.filter(edit => edit.path[0] === "observed_first_read");
+  };
+  const current = structuredClone(context);
+  current.interaction_contract.cli_channel.execution_preparation.lease_epoch = 2;
+  current.interaction_contract.agent_channel.work_context.sources[0]!.content.authority_read.provider_revision = "rev-2";
+  const retained = opened(current).find(edit => edit.path.at(-1) === "reused");
+  assert.deepEqual(retained?.value, {[address]: seen[address]});
+  assert.deepEqual(opened(current, {}), []);
+  current.interaction_contract.agent_channel.work_context.sources[0]!.content.todo.text += " New mandatory condition.";
+  assert.deepEqual(opened(current), []); // Never append or reuse partial requirements.
+  current.interaction_contract.agent_channel.work_context.sources[0]!.content.todo.text = text;
+  assert.deepEqual(opened({...current, runtime_root: "other-runtime"}), []);
+  current.interaction_contract.cli_channel.execution_preparation.state = "claim_required";
+  assert.deepEqual(opened(current), []);
+  current.interaction_contract.cli_channel.execution_preparation.state = "ready";
+  current.interaction_contract.cli_channel.settlement_plan.schema_version = "future_plan";
+  assert.deepEqual(opened(current), []);
+});
+
 test("exact repeated Todo rows preserve membership without collapsing distinct evidence or revisions", () => {
   const row = {schema_version: "todo_item_v0", todo_id: "same-title", text: "Shared title.",
     note: "Keep this complete final constraint. ".repeat(20), content_revision: "revision:one",
