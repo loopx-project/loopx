@@ -5,7 +5,7 @@ import {
 import { leaseEpoch } from "../work_items/task_lease_record.ts";
 import { capturedContextSelection } from "./context_selection.ts";
 import {
-  contextReadSectionDigests, inlineNormalWorkOpening, initialContextReadPointers, normalWorkReadContext,
+  contextReadSectionDigests, inlineNormalWorkOpening, pendingInboxSettlementSelectors, initialContextReadPointers, normalWorkReadContext,
   prepareProgressiveContext, prepareProgressiveContextDelivery, progressiveContextPlan,
   type PreparationScopeDetail, type ReusableExactBody,
 } from "./progressive_context.ts";
@@ -1636,7 +1636,10 @@ function capturedDecisionSelection(request: JsonObject): JsonObject {
     );
   })() : []);
   const opening = context && selection.initial_read_plan ? readyWorkOpening(context) : undefined;
-  return opening ? {...selection, inline_opening: opening} : selection;
+  if (opening) return {...selection, inline_opening: opening};
+  const detail = context && selection.initial_read_plan && request.include_vision_detail !== true && !hasBoundVisionDetail(context)
+    ? pendingInboxSettlementSelectors(context) : undefined;
+  return detail ? {...selection, settlement_detail_select: detail} : selection;
 }
 
 /** Only the exact list can carry forward. Current boundary controls stay inline. */
