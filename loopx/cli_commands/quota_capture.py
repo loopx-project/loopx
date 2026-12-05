@@ -283,7 +283,8 @@ def _present_work_opening(view: dict[str, Any], *, reader_argv: list[str] | None
     if detail and reference.get("schema_version") == "context_capture_navigation_v1":
         candidate = {**reference, "settlement_detail_command": detail, "instruction": reference["instruction"] + (
             " After the required work reads, use settlement_detail_command for Vision authoring, optional attachment "
-            "details and the matching scheduler hint. Keep the ordered settlement steps from the initial read.")}
+            "details and the current scheduler action with any required acknowledgement. "
+            "Keep the ordered settlement steps from the initial read.")}
         _, budget = native_context_page_budget()
         if len(_native_output_bytes(candidate)) <= min(budget, output_limit if output_limit is not None else budget):
             return candidate

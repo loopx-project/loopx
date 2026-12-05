@@ -294,11 +294,20 @@ def test_native_resume_retains_only_replayed_complete_selections(tmp_path, monke
             context_directory=str(tmp_path), initial_read_plan=prepared.initial_read_plan))
         first_command = shlex.split(view["first_read_command"])
         opening = command(first_command[first_command.index("context-read"):])
-        assert opening["eof"] and payload["goal_boundary"]["stop_condition"] in opening["content"]
+        assert payload["goal_boundary"]["stop_condition"] in opening["content"]
         assert (address in opening.get("previously_delivered_fields", [])) is retained
-        assert (narrative in opening["content"]) is not retained
+        page = opening
+        content = page["content"].encode("utf-8")
+        while not page["eof"]:
+            next_command = shlex.split(page["next_command"])
+            page = command(next_command[next_command.index("context-read"):])
+            assert page["ok"] and page["reference_file"] == opening["reference_file"]
+            assert page["offset"] == len(content)
+            content += page["content"].encode("utf-8")
+        assert len(content) == opening["total_bytes"]
+        assert (narrative in content.decode("utf-8")) is not retained
         if retained:
-            assert opening["total_bytes"] < len(narrative.encode("utf-8"))
+            assert opening["eof"] and opening["total_bytes"] < len(narrative.encode("utf-8"))
         else:
             assert opening["total_bytes"] > len(narrative.encode("utf-8"))
 
