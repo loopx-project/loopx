@@ -15,6 +15,10 @@ from .cli_commands.automation_cadence import (
 
 from pathlib import Path
 import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import argparse
 
 from .cli_commands.agent_capabilities import register_agent_capabilities
 from .cli_commands.agent_directory import register_agent_directory
