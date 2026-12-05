@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from loopx.control_plane import effect_runtime
+from loopx.control_plane.coordination import authority_source_capture
 from loopx.control_plane.coordination.authority_source_capture import (
     build_runtime_shadow_source_snapshot, capture_todo_archive_dependencies,
 )
@@ -128,3 +130,28 @@ def test_complete_snapshot_and_real_provider_cli_keep_dependency_semantics(tmp_p
     assert code == 0, listed
     assert [r["todo_id"] for r in listed["todos"]] == ["todo_next"]
     assert not state.exists()
+
+
+def test_capture_todo_archive_dependencies_enters_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered: list[bool] = []
+
+    def stub(_method: str, _params: dict[str, object]) -> object:
+        entered.append(effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None)
+        return {
+            "schema_version": "todo_archive_dependency_capture_result_v1",
+            "records": [],
+        }
+
+    monkeypatch.setattr(authority_source_capture, "effect_runtime_result", stub)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    assert (
+        capture_todo_archive_dependencies(
+            [], "## Agent Todo\n\n## Completed Work Archive\n"
+        )
+        == []
+    )
+    assert entered == [True]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 from test_lark_private_manager_returns import private_return, return_root  # noqa: F401
@@ -14,6 +15,8 @@ from test_native_steward_private import steward, finish  # noqa: F401
 
 from loopx.capabilities.manager_context import acknowledge, _root, _write, POLICY_SCHEMA
 from loopx.capabilities.manager_context.roundtrip import drain, report, reply_status
+from loopx.control_plane import effect_runtime
+from loopx.control_plane.collaboration import result_files
 
 pytestmark = pytest.mark.skipif(os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"),
                                 reason="result file snapshots require POSIX no-follow directory opens")
@@ -295,3 +298,27 @@ def test_split_file_result_recovers_all_posts_and_downloads_only_the_last(file_r
     assert reply_status(sender.root, route)[0]["status"] == "delivered"
     assert len(replies) == count and uploads == [raw] and len(downloads) == 2
     assert all(call[call.index("--message-id") + 1] == messages[-1]["message_id"] for call in downloads)
+
+
+def test_snapshot_result_files_enters_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered: list[bool] = []
+
+    def stub(_method: str, _params: dict[str, object]) -> object:
+        entered.append(effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None)
+        return {"refs": []}
+
+    monkeypatch.setattr(result_files, "effect_runtime_result", stub)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    scope = SimpleNamespace(
+        exact=False,
+        goal={"repo": str(tmp_path)},
+        goal_id="goal-1",
+        registry_path=tmp_path / "registry.json",
+    )
+    assert result_files.snapshot_result_files(tmp_path, scope, []) == []
+    assert entered == [True]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

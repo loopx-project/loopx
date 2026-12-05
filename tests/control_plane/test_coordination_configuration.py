@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import pytest
+
+from loopx.control_plane import effect_runtime
+from loopx.control_plane.coordination import configuration
 from loopx.control_plane.coordination.configuration import (
     fold_write_scope_subpaths,
     normalize_goal_write_scope,
@@ -51,3 +55,27 @@ def test_fold_write_scope_subpaths_collapses_redundancy_and_preserves_boundaries
         ["/repos/example/loopx", "docs/**"],
         goal_repo="/repos/example/loopx",
     ) == ["/repos/example/loopx", "docs/**"]
+
+
+def test_prove_write_scope_coverage_enters_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered: list[bool] = []
+
+    def stub(_method: str, _params: dict[str, object]) -> object:
+        entered.append(effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None)
+        return {"covered": [True]}
+
+    monkeypatch.setattr(configuration, "effect_runtime_result", stub)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert configuration._prove_write_scope_coverage([]) == []
+    assert entered == []
+
+    assert (
+        configuration._prove_write_scope_coverage(
+            [{"candidate": "src/**", "coverer": "**"}]
+        )
+        == [True]
+    )
+    assert entered == [True]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

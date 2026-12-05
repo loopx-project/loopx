@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from .coordination_state_contract_generated import LOCAL_AUTHORITY_SHADOW_CONFIG_SCHEMA
 
 
@@ -111,7 +111,8 @@ def _is_broad_coverer(rel: str) -> bool:
 def _prove_write_scope_coverage(checks: list[dict[str, object]]) -> list[bool]:
     if not checks:
         return []
-    response = effect_runtime_result("quota.write_scope_coverage", {"checks": checks})
+    with effect_runtime_request_scope():
+        response = effect_runtime_result("quota.write_scope_coverage", {"checks": checks})
     covered = response.get("covered") if isinstance(response, dict) else None
     if (
         not isinstance(covered, list)

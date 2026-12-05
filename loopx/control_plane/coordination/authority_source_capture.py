@@ -16,6 +16,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
+from ..effect_runtime import effect_runtime_request_scope
 from .local_authority_shadow_projection import source_effect_runtime_result as effect_runtime_result
 
 
@@ -51,6 +52,7 @@ def build_todo_runtime_shadow_projection(
     })
 
 
+@effect_runtime_request_scope()
 def capture_todo_archive_dependencies(todos: list[dict[str, Any]], state_text: str) -> list[dict[str, Any]]:
     """Use the same bounded capture for bootstrap and subsequent writer outbox."""
     from ..todos.active_state_todo_parser import parse_todo_source

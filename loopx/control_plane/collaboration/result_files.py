@@ -10,7 +10,11 @@ import tempfile
 
 from .inbox import _root
 from ..content_digest import BARE_SHA256_PATTERN
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 
 
 MAX_FILE_BYTES = 30 * 1024 * 1024
@@ -80,6 +84,7 @@ def _workspace_file(workspace, ref):
     raise ValueError("result file snapshots require no-follow directory opens on this host")
 
 
+@effect_runtime_request_scope()
 def snapshot_result_files(root, scope, refs, *, workspace=None):
     try:
         refs = effect_runtime_result("collaboration.result.attachment_refs", {
