@@ -269,3 +269,173 @@ test('readOnly GoalTasks hides create and mutation controls and never issues non
     globalThis.fetch = saved;
   }
 });
+
+test('GoalTasks claim uses Goal registered_agents instead of stray task owners, handles empty registry and localizes scope errors', async () => {
+  const saved = globalThis.fetch;
+  const previews: Array<Record<string, unknown>> = [];
+  let registered: string[] | null = ['worker-a'];
+  let rejectNext = false;
+  let renderer: ReactTestRenderer | undefined;
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null;
+    if (url.includes('/api/loopx/status.json')) {
+      const status = baseStatus();
+      return Response.json({
+        ...status,
+        run_history: { goals: [{ id: 'g', coordination: registered ? { registered_agents: registered } : null }] },
+      });
+    }
+    if (url.endsWith('/api/loopx/api/actions/preview')) {
+      previews.push(body!);
+      if (rejectNext) {
+        return Response.json({
+          proposal: {
+            proposal_id: 'p-bad',
+            action_kind: 'todo.update',
+            summary: 'Claim rejected',
+            status: 'failed',
+            error: { message: "Todo update is outside the actor's registered owner/binding scope. Resolve and retry." },
+          },
+        }, { status: 201 });
+      }
+      return Response.json({
+        proposal: { proposal_id: 'p-claim', action_kind: 'todo.update', summary: 'Claim for worker-a', status: 'previewed', validation_evidence: ['verified'] },
+      }, { status: 201 });
+    }
+    if (url.endsWith('/api/loopx/api/actions/p-claim/apply')) {
+      return Response.json({ proposal: { proposal_id: 'p-claim', action_kind: 'todo.update', summary: 'Claimed', status: 'applied' } });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  try {
+    // 1. Even though a-1 has claimed_by: 'codex', run_history.goals registers only ['worker-a'].
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, { token: 'tok', goalId: 'g' }));
+      await tick();
+    });
+    const cardUnclaimed = renderer!.root.findByProps({ 'data-task-id': 'a-unclaimed' });
+    const claimBtn = cardUnclaimed.findAll(n => n.type === 'button' && n.children.includes(t('loopx.tasks.action.claim')))[0];
+    await act(async () => { claimBtn.props.onClick(); });
+    const confirmArea = cardUnclaimed.findByProps({ 'data-card-mutation': 'claim' });
+    const actorInput = confirmArea.findByType('input');
+    assert.equal(actorInput.props.value, 'worker-a');
+
+    // 2. Preview + apply sends agent_id: 'worker-a' (not stray 'codex').
+    const previewBtn = confirmArea.findAll(n => n.type === 'button' && n.children.includes(t('loopx.tasks.preview.run')))[0];
+    await act(async () => { previewBtn.props.onClick(); await tick(); });
+    assert.equal((previews[0].normalized_parameters as Record<string, unknown>).agent_id, 'worker-a');
+    assert.equal(confirmArea.findAll(n => n.type === 'button' && n.children.includes(t('loopx.tasks.preview.confirm'))).length, 1);
+
+    // 3. When Core returns a failed actor_scope proposal, confirmation stays hidden and localized scope error is shown.
+    rejectNext = true;
+    await act(async () => { actorInput.props.onChange({ target: { value: 'stray' } }); });
+    const retryPreviewBtn = cardUnclaimed.findByProps({ 'data-card-mutation': 'claim' }).findAll(n => n.type === 'button' && n.children.includes(t('loopx.tasks.preview.run')))[0];
+    await act(async () => { retryPreviewBtn.props.onClick(); await tick(); });
+    const errText = JSON.stringify(cardUnclaimed.findByProps({ 'data-card-mutation': 'claim' }).findByProps({ role: 'alert' }).children);
+    assert.match(errText, /worker-a/);
+    assert.equal(cardUnclaimed.findByProps({ 'data-card-mutation': 'claim' }).findAll(n => n.type === 'button' && n.children.includes(t('loopx.tasks.preview.confirm'))).length, 0);
+
+    await act(async () => renderer?.unmount());
+
+    // 4. When Goal has no registered agents (coordination: null), Claim does not pre-fill 'codex' and shows clear guidance.
+    registered = null;
+    const beforeCalls = previews.length;
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, { token: 'tok', goalId: 'g' }));
+      await tick();
+    });
+    const card2 = renderer!.root.findByProps({ 'data-task-id': 'a-unclaimed' });
+    await act(async () => { card2.findAll(n => n.type === 'button' && n.children.includes(t('loopx.tasks.action.claim')))[0].props.onClick(); });
+    const area2 = card2.findByProps({ 'data-card-mutation': 'claim' });
+    assert.equal(area2.findByType('input').props.value, '');
+    await act(async () => { area2.findAll(n => n.type === 'button' && n.children.includes(t('loopx.tasks.preview.run')))[0].props.onClick(); await tick(); });
+    assert.equal(previews.length, beforeCalls, 'must not submit unregistered claim request');
+    assert.match(JSON.stringify(area2.findByProps({ role: 'alert' }).children), /尚未配置已注册|no registered agents/i);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalTasks and GoalTodoInspector do not pre-fill or submit stale bound_agent when registered_agents is empty', async () => {
+  const saved = globalThis.fetch;
+  const previews: Array<Record<string, unknown>> = [];
+  let renderer: ReactTestRenderer | undefined;
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null;
+    if (url.includes('/api/loopx/status.json')) {
+      const status = baseStatus([
+        { todo_id: 'a-bound-stale', text: 'Recover legacy task', status: 'open', done: false, claimed_by: null, bound_agent: 'former-worker', task_class: 'advancement_task' },
+      ]);
+      return Response.json({
+        ...status,
+        run_history: { goals: [{ id: 'g', coordination: { registered_agents: [] } }] },
+      });
+    }
+    if (url.includes('/api/loopx/api/chat/todo/detail')) {
+      return Response.json({
+        ok: true,
+        goal_id: 'g',
+        todo_id: 'a-bound-stale',
+        role: 'agent',
+        text: 'Recover legacy task',
+        status: 'open',
+        archive_state: 'active',
+        claimed_by: null,
+        bound_agent: 'former-worker',
+      });
+    }
+    if (url.endsWith('/api/loopx/api/actions/preview')) {
+      previews.push(body!);
+      return Response.json({ proposal: { proposal_id: 'unexpected', action_kind: 'todo.update', summary: '', status: 'previewed' } }, { status: 201 });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, { token: 'tok', goalId: 'g' }));
+      await tick();
+    });
+
+    // 1. Card Claim input ignores stale bound_agent when registered_agents is [] and emits zero preview requests.
+    const card = renderer!.root.findByProps({ 'data-task-id': 'a-bound-stale' });
+    await act(async () => {
+      card.findAll(n => n.type === 'button' && n.children.includes(t('loopx.tasks.action.claim')))[0].props.onClick();
+    });
+    const cardClaim = card.findByProps({ 'data-card-mutation': 'claim' });
+    assert.equal(cardClaim.findByType('input').props.value, '');
+    await act(async () => {
+      cardClaim.findAll(n => n.type === 'button' && n.children.includes(t('loopx.tasks.preview.run')))[0].props.onClick();
+      await tick();
+    });
+    assert.equal(previews.length, 0, 'card claim must not preview stale bound_agent when registered_agents is []');
+    assert.match(JSON.stringify(cardClaim.findByProps({ role: 'alert' }).children), /尚未配置已注册|no registered agents/i);
+
+    // 2. Inspector Claim input also ignores stale bound_agent and emits zero preview requests.
+    await act(async () => {
+      card.findAll(n => n.type === 'button' && n.children.includes(t('loopx.tasks.action.inspect')))[0].props.onClick();
+      await tick();
+    });
+    const inspector = renderer!.root.findByProps({ 'data-inspector-todo': 'a-bound-stale' });
+    await act(async () => {
+      inspector.findAll(n => n.type === 'button' && n.children.includes(t('loopx.tasks.action.claim')))[0].props.onClick();
+    });
+    const inspectorInput = inspector.findByType('input');
+    assert.equal(inspectorInput.props.value, '');
+    await act(async () => {
+      inspector.findAll(n => n.type === 'button' && n.children.includes(t('loopx.tasks.preview.run')))[0].props.onClick();
+      await tick();
+    });
+    assert.equal(previews.length, 0, 'inspector claim must not preview stale bound_agent when registered_agents is []');
+    assert.match(JSON.stringify(inspector.findByProps({ role: 'alert' }).children), /尚未配置已注册|no registered agents/i);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});

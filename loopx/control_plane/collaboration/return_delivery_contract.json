@@ -22,6 +22,7 @@
     "provider_verification_unavailable",
     "provider_verifier_unavailable",
     "return_authorization_unavailable",
+    "return_recovery_evidence_unavailable",
     "return_transport_unavailable"
   ]
 }

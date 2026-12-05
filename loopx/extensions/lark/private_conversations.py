@@ -15,7 +15,7 @@ import json
 from pathlib import Path
 import re
 import time
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 import zlib
 
 from ...capabilities.native_chat.external_conversations import (
@@ -149,24 +149,27 @@ class LarkPrivateConversations(
         self.steward_reports = LarkStewardReports(self)
         setattr(controller, "steward_report_provider", self.steward_reports)
 
-    def profiles(self) -> dict[str, dict[str, str]]:
+    def profiles(self) -> dict[str, dict[str, Any]]:
         """Discover current App configuration, never authorize a conversation."""
         bindings = self.bindings.read()["bindings"]
         if not bindings:
             return {}
         apps = self.configured_profile_apps()
-        profiles: dict[str, dict[str, str]] = {}
+        profiles: dict[str, dict[str, Any]] = {}
         for row in bindings:
             transport_ref = str(row["transport_ref"])
             app_id = apps.get(transport_ref, "")
             if row.get("enabled") is not True or not app_id or identity_ref(app_id) != row["provider_ref"]:
                 continue
-            profiles[transport_ref] = {
+            entry: dict[str, Any] = {
                 "cli_bin": self.cli_bin, "provider_ref": str(row["provider_ref"]),
                 "bot_app_id": app_id, "audience": str(row.get("audience", "owner")),
                 "context_kind": str(row["context_kind"]), "binding_id": str(row["binding_id"]),
                 "consumer_ref": hashlib.sha256(app_id.encode("utf-8")).hexdigest()[:32],
             }
+            if row.get("audience") == "group" and isinstance(row.get("group_refs"), list):
+                entry["group_refs"] = [str(ref) for ref in row["group_refs"]]
+            profiles[transport_ref] = entry
         return profiles
 
     def configured_profile_apps(self, *, cli_bin: str | None = None) -> dict[str, str]:
@@ -499,7 +502,11 @@ class LarkPrivateConversations(
             "reply": {
                 "enabled": True, "sender_profile": profile, "sender_identity": "bot",
                 "bot_display_name": observation["bot_display_name"], "chat_id": chat_id,
-                "placement_policy": "source_thread" if source.get("group_ref") else "source_context",
+                "placement_policy": (
+                    "source_thread"
+                    if source.get("group_ref") and str(event.get("chat_mode") or "").strip().lower() == "topic"
+                    else "source_context"
+                ),
                 "received_reaction_emoji": "Get" if self.reaction_feedback else "",
                 "received_reaction_policy": "retain",
                 "processing_reaction_emoji": "OnIt" if self.reaction_feedback else "",

@@ -1,6 +1,8 @@
 import type { GoalBinding } from './loopx/launch';
 import type { PreviewNote, PreviewPick } from './preview-notes';
 import type { ContextReference } from './context-references';
+import type { LoopDiscoveryStatus } from './loopx/discovery';
+import type { GoalDraftInput, GoalDraftResult } from './loopx/goal-draft';
 import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
 export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit } from '../../daemon/src/git';
 import type { ExtensionState, Permission, ExtensionPackagePreview, ExtensionConfiguration, ExtensionDetection, WorkProjection, ProgressReport } from '@calli/extension-api';
@@ -912,6 +914,9 @@ export interface Schedule {
   enabled: boolean;
   timezone: string | null;
   catchUp: boolean;
+  endAt?: string | null;
+  maxRuns?: number | null;
+  runCount?: number;
   /** The cron in words. Empty for uncommon shapes: show the raw expression. */
   description: string;
   nextRunAt: string | null;
@@ -1111,7 +1116,11 @@ export interface MatterSignal {
   key: string;
   at: string;
   summary: string | null;
-  disposition: { outcome: 'filtered' | 'delivered' | 'router' | 'unconfirmed' | 'withdrawn'; reason?: string; pending?: boolean };
+  disposition: {
+    outcome: 'filtered' | 'delivered' | 'router' | 'unconfirmed' | 'queued' | 'withdrawn'; reason?: string; pending?: boolean;
+    deliveries?: Array<{ matterId: string; threadId: string }>;
+    workerStates?: Array<{ matterId: string; threadId?: string; state: 'unconfirmed' | 'queued' | 'withdrawn' }>;
+  };
   source?: SignalSource | null;
   meeting?: SignalMeeting | null;
   material?: SignalMaterial | null;
@@ -1230,6 +1239,7 @@ export interface Todo {
   notePreview?: string | null;
   /** How many things the assistant did on its own on this matter; the runs themselves load when asked for. */
   proactiveRunCount?: number;
+  unconfirmedWorkerDeliveries?: number;
   stage?: TodoStage | null;
   /** The outside threads this matter follows. */
   subscriptions?: TodoSubscription[];
@@ -1994,10 +2004,14 @@ export class Api {
     if (after) { query.set('afterAt', after.at); query.set('afterKey', after.key); }
     return this.request('GET', '/api/personal/signals?' + query);
   }
-  reconcileSignal(key: string): Promise<{ key: string; disposition: MatterSignal['disposition'] }> {
+  reconcileSignal(key: string): Promise<{ key: string; disposition: MatterSignal['disposition']; routerNeedsReview?: boolean }> {
     return this.request('POST', `/api/personal/signals/${encodeURIComponent(key)}/reconcile`, {});
   }
-  matterSignals(matterId: string): Promise<{ signals: MatterSignal[] }> { return this.request('GET', `/api/personal/signals?matterId=${encodeURIComponent(matterId)}`); }
+  matterSignals(matterId: string, cursor?: string): Promise<{ signals: MatterSignal[]; nextCursor?: string | null }> {
+    const query = new URLSearchParams({ matterId });
+    if (cursor) query.set('cursor', cursor);
+    return this.request('GET', '/api/personal/signals?' + query);
+  }
   readSignalMaterial(key: string): Promise<SignalMaterialRead> { return this.request('GET', `/api/personal/signals/${encodeURIComponent(key)}/material`); }
   todoNote(id: string): Promise<TodoNote> { return this.request('GET', `/api/todos/${id}/note`); }
   /** The desk's companion: whether its frames are here yet. Always this hub's own, never another machine's. */
@@ -2017,8 +2031,10 @@ export class Api {
   delegateTodo(id: string, cwd?: string): Promise<Thread> { return this.request('POST', `/api/todos/${id}/delegate`, { cwd }); }
   /** The latest "summarize recent days" run on the plan page. */
   todoSummary(): Promise<TodoSummaryStatus> { return this.request('GET', '/api/todos/summary'); }
-  /** Starts a personal thread that summarizes recent threads into the plan; `heading` is the parent item's text. */
-  summarizeTodos(days: number, title: string, heading: string): Promise<Thread> { return this.request('POST', '/api/todos/summary', { days, title, heading }); }
+  /** Starts a plan summary. The heading is the display text for a new daily parent, and `day` binds it to the caller's YYYY-MM-DD local date. */
+  summarizeTodos(days: number, title: string, heading: string, day?: string): Promise<Thread> {
+    return this.request('POST', '/api/todos/summary', { days, title, heading, dailyParent: true, ...(day ? { day } : {}) });
+  }
   wishCount(): Promise<{ count: number }> { return this.request('GET', '/api/wishes?summary=true'); }
   wishes(): Promise<Wish[]> { return this.request('GET', '/api/wishes'); }
   pushSettings(): Promise<PushSettings> { return this.request('GET', '/api/push/settings'); }
@@ -2069,6 +2085,23 @@ export class Api {
     return this.request('GET', '/api/schedules');
   }
 
+  loopDiscovery(cwd: string, signal?: AbortSignal): Promise<LoopDiscoveryStatus> {
+    return this.request('GET', `/api/loopx/discover?cwd=${encodeURIComponent(cwd)}`, undefined, { signal });
+  }
+
+  discoverLoops(input: { cwd?: string; force?: boolean }, signal?: AbortSignal): Promise<LoopDiscoveryStatus> {
+    return this.request('POST', '/api/loopx/discover', input, { signal });
+  }
+
+  dismissLoopCandidate(id: string, signal?: AbortSignal): Promise<{ ok: true; dismissed: string }> {
+    return this.request('POST', '/api/loopx/discover/dismiss', { id }, { signal });
+  }
+
+  /** Read-only: the static draft of a starter or candidate made concrete by the configured model, or unchanged. */
+  goalDraft(input: GoalDraftInput, signal?: AbortSignal): Promise<GoalDraftResult> {
+    return this.request('POST', '/api/loopx/goal-draft', input, { signal });
+  }
+
   createSchedule(input: {
     name?: string;
     agent: string;
@@ -2081,6 +2114,8 @@ export class Api {
     enabled?: boolean;
     timezone?: string | null;
     catchUp?: boolean;
+    endAt?: string | null;
+    maxRuns?: number | null;
   }): Promise<Schedule> {
     return this.request('POST', '/api/schedules', input);
   }

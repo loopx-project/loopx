@@ -493,12 +493,20 @@ export class PersonalService {
       if (parent.parentId) throw new HttpError(400, 'only one level of sub-items is allowed');
       parentId = parent.id;
     }
+    const summaryParent = actor && !signal && !parentId && !links.length && (patch.owner ?? 'me') === 'me'
+      ? this.store.summaryRunParent(actor) : null;
     const source = patch.source;
     const routerKey = actor && !parentId && (patch.owner ?? 'me') === 'me' && source &&
       (source.type === 'lark-message' || source.type === 'lark-flag') && this.router.status().threadId === actor
       ? 'lark-message:' + source.ref : null;
     let replay = false;
     const todo = this.store.transaction(() => {
+      const dailyParent = summaryParent?.heading === text ? summaryParent : null;
+      const existingSummary = dailyParent && this.store.summaryParent(dailyParent.day);
+      if (existingSummary) {
+        replay = true;
+        return existingSummary;
+      }
       const receipt = routerKey ? this.store.routerSignals.read(routerKey) : undefined;
       const originalDelivery = receipt?.state === 'started' && receipt.threadId === actor &&
         this.manager.activeTurnId(actor!) === receipt.turnId;
@@ -520,6 +528,7 @@ export class PersonalService {
       const recorded = !signal && (links.some(id => id !== actor) || Boolean(actor && this.store.summaryThreadIds().has(actor)));
       const proposed = Boolean(signal || (actor && (patch.owner ?? 'me') === 'me' && !recorded));
       const todo = this.store.createTodo(randomUUID(), text, parentId, { horizon: patch.horizon, owner: patch.owner, dueAt: patch.dueAt, lane: patch.lane, importance: patch.importance, urgentUntil: patch.urgentUntil, source: patch.source, subscriptions: patch.subscriptions, proposed });
+      if (dailyParent) this.store.bindSummaryParent(dailyParent.day, todo.id);
       if (intent && routerKey) this.store.routerSignals.saveProposal(routerKey, todo.id, intent);
       if (this.recordsSelf(actor, links)) this.store.linkTodoThread(todo.id, actor!);
       for (const id of links) this.store.linkTodoThread(todo.id, id);

@@ -142,3 +142,24 @@ These are source-checkout integration checks. They do not certify a live App's
 permissions, installed package, model quality, natural scheduled wake or a
 production switch from another bridge. Qualify those with the selected test
 App before migration.
+
+## Group collaboration, digital-worker turns and Workbench convergence
+
+`loopx lark-bridge` is the CLI onboarding entry for the broader single-workbench
+and Feishu digital-worker path tracked under
+[Issue #9852](https://github.com/loopx-project/loopx/issues/9852) (`P0-1`) and
+detailed in the
+[digital-worker Workbench, Feishu collaboration, and session migration roadmap](../product/roadmaps/digital-worker-workbench-feishu-paths.md)
+([中文版](../product/roadmaps/digital-worker-workbench-feishu-paths.zh-CN.md)):
+
+- **Dual-surface connection ownership:** CLI `lark-bridge` mutations and UI
+  connection management share the same loopback Core `/api/chat/lark/*` settings
+  and revision-pinned readback rules without starting a second event consumer.
+- **Group collaboration vs. topic threads:** Ordinary Feishu group routing,
+  three-point quiet progress discipline, co-addressed `@Steward + @Worker`
+  deduplication, and subscribed Worker replay reconciliation are tracked and
+  qualified as separate integration slices rather than implied by `connect`
+  alone.
+- **Shared-context chat and governed Turns:** Everyday conversation and governed
+  `native_turn` / `continuous_monitor` execution share one `(Goal, Agent)`
+  authority in `loopx-core` while keeping explicit `/stop` and lease boundaries.
