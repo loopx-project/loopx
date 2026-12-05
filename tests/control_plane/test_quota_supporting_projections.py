@@ -476,3 +476,51 @@ def test_real_path_quota_should_run_active_and_settled_packet_parity(
     assert settled["scheduler_hint"]["action"] == "preserve_current_schedule"
     assert "selected_todo" not in settled
     assert "replan_action_packet" not in settled
+
+
+def test_real_path_cli_fixture_pins_checkout_under_safepath_and_polluted_pythonpath(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+    import subprocess
+    import sys
+
+    reentry_fixture = importlib.import_module("test_replan_successor_guard_reentry")
+
+    decoy_root = tmp_path / "decoy_site"
+    decoy_pkg = decoy_root / "loopx"
+    decoy_pkg.mkdir(parents=True)
+    (decoy_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (decoy_pkg / "cli.py").write_text(
+        'raise SystemExit("decoy loopx cli must never run")\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("PYTHONSAFEPATH", "1")
+    monkeypatch.setenv("PYTHONPATH", str(decoy_root))
+
+    env = reentry_fixture._cli_subprocess_env()
+    probe = subprocess.run(
+        [sys.executable, "-c", "import loopx; print(loopx.__file__)"],
+        cwd=reentry_fixture.ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    resolved_loopx = Path(probe.stdout.strip()).resolve()
+    assert resolved_loopx.is_relative_to(reentry_fixture.ROOT)
+
+    pinned_dir = tmp_path / "pinned"
+    pinned_dir.mkdir()
+    call, runtime, index = reentry_fixture._fixture(
+        pinned_dir,
+        monkeypatch,
+        "sqlite",
+        future_monitor=False,
+    )
+    index.write_text("")
+    status_payload = call("status", "--goal-id", reentry_fixture.GOAL)
+    assert status_payload["ok"] is True
+    assert status_payload["runtime_root"] == str(runtime)
