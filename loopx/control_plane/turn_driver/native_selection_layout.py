@@ -6,6 +6,13 @@ from typing import Any
 PREFIX_SELECTION_SCHEMA = "context_capture_selection_v2"
 
 
+def native_opening_prefix_threshold(plan: dict[str, Any] | None, output_bytes: int) -> int | None:
+    """Use the prefix table only for a complete, unsplit initial selection."""
+    if not plan or plan.get("initial") is not True or plan.get("linked_opening_detail"):
+        return None
+    return output_bytes
+
+
 def prefix_selection_document(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Factor repeated pointer tokens while retaining row order and values."""
     members: dict[str, list[int]] = {}

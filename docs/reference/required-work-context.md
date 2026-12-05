@@ -1508,8 +1508,10 @@ The existing page envelope keeps the original `sha256` and adds
 `context_capture_selection_v1` object with `selections: [{pointer, value}]`.
 Large, unsplit native work openings can use `context_capture_selection_v2` when
 its encoding is smaller. Each selection carries a prefix index, the rest of the
-absolute pointer, its value, and any presentation metadata. The reader
-reference pins the encoding and the view digest. Explicit selections and list
+absolute pointer, its value, and any presentation metadata. The observed view
+and its same-capture fallback choose their layouts independently against the
+opening threshold. Each reference pins its own encoding and view digest.
+Explicit selections and list
 reads keep their existing formats. For a reader that cannot open the packed
 reference, use `recovery.command --select` on the original capture from offset
 zero.
