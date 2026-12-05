@@ -740,10 +740,13 @@ cd packages/dsh-loopx-plugin
 DSH_BIN="$(command -v dsh)" ./install.sh
 dsh --profile web --dump-config
 ```
+On macOS and Linux, choose a `DSH_HOME` without a literal backslash. Node cannot resolve the installed package exports from such a path.
 The installer rejects an incompatible host before changing its profile. A
 successful profile contains `loopx-goalbar`, `loopx-init-command`, `loopx-driver`,
-and the passive `loopx-shadow-observer` in that order. The installer also reads
-the installed package version back. Restart DSH after upgrading a running host; then
+and the passive `loopx-shadow-observer` in that order. The installer retains the local
+archive under its SHA-256 digest in the profile's `.loopx-archives/` directory
+and verifies the installed files against it,
+including when you rebuild the same version. Restart DSH after upgrading a running host, then
 check the native GoalBar and `/loopx-init` in that same Session. Profile
 registration alone does not prove that a Client loaded or that work continued.
 
@@ -752,7 +755,7 @@ compatible release asset on a network that can reach GitHub, verify its SHA256
 against the GitHub release asset's digest, then transfer and install that file:
 
 ```bash
-dsh plugin --profile web add ./dsh-loopx-plugin-VERSION.tgz --ignore-scripts
+dsh plugin --profile web add ./dsh-loopx-plugin-VERSION.tgz --ignore-scripts --dir=.
 dsh --profile web --dump-config
 ```
 
@@ -764,10 +767,14 @@ retain the previous compatible tarball for the rollback below. Marketplace
 catalog correction, release publication, browser qualification, and native
 Windows verification remain distinct delivery steps.
 
+DSH runs pnpm inside the selected profile. For local tarball installs and
+rollbacks, `--dir=.` makes pnpm resolve that directory explicitly, including
+when Windows exposes both short and long names for the same profile.
+
 On Windows, the same `dsh plugin ... add` command accepts a local `.tgz` file;
-the Bash source installer is optional. Use `--profile desktop` for a desktop
-profile and `--profile web` for a web profile throughout install, readback and
-removal. The old beta.5 asset is not a 0.2 compatibility claim. To build the
+the Bash source installer is optional. Use `--profile web` throughout CLI
+installation, readback and removal for the web profile. DSH 0.2.2-rc.3
+reserves the `desktop` profile for the Electron application. The old beta.5 asset is not a 0.2 compatibility claim. To build the
 current source using native PowerShell, run `pnpm install --frozen-lockfile
 --ignore-scripts` and `npm pack` in this package, then add the resulting `.tgz`
 with the native DSH command.
@@ -775,8 +782,11 @@ with the native DSH command.
 For release qualification, run `pnpm smoke:install` with `DSH_BIN` pointing to
 each supported host executable. To qualify an upgrade rather than a fresh
 installation, run `pnpm smoke:install --previous-tarball /path/to/retained.tgz`.
-It invokes the actual source installer in an isolated profile, verifies the
-installed version, rejects an incompatible host before profile operations,
+For a same-version upgrade, the smoke reads the installed Driver before and
+after running the source installer and requires its bytes to change to those
+in the new build. The default run also exercises this path using two Driver
+builds with the same version in an isolated profile. It verifies the installed
+files, rejects an incompatible host before profile operations,
 and removes the plugin. It makes no model calls and does not qualify a browser
 or the user's existing profile.
 
@@ -806,14 +816,22 @@ DSH_LOOPX_RUNTIME="${DSH_AGENTS_HOME:-$HOME/.agents}/runtime/dsh-loopx-plugin"
 test -f "$DSH_LOOPX_RUNTIME/loopx_cli.py" && rm -rf -- "$DSH_LOOPX_RUNTIME"
 ```
 
-To roll back the plugin while preserving LoopX state, remove it and install a
-previously retained package tarball, then read the profile back. Replace the
-placeholder value with the exact path of the old tarball retained before the
-upgrade:
+To roll back the web profile, keep the current plugin installed and run the
+installer from this source checkout with the retained, compatible package.
+Supply the SHA-256 you recorded when verifying the release asset or retaining
+the build. Set `DSH_BIN` to the host used for this profile. The installer
+checks the digest, package identity, and every public runtime entry point declared
+by this source checkout for the target version, plus any additional exports
+advertised by the archive. The observer export and profile row are required
+from beta.5 onward. Both optional native operation modules are required from beta.7.
+It resolves their local JavaScript imports before replacing the current plugin. It retains the
+archive in the profile, resolves the installed entry points and compares the
+installed files with the archive.
+The backup can reside outside the profile, including in a deep directory.
 
 ```bash
-RETAINED_PREVIOUS_DSH_LOOPX_TARBALL=/absolute/path/to/retained/previous-dsh-loopx-plugin.tgz
-dsh plugin --profile web remove dsh-loopx-plugin
-dsh plugin --profile web add "$RETAINED_PREVIOUS_DSH_LOOPX_TARBALL" --ignore-scripts
+cd packages/dsh-loopx-plugin
+DSH_BIN="$(command -v dsh)" ./install.sh --archive "$RETAINED_PREVIOUS_DSH_LOOPX_TARBALL" \
+  --sha256 "$VERIFIED_PREVIOUS_SHA256"
 dsh --profile web --dump-config
 ```
