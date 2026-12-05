@@ -394,3 +394,80 @@ test('parseExploreHistoryPage enforces Core isExploreEvidenceRef grammar across 
     }, 'goal-1'), /requires an opaque reference/);
   }
 });
+
+test('parseExploreHistoryPage rejects duplicate candidate/metric/scope inside one finding while keeping cross-finding repeats', () => {
+  // 1. Single valid measurement (score 2) passes
+  const validSingle = parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [makeEvent({
+      event_id: 'evt-1',
+      result_id: 'res-1',
+      measurements: [makeMeasurement({ metric: 'score', unit: 'pts', candidate_ref: 'cand-A', value: 2, evidence_ref: 'ev://1' })],
+    })],
+    total: 1,
+    next_cursor: null,
+  }, 'goal-1');
+  assert.equal(validSingle.items[0].measurements?.[0].value, 2);
+
+  // 2. Same finding appending duplicate candidate/metric/scope declaration (score 99) fails closed matching Core
+  assert.throws(() => parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [makeEvent({
+      event_id: 'evt-dup',
+      result_id: 'res-dup',
+      measurements: [
+        makeMeasurement({ metric: 'score', unit: 'pts', candidate_ref: 'cand-A', value: 2, evidence_ref: 'ev://1' }),
+        makeMeasurement({ metric: 'score', unit: 'pts', candidate_ref: 'cand-A', value: 99, evidence_ref: 'ev://2' }),
+      ],
+    })],
+    total: 1,
+    next_cursor: null,
+  }, 'goal-1'), /duplicated/);
+
+  // 2b. Empty / >8 / unsupported measurement fields also fail closed matching Core normalizeExploreMeasurements
+  assert.throws(() => parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [makeEvent({ measurements: [] })],
+    total: 1,
+    next_cursor: null,
+  }, 'goal-1'), /one to eight/);
+  assert.throws(() => parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [makeEvent({
+      measurements: [{ ...makeMeasurement(), extra_field: 'nope' } as unknown as RawExploreMeasurement],
+    })],
+    total: 1,
+    next_cursor: null,
+  }, 'goal-1'), /unsupported fields/);
+
+  // 3. Repeated declarations across TWO different findings remain valid and readable with 1 unique leader
+  const crossFinding = parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [
+      makeEvent({
+        event_id: 'evt-a1',
+        result_id: 'res-a1',
+        title: 'Run 1',
+        measurements: [makeMeasurement({ metric: 'score', unit: 'pts', candidate_ref: 'cand-A', value: 2, evidence_ref: 'ev://1' })],
+      }),
+      makeEvent({
+        event_id: 'evt-a2',
+        result_id: 'res-a2',
+        title: 'Run 2',
+        measurements: [makeMeasurement({ metric: 'score', unit: 'pts', candidate_ref: 'cand-A', value: 9, evidence_ref: 'ev://2' })],
+      }),
+    ],
+    total: 2,
+    next_cursor: null,
+  }, 'goal-1');
+  const projection = projectExploreComparison(crossFinding.items, 'goal-1');
+  assert.equal(projection.comparisonGroups[0].arms.length, 2);
+  assert.equal(projection.comparisonGroups[0].bestValue, 9);
+  assert.equal(projection.comparisonGroups[0].leaderCount, 1);
+  assert.equal(projection.comparisonGroups[0].hasTie, false);
+});

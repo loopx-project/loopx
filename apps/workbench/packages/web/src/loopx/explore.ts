@@ -195,12 +195,31 @@ const requireOpaqueRef = (entry: Record<string, unknown>, key: string): string =
   return value;
 };
 
+const MEASUREMENT_FIELDS = new Set([
+  'metric',
+  'value',
+  'unit',
+  'higher_is_better',
+  'comparison_scope',
+  'input_revision',
+  'evaluation_ref',
+  'candidate_ref',
+  'evidence_ref',
+]);
+
 const parseMeasurementList = (value: unknown, field: string): RawExploreMeasurement[] | undefined => {
   if (value === undefined || value === null) return undefined;
   if (!Array.isArray(value)) throw new ActionError(502, 'bad_explore_event', `Explore measurement list "${field}" must be an array`);
+  if (value.length === 0 || value.length > 8) {
+    throw new ActionError(502, 'bad_explore_event', `Explore measurement list "${field}" requires one to eight entries`);
+  }
+  const seen = new Set<string>();
   return value.map((entry, index) => {
     if (!isRecord(entry)) {
       throw new ActionError(502, 'bad_explore_event', `Explore measurement "${field}[${index}]" must be an object`);
+    }
+    if (Object.keys(entry).some(key => !MEASUREMENT_FIELDS.has(key))) {
+      throw new ActionError(502, 'bad_explore_event', `Explore measurement "${field}[${index}]" contains unsupported fields`);
     }
     const metric = requireSingleLineText(entry, 'metric', 80);
     const rawValue = Object.hasOwn(entry, 'value') ? entry.value : undefined;
@@ -210,7 +229,7 @@ const parseMeasurementList = (value: unknown, field: string): RawExploreMeasurem
     if (typeof entry.higher_is_better !== 'boolean') {
       throw new ActionError(502, 'bad_explore_event', `Explore measurement "${metric}" is missing higher_is_better boolean`);
     }
-    return {
+    const parsed: RawExploreMeasurement = {
       metric,
       value: rawValue,
       unit: requireSingleLineText(entry, 'unit', 40),
@@ -221,6 +240,13 @@ const parseMeasurementList = (value: unknown, field: string): RawExploreMeasurem
       candidate_ref: requireOpaqueRef(entry, 'candidate_ref'),
       evidence_ref: requireOpaqueRef(entry, 'evidence_ref'),
     };
+    // Enforce Core normalizeExploreMeasurements per-finding uniqueness without suppressing cross-finding observations.
+    const batchKey = JSON.stringify([measurementComparisonKey(parsed), parsed.candidate_ref]);
+    if (seen.has(batchKey)) {
+      throw new ActionError(502, 'bad_explore_event', 'Explore measurement candidate/metric/scope is duplicated');
+    }
+    seen.add(batchKey);
+    return parsed;
   });
 };
 

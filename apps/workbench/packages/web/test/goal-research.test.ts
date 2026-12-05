@@ -594,3 +594,80 @@ test('GoalResearch accepts candidate:a and fails closed without showing malforme
     globalThis.fetch = saved;
   }
 });
+
+test('GoalResearch rejects duplicate in-finding batch measurements while keeping repeated cross-finding observations readable', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let mode: 'single' | 'in-finding-dup' | 'cross-finding' = 'single';
+
+  const makeM = (value: number, evidenceRef: string) => ({
+    metric: 'score',
+    value,
+    unit: 'pts',
+    higher_is_better: true,
+    comparison_scope: 'bench:batch',
+    input_revision: 'rev-1',
+    evaluation_ref: 'eval://batch',
+    candidate_ref: 'cand-A',
+    evidence_ref: evidenceRef,
+  });
+
+  globalThis.fetch = async () => {
+    const items = mode === 'single'
+      ? [makeFinding({ event_id: 'e-1', result_id: 'r-1', title: 'Single Obs', measurements: [makeM(2, 'ev://1')] })]
+      : mode === 'in-finding-dup'
+        ? [makeFinding({
+          event_id: 'e-dup',
+          result_id: 'r-dup',
+          title: 'Conflicting Dup Batch',
+          measurements: [makeM(2, 'ev://1'), makeM(99, 'ev://99')],
+        })]
+        : [
+          makeFinding({ event_id: 'e-1', result_id: 'r-1', title: 'Finding 1', measurements: [makeM(2, 'ev://1')] }),
+          makeFinding({ event_id: 'e-2', result_id: 'r-2', title: 'Finding 2', measurements: [makeM(9, 'ev://2')] }),
+        ];
+    return Response.json({ ok: true, goal_id: 'g-res', items, total: items.length, next_cursor: null });
+  };
+
+  try {
+    // 1. Single valid observation renders cleanly with score 2
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+    const singleJson = JSON.stringify(renderer!.toJSON());
+    assert.match(singleJson, /2 pts/);
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 0);
+    await act(async () => renderer!.unmount());
+
+    // 2. Appending duplicate candidate/metric/scope declaration (score 99) inside the same finding fails closed
+    mode = 'in-finding-dup';
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+    const dupJson = JSON.stringify(renderer!.toJSON());
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1);
+    assert.match(dupJson, /duplicated/);
+    assert.doesNotMatch(dupJson, /99 pts/);
+    assert.equal(renderer!.root.findAll(n => n.type === 'tr').length, 0);
+    await act(async () => renderer!.unmount());
+
+    // 3. Repeated candidate measurements across separate findings stay visible with 1 unique leader
+    mode = 'cross-finding';
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+    const crossJson = JSON.stringify(renderer!.toJSON());
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 0);
+    assert.equal(renderer!.root.findAll(n => n.type === 'tr').slice(1).length, 2);
+    assert.match(crossJson, /Finding 1/);
+    assert.match(crossJson, /Finding 2/);
+    assert.match(crossJson, new RegExp(t('loopx.research.leader')));
+    assert.doesNotMatch(crossJson, new RegExp(t('loopx.research.tiedLeader')));
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
