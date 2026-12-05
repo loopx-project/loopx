@@ -373,7 +373,7 @@ def todo_summary_open_count(summary: TodoMapping | None) -> int:
 
 def todo_summary_open_task_counts(summary: TodoMapping | None) -> dict[str, int]:
     """Consume pre-limit counts; old display-only summaries provide lower bounds."""
-    from ..effect_runtime import effect_runtime_result
+    from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
     resolved_summary: TodoMapping = summary if isinstance(summary, Mapping) else {}
     scoped_agent_id = todo_summary_claim_scope_agent_id(resolved_summary)
@@ -403,15 +403,16 @@ def todo_summary_open_task_counts(summary: TodoMapping | None) -> dict[str, int]
                         "task_class": todo_item_task_class(item),
                     }
                 )
-        counts = effect_runtime_result(
-            "todo.work_counts.project",
-            {
-                "schema_version": "todo_work_counts_request_v0",
-                "rows": rows,
-                "source_open_count": resolved_summary.get("open_count"),
-                "agent_id": scoped_agent_id,
-            },
-        )
+        with effect_runtime_request_scope():
+            counts = effect_runtime_result(
+                "todo.work_counts.project",
+                {
+                    "schema_version": "todo_work_counts_request_v0",
+                    "rows": rows,
+                    "source_open_count": resolved_summary.get("open_count"),
+                    "agent_id": scoped_agent_id,
+                },
+            )
     if (
         not isinstance(counts, Mapping)
         or counts.get("schema_version") != "todo_work_counts_v0"

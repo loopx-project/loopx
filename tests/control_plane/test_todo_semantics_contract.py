@@ -506,3 +506,35 @@ print("PARITY_OK")
         check=True,
     )
     assert proc.stdout.strip() == "PARITY_OK"
+
+
+def test_todo_summary_open_task_counts_pins_request_runtime_revision(
+    monkeypatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    revisions = []
+    original = effect_runtime.effect_runtime_result
+
+    def spy_effect_runtime_result(name, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(name, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", spy_effect_runtime_result)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    counts = todo_summary_open_task_counts(
+        {
+            "open_count": 1,
+            "items": [
+                {
+                    "todo_id": "todo_1",
+                    "text": "Task 1",
+                    "status": "open",
+                    "task_class": TODO_TASK_CLASS_ADVANCEMENT,
+                }
+            ],
+        }
+    )
+    assert counts["open"] == 1
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
