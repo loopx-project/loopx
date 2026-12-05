@@ -1,5 +1,8 @@
+import { useState } from 'react';
 import { t } from '../i18n';
 import {
+  IconBack,
+  IconChevronRight,
   IconDesktop,
   IconFiles,
   IconMore,
@@ -10,10 +13,16 @@ import {
 } from './icons';
 
 export interface LoopRightRailProps {
+  /** Controlled collapsed state; when omitted the rail manages its own collapse toggle. */
+  collapsed?: boolean;
+  /** Initial collapsed state for uncontrolled usage. */
+  defaultCollapsed?: boolean;
+  /** Called when the user expands or collapses the rail. */
+  onToggleCollapsed?: () => void;
   /** Toggles the original overview panel (goal, todos and what needs the owner) beside the conversation. */
   onToggleOverview?: () => void;
   overviewOpen?: boolean;
-  /** How many overview items wait on the owner; the button wears the attention class and dot above zero. */
+  /** How many overview items wait on the owner; collapsed shows a dot, expanded shows a count badge. */
   overviewNeeds?: number;
   overviewBusy?: boolean;
   /** Opens the workbench's own files panel. */
@@ -38,13 +47,16 @@ export interface LoopRightRailProps {
 const toolClass = (open: boolean | undefined) => `wb-rail-btn${open ? ' active' : ''}`;
 
 /**
- * The calm vertical icon rail on a conversation's right edge.
+ * Collapsible vertical icon rail along the desktop right edge.
  *
- * It renders only the original icons and reports which one was pressed; every panel the icons open
- * (overview, files, git, terminal, trace, desktop, the thread's more menu) is the workbench's own,
- * shown in place, so the rail never draws a drawer, scrim or replacement panel of its own.
+ * When collapsed, it rests as one quiet edge arrow (carrying a status dot while items wait on the
+ * owner). When expanded, it shows only the original workbench icons in place — overview (with its
+ * count badge), files, git, terminal, trace, desktop and more — opening each native panel directly.
  */
 export function LoopRightRail({
+  collapsed,
+  defaultCollapsed = false,
+  onToggleCollapsed,
   onToggleOverview,
   overviewOpen = false,
   overviewNeeds = 0,
@@ -61,26 +73,87 @@ export function LoopRightRail({
   desktopOpen = false,
   onOpenMore,
 }: LoopRightRailProps) {
+  const [internalCollapsed, setInternalCollapsed] = useState(defaultCollapsed);
+  const isCollapsed = collapsed ?? internalCollapsed;
+  const handleToggleCollapsed = () => {
+    if (onToggleCollapsed) onToggleCollapsed();
+    else setInternalCollapsed((prev) => !prev);
+  };
+
   const needsAttention = Boolean(overviewNeeds && overviewNeeds > 0);
+  const anyPanelOpen = Boolean(
+    overviewOpen || filesOpen || gitOpen || terminalOpen || traceOpen || desktopOpen,
+  );
   const hasTools = Boolean(
     onOpenFiles || onOpenGit || onOpenTerminal || onOpenTrace || onToggleDesktop || onOpenMore,
   );
+  const hasAnyButton = Boolean(onToggleOverview || hasTools);
+
+  if (isCollapsed) {
+    return (
+      <nav
+        className="wb-right-rail is-collapsed"
+        data-testid="wb-right-rail"
+        data-collapsed="true"
+        aria-label={t('rail.label')}
+      >
+        <button
+          type="button"
+          className={`wb-rail-edge-toggle${needsAttention ? ' attention' : ''}${anyPanelOpen ? ' has-open' : ''}`}
+          data-testid="rail-btn-expand"
+          aria-label={t('rail.expand')}
+          aria-expanded={false}
+          title={needsAttention ? `${t('rail.expand')} · ${t('overview.needsYou', overviewNeeds)}` : t('rail.expand')}
+          onClick={handleToggleCollapsed}
+        >
+          <IconBack size={14} />
+          {needsAttention && <span className="wb-rail-dot" aria-hidden="true" />}
+        </button>
+      </nav>
+    );
+  }
 
   return (
-    <nav className="wb-right-rail" data-testid="wb-right-rail" aria-label={t('rail.label')}>
+    <nav
+      className="wb-right-rail"
+      data-testid="wb-right-rail"
+      data-collapsed="false"
+      aria-label={t('rail.label')}
+    >
+      {hasAnyButton && (
+        <>
+          <button
+            type="button"
+            className="wb-rail-btn wb-rail-collapse-btn"
+            data-testid="rail-btn-collapse"
+            aria-label={t('rail.collapse')}
+            aria-expanded={true}
+            title={t('rail.collapse')}
+            onClick={handleToggleCollapsed}
+          >
+            <IconChevronRight size={14} />
+          </button>
+          <span className="wb-rail-sep" aria-hidden="true" />
+        </>
+      )}
+
       {onToggleOverview && (
         <button
           type="button"
-          className={`wb-rail-btn${overviewOpen ? ' active' : ''}${overviewNeeds ? ' attention' : ''}`}
+          className={`wb-rail-btn${overviewOpen ? ' active' : ''}${needsAttention ? ' attention' : ''}`}
           data-testid="rail-btn-overview"
           aria-label={t('overview.label')}
           aria-pressed={Boolean(overviewOpen)}
           aria-busy={overviewBusy}
-          title={overviewNeeds ? t('overview.needsYou', overviewNeeds) : t('overview.label')}
+          title={needsAttention ? t('overview.needsYou', overviewNeeds) : t('overview.label')}
           onClick={onToggleOverview}
         >
           <IconOverview size={16} />
-          {needsAttention && <span className="wb-rail-dot" aria-hidden="true" />}
+          {needsAttention && (
+            <span className="wb-rail-badge" aria-hidden="true">
+              {overviewNeeds > 9 ? '9+' : overviewNeeds}
+            </span>
+          )}
         </button>
       )}
 
