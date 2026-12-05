@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import threading
 import time
 
 import pytest
@@ -344,3 +345,201 @@ def test_archive_manifest_write_failure_preserves_live_turns_and_allows_same_id_
     assert store.load_turn(session_id, "turn-0002") is None
     assert store.load_turn(session_id, "turn-0004") is not None
     assert len(store.session_snapshot(session_id, strict_messages=True)["messages"]) == 1
+
+
+def test_archive_synchronizes_buffered_and_concurrent_append_events(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.capabilities.native_chat.session_archive as session_archive_mod
+
+    store = _make_store(tmp_path)
+    concurrent_store = _make_store(tmp_path)
+    session = _create_steward_session(store)
+    session_id = str(session["session_id"])
+
+    for idx in (2, 3):
+        turn_id = f"turn-{idx:04d}"
+        _seed_terminal_turn(
+            store,
+            session_id,
+            turn_id,
+            completed_at=f"2026-12-01T00:0{idx}:00Z",
+            with_events=False,
+            with_stale_locks=False,
+        )
+        store.append_message(session_id, role="user", text=f"m{idx}", turn_id=turn_id)
+
+    buffered_event = store.append_event(
+        session_id,
+        "turn-0002",
+        kind="agent.note",
+        payload={"seq": 1},
+        buffered=True,
+    )
+
+    real_write_bytes_atomic = session_archive_mod.write_bytes_atomic
+    writer_results: list[dict[str, object]] = []
+    writer_errors: list[BaseException] = []
+    writer_started = threading.Event()
+    writer_thread: threading.Thread | None = None
+
+    def _run_concurrent_append() -> None:
+        writer_started.set()
+        try:
+            writer_results.append(
+                concurrent_store.append_event(
+                    session_id,
+                    "turn-0002",
+                    kind="agent.note",
+                    payload={"seq": 2},
+                )
+            )
+        except BaseException as exc:  # pragma: no cover - asserted empty below
+            writer_errors.append(exc)
+
+    def _spawn_concurrent_writer_before_unlink(path: Path, content: bytes, **kwargs: object) -> None:
+        nonlocal writer_thread
+        if path.name == "messages.jsonl" and writer_thread is None:
+            writer_thread = threading.Thread(target=_run_concurrent_append, daemon=True)
+            writer_thread.start()
+            assert writer_started.wait(timeout=2.0)
+            # Give the second store enough time to contend on the turn event lock while archive still holds it.
+            time.sleep(0.05)
+        real_write_bytes_atomic(path, content, **kwargs)
+
+    monkeypatch.setattr(session_archive_mod, "write_bytes_atomic", _spawn_concurrent_writer_before_unlink)
+
+    res = store.archive_session_history(
+        session_id,
+        retain_messages=1,
+        retain_turns=1,
+        archive_id="archive-sync-events-01",
+    )
+    assert writer_thread is not None
+    writer_thread.join(timeout=5.0)
+    assert not writer_thread.is_alive()
+    assert writer_errors == []
+    assert len(writer_results) == 1
+    concurrent_event = writer_results[0]
+
+    archived_events_path = (
+        store._session_dir(session_id)
+        / "archives"
+        / str(res["archive_id"])
+        / "turns"
+        / "turn-0002.events.jsonl"
+    )
+    live_events_path = store._session_dir(session_id) / "turns" / "turn-0002.events.jsonl"
+
+    archived_rows = [
+        json.loads(line)
+        for line in archived_events_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    live_rows = (
+        [
+            json.loads(line)
+            for line in live_events_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        if live_events_path.exists()
+        else []
+    )
+
+    assert any(row["event_id"] == buffered_event["event_id"] for row in archived_rows)
+    all_event_ids = [str(row["event_id"]) for row in [*archived_rows, *live_rows]]
+    assert len(all_event_ids) == 2
+    assert set(all_event_ids) == {
+        str(buffered_event["event_id"]),
+        str(concurrent_event["event_id"]),
+    }
+
+
+def test_archive_resumes_after_messages_replace_failure_without_duplicating(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.capabilities.native_chat.session_archive as session_archive_mod
+
+    store = _make_store(tmp_path)
+    session = _create_steward_session(store)
+    session_id = str(session["session_id"])
+
+    for idx in (2, 3, 4):
+        turn_id = f"turn-{idx:04d}"
+        _seed_terminal_turn(
+            store,
+            session_id,
+            turn_id,
+            completed_at=f"2026-12-01T00:0{idx}:00Z",
+            with_events=True,
+            with_stale_locks=True,
+        )
+        store.append_message(session_id, role="user", text=f"m{idx}", turn_id=turn_id)
+
+    real_write_bytes_atomic = session_archive_mod.write_bytes_atomic
+    failed_once = {"done": False}
+
+    def _fail_messages_replace_once(path: Path, content: bytes, **kwargs: object) -> None:
+        if path.name == "messages.jsonl" and not failed_once["done"]:
+            failed_once["done"] = True
+            raise OSError("simulated failure replacing messages.jsonl")
+        real_write_bytes_atomic(path, content, **kwargs)
+
+    monkeypatch.setattr(session_archive_mod, "write_bytes_atomic", _fail_messages_replace_once)
+
+    with pytest.raises(OSError, match="simulated failure replacing messages.jsonl"):
+        store.archive_session_history(
+            session_id,
+            retain_messages=1,
+            retain_turns=1,
+            archive_id="archive-resume-01",
+        )
+
+    archives_root = store._session_dir(session_id) / "archives"
+    archive_dir = archives_root / "archive-resume-01"
+    assert archive_dir.is_dir()
+    mid_manifest = json.loads((archive_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert mid_manifest["commit_phase"] == "archive_published"
+    assert mid_manifest["archived_turn_ids"] == ["turn-0002", "turn-0003"]
+    assert len(store.session_snapshot(session_id, strict_messages=True)["messages"]) == 3
+    assert store.load_turn(session_id, "turn-0002") is not None
+
+    monkeypatch.undo()
+    res = store.archive_session_history(
+        session_id,
+        retain_messages=1,
+        retain_turns=1,
+        archive_id="archive-resume-01",
+    )
+    assert res["archived"] is True
+    assert res["archive_id"] == "archive-resume-01"
+    assert res["archived_message_count"] == 2
+    assert res["after_message_count"] == 1
+
+    final_manifest = json.loads((archive_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert final_manifest["commit_phase"] == "committed"
+
+    archived_messages = [
+        json.loads(line)["text"]
+        for line in (archive_dir / "messages.archived.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    live_messages = [
+        str(msg["text"])
+        for msg in store.session_snapshot(session_id, strict_messages=True)["messages"]
+    ]
+    assert archived_messages == ["m2", "m3"]
+    assert live_messages == ["m4"]
+    assert store.load_turn(session_id, "turn-0002") is None
+    assert store.load_turn(session_id, "turn-0003") is None
+    assert store.load_turn(session_id, "turn-0004") is not None
+
+    with pytest.raises(FileExistsError, match="archive directory already exists"):
+        store.archive_session_history(
+            session_id,
+            retain_messages=1,
+            retain_turns=1,
+            archive_id="archive-resume-01",
+        )
