@@ -41,10 +41,16 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
     if (name !== "SessionStart") return state;
     state = {session_id: session, cwd};
   }
+  // Wake-body observation has no replay checkpoint. A new lifecycle must
+  // observe a fresh cold body, even when separate reader pages qualify for reuse.
+  if (["SessionStart", "PreCompact", "PostCompact", "Interrupt"].includes(String(name))) {
+    delete state.heartbeat_wake;
+  }
   const recoveryFile = jsonObject(state.recovery);
   const fileEpochCurrent = recoveryFile?.continuity_basis === "captured_file"
     && jsonObject(recoveryFile.target)?.context_epoch === state.context_epoch;
   const invalidate = () => {
+    delete state.heartbeat_wake;
     // Reset is idempotent while already invalid. Pre/PostCompact and the
     // subsequent SessionStart(compact) therefore do not rotate three epochs.
     if (!state.context_epoch || state.candidate || state.pending || fileEpochCurrent) {
@@ -142,6 +148,12 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
   if (same && (request.semantic_unit_anchor !== undefined || request.semantic_unit_fold !== undefined)) {
     applySemanticUnitEventState();
   }
+  const wake = jsonObject(state.heartbeat_wake);
+  if (same && wake && request.pages_verified === true && Array.isArray(request.pages)
+      && request.pages.some(value => {
+        const page = jsonObject(value);
+        return page?.schema_version === "heartbeat_agent_input_v1" && page.wake_nonce === wake.nonce;
+      })) state.heartbeat_wake = {...wake, observed: true};
   const recovery = jsonObject(state.recovery), pending = jsonObject(state.pending);
   if (!recovery || !jsonObject(recovery.target)) return state;
   const pages = Array.isArray(request.pages) ? request.pages : [];

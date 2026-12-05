@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import subprocess
 import sys
 
@@ -258,3 +259,83 @@ def test_agent_input_projection_rejects_non_thin_generator_payload() -> None:
 
     with pytest.raises(ValueError, match="requires thin mode"):
         project_heartbeat_agent_input(generated)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="native session journals require POSIX")
+def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver.codex_context import codex_context_hook, codex_context_directory
+
+    goal, agent, session = "sample-goal", "worker", "sample-session"
+    runtime = tmp_path / "runtime"
+    root = runtime / "context-delivery"
+    root.mkdir(mode=0o700, parents=True)
+    (tmp_path / "state.md").write_text("# Goal\n")
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [
+        {"id": goal, "repo": str(tmp_path), "state_file": "state.md",
+         "coordination": {"registered_agents": [agent]}}]}))
+    source = str(Path(__file__).resolve().parents[2])
+    monkeypatch.setenv("LOOPX_RELEASE_ROOT", source)
+    monkeypatch.setenv("PYTHONPATH", source)
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    monkeypatch.setenv("CODEX_THREAD_ID", session)
+    monkeypatch.chdir(tmp_path)
+    directory = codex_context_directory(root=str(root), create=True)
+    command = [sys.executable, "-m", "loopx.entrypoint", "--format", "json",
+               "--registry", str(registry), "--runtime-root", str(runtime), "heartbeat-prompt",
+               "--thin", "--codex-app", "--goal-id", goal, "--agent-id", agent,
+               "--agent-scope", "Sample files only."]
+
+    def load(*extra):
+        return json.loads(subprocess.check_output([*command, *extra]))
+
+    def event(kind, **fields):
+        codex_context_hook(directory, dict(session_id=session, cwd=str(tmp_path.resolve()),
+                                           hook_event_name=kind, **fields))
+
+    def observe(packet, exit_code=0, **fields):
+        event("PostToolUse", tool_name="Bash",
+              tool_response={"output": json.dumps(packet), "exit_code": exit_code}, **fields)
+
+    event("SessionStart", source="startup")
+    cold = load("--permission-rule", "Keep evidence private.")
+    assert "wake_nonce" in cold
+    assert load("--permission-rule", "Keep evidence private.") == cold
+    observe({**cold, "task_body": cold["task_body"][:-1]})
+    observe(cold, exit_code=1)
+    event("PostToolUse", tool_name="Bash",
+          tool_response={"output": json.dumps(cold), "exit_code": None, "session_id": 123})
+    event("PostToolUse", tool_name="Bash",
+          tool_response={"output": json.dumps(cold), "truncated": True})
+    observe(cold, agent_id="subagent")
+    assert load("--permission-rule", "Keep evidence private.") == cold
+    observe(cold)
+    warm = load("--permission-rule", "Keep evidence private.")
+    assert "wake_nonce" not in warm
+    assert len(warm["task_body"].encode()) < len(cold["task_body"].encode()) * 0.6
+    for packet in (cold, warm):
+        assert "Keep evidence private." in packet["task_body"]
+        assert "Sample files only" in packet["task_body"]
+    assert cold["task_body"].split("```sh\n")[1].split("```")[0] == warm["task_body"].split("```sh\n")[1].split("```")[0]
+    markdown = subprocess.check_output([*command, "--permission-rule", "Keep evidence private.",
+                                        "--format", "markdown"], text=True)
+    assert cold["task_body"] in markdown
+    for transition in ("PostCompact", "Interrupt", "SessionStart"):
+        event(transition, source="resume")
+        observe(cold)  # Late output from before invalidation cannot confirm the replacement.
+        current = load("--permission-rule", "Keep evidence private.")
+        assert current["task_body"] == cold["task_body"] and current["wake_nonce"] != cold["wake_nonce"]
+        observe(current)
+        assert load("--permission-rule", "Keep evidence private.") == warm
+        cold = current
+    with monkeypatch.context() as other_thread:
+        other_thread.setenv("CODEX_THREAD_ID", "different-session")
+        assert load("--permission-rule", "Keep evidence private.")["task_body"] == cold["task_body"]
+    with monkeypatch.context() as disabled:
+        disabled.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+        off = load("--permission-rule", "Keep evidence private.")
+        assert "wake_nonce" not in off and off["task_body"].startswith("Advance ")
+    changed = load("--permission-rule", "Keep different evidence private.")
+    assert "wake_nonce" in changed and "Keep different evidence private." in changed["task_body"]
+    observe(cold)
+    assert load("--permission-rule", "Keep different evidence private.") == changed
