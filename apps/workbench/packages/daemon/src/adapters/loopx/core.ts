@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
-import { isWithinWorkdirs } from '../../workdirs.js';
+import { realPath } from '../../workdirs.js';
 import { promisify } from 'node:util';
 import { coreUrl } from './proxy.js';
 import type { LoopxCli } from './status.js';
@@ -66,6 +66,13 @@ export async function registeredGoalRoot(goalId: string, cli: LoopxCli): Promise
   return goal && typeof goal.repo === 'string' && goal.repo ? goal.repo : null;
 }
 
+function* directoryAndParents(path: string): Generator<string> {
+  for (let dir = path; ; dir = dirname(dir)) {
+    yield dir;
+    if (dirname(dir) === dir) return;
+  }
+}
+
 /** Match local paths to opaque Core grants. Never turn an HTTP label into a host path. */
 export async function discoverWorkbenchRoots(cli: LoopxCli, core: URL, checkout: string, candidates: string[]): Promise<string[]> {
   const localCore = ['127.0.0.1', 'localhost', '[::1]'].includes(core.hostname) && core.protocol === 'http:';
@@ -75,22 +82,33 @@ export async function discoverWorkbenchRoots(cli: LoopxCli, core: URL, checkout:
   ]);
   const projects = Array.isArray(response?.projects) ? response.projects : [];
   const grants = new Map(projects.filter(p => typeof p?.goal_workspace_ref === 'string').map(p => [p.goal_workspace_ref, p.grant]));
-  const registered = goals.filter(g => g?.status === 'active' && typeof g.repo === 'string').map(g => g.repo!);
+  const registered = new Set(goals.filter(g => g?.status === 'active' && typeof g.repo === 'string').map(g => g.repo!));
   const result = new Set<string>();
   const restrictedAncestors = new Set<string>();
+  const homeAndParents = new Set(directoryAndParents(realPath(homedir())));
   for (const path of [checkout, ...registered, ...candidates]) {
     if (!path || !isAbsolute(path) || path.includes(',') || path.trim() !== path) continue;
     try {
       const real = realpathSync(path);
       // The root, home, and ancestors of home are never an inferred project.
-      if (!statSync(real).isDirectory() || isWithinWorkdirs(homedir(), [real]) || real.includes(',')) continue;
-      const ref = workspaceRef(real);
-      if (grants.has(ref) && grants.get(ref) !== 'workspace_write') {
-        // Workbench roots allow their entire subtree. A writable parent would also admit this project.
-        for (let dir = real; !restrictedAncestors.has(dir); dir = dirname(dir)) restrictedAncestors.add(dir);
-        continue;
+      if (!statSync(real).isDirectory() || homeAndParents.has(real) || real.includes(',')) continue;
+      // A grant names its whole workspace. Match canonical ancestors locally; only return the
+      // concrete registered project, never the inferred parent or an arbitrary launch directory.
+      let writable = false;
+      let restricted = false;
+      for (const dir of directoryAndParents(real)) {
+        if (homeAndParents.has(dir)) break;
+        const ref = workspaceRef(dir);
+        if (!grants.has(ref)) continue;
+        if (grants.get(ref) !== 'workspace_write') {
+          // Returning any ancestor would put this known restricted subtree back in scope.
+          for (const parent of directoryAndParents(dir)) restrictedAncestors.add(parent);
+          restricted = true;
+          break;
+        }
+        if (dir === real || registered.has(path)) writable = true;
       }
-      if (grants.get(ref) === 'workspace_write' || (path === checkout && existsSync(join(real, '.git')))) result.add(real);
+      if (!restricted && (writable || (path === checkout && existsSync(join(real, '.git'))))) result.add(real);
     } catch { /* A removed or inaccessible local candidate is not an available workspace. */ }
   }
   return [...result].filter(dir => !restrictedAncestors.has(dir));
