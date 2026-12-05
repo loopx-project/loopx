@@ -23,15 +23,18 @@
 
 1. 一个策略 owner（quota）保存上限；一个测量 owner（run history 上的 usage 读模型）
    提供已观测花费。准入在它本来就会持有的锁内同时读取两者与 slot 账。
-2. 只有当本次启动携带**有界单轮花费**时，上限才能被称作"硬上限"。能提供 provider 强制
-   token 预算（`tokenBudget` 或等价能力）的宿主，以该预算为预留量准入；没有边界的启动
-   在硬上限下被拒绝。
+2. 只有当本次启动携带**同一计量单位、可执行的本次启动上界**时，上限才能被称作"硬上限"：
+   例如 provider 强制的 token 预算，或启动方实际施加并可读回的等价宿主约束。一个配置数字
+   不是上界。硬上限下缺少可执行上界的启动以 `spend_launch_bound_unavailable` 拒绝；该
+   scope 也可以显式声明为软模式——软模式只叫停下一次启动，不能叫停正在进行的那次。
 3. 未测量或损坏的花费不等于零。配置上限后，若已观测花费无法证明，准入以
    `spend_measurement_unreadable` 拒绝；除非该 scope 显式记录
    `unknown_spend: "admit_with_warning"`。
 4. 美元上限要求已观测的 `cost_usd`。provider 不上报花费时，美元上限以
    `spend_price_unknown` 拒绝；绝不假定为零，也不用运维补录的价格代替。
-5. 未配置上限时，行为与今天逐字节一致，File 与 SQLite 两种 provider 均如此。
+5. 未结清的预留不是已观测花费，但在拿到权威终态证据之前持续占用余量。窗口滚动只老化
+   已结算花费，绝不释放仍可能产生花费的预留。
+6. 未配置上限时，行为与今天逐字节一致，File 与 SQLite 两种 provider 均如此。
 
 本 RFC 不批准模型启动后的 provider 侧硬限制、按工具计量、计费系统、新常驻进程，也不批准
 用本机制替换 slot 记账。这些保持开放。
@@ -121,17 +124,23 @@ usage 读模型位置不变。准入是"一个纯函数加一次持久写"，因
 - `unit`：`"tokens"` 或 `"usd"`
 - `window`：`"24h"` 或 `"7d"` —— 即 usage 读模型已聚合的两个窗口，不新增聚合
 - `amount`：token 为正整数，美元为正小数
-- `worst_case_tokens_per_turn`：当 `unit = "tokens"` 且宿主无法提供 provider 强制边界时
-  必填，作为预留量
+- `mode`：`"hard"` 或 `"soft"`，配置时必填。`"hard"` 要求启动方提供同单位可执行上界；
+  `"soft"` 从不声称能叫停运行中的启动
+- `worst_case_tokens_per_turn`：仅用于软模式预留估算与报告，永远不能满足硬上界要求
 - `unknown_spend`：`"deny"`（默认）或 `"admit_with_warning"`
 - `owner_reference`、`created_at`
 
 准入记录：
 
 - `request_id`、`scope`、`decision`（`admit`/`deny`/`replay`）、`reason_code`
+- `mode`
 - `observed`：`{tokens?, cost_usd?, coverage}`
-- `ceiling`、`headroom_before`、`reservation`
-- `created_at`、`expires_at`（窗口滚动或显式释放）
+- `ceiling`、`headroom_before`
+- `launch_bound`：硬模式准入时的 `{unit, amount, source, readback_id}`；`unit` 必须等于
+  上限单位，`amount` 是**本次启动**的可执行上界
+- `reservation`：`{amount, state}`，state 为 `reserved`、`settled`、`released` 或
+  `breached`
+- `created_at`；只有状态变更有证据时才记录 `terminal_evidence_at`
 
 可选字段缺失表示未知，绝不表示零。损坏记录按失败关闭处理。缩减不是隐式的：提高上限是
 普通配置；把上限降到低于当前已观测花费需要显式的 owner 授权，与间隔策略的缩减规则一致。
@@ -142,19 +151,26 @@ usage 读模型位置不变。准入是"一个纯函数加一次持久写"，因
 2. **准入** —— 在现有 quota 锁内写预留；返回类型化决策与剩余余量。
 3. **启动** —— 走现有 turn 路径；准入不授予其他任何权限。
 4. **结算** —— 追加 usage 行（或确认缺失），预留转为已观测花费。结算仍是测量的唯一提交点。
-5. **释放** —— 可证明未启动的启动释放预留；状态不明的启动保留预留（保守），运维可显式
-   释放陈旧预留。
+5. **释放** —— 只有权威终态证据才能释放预留：宿主证明该启动从未开始，或证明它已无法
+   再产生花费，或结算登记其用量。时间本身不是证据。运维释放必须附带显式的"无法再花费"
+   声明并记入决策日志；状态不明的启动无限期保留预留。
 6. **重放** —— 相同 `request_id` 返回原决策，不写入、不重复计数。
 
-窗口滚动为已滑出窗口的花费释放余量。slot 已有的滚动窗口说明同样适用：可见总量可能下降，
-但不撤销历史结算。
+窗口滚动只老化已结算花费。在途或状态不明启动的预留会跨窗口继续占用余量，直到终态证据
+到达；否则临近边界的启动可能在旧窗口花掉额度，而新窗口又拿同一份余量再放行一次。迟到的
+结算按 run 自身时间戳登记，已发生的花费既不会重复计数，也不会被悄悄丢弃。
+
+硬模式需要验证，而不是假定。结算时实际用量超过记录的 `launch_bound`，会记下
+`spend_reservation_breach`，按实际金额重算余量，并把该宿主 profile 在该单位上的硬模式
+资格标记为未通过，直到重新验收。启动后无法核对的上界不算可执行上界，准入时即拒绝。
 
 ### Provider 与扩展契约
 
-宿主 profile 声明它能否提供 provider 强制的单轮 token 边界、是否上报 `cost_usd`。不能提供
-边界的宿主，只有在 scope 配置了 `worst_case_tokens_per_turn` 时才可准入。不上报花费的
-provider 支持 token 上限，不支持美元上限。该声明是数据，不是策略例外：宿主不能靠声称
-"做不到"来放宽上限。
+宿主 profile 按单位（`tokens`、`usd`）声明硬上界能力、施加该上界的启动路径，以及证明
+它已生效的回读；同时声明是否上报 `cost_usd`。在上限单位上没有硬上界能力的宿主，只能
+以软模式准入。不上报花费的 provider 支持 token 上限，不支持美元上限。历史成本不是下一
+次启动的美元上界：美元硬上限要求宿主强制的美元或 token 价格上界，否则拒绝。该声明是
+数据，不是策略例外：宿主不能靠声称"做不到"来放宽上限。
 
 ## 6. 备选方案
 
@@ -196,6 +212,10 @@ provider 支持 token 上限，不支持美元上限。该声明是数据，不�
 | 预留阻止并发超用 | 对同一剩余边界并发两次准入 | 恰有一次准入，另一次拒绝或重放 | 单宿主 |
 | 未知测量失败关闭 | 窗口内存在损坏的 `run_usage_v0` 行 | `deny`，原因 `spend_measurement_unreadable`；除决策记录外不写状态 | 不覆盖 provider 侧丢失 |
 | 美元上限要求已观测花费 | `unit = "usd"` 且 provider 缺 `cost_usd` | `deny`，原因 `spend_price_unknown` | 仅 Codex 成本覆盖 |
+| 硬模式要求可执行上界 | 硬模式 scope，启动方只给出配置估算 | `deny`，原因 `spend_launch_bound_unavailable`；同一数字在软模式只作提示 | 使用桩启动方 |
+| 超界可被发现 | 以 60 token 上界准入，结算 75 token 用量 | 记录 `spend_reservation_breach`；按 75 重算余量；宿主 profile 的硬 token 资格失效 | 合成 usage 行 |
+| 在途预留跨越窗口滚动 | 100 中预留 60，滚动窗口后再请求一次启动 | 第二次启动被拒绝；预留仍占用余量 | 时钟可信 |
+| 迟到结算不重复计数 | 滚动后结算在途启动 | 按 run 时间戳只记一次；预转变为 `settled` | — |
 | 窗口滚动恢复余量 | 把时钟推进超过 `window` | 旧花费不再计入，启动被准入 | 时钟可信 |
 | 重放幂等 | 相同 `request_id` 重复准入 | 同一决策，无第二次预留，无额外花费事件 | — |
 | 显式覆盖可见 | `admit_with_warning` 且测量不可读 | 准入，且类型化结果中出现告警 | 非默认 |
@@ -207,8 +227,10 @@ provider 支持 token 上限，不支持美元上限。该声明是数据，不�
 - `loopx quota status` 增加 `spend_ceiling` 块：已配置上限、已观测花费、余量、窗口、覆盖度
   与最近一次拒绝原因。
 - 类型化原因码：`spend_ceiling_exceeded`、`spend_measurement_unreadable`、
-  `spend_price_unknown`、`spend_ceiling_conflict`、`spend_reservation_stale`。
-- 运维动作：配置、预览、读取、释放陈旧预留。
+  `spend_price_unknown`、`spend_launch_bound_unavailable`、`spend_reservation_breach`、
+  `spend_ceiling_conflict`。
+- 运维动作：配置、预览、读取，以及附带无法再花费声明的预留释放。任何动作都不得按时间
+  自动释放预留。
 - 拒绝幂等并出现在现有决策投影中，使下一次唤醒不会盲目撞同一堵墙。
 
 ## 11. 规范交付计划
@@ -216,16 +238,17 @@ provider 支持 token 上限，不支持美元上限。该声明是数据，不�
 | 里程碑 | 交付行为 | 进入门槛 | 退出证据 | 回滚 |
 | --- | --- | --- | --- | --- |
 | M0 | 策略记录、预览与状态回读；不改变准入 | RFC 已接受 | 两种 provider 上的增量 schema 与 CLI 回读测试 | 删除记录 |
-| M1 | managed turn 的 token 上限准入，要求 provider 强制或配置边界 | M0 | 第 1–4、6–8 行 | 停用 scope |
-| M2 | 已观测花费下的美元上限 | M1 | 第 1、4、5 行 | 停用 scope |
+| M1 | managed turn 的 token 上限准入；硬模式必须由 provider 强制边界并做结算核对 | M0 | 第 1–4、6–12 行 | 停用 scope |
+| M2 | 已观测花费且可强制美元或 token 价格上界时的美元上限 | M1 | 第 1、4、5、9–12 行 | 停用 scope |
 | M3 | 宿主 profile 声明与陈旧预留恢复 | M1 | 并发与恢复行 | 删除记录 |
 
 M0 之后推广需要默认关闭的一致性运行与维护者批准；接受本 RFC 不授权修改默认。
 
 ## 12. 待决事项
 
-1. **预留 TTL 的 owner。** 选项：仅窗口滚动；固定 TTL 加显式释放；宿主提供启动证明。
-   建议：窗口滚动加显式释放，宿主启动证明作为后续细化。需要真实的状态不明启动事件才能定案。
+1. **预留释放证据。** 选项：宿主终态证明；运维"无法再花费"声明；带自动释放的固定 TTL。
+   建议：宿主终态证明加有审计的运维声明，不设按时间释放——释放一笔在途预留会直接导致超支。
+   只有出现宿主永远无法证明终态的证据，才重新考虑 TTL。
 2. **`worst_case_tokens_per_turn` 放在哪里。** 选项：按 scope、按宿主 profile、或两者兼有
    且 scope 优先。建议：宿主 profile 给默认值，scope 可下调。需要 M3 的宿主调研。
 3. **agent 级上限是否继承 Goal。** 建议：继承，有效上限取最小值，与间隔策略一致。等待
