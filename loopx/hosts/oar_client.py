@@ -352,7 +352,7 @@ class _WindowsJobHandle(Protocol):
 
     def assign(self, process: subprocess.Popen[bytes]) -> None: ...
 
-    def finish(self) -> None: ...
+    def transfer_lifetime_to(self, process: subprocess.Popen[bytes]) -> None: ...
 
     def __exit__(self, *exc: object) -> None: ...
 
@@ -367,8 +367,8 @@ class _OarDaemonContainment:
 
     - On Windows (``nt``): assigns the Node daemon process to a non-inherited,
       non-breakaway ``WindowsHostJob`` (``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``)
-      immediately after spawn so no OAR child CLI processes survive daemon crash
-      or parent exit.
+      immediately after spawn. The daemon keeps the Job alive across client exits;
+      the kernel disposes its remaining children when the daemon exits.
     - On POSIX: starts the daemon in its own process group (``start_new_session``)
       and falls back to ``os.killpg(pgid, SIGTERM)`` when graceful RPC shutdown
       fails or times out.
@@ -383,7 +383,7 @@ class _OarDaemonContainment:
         self._platform_name = os.name if platform_name is None else platform_name
         self._windows_job_factory = windows_job_factory
         self._lock = threading.Lock()
-        self._windows_job: _WindowsJobHandle | None = None
+        self._windows_daemon: subprocess.Popen[bytes] | None = None
         self._spawned_pid: int | None = None
 
     @property
@@ -412,32 +412,34 @@ class _OarDaemonContainment:
                 job = self._create_windows_job()
                 try:
                     job.assign(proc)
+                    job.transfer_lifetime_to(proc)
                 except BaseException:
                     try:
                         job.__exit__(None, None, None)
                     except Exception:
                         pass
                     raise
-                self._windows_job = job
+                self._windows_daemon = proc
 
-    def terminate_and_close(self) -> None:
+    def terminate_and_close(self, *, graceful: bool = False) -> None:
         with self._lock:
-            self._release_locked(terminate=True)
+            self._release_locked(terminate=True, graceful=graceful)
 
-    def _release_locked(self, *, terminate: bool) -> None:
-        job = self._windows_job
+    def _release_locked(self, *, terminate: bool, graceful: bool = False) -> None:
+        daemon = self._windows_daemon
         pid = self._spawned_pid
-        self._windows_job = None
+        self._windows_daemon = None
         self._spawned_pid = None
-        if job is not None:
-            try:
-                if terminate:
-                    job.finish()
-            finally:
-                try:
-                    job.__exit__(None, None, None)
-                except Exception:
-                    pass
+        if daemon is not None:
+            if terminate and daemon.poll() is None:
+                if graceful:
+                    try:
+                        daemon.wait(timeout=5)
+                        return
+                    except subprocess.TimeoutExpired:
+                        pass
+                daemon.kill()
+                daemon.wait(timeout=5)
             return
         if terminate and pid is not None and self._platform_name != "nt":
             try:
@@ -1041,7 +1043,7 @@ class OarSessionClient:
         return self.call("oar.withdraw", {"session_key": session_key, "input_id": input_id})
 
     def abort(self, session_key: str, *, expected_turn_id: str | None = None) -> dict[str, object]:
-        params = {"session_key": session_key}
+        params: dict[str, object] = {"session_key": session_key}
         if expected_turn_id is not None:
             params["expected_turn_id"] = expected_turn_id
         return self._call_control("oar.abort", params)
@@ -1116,13 +1118,14 @@ class OarSessionClient:
                               timeout=None, control_channel=True, existing_host_only=existing_host_only)
 
     def shutdown(self) -> dict[str, object]:
+        graceful = False
         try:
-            return self._call_control("oar.shutdown")
+            result = self._call_control("oar.shutdown")
+            graceful = True
+            return result
         finally:
-            # On Windows, ensure the Job Object terminates any lingering child
-            # processes and closes its handle cleanly after graceful shutdown.
             if self._containment.mode == "windows_job_object":
-                self._containment.terminate_and_close()
+                self._containment.terminate_and_close(graceful=graceful)
 
     def terminate_contained_processes(self) -> None:
         """Force-terminate any daemon process tree owned by this client."""

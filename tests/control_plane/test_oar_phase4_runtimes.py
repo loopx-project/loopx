@@ -560,14 +560,23 @@ def test_oar_daemon_windows_job_object_containment_lifecycle() -> None:
         def assign(self, proc: Any) -> None:
             events.append(("assign", proc.pid))
 
-        def finish(self) -> None:
-            events.append(("finish", self.name))
+        def transfer_lifetime_to(self, proc: Any) -> None:
+            events.append(("transfer", proc.pid))
 
         def __exit__(self, *exc: object) -> None:
             events.append(("exit", self.name))
 
     class _FakeProc:
         pid = 424242
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            events.append(("kill", self.pid))
+
+        def wait(self, timeout):
+            events.append(("wait", timeout))
 
     win_containment = _OarDaemonContainment(
         platform_name="nt",
@@ -579,13 +588,14 @@ def test_oar_daemon_windows_job_object_containment_lifecycle() -> None:
     assert "start_new_session" not in kwargs
 
     win_containment.attach(_FakeProc())  # type: ignore[arg-type]
-    assert events == [("assign", 424242)]
+    assert events == [("assign", 424242), ("transfer", 424242)]
 
     win_containment.terminate_and_close()
     assert events == [
         ("assign", 424242),
-        ("finish", _FakeJob.name),
-        ("exit", _FakeJob.name),
+        ("transfer", 424242),
+        ("kill", 424242),
+        ("wait", 5),
     ]
 
     # Readiness snapshot reports active platform containment mode.
