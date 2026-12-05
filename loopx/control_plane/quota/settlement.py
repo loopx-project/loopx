@@ -231,8 +231,11 @@ def attach_settlement_progress(
         argv.extend([
             "--format", "json", "checkpoint-context", "--goal-id", identity.goal_id,
             "--agent-id", identity.agent_id, "--turn-instance-id", identity.turn_instance_id,
-            "--replan-obligation-id", str(identity.replan_obligation_id),
         ])
+        if identity.todo_id:
+            argv.extend(["--todo-id", identity.todo_id])
+        else:
+            argv.extend(["--replan-obligation-id", str(identity.replan_obligation_id)])
         if goal_ref is not None:
             argv.extend(["--goal-instance-id", str(goal_ref["goal_instance_id"])])
         payload["settlement_progress"]["checkpoint_context_command"] = render_owed_host_command(argv)

@@ -68,10 +68,50 @@ def test_legacy_feature_off_skips_binding_and_provider_resolution(tmp_path, monk
     registry = fixture_registry(tmp_path)
     goal = read_goal(registry)
     goal["control_plane"]["reward_memory"]["enabled"] = False
-    from loopx.capabilities.reward_memory import configuration
-    monkeypatch.setattr(configuration, "resolve_goal_reward_memory_experiment", lambda **_: pytest.fail("off path resolved provider binding"))
+    from loopx.capabilities.reward_memory import configuration, experiment
+    monkeypatch.setattr(experiment, "resolve_goal_reward_memory_experiment", lambda **_: pytest.fail("off path resolved provider binding"))
     assert reward_memory_goal_policy(goal)["enabled"] is False
     assert configuration.reward_memory_automatic_ingest_for_agent(goal, "reviewer") is False
+
+
+@pytest.mark.parametrize("command", ["heartbeat-prompt", "upgrade-plan"])
+def test_unconfigured_agent_prompts_work_without_reward_memory_implementation(
+    command, tmp_path, monkeypatch, capsys
+):
+    import sys
+    from loopx.entrypoint import main
+
+    registry = fixture_registry(tmp_path)
+    data = json.loads(registry.read_text())
+    goal, = data["goals"]
+    goal.pop("control_plane")
+    state = Path(goal["repo"]) / "STATE.md"
+    state.write_text("# Read-only fixture\n")
+    goal["state_file"] = str(state)
+    data["common_runtime_root"] = str(tmp_path / "runtime")
+    registry.write_text(json.dumps(data))
+    original = registry.read_bytes()
+    monkeypatch.setitem(sys.modules, "loopx.capabilities.reward_memory.configuration", None)
+    monkeypatch.setitem(sys.modules, "loopx.capabilities.reward_memory.experiment", None)
+    options = ["--registry", str(registry), "--format", "json", command, "--goal-id", goal["id"]]
+    if command == "heartbeat-prompt":
+        options += ["--codex-app", "--brief", "--agent-id", "reviewer"]
+    else:
+        manifest = tmp_path / "installed.json"
+        manifest.write_text('{"entries": []}')
+        options += ["--mode", "brief", "--installed-manifest", str(manifest)]
+
+    assert main(options) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is True
+    if command == "heartbeat-prompt":
+        assert "--reward-memory-reflection-json" not in result["task_body"]
+    else:
+        preview, = result["managed_heartbeats"]
+        assert {entry["agent_id"] for entry in preview["generated_prompts"].values()} == {
+            "reviewer", "writer",
+        }
+    assert registry.read_bytes() == original
 
 
 @pytest.fixture

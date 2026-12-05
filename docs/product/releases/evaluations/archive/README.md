@@ -1,8 +1,8 @@
 # Archive: Retired Components & Frozen Rubric Snapshots
 
-**Placement Invariant**: This directory stores *only* physically retired components / superseded prototype wrappers ([retired_components.json](retired_components.json)) and frozen rubric specifications ([rubric_v0.json](rubrics/rubric_v0.json), superseded by active `rubric_v1` in [`../horizon.json`](../horizon.json) starting from `v2.5.0` while continuing to govern `v0.1.3`..`v2.4.x` historical and patch validations).
+**Placement Invariant**: This directory stores *only* physically retired components / superseded prototype wrappers ([retired_components.json](retired_components.json)) and frozen rubric specifications ([rubric_v0.json](rubrics/rubric_v0.json), superseded across `v0.1.3+` by active `rubric_v1` in [`../horizon.json`](../horizon.json) and retained to verify lossless `archived_assessments.rubric_v0` records across `v0.1.3`..`v2.4.0`).
 
-**Never move old release scorecards (`0.1.x`..`2.4.x`) into `archive/`.** All 15 `a.b` historical series live continuously in [`history/`](../history/v2.4.0.md) so `v0.1.3 -> v4.0.0` remains queryable on a single unbroken trajectory ([INDEX.md](../INDEX.md)).
+**Never move old release scorecards (`0.1.x`..`2.4.x`) into `archive/`.** All 15 `a.b` historical series live continuously in [`history/`](../history/v2.4.0.md) under the uniform `rubric_v1` ruler so `v0.1.3 -> v4.0.0` remains queryable on a single unbroken trajectory ([INDEX.md](../INDEX.md)).
 
 ## Retired Component Ledger
 
