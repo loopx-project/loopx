@@ -3062,6 +3062,16 @@ export const zh = {
   'loopx.tasks.validation.textRequired': '请填写任务标题或说明。',
   'loopx.tasks.validation.ownerRequired': '请填写要认领的 Agent ID。',
   'loopx.tasks.validation.actorRequired': '提交前请先选择已注册的 Agent ID。',
+  'loopx.tasks.validation.noRegisteredAgents': '该 Goal 尚未配置已注册的 Agent，请先在 Goal 设置或 CLI 中注册 Agent 后再认领任务。',
+  'loopx.tasks.validation.leaseRequired': '该 Goal 为 hard_lease 模式，当前操作需要先为执行者认领并获取有效执行租约。',
+  'loopx.tasks.error.actorScope': (agents: string, boundAgent?: string) =>
+    boundAgent
+      ? `执行 Agent 超出当前任务的绑定范围（需由已绑定的 ${boundAgent} 执行${agents ? `；已注册 Agent：${agents}` : ''}）。`
+      : agents
+        ? `填写的 Agent ID 未在该 Goal 中注册或不在权限范围内。当前已注册 Agent：${agents}。`
+        : '该 Goal 尚未注册可用的执行 Agent，请先在 Goal 中注册 Agent 后再操作。',
+  'loopx.tasks.error.ownerMismatch': (owner?: string) =>
+    owner ? `当前任务已由 ${owner} 认领，不能以其他 Agent 身份修改。` : '不能修改已由其他 Agent 认领的任务。',
   'loopx.tasks.validation.reasonRequired': '请填写阻断原因。',
   'loopx.tasks.validation.resumeWhenRequired': '请填写延后恢复条件。',
   'loopx.tasks.inspector.title': '任务详情',

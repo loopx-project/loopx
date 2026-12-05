@@ -3060,6 +3060,16 @@ export const ja: Messages = {
   'loopx.tasks.validation.textRequired': 'タスク内容を入力してください。',
   'loopx.tasks.validation.ownerRequired': '担当するエージェント ID を入力してください。',
   'loopx.tasks.validation.actorRequired': '送信前に登録済みエージェント ID を選択してください。',
+  'loopx.tasks.validation.noRegisteredAgents': 'この Goal には登録済みエージェントがまだありません。タスクを担当する前に Goal にエージェントを登録してください。',
+  'loopx.tasks.validation.leaseRequired': 'この hard_lease Goal では、この操作の前に実行者がタスクを取得して有効な実行リースを確保する必要があります。',
+  'loopx.tasks.error.actorScope': (agents: string, boundAgent?: string) =>
+    boundAgent
+      ? `指定したエージェントはこのタスクのバインド範囲外です（バインド先: ${boundAgent}${agents ? `、登録済み: ${agents}` : ''}）。`
+      : agents
+        ? `入力されたエージェント ID はこの Goal に未登録または権限範囲外です。登録済みエージェント: ${agents}。`
+        : 'この Goal には登録済みエージェントがまだありません。操作前にエージェントを登録してください。',
+  'loopx.tasks.error.ownerMismatch': (owner?: string) =>
+    owner ? `このタスクはすでに ${owner} が担当しているため、別エージェントとして更新できません。` : '他のエージェントが担当しているタスクは更新できません。',
   'loopx.tasks.validation.reasonRequired': '停滞の理由を入力してください。',
   'loopx.tasks.validation.resumeWhenRequired': '延期後の再開条件を入力してください。',
   'loopx.tasks.inspector.title': 'タスク詳細',
