@@ -1710,3 +1710,62 @@ def test_steward_monitor_gates_backfill_and_preserves_non_age_hashes(
                 else subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_graphql_page([truncated_node])), stderr="")
             ),
         )
+
+
+@pytest.mark.parametrize(("scenario", "expected"), [
+    ("ready", "待确认受保护合并：https://github.com/org/repo/pull/42"),
+    ("ambiguous", "无法仅凭 PR #42 确定仓库"),
+    ("conflict", "PR #42 has merge conflicts"),
+    ("unreviewed", "lacks a verified exact-head APPROVE review"),
+    ("unavailable", "当前宿主的确认入口不可用"),
+])
+def test_steward_delivers_host_merge_preview_outcome(
+    steward, tmp_path, monkeypatch, scenario, expected,  # noqa: F811
+):
+    _, runtime, provider, transport, _, _, _ = _steward_with_repo(steward, tmp_path)
+    actions = transport.core.actions
+    if scenario == "ambiguous":
+        registry = json.loads(runtime.registry_path.read_text())
+        registry["goals"][0]["github_repository"] = "git:github.com/org/another"
+        runtime.registry_path.write_text(json.dumps(registry))
+    if scenario == "unavailable":
+        transport.core.actions = None
+
+    def inspect_pr(repository, number, *, runner):
+        assert (repository, number) == ("org/repo", 42)
+        assert scenario not in {"ambiguous", "unavailable"}
+        return {
+            "state": "OPEN", "headRefOid": "a" * 40, "baseRefName": "main",
+            "mergeable": "CONFLICTING" if scenario == "conflict" else "MERGEABLE",
+            "review_summary": {
+                "effective_verdict": "APPROVE" if scenario == "ready" else None,
+                "exact_head_reviews": [{"id": "review-42", "formal_github_verdict": "APPROVE"}],
+            },
+        }
+
+    monkeypatch.setattr("loopx.capabilities.native_chat.steward_pr_merge.inspect_github_pull_request", inspect_pr)
+    premature = "我已生成合并预览，请发送 /confirm guessed-id。"
+    response = {
+        "schema_version": "loopx_chat_agent_response_v0", "message": premature, "proposals": [],
+        "protected_action": {"operation": "merge", "target": "42", "summary": "合并 PR 42"},
+        "gate": None,
+    }
+    monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", lambda *_a, **_kw: response)
+    event = provider.event("steward-app", "merge-by-number", "42 自合并")
+    transport.admit("steward-app", event)
+    row, = transport.core.pending()
+    assert finish(runtime, row)["status"] == "completed"
+    transport.reconcile()
+    replies = [text for profile, text in provider.writes if profile == "steward-app"]
+    assert all(premature not in text for text in replies)
+    terminal, = [text for text in replies if expected in text]
+    if scenario == "ready":
+        preview, = actions.store.list()
+        assert preview["status"] == "preview_ready"
+        assert f"/confirm {preview['proposal_id']}" in terminal
+    else:
+        assert not actions.store.list()
+        assert "/confirm" not in terminal
+    transport.admit("steward-app", event)
+    transport.reconcile()
+    assert replies == [text for profile, text in provider.writes if profile == "steward-app"]

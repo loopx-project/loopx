@@ -294,7 +294,9 @@ class ExternalStewardCommissionMixin:
             if selected["binding"]["context_kind"] != "steward":
                 return message
             if self.actions is None:
-                return message + ("\n\n受保护操作尚未执行：当前宿主的确认入口不可用。" if protected and not proposals else "\n\n待办尚未写入：当前宿主的确认入口不可用。")
+                if protected is not None:
+                    return "当前宿主的确认入口不可用，无法创建预览。"
+                return message + "\n\n待办尚未写入：当前宿主的确认入口不可用。"
             if row.get("todo_confirmation_reply") is not None:
                 return str(row["todo_confirmation_reply"])
             context = selected["context"]
@@ -303,7 +305,8 @@ class ExternalStewardCommissionMixin:
                 _ext._atomic_write_json(path, row)
             created = row["todo_confirmation_created_at"]
             proposal_context = _steward_proposal_context(context, created, dt_cls=_ext.datetime)
-            lines = [message]
+            # A model proposal precedes validation. Only the host can report its outcome.
+            lines = [message] if protected is None else []
             for index, todo in enumerate(proposals):
                 try:
                     request = {"action_kind": "todo.create", "summary": str(todo["text"]),

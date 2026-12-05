@@ -103,8 +103,10 @@ def parse_github_pr_target(
     if repo_match and _REPO_SLUG_RE.fullmatch(repo_match.group(1)):
         return repo_match.group(1), int(repo_match.group(2))
     bare_match = _BARE_NUM_TARGET_RE.fullmatch(raw)
-    if bare_match and default_repository and _REPO_SLUG_RE.fullmatch(default_repository):
-        return default_repository, int(bare_match.group(1))
+    if bare_match:
+        if default_repository and _REPO_SLUG_RE.fullmatch(default_repository):
+            return default_repository, int(bare_match.group(1))
+        raise ValueError(f"无法仅凭 PR #{bare_match.group(1)} 确定仓库，请提供 owner/repo#编号 或完整 PR 链接。")
     raise ValueError(
         "protected merge target must be an explicit GitHub PR URL or <owner>/<repo>#<number>"
     )
