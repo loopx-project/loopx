@@ -50,28 +50,29 @@ OAR_CHAT_RUNTIME_BY_AGENT_ID: dict[str, dict[str, str]] = {
 
 
 def oar_chat_endpoints(*, include_unavailable: bool = False) -> list[dict[str, Any]]:
-    """Report installed OAR CLIs against the read-only Core Chat opening contract."""
+    """Live PATH-probed capability rows for additional built-in OAR CLI runtimes."""
     rows: list[dict[str, Any]] = []
     for spec in OAR_CHAT_RUNTIME_SPECS:
-        executable = spec["executable"]
-        installed = shutil.which(executable) is not None
-        if not include_unavailable and not installed:
+        readiness = _executable_readiness(spec["executable"])
+        if not include_unavailable and readiness.get("available") is not True:
             continue
+        # Core Chat opens these runtimes read-only. Their native tools currently
+        # have no verified read-only mode, even when the executable is installed.
+        if readiness["available"]:
+            readiness.update(available=False, unavailable_reason="oar_read_only_unavailable")
         rows.append(
             {
                 "agent_id": spec["agent_id"],
                 "display_name": spec["display_name"],
                 "adapter_kind": OAR_CHAT_ADAPTER_KIND,
                 "oar_runtime_id": spec["runtime_id"],
-                "executable": executable,
-                "available": False,
-                "unavailable_reason": "read_only_unsupported" if installed else "executable_not_found",
+                **readiness,
                 "streaming": True,
                 "resume": True,
                 "interrupt": True,
                 "tool_calls": True,
-                # These runtimes can run in Workbench under explicit full access.
-                # Core Chat opens them read-only, which none can enforce.
+                # These OAR CLI runtimes refuse per-session native permission
+                # overrides and cannot enforce a read-only native tool sandbox.
                 "trust_scope": "unrestricted_native",
                 "read_only_enforced": False,
                 "source": "builtin_oar",

@@ -282,6 +282,7 @@ class ACPStdioAdapter:
         execution_mode: bool = False,
         config_values: dict[str, str] | None = None,
         oar_client: OarSessionClient | None = None,
+        allow_oar: bool = True,
     ) -> "ACPStdioAdapter":
         if not command:
             raise ValueError("ACP command is required")
@@ -295,7 +296,7 @@ class ACPStdioAdapter:
         resolved_work = work_dir.expanduser().resolve()
         resolved_agent_work = agent_work_dir or resolved_work
 
-        oar_runtime = resolve_oar_acp_runtime(command)
+        oar_runtime = resolve_oar_acp_runtime(command) if allow_oar else None
         if oar_runtime is not None and (oar_client is not None or oar_execution_engine_selected()):
             return cls._start_via_oar(
                 runtime_id=oar_runtime,

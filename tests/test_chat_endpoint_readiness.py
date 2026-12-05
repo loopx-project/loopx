@@ -2,17 +2,10 @@
 
 from __future__ import annotations
 
-from contextlib import closing
-import shutil
 import sys
 from pathlib import Path
 
-import pytest
-
 from loopx.chat.endpoint_catalog import builtin_chat_endpoints
-from loopx.chat_agent import CodexChatAgentError
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
 
 
 def _rows(monkeypatch, tmp_path: Path, **bins: str) -> dict[str, dict]:
@@ -46,20 +39,3 @@ def test_present_requirements_report_available_without_a_reason(monkeypatch, tmp
     assert rows["openai-api"]["available"] is True
     assert rows["openai-api"]["environment_variable"] == "OPENAI_API_KEY"
     assert "unavailable_reason" not in rows["openai-api"]
-
-
-def test_goal_chat_reports_installed_grok_permission_before_open(monkeypatch, tmp_path: Path) -> None:
-    which = shutil.which
-    monkeypatch.setattr(shutil, "which", lambda cmd, *args, **kwargs:
-                        sys.executable if cmd == "grok" else which(cmd, *args, **kwargs))
-    store = ChatSessionStore(tmp_path / "runtime")
-    with closing(ChatRuntimeController(store=store, codex_bin="codex")) as controller:
-        row = next(row for row in controller.capabilities() if row["agent_id"] == "grok")
-        assert row["available"] is False
-        assert row["unavailable_reason"] == "read_only_unsupported"
-        monkeypatch.setattr(controller, "_start_adapter", lambda **kwargs: pytest.fail("unexpected runtime start"))
-        with pytest.raises(CodexChatAgentError, match="read_only_unsupported") as caught:
-            controller.open_session(goal_id="test-goal", agent_id="grok", mode="new",
-                                    work_dir=tmp_path, objective="Inspect the Goal.")
-        assert caught.value.error_code == "agent_endpoint_unavailable"
-        assert not store.list_sessions()

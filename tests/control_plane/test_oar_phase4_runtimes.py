@@ -397,7 +397,7 @@ def test_oar_chat_endpoint_discovery_and_adapter_streaming_and_failure_rejection
     by_id = {row["agent_id"]: row for row in rows}
     assert "kimi" in by_id
     assert by_id["kimi"]["available"] is False
-    assert by_id["kimi"]["unavailable_reason"] == "read_only_unsupported"
+    assert by_id["kimi"]["unavailable_reason"] == "oar_read_only_unavailable"
     assert by_id["kimi"]["oar_runtime_id"] == "kimi"
     assert "opencode" not in by_id
 

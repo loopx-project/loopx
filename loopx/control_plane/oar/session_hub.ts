@@ -1619,9 +1619,18 @@ export class OarSessionHub {
     }
   }
 
-  async abortTurn(sessionKey: string): Promise<Record<string, unknown>> {
+  async abortTurn(sessionKey: string, expectedTurnId?: string): Promise<Record<string, unknown>> {
     const entry = this.requireEntry(sessionKey);
     entry.lastActivityMs = Date.now();
+    if (expectedTurnId !== undefined && entry.activeTurnId !== expectedTurnId) {
+      if (entry.activeTurnId !== null) {
+        throw new EffectRuntimeRequestError("The selected OAR turn is no longer active", "oar_turn_mismatch");
+      }
+      return {
+        schema_version: "loopx_oar_abort_result_v0", session_key: sessionKey, grant_revoked: false,
+        outcome: { kind: "rejected", code: "no_active_turn", reason: "No prompt is active" },
+      };
+    }
     // Revoke turn write capability BEFORE signalling native abort so no late
     // tool call can commit while cancellation propagates.
     const grantRevoked = entry.mcpBridge?.revokeActiveGrant("turn_aborted") ?? false;

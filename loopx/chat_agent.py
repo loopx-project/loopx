@@ -58,9 +58,7 @@ def _host_tool_gate(summary: str, next_action: str) -> dict[str, str]:
 # endpoint that is listed as a capability refused the session.
 AGENT_ENDPOINT_UNAVAILABLE = "agent_endpoint_unavailable"
 AGENT_ENDPOINT_NEXT_ACTIONS = {
-    "read_only_unsupported": (
-        "Choose an Agent that can enforce read-only access for this Core Chat session."
-    ),
+    "oar_read_only_unavailable": "Select a Core Chat endpoint that supports read-only sessions.",
     "antigravity_unavailable": (
         "Open Antigravity and sign in to its local Language Server, then retry this session."
     ),
@@ -564,7 +562,6 @@ class CodexChatAgentSession:
         answer_review_context: dict[str, Any] | None = None,
         answer_review_host_read: bool = False,
         codex_home: Path | None = None,
-        default_codex_home: Path | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
         dynamic_tools: list[dict[str, Any]] | None = None,
@@ -576,6 +573,7 @@ class CodexChatAgentSession:
         _compatibility_catalog_path: Path | None = None,
         has_history_import: bool = False,
         requires_native_turn_options: bool = False,
+        implicit_codex_home: Path | None = None,
         thread_name: str | None = None,
         oar_client: Any = None,
         oar_runtime_id: str = "codex",
@@ -673,7 +671,7 @@ class CodexChatAgentSession:
             answer_review_context=answer_review_context,
             owner_git_write=owner_git_write,
             codex_home=codex_home,
-            default_codex_home=default_codex_home,
+            implicit_codex_home=implicit_codex_home,
             runtime_env=runtime_env,
             compatibility_catalog_path=_compatibility_catalog_path,
             fork_thread_id=fork_thread_id,
@@ -1421,7 +1419,7 @@ class CodexChatAgentSession:
         if self._oar_session_key is not None:
             from .chat.oar_codex_chat import interrupt_oar_codex_chat
 
-            interrupt_oar_codex_chat(self)
+            interrupt_oar_codex_chat(self, turn_id)
             return
         selected_turn_id = str(turn_id or self.current_turn_id or "").strip()
         if not selected_turn_id:

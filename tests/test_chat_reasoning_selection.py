@@ -162,20 +162,35 @@ def test_explicit_new_settings_preserve_the_original_running_conversation(ordina
     assert not store.messages(selected["session_id"])
 
 
-def test_registered_acp_discovery_and_selection_share_native_configuration(tmp_path):
-    script, capture = tmp_path / "agent.py", tmp_path / "capture.jsonl"
-    script.write_text(ACP_CONFIG)
+@pytest.mark.parametrize("agent_id", ["fixture-acp", "opencode"])
+def test_registered_acp_discovery_and_selection_share_native_configuration(tmp_path, monkeypatch, agent_id):
+    capture = tmp_path / "capture.jsonl"
+    if agent_id == "opencode":
+        monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+        binary = tmp_path / ("opencode.cmd" if sys.platform == "win32" else "opencode")
+        if sys.platform == "win32":
+            binary.write_text(f'@"{sys.executable}" %*\n')
+        else:
+            binary.symlink_to(sys.executable)
+        (tmp_path / "acp").write_text(
+            f"import sys\nsys.argv[1:] = [{str(capture)!r}, 'apply']\n" + ACP_CONFIG
+        )
+        command = [str(binary), "acp"]
+    else:
+        script = tmp_path / "agent.py"
+        script.write_text(ACP_CONFIG)
+        command = [sys.executable, str(script), str(capture), "apply"]
     store = ChatSessionStore(tmp_path / "runtime")
     endpoints = AgentEndpointRegistry(store.root)
-    endpoints.upsert({"agent_id": "fixture-acp", "display_name": "Fixture ACP", "location": "local",
-                      "command": [sys.executable, str(script), str(capture), "apply"]})
+    endpoints.upsert({"agent_id": agent_id, "display_name": "Fixture ACP", "location": "local",
+                      "command": command})
     runtime = ChatRuntimeController(store=store, codex_bin="unavailable-fixture-codex", endpoint_registry=endpoints)
     with closing(runtime):
-        discovery = runtime.inspect_agent_model_options("fixture-acp", work_dir=tmp_path, agent_model_id="second")
+        discovery = runtime.inspect_agent_model_options(agent_id, work_dir=tmp_path, agent_model_id="second")
         assert discovery["model"]["selected"] == "second"
         assert discovery["reasoning_effort"]["id"] == "depth"
         assert not store.list_sessions(), "Discovery must not publish a conversation or run a prompt"
-        session, _ = runtime.open_session(goal_id="fixture", agent_id="fixture-acp", work_dir=tmp_path,
+        session, _ = runtime.open_session(goal_id="fixture", agent_id=agent_id, work_dir=tmp_path,
             objective="Inspect.", mode="new", agent_model_id="second", agent_reasoning_effort="high")
         assert store.public_session(session)["agent_reasoning_effort"] == "high"
         assert store.public_session(session)["agent_model_id"] == "second"
@@ -277,6 +292,25 @@ def test_setting_validation_preserves_the_real_endpoint_readiness_error(tmp_path
         assert error.value.error_code == "agent_endpoint_unavailable"
         assert "api_key_not_set" in str(error.value)
         assert not runtime.store.list_sessions()
+
+
+def test_core_chat_refuses_installed_oar_endpoint_without_read_only_support(tmp_path, monkeypatch):
+    import os
+
+    binary = tmp_path / ("grok.exe" if sys.platform == "win32" else "grok")
+    binary.touch(mode=0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", ""))
+    with closing(ChatRuntimeController(store=ChatSessionStore(tmp_path / "runtime"), codex_bin="missing-codex")) as controller:
+        row = next(row for row in controller.capabilities() if row["agent_id"] == "grok")
+        assert row["available"] is False
+        assert row["unavailable_reason"] == "oar_read_only_unavailable"
+        monkeypatch.setattr(controller, "_start_adapter", lambda **_: pytest.fail("opened an unavailable endpoint"))
+        with pytest.raises(CodexChatAgentError, match=row["unavailable_reason"]) as discovery:
+            controller.inspect_agent_model_options("grok", work_dir=tmp_path)
+        with pytest.raises(CodexChatAgentError, match=row["unavailable_reason"]) as admission:
+            controller.open_session(agent_id="grok", goal_id="fixture", mode="new", work_dir=tmp_path, objective="")
+        assert discovery.value.error_code == admission.value.error_code == "agent_endpoint_unavailable"
+        assert not controller.store.list_sessions()
 
 
 def test_oar_grok_form_uses_local_catalog_and_confirms_first_session(tmp_path, monkeypatch):
