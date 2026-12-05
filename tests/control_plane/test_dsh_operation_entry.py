@@ -81,6 +81,7 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
             try:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 assert self.path.endswith("/messages") and body["model"] == "fixture-model"
+                assert body["max_tokens"] == 1024
                 index = len(steps)
                 assert index < 9, "bounded scripted request budget exceeded"
                 steps.append(index)
@@ -167,6 +168,14 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
             refused = subprocess.run(invalid, capture_output=True, text=True, timeout=20)
             assert expected in refused.stdout + refused.stderr, refused
             assert not steps  # Invalid transport never reaches the provider.
+        oversized = command.copy()
+        oversized[oversized.index("--dsh-max-tokens") + 1] = "32769"
+        refused = subprocess.run([*oversized, "--turn-instance-id", "oversized-operation"],
+                                 capture_output=True, text=True, timeout=20)
+        refusal = json.loads(refused.stdout)
+        assert refused.returncode and refusal["reason"] == "invalid_output_token_limit", refusal
+        assert not refusal["effects"]["host_invoked"] and not refusal["effects"]["quota_spent"]
+        assert not steps
         first = subprocess.run(command, capture_output=True, text=True, timeout=150)
         (root / "preparation-cli.json").write_text(first.stdout)
         (root / "preparation-cli.stderr").write_text(first.stderr)

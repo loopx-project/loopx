@@ -65,7 +65,7 @@ export interface GoalWorkspace { ref: string; title: string; path: string | null
 export const fetchGoalWorkspaces = (token: string | undefined, signal?: AbortSignal) =>
   call<{ workspaces: GoalWorkspace[] }>(token, '/api/loopx/workspaces', undefined, signal).then((r) => r.workspaces);
 
-export interface LaunchInput { agent: string; cwd: string; permission: GoalPermission; objective: string; completion?: string; boundary?: string }
+export interface LaunchInput { agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
 export const previewGoal = (token: string | undefined, input: LaunchInput, signal?: AbortSignal) =>
   call<GoalPreview>(token, '/api/loopx/launch/preview', input, signal);
 
@@ -75,6 +75,39 @@ export const applyGoal = (token: string | undefined, input: ApplyInput) =>
 
 export const fetchGoalBar = (token: string | undefined, threadId: string, refresh = false, signal?: AbortSignal) =>
   call<GoalBarRead>(token, `/api/loopx/goal/${encodeURIComponent(threadId)}${refresh ? '?refresh=1' : ''}`, undefined, signal);
+
+interface ControllerInput {
+  operationId: string;
+  workerSequence: number;
+  dispatched: boolean;
+  text?: string;
+  answer?: string;
+}
+
+export interface ControllerTurn {
+  goalId: string;
+  agentId: string;
+  turnKey: string;
+  status: string;
+  inputEnabled?: true;
+  executionLost?: true;
+  goalActivation?: { state: 'active' | 'stopped'; title: string; sourceFingerprint: string };
+  calls: { role: string; sequence: number; returned: boolean }[];
+  input?: ControllerInput;
+  inputs?: ControllerInput[];
+  inputHasCapacity?: boolean;
+}
+
+const controllerTurnPath = (threadId: string) => `/api/loopx/controller-turn/${encodeURIComponent(threadId)}`;
+export const fetchControllerTurn = (token: string | undefined, threadId: string, signal?: AbortSignal) =>
+  call<ControllerTurn | null>(token, controllerTurnPath(threadId), undefined, signal);
+export function submitControllerText(
+  token: string | undefined, threadId: string, { goalId, agentId, turnKey }: ControllerTurn,
+  input: { workerSequence: number; operationId: string; text: string },
+) {
+  const query = new URLSearchParams({ goalId, agentId, turnKey });
+  return call<{ operationId: string; workerSequence: number; queued: true }>(token, `${controllerTurnPath(threadId)}?${query}`, input);
+}
 
 /** Which permission a new Goal conversation starts under for this agent: the agent's own default, else the first available. */
 export function defaultGoalPermission(cap: GoalAgentCapability | undefined): GoalPermission {
@@ -96,6 +129,8 @@ export const permissionCopy = (p: GoalPermission, cap?: GoalAgentCapability): { 
 /** The core's status words for the bar; a status the hub has no word for shows as the core said it, without the underscores. */
 export function statusWord(status: string): string {
   switch (status) {
+    case 'active': return t('loopx.running');
+    case 'stopped': return t('loopx.stoppedShort');
     case 'connected_without_run': return t('loopx.goal.status.connected_without_run');
     case 'active_state_agent_todo': return t('loopx.goal.status.active_state_agent_todo');
     case 'active_state_user_gate': return t('loopx.goal.status.active_state_user_gate');

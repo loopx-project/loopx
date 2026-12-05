@@ -25,12 +25,24 @@ export interface StoredDraft {
 export interface Sending {
   text: string;
   after: string | null;
+  delivery?: DraftSendIdentity;
+}
+
+export interface DraftSendIdentity {
+  scope: string;
+  id: string;
 }
 
 function readSending(value: unknown): Sending | undefined {
-  const v = value as { text?: unknown; after?: unknown } | null;
+  const v = value as { text?: unknown; after?: unknown; delivery?: { scope?: unknown; id?: unknown } | null } | null;
   if (!v || typeof v !== 'object' || typeof v.text !== 'string') return undefined;
-  return { text: v.text, after: typeof v.after === 'string' ? v.after : null };
+  const sending: Sending = { text: v.text, after: typeof v.after === 'string' ? v.after : null };
+  const identity = v.delivery;
+  if (identity && typeof identity.scope === 'string' && identity.scope.length > 0
+      && typeof identity.id === 'string' && /^[a-f0-9]{32}$/.test(identity.id)) {
+    sending.delivery = { scope: identity.scope, id: identity.id };
+  }
+  return sending;
 }
 
 export const DRAFTS_KEY = 'calli.drafts';

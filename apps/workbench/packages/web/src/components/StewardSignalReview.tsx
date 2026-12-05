@@ -52,7 +52,9 @@ export function StewardSignalReview({ api, refreshKey }: { api: Api; refreshKey:
       const checked = await api.reconcileSignal(signal.key);
       if (owner.current !== api) return;
       if (checked.key !== signal.key) throw new Error(t('desk.material.wrongSignal'));
-      const state = checked.disposition.outcome === 'unconfirmed' ? t('signalReview.stillPending') : signalDestination(checked.disposition);
+      const hasWorkerDelivery = checked.disposition.workerStates?.length || checked.disposition.deliveries?.length;
+      const state = checked.routerNeedsReview === false && hasWorkerDelivery ? t('signalReview.checked')
+        : checked.disposition.outcome === 'unconfirmed' ? t('signalReview.stillPending') : signalDestination(checked.disposition);
       setResult(`${signal.summary || signal.key} · ${state}`);
       setRevision(n => n + 1);
     } catch (e) {

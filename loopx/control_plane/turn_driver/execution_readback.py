@@ -23,9 +23,19 @@ def project_codex_role_observation(journal: Mapping[str, Any], plan: Mapping[str
     observation = _mapping(journal.get("codex_role_observation"))
     roles = list(_mapping(observation.get("sessions")))
     tokens = observation.get("token_usage")
+    calls = _mapping(observation.get("native_calls"))
+    native_calls = {}
+    for role in ("controller", "worker"):
+        call = _mapping(calls.get(role))
+        if type(call.get("sequence")) is int and type(call.get("returned")) is bool:
+            native_calls[role] = {
+                "sequence": call["sequence"],
+                "returned": call["returned"] or (role == "controller" and "typed_result" in (journal.get("completed_phases") or [])),
+            }
     return {"codex_role_preview": {
         "attempt": observation.get("attempt"),
         "observed_roles": roles,
+        **({"native_calls": native_calls} if native_calls else {}),
         **({"token_usage": tokens, "unobserved_usage_roles": [role for role in roles if role not in tokens]}
            if isinstance(tokens, Mapping) else {}),
     }}
@@ -106,6 +116,8 @@ def execution_payload(
         **({"host_evidence": host_evidence} if host_evidence else {}),
         "validation": journal.get("task_validation"),
         **({"validation_stage": journal["validation_stage"]} if journal.get("validation_stage") else {}),
+        **({"session_binding_updated": journal["session_binding_updated"]}
+           if "session_binding_updated" in journal else {}),
         "receipt": journal.get("receipt"),
         "scheduler": journal.get("scheduler"),
         **subagent.subagent_execution_payload_projection(journal),

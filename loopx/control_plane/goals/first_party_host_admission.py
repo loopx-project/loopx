@@ -502,14 +502,19 @@ class FirstPartyHostGoalAdmission:
         read_state: Callable[[], T | None],
         goal_ref_of: Callable[[T], object],
         initialize_state: Callable[[dict[str, str]], T] | None = None,
+        read_only: bool = False,
     ) -> T | None:
+        """Inspect a current snapshot or select under the launch lifetime lock."""
+        if read_only and initialize_state is not None:
+            raise ValueError("read-only session inspection cannot initialize state")
         if not self.source_profile:
             state = read_state()
             return state
-        with exclusive_cross_runtime_file_lock(
+        lifetime = nullcontext() if read_only else exclusive_cross_runtime_file_lock(
             guard_path(self.registry_path, self.goal_id),
             operation="first_party_host_state_select",
-        ):
+        )
+        with lifetime:
             state = read_state()
             host_state = (
                 {"kind": "absent"}

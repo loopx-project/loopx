@@ -28,6 +28,7 @@ from ...hosts.dsh.turn_host_adapter import (
     terminal_error_reason,
     terminal_output_budget_state,
 )
+from ...hosts.dsh_executor import valid_dsh_operation_token_limit
 from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from . import managed_operation_host as operations
 from .operation_requests import operation_request_source, request_reference_instruction
@@ -167,8 +168,7 @@ def _run_dsh_operation_host(
     ):
         raise ValueError("an explicit DSH operation profile is required")
     if (
-        type(max_tokens) is not int
-        or not 1 <= max_tokens <= 32768
+        not valid_dsh_operation_token_limit(max_tokens)
         or not 0 < timeout_seconds <= 600
     ):
         raise ValueError("DSH operation run requires bounded token and time budgets")

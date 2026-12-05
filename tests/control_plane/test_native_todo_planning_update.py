@@ -10,6 +10,7 @@ import os
 import shlex
 import subprocess
 import sys
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -840,6 +841,68 @@ def test_native_target_lookup_keeps_public_value_error(tmp_path: Path, todo_id: 
                          role=role, agent_id="agent-a", text="Correction")
     assert records(registry) == before
     assert not state.exists()
+
+
+class _TodoTextEnum(str, Enum):
+    TEXT = "  Review\u2003handoff  "
+    BLANK = " \t\u2003\n "
+
+
+@pytest.mark.parametrize("raw_text", [
+    {"kind": "typed metadata"},
+    123,
+    None,
+    b"bytes",
+    ["item"],
+])
+def test_normalize_new_todo_rejects_non_string_input(raw_text: Any) -> None:
+    from loopx.control_plane.todos.text import normalize_new_todo
+
+    with pytest.raises(TypeError, match="todo text must be a string"):
+        normalize_new_todo(raw_text)
+    with pytest.raises(ValueError, match="todo text must not be empty"):
+        normalize_new_todo(" \t\u2003\n ")
+    with pytest.raises(ValueError, match="todo text must not be empty"):
+        normalize_new_todo(_TodoTextEnum.BLANK)
+    assert normalize_new_todo("  Corrected\u2003task  ") == "Corrected task"
+    assert normalize_new_todo(_TodoTextEnum.TEXT) == "Review handoff"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_public_update_goal_todo_rejects_non_string_text_without_persisting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, state = fixture(tmp_path, provider)
+    before = records(registry)
+    invalid_text: Any = {"kind": "typed metadata"}
+    with pytest.raises(TypeError, match="todo text must be a string"):
+        update_goal_todo(
+            registry_path=registry, goal_id="goal-a", todo_id="todo_target",
+            agent_id="agent-a", text=invalid_text,
+        )
+    assert records(registry) == before
+    assert not state.exists()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_public_update_goal_todo_preserves_str_subclass_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, state = fixture(tmp_path, provider)
+    before = records(registry)
+    result = update_goal_todo(
+        registry_path=registry, goal_id="goal-a", todo_id="todo_target",
+        agent_id="agent-a", text=_TodoTextEnum.TEXT,
+    )
+    assert result["status"] == "applied"
+    after = records(registry)
+    assert after["todo_target"]["text"] == "Review handoff"
+    assert after["todo_other"] == before["todo_other"]
+    assert state.exists() and "Review handoff" in state.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

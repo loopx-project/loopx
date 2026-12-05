@@ -2,7 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { startDaemon, api, launchBrowser, repoRoot } from '../harness.mjs';
+import { startDaemon, api, launchBrowser, repoRoot, startNewThread } from '../harness.mjs';
 
 let daemon, other, browser;
 const prefsPath = '/api/draft-model-preferences';
@@ -27,7 +27,7 @@ async function screenshot(page, name) {
 }
 async function newThread(page, mobile) {
   if (mobile) await page.locator('.menu-btn').click();
-  await page.locator('.sidebar').getByRole('button', { name: '新对话', exact: true }).click();
+  await startNewThread(page);
 }
 async function agent(page, name) {
   await page.locator('.composer .context-btn').first().click();
