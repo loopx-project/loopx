@@ -50,6 +50,18 @@ CARD_CALLBACK_IDENTITY_SHAPES = (
 )
 
 
+def is_private_message_link(link: object, chat_id: str) -> bool:
+    """Check the chat and message position in a Lark App link."""
+    if not chat_id or not isinstance(link, str):
+        return False
+    target, _, position = link.rpartition("&position=")
+    chat_path = f"/client/chat/open?openChatId={chat_id}"
+    return target in (
+        f"https://applink.feishu.cn{chat_path}",
+        f"https://applink.larksuite.com{chat_path}",
+    ) and re.fullmatch(r"-?[0-9]+", position) is not None
+
+
 def require_card_callback_identity(
     event: Mapping[str, Any], *, error_prefix: str
 ) -> None:

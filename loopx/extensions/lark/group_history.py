@@ -37,7 +37,7 @@ from .group_history_cursor import (
     resolve_group_history_window,
     write_group_history_cursor,
 )
-from .identity_shapes import observed_direct_parent
+from .identity_shapes import observed_direct_parent, reply_parent_observations
 from .routed_inbox import ingest_routed_lark_event_inbox
 
 EVIDENCE_SCHEMA_VERSION = "lark_group_message_link_evidence_v0"
@@ -195,20 +195,45 @@ def _provider_page(payload: object) -> tuple[list[Mapping[str, Any]], bool, str 
             not isinstance(reply, Mapping) for reply in replies
         ):
             raise ValueError("Lark group-history thread replies are invalid")
-        root_id = str(message.get("root_id") or message.get("message_id") or "")
+        msg_id = str(message.get("message_id") or "").strip()
+        explicit_root = str(message.get("root_id") or "").strip() or None
+        inferred_root: str | None = None
+        if replies:
+            same_id_has_direct_parent = (
+                reply_parent_observations(message) != []
+                or any(
+                    bool(
+                        msg_id
+                        and str(r.get("message_id") or "").strip() == msg_id
+                        and reply_parent_observations(r) != []
+                    )
+                    for r in replies
+                )
+            )
+            inferred_root = explicit_root or (
+                msg_id if msg_id and not same_id_has_direct_parent else None
+            )
         for reply in replies:
             # Keep repeated expanded observations in the stream so batch
             # reconciliation merges complementary fields and rejects conflicts.
+            reply_id = str(reply.get("message_id") or "").strip()
+            same_message = bool(msg_id and reply_id == msg_id)
+            expected_root = explicit_root if same_message else inferred_root
+            reply_root = str(reply.get("root_id") or "").strip() or None
             if any(
                 reply.get(field) and message.get(field)
                 and reply[field] != message[field]
                 for field in ("chat_id", "thread_id")
-            ) or (reply.get("root_id") and reply["root_id"] != root_id):
+            ) or (reply_root and expected_root and reply_root != expected_root):
                 raise ValueError("Lark group-history thread reply source changed")
-            expanded.append({
-                **reply, "root_id": root_id,
+            entry: dict[str, Any] = {
+                **reply,
                 "thread_id": reply.get("thread_id") or message.get("thread_id"),
-            })
+            }
+            resolved_root = reply_root or expected_root
+            if resolved_root is not None:
+                entry["root_id"] = resolved_root
+            expanded.append(entry)
     return expanded, has_more, str(page_token) if page_token else None
 
 

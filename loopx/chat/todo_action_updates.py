@@ -9,6 +9,7 @@ from ..control_plane.coordination.local_authority import (
     read_canonical_todos_if_promoted,
 )
 from ..control_plane.todos.completion_validation import COMPLETION_VALIDATION_IN_PROGRESS
+from ..control_plane.todos.contract import normalize_todo_id
 from ..control_plane.todos.list_readback import list_goal_todos
 from ..control_plane.todos.mutation_api import archive_completed_todos, complete_goal_todo, update_goal_todo
 from ..control_plane.todos.provider_projection import projection_delivery_requires_ack
@@ -37,6 +38,85 @@ from .todo_action_contracts import (
 from .todo_source import ChatTodoSource, ChatTodoSourceChanged, resolve_chat_todo_source
 
 
+def _maybe_claim_for_reassign(
+    source: ChatTodoSource,
+    *,
+    goal_id: str,
+    todo_id: str,
+    agent_id: str | None,
+    role: str | None,
+    dry_run: bool,
+    claim_op: str | None,
+    claim_rev: str | None,
+    claim_sha: str | None,
+) -> dict[str, object] | None:
+    """Route initial/same-owner reassigns through canonical Todo claim so hard_lease Goals acquire a lease."""
+    snapshot = read_canonical_todos_if_promoted(
+        runtime_root=source.runtime_root,
+        goal_id=goal_id,
+    )
+    canonical_todo_id = normalize_todo_id(todo_id) or todo_id
+    target_todo = (
+        next(
+            (
+                row
+                for row in (snapshot.get("todos") or [])
+                if isinstance(row, Mapping) and row.get("todo_id") in {todo_id, canonical_todo_id}
+            ),
+            None,
+        )
+        if isinstance(snapshot, Mapping)
+        else None
+    )
+    current_claimed_by = (
+        as_optional_str(target_todo.get("claimed_by"))
+        if isinstance(target_todo, Mapping)
+        else None
+    )
+    current_status = (
+        as_optional_str(target_todo.get("status"))
+        if isinstance(target_todo, Mapping)
+        else None
+    )
+    handoff_mode = (
+        as_optional_str(snapshot.get("handoff_mode"))
+        if isinstance(snapshot, Mapping)
+        else None
+    )
+    if snapshot is not None and not (
+        isinstance(target_todo, Mapping)
+        and current_claimed_by in {None, agent_id}
+        and (current_status == "open" or handoff_mode == "hard_lease")
+    ):
+        return None
+    return update_goal_todo(
+        registry_path=source.registry_path,
+        runtime_root_arg=str(source.runtime_root),
+        routing_registry_witness=source.routing_registry_witness,
+        goal_id=goal_id,
+        todo_id=todo_id,
+        claimed_by=agent_id,
+        agent_id=agent_id,
+        role=role,
+        claim_only=True,
+        manage_execution=True,
+        dry_run=dry_run,
+        claim_operation_id=claim_op,
+        claim_expected_provider_revision=claim_rev,
+        claim_expected_registry_sha256=claim_sha,
+    )
+
+
+_REASSIGN_EDIT_FIELDS = (
+    "text",
+    "status",
+    "note",
+    "resume_when",
+    "successor_todo_ids",
+    "clear_priority",
+)
+
+
 def _dispatch_todo_update_mutation(
     source: ChatTodoSource,
     parameters: Mapping[str, object],
@@ -59,7 +139,26 @@ def _dispatch_todo_update_mutation(
         status = "blocked"
     elif operation == "defer":
         status = "deferred"
+    todo_id = str(parameters["todo_id"])
     update_op, update_rev, update_sha = parse_reviewed_update_options(basis, operation_id)
+    has_accompanying_edits = (
+        "priority" in parameters
+        or any(bool(parameters.get(field)) for field in _REASSIGN_EDIT_FIELDS)
+    )
+    if operation == "reassign" and not has_accompanying_edits:
+        claimed = _maybe_claim_for_reassign(
+            source,
+            goal_id=goal_id,
+            todo_id=todo_id,
+            agent_id=agent_id,
+            role=as_optional_str(parameters.get("role")),
+            dry_run=dry_run,
+            claim_op=update_op,
+            claim_rev=update_rev,
+            claim_sha=update_sha,
+        )
+        if claimed is not None:
+            return claimed
     reason = (
         (note or "Owner requested deferral")
         if operation in {"block", "defer"}
@@ -70,7 +169,7 @@ def _dispatch_todo_update_mutation(
         runtime_root_arg=str(source.runtime_root),
         routing_registry_witness=source.routing_registry_witness,
         goal_id=goal_id,
-        todo_id=str(parameters["todo_id"]),
+        todo_id=todo_id,
         text=as_optional_str(parameters.get("text")),
         priority=as_optional_str(parameters.get("priority")),
         clear_priority=bool(
@@ -440,7 +539,12 @@ def apply_reviewed_todo_edit(
         )
         return {"proposal": failed, "turn": None}
     raw_original = result.get("original_receipt")
-    original: Mapping[str, object] = raw_original if is_str_dict(raw_original) and raw_original else result
+    nested_original = raw_original.get("result") if is_str_dict(raw_original) else None
+    original: Mapping[str, object] = (
+        nested_original
+        if is_str_dict(nested_original) and "changed" in nested_original
+        else (raw_original if is_str_dict(raw_original) and "changed" in raw_original else result)
+    )
     todo_id = _opaque_id(result.get("todo_id"), field="todo_id")
     host.store.save_checkpoint(
         proposal_id,

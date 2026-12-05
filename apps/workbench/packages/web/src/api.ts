@@ -346,6 +346,67 @@ export interface StewardSupervisionGrant {
   updatedAt: string;
 }
 
+export interface StewardSupervisionEventRecord {
+  id: number;
+  kind: string;
+  taskId: string | null;
+  threadId: string | null;
+  turnId: string | null;
+  detail: string;
+  createdAt: string;
+}
+
+export interface StewardSupervisionStatus {
+  enabled: boolean;
+  intervalMs: number;
+  maxTransientRetries: number;
+  maxReviewReworkRounds: number;
+  noProgressThreshold: number;
+  activeGrants: StewardSupervisionGrant[];
+  activeAlerts: Array<{
+    id: string;
+    alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+    threadId: string;
+    threadTitle: string;
+    turnId: string | null;
+    summary: string;
+    detail: string | null;
+    retryCount: number;
+    detectedAt: string;
+  }>;
+  pendingQuestions: Array<{
+    id: string;
+    threadId: string;
+    threadTitle: string;
+    turnId: string;
+    question: string;
+    options: string[];
+    verbatimVerified: true;
+    detectedAt: string;
+  }>;
+  escalatedReviews: Array<{
+    id: string;
+    taskId: string;
+    threadId: string | null;
+    title: string;
+    reworkCount: number;
+    maxReworkRounds: number;
+    summary: string;
+    findings: StewardReviewFinding[];
+    doneWhen: string[];
+    updatedAt: string;
+  }>;
+  scheduledRetries: Array<{
+    threadId: string;
+    threadTitle: string;
+    turnId: string | null;
+    retryCount: number;
+    nextRetryAt: string;
+    lastError: string | null;
+  }>;
+  recentEvents?: StewardSupervisionEventRecord[];
+}
+
 export interface StewardSurfaceItem {
   id: string;
   kind: 'task' | 'thread';
@@ -366,6 +427,102 @@ export interface StewardSurfaceSourceHealth {
   status: 'ok' | 'unavailable';
   itemCount?: number;
   error?: string;
+}
+
+export interface StewardReturnRoute {
+  channel?: string;
+  laneKey?: string;
+  originId?: string;
+  goalId?: string;
+  parentThreadId?: string;
+}
+
+export type StewardTaskPermissionMode = 'read_only' | 'ask' | 'auto_edit' | 'full_access';
+
+export type StewardTaskStatus =
+  | 'awaiting_approval'
+  | 'queued_workspace'
+  | 'running'
+  | 'idle'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'user_intervened';
+
+export interface StewardTaskRecord {
+  id: string;
+  planId: string | null;
+  title: string;
+  objective: string;
+  doneWhen: string[];
+  readonly: boolean;
+  ownerStep: StewardOwnerStep | null;
+  agent: string;
+  model: string | null;
+  effort: string | null;
+  permissionMode?: StewardTaskPermissionMode | null;
+  sourceCwd: string;
+  resolvedCwd: string;
+  lockDir: string | null;
+  workspacePolicy: string;
+  workspaceResolved: {
+    path: string;
+    worktree: { root: string; branch: string; of: string } | null;
+    queued: boolean;
+    queuedBehindTaskId: string | null;
+    queuePosition: number | null;
+  };
+  threadId: string | null;
+  status: StewardTaskStatus;
+  lastTurnId: string | null;
+  expectedLastTurnId?: string | null;
+  returnRoute: StewardReturnRoute | null;
+  clientRequestId?: string | null;
+  resultSummary?: string | null;
+  queueSeq: number | null;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+  startedAt: string | null;
+  settledAt: string | null;
+  promotedGoalId: string | null;
+  promotedAt: string | null;
+  supervisionFenced: boolean;
+  pendingPromotionProposalId?: string | null;
+}
+
+export interface StewardSessionHandoffInput {
+  mode: 'spawn' | 'continue';
+  title?: string;
+  objective?: string;
+  message?: string;
+  doneWhen?: string[];
+  readonly?: boolean;
+  cwd?: string;
+  repo?: string;
+  agent?: string;
+  model?: string | null;
+  effort?: string | null;
+  permissionMode?: StewardTaskPermissionMode | null;
+  workspace?: 'new' | 'existing' | 'existing_queue' | 'none';
+  ownerStep?: StewardOwnerStep | null;
+  requireApproval?: boolean;
+  targetKind?: 'workbench_thread' | 'local_session';
+  targetId?: string;
+  expectedLastTurnId?: string | null;
+  queue?: boolean;
+  returnRoute?: StewardReturnRoute | null;
+  clientRequestId?: string | null;
+}
+
+export interface StewardSessionHandoffResult {
+  mode: 'spawn' | 'continue';
+  task: StewardTaskRecord;
+  threadId: string | null;
+  turnId: string | null;
+  queuedId: string | null;
+  imported: boolean;
+  reused?: boolean;
 }
 
 export interface StewardSurfaceSnapshot {
@@ -951,7 +1108,11 @@ export interface MatterSignal {
   key: string;
   at: string;
   summary: string | null;
-  disposition: { outcome: 'filtered' | 'delivered' | 'router' | 'unconfirmed' | 'withdrawn'; reason?: string; pending?: boolean };
+  disposition: {
+    outcome: 'filtered' | 'delivered' | 'router' | 'unconfirmed' | 'queued' | 'withdrawn'; reason?: string; pending?: boolean;
+    deliveries?: Array<{ matterId: string; threadId: string }>;
+    workerStates?: Array<{ matterId: string; threadId?: string; state: 'unconfirmed' | 'queued' | 'withdrawn' }>;
+  };
   source?: SignalSource | null;
   meeting?: SignalMeeting | null;
   material?: SignalMaterial | null;
@@ -1070,6 +1231,7 @@ export interface Todo {
   notePreview?: string | null;
   /** How many things the assistant did on its own on this matter; the runs themselves load when asked for. */
   proactiveRunCount?: number;
+  unconfirmedWorkerDeliveries?: number;
   stage?: TodoStage | null;
   /** The outside threads this matter follows. */
   subscriptions?: TodoSubscription[];
@@ -1717,8 +1879,32 @@ export class Api {
     if (opts.maxChars !== undefined) q.set('maxChars', String(opts.maxChars));
     return this.request('GET', `/api/steward/sessions/read?${q}`, undefined, { signal });
   }
-  stewardSurface(signal?: AbortSignal): Promise<StewardSurfaceSnapshot> {
-    return this.request('GET', '/api/steward/surface', undefined, { signal });
+  stewardSurface(
+    optsOrSignal?: AbortSignal | { goalId?: string | null; parentThreadId?: string | null; signal?: AbortSignal },
+  ): Promise<StewardSurfaceSnapshot> {
+    const isSignal = optsOrSignal instanceof AbortSignal;
+    const signal = isSignal ? optsOrSignal : optsOrSignal?.signal;
+    const q = new URLSearchParams();
+    if (!isSignal && optsOrSignal?.goalId) q.set('goalId', optsOrSignal.goalId);
+    if (!isSignal && optsOrSignal?.parentThreadId) q.set('parentThreadId', optsOrSignal.parentThreadId);
+    const suffix = q.toString();
+    return this.request('GET', `/api/steward/surface${suffix ? `?${suffix}` : ''}`, undefined, { signal });
+  }
+  stewardTasks(
+    opts: { status?: string; planId?: string; goalId?: string; parentThreadId?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<{ tasks: StewardTaskRecord[] }> {
+    const q = new URLSearchParams();
+    if (opts.status) q.set('status', opts.status);
+    if (opts.planId) q.set('planId', opts.planId);
+    if (opts.goalId) q.set('goalId', opts.goalId);
+    if (opts.parentThreadId) q.set('parentThreadId', opts.parentThreadId);
+    if (opts.limit !== undefined) q.set('limit', String(opts.limit));
+    const suffix = q.toString();
+    return this.request('GET', `/api/steward/tasks${suffix ? `?${suffix}` : ''}`, undefined, { signal });
+  }
+  stewardHandoff(input: StewardSessionHandoffInput): Promise<StewardSessionHandoffResult> {
+    return this.request('POST', '/api/steward/handoff', input);
   }
   stewardApprovePlan(planId: string): Promise<{ id: string; tasks: unknown[] }> {
     return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, {});
@@ -1755,12 +1941,15 @@ export class Api {
   }
   stewardReviewTask(
     taskId: string,
-    body: { action?: 'accept' | 'rework'; feedback?: string } = {},
+    body: { action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
   ): Promise<unknown> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
   }
   stewardPromoteTask(taskId: string, body: StewardPromoteTaskInput): Promise<StewardPromoteTaskResult> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/promote-goal`, body);
+  }
+  stewardSupervisionStatus(signal?: AbortSignal): Promise<StewardSupervisionStatus> {
+    return this.request('GET', '/api/steward/supervision', undefined, { signal });
   }
   stewardSupervisionGrants(activeOnly = false): Promise<{ grants: StewardSupervisionGrant[] }> {
     return this.request('GET', `/api/steward/supervision/grants${activeOnly ? '?activeOnly=true' : ''}`);
@@ -1807,10 +1996,14 @@ export class Api {
     if (after) { query.set('afterAt', after.at); query.set('afterKey', after.key); }
     return this.request('GET', '/api/personal/signals?' + query);
   }
-  reconcileSignal(key: string): Promise<{ key: string; disposition: MatterSignal['disposition'] }> {
+  reconcileSignal(key: string): Promise<{ key: string; disposition: MatterSignal['disposition']; routerNeedsReview?: boolean }> {
     return this.request('POST', `/api/personal/signals/${encodeURIComponent(key)}/reconcile`, {});
   }
-  matterSignals(matterId: string): Promise<{ signals: MatterSignal[] }> { return this.request('GET', `/api/personal/signals?matterId=${encodeURIComponent(matterId)}`); }
+  matterSignals(matterId: string, cursor?: string): Promise<{ signals: MatterSignal[]; nextCursor?: string | null }> {
+    const query = new URLSearchParams({ matterId });
+    if (cursor) query.set('cursor', cursor);
+    return this.request('GET', '/api/personal/signals?' + query);
+  }
   readSignalMaterial(key: string): Promise<SignalMaterialRead> { return this.request('GET', `/api/personal/signals/${encodeURIComponent(key)}/material`); }
   todoNote(id: string): Promise<TodoNote> { return this.request('GET', `/api/todos/${id}/note`); }
   /** The desk's companion: whether its frames are here yet. Always this hub's own, never another machine's. */

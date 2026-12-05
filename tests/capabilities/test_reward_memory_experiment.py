@@ -3,6 +3,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -633,6 +635,30 @@ def test_configure_goal_requires_write_preflight_and_persists_receipt(
     assert status["status"] == "available"
     assert status["isolation_mode"] == "goal_scoped_agent_private"
     assert resolved is not None
+
+
+def test_disabled_experiment_status_leaves_active_config_owners_unloaded(
+    tmp_path: Path,
+) -> None:
+    registry, _, _ = _experiment(tmp_path)
+    configuration = json.loads(registry.read_text(encoding="utf-8"))
+    configuration["goals"][0]["control_plane"]["reward_memory"]["enabled"] = False
+    registry.write_text(json.dumps(configuration), encoding="utf-8")
+    probe = """
+from pathlib import Path
+import sys
+
+from loopx.capabilities.reward_memory.experiment import resolve_reward_memory_experiment
+
+status, configuration = resolve_reward_memory_experiment(
+    registry_path=Path(sys.argv[1]), goal_id="reward-memory-goal", agent_id="pilot",
+)
+assert status["status"] == "disabled" and configuration is None
+package = "loopx.capabilities.reward_memory."
+config_owners = ("application", "ingestion", "registry", "scoped_feedback")
+assert not any(package + name in sys.modules for name in config_owners)
+"""
+    subprocess.run([sys.executable, "-c", probe, str(registry)], cwd=REPO_ROOT, check=True)
 
 
 def test_status_is_agent_scoped_and_public_safe(tmp_path: Path) -> None:

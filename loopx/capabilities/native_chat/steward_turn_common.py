@@ -44,6 +44,32 @@ _POST_CONTEXT_WATCH_ERRORS = frozenset({
 _FILE_LOCK_TIMEOUT_ERROR_RE = re.compile(
     r"^file lock acquisition timed out \((?:recorded holder pid [1-9]\d*|lock busy, current holder unknown)\)$"
 )
+_READONLY_STEWARD_ADMIT_TIMEOUT_ERROR_RE = re.compile(
+    r"^TypeScript Effect runtime (?:"
+    r"returned no verifiable response for collaboration\.steward\.managed_turn\.admit "
+    r"\(request budget \d+(?:\.\d+)?(?:e[+-]?\d+)?s\); the operation may have committed\. "
+    r"Read its exact durable receipt before any retry"
+    r"|did not connect for collaboration\.steward\.managed_turn\.admit within \d+(?:\.\d+)?(?:e[+-]?\d+)?s"
+    r")$"
+)
+
+
+def is_post_context_watch_error(
+    error_code: object,
+    message: object,
+    *,
+    lock_timeout_code: str = "lock_acquire_timeout",
+) -> bool:
+    """Return True when a failed watch carries a recoverable post-context error."""
+    if error_code in {"runtime_unavailable", lock_timeout_code}:
+        return True
+    if error_code != "runtime_error" or not isinstance(message, str):
+        return False
+    return (
+        message in _POST_CONTEXT_WATCH_ERRORS
+        or _FILE_LOCK_TIMEOUT_ERROR_RE.fullmatch(message) is not None
+        or _READONLY_STEWARD_ADMIT_TIMEOUT_ERROR_RE.fullmatch(message) is not None
+    )
 _USER_ACTION_DEDUPE_KEY = re.compile(r"^[a-z0-9][a-z0-9._:@/-]{0,119}$")
 _REPORT_VALIDATOR_PREFIX = (
     "from pathlib import Path; from loopx.capabilities.periodic_report.private_generation import validate_private_generation; "
@@ -178,6 +204,10 @@ class StewardManagedProtocol(Protocol):
     def _workspace(self, session: Mapping[str, object]) -> Path | str: ...
 
     def _goal(self, goal_id: str) -> dict[str, object] | None: ...
+
+    def heal_disconnected_goal(
+        self, binding_id: str, *, binding: Mapping[str, object] | None = None
+    ) -> bool: ...
 
 
 class StewardControllerProtocol(Protocol):

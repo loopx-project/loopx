@@ -46,13 +46,13 @@ async function choose(page, settings, menu, name) {
 test('with nothing chosen, the page speaks the browser\'s language', async () => {
   const ja = await signedIn('ja-JP');
   assert.equal(await lang(ja), 'ja-JP');
-  await ja.getByRole('button', { name: '新しいスレッド' }).first().waitFor();
+  await ja.getByRole('button', { name: '新規', exact: true }).first().waitFor();
   await ja.context().close();
 
   // A language the hub does not speak falls back to English.
   const fr = await signedIn('fr-FR');
   assert.equal(await lang(fr), 'en-US');
-  await fr.getByRole('button', { name: 'New thread' }).first().waitFor();
+  await fr.getByRole('button', { name: 'New', exact: true }).first().waitFor();
   await fr.context().close();
 });
 
@@ -64,7 +64,7 @@ test('a language picked in the menu applies everywhere and outlives a reload', a
 
   await choose(page, '配置', '语言', 'English');
   assert.equal(await lang(page), 'en-US');
-  await page.getByRole('button', { name: 'New thread' }).first().waitFor();
+  await page.getByRole('button', { name: 'New', exact: true }).first().waitFor();
   assert.equal(await page.locator('.composer textarea').getAttribute('aria-label'), 'Message');
 
   await page.reload();
@@ -80,7 +80,7 @@ test('a language picked in the menu applies everywhere and outlives a reload', a
 
   await choose(page, 'Settings', 'Language', '日本語');
   assert.equal(await lang(page), 'ja-JP');
-  await page.getByRole('button', { name: '新しいスレッド' }).first().waitFor();
+  await page.getByRole('button', { name: '新規', exact: true }).first().waitFor();
 
   // Following the system again forgets the choice: this browser asks for Chinese.
   await choose(page, '設定', '言語', 'システムに合わせる');

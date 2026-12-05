@@ -2145,3 +2145,117 @@ def test_history_expanded_conflicting_parent_rejects_and_preserves_cursor(
     assert not (
         project / ".loopx" / "inbox" / "requirements-a" / "om_exp_conflict.json"
     ).exists()
+
+
+def test_history_same_id_expanded_duplicate_never_forges_self_root_across_pages(
+    tmp_path: Path,
+) -> None:
+    project, config = _project(tmp_path)
+    expanded_copy = {
+        **_message("om_direct_dup", "Direct reply with late root on page 2"),
+        "chat_id": "oc_fixture_a",
+        "thread_id": "omt_direct",
+        "reply_to": "om_parent_direct",
+    }
+    page1_msg = {
+        **_message("om_direct_dup", "Direct reply with late root on page 2"),
+        "chat_id": "oc_fixture_a",
+        "thread_id": "omt_direct",
+        "thread_replies": [
+            expanded_copy,
+            {
+                **_message("om_direct_child", "Child under non-root direct reply"),
+                "chat_id": "oc_fixture_a",
+                "thread_id": "omt_direct",
+                "reply_to": "om_direct_dup",
+            },
+        ],
+    }
+    page1 = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [page1_msg], "has_more": True, "page_token": "page_2"}]),
+        execute=True,
+    )
+    assert page1["ok"] is True
+    assert page1["status"] == "page_captured"
+
+    inbox = project / ".loopx" / "inbox" / "requirements-a"
+    saved_p1 = json.loads((inbox / "om_direct_dup.json").read_text(encoding="utf-8"))
+    assert saved_p1["parent_id"] == "om_parent_direct"
+    assert "root_id" not in saved_p1
+    saved_child = json.loads((inbox / "om_direct_child.json").read_text(encoding="utf-8"))
+    assert saved_child["parent_id"] == "om_direct_dup"
+    assert "root_id" not in saved_child
+
+    page2_msg = {
+        **_message("om_direct_dup", "Direct reply with late root on page 2"),
+        "chat_id": "oc_fixture_a",
+        "thread_id": "omt_direct",
+        "root_id": "om_real_thread_root",
+    }
+    page2 = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [page2_msg], "has_more": True, "page_token": "page_3"}]),
+        execute=True,
+    )
+    assert page2["ok"] is True
+    assert page2["status"] == "page_captured"
+    assert page2["readback"]["verified"] is True
+
+    saved_p2 = json.loads((inbox / "om_direct_dup.json").read_text(encoding="utf-8"))
+    assert saved_p2["parent_id"] == "om_parent_direct"
+    cursor = json.loads(
+        (project / ".loopx" / "inbox" / ".history" / "requirements-a.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert cursor["verified_identities"]["om_direct_dup"]["root_id"] == "om_real_thread_root"
+
+    page3_conflict_root = {
+        **_message("om_direct_dup", "Direct reply with late root on page 2"),
+        "chat_id": "oc_fixture_a",
+        "thread_id": "omt_direct",
+        "root_id": "om_other_root",
+    }
+    conflict_after = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [page3_conflict_root], "has_more": False}]),
+        execute=True,
+    )
+    assert conflict_after["ok"] is False
+    assert conflict_after["status"] == "group_history_inbox_readback_failed"
+    assert conflict_after["cursor_state_mutated"] is False
+    assert conflict_after["inbox_state_mutated"] is False
+
+
+def test_history_same_id_expanded_duplicate_rejects_explicit_root_conflict(
+    tmp_path: Path,
+) -> None:
+    project, config = _project(tmp_path)
+    top_level = {
+        **_message("om_dup_root_conflict", "Explicit root conflict"),
+        "chat_id": "oc_fixture_a",
+        "thread_id": "omt_conflict_root",
+        "root_id": "om_root_a",
+        "reply_to": "om_parent_a",
+        "thread_replies": [
+            {
+                **_message("om_dup_root_conflict", "Explicit root conflict"),
+                "chat_id": "oc_fixture_a",
+                "thread_id": "omt_conflict_root",
+                "root_id": "om_root_b",
+            }
+        ],
+    }
+    receipt = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [top_level], "has_more": False}]),
+        execute=True,
+    )
+    assert receipt["ok"] is False
+    assert receipt["status"] == "group_history_provider_payload_invalid"
+    assert receipt["inbox_state_mutated"] is False

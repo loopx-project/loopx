@@ -181,6 +181,7 @@ async function main(): Promise<void> {
   });
   const stewardSocketServer = stewardServer(stewardLedger);
   if (!await listenPrivate(stewardSocketServer, stewardLedger.socketPath)) throw new Error('Steward socket is already in use');
+  manager.mainConversationEnv = (threadId) => stewardLedger.mainConversationEnvironment(threadId);
   // Extensions start after recovery, scheduling and collaboration, and before anything is served,
   // so the first thing they hear is a machine that is ready.
   const extensions = new ExtensionHost({
@@ -235,7 +236,7 @@ async function main(): Promise<void> {
   const server = createHttpServer({ manager, loopx, push, feishu, registry, terminals, desktop, hosts, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, linkTokens, token: config.token, webDir: config.webDir, version: VERSION, previewPort });
   // Same requests, other origin: preview frames load from here so their pages cannot reach the
   // app, while their own CSS and scripts load same-origin. Without the port, previews say so.
-  const preview = createHttpServer({ manager, registry, terminals, hosts, scheduler, extensions, token: config.token, webDir: null, version: VERSION, previewPort });
+  const preview = createHttpServer({ manager, registry, terminals, hosts, scheduler, extensions, token: config.token, webDir: null, version: VERSION, previewPort, coreUrl: loopx.coreEndpoint });
   preview.on('error', (err: NodeJS.ErrnoException) => {
     console.warn(`warning: preview port ${previewPort} unavailable (${err.code}); previews disabled`);
   });
