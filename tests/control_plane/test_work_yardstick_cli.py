@@ -677,11 +677,25 @@ def test_first_work_reads_linked_measurements_without_a_yardstick_decision(tmp_p
     original = saved.read_bytes()
     page = starting_page(project, runtime, path, turn, saved, monkeypatch)
     assert page["offset"] == 0 and not page["eof"]
-    assert len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= 12000
+    assert len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= 10000
     marker = "/content/graph/work_measurements/0\""
-    start = page["content"].index(',"value":', page["content"].index(marker)) + len(',"value":')
-    comparison, end = json.JSONDecoder().raw_decode(page["content"], start)
-    assert "/graph/work_yardstick_capture/guidance" not in page["content"][:end]
+    assert marker in page["content"]
+    chunks = [page["content"]]
+    current = page
+    while not current["eof"]:
+        observed = sum(len(chunk.encode("utf-8")) for chunk in chunks)
+        command = shlex.split(current["next_command"])
+        current = run(project, runtime, path, *command[command.index("quota"):])
+        assert current["ok"] is True and current["offset"] == observed
+        assert current["total_bytes"] == page["total_bytes"]
+        assert current["sha256"] == page["sha256"]
+        chunks.append(current["content"])
+    combined = "".join(chunks)
+    assert len(combined.encode("utf-8")) == page["total_bytes"]
+    assert isinstance(json.loads(combined), dict)
+    start = combined.index(',"value":', combined.index(marker)) + len(',"value":')
+    comparison, end = json.JSONDecoder().raw_decode(combined, start)
+    assert "/graph/work_yardstick_capture/guidance" not in combined[:end]
     assert comparison["todo_id"] == TODO_ID
     assert "expected accepted-outcome gain" in comparison["guidance"]
     assert "remaining horizon" in comparison["guidance"]
