@@ -8,11 +8,12 @@ runner, whose compact receipt already contains the lifecycle counters needed her
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
 
+from .experiment_identity import PayloadView, _as_list, _as_map
+from .factorial_contrast import benchmark_metric_comparison_value
 
 PUBLIC_TRAJECTORY_SUMMARY_SCHEMA_VERSION = "public_trajectory_summary_v0"
 NATIVE_GOAL_LIFECYCLE_SCHEMA_VERSION = "native_codex_goal_turn_receipt_v0"
@@ -44,13 +45,13 @@ class PublicTrajectoryLifecycleState(str, Enum):
     GOAL_TERMINAL = "goal_terminal"
 
 
-def _non_negative_int(value: Any, *, field: str) -> int:
+def _non_negative_int(value: object, *, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise PublicTrajectorySummaryError(f"{field}_invalid")
     return int(value)
 
 
-def _public_label(value: Any, *, field: str, optional: bool = False) -> str | None:
+def _public_label(value: object, *, field: str, optional: bool = False) -> str | None:
     if value is None and optional:
         return None
     if not isinstance(value, str) or not _PUBLIC_LABEL.fullmatch(value):
@@ -77,7 +78,7 @@ class NativeGoalLifecycleFacts:
     @classmethod
     def from_receipt(
         cls,
-        receipt: Mapping[str, Any] | None,
+        receipt: Mapping[str, object] | None,
     ) -> NativeGoalLifecycleFacts:
         if not isinstance(receipt, Mapping):
             raise PublicTrajectorySummaryError("native_goal_lifecycle_receipt_missing")
@@ -182,10 +183,10 @@ class NativeGoalLifecycleFacts:
 
 
 def build_native_goal_public_trajectory_summary(
-    receipt: Mapping[str, Any] | None,
+    receipt: Mapping[str, object] | None,
     *,
     adapter_id: str,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """Reduce one native Goal receipt to content-free trajectory lifecycle facts."""
 
     if not isinstance(adapter_id, str) or not _ADAPTER_ID.fullmatch(adapter_id):
@@ -250,6 +251,192 @@ def build_native_goal_public_trajectory_summary(
     }
 
 
+def _format_metric(metric: object) -> str:
+    if not isinstance(metric, Mapping) or not metric:
+        return "n/a"
+    value = metric.get("value")
+    total = metric.get("total")
+    return f"{value}/{total}" if total is not None else str(value)
+
+
+def _format_orchestrator_runtime(value: object) -> str:
+    if not isinstance(value, Mapping):
+        return "n/a"
+    provider_id = str(value.get("provider_id") or "unknown")
+    version = str(value.get("version") or "")
+    revision = str(value.get("revision") or "unknown")
+    identity = f"{provider_id}@{version}" if version else provider_id
+    return f"{identity}:{revision[:12]}"
+
+
+def _join_codes(value: object) -> str:
+    return ", ".join(str(item) for item in _as_list(value)) or "none"
+
+
+def _render_table_section(
+    title: str,
+    headers: Sequence[str],
+    dividers: Sequence[str],
+    rows: Sequence[Sequence[str]],
+) -> list[str]:
+    lines = [
+        "",
+        f"## {title}",
+        "",
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(dividers) + " |",
+    ]
+    body_rows = rows or [["n/a"] * len(headers)]
+    for cells in body_rows:
+        lines.append("| " + " | ".join(cells) + " |")
+    return lines
+
+
+def render_benchmark_experiment_board_markdown(payload: PayloadView) -> str:
+    summary = _as_map(payload.get("summary"))
+    claim_scope_counts = _as_map(summary.get("comparison_claim_scope_counts"))
+    matched_study_counts = _as_map(claim_scope_counts.get("matched_study"))
+    diagnostic_counts = _as_map(claim_scope_counts.get("diagnostic_only"))
+    lines = [
+        "# Benchmark Experiment Board",
+        "",
+        f"- Runs: `{summary.get('run_count', 0)}`",
+        f"- Cases: `{summary.get('case_count', 0)}`",
+        f"- Score-countable runs: `{summary.get('score_countable_run_count', 0)}`",
+        f"- Countable matched comparisons: `{summary.get('matched_pair_countable_count', 0)}`",
+        f"- Countable factorial contrasts: `{summary.get('factorial_contrast_countable_count', 0)}`",
+        f"- Countable matched-study comparisons: `{matched_study_counts.get('matched_pair_countable', 0)}`",
+        f"- Countable diagnostic-only comparisons: `{diagnostic_counts.get('matched_pair_countable', 0)}`",
+    ]
+
+    run_rows: list[list[str]] = []
+    for raw_row in _as_list(payload.get("runs")):
+        if not isinstance(raw_row, Mapping):
+            continue
+        row = _as_map(raw_row)
+        metrics = _as_map(row.get("metrics"))
+        primary_key = row.get("primary_metric")
+        primary = metrics.get(primary_key) if isinstance(primary_key, str) else None
+        countability = _as_map(row.get("countability"))
+        effort = _as_map(row.get("effort"))
+        insight = _as_map(row.get("insight"))
+        run_rows.append(
+            [
+                str(row.get("benchmark_id")),
+                str(row.get("study_id")),
+                str(row.get("case_id")),
+                str(row.get("arm_role")),
+                str(row.get("arm_id")),
+                _format_orchestrator_runtime(row.get("orchestrator_runtime")),
+                str(row.get("status")),
+                _format_metric(primary),
+                _format_metric(metrics.get("reward")),
+                str(countability.get("integrity_qualified")),
+                str(countability.get("score_countable")),
+                str(row.get("treatment_fidelity")),
+                str(effort.get("agent_steps", "n/a")),
+                str(effort.get("estimated_cost_usd", "n/a")),
+                str(insight.get("status", "pending")),
+            ]
+        )
+    lines.extend(
+        _render_table_section(
+            "Runs",
+            [
+                "Benchmark", "Study", "Case", "Role", "Arm", "Orchestrator", "Status",
+                "Primary", "Reward", "Integrity", "Countable", "Fidelity", "Steps",
+                "Cost USD", "Insight",
+            ],
+            [
+                "---", "---", "---", "---", "---", "---", "---",
+                "---:", "---:", "---", "---", "---", "---:", "---:", "---",
+            ],
+            run_rows,
+        )
+    )
+
+    comparison_rows: list[list[str]] = []
+    for raw_item in _as_list(payload.get("comparisons")):
+        if not isinstance(raw_item, Mapping):
+            continue
+        item = _as_map(raw_item)
+        deltas = _as_map(item.get("metric_deltas"))
+        primary_key = item.get("primary_metric")
+        primary_delta = deltas.get(primary_key) if isinstance(primary_key, str) else None
+        delta_value: str | float = "n/a"
+        if isinstance(primary_delta, Mapping):
+            value = benchmark_metric_comparison_value(primary_delta)
+            if value is not None:
+                delta_value = f"{value * 100:g} pp" if "delta_rate" in primary_delta else value
+        comparison_rows.append(
+            [
+                str(item.get("case_id")),
+                str(item.get("candidate_arm_role")),
+                str(item.get("candidate_arm_id")),
+                str(delta_value),
+                str(item.get("matched_pair_countable")),
+                _join_codes(item.get("reason_codes")),
+                _join_codes(item.get("warning_codes")),
+            ]
+        )
+    lines.extend(
+        _render_table_section(
+            "Comparisons",
+            [
+                "Case", "Candidate role", "Candidate arm", "Primary delta",
+                "Countable", "Reasons", "Warnings",
+            ],
+            ["---", "---", "---", "---:", "---", "---", "---"],
+            comparison_rows,
+        )
+    )
+
+    contrast_rows: list[list[str]] = []
+    for raw_item in _as_list(payload.get("factorial_contrasts")):
+        if not isinstance(raw_item, Mapping):
+            continue
+        item = _as_map(raw_item)
+        metrics = _as_map(_as_map(item.get("interaction_contrast")).get("metric_contrasts"))
+        primary_key = item.get("primary_metric")
+        primary = metrics.get(primary_key) if isinstance(primary_key, str) else None
+        interaction_value: object = "n/a"
+        if isinstance(primary, Mapping):
+            rate = primary.get("difference_in_differences_rate")
+            if isinstance(rate, (int, float)) and not isinstance(rate, bool):
+                interaction_value = f"{rate * 100:g} pp"
+            else:
+                interaction_value = primary.get("difference_in_differences", "n/a")
+        contrast_rows.append(
+            [
+                str(item.get("case_id")),
+                str(interaction_value),
+                str(item.get("factorial_contrast_countable")),
+                _join_codes(item.get("reason_codes")),
+            ]
+        )
+    lines.extend(
+        _render_table_section(
+            "Factorial Contrasts",
+            ["Case", "Primary interaction", "Countable", "Reasons"],
+            ["---", "---:", "---", "---"],
+            contrast_rows,
+        )
+    )
+
+    guidance = _as_map(payload.get("agent_guidance"))
+    lines.extend(["", "## Agent Lifecycle", ""])
+    for step in _as_list(guidance.get("required_sequence")):
+        lines.append(f"- `{step}`")
+    lines.extend(
+        [
+            f"- next: `{guidance.get('next_action')}`",
+            f"- selection boundary: {guidance.get('selection_boundary')}",
+            f"- claim boundary: {guidance.get('claim_boundary')}",
+        ]
+    )
+    return "\n".join(lines).rstrip() + "\n"
+
+
 __all__ = [
     "NATIVE_GOAL_LIFECYCLE_SCHEMA_VERSION",
     "PUBLIC_TRAJECTORY_SUMMARY_SCHEMA_VERSION",
@@ -257,4 +444,5 @@ __all__ = [
     "PublicTrajectoryLifecycleState",
     "PublicTrajectorySummaryError",
     "build_native_goal_public_trajectory_summary",
+    "render_benchmark_experiment_board_markdown",
 ]
