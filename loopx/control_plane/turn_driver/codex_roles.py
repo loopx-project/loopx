@@ -9,9 +9,12 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +33,7 @@ from .codex_resume_usage import CodexResumeUsageCapture, codex_usage_counts
 from .executor import MATERIAL_HOST_RESULT_KINDS
 from .host_failure import BuiltInHostError
 from .host_process_transport import HostOutputLines
+from .journal_store import remember_controller_turn, turn_journal_path, turn_runtime_artifact_mutation
 
 
 def _object_schema(fields: dict[str, Any]) -> dict[str, Any]:
@@ -84,12 +88,12 @@ def _toml(value: Any) -> str:
     return json.dumps(value)
 
 
-def _role_options(workspace: Path, binary: str, timeout: float) -> list[str]:
+def _role_options(workspace: Path, binary: str, timeout: float, *, read_only: bool = False) -> list[str]:
     context = {
         "kind": "project_workspace",
         "project_ref": hashlib.sha256(os.fsencode(workspace)).hexdigest()[:24],
         "workspace_path": str(workspace), "audience": "local_owner",
-        "grant": "workspace_write", "filesystem_scope": "workspace_only",
+        "grant": "workspace_read" if read_only else "workspace_write", "filesystem_scope": "workspace_only",
     }
     policy = effect_runtime_result("collaboration.project.session_identity", {"context": context})
     config = policy["host_config"]
@@ -146,6 +150,7 @@ def run_codex_roles(
     profile_digest: str,
     admission: FirstPartyHostGoalAdmission, record_observation: Callable[[Mapping[str, Any]], None],
     inherited_sessions: Mapping[str, str] | None = None,
+    operator_input_root: Path | None = None,
 ) -> dict[str, Any]:
     """Keep role IO native and leave task acceptance and settlement with Core."""
     if request.get("schema_version") != "loopx_turn_host_request_v1":
@@ -169,6 +174,7 @@ def run_codex_roles(
         "result": {"anyOf": [result_schema, {"type": "null"}]}})
     sessions = dict(inherited_sessions or {})
     observed_sessions: dict[str, str] = {}
+    native_calls: dict[str, dict[str, Any]] = {}
     role_tokens: dict[str, dict[str, int] | None] = {}
     role_token_floors: dict[str, dict[str, int]] = {}
 
@@ -176,13 +182,52 @@ def run_codex_roles(
         remaining()
         admission.require_running(operation="codex_role_continue")
 
-    def send(role: str, message: str, schema: dict[str, Any]) -> dict[str, Any]:
+    input_journal = None
+    if operator_input_root is not None:
+        input_journal = turn_journal_path(operator_input_root, goal_id=admission.goal_id, turn_key=request["turn_key"])
+
+    def respond_to_input(worker_sequence: int, check_reply: Callable[[], None]) -> bool:
+        assert input_journal is not None
+        check_reply()
+        target = {"journal_path": str(input_journal), "turn_key": request["turn_key"],
+            "worker_sequence": worker_sequence}
+        with turn_runtime_artifact_mutation(input_journal):
+            reserved = effect_runtime_result("turn_journal.controller_input.advance", target).get("input")
+        if reserved is None:
+            return False
+        instruction = (
+            "The project owner supplied the following input while your Worker was running. "
+            "Respond substantively based on the evidence you have. The Worker continues its admitted "
+            "work. Do not start any work or claim it completed. Retain the owner's input when "
+            "assessing the Worker return and deciding the next permitted step. Return only answer.\n"
+            + json.dumps(reserved["text"], ensure_ascii=False)
+        )
+        reply = send("controller", instruction, _object_schema({"answer": {"type": "string"}}),
+                     foreground=True, running_check=check_reply)
+        with turn_runtime_artifact_mutation(input_journal):
+            effect_runtime_result("turn_journal.controller_input.advance", {
+                **target, "operation_id": reserved["operation_id"], "answer": reply.get("answer"),
+            })
+        return True
+
+    def send(role: str, message: str, schema: dict[str, Any], *, foreground: bool = False,
+             running_check: Callable[[], None] = check_running) -> dict[str, Any]:
         current_profile = codex_session_profile_digest(project=workspace, codex_bin=binary,
             home=Path(os.environ.get("CODEX_HOME") or "~/.codex"), model=model,
             reasoning_effort=reasoning_effort, sandbox="workspace_only")
         if current_profile != profile_digest:
             raise BuiltInHostError("codex_role_profile_changed")
+        call = {
+            "sequence": native_calls.get(role, {}).get("sequence", 0) + 1,
+            "input_sha256": hashlib.sha256(message.encode()).hexdigest(),
+            "returned": False,
+        }
         previous = sessions.get(role)
+        if foreground and previous is None:
+            raise BuiltInHostError("original_controller_session_unavailable")
+        # A foreground reply must match its known Controller. The Worker can
+        # discover its identity concurrently, so only the main path snapshots peers.
+        peer_sessions = () if foreground else tuple(session for other, session in sessions.items() if other != role)
         source = CodexResumeUsageCapture.before_launch(workspace, previous) if inherited_sessions and previous and model else None
         observed = completed = None
         native_error = None
@@ -203,13 +248,21 @@ def run_codex_roles(
                 return
             if candidate := codex_cli_event_session_id(event):
                 if (observed not in (None, candidate) or previous not in (None, candidate)
-                        or any(candidate == session for other, session in sessions.items() if other != role)):
+                        or candidate in peer_sessions):
                     native_error = "codex_role_session_identity_changed"
                     return
-                if observed is None and role not in observed_sessions:
+                if not foreground and observed is None and role not in observed_sessions:
                     sessions[role] = candidate
                     observed_sessions[role] = candidate
                     record_observation({"sessions": dict(observed_sessions)})
+                    if role == "controller" and input_journal is not None:
+                        from .driver import turn_host_lineage
+
+                        lineage = turn_host_lineage(request)
+                        remember_controller_turn(
+                            input_journal, candidate, goal_id=lineage["goal_id"], agent_id=lineage["agent_id"],
+                            turn_key=request["turn_key"],
+                        )
                 observed = candidate
             kind = event.get("type")
             if kind == "turn.started":
@@ -230,11 +283,17 @@ def run_codex_roles(
             schema_path.write_text(json.dumps(schema), encoding="utf-8")
             command = _codex_command(codex_bin=binary, project=workspace, schema_path=schema_path,
                 output_path=output, sandbox=None, model=model, reasoning_effort=reasoning_effort,
-                session_id=previous, mcp_server=None, mcp_turn_environment={}, config_arguments=options)
+                session_id=previous, mcp_server=None, mcp_turn_environment={},
+                config_arguments=_role_options(workspace, binary, remaining(), read_only=True) if foreground else options)
+            if foreground:
+                running_check()
+            else:
+                native_calls[role] = call
+                record_observation({"native_calls": dict(native_calls)})
             status = _run_codex_exec(command, project=workspace, input_text=message,
                 timeout_seconds=remaining(), on_stdout=events.feed, on_stderr=lambda _text: None,
                 launch_guard=lambda: admission.launch_lifetime(operation="codex_role_launch"),
-                check_running=check_running)
+                check_running=running_check)
             events.finish()
             if native_error is not None:
                 raise BuiltInHostError(native_error)
@@ -261,7 +320,50 @@ def run_codex_roles(
             result = json.loads(data)
             if not isinstance(result, dict):
                 raise ValueError("Codex role result must be a JSON object")
+            if not foreground:
+                native_calls[role] = {**call, "returned": True}
+                record_observation({"native_calls": dict(native_calls)})
             return result
+
+    def run_worker(message: str) -> dict[str, Any]:
+        if input_journal is None:
+            return send("worker", message, _WORKER_RESULT)
+        cancelled = threading.Event()
+        reply: Future[bool] | None = None
+
+        def check_reply() -> None:
+            check_running()
+            if cancelled.is_set():
+                raise BuiltInHostError("codex_role_worker_interrupted")
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="loopx-c1-controller") as controller:
+            def observe_worker() -> None:
+                nonlocal reply
+                check_running()
+                if reply is not None:
+                    if not reply.done():
+                        return
+                    reply.result()
+                sequence = native_calls["worker"]["sequence"]
+                reply = controller.submit(copy_context().run, respond_to_input, sequence, check_reply)
+
+            try:
+                returned = send("worker", message, _WORKER_RESULT, running_check=observe_worker)
+            except BaseException:
+                cancelled.set()
+                interruption = reply.exception() if reply is not None else None
+                # An unconfirmed reply interruption outranks the Worker error.
+                if isinstance(interruption, BuiltInHostError) and interruption.reason == "codex_cli_stop_unconfirmed":
+                    raise interruption
+                raise
+            if reply is not None:
+                reply.result()
+        # Ingress for this call is closed by the Worker return. Finish the
+        # accepted follow-ups on the same Controller before its assessment.
+        sequence = native_calls["worker"]["sequence"]
+        while respond_to_input(sequence, check_running):
+            pass
+        return returned
 
     message = prompt + (
         "\nYou are the Controller for this admitted Turn. Inspect the workspace and delegate its work "
@@ -270,14 +372,13 @@ def run_codex_roles(
         "corrections if needed. Return only the typed result to close the Turn, or a scoped instruction "
         "to continue. Set the unused field to null. Core independently validates and settles the result."
     )
-    worker_input_digest = None
     while True:
         decision = send("controller", message, decision_schema)
         instruction, result = decision.get("instruction"), decision.get("result")
         if result is not None:
             if instruction is not None or not isinstance(result, dict):
                 raise ValueError("Controller returned an ambiguous decision")
-            if worker_input_digest is None and result.get("result_kind") in MATERIAL_HOST_RESULT_KINDS:
+            if "worker" not in native_calls and result.get("result_kind") in MATERIAL_HOST_RESULT_KINDS:
                 raise ValueError("Controller material result requires a Worker return")
             record_observation({"token_usage": {role: tokens for role, tokens in role_tokens.items() if tokens is not None}})
             return normalize_codex_result(request, result)
@@ -285,26 +386,28 @@ def run_codex_roles(
             raise ValueError("Controller returned an invalid scoped instruction")
         worker_input = (instruction + "\nReturn a finding and workspace-relative artifact references."
                         + f"\nDelivery reference: {uuid.uuid4().hex}")
-        returned = send("worker", worker_input, _WORKER_RESULT)
-        worker_input_digest = hashlib.sha256(worker_input.encode()).hexdigest()
+        returned = run_worker(worker_input)
         report = _worker_report(returned, workspace)
         # The exact native user message identifies this delivery even when
         # successive Worker reports have identical content.
         message = f"Worker return:\nDelivery reference: {uuid.uuid4().hex}\n{report}"
-        record_observation({
-            "controller_input_sha256": hashlib.sha256(message.encode()).hexdigest(),
-            "worker_input_sha256": worker_input_digest,
-        })
 
 
 def recover_codex_role_result(
     request: Mapping[str, Any], observation: Mapping[str, Any], *, workspace: Path, home: Path,
 ) -> dict[str, Any] | None:
     """Observe a completed Controller delivery without sending or resuming a session."""
-    digest = observation.get("controller_input_sha256")
-    if not isinstance(digest, str):
+    from .codex_role_continuity import native_role_input_sha256
+
+    calls = observation.get("native_calls")
+    if isinstance(calls, Mapping):
+        worker = calls.get("worker", {})
+        if not worker.get("returned") or calls["controller"]["sequence"] != worker["sequence"] + 1:
+            return None
+    digest = native_role_input_sha256(observation, "controller")
+    controller = observation["sessions"].get("controller")
+    if digest is None or controller is None:
         return None
-    controller = observation["sessions"]["controller"]
     from ...codex_app_thread_activity import indexed_active_codex_rollout
     from ...hosts.codex_rollout_file import read_completed_exec_turn_message
 

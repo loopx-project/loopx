@@ -9,6 +9,7 @@ import { GoalTasks } from './GoalTasks';
 import { OriginalConversations } from './OriginalConversations';
 import { GoalFiles } from './GoalFiles';
 import { GoalAcceptance } from './GoalAcceptance';
+import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { IconChevron } from './icons';
 
@@ -44,10 +45,29 @@ function GoalOverviewRead({ token, goalId, goal }: { token?: string; goalId: str
   const detail = read.detail;
   const observation = detail.hostTurns;
   const openTurns = observation?.threads.filter(row => row.state === 'turn_open').length ?? 0;
+  const soonestMonitor = detail.monitors[0] ?? null;
+  const nextWakeText = soonestMonitor?.nextDueAt
+    ? (Date.parse(soonestMonitor.nextDueAt) <= Date.now()
+        ? `${t('loopx.monitors.dueNow')} · ${formatDateTime(soonestMonitor.nextDueAt)}`
+        : formatDateTime(soonestMonitor.nextDueAt))
+    : t('loopx.monitors.unscheduled');
   return <div className="goal-detail-overview">
     <p>{statusWord(detail.status ?? goal?.status ?? 'unknown')}</p>
     {goal?.objective && <p className="goal-detail-objective">{goal.objective}</p>}
     <p>{t('loopx.overview.todoProgress', detail.userTodos.done + detail.agentTodos.done, detail.userTodos.total + detail.agentTodos.total)}</p>
+    {detail.monitors.length > 0 && (
+      <p className="goal-detail-monitors">
+        {t('loopx.monitors.summaryLine', detail.monitors.length, nextWakeText)}
+        {soonestMonitor?.cadence ? ` · ${soonestMonitor.cadence}` : ''}
+      </p>
+    )}
+    {detail.channel?.configured && detail.channel.targetRef && (
+      <p className="goal-detail-monitors">
+        {t('loopx.notify.group', detail.channel.targetRef)}
+        {' · '}
+        {detail.channel.enabled ? t('loopx.notify.bound') : t('loopx.notify.disabled')}
+      </p>
+    )}
     {observation ? <details className="goal-host-turns">
       <summary>{t('loopx.hostTurns.title')}
         {(observation.complete || openTurns > 0) && <> · {t('loopx.hostTurns.open', openTurns)}</>}
@@ -95,6 +115,7 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
     </GoalDetailSection>
     <GoalDetailSection label={t('loopx.tabFiles')} initiallyOpen={section === 'files'}><GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} /></GoalDetailSection>
     <GoalDetailSection label={t('loopx.accept.title')} initiallyOpen={section === 'acceptance'}>{goal ? <GoalAcceptance token={token} goal={goal} readOnly={!bound} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>}</GoalDetailSection>
+    <GoalDetailSection label={t('loopx.tabResearch')} initiallyOpen={section === 'research'}><GoalResearch token={token} goalId={goalId} /></GoalDetailSection>
     <GoalDetailSection label={t('loopx.tabReports')} initiallyOpen={reportsFocused} forceOpenSignal={reportOpenNonce}>
       <GoalReports
         token={token}

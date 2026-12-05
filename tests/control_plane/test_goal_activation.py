@@ -682,6 +682,39 @@ def test_owner_confirmed_typed_action_stops_goal(
     assert goal_activation_state(_goal(global_registry)) is GoalActivationState.STOPPED
 
 
+def test_bound_stop_rejects_another_source_with_the_same_goal_id(
+    connected_registries: tuple[Path, Path], tmp_path: Path,
+) -> None:
+    source, shared = connected_registries
+    other = tmp_path / "unrelated" / ".loopx" / "registry.json"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(source.read_bytes())
+    request = {
+        "action_kind": "goal.lifecycle", "summary": "Stop the selected Goal",
+        "normalized_parameters": {"goal_id": "goal-one", "operation": "stop"},
+        "context": {"kind": "goal", "goal_id": "goal-one"},
+        "idempotency_key": "stop-selected-goal",
+    }
+    service = _chat_actions(tmp_path, shared)
+    parameters = request["normalized_parameters"]
+    parameters["expected_state_fingerprint"] = activation_service.goal_activation_source_fingerprint(
+        goal_id="goal-one", source_registry=other, source_bytes=other.read_bytes(),
+    )
+    with pytest.raises(ValueError, match="Goal source or state changed"):
+        service.preview(request)
+    assert goal_activation_state(_goal(source)) is GoalActivationState.ACTIVE
+    assert source.read_bytes() == other.read_bytes()
+
+    parameters["expected_state_fingerprint"] = activation_service.goal_activation_source_fingerprint(
+        goal_id="goal-one", source_registry=source, source_bytes=source.read_bytes(),
+    )
+    proposal = service.preview(request)
+    result = service.apply(str(proposal["proposal_id"]))
+    assert result["proposal"]["receipt"]["projection_verified"] is True
+    assert goal_activation_state(_goal(source)) is GoalActivationState.STOPPED
+    assert goal_activation_state(_goal(other)) is GoalActivationState.ACTIVE
+
+
 @pytest.mark.parametrize("interruption", ["stop", "upgrade"])
 def test_http_resume_rejects_stale_confirmation_after_stop_or_upgrade(
     connected_registries: tuple[Path, Path], tmp_path: Path, interruption: str,

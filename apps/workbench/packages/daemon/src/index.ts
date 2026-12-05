@@ -136,7 +136,7 @@ async function main(): Promise<void> {
   }));
   // The session list scans once here and then only when a request finds it stale; the meter keeps
   // its own timer, files only. Stopped in shutdown with everything else.
-  // LoopX Goal conversations: bindings, the core client and the Goal context; ordinary threads never touch it.
+  // LoopX Goal conversations: bindings, original Controller admission and Goal context.
   const loopx = new LoopxService({ dataDir: config.dataDir, adapters, dirs });
   loopx.attach(manager);
   manager.loopx = loopx;

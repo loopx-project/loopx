@@ -533,8 +533,14 @@ and disables native MCP tools for the preview.
 
 The original Turn journal records the profile and the opaque native sessions
 observed for its Host attempt. `turn inspect-journal` projects the attempt and
-observed roles without session IDs. During an attempt each native call resumes
-its own recorded role. After a Core interruption, resume the original Turn with
+observed roles without session IDs. It reads the most recent atomic checkpoint
+while execution retains the mutation lock. `--watch` also emits changes to
+`codex_role_preview.native_calls` within a phase. Each role entry exposes
+the sequence of its latest recorded call and whether its result was observed.
+Calls are recorded before launch. A result that remains unobserved carries no
+guarantee that the process started or is still running. Older journals can omit
+these entries. During an attempt each native call resumes its own recorded
+role. After a Core interruption, resume the original Turn with
 `--resume-turn-key`, its original preview options, Codex profile and independent
 validator. Core can recover a final Controller result when the current native
 record shows that the exact Worker return reached that Controller and the
@@ -563,12 +569,25 @@ independently. For a resumed pair with an explicit model, the usage snapshot
 counts only requests attributed to the new Turn. A Goal without its original
 canonical creation receipt can still use the fresh preview.
 
+`--codex-controller-input` enables one operator exchange on an explicitly
+selected local preview. `turn submit-controller-input --execute` takes UTF-8
+input on stdin and the original Goal, Agent, Turn, Controller session,
+Worker sequence and operation ID. A queued receipt acknowledges storage.
+The authenticated Workbench read or `inspect-journal` with the original
+Controller match returns the answer once observed. A reserved input whose
+native outcome is unknown retains its operation ID for reconciliation.
+An observed executor loss closes intake for new inputs. Retrying an accepted
+input with the same operation ID and content returns its original receipt.
+
 `--codex-controller-worker-preview <subdir>` 是显式选择的隔离源码预览。通过现有
 `turn run-once --host codex-cli` 入口，使用 isolated-headless、fresh、workspace-write、
 有限超时和独立校验。共享子目录须与原准入 Goal 和 Todo 的写入范围一致。Controller 接收
 完整 C1 输入。Worker 接收有范围的指令，返回发现和工作区相对产物引用。
 原 Turn 日志保存 profile 和本次 Host 尝试观察到的原生会话。`turn inspect-journal` 可以
-读回尝试序号与角色，省略会话 ID。每次角色调用恢复自己的会话。Core 中断后，用
+读回尝试序号与角色，省略会话 ID。执行者持有修改锁期间，查看命令可读最近一次原子提交的
+检查点。`--watch` 会在同一阶段内发出 `codex_role_preview.native_calls` 的变化，各角色仅
+展示最近一次已记录调用的序号和是否观察到结果。记录先于启动，结果未观测时，调用是否启动
+或仍在运行均无法从该记录确定。旧日志可以省略这些条目。每次角色调用恢复自己的会话。Core 中断后，用
 `--resume-turn-key` 和原预览参数、Codex profile、独立校验器恢复原 Turn。只有原生记录
 能证明同一 Controller 收到本次 Worker 回传、相同原生 Turn 已结束且已有最终结果，
 才继续独立校验，沿用原尝试与额度身份。原生记录缺失、仍在执行或已有后继 Turn 时，
@@ -586,6 +605,13 @@ canonical creation receipt can still use the fresh preview.
 最终用量丢失时，已恢复的 Turn 仍可凭两份完成记录作为前驱。新 Turn 通过原工作、额度和
 范围检查后独立结算。接续时显式指定模型，用量
 快照只计入新 Turn 的请求。缺少原始权威创建回执的 Goal 仍可使用 fresh 预览。
+
+`--codex-controller-input` 为显式选择的本地预览开启一次操作者交流。
+`turn submit-controller-input --execute` 从标准输入读取 UTF-8 内容，并接收原 Goal、
+Agent、Turn、Controller 会话、Worker 调用序号和操作 ID。入队回执确认内容已保存。
+经认证的 Workbench 回读，或匹配原 Controller 的 `inspect-journal`，可读到已观测的
+回应。已保留但原生结果未知的输入保留原操作 ID，供后续对账。
+观测到执行进程失联后关闭新输入准入。用同一操作 ID 和相同内容重试已接受的输入时，返回原回执。
 
 The repository includes an opt-in end-to-end qualification that creates an
 ephemeral LoopX project and workspace. Its default mode uses a no-model Codex
