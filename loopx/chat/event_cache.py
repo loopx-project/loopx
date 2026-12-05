@@ -103,6 +103,7 @@ class ChatEventStreamMixin:
 
         def _event_path(self, session_id: str, turn_id: str) -> Path: ...
         def _event_flush_lock(self, key: EventKey) -> threading.Lock: ...
+        def locked_session_maintenance(self, session_id: str, operation: str) -> Any: ...
 
     def _event_rows_locked(self, session_id: str, turn_id: str) -> EventRows:
         from .. import chat_store as _store
@@ -330,30 +331,49 @@ class ChatEventStreamMixin:
                     turn_path, turn_size, event_revisions.get(turn_id)
                 ):
                     continue
-                turn = _store._read_json(turn_path)
+                try:
+                    turn = _store._read_json(turn_path)
+                except (FileNotFoundError, OSError, ValueError):
+                    continue
                 if turn.get("status") not in _store.TERMINAL_TURN_STATES:
                     continue
                 completed = _store._instant(turn.get("completed_at"))
                 if completed is None or completed > cutoff:
                     continue
-                self.flush_events(session_id, turn_id)
-                event_path = turn_path.with_name(f"{turn_id}.events.jsonl")
-                revision = self._event_revision(event_path)
-                if turn.get("event_compaction_revision") == list(revision or ()):
-                    continue
-                with exclusive_file_lock(event_path, agent_id="loopx-chat", operation="compact_chat_events"):
-                    rows = self._event_rows_locked(session_id, turn_id)
-                    retained = _compacted_rows(rows, _store.REPLAY_ONLY_EVENT_KINDS, _store.TERMINAL_EVENT_KINDS)
-                    if len(retained) != len(rows):
-                        _store._replace_jsonl(event_path, retained)
-                        compacted += 1
+                with self.locked_session_maintenance(session_id, "compact_chat_events"):
+                    if not turn_path.exists():
+                        continue
+                    try:
+                        turn = _store._read_json(turn_path)
+                    except (FileNotFoundError, OSError, ValueError):
+                        continue
+                    if turn.get("status") not in _store.TERMINAL_TURN_STATES:
+                        continue
+                    completed = _store._instant(turn.get("completed_at"))
+                    if completed is None or completed > cutoff:
+                        continue
+                    self.flush_events(session_id, turn_id)
+                    event_path = turn_path.with_name(f"{turn_id}.events.jsonl")
                     revision = self._event_revision(event_path)
-                    self._event_cache.drop((session_id, turn_id))
-                with exclusive_file_lock(turn_path, agent_id="loopx-chat", operation="mark_chat_events_compacted"):
-                    current = _store._read_json(turn_path)
-                    if current.get("status") in _store.TERMINAL_TURN_STATES:
-                        current["event_compaction_revision"] = list(revision or ())
-                        _store._atomic_write_json(turn_path, current, preserve_mode=True)
+                    if turn.get("event_compaction_revision") == list(revision or ()):
+                        continue
+                    with exclusive_file_lock(event_path, agent_id="loopx-chat", operation="compact_chat_events"):
+                        if not turn_path.exists():
+                            continue
+                        rows = self._event_rows_locked(session_id, turn_id)
+                        retained = _compacted_rows(rows, _store.REPLAY_ONLY_EVENT_KINDS, _store.TERMINAL_EVENT_KINDS)
+                        if len(retained) != len(rows):
+                            _store._replace_jsonl(event_path, retained)
+                            compacted += 1
+                        revision = self._event_revision(event_path)
+                        self._event_cache.drop((session_id, turn_id))
+                    with exclusive_file_lock(turn_path, agent_id="loopx-chat", operation="mark_chat_events_compacted"):
+                        if not turn_path.exists():
+                            continue
+                        current = _store._read_json(turn_path)
+                        if current.get("status") in _store.TERMINAL_TURN_STATES:
+                            current["event_compaction_revision"] = list(revision or ())
+                            _store._atomic_write_json(turn_path, current, preserve_mode=True)
         return compacted
 
     def start_background_compaction(self) -> None:

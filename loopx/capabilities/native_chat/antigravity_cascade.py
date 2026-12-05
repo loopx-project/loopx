@@ -34,8 +34,10 @@ from .antigravity_discovery import (
     _is_strict_int,
     _opt_dict,
     _rpc_post,
+    _start_cascade as _start_cascade,
     _subdict,
     discover_antigravity_language_server,
+    resolve_initial_cascade as resolve_initial_cascade,
 )
 from .manager_input import manager_input_matches
 
@@ -75,6 +77,10 @@ _NON_TOOL_STEP_TYPES = frozenset({
     "CORTEX_STEP_TYPE_CHECKPOINT",
     "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
 })
+_CONTINUATION_BOUNDARY_SYSTEM_STEPS = frozenset({
+    "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+    "CORTEX_STEP_TYPE_CHECKPOINT",
+})
 
 
 class CascadeReader(Protocol):
@@ -96,38 +102,47 @@ def _max_cascade_steps(env: Mapping[str, str] | None = None) -> int:
     return parsed if parsed >= 0 else ANTIGRAVITY_MAX_CASCADE_STEPS
 
 
-def _start_cascade(
-    ls_url: str,
-    csrf_token: str,
-    work_dir: Path,
-    *,
-    rpc_post_fn: RpcPostFn = _rpc_post,
-) -> str:
-    started = rpc_post_fn(
-        ls_url,
-        csrf_token,
-        "StartCascade",
-        {
-            "source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
-            "workspaceUris": [work_dir.resolve().as_uri()],
-        },
-        timeout=10.0,
-    )
-    cascade_id = str(started.get("cascadeId") or "").strip()
-    if not cascade_id:
-        raise CodexChatAgentError(
-            f"StartCascade did not return a cascadeId: {started}",
-            gate=None,
-            error_code="antigravity_start_failed",
-        )
-    return cascade_id
-
-
 def _is_transient_continue_input(step: JsonMap) -> bool:
     return (
         step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"
         and _native_user_input_text(step) == ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT
     )
+
+
+def _is_continuation_boundary_system_step(step: JsonMap) -> bool:
+    """Return True for a settled host-injected system/checkpoint step at retry boundaries."""
+    source = _subdict(step, "metadata").get("source")
+    return (
+        step.get("type") in _CONTINUATION_BOUNDARY_SYSTEM_STEPS
+        and step.get("status") in _SETTLED_STEP_STATUSES
+        and source in (None, "CORTEX_STEP_SOURCE_SYSTEM")
+    )
+
+
+def _is_detached_background_task_step(step: JsonMap) -> bool:
+    """Return True for a tool/generic task step Antigravity explicitly moved to background."""
+    if (
+        step.get("status") != "CORTEX_STEP_STATUS_RUNNING"
+        or step.get("type") in _NON_TOOL_STEP_TYPES
+    ):
+        return False
+    task_details = _subdict(step, "taskDetails")
+    task_id = task_details.get("id")
+    moved_at = task_details.get("movedToBackgroundAt")
+    return (
+        isinstance(task_id, str)
+        and bool(task_id.strip())
+        and isinstance(moved_at, str)
+        and bool(moved_at.strip())
+    )
+
+
+def _trailing_effective_step(steps: Sequence[IndexedStep]) -> IndexedStep | None:
+    """Return the last step ignoring settled host-injected boundary system steps."""
+    for idx, step in reversed(steps):
+        if not _is_continuation_boundary_system_step(step):
+            return idx, step
+    return None
 
 
 def _split_turn_segments(current_steps: Sequence[IndexedStep]) -> list[list[IndexedStep]] | None:
@@ -137,11 +152,12 @@ def _split_turn_segments(current_steps: Sequence[IndexedStep]) -> list[list[Inde
     segments: list[list[IndexedStep]] = [[]]
     for pos, (idx, step) in enumerate(current_steps):
         if pos > 0 and step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT":
+            effective = _trailing_effective_step(segments[-1])
             if (
                 not _is_transient_continue_input(step)
                 or len(segments) > ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES
-                or not segments[-1]
-                or segments[-1][-1][1].get("type") != "CORTEX_STEP_TYPE_ERROR_MESSAGE"
+                or effective is None
+                or effective[1].get("type") != "CORTEX_STEP_TYPE_ERROR_MESSAGE"
             ):
                 return None
             segments.append([(idx, step)])
@@ -151,10 +167,13 @@ def _split_turn_segments(current_steps: Sequence[IndexedStep]) -> list[list[Inde
 
 
 def _step_allows_completed_turn(step: JsonMap, *, final: JsonMap) -> bool:
-    """Only a settled intermediate step may precede a final planner answer."""
+    """Only a settled intermediate step or detached background task may precede a final answer."""
     error = step.get("errorMessage") or {}
+    settled = step.get("status") in _SETTLED_STEP_STATUSES or (
+        step is not final and _is_detached_background_task_step(step)
+    )
     return (
-        step.get("status") in _SETTLED_STEP_STATUSES
+        settled
         and not (step is final and step.get("status") != "CORTEX_STEP_STATUS_DONE")
         and not (
             step.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"
@@ -193,6 +212,11 @@ def _turn_steps_allow_completion(
             (idx for idx, step in seg if step.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"),
             default=None,
         )
+        next_seg_exec: str | None = None
+        if not is_final_seg:
+            raw_next = _subdict(segments[seg_idx + 1][0][1], "metadata").get("executionId")
+            if isinstance(raw_next, str) and raw_next:
+                next_seg_exec = raw_next
         for idx, step in seg:
             if (
                 step is not final
@@ -202,10 +226,20 @@ def _turn_steps_allow_completion(
                 and step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
             ):
                 continue
+            if (
+                not is_final_seg
+                and last_error_idx is not None
+                and idx > last_error_idx
+                and not _is_continuation_boundary_system_step(step)
+            ):
+                return False
             if is_final_seg:
                 if not _step_allows_completed_turn(step, final=final):
                     return False
-            elif step.get("status") not in _SETTLED_STEP_STATUSES or (
+            elif not (
+                step.get("status") in _SETTLED_STEP_STATUSES
+                or (step is not seg[0][1] and _is_detached_background_task_step(step))
+            ) or (
                 step is seg[0][1] and step.get("status") != "CORTEX_STEP_STATUS_DONE"
             ):
                 return False
@@ -216,7 +250,19 @@ def _turn_steps_allow_completion(
                     "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
                     "CORTEX_STEP_TYPE_CHECKPOINT",
                 }
-                if step_exec != seg_exec and not (allow_none and step_exec is None):
+                allow_next_exec = (
+                    not is_final_seg
+                    and last_error_idx is not None
+                    and idx > last_error_idx
+                    and _is_continuation_boundary_system_step(step)
+                    and next_seg_exec is not None
+                    and step_exec == next_seg_exec
+                )
+                if (
+                    step_exec != seg_exec
+                    and not (allow_none and step_exec is None)
+                    and not allow_next_exec
+                ):
                     return False
     return True
 
@@ -445,6 +491,12 @@ def _native_completion_facts(cascade_id: str, current: Sequence[IndexedStep]) ->
         if step.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE":
             fact["errorMessage"] = {
                 "shouldShowUser": _subdict(step, "errorMessage").get("shouldShowUser"),
+            }
+        if _is_detached_background_task_step(step):
+            task_details = _subdict(step, "taskDetails")
+            fact["taskDetails"] = {
+                "id": task_details["id"],
+                "movedToBackgroundAt": task_details["movedToBackgroundAt"],
             }
         if index == current[-1][0]:
             planner = _subdict(step, "plannerResponse")
@@ -786,11 +838,17 @@ def _verify_idle_terminal(
 ) -> bool:
     """Evaluate terminal idle status, tolerating cleared retries until answer settles."""
     final = current_steps[-1][1] if current_steps else {}
-    final_is_error = final.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"
-    error_message = _subdict(final, "errorMessage") if final_is_error else {}
+    effective = _trailing_effective_step(current_steps)
+    error_step = (
+        effective[1]
+        if effective is not None and effective[1].get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"
+        else {}
+    )
+    final_is_error = bool(error_step)
+    error_message = _subdict(error_step, "errorMessage") if final_is_error else {}
     cleared_retry = (
         final_is_error
-        and final.get("status") == "CORTEX_STEP_STATUS_CLEARED"
+        and error_step.get("status") == "CORTEX_STEP_STATUS_CLEARED"
         and error_message.get("shouldShowUser") is not True
     )
     if final_is_error and not cleared_retry:
@@ -807,8 +865,12 @@ def _verify_idle_terminal(
         )
         error.native_error_info = detail if _is_dict(detail) else str(detail)
         if (
-            final.get("status") == "CORTEX_STEP_STATUS_DONE"
-            and all(step.get("status") in _SETTLED_STEP_STATUSES for _, step in current_steps)
+            error_step.get("status") == "CORTEX_STEP_STATUS_DONE"
+            and all(
+                step.get("status") in _SETTLED_STEP_STATUSES
+                or (step is not final and _is_detached_background_task_step(step))
+                for _, step in current_steps
+            )
         ):
             on_retire_active_turn()
         raise error
@@ -835,6 +897,7 @@ def _verify_idle_terminal(
             or any(
                 step.get("status")
                 in {"CORTEX_STEP_STATUS_GENERATING", "CORTEX_STEP_STATUS_RUNNING"}
+                and not (step is not final and _is_detached_background_task_step(step))
                 for _, step in current_steps
             )
         )
@@ -876,3 +939,29 @@ def _verify_idle_terminal(
             error_code="upstream_transport_failure",
         )
     return True
+
+
+def build_cascade_config(model_placeholder: str, *, restricted: bool) -> JsonDict:
+    """Construct the Antigravity plannerConfig payload for one turn."""
+    return {
+        "plannerConfig": {
+            "planModel": model_placeholder,
+            "requestedModel": {"model": model_placeholder},
+            "conversational": {
+                "plannerMode": (
+                    "CONVERSATIONAL_PLANNER_MODE_READ_ONLY"
+                    if restricted
+                    else "CONVERSATIONAL_PLANNER_MODE_DEFAULT"
+                ),
+                "agenticMode": not restricted,
+            },
+            **(
+                {
+                    "toolConfig": {"forceDisableToolCalling": True},
+                    "customizationDiscoveryConfig": {"hooks": {"inheritUser": False}},
+                }
+                if restricted
+                else {}
+            ),
+        }
+    }

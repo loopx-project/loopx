@@ -37,6 +37,8 @@ class SessionArchiveStoreProtocol(Protocol):
 
     def locked_turn_events(self, session_id: str, turn_id: str) -> AbstractContextManager[Path]: ...
 
+    def locked_session_maintenance(self, session_id: str, operation: str) -> AbstractContextManager[Path]: ...
+
     def invalidate_session_caches(
         self,
         session_id: str,
@@ -259,6 +261,37 @@ def _manifest_int(manifest: Mapping[str, object], key: str) -> int:
     return value
 
 
+def _parse_jsonl_rows(raw_bytes: bytes) -> list[dict[str, object]] | None:
+    rows: list[dict[str, object]] = []
+    for raw_line in raw_bytes.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            row = json.loads(stripped)
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(row, dict):
+            return None
+        rows.append(row)
+    return rows
+
+
+def _is_lossless_compacted_events(archived_bytes: bytes, live_bytes: bytes) -> bool:
+    """Return True when live_bytes equals lossless replay-delta compaction of archived_bytes."""
+    from ...chat.event_cache import _compacted_rows
+    from ...chat_store import REPLAY_ONLY_EVENT_KINDS, TERMINAL_EVENT_KINDS
+
+    archived_rows = _parse_jsonl_rows(archived_bytes)
+    live_rows = _parse_jsonl_rows(live_bytes)
+    if archived_rows is None or live_rows is None:
+        return False
+    expected = _compacted_rows(archived_rows, REPLAY_ONLY_EVENT_KINDS, TERMINAL_EVENT_KINDS)
+    cleaned_live = [{k: v for k, v in row.items() if k != "_append_id"} for row in live_rows]
+    cleaned_expected = [{k: v for k, v in row.items() if k != "_append_id"} for row in expected]
+    return cleaned_live == cleaned_expected
+
+
 def _reconcile_resumed_turn_files(
     chosen_archive_id: str,
     archive_turns_dir: Path,
@@ -266,18 +299,42 @@ def _reconcile_resumed_turn_files(
     json_path: Path,
     events_path: Path,
 ) -> None:
-    """Ensure live turn files match or append-extend published copies before unlinking."""
+    """Ensure live turn files match, append-extend, or only replay-compact published copies."""
+    compaction_marked = False
     if json_path.exists():
         archived_json = archive_turns_dir / json_path.name
-        if not archived_json.is_file() or archived_json.read_bytes() != json_path.read_bytes():
+        if not archived_json.is_file():
             raise ValueError(
                 f"cannot resume archive {chosen_archive_id}: live turn {turn_id} metadata changed after archive publish"
             )
+        live_json_bytes = json_path.read_bytes()
+        archived_json_bytes = archived_json.read_bytes()
+        if live_json_bytes != archived_json_bytes:
+            try:
+                live_meta = json.loads(live_json_bytes.decode("utf-8"))
+                archived_meta = json.loads(archived_json_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ValueError(
+                    f"cannot resume archive {chosen_archive_id}: live turn {turn_id} metadata changed after archive publish"
+                ) from exc
+            if (
+                not isinstance(live_meta, dict)
+                or not isinstance(archived_meta, dict)
+                or "event_compaction_revision" not in live_meta
+                or {k: v for k, v in live_meta.items() if k != "event_compaction_revision"}
+                != {k: v for k, v in archived_meta.items() if k != "event_compaction_revision"}
+            ):
+                raise ValueError(
+                    f"cannot resume archive {chosen_archive_id}: live turn {turn_id} metadata changed after archive publish"
+                )
+            compaction_marked = True
     if events_path.exists():
         live_bytes = events_path.read_bytes()
         archived_events = archive_turns_dir / events_path.name
         archived_bytes = archived_events.read_bytes() if archived_events.is_file() else b""
         if live_bytes != archived_bytes:
+            if compaction_marked and _is_lossless_compacted_events(archived_bytes, live_bytes):
+                return
             if not live_bytes.startswith(archived_bytes):
                 raise ValueError(
                     f"cannot resume archive {chosen_archive_id}: live turn {turn_id} events diverged from published archive"
@@ -321,6 +378,19 @@ def _commit_archive_phase(
     archived_bytes_len = _manifest_int(manifest, "archived_message_bytes")
     retained_bytes_len = _manifest_int(manifest, "retained_message_bytes")
     archived_sha256 = str(manifest["messages_archived_sha256"])
+
+    # Verify every archived turn before truncating live messages.jsonl so any
+    # divergence aborts fail-closed without leaving messages_truncated.
+    if not already_truncated:
+        for turn_id in sorted(archived_turn_ids):
+            with store.locked_turn_events(session_token, turn_id) as events_path:
+                _reconcile_resumed_turn_files(
+                    chosen_archive_id,
+                    archive_turns_dir,
+                    turn_id,
+                    turns_dir / f"{turn_id}.json",
+                    events_path,
+                )
 
     if archived_msg_count > 0 and not already_truncated:
         write_bytes_atomic(
@@ -419,6 +489,7 @@ def archive_session_history(
     with (
         store._locked_session_path(session_token, "archive_session_history"),
         exclusive_file_lock(messages_path, agent_id="loopx-chat", operation="archive_session_messages"),
+        store.locked_session_maintenance(session_token, "archive_session_maintenance"),
     ):
         session = store.load_session(session_token)
         if session is None:

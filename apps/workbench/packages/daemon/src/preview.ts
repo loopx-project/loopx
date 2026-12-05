@@ -22,7 +22,46 @@ import { HttpError } from './errors.js';
 export const PREVIEW_TTL_S = 30 * 60;
 
 /** How big a served file may be. Previews are pages and their assets, not videos. */
-const MAX_BYTES = 8 * 1024 * 1024;
+export const MAX_BYTES = 8 * 1024 * 1024;
+
+export const REPORT_PREVIEW_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
+
+const SAFE_REPORT_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+
+/** Validate a single path segment ID (`goal_id` or `todo_id`) for report preview routes. */
+export function isValidReportSegmentId(value: string | null | undefined): value is string {
+  return typeof value === 'string' && SAFE_REPORT_SEGMENT_RE.test(value) && !value.includes('..');
+}
+
+/** Distinct HMAC scope for isolated-origin Goal report previews (separate from thread file previews). */
+export function reportPreviewScope(goalId: string, todoId: string): string {
+  return `report:${encodeURIComponent(goalId)}/${encodeURIComponent(todoId)}`;
+}
+
+/** Extract and size-check the verified HTML artifact from a Core `/api/chat/report-reviews/:todoId` payload. */
+export function extractReportHtmlArtifact(payload: unknown): Buffer {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new HttpError(502, 'report review payload is invalid');
+  }
+  const record = payload as { ok?: unknown; artifacts?: unknown };
+  if (record.ok !== true || !Array.isArray(record.artifacts)) {
+    throw new HttpError(502, 'report review payload is incomplete');
+  }
+  const artifact = record.artifacts.find((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    const candidate = item as { renderer_kind?: unknown; renderer_id?: unknown; content?: unknown };
+    return (
+      (candidate.renderer_kind === 'html' || candidate.renderer_id === 'html_artifact_v0') &&
+      typeof candidate.content === 'string' &&
+      candidate.content.length > 0
+    );
+  }) as { content: string } | undefined;
+  if (!artifact) throw new HttpError(404, 'no HTML artifact exists for this report review');
+  const body = Buffer.from(artifact.content, 'utf8');
+  if (body.length > MAX_BYTES) throw new HttpError(413, 'report HTML exceeds preview size limit');
+  return body;
+}
 
 export const PREVIEW_COOKIE = 'loochat-preview';
 /** Its name before the rename to LoopX; a grant set then still works until it expires. */

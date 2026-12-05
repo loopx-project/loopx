@@ -822,3 +822,217 @@ print("SUBPROCESS_FD_LIMIT_OK", res["archived_turn_count"], res["after_turn_coun
         text=True,
     )
     assert "SUBPROCESS_FD_LIMIT_OK 320 80" in completed.stdout
+
+
+def test_archive_serializes_concurrent_startup_compaction_from_second_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import loopx.capabilities.native_chat.session_archive as session_archive_mod
+
+    store_a = _make_store(tmp_path)
+    store_b = _make_store(tmp_path)
+    session = _create_steward_session(store_a)
+    session_id = str(session["session_id"])
+
+    turns_dir = store_a._session_dir(session_id) / "turns"
+    for idx in range(2, 8):
+        turn_id = f"turn-{idx:04d}"
+        _seed_terminal_turn(
+            store_a,
+            session_id,
+            turn_id,
+            completed_at=f"2026-12-01T00:0{idx}:00Z",
+            with_events=False,
+        )
+        (turns_dir / f"{turn_id}.events.jsonl").write_text(
+            "".join(
+                [
+                    json.dumps({"event_id": f"d-{turn_id}", "sequence": 1, "kind": "answer.delta", "payload": {"text": "hi"}})
+                    + "\n",
+                    json.dumps({"event_id": f"c-{turn_id}", "sequence": 2, "kind": "turn.completed", "payload": {}})
+                    + "\n",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        store_a.append_message(session_id, role="user", text=f"msg {idx}", turn_id=turn_id)
+
+    compaction_started = threading.Event()
+    compaction_done = threading.Event()
+    compaction_errors: list[BaseException] = []
+    compacted_counts: list[int] = []
+    real_commit = session_archive_mod._commit_archive_phase
+
+    def _run_compaction() -> None:
+        compaction_started.set()
+        try:
+            compacted_counts.append(store_b.compact_completed_events(older_than_hours=0.0))
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            compaction_errors.append(exc)
+        finally:
+            compaction_done.set()
+
+    def _commit_with_concurrent_compaction(*args, **kwargs):
+        worker = threading.Thread(target=_run_compaction, daemon=True)
+        worker.start()
+        assert compaction_started.wait(2.0)
+        # Second store must wait for .maintenance until archival finishes committing.
+        time.sleep(0.08)
+        assert not compaction_done.is_set()
+        return real_commit(*args, **kwargs)
+
+    monkeypatch.setattr(session_archive_mod, "_commit_archive_phase", _commit_with_concurrent_compaction)
+    result = store_a.archive_session_history(
+        session_id,
+        retain_messages=2,
+        retain_turns=2,
+        archive_id="archive-compact-race-01",
+    )
+    assert compaction_done.wait(5.0)
+    assert not compaction_errors
+    assert compacted_counts == [2]  # Only the 2 retained turns remained to compact.
+    assert result["commit_phase"] == "committed"
+    assert result["archived_turn_count"] == 4
+
+    archived_events = [
+        json.loads(line)
+        for line in (
+            store_a._session_dir(session_id)
+            / "archives"
+            / "archive-compact-race-01"
+            / "turns"
+            / "turn-0002.events.jsonl"
+        )
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    assert [row["kind"] for row in archived_events] == ["answer.delta", "turn.completed"]
+    assert not (turns_dir / "turn-0002.json").exists()
+
+
+def test_archive_resume_handles_post_crash_compaction_and_rejects_tamper_before_truncating_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import loopx.capabilities.native_chat.session_archive as session_archive_mod
+
+    # Subcase A: crash at archive_published -> second store compacts -> resume succeeds losslessly.
+    store_a = _make_store(tmp_path)
+    store_b = _make_store(tmp_path)
+    session = _create_steward_session(store_a)
+    session_id = str(session["session_id"])
+    turns_dir = store_a._session_dir(session_id) / "turns"
+    for idx in range(2, 7):
+        turn_id = f"turn-{idx:04d}"
+        _seed_terminal_turn(
+            store_a,
+            session_id,
+            turn_id,
+            completed_at=f"2026-12-01T00:0{idx}:00Z",
+            with_events=False,
+        )
+        (turns_dir / f"{turn_id}.events.jsonl").write_text(
+            "".join(
+                [
+                    json.dumps({"event_id": f"d-{turn_id}", "sequence": 1, "kind": "answer.delta", "payload": {"text": "hi"}})
+                    + "\n",
+                    json.dumps({"event_id": f"c-{turn_id}", "sequence": 2, "kind": "turn.completed", "payload": {}})
+                    + "\n",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        store_a.append_message(session_id, role="user", text=f"msg {idx}", turn_id=turn_id)
+
+    real_write_bytes_atomic = session_archive_mod.write_bytes_atomic
+
+    def _fail_messages_write(path: Path, content: bytes, **kwargs) -> None:
+        if path.name == "messages.jsonl":
+            raise OSError("simulated crash before messages.jsonl truncation")
+        real_write_bytes_atomic(path, content, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(session_archive_mod, "write_bytes_atomic", _fail_messages_write)
+        with pytest.raises(OSError, match="simulated crash"):
+            store_a.archive_session_history(
+                session_id,
+                retain_messages=2,
+                retain_turns=2,
+                archive_id="archive-post-crash-compact",
+            )
+
+    compacted_after_crash = store_b.compact_completed_events(older_than_hours=0.0)
+    assert compacted_after_crash >= 3
+
+    resumed = store_a.archive_session_history(
+        session_id,
+        retain_messages=2,
+        retain_turns=2,
+        archive_id="archive-post-crash-compact",
+    )
+    assert resumed["commit_phase"] == "committed"
+    archived_events = [
+        json.loads(line)
+        for line in (
+            store_a._session_dir(session_id)
+            / "archives"
+            / "archive-post-crash-compact"
+            / "turns"
+            / "turn-0002.events.jsonl"
+        )
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    assert [row["kind"] for row in archived_events] == ["answer.delta", "turn.completed"]
+
+    # Subcase B: unrelated metadata tamper at archive_published must fail BEFORE truncating messages.jsonl.
+    runtime_b = tmp_path / "runtime_tamper"
+    store_tamper = ChatSessionStore(runtime_b, startup_maintenance=False)
+    s2 = _create_steward_session(store_tamper)
+    sid2 = str(s2["session_id"])
+    for idx in range(2, 7):
+        turn_id = f"turn-{idx:04d}"
+        _seed_terminal_turn(
+            store_tamper,
+            sid2,
+            turn_id,
+            completed_at=f"2026-12-01T00:0{idx}:00Z",
+        )
+        store_tamper.append_message(sid2, role="user", text=f"m{idx}", turn_id=turn_id)
+
+    messages_path = store_tamper._session_dir(sid2) / "messages.jsonl"
+    original_messages = messages_path.read_bytes()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(session_archive_mod, "write_bytes_atomic", _fail_messages_write)
+        with pytest.raises(OSError, match="simulated crash"):
+            store_tamper.archive_session_history(
+                sid2,
+                retain_messages=2,
+                retain_turns=2,
+                archive_id="archive-tamper-before-truncate",
+            )
+
+    turn_path = store_tamper._session_dir(sid2) / "turns" / "turn-0002.json"
+    tampered = json.loads(turn_path.read_text(encoding="utf-8"))
+    tampered["error"] = "unexpected_mutation"
+    turn_path.write_text(json.dumps(tampered), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="metadata changed after archive publish"):
+        store_tamper.archive_session_history(
+            sid2,
+            retain_messages=2,
+            retain_turns=2,
+            archive_id="archive-tamper-before-truncate",
+        )
+    assert messages_path.read_bytes() == original_messages
+    manifest = json.loads(
+        (
+            store_tamper._session_dir(sid2)
+            / "archives"
+            / "archive-tamper-before-truncate"
+            / "manifest.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert manifest["commit_phase"] == "archive_published"

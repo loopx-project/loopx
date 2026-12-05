@@ -1108,7 +1108,11 @@ export interface MatterSignal {
   key: string;
   at: string;
   summary: string | null;
-  disposition: { outcome: 'filtered' | 'delivered' | 'router' | 'unconfirmed' | 'withdrawn'; reason?: string; pending?: boolean };
+  disposition: {
+    outcome: 'filtered' | 'delivered' | 'router' | 'unconfirmed' | 'queued' | 'withdrawn'; reason?: string; pending?: boolean;
+    deliveries?: Array<{ matterId: string; threadId: string }>;
+    workerStates?: Array<{ matterId: string; threadId?: string; state: 'unconfirmed' | 'queued' | 'withdrawn' }>;
+  };
   source?: SignalSource | null;
   meeting?: SignalMeeting | null;
   material?: SignalMaterial | null;
@@ -1227,6 +1231,7 @@ export interface Todo {
   notePreview?: string | null;
   /** How many things the assistant did on its own on this matter; the runs themselves load when asked for. */
   proactiveRunCount?: number;
+  unconfirmedWorkerDeliveries?: number;
   stage?: TodoStage | null;
   /** The outside threads this matter follows. */
   subscriptions?: TodoSubscription[];
@@ -1991,10 +1996,14 @@ export class Api {
     if (after) { query.set('afterAt', after.at); query.set('afterKey', after.key); }
     return this.request('GET', '/api/personal/signals?' + query);
   }
-  reconcileSignal(key: string): Promise<{ key: string; disposition: MatterSignal['disposition'] }> {
+  reconcileSignal(key: string): Promise<{ key: string; disposition: MatterSignal['disposition']; routerNeedsReview?: boolean }> {
     return this.request('POST', `/api/personal/signals/${encodeURIComponent(key)}/reconcile`, {});
   }
-  matterSignals(matterId: string): Promise<{ signals: MatterSignal[] }> { return this.request('GET', `/api/personal/signals?matterId=${encodeURIComponent(matterId)}`); }
+  matterSignals(matterId: string, cursor?: string): Promise<{ signals: MatterSignal[]; nextCursor?: string | null }> {
+    const query = new URLSearchParams({ matterId });
+    if (cursor) query.set('cursor', cursor);
+    return this.request('GET', '/api/personal/signals?' + query);
+  }
   readSignalMaterial(key: string): Promise<SignalMaterialRead> { return this.request('GET', `/api/personal/signals/${encodeURIComponent(key)}/material`); }
   todoNote(id: string): Promise<TodoNote> { return this.request('GET', `/api/todos/${id}/note`); }
   /** The desk's companion: whether its frames are here yet. Always this hub's own, never another machine's. */

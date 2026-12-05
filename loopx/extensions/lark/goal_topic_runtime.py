@@ -19,6 +19,8 @@ from ...chat_manager import MANAGER_AGENT_OBJECTIVE
 from ...control_plane.collaboration import conversation_reply_context
 from ...file_lock import exclusive_file_lock
 from .manager_routing import (
+    canonical_topic_event as _canonical_topic_event,
+    group_peer_worker_identities as _group_peer_worker_identities,
     has_manager_binding,
     invalid_manager_authority_result,
     manager_session_requires_executor_rebind,
@@ -139,7 +141,7 @@ _EVENT_PROJECTION = (
     "sender_id:(.sender_id.open_id? // .sender_id // .sender.id // .sender.sender_id.open_id? // .sender.sender_id "
     "// .event.sender.sender_id.open_id? // .event.sender.sender_id // .event.sender.id),"
     "sender_type:(.sender_type // .sender.sender_type // .event.sender.sender_type),"
-    "chat_id:(.chat_id // .message.chat_id // .event.message.chat_id),chat_type:(.chat_type // .message.chat_type // .event.message.chat_type),"
+    "chat_id:(.chat_id // .message.chat_id // .event.message.chat_id),chat_type:(.chat_type // .message.chat_type // .event.message.chat_type),chat_mode:(.chat_mode // .message.chat_mode // .event.message.chat_mode),"
     "message_type:(.message_type // .msg_type // .message.message_type // .event.message.message_type),"
     "root_id:(.root_id // .message.root_id // .event.message.root_id),"
     "parent_id:(.parent_id // .reply_to // .message.parent_id // .message.reply_to "
@@ -248,10 +250,12 @@ def _active_group_profile_configs(snapshot: Mapping[str, object]) -> dict[str, d
     return profiles
 
 
-def _active_profile_configs(snapshot: Mapping[str, object]) -> dict[str, dict[str, str]]:
+def _active_profile_configs(snapshot: Mapping[str, object]) -> dict[str, dict[str, object]]:
     from .conversation_identity import identity_ref
 
-    profiles = _active_group_profile_configs(snapshot)
+    profiles: dict[str, dict[str, object]] = {
+        k: dict(v) for k, v in _active_group_profile_configs(snapshot).items()
+    }
     for profile, raw_config in _as_mapping(snapshot.get("private_profiles")).items():
         config = dict(raw_config) if isinstance(raw_config, Mapping) else {}
         if profile in profiles:
@@ -482,9 +486,11 @@ def _profile_event_lane(
     scoped, _status = _profile_event_route(profile=profile, snapshot=snapshot, event=event)
     if scoped is not None:
         targets, bindings, routed_event = scoped
+        peers = _group_peer_worker_identities(snapshot, profile=profile, event=event)
         decision = decide_lark_topic_event(
             target_payload=targets, binding_payloads=bindings,
             event=routed_event, runtime_root=runtime_root,
+            **({"peer_worker_identities": peers} if peers else {}),
         )
         route = _as_mapping(decision.get("route"))
         if route:
@@ -561,6 +567,7 @@ def poll_lark_goal_topic_profile_once(
             event_reasons.append(None)
             continue
         target_payload, binding_payloads, routed_event = scoped
+        peers = _group_peer_worker_identities(snapshot, profile=profile, event=event)
         try:
             event_result = process_lark_goal_topic_event(
                 target_payload=target_payload, binding_payloads=binding_payloads, event=routed_event,
@@ -568,6 +575,7 @@ def poll_lark_goal_topic_profile_once(
                 reply_runner=reply_runner, provider_runner=provider_runner,
                 proposal_deliverer=proposal_deliverer, mention_capture=mention_capture,
                 live_turn_capture=live_turn_capture,
+                **({"peer_worker_identities": peers} if peers else {}),
             )
         except Exception:
             event_statuses.append("processing_failed")
@@ -1178,6 +1186,7 @@ def process_lark_goal_topic_event(
     proposal_deliverer: ProposalDeliverer | None = None,
     mention_capture: Mapping[str, object] | None = None,
     live_turn_capture: Mapping[str, object] | None = None,
+    peer_worker_identities: Sequence[Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
     """Single-flight a manager or live mention through ingress, reply and ACK.
 
@@ -1190,6 +1199,7 @@ def process_lark_goal_topic_event(
     decision = decide_lark_topic_event(
         target_payload=target_payload, binding_payloads=binding_payloads,
         event=event, runtime_root=runtime_root,
+        **({"peer_worker_identities": peer_worker_identities} if peer_worker_identities else {}),
     )
     raw_route = decision.get("route")
     route = dict(raw_route) if isinstance(raw_route, Mapping) else None
@@ -1266,23 +1276,7 @@ def _process_lark_goal_topic_event(
     else:
         root = Path(runtime_root).expanduser().resolve()
         config_path, config_ref = _inbox_config(runtime_root=root, route=route, target_payload=target_payload)
-    canonical: dict[str, object] = {
-        "schema_version": "lark_event_inbox_event_v0",
-        "event_id": str(event.get("event_id") or event.get("message_id") or ""),
-        "message_id": _str_field(event, "message_id"),
-        "create_time": _str_field(event, "create_time"),
-        "content": _str_field(event, "content"),
-        "sender_type": _str_field(event, "sender_type"),
-        "sender_id": _str_field(event, "sender_id"),
-        "root_id": _str_field(event, "root_id"),
-        "thread_id": _str_field(event, "thread_id"),
-        "thread_context": event.get("thread_context"),
-        "parent_id": _str_field(event, "parent_id"),
-        "mentions": event.get("mentions") if isinstance(event.get("mentions"), list) else [],
-        "reply_context_verified": event.get("reply_context_verified") is True,
-        "reply_to_bot": event.get("reply_to_bot") is True,
-        "reply_context": event.get("reply_context"),
-    }
+    canonical = _canonical_topic_event(event)
     ingest = ingest_lark_event_inbox(project=root, config_path=config_path, events=[canonical], execute=True)
     manager = route.get("conversation_kind") == "manager"
     authority_mode = parse_manager_authority_mode(route.get("authority_mode")) if manager else None

@@ -227,6 +227,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         self.sessions_root = self.root / "sessions"
         self._session_lock_guard = threading.Lock()
         self._session_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
+        self._session_maintenance_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self._event_lock = threading.RLock()
         self._event_cache = ChatEventCache(self._event_lock)
         self._event_pending: dict[tuple[str, str], list[tuple[dict[str, Any], str]]] = {}
@@ -260,6 +261,20 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
     def _locked_session_path(self, session_id: str, operation: str) -> Iterator[Path]:
         path = self._session_path(session_id)
         with self._session_lock(session_id), exclusive_file_lock(path, agent_id="loopx-chat", operation=operation):
+            yield path
+
+    def _session_maintenance_lock(self, session_id: str) -> threading.Lock:
+        token = _opaque_id(session_id, field="session_id")
+        with self._session_lock_guard:
+            return self._session_maintenance_locks.setdefault(token, threading.Lock())
+
+    @contextmanager
+    def locked_session_maintenance(self, session_id: str, operation: str) -> Iterator[Path]:
+        """Serialize session archival rotation and startup event compaction in O(1) FDs."""
+        path = self._session_dir(session_id) / ".maintenance"
+        with self._session_maintenance_lock(session_id), exclusive_file_lock(
+            path, agent_id="loopx-chat", operation=operation
+        ):
             yield path
 
     def _turn_path(self, session_id: str, turn_id: str) -> Path:
