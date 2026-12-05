@@ -250,6 +250,41 @@ LoopX 自举是首个落地场景；通用外部领域直接复用这套目标�
 
 来源链单次准入最多读取 64 个 operation、16 层并按 operation 合并重复读取，以 15 秒经过时间限制发起新检查（已启动 validator 保留各自超时，预算耗尽按不可用 fail-closed 处理而非回退缓存成功；多个本地委派输入不构成跨源原子快照）。可选 `acceptance_scope` 严格限定在选定工作区内的 registry/runtime 路径，不把私有命令或本机路径拼入模型输入；CLI、MCP、打包 App 与受影响飞书入口共用同一后端 owner，不新增飞书专有协议，实时纠偏、远端恰好一次、任务接管、observer 质量与受控干预仍归各自既有 RFC 所有。
 
+### `v2.5.0` VerifyTree 整合检查点（2026-12-05）
+
+基于实现基线 `b184aad7e588b`，跨状态机发布不变量测试套件
+[test_verify_tree_release_invariants.py](../../../tests/control_plane/test_verify_tree_release_invariants.py)
+在真实 File 与 SQLite 后端上（不使用假存储或持久化 mock）与仓内既有形式化资产合拢：
+
+- **形式化证明与有界模型：**
+  - [regression/](../../../regression/) 下的 Lean 4 证明：覆盖 Turn 结算读回
+    （`TurnSettlementEvidence.lean`）、Monitor 轮询后继身份
+    （`MonitorPollSuccessorIdentity.lean`）、投递 journal 路由
+    （`OperationDeliveryJournalRoute.lean`），以及 Steward 精确头评审、链接归属、
+    分页与回传恢复（`Steward*.lean`）。
+  - [tests/models/host_lease/](../../../tests/models/host_lease/README.md) 中的受委派 Host
+    租约截止时间 Lean 4 模型（`Deadline.lean`）。
+  - [tests/models/turn_recovery/](../../../tests/models/turn_recovery/README.md) 中的有界
+    TLA+/TLC 模型（`TurnRecovery.tla`，将结算抽象为单步）。
+- **可执行跨状态机发布不变量（`test_verify_tree_release_invariants.py`）：**
+  1. **边界 Todo 文本校验（`File` + `SQLite`）：** `normalize_new_todo` 与
+     `update_goal_todo` 拒绝非字符串及纯空白输入且不改写规范 Todo 状态，同时保留合法
+     `str` 的空白规范化编辑。
+  2. **陈旧 `task-lease` 世代隔离（`File` + `SQLite`）：** 当 CAS
+     `acquire`/`renew`/`transfer` 推进 `version` 与 `lease_epoch` 后，携带旧世代的受保护
+     `renew`、`update_goal_todo` 与 `complete_goal_todo` 一律 fail-closed 拒绝，同时保持
+     历史读回与原操作幂等重放清晰可读。
+  3. **依据一致性折叠护栏（`KeepRaw`）：** 当 `Stage-then-Swap` 锚点／前缀／纪元／来源依据与
+     `VerifiedClose`（`candidate_sha`、`acceptance_digest`、`verifier_version`）一致时允许
+     `FoldToReceipt`；一旦出现依据不匹配或陈旧摘要，则 fail-closed 回退 `KeepRaw` 并保住原始
+     上下文与前缀 KV 不变性。
+  4. **Turn 结算与 `quota_spend` 幂等重放（`File` + `SQLite`）：** 按同一 Turn 身份重放
+     （`--resume-turn-key`）以及按同一 `effect_ref` 重放 `spend_quota_slot` 均保留原始结算回执，
+     产生零次重复 Host 启动与零次重复扣额；actor 不匹配则 fail-closed 拒绝。
+- **仍保留在 M2/M3 开放范围的未合拢事项：** 完整跨领域组合、PostgreSQL 权威后端资格化、
+  生产上下文折叠从普通完成回执默认切换至严格 `VerifiedClose` 门禁、后继调度与原上下文
+  App／飞书送达、以及循环 3 减法切片门禁仍属分阶段开放事项，本检查点不将其标为已合拢。
+
 ## 12. 未决事项
 
 1. **M2 最小充分探索边界：** 由领域与测试维护者按跨状态机切片确定最小参与者与故障上界，优先复用既有夹具与确定性枚举，凭可重放反例与实测成本决定是否引入外部检验工具。
