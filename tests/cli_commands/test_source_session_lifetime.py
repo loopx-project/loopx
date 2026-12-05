@@ -1601,3 +1601,55 @@ def test_explicit_source_authority_creation_recovers_original_after_response_los
     assert main(args) == 0
     assert json.loads(capsys.readouterr().out)["storage_initialization"]["provider_revision"] == dropped[0]["provider_revision"]
     restart_effect_runtime()
+
+
+def test_drain_releasable_source_turn_effects_shares_single_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    resolved = tmp_path.resolve()
+    knowledge_root = resolved / "atlas"
+    registry_path = knowledge_root / ".loopx" / "registry.json"
+    runtime_root = resolved / ".runtime"
+    assert main(_registration_arguments(registry_path, knowledge_root, runtime_root=runtime_root)) == 0
+    goal_ref = json.loads(capsys.readouterr().out)["goal_ref"]
+
+    admissions_dir = source_session_turn_effects._admission_directory(registry_path, "atlas-import")
+    admissions_dir.mkdir(parents=True, exist_ok=True)
+    for index, ch in enumerate(("a", "b")):
+        turn_key = "sha256:" + (ch * 64)
+        journal_file = turn_journal_path(runtime_root, goal_id="atlas-import", turn_key=turn_key)
+        journal_file.parent.mkdir(parents=True, exist_ok=True)
+        journal_file.write_text(
+            json.dumps({"schema_version": LOOPX_TURN_JOURNAL_SCHEMA_VERSION}),
+            encoding="utf-8",
+        )
+        (admissions_dir / f"{str(index) * 64}.json").write_text(
+            json.dumps({
+                "goal_ref": goal_ref,
+                "turn_key": turn_key,
+                "step_kind": "validation",
+                "effect_ref": f"eff-{index}",
+            }),
+            encoding="utf-8",
+        )
+
+    scopes: list[object] = []
+
+    def fake_decision(method: str, facts: object) -> dict[str, object]:
+        scopes.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"kind": "commit"}
+
+    monkeypatch.setattr(source_session_turn_effects, "_decision", fake_decision)
+    drain = source_session_turn_effects.drain_releasable_source_turn_effects(
+        registry_path=registry_path,
+        goal_id="atlas-import",
+        requested_goal_ref=goal_ref,
+    )
+    assert drain.released_count == 2
+    assert len(scopes) == 2
+    assert all(scope is not None for scope in scopes)
+    assert scopes[0] is scopes[1]

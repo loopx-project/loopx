@@ -13,7 +13,7 @@ from ...file_lock import (
     exclusive_file_lock,
 )
 from ..effect_program import TurnProviderStepKind
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..projects.registry_codec import (
     SOURCE_SESSION_PROFILE_ID,
     load_project_registry,
@@ -452,118 +452,119 @@ def drain_releasable_source_turn_effects(
         raise ValueError("source-session common_runtime_root must be absolute")
     pending: list[dict[str, str]] = []
     released_count = 0
-    for admission_path in _admission_paths(registry_path, goal_id):
-        admission = _read_object(
-            admission_path,
-            label="source Turn effect admission",
-        )
-        if admission is None:
-            continue
-        if admission.get("goal_ref") != dict(requested_goal_ref):
-            pending.append(_pending_projection(admission, reason="goal_ref_mismatch"))
-            continue
-        turn_key = str(admission.get("turn_key") or "")
-        step_kind = str(admission.get("step_kind") or "")
-        effect_ref = str(admission.get("effect_ref") or "")
-        try:
-            journal_path = turn_journal_path(
-                runtime_root,
-                goal_id=goal_id,
-                turn_key=turn_key,
+    with effect_runtime_request_scope():
+        for admission_path in _admission_paths(registry_path, goal_id):
+            admission = _read_object(
+                admission_path,
+                label="source Turn effect admission",
             )
-        except ValueError:
-            pending.append(
-                _pending_projection(admission, reason="journal_identity_invalid")
-            )
-            continue
-        try:
-            with exclusive_file_lock(
-                journal_path,
-                policy=LockAcquisitionPolicy.SINGLE_FLIGHT,
-                operation="source_turn_effect_retirement_drain",
-            ):
-                try:
-                    journal = load_turn_journal(journal_path)
-                except (OSError, TypeError, ValueError):
-                    pending.append(
-                        _pending_projection(admission, reason="journal_unreadable")
-                    )
-                    continue
-                hold = (
-                    journal.get("source_effect_hold")
-                    if isinstance(journal, Mapping)
-                    else None
+            if admission is None:
+                continue
+            if admission.get("goal_ref") != dict(requested_goal_ref):
+                pending.append(_pending_projection(admission, reason="goal_ref_mismatch"))
+                continue
+            turn_key = str(admission.get("turn_key") or "")
+            step_kind = str(admission.get("step_kind") or "")
+            effect_ref = str(admission.get("effect_ref") or "")
+            try:
+                journal_path = turn_journal_path(
+                    runtime_root,
+                    goal_id=goal_id,
+                    turn_key=turn_key,
                 )
-                if hold is not None:
-                    expected_hold = {
-                        "schema_version": SOURCE_TURN_EFFECT_HOLD_SCHEMA_VERSION,
-                        "status": "held",
-                        "step_kind": step_kind,
-                        "effect_ref": effect_ref,
-                    }
-                    pending.append(
-                        _pending_projection(
-                            admission,
-                            reason=(
-                                "turn_tail_recovery_required"
-                                if isinstance(hold, Mapping)
-                                and dict(hold) == expected_hold
-                                else "turn_tail_conflict"
-                            ),
-                        )
-                    )
-                    continue
-                attempts = (
-                    journal.get("effect_attempts")
-                    if isinstance(journal, Mapping)
-                    else None
+            except ValueError:
+                pending.append(
+                    _pending_projection(admission, reason="journal_identity_invalid")
                 )
-                attempt = (
-                    attempts.get(step_kind) if isinstance(attempts, Mapping) else None
-                )
-                if isinstance(attempt, Mapping):
-                    if attempt.get("effect_ref") == effect_ref:
-                        pending.append(
-                            _pending_projection(
-                                admission,
-                                reason="provider_readback_required",
-                            )
-                        )
-                    else:
-                        pending.append(
-                            _pending_projection(
-                                admission,
-                                reason="journal_effect_conflict",
-                            )
-                        )
-                    continue
-                with exclusive_cross_runtime_file_lock(
-                    guard_path(registry_path, goal_id),
-                    operation="source_turn_effect_retirement_release",
+                continue
+            try:
+                with exclusive_file_lock(
+                    journal_path,
+                    policy=LockAcquisitionPolicy.SINGLE_FLIGHT,
+                    operation="source_turn_effect_retirement_drain",
                 ):
-                    _registry, active_goal_ref = _source_state(
-                        registry_path,
-                        goal_id,
+                    try:
+                        journal = load_turn_journal(journal_path)
+                    except (OSError, TypeError, ValueError):
+                        pending.append(
+                            _pending_projection(admission, reason="journal_unreadable")
+                        )
+                        continue
+                    hold = (
+                        journal.get("source_effect_hold")
+                        if isinstance(journal, Mapping)
+                        else None
                     )
-                    existing = _read_object(
-                        admission_path,
-                        label="source Turn effect admission",
+                    if hold is not None:
+                        expected_hold = {
+                            "schema_version": SOURCE_TURN_EFFECT_HOLD_SCHEMA_VERSION,
+                            "status": "held",
+                            "step_kind": step_kind,
+                            "effect_ref": effect_ref,
+                        }
+                        pending.append(
+                            _pending_projection(
+                                admission,
+                                reason=(
+                                    "turn_tail_recovery_required"
+                                    if isinstance(hold, Mapping)
+                                    and dict(hold) == expected_hold
+                                    else "turn_tail_conflict"
+                                ),
+                            )
+                        )
+                        continue
+                    attempts = (
+                        journal.get("effect_attempts")
+                        if isinstance(journal, Mapping)
+                        else None
                     )
-                    release_decision = _decision(
-                        "goal.source_session.turn_effect.release",
-                        {
-                            "profile_id": SOURCE_SESSION_PROFILE_ID,
-                            "current_goal_ref": active_goal_ref,
-                            "gate": _read_gate(registry_path, goal_id),
-                            "admission": admission,
-                            "existing_admission": existing,
-                        },
+                    attempt = (
+                        attempts.get(step_kind) if isinstance(attempts, Mapping) else None
                     )
-                    _remove_admission(admission_path)
-                    if release_decision["kind"] == "commit":
-                        released_count += 1
-        except LockAcquireTimeoutError:
-            pending.append(_pending_projection(admission, reason="executor_active"))
+                    if isinstance(attempt, Mapping):
+                        if attempt.get("effect_ref") == effect_ref:
+                            pending.append(
+                                _pending_projection(
+                                    admission,
+                                    reason="provider_readback_required",
+                                )
+                            )
+                        else:
+                            pending.append(
+                                _pending_projection(
+                                    admission,
+                                    reason="journal_effect_conflict",
+                                )
+                            )
+                        continue
+                    with exclusive_cross_runtime_file_lock(
+                        guard_path(registry_path, goal_id),
+                        operation="source_turn_effect_retirement_release",
+                    ):
+                        _registry, active_goal_ref = _source_state(
+                            registry_path,
+                            goal_id,
+                        )
+                        existing = _read_object(
+                            admission_path,
+                            label="source Turn effect admission",
+                        )
+                        release_decision = _decision(
+                            "goal.source_session.turn_effect.release",
+                            {
+                                "profile_id": SOURCE_SESSION_PROFILE_ID,
+                                "current_goal_ref": active_goal_ref,
+                                "gate": _read_gate(registry_path, goal_id),
+                                "admission": admission,
+                                "existing_admission": existing,
+                            },
+                        )
+                        _remove_admission(admission_path)
+                        if release_decision["kind"] == "commit":
+                            released_count += 1
+            except LockAcquireTimeoutError:
+                pending.append(_pending_projection(admission, reason="executor_active"))
     return SourceTurnEffectDrainResult(
         pending_effects=pending,
         released_count=released_count,

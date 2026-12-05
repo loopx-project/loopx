@@ -5,6 +5,7 @@ import subprocess
 import sys
 from copy import deepcopy
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -555,3 +556,40 @@ def test_portfolio_resolves_code_once_per_read_and_keeps_registration_live(
     assert second["inventory_revision"] != first["inventory_revision"]
     assert second["goals"][0]["progress"] == "unknown"
     assert state.read_bytes() == state_before
+
+
+def test_manager_context_portfolio_shares_single_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.capabilities.manager_context.inspection as inspection
+    import loopx.chat_manager_context as chat_manager_context
+    from loopx.control_plane import effect_runtime
+
+    path = registry(tmp_path, ("alpha", "beta"))
+    scopes: list[object] = []
+
+    def fake_turn_context(registry_path, channel, runtime_root, **kwargs):
+        scopes.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        gid = kwargs["requested_goal_ids"][0]
+        return {"goals": [{"goal_id": gid}], "coverage": {"complete": True}, "warnings": []}
+
+    def fake_effect_runtime(method, params, **kwargs):
+        scopes.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"goals": params["goals"]}
+
+    monkeypatch.setattr(chat_manager_context, "manager_turn_context", fake_turn_context)
+    monkeypatch.setattr(inspection, "effect_runtime_result", fake_effect_runtime)
+    reader = inspection.ManagerInspection(
+        context={"scope": "owner_global", "goals": []},
+        registry_path=path,
+        runtime_root=tmp_path / "runtime",
+        owner_scope=True,
+        scope_valid=lambda: True,
+        record=lambda _r: None,
+    )
+    result = reader._portfolio(None, None, True, 0, 10)
+    assert result["ok"] is True
+    assert len(scopes) == 4
+    assert all(scope is not None for scope in scopes)
+    assert len({id(scope) for scope in scopes}) == 1

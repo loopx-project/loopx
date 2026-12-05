@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import subprocess
 import sys
 
@@ -251,3 +252,78 @@ def test_unsafe_lease_inventory_is_not_silently_omitted(tmp_path, kind):
     assert result["error"] == "source_lease_inventory_invalid"
     assert not (fixture.runtime / "authority").exists()
     assert not (fixture.runtime / "authority-shadow").exists()
+
+
+def test_storage_import_apply_and_readback_share_single_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    import loopx.presentation.goal_storage_api as goal_storage_api
+    from loopx.control_plane import effect_runtime
+
+    resolved = tmp_path.resolve()
+    project = resolved / "project"
+    runtime_root = resolved / "runtime"
+    registry_path = project / ".loopx" / "registry.json"
+    registry_path.parent.mkdir(parents=True)
+    registry_payload = {
+        "schema_version": "0.1",
+        "common_runtime_root": str(runtime_root),
+        "goals": [{"id": "goal-a", "repo": str(project)}],
+    }
+    registry_path.write_text(json.dumps(registry_payload), encoding="utf-8")
+
+    scopes: list[object] = []
+
+    def fake_rpc(method: str, params: object, **kwargs: object) -> dict[str, object]:
+        scopes.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {
+            "ok": True,
+            "plan_sha256": "b" * 64,
+            "current": {"provider": "sqlite"},
+        }
+
+    monkeypatch.setattr(goal_storage_api, "source_effect_runtime_result", fake_rpc)
+    monkeypatch.setattr(goal_storage_api, "effect_runtime_result", fake_rpc)
+
+    class _StubStorageHandler(goal_storage_api.GoalStorageRequestMixin):
+        path = "/api/chat/goal-storage"
+
+        def __init__(self) -> None:
+            self.server = SimpleNamespace(
+                runtime_root=runtime_root,
+                registry_path=registry_path,
+            )
+            self.sent: list[tuple[int, dict[str, object]]] = []
+
+        def _read_json(self) -> dict[str, object]:
+            return {
+                "goal_id": "goal-a",
+                "operation_id": "a" * 32,
+                "plan_sha256": "b" * 64,
+                "writers_stopped": True,
+            }
+
+        def _registry_and_goal(self, goal_id: str) -> tuple[dict[str, object], dict[str, object]]:
+            return registry_payload, registry_payload["goals"][0]
+
+        def _storage_preview_path(self, goal_id: str) -> Path:
+            return runtime_root / "preview.json"
+
+        def _send_json(self, payload: dict[str, object], *, status: int = 200) -> None:
+            self.sent.append((status, payload))
+
+        def _send_error(self, *args: object, **kwargs: object) -> None:
+            raise AssertionError(f"unexpected error: {args} {kwargs}")
+
+    handler = _StubStorageHandler()
+    handler._storage_import(action="apply")
+    assert len(scopes) == 3
+    assert all(scope is not None for scope in scopes)
+    assert len({id(scope) for scope in scopes}) == 1
+    assert len(handler.sent) == 1
+    status, payload = handler.sent[0]
+    assert status == 200
+    assert payload["ok"] is True
+    assert payload["current"] == {"provider": "sqlite"}

@@ -24,6 +24,8 @@ The chain proven here:
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shlex
@@ -32,9 +34,19 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from loopx.cli import main as cli_main
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from tests.control_plane.test_quota_settlement_cli import (
     _bind_selected_replan_guard,
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GOAL_ID = "amendment-lifecycle-fixture"
@@ -122,29 +134,49 @@ def _run_cli(
     registry_path: Path,
     runtime: Path,
     *args: str,
+    via_subprocess: bool = False,
 ) -> tuple[int, dict[str, Any]]:
-    """Run one production CLI invocation in a clean subprocess."""
+    """Run one production CLI invocation."""
+    cli_args = [
+        "--registry",
+        str(registry_path),
+        "--runtime-root",
+        str(runtime),
+        "--format",
+        "json",
+        *args,
+    ]
+    if via_subprocess:
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *cli_args],
+            cwd=REPO_ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+        )
+        return result.returncode, json.loads(result.stdout)
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "loopx.cli",
-            "--registry",
-            str(registry_path),
-            "--runtime-root",
-            str(runtime),
-            "--format",
-            "json",
-            *args,
-        ],
-        cwd=REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-        env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
-    )
-    return result.returncode, json.loads(result.stdout)
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(REPO_ROOT)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                code = cli_main(cli_args)
+                rc = 0 if code is None else int(code)
+            except SystemExit as exc:
+                if exc.code is None:
+                    rc = 0
+                elif isinstance(exc.code, int):
+                    rc = exc.code
+                else:
+                    stderr_buf.write(str(exc.code) + "\n")
+                    rc = 1
+    finally:
+        os.chdir(old_cwd)
+    return rc, json.loads(stdout_buf.getvalue())
 
 
 def _record_stall_observation(
@@ -438,6 +470,7 @@ def test_production_quota_obligation_survives_the_full_amendment_lifecycle(
         "--list",
         "--goal-id",
         GOAL_ID,
+        via_subprocess=True,
     )
     assert final_rc == 0, final
     assert [row["proposal_id"] for row in final["rows"]] == ["gap_lifecycle_001"]
