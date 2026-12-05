@@ -401,20 +401,20 @@
  */
 [data-palette='codex'] {
   --p-bg: #ffffff;
-  --p-side: #f9f9f9;
-  --p-fg: #0d0d0d;
-  --p-dim: #6b6b6b;
-  --p-accent: #0d0d0d;
+  --p-side: #f8f8f7;
+  --p-fg: #1c1c21;
+  --p-dim: #6e6e77;
+  --p-accent: #1c1c21;
   --p-accent-fg: #ffffff;
 }
 
 [data-palette='codex'][data-theme='dark'] {
-  --p-bg: #212121;
-  --p-side: #181818;
-  --p-fg: #ececec;
-  --p-dim: #9b9b9b;
-  --p-accent: #ececec;
-  --p-accent-fg: #212121;
+  --p-bg: #1b1a1f;
+  --p-side: #1b1a1f;
+  --p-fg: #ededf1;
+  --p-dim: #8e8e98;
+  --p-accent: #ededf1;
+  --p-accent-fg: #1b1a1f;
 }
 
 /*
@@ -478,9 +478,26 @@
    pins three tokens to the measured values: the card surface, the hairline, and the muted
    terracotta ring a selected control wears. The :not is only there to out-rank the mixing above. */
 [data-palette='codex']:not([data-palette='paper']) {
-  --surface: #fafaf8;
-  --border: #ebebe9;
-  --shadow-selected: inset 0 0 0 1px #a98d7f;
+  --surface: #ffffff;
+  --surface-2: #f8f8fa;
+  --border: #eaeae8;
+  --border-strong: #dedee3;
+  --hover: rgba(28, 28, 33, 0.045);
+  --active: #eae9ec;
+  --user-bg: #f2f2f4;
+  --code-bg: #f5f5f7;
+  --shadow-selected: inset 0 0 0 1px #dedee3;
+}
+
+[data-palette='codex'][data-theme='dark']:not([data-palette='paper']) {
+  --surface: #222127;
+  --surface-2: #25242b;
+  --border: #2a2930;
+  --border-strong: #35343d;
+  --hover: rgba(255, 255, 255, 0.05);
+  --active: #29282d;
+  --user-bg: #292830;
+  --code-bg: #24232a;
 }
 
 /* Only the Codex light composer shares its canvas. Other palettes and dark mode

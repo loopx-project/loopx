@@ -798,6 +798,34 @@ test('LoopSupervisionBar surfaces global OFF with settings link, replaces primar
   assert.deepEqual(openedThreads, ['child-1']);
   assert.equal(openedApprovals, 1);
   inline.unmount();
+
+  // Tasks already displayed in the bottom decision card are excluded from inline rows to prevent duplication.
+  const deduped = create(
+    createElement(LoopInlineTaskCards, {
+      agents: makeAgents(),
+      excludeTaskIds: new Set(['t1']),
+      onOpenThread: () => {},
+      onOpenApprovals: () => {},
+      tasks: [
+        classifyLoopTask(makeTask({ id: 't1', title: 'Child task', threadId: 'child-1', status: 'idle' }), {
+          approvalThreadIds: new Set(),
+          threadById: new Map(),
+          reviewingTaskIds: new Set(['t1']),
+          activeGrantsByTaskId: new Map(),
+        }),
+        classifyLoopTask(makeTask({ id: 't2', title: 'Plan wait', threadId: 'child-2', status: 'completed' }), {
+          approvalThreadIds: new Set(),
+          threadById: new Map(),
+          reviewingTaskIds: new Set(),
+          activeGrantsByTaskId: new Map(),
+        }),
+      ],
+    }),
+  );
+  const remaining = deduped.root.findAllByProps({ 'data-testid': 'loop-inline-task-card' });
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0]!.props['data-task-id'], 't2');
+  deduped.unmount();
 });
 
 test('selectTasksForStandingSupervision bridges eligible new tasks, respects post-arm revocations, and skips non-supervisable or attempted tasks', () => {
@@ -1140,16 +1168,24 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
     });
     const dualBtn = mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-new-btn' });
     assert.equal(dualBtn.props['aria-haspopup'], 'menu');
-    // Filter bar starts collapsed; clicking toggle opens pills with exact displayed counts (All=3, loop=1, Chat=2).
-    assert.equal(mergedRenderer.root.findAllByProps({ className: 'sidebar-kind-filter' }).length, 0);
+    // Compact 2-segment toggle replaces the noisy filter strip: all 3 displayed rows show by default, and toggling "loop" shows only the loop row.
+    assert.equal(mergedRenderer.root.findAllByProps({ 'data-testid': 'sidebar-kind-filter-toggle' }).length, 0);
+    assert.equal(mergedRenderer.root.findAll((node) => typeof node.props?.['data-thread-id'] === 'string').length, 3);
     await act(async () => {
-      mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-kind-filter-toggle' }).props.onClick();
+      mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props.onClick();
       await tick();
     });
-    const counts = mergedRenderer.root
-      .findAllByProps({ className: 'sidebar-kind-count' })
-      .map((node) => node.children.join(''));
-    assert.deepEqual(counts, ['3', '1', '2']);
+    assert.deepEqual(
+      mergedRenderer.root
+        .findAll((node) => typeof node.props?.['data-thread-id'] === 'string')
+        .map((node) => node.props['data-thread-id']),
+      ['local-loop'],
+    );
+    await act(async () => {
+      mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick();
+      await tick();
+    });
+    assert.equal(mergedRenderer.root.findAll((node) => typeof node.props?.['data-thread-id'] === 'string').length, 3);
     mergedRenderer.unmount();
 
     // Default Sidebar groups: need + working + pinned (original semantics) + recent (with projects/sections/+ preserved in recent-activity order), omitting empty groups.
@@ -1188,8 +1224,8 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
     // Pinned stays in its own top-level group, not inside Recent.
     assert.equal(recentGroup.findAllByProps({ 'data-thread-id': 'th-pin' }).length, 0);
     assert.equal(groupedRenderer.root.findAllByProps({ 'data-thread-id': 'th-pin' }).length, 1);
-    // Recent preserves sections + projects + their "+" actions, ordered by most recent activity (beta before alpha).
-    assert.equal(recentGroup.findByProps({ className: 'group-status-count is-recent' }).children.join(''), '3');
+    // Recent preserves sections + projects + their "+" actions, ordered by most recent activity (beta before alpha), without noisy count badges.
+    assert.equal(recentGroup.findAllByProps({ className: 'group-status-count is-recent' }).length, 0);
     const recentProjectNames = recentGroup
       .findAllByProps({ className: 'group-name' })
       .map((n) => n.children.join(''));
