@@ -857,6 +857,13 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                             payload,
                         )
                         return existing
+                if origin == "manager_followup":
+                    from .capabilities.native_chat.session_archive_read import archived_message
+
+                    existing = archived_message(session_dir, session_dir.name, payload["message_id"])
+                    if existing is not None:
+                        require_matching_message_replay(existing, payload)
+                        return existing
             _append_jsonl(path, payload)
         return payload
 
@@ -911,13 +918,21 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                         self._paged_history.popitem(last=False)
         return rows
 
-    def read_history_message(self, session_id: str, message_id: str) -> dict[str, Any]:
-        """Read one original row, sharing the verified page parse for image reads."""
+    def read_history_message(self, session_id: str, message_id: str, *,
+                             include_archived: bool = False) -> dict[str, Any]:
+        """Read one original row, with optional committed history for return recovery."""
         matches = [row for row in self._paged_history_messages(session_id, copy_cached=False)
                    if row.get("message_id") == message_id]
-        if len(matches) != 1:
-            raise KeyError("message unavailable")
-        return deepcopy(matches[0])
+        if len(matches) == 1:
+            return deepcopy(matches[0])
+        if not matches and include_archived:
+            from .capabilities.native_chat.session_archive_read import archived_message
+
+            session_dir = self._session_dir(session_id)
+            archived = archived_message(session_dir, session_dir.name, message_id)
+            if archived is not None:
+                return archived
+        raise KeyError("message unavailable")
 
     def prepared_managed_turn_request(
         self,

@@ -269,12 +269,23 @@ def report(
     }
 
 
+def _original_return_turn(store, route, *, turn_id=None):
+    from ..native_chat.session_archive_read import archived_turn
+
+    session_id, client_id = route["session_id"], route["client_turn_id"]
+    turn = (store.load_turn(session_id, turn_id) if turn_id is not None
+            else store.turn_for_client(session_id, client_id))
+    if turn is None:
+        return archived_turn(store._session_dir(session_id), session_id, client_id, turn_id=turn_id)
+    return turn if turn.get("client_turn_id") == client_id and turn.get("session_id") == session_id else None
+
+
 def _chat_return_files(root, route, path, reply, message, store, registry):
     """Read the published result, never its mutable workspace source or sender."""
     if not reply.get("attachments") or store is None:
         return []
     session = store.load_session(route["session_id"])
-    turn = store.load_turn(route["session_id"], message.get("turn_id")) if message.get("turn_id") else None
+    turn = _original_return_turn(store, route, turn_id=message["turn_id"]) if message.get("turn_id") else None
     if (not session or not turn or message.get("role") not in {"agent", "assistant"}
             or session.get("channel_id") != route.get("channel_id")
             or turn.get("client_turn_id") != route.get("client_turn_id")
@@ -642,7 +653,7 @@ def _hold_return_source_fence(root, route, effects):
 
 
 @contextmanager
-def _return_source(host, path, frozen_route, original_grant=None):
+def _return_source(host, path, frozen_route, original_grant=None, *, original_turn_id=None):
     """Observe original Chat/provider sources under their existing lifetime fence."""
     root, registry, store, exact = (host[key] for key in ("root", "registry", "store", "exact"))
     with ExitStack() as guards:
@@ -663,7 +674,7 @@ def _return_source(host, path, frozen_route, original_grant=None):
             if route != frozen_route:
                 raise ValueError("context return route changed during admission")
             session = store.load_session(route["session_id"])
-            turn = store.turn_for_client(route["session_id"], route["client_turn_id"])
+            turn = _original_return_turn(store, route, turn_id=original_turn_id) if session else None
             grant = original_grant
             if grant is None and session and turn:
                 grant = (target_authority(root, session=session, turn=turn,
@@ -840,13 +851,14 @@ def _deliver_return(host, path, sender, frozen_route):
     checkpoint = {key: plan[key] for key in ("revision", "token")}
 
     def transact(phase, **payload):
-        with _return_source(host, path, frozen_route, source["grant"]) as current:
+        with _return_source(host, path, frozen_route, source["grant"],
+                            original_turn_id=source["turn"]["turn_id"]) as current:
             return _return_transaction(host, path, phase,
                 {"facts": current, **checkpoint, **payload})
 
     if plan["action"] == "reconcile_private":
         try:
-            original = store.read_history_message(source["route"]["session_id"], plan["message_id"])
+            original = store.read_history_message(source["route"]["session_id"], plan["message_id"], include_archived=True)
         except (OSError, ValueError, KeyError):
             return 0
         if cancelled():
