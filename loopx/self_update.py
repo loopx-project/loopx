@@ -1105,13 +1105,14 @@ def _execute_python_distribution_update(
     previous_identity = release_runtime_identity(Path(__file__).resolve().parents[1])
     installed_identity: dict[str, Any] = {}
     results: dict[str, subprocess.CompletedProcess[str]] = {}
-    progress("Updating CLI through its Python package manager")
-    results["install"] = subprocess.run(
-        commands["install"],
-        text=True, encoding="utf-8", errors="replace",
-        capture_output=True,
-        timeout=timeout_seconds,
+    from .cli_commands.update_source import install_python_package
+    installation = install_python_package(
+        payload, commands["install"], installed_version=previous_identity.get("package_version")
+        or payload.get("current", {}).get("current_version"), timeout_seconds=timeout_seconds, progress=progress,
     )
+    if isinstance(installation, dict):
+        return installation
+    results["install"] = installation
     if results["install"].returncode == 0:
         for step in ("installation_readback", *host_steps):
             progress(f"Validating updated runtime: {step}")
