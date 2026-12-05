@@ -873,6 +873,7 @@ def execute_turn_run_once(
                 task_lease_proof=task_lease_proof,
                 task_lease_epoch=task_lease_epoch,
                 selected_todo_at_admission=decision.get("selected_todo") if decision is not None else None,
+                agent_lane_at_admission=decision.get("agent_lane_next_action") if decision is not None else None,
                 host_dispatch_turn_key=host_dispatch_turn_key,
             )
 

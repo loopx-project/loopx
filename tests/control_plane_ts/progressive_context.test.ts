@@ -1001,14 +1001,15 @@ test("progressiveContextPlan handles agent_review basis_digest, defers large man
   assert.equal(smallDeferred.some(ptr => ptr.includes("unfinished_delegations")), false);
 });
 
-test("inline work preserves the current scoped step and its basis or uses the captured reader", () => {
+test("inline work preserves the current scoped step and omits its server-owned basis", () => {
   const identity = {todo_id: "check", agent_id: "worker", effect_id: "effect"};
   const selected = {todo_id: "check", text: "Qualify delivery."};
   const context = {schema_version: "loopx_turn_envelope_v1", ok: true, should_run: true,
     effective_action: "normal_run", normal_delivery_allowed: true, selected_todo: selected,
     heartbeat_receipt: {settlement_identity: identity},
     scheduler_hint: {action: "run_now", app_automation: {host_action: "none"}},
-    interaction_contract: {mode: "bounded_delivery", user_channel: {action_required: false},
+    interaction_contract: {schema_version: "loopx_interaction_contract_v0", mode: "bounded_delivery",
+      user_channel: {action_required: false},
       agent_channel: {delivery_allowed: true, must_attempt: true, required_reads: [],
         work_context: {complete: true, selected_todo_text_verified: true, selected_todo_ref: "selected_todo"}},
       cli_channel: {execution_preparation: {state: "ready", todo_id: "check"},
@@ -1017,11 +1018,19 @@ test("inline work preserves the current scoped step and its basis or uses the ca
         ]}}}};
   const original = inlineNormalWorkOpening(context, {});
   assert.ok(original);
-  const lane = {todo_id: "check", agent_id: "worker", next_step: "Verify the repaired export.", next_action_basis: "current"};
-  const open = (row: typeof lane) => inlineNormalWorkOpening({...context, agent_lane_next_action: row}, {});
-  assert.deepEqual(open(lane)?.work_opening, {effective_action: "normal_run", reason: undefined,
+  const lane = {todo_id: "check", agent_id: "worker", next_step: "Verify the repaired export.",
+    next_action_basis: `sha256:${"a".repeat(64)}`};
+  const open = (row: Record<string, unknown>) => inlineNormalWorkOpening({...context, agent_lane_next_action: row}, {});
+  const result = open(lane);
+  assert.deepEqual(result?.work_opening, {effective_action: "normal_run", reason: undefined,
     selected_todo: selected, settlement_identity: identity, settlement_command: "settle this turn",
-    next_step: lane.next_step, next_action_basis: lane.next_action_basis});
-  for (const change of [{todo_id: "other"}, {agent_id: "peer"}, {next_action_basis: ""}, {next_step: "字".repeat(800)}])
+    next_step: lane.next_step});
+  const work = result?.work_opening as Record<string, unknown>;
+  const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
+  assert.equal(bytes({...work, next_action_basis: lane.next_action_basis}) - bytes(work), 94);
+  const selectedPaths = initialContextReadPointers({...context, agent_lane_next_action: lane}, []);
+  assert.ok(selectedPaths.includes("/agent_lane_next_action/next_step"));
+  assert.ok(!selectedPaths.includes("/agent_lane_next_action/next_action_basis"));
+  for (const change of [{todo_id: "other"}, {agent_id: "peer"}, {next_step: " "}, {next_step: true}, {next_step: "字".repeat(800)}])
     assert.equal(open({...lane, ...change}), undefined);
 });

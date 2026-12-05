@@ -1604,8 +1604,7 @@ function turnPlanInspectionPaths(decision: JsonObject, route: "ready_for_host" |
       "action_required", "action_selection_qualification", "execution_profile", "task_scope",
       "handoff_readiness", "planning_horizon"])
       paths.push([field]);
-    for (const field of ["next_step", "next_action_basis"])
-      paths.push(["agent_lane_next_action", field]);
+    paths.push(["agent_lane_next_action", "next_step"]);
     for (const field of ["selected_todo_ref", "selected_todo_authority", "user_todos", "unavailable_context", "failures"])
       paths.push(["interaction_contract", "agent_channel", "work_context", field]);
   }
