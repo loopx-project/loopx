@@ -296,16 +296,19 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
         "cli_version": writer_version,
     }}) + "\n")
 
-    def present(output):
+    def append_record(kind, payload):
         with transcript.open("a") as stream:
-            stream.write(json.dumps({"type": "response_item", "payload": {
-                "type": "custom_tool_call_output", "call_id": "outer-call",
-                "output": [{"type": "input_text", "text": output}],
-            }}) + "\n")
+            stream.write(json.dumps({"type": kind, "payload": payload}) + "\n")
 
-    def event(kind, *, cwd=None, session_id=session, **fields):
+    def present(output):
+        append_record("response_item", {
+            "type": "custom_tool_call_output", "call_id": "outer-call",
+            "output": [{"type": "input_text", "text": output}],
+        })
+
+    def event(kind, *, cwd=None, session_id=session, turn_id="turn", **fields):
         codex_context_hook(directory, dict(session_id=session_id, cwd=str(cwd or tmp_path.resolve()),
-                                           hook_event_name=kind, turn_id="turn", model="fixture",
+                                           hook_event_name=kind, turn_id=turn_id, model="fixture",
                                            permission_mode="default", transcript_path=str(transcript), **fields))
 
     def observe(packet, exit_code=0, **fields):
@@ -369,6 +372,30 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
     assert "wake_nonce" in changed and "Keep different evidence private." in changed["task_body"]
     observe(cold)
     assert load("--permission-rule", "Keep different evidence private.") == changed
+
+    moved_workspace = tmp_path.resolve() / "new-worktree"
+    moved_workspace.mkdir()
+    monkeypatch.chdir(moved_workspace)
+    event("SessionStart", cwd=moved_workspace, source="resume")
+    moved_cold = load("--permission-rule", "Keep evidence private.")
+    assert moved_cold["task_body"] == cold["task_body"]
+    assert moved_cold["wake_nonce"] != cold["wake_nonce"]
+    moved = dict(cwd=moved_workspace, turn_id="moved-turn")
+    append_record("event_msg", {"type": "task_started", "turn_id": "moved-turn"})
+    append_record("turn_context", {"cwd": str(moved_workspace), "turn_id": "other-turn"})
+    observe(moved_cold, **moved)
+    present(json.dumps(moved_cold))
+    assert load("--permission-rule", "Keep evidence private.") == moved_cold
+    append_record("turn_context", {"cwd": str(tmp_path.resolve()), "turn_id": "moved-turn"})
+    observe(moved_cold, **moved)
+    present(json.dumps(moved_cold))
+    assert load("--permission-rule", "Keep evidence private.") == moved_cold
+    moved["turn_id"] = "verified-turn"
+    append_record("event_msg", {"type": "task_started", "turn_id": moved["turn_id"]})
+    append_record("turn_context", {"cwd": str(moved_workspace), "turn_id": moved["turn_id"]})
+    observe(moved_cold, **moved)
+    present(json.dumps(moved_cold))
+    assert load("--permission-rule", "Keep evidence private.") == warm
 
 
 def test_oversized_wake_tail_skips_transcript_content(tmp_path, monkeypatch):
