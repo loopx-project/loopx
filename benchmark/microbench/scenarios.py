@@ -1241,29 +1241,41 @@ def run_m2_deterministic_arm(
     obs_spawn_count = 0
     spy_token = f"m2-neg-{uuid.uuid4().hex}"
     neg_obs_argv = [str(part) for part in neg_obs_cmd["command"]]
-    neg_fixture_root_str = str(fixture.root)
-    neg_fixture_root_resolved = str(fixture.root.resolve())
-    neg_raw_path_str = str(raw_path)
-    neg_raw_path_resolved = str(raw_path.resolve())
+    neg_fixture_root_resolved = fixture.root.resolve()
+
+    def _is_within_neg_root(raw_candidate: str | Path, *, base_dir: Path) -> bool:
+        try:
+            cand = Path(raw_candidate)
+            if not cand.is_absolute():
+                cand = base_dir / cand
+            resolved = cand.resolve()
+        except OSError:
+            return False
+        return resolved == neg_fixture_root_resolved or resolved.is_relative_to(neg_fixture_root_resolved)
 
     def _obs_call_belongs_to_neg_arm(call_args: tuple[Any, ...], call_kwargs: dict[str, Any]) -> bool:
         if _OBS_SPY_ACTIVE_TOKEN.get() == spy_token:
             return True
+        cwd = call_kwargs.get("cwd")
+        base_dir = Path.cwd()
+        if cwd is not None:
+            try:
+                cwd_resolved = Path(str(cwd)).resolve()
+            except OSError:
+                cwd_resolved = None
+            if cwd_resolved is not None:
+                base_dir = cwd_resolved
+                if (
+                    cwd_resolved == neg_fixture_root_resolved
+                    or cwd_resolved.is_relative_to(neg_fixture_root_resolved)
+                ):
+                    return True
         argv = call_args[0] if call_args else call_kwargs.get("argv") or call_kwargs.get("command")
         if isinstance(argv, (list, tuple)):
             argv_strs = [str(part) for part in argv]
-            if argv_strs == neg_obs_argv or any(
-                neg_fixture_root_str in part
-                or neg_fixture_root_resolved in part
-                or neg_raw_path_str in part
-                or neg_raw_path_resolved in part
-                for part in argv_strs
-            ):
+            if argv_strs == neg_obs_argv:
                 return True
-        cwd = call_kwargs.get("cwd")
-        if cwd is not None:
-            cwd_str = str(cwd)
-            if neg_fixture_root_str in cwd_str or neg_fixture_root_resolved in cwd_str:
+            if any(_is_within_neg_root(part, base_dir=base_dir) for part in argv_strs):
                 return True
         return False
 

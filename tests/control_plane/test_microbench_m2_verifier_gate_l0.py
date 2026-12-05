@@ -471,3 +471,82 @@ def test_microbench_m2_l0_plain_receipt_rejects_threadpool_delegated_obs_spawn(
     assert m2["source_attribution"]["production_hot_path_covered"] is False
     assert m2["head"]["behavior_constraint"]["passed"] is False
     assert m2["head"]["behavior_constraint"]["checks"]["production_plain_receipt_keep_raw_zero_obs_spawn"] is False
+
+
+@pytest.mark.parametrize("sibling_via", ["argv", "cwd"])
+def test_microbench_m2_l0_plain_receipt_ignores_sibling_prefix_concurrent_prefetch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sibling_via: str,
+) -> None:
+    """Paired boundary control: concurrent prefetch targeting a sibling directory sharing fixture.root string prefix does not trip M2."""
+    import sys
+    import threading
+
+    from loopx.control_plane.turn_driver import semantic_unit_hook as _semantic_unit_hook
+
+    orig_prepare = todo_unit_settlement.prepare_turn_semantic_unit_context
+    sibling_outcomes: list[dict[str, Any]] = []
+
+    def _run_sibling_prefetch(neg_root: Path) -> None:
+        sibling_dir = Path(f"{neg_root.resolve()}-sibling")
+        sibling_dir.mkdir(parents=True, exist_ok=True)
+        sibling_file = sibling_dir / "independent.txt"
+        sibling_file.write_text("sibling-ok\n", encoding="utf-8")
+        assert str(sibling_dir).startswith(str(neg_root.resolve()))
+        assert not sibling_dir.is_relative_to(neg_root.resolve())
+        if sibling_via == "argv":
+            outcome = _semantic_unit_hook.run_bounded_prefetch_subprocess(
+                [
+                    sys.executable,
+                    "-c",
+                    "import pathlib, sys; print(pathlib.Path(sys.argv[1]).read_text().strip())",
+                    str(sibling_file),
+                ],
+                timeout_ms=3000,
+                max_output_bytes=256,
+            )
+        else:
+            outcome = _semantic_unit_hook.run_bounded_prefetch_subprocess(
+                [
+                    sys.executable,
+                    "-c",
+                    "import pathlib; print(pathlib.Path('independent.txt').read_text().strip())",
+                ],
+                timeout_ms=3000,
+                max_output_bytes=256,
+                cwd=sibling_dir,
+            )
+        sibling_outcomes.append(outcome)
+
+    def _concurrent_prepare(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        if kwargs.get("turn_key") == "tk-m2-neg-1":
+            plan = kwargs.get("plan") or {}
+            session_cwd = ((plan.get("session") or {}) if isinstance(plan, dict) else {}).get("cwd")
+            assert session_cwd
+            worker = threading.Thread(target=_run_sibling_prefetch, args=(Path(str(session_cwd)),))
+            worker.start()
+            worker.join(timeout=5.0)
+            assert not worker.is_alive()
+        return orig_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(todo_unit_settlement, "prepare_turn_semantic_unit_context", _concurrent_prepare)
+    monkeypatch.setattr(microbench_scenarios, "prepare_turn_semantic_unit_context", _concurrent_prepare, raising=False)
+
+    head = run_m2_deterministic_arm(prepare_m2_fixture(tmp_path / f"neg_sibling_{sibling_via}"), arm="head")
+    assert len(sibling_outcomes) == 1
+    assert sibling_outcomes[0].get("exit_code") == 0
+    assert head["behavior_constraint"].passed is True
+    assert head["behavior_constraint"].checks["production_plain_receipt_keep_raw_zero_obs_spawn"] is True
+    assert head["production_settlement_executed"] is True
+    assert head["production_settlement_readback_ok"] is True
+    assert head["prompt_payload"]["production_verifier_gate"]["plain_receipt_obs_spawn_count"] == 0
+
+    tier0 = run_tier0_differential(scenarios=("m2_epoch_prefetch_semantic_fold",))
+    assert len(sibling_outcomes) == 2
+    assert sibling_outcomes[1].get("exit_code") == 0
+    assert tier0["passed"] is True
+    m2 = tier0["scenarios"][0]
+    assert m2["source_attribution"]["production_hot_path_covered"] is True
+    assert m2["head"]["behavior_constraint"]["passed"] is True
+    assert m2["head"]["behavior_constraint"]["checks"]["production_plain_receipt_keep_raw_zero_obs_spawn"] is True
