@@ -41,22 +41,11 @@ from ...file_lock import exclusive_file_lock as exclusive_file_lock, try_exclusi
 from . import result_review_evidence
 from .codex_context import checked_session_home
 from .file_discovery import (
-    FileChatDiscovery,
-    QuotaBacklogObservationCache,
-    _DeferredBacklogRequest,
-    _RecoveryDiscoveryReads,
-    _iso_datetime,
-    _preparation_image_identity,
-    _project_source_request_digest,
-    _project_user_message_hint,
-    _same_store_method,
-    external_source_route_path,
-    file_change_fingerprint,
-    later_equivalent_source_input,
-    observe_quota_backlog_batch,
-    observed_turn_event_summary,
-    recovery_journal_fields,
-    source_control_fields,
+    FileChatDiscovery, QuotaBacklogObservationCache, _DeferredBacklogRequest, _RecoveryDiscoveryReads,
+    _iso_datetime, _preparation_image_identity, _project_source_request_digest, _project_user_message_hint,
+    _same_store_method, cached_external_conversations, external_source_route_path, file_change_fingerprint,
+    later_equivalent_source_input, latest_selection_target_from_discovery, observe_quota_backlog_batch,
+    observed_turn_event_summary, recovery_journal_fields, selection_rows_from_discovery, source_control_fields,
 )
 from .steward_commands import ExternalStewardCommissionMixin
 
@@ -77,10 +66,15 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         self._source_request_discovery = FileChatDiscovery()
         self._backlog_request_discovery = FileChatDiscovery()
         self._recovery_discovery = FileChatDiscovery()
+        self._selection_discovery = FileChatDiscovery()
         self._user_messages_lock = threading.Lock()
         self._session_user_messages_cache: dict[str, tuple[tuple[int, ...], tuple[dict[str, Any], ...]]] = {}
         self._quota_backlog_cache = QuotaBacklogObservationCache()
         self.actions: Any | None = None
+
+    @classmethod
+    def for_controller(cls, controller: Any) -> Any:
+        return cached_external_conversations(cls, controller)
 
     def _event_summary_cache(self) -> QuotaBacklogObservationCache:
         cache_store = getattr(self, "_quota_backlog_cache", None)
@@ -103,8 +97,6 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         if reviewed is None and reservation.get("review_preparation_attempt") == 1:
             reviewed = self.controller.store.load_turn(row["session_id"], reservation["preparation_failed_turn_id"])
         return {"reservation": reservation, "turn": reviewed} if reviewed else None
-
-
 
     def _context_recovery_plan(self, row: dict[str, Any], *,
                                observation: dict[str, Any] | None = None,
@@ -341,10 +333,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         return route if route and route["allocation"]["executor_endpoint"] == "codex" else None
 
     def _latest_selection_target(self, binding_id: str, source_ref: str) -> dict[str, Any] | None:
-        choices = [item for item in self.pending() if item.get("binding_id") == binding_id
-                   and item["source"]["source_ref"] == source_ref and item.get("selection_recorded")]
-        previous = max(choices, key=lambda item: item.get("selection_order", 0)) if choices else None
-        return previous.get("selection_target") if previous else None
+        return latest_selection_target_from_discovery(self, binding_id, source_ref, default_pending=ChatExternalConversations.pending, read_json=_read_json)
 
     @staticmethod
     def _original_native_session(session: dict[str, Any], anchors: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1502,7 +1491,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         Do not wait behind an in-flight source admission. Current routing and
         grants are checked again before the frozen target can receive anything.
         """
-        target = self._latest_selection_target(binding["binding_id"], source["source_ref"])
+        target = None if binding.get("context_kind") == "steward" else self._latest_selection_target(binding["binding_id"], source["source_ref"])
         current = self.controller.store.load_session(target["session_id"]) if target else None
         if not target:
             candidates = []
@@ -1611,7 +1600,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         if held_for_binding:
             row.pop("response_code")
         if not row.get("routing_recorded"):
-            row.update(routing_recorded=True, agent_target=self._latest_selection_target(row["binding_id"], row["source"]["source_ref"]))
+            row.update(routing_recorded=True, agent_target=None if binding.get("context_kind") == "steward" else self._latest_selection_target(row["binding_id"], row["source"]["source_ref"]))
             _atomic_write_json(path, row)
         if row["command"] in {"agents", "select_agent", "select_project"}:
             row["agent_target"] = None
@@ -1705,8 +1694,9 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             else:
                 row["response"] = "当前没有已授权且可用的 Agent。请在本机 Chat → 设置 → Lark，为此 App 明确授权已有 attached Session；名称相似不会获得授权。" if not choices else "可选 Agent（使用确切命令）：\n" + "\n".join(f"{item['agent_id']} · {item['goal_id']}\n/agent {item['target_ref']}" for item in choices)
             if row.get("selection_recorded"):
-                row["selection_order"] = 1 + max((item.get("selection_order", 0) for item in self.pending()
-                    if item.get("binding_id") == row["binding_id"] and item["source"]["source_ref"] == row["source"]["source_ref"]), default=0)
+                rows = selection_rows_from_discovery(self, default_pending=ChatExternalConversations.pending, read_json=_read_json)
+                row["selection_order"] = 1 + max((item.get("selection_order", 0) for item in rows
+                    if item.get("binding_id") == row["binding_id"] and item.get("source_ref") == row["source"]["source_ref"]), default=0)
             row.update(status="command_completed", session_id=None, turn_id=None)
         elif operation == "steward_action":
             parsed = self.bindings._core("collaboration.steward.command", {"command": row["command"], "message": row["message"]})

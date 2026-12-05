@@ -828,7 +828,7 @@ class ChatSessionLifecycleMixin:
         recovery: dict[str, Any] = {}
         if self.project_contexts.conversation_bindings is not None:
             from ..capabilities.native_chat.external_conversations import ChatExternalConversations
-            recovery = ChatExternalConversations(self).queued_recovery_context(session, active, accepted_turn_id)
+            recovery = ChatExternalConversations.for_controller(self).queued_recovery_context(session, active, accepted_turn_id)
         quota_route = None
         metadata_fallback = recovery.get("metadata_review") is True and recovery.get("metadata_executor") == "codex"
         quota_fallback = bool(recovery.get("quota_attempt") and recovery.get("quota_executor") == "codex")

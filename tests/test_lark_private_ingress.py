@@ -1280,3 +1280,45 @@ def test_older_binding_capture_requires_the_same_provider_owner_source(source_mo
     assert f.monitor.observe() == ([] if variant == "same_source" else ["owner-app"])
     assert f.monitor.health(f.binding["binding_id"])["source_gap_count"] == (0 if variant == "same_source" else 1)
     assert path.read_bytes() == before
+
+
+def test_topic_lane_captures_do_not_trigger_false_gaps_or_reconnect(source_monitor):
+    f = source_monitor
+    topic_a = {
+        **f.carrier,
+        "request_ref": "a" * 24,
+        "status": "delivered",
+        "auto_topic_lane": True,
+        "source": {**f.carrier["source"], "topic_ref": "1" * 24},
+        "event": {**f.carrier["event"], "message_id": "om_topic_a"},
+    }
+    topic_b = {
+        **f.carrier,
+        "request_ref": "b" * 24,
+        "status": "delivered",
+        "auto_topic_lane": True,
+        "source": {**f.carrier["source"], "topic_ref": "2" * 24},
+        "event": {**f.carrier["event"], "message_id": "om_topic_b"},
+    }
+    foreign_topic = {
+        **f.carrier,
+        "binding_id": "older-binding",
+        "request_ref": "c" * 24,
+        "status": "delivered",
+        "source": {**f.carrier["source"], "source_ref": "different-app-source", "topic_ref": "3" * 24},
+        "event": {**f.carrier["event"], "message_id": "om_foreign_topic"},
+    }
+    (f.root / "zzz_topic_a.json").write_text(json.dumps(topic_a))
+    (f.root / "zzz_topic_b.json").write_text(json.dumps(topic_b))
+    (f.root / "zzz_foreign_topic.json").write_text(json.dumps(foreign_topic))
+    f.pages[0]["data"]["messages"] = [
+        owner_source(f.carrier["event"]["message_id"]),
+        owner_source("om_topic_a"),
+        owner_source("om_topic_b"),
+    ]
+    assert f.monitor.observe() == []
+    assert f.monitor.health(f.binding["binding_id"])["source_gap_count"] == 0
+
+    f.pages[0]["data"]["messages"].append(owner_source("om_foreign_topic"))
+    assert f.monitor.observe() == ["owner-app"]
+    assert f.monitor.health(f.binding["binding_id"])["source_gap_count"] == 1

@@ -966,6 +966,59 @@ def test_startup_reconciles_only_an_adopted_steward_executor(steward, monkeypatc
     assert sum(call.get("method") == "turn/start" for call in calls) == 2
 
 
+def test_startup_reconciles_flexible_steward_executor_primary(steward):  # noqa: F811
+    from test_chat_manager_model_adoption import configure
+
+    store, runtime, provider, transport, binding, _, _ = steward
+    bindings = transport.bindings
+    event = provider.event("steward-app", "flexible-steward-request", "Read the original conversation")
+    transport.admit("steward-app", event)
+    request_ref = identity_ref(binding["provider_ref"], event["message_id"])
+    request = transport.core.read_request(request_ref)
+    sid = request["session_id"]
+    assert runtime.wait_for_turn(session_id=sid, turn_id=request["turn_id"], timeout_sec=10)["status"] == "completed"
+    transport.reconcile()
+
+    before = bindings.read()
+    stale = {
+        **before,
+        "bindings": [
+            {**row, "executor_endpoint_id": "antigravity"} if row["binding_id"] == binding["binding_id"] else row
+            for row in before["bindings"]
+        ],
+    }
+    bindings.path.write_text(json.dumps(stale))
+    configure(store.root.parent, endpoint="codex", model="gpt-6.1-sol", effort="xhigh", policy="flexible")
+    defaults = runtime.steward_executor_defaults()
+    assert defaults["selection_policy"] == "flexible"
+    revision = defaults["configuration_revision"]
+    session = store.update_session(sid, agent_model_id="gpt-6.1-sol", agent_reasoning_effort="xhigh")
+    session["manager_executor_allocation"] = {
+        "schema_version": "manager_executor_allocation_v0",
+        "selection_policy": "flexible",
+        "allocation_reason": "flexible_primary_available",
+        "executor_endpoint": "codex",
+        "executor_endpoint_source": "flexible_pool",
+        "executor_endpoint_default_reason": "",
+        "configured_endpoint": "codex",
+        "eligible_endpoints": ["codex", "antigravity"],
+        "configuration_revision": revision,
+        "available": True,
+        "model": "gpt-6.1-sol",
+        "model_source": "machine_configuration",
+        "reasoning_effort": "xhigh",
+        "configured_model": "gpt-6.1-sol",
+        "configured_reasoning_effort": "xhigh",
+    }
+    store._session_path(sid).write_text(json.dumps(session))
+
+    bindings.reconcile_steward_executors()
+    reconciled = bindings.read()
+    reconciled_binding = next(row for row in reconciled["bindings"] if row["binding_id"] == binding["binding_id"])
+    assert reconciled_binding["executor_endpoint_id"] == "codex"
+    assert reconciled["revision"] == before["revision"] + 1
+
+
 @pytest.mark.parametrize("change", ["selection", "revocation"])
 def test_app_steward_snapshot_rechecks_grant_after_core_discovery(steward, monkeypatch, change):  # noqa: F811
     store, runtime, provider, transport, binding, capture, _ = steward
