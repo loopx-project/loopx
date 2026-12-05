@@ -163,6 +163,15 @@ Paired diffs do not certify translation accuracy.
     recovery and matched product/benchmark qualification. Original packaging
     milestones and decisions remain; no runtime, default, licence or schema change.
 
+- [Measured Spend Admission v0](measured-spend-admission-v0.md)
+  ([中文版](measured-spend-admission-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only; no ceiling record, admission change or
+    status field is shipped.
+  - **Current boundary:** Adds an opt-in token or USD ceiling to the existing
+    quota admission boundary and reads observed spend from the existing
+    `run_usage_v0` rows. Unconfigured behavior is unchanged on File and SQLite.
+    Mid-turn provider enforcement, a second spend ledger and pricing backfill
+    remain open.
 - [Automatic Execution Admission v0](automatic-execution-admission-v0.md)
   ([中文版](automatic-execution-admission-v0.zh-CN.md))
   - **Delivery on `main`:** M1 policy, managed Turn admission and M3
