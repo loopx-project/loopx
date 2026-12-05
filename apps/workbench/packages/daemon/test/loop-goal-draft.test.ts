@@ -156,14 +156,16 @@ test('goal draft: a README symlinked out of the allowed workdirs is not read; a 
   const secret = 'SYNTHETIC-OUTSIDE-README-LINE';
   writeFileSync(join(f.outside, 'secret.txt'), `# not this project\n${secret}\n`);
   symlinkSync(join(f.outside, 'secret.txt'), join(f.cwd, 'README.md'));
-  writeFileSync(join(f.cwd, 'readme.md'), "# demo-project\n\nThe project's own readme.\n");
+  // The fallback is `README`, not `readme.md`: on a case-insensitive filesystem (macOS) that name is the same entry as the
+  // link above, and writing it would go through the link into the file outside the workdirs.
+  writeFileSync(join(f.cwd, 'README'), "# demo-project\n\nThe project's own readme.\n");
   f.store.saveHubSetting('loopDiscovery', { agent: 'writer', model: null });
   const draft = f.drafts({ ask: f.onAsk(modelReply(), f.asks) });
   try {
     assert.equal((await draft.draft({ ...candidate, cwd: f.cwd })).generatedBy, 'model');
     assert.ok(!f.asks[0].prompt.includes(secret), 'a README symlinked out of the allowed workdirs is not handed to the model');
     assert.match(f.asks[0].prompt, /The project's own readme\./, 'the next README name in the folder is read instead');
-    rmSync(join(f.cwd, 'readme.md'));
+    rmSync(join(f.cwd, 'README'));
     await draft.draft({ ...candidate, cwd: f.cwd });
     assert.match(f.asks[1].prompt, /"readme":null/, 'with nothing else to read, the workspace context has no README');
     rmSync(join(f.cwd, 'README.md'));

@@ -307,6 +307,22 @@ test('a kept proposal belongs to the agent and permission it was reviewed for: w
   assert.equal(created.generatedBy, 'model');
 });
 
+test('a kept proposal belongs to the workspace it was reviewed for: a starter clicked in another workspace starts anew', async context => {
+  const h = core(() => modelReply());
+  context.mock.method(globalThis, 'fetch', h.fetch_);
+  const template = starterTemplates()[0];
+  const attempt = { launch: { agent: 'draft-agent', cwd: '/workspace-before', permission: 'read_only' as const, objective: template.objective, title: template.title, completion: template.completion, boundary: template.boundary },
+    proposalId: 'proposal-before', title: template.title, schedule: null, generatedBy: 'rules' as const };
+  const phases: string[] = [];
+  const created = await createLoopOneClick({ ...input, api: h.api, token: 'test-token', source: { template: template.id, row: template, cwd: '/workspace-now' }, retry: attempt, onPhase: phase => phases.push(phase) });
+  assert.deepEqual(phases, ['drafting', 'creating'], 'drafted and reviewed again');
+  assert.deepEqual(h.calls.map(call => call.url), ['/api/loopx/goal-draft', '/api/loopx/launch/preview', '/api/loopx/launch/apply', '/api/threads/thread-test', '/api/schedules', '/api/schedules/schedule-test']);
+  assert.equal(h.drafts()[0]?.cwd, '/workspace-now', 'drafted for the workspace the page shows now');
+  assert.equal(h.calls[1].body?.cwd, '/workspace-now', 'reviewed for the workspace the page shows now, not for the one of the kept proposal');
+  assert.equal(h.calls[2].body?.proposalId, 'proposal-34', 'a new review, not the kept proposal');
+  assert.equal(created.generatedBy, 'model');
+});
+
 test('without a workspace nothing is created and the dialog is the way', async context => {
   const calls: string[] = [];
   context.mock.method(globalThis, 'fetch', async (input: unknown) => { calls.push(String(input)); throw new Error(`Unexpected URL: ${String(input)}`); });

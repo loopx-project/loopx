@@ -73,12 +73,12 @@ export async function createLoopOneClick(input: {
   /** Lets the caller show "drafting" before "creating". */
   onPhase?: (phase: 'drafting' | 'creating') => void;
 }): Promise<CreatedLoop> {
-  // The attempt belongs to the agent and permission it was reviewed for; when the composer has changed since, the click starts anew.
-  let attempt = input.retry?.launch.agent === input.agent && input.retry.launch.permission === input.permission ? input.retry : undefined;
+  const draft = goalDraftInput(input.source.row, input.source.cwd, input.source.template);
+  if (!draft.cwd) throw new OneClickError(t('loopx.goal.workspaceMissing'));
+  // The attempt belongs to the agent, permission and workspace it was reviewed for; when the composer or the workspace has changed since, the click starts anew.
+  let attempt = input.retry?.launch.agent === input.agent && input.retry.launch.permission === input.permission && input.retry.launch.cwd === draft.cwd ? input.retry : undefined;
   if (attempt) input.onPhase?.('creating');
   else {
-    const draft = goalDraftInput(input.source.row, input.source.cwd, input.source.template);
-    if (!draft.cwd) throw new OneClickError(t('loopx.goal.workspaceMissing'));
     // The static draft is the floor: it is created as it was whenever the model cannot help, and it is bounded here too.
     const concrete = (schedule: Pick<LoopSuggestedSchedule, 'cron' | 'prompt' | 'maxRuns' | 'endAt'>) => {
       const bounded = boundedSchedule({ ...schedule, maxRuns: schedule.maxRuns ?? null, endAt: schedule.endAt ?? null })!;
