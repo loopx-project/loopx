@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
 import threading
 import time
 
@@ -690,3 +692,133 @@ def test_archive_resume_fails_closed_when_live_events_diverge(
 
     assert live_events_path.read_text(encoding="utf-8") == diverged_payload
     assert store.load_turn(session_id, "turn-0002") is not None
+
+
+def test_archive_400_turns_under_256_fd_limit_and_resumes_with_concurrent_append(tmp_path: Path) -> None:
+    if sys.platform == "win32":
+        pytest.skip("RLIMIT_NOFILE applies to POSIX file descriptor limits")
+
+    script = """
+import json
+import resource
+import sys
+from pathlib import Path
+
+import loopx.capabilities.native_chat.session_archive as session_archive_mod
+from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
+
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+target_soft = 256 if hard == resource.RLIM_INFINITY else min(256, hard)
+resource.setrlimit(resource.RLIMIT_NOFILE, (target_soft, hard))
+
+runtime_root = Path(sys.argv[1])
+store = ChatSessionStore(runtime_root, startup_maintenance=False)
+second_store = ChatSessionStore(runtime_root, startup_maintenance=False)
+
+session = store.create_session(
+    goal_id="steward-fd-test-goal",
+    agent_id="codex",
+    adapter_kind="codex",
+    upstream_thread_id="thread-fd-test-001",
+    channel_id="manager.fd-test",
+)
+session_id = str(session["session_id"])
+turns_dir = store._session_dir(session_id) / "turns"
+turns_dir.mkdir(parents=True, exist_ok=True)
+
+for idx in range(2, 402):
+    turn_id = f"turn-{idx:04d}"
+    ts = f"2026-12-01T{idx // 60:02d}:{idx % 60:02d}:00Z"
+    (turns_dir / f"{turn_id}.json").write_text(
+        json.dumps(
+            {
+                "schema_version": CHAT_TURN_SCHEMA_VERSION,
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "client_turn_id": f"client-{turn_id}",
+                "status": "completed",
+                "created_at": ts,
+                "completed_at": ts,
+                "last_activity_at": ts,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (turns_dir / f"{turn_id}.events.jsonl").write_text(
+        json.dumps({"event_id": f"ev-{turn_id}", "sequence": 1, "kind": "turn.completed"}) + "\\n",
+        encoding="utf-8",
+    )
+    store.append_message(session_id, role="user", text=f"m{idx}", turn_id=turn_id)
+
+real_write_bytes_atomic = session_archive_mod.write_bytes_atomic
+failed_once = {"done": False}
+
+def _fail_messages_replace_once(path, content, **kwargs):
+    if path.name == "messages.jsonl" and not failed_once["done"]:
+        failed_once["done"] = True
+        raise OSError("simulated failure after staging 320 turns")
+    real_write_bytes_atomic(path, content, **kwargs)
+
+session_archive_mod.write_bytes_atomic = _fail_messages_replace_once
+try:
+    try:
+        store.archive_session_history(
+            session_id,
+            retain_messages=80,
+            retain_turns=80,
+            archive_id="archive-fd-limit-01",
+        )
+        raise AssertionError("expected simulated messages.jsonl failure")
+    except OSError:
+        pass
+finally:
+    session_archive_mod.write_bytes_atomic = real_write_bytes_atomic
+
+# Concurrent second-store append to an archived turn during the interruption window.
+concurrent_ev = second_store.append_event(
+    session_id,
+    "turn-0002",
+    kind="agent.note",
+    payload={"seq": 2},
+)
+
+res = store.archive_session_history(
+    session_id,
+    retain_messages=80,
+    retain_turns=80,
+    archive_id="archive-fd-limit-01",
+)
+assert res["archived"] is True
+assert res["commit_phase"] == "committed"
+assert res["before_turn_count"] == 400
+assert res["archived_turn_count"] == 320
+assert res["after_turn_count"] == 80
+assert res["after_message_count"] == 80
+
+archived_events = [
+    json.loads(line)
+    for line in (
+        store._session_dir(session_id)
+        / "archives"
+        / "archive-fd-limit-01"
+        / "turns"
+        / "turn-0002.events.jsonl"
+    )
+    .read_text(encoding="utf-8")
+    .splitlines()
+    if line.strip()
+]
+assert [row["event_id"] for row in archived_events] == ["ev-turn-0002", concurrent_ev["event_id"]]
+assert not (turns_dir / "turn-0002.events.jsonl").exists()
+assert len(list(turns_dir.glob("*.json"))) == 80
+assert len(list(turns_dir.glob("*.lock"))) == 0
+print("SUBPROCESS_FD_LIMIT_OK", res["archived_turn_count"], res["after_turn_count"])
+"""
+
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path / "runtime")],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "SUBPROCESS_FD_LIMIT_OK 320 80" in completed.stdout

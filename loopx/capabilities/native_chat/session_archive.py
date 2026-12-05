@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import AbstractContextManager, ExitStack, suppress
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -305,8 +305,6 @@ def _commit_archive_phase(
     turns_dir: Path,
     retained_payload: bytes,
     already_truncated: bool,
-    removed_turn_paths: list[Path],
-    removed_lock_paths: list[Path],
     archived_turn_ids: list[str],
     before_turn_count: int,
     after_turn_count: int,
@@ -314,6 +312,7 @@ def _commit_archive_phase(
     before_turns_bytes: int,
 ) -> dict[str, object]:
     archived_messages_path = archive_dir / "messages.archived.jsonl"
+    archive_turns_dir = archive_dir / "turns"
     manifest_path = archive_dir / "manifest.json"
     archived_msg_count = _manifest_int(manifest, "archived_message_count")
     retained_msg_count = _manifest_int(manifest, "retained_message_count")
@@ -336,10 +335,21 @@ def _commit_archive_phase(
         manifest["commit_phase"] = "messages_truncated"
         _write_manifest(manifest_path, manifest)
 
-    for path in removed_turn_paths:
-        path.unlink(missing_ok=True)
-    for lock_path in removed_lock_paths:
-        lock_path.unlink(missing_ok=True)
+    # Finalize one turn at a time so open lock file descriptors stay O(1).
+    for turn_id in sorted(archived_turn_ids):
+        with store.locked_turn_events(session_token, turn_id) as events_path:
+            json_path = turns_dir / f"{turn_id}.json"
+            _reconcile_resumed_turn_files(
+                chosen_archive_id,
+                archive_turns_dir,
+                turn_id,
+                json_path,
+                events_path,
+            )
+            json_path.unlink(missing_ok=True)
+            events_path.unlink(missing_ok=True)
+            for suffix in _STALE_TURN_LOCK_SUFFIXES:
+                (turns_dir / f"{turn_id}{suffix}").unlink(missing_ok=True)
     after_turns_files, after_turns_bytes = _turns_dir_stats(turns_dir)
 
     manifest["commit_phase"] = "committed"
@@ -451,50 +461,22 @@ def archive_session_history(
             if not isinstance(raw_turn_ids, list) or not all(isinstance(tid, str) and tid for tid in raw_turn_ids):
                 raise ValueError(f"incomplete archive {chosen_archive_id} is missing archived_turn_ids")
             archived_turn_ids = list(raw_turn_ids)
-            turn_by_id = {entry.turn_id: entry for entry in turn_entries}
-            archive_turns_dir = archive_dir / "turns"
-            with ExitStack() as event_locks:
-                removed_turn_paths: list[Path] = []
-                removed_lock_paths: list[Path] = []
-                for turn_id in sorted(archived_turn_ids):
-                    events_path = event_locks.enter_context(store.locked_turn_events(session_token, turn_id))
-                    entry = turn_by_id.get(turn_id)
-                    json_path = entry.json_path if entry is not None else (turns_dir / f"{turn_id}.json")
-                    _reconcile_resumed_turn_files(
-                        chosen_archive_id,
-                        archive_turns_dir,
-                        turn_id,
-                        json_path,
-                        events_path,
-                    )
-                    if entry is not None:
-                        removed_turn_paths.append(entry.json_path)
-                    elif json_path.exists():
-                        removed_turn_paths.append(json_path)
-                    if events_path.exists():
-                        removed_turn_paths.append(events_path)
-                    for suffix in _STALE_TURN_LOCK_SUFFIXES:
-                        lock_path = turns_dir / f"{turn_id}{suffix}"
-                        if lock_path.exists():
-                            removed_lock_paths.append(lock_path)
-                return _commit_archive_phase(
-                    store,
-                    session_token=session_token,
-                    chosen_archive_id=chosen_archive_id,
-                    archive_dir=archive_dir,
-                    manifest=resumable_manifest,
-                    messages_path=messages_path,
-                    turns_dir=turns_dir,
-                    retained_payload=retained_payload,
-                    already_truncated=already_truncated,
-                    removed_turn_paths=removed_turn_paths,
-                    removed_lock_paths=removed_lock_paths,
-                    archived_turn_ids=archived_turn_ids,
-                    before_turn_count=_manifest_int(resumable_manifest, "before_turn_count"),
-                    after_turn_count=_manifest_int(resumable_manifest, "retained_turn_count"),
-                    before_turns_files=before_turns_files,
-                    before_turns_bytes=before_turns_bytes,
-                )
+            return _commit_archive_phase(
+                store,
+                session_token=session_token,
+                chosen_archive_id=chosen_archive_id,
+                archive_dir=archive_dir,
+                manifest=resumable_manifest,
+                messages_path=messages_path,
+                turns_dir=turns_dir,
+                retained_payload=retained_payload,
+                already_truncated=already_truncated,
+                archived_turn_ids=archived_turn_ids,
+                before_turn_count=_manifest_int(resumable_manifest, "before_turn_count"),
+                after_turn_count=_manifest_int(resumable_manifest, "retained_turn_count"),
+                before_turns_files=before_turns_files,
+                before_turns_bytes=before_turns_bytes,
+            )
 
         archived_payload, retained_payload, archived_msg_count, retained_msg_count = _partition_jsonl_bytes(
             raw_bytes, keep_messages
@@ -534,34 +516,33 @@ def archive_session_history(
         staging_dir.mkdir(mode=0o700)
         os.chmod(staging_dir, 0o700)
         archived_turn_ids = []
-        removed_turn_paths = []
-        removed_lock_paths = []
+        removed_names: set[str] = set()
+        removed_stale_locks = 0
         created_at = utc_now()
-        with ExitStack() as event_locks:
-            try:
-                archived_sha256 = hashlib.sha256(archived_payload).hexdigest()
-                retained_sha256 = hashlib.sha256(retained_payload).hexdigest()
-                original_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        try:
+            archived_sha256 = hashlib.sha256(archived_payload).hexdigest()
+            retained_sha256 = hashlib.sha256(retained_payload).hexdigest()
+            original_sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
-                staged_messages_path = staging_dir / "messages.archived.jsonl"
-                write_bytes_atomic(
-                    staged_messages_path,
-                    archived_payload,
-                    mode=0o600,
-                    directory_mode=0o700,
-                    fsync_directory=True,
-                )
-                written_bytes = staged_messages_path.read_bytes()
-                if len(written_bytes) != len(archived_payload) or hashlib.sha256(written_bytes).hexdigest() != archived_sha256:
-                    raise OSError("archived messages digest verification failed")
-                del written_bytes
+            staged_messages_path = staging_dir / "messages.archived.jsonl"
+            write_bytes_atomic(
+                staged_messages_path,
+                archived_payload,
+                mode=0o600,
+                directory_mode=0o700,
+                fsync_directory=True,
+            )
+            written_bytes = staged_messages_path.read_bytes()
+            if len(written_bytes) != len(archived_payload) or hashlib.sha256(written_bytes).hexdigest() != archived_sha256:
+                raise OSError("archived messages digest verification failed")
+            del written_bytes
 
-                staging_turns_dir = staging_dir / "turns"
-                staging_turns_dir.mkdir(mode=0o700)
-                os.chmod(staging_turns_dir, 0o700)
+            staging_turns_dir = staging_dir / "turns"
+            staging_turns_dir.mkdir(mode=0o700)
+            os.chmod(staging_turns_dir, 0o700)
 
-                for entry in sorted(archived_turns, key=lambda item: item.turn_id):
-                    events_path = event_locks.enter_context(store.locked_turn_events(session_token, entry.turn_id))
+            for entry in sorted(archived_turns, key=lambda item: item.turn_id):
+                with store.locked_turn_events(session_token, entry.turn_id) as events_path:
                     write_bytes_atomic(
                         staging_turns_dir / entry.json_path.name,
                         entry.json_path.read_bytes(),
@@ -569,7 +550,7 @@ def archive_session_history(
                         directory_mode=0o700,
                         fsync_directory=True,
                     )
-                    removed_turn_paths.append(entry.json_path)
+                    removed_names.add(entry.json_path.name)
                     if events_path.exists():
                         write_bytes_atomic(
                             staging_turns_dir / events_path.name,
@@ -578,81 +559,78 @@ def archive_session_history(
                             directory_mode=0o700,
                             fsync_directory=True,
                         )
-                        removed_turn_paths.append(events_path)
+                        removed_names.add(events_path.name)
                     for suffix in _STALE_TURN_LOCK_SUFFIXES:
                         lock_path = turns_dir / f"{entry.turn_id}{suffix}"
                         if lock_path.exists():
-                            removed_lock_paths.append(lock_path)
+                            removed_names.add(lock_path.name)
+                            removed_stale_locks += 1
                     archived_turn_ids.append(entry.turn_id)
 
-                removed_names = {p.name for p in removed_turn_paths} | {p.name for p in removed_lock_paths}
-                planned_after_files = 0
-                planned_after_bytes = 0
-                if turns_dir.exists():
-                    with os.scandir(turns_dir) as it:
-                        for dir_entry in it:
-                            if not dir_entry.is_file(follow_symlinks=False) or dir_entry.name in removed_names:
-                                continue
-                            planned_after_files += 1
-                            with suppress(OSError):
-                                planned_after_bytes += dir_entry.stat(follow_symlinks=False).st_size
+            planned_after_files = 0
+            planned_after_bytes = 0
+            if turns_dir.exists():
+                with os.scandir(turns_dir) as it:
+                    for dir_entry in it:
+                        if not dir_entry.is_file(follow_symlinks=False) or dir_entry.name in removed_names:
+                            continue
+                        planned_after_files += 1
+                        with suppress(OSError):
+                            planned_after_bytes += dir_entry.stat(follow_symlinks=False).st_size
 
-                after_turn_count = len(turn_entries) - len(archived_turn_ids)
-                removed_stale_locks = len(removed_lock_paths)
-                manifest: dict[str, object] = {
-                    "schema_version": CHAT_SESSION_ARCHIVE_MANIFEST_SCHEMA_VERSION,
-                    "archive_id": chosen_archive_id,
-                    "session_id": session_token,
-                    "created_at": created_at,
-                    "commit_phase": "archive_published",
-                    "retain_messages": keep_messages,
-                    "retain_turns": keep_turns,
-                    "archived_turn_ids": archived_turn_ids,
-                    "before_message_count": before_msg_count,
-                    "before_message_bytes": before_msg_bytes,
-                    "original_messages_sha256": original_sha256,
-                    "archived_message_count": archived_msg_count,
-                    "archived_message_bytes": len(archived_payload),
-                    "messages_archived_sha256": archived_sha256,
-                    "retained_message_count": retained_msg_count,
-                    "retained_message_bytes": len(retained_payload),
-                    "retained_messages_sha256": retained_sha256,
-                    "before_turn_count": len(turn_entries),
-                    "archived_turn_count": len(archived_turn_ids),
-                    "retained_turn_count": after_turn_count,
-                    "referenced_turn_count": len(referenced_ids),
-                    "before_turns_dir_files": before_turns_files,
-                    "after_turns_dir_files": planned_after_files,
-                    "before_turns_dir_bytes": before_turns_bytes,
-                    "after_turns_dir_bytes": planned_after_bytes,
-                    "removed_stale_turn_lock_files": removed_stale_locks,
-                    "rollback": {
-                        "precondition": "Ensure active_turn_id is null and no queued/starting/running turns exist.",
-                        "messages_restore": "Concatenate archives/<archive_id>/messages.archived.jsonl before current messages.jsonl atomically under session/messages locks.",
-                        "turns_restore": "Move archives/<archive_id>/turns/*.json and *.events.jsonl back into turns/.",
-                    },
-                }
-                _write_manifest(staging_dir / "manifest.json", manifest)
-                os.replace(staging_dir, archive_dir)
-            except Exception:
-                shutil.rmtree(staging_dir, ignore_errors=True)
-                raise
+            after_turn_count = len(turn_entries) - len(archived_turn_ids)
+            manifest: dict[str, object] = {
+                "schema_version": CHAT_SESSION_ARCHIVE_MANIFEST_SCHEMA_VERSION,
+                "archive_id": chosen_archive_id,
+                "session_id": session_token,
+                "created_at": created_at,
+                "commit_phase": "archive_published",
+                "retain_messages": keep_messages,
+                "retain_turns": keep_turns,
+                "archived_turn_ids": archived_turn_ids,
+                "before_message_count": before_msg_count,
+                "before_message_bytes": before_msg_bytes,
+                "original_messages_sha256": original_sha256,
+                "archived_message_count": archived_msg_count,
+                "archived_message_bytes": len(archived_payload),
+                "messages_archived_sha256": archived_sha256,
+                "retained_message_count": retained_msg_count,
+                "retained_message_bytes": len(retained_payload),
+                "retained_messages_sha256": retained_sha256,
+                "before_turn_count": len(turn_entries),
+                "archived_turn_count": len(archived_turn_ids),
+                "retained_turn_count": after_turn_count,
+                "referenced_turn_count": len(referenced_ids),
+                "before_turns_dir_files": before_turns_files,
+                "after_turns_dir_files": planned_after_files,
+                "before_turns_dir_bytes": before_turns_bytes,
+                "after_turns_dir_bytes": planned_after_bytes,
+                "removed_stale_turn_lock_files": removed_stale_locks,
+                "rollback": {
+                    "precondition": "Ensure active_turn_id is null and no queued/starting/running turns exist.",
+                    "messages_restore": "Concatenate archives/<archive_id>/messages.archived.jsonl before current messages.jsonl atomically under session/messages locks.",
+                    "turns_restore": "Move archives/<archive_id>/turns/*.json and *.events.jsonl back into turns/.",
+                },
+            }
+            _write_manifest(staging_dir / "manifest.json", manifest)
+            os.replace(staging_dir, archive_dir)
+        except Exception:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
 
-            return _commit_archive_phase(
-                store,
-                session_token=session_token,
-                chosen_archive_id=chosen_archive_id,
-                archive_dir=archive_dir,
-                manifest=manifest,
-                messages_path=messages_path,
-                turns_dir=turns_dir,
-                retained_payload=retained_payload,
-                already_truncated=False,
-                removed_turn_paths=removed_turn_paths,
-                removed_lock_paths=removed_lock_paths,
-                archived_turn_ids=archived_turn_ids,
-                before_turn_count=len(turn_entries),
-                after_turn_count=after_turn_count,
-                before_turns_files=before_turns_files,
-                before_turns_bytes=before_turns_bytes,
-            )
+        return _commit_archive_phase(
+            store,
+            session_token=session_token,
+            chosen_archive_id=chosen_archive_id,
+            archive_dir=archive_dir,
+            manifest=manifest,
+            messages_path=messages_path,
+            turns_dir=turns_dir,
+            retained_payload=retained_payload,
+            already_truncated=False,
+            archived_turn_ids=archived_turn_ids,
+            before_turn_count=len(turn_entries),
+            after_turn_count=after_turn_count,
+            before_turns_files=before_turns_files,
+            before_turns_bytes=before_turns_bytes,
+        )
