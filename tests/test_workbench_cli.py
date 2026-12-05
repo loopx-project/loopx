@@ -442,6 +442,7 @@ def test_workbench_with_core_manages_owned_core_and_preserves_external_core(work
         code, recovered2 = cli(state, "start", "--port", str(wb_port), "--with-core", env=env)
         assert code == 0, recovered2
         assert recovered2["core"] == {"url": f"http://127.0.0.1:{managed_core_port2}", "reachable": True, "managed": True}
+        assert json.loads((state / "launch.json").read_text())["corePort"] == managed_core_port2
         code, stopped2 = cli(state, "stop", env=env)
         assert code == 0, stopped2
         assert not (state / "core.json").exists()
