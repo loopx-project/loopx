@@ -66,6 +66,10 @@ Workbench 采用非侵入式叠加架构，不搬迁 `~/.codex`、`~/.claude`、
 
 ## 更新、重启与卸载
 
+从源码用 `scripts/install-local.sh` 安装为默认 CLI 时，安装器会在新版本目录构建 Workbench。后续升级若工作台输入、Node 和 npm 版本均匹配，安装器校验并复用上一版本的依赖和构建产物；产物缺失或校验失败时重新构建。首次构建需要能运行 `npm ci` 和 `npm run build`。观察安装输出中的 `Workbench runtime built and verified` 或 `Workbench runtime reused and verified` 可确认实际路径。
+
+使用默认工作台目录时，下次停止并启动后使用当前 CLI 随附的工作台。通过 `--workbench-dir` 显式固定的开发目录继续生效。已在运行的会话可以等到空闲时再重启。
+
 更新时重跑同一个安装入口；分支 ref 获取最新提交，完整 SHA 则保持固定版本。安装器打印实际检出的 SHA。存在源码改动或安装后新增的本地提交时，先保存到另一个工作目录，再更新。上游 Calli 的已有克隆不能就地当作本仓库更新：请选择新的 `LOOCHAT_HOME`；原有配置与数据仍保留。
 
 Linux 服务的 `WorkingDirectory` 指向 `apps/workbench`。`scripts/install-service.sh` 和 `scripts/restart.sh` 都从自身目录定位应用，因此在安装后的应用目录内运行：
