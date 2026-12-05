@@ -1,6 +1,8 @@
 """Metadata maintenance preserves a registered material's identity and provenance."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -9,13 +11,59 @@ import sys
 
 import pytest
 
+from loopx.cli import main as cli_main
 from loopx.cli_commands.registry_authority_metadata import update_authority_source
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 
 
-def cli(path: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, '-m', 'loopx.cli', '--registry', str(path),
-                           '--format', 'json', *args], capture_output=True, text=True, timeout=45,
-                          env={**os.environ, 'LOOPX_USAGE_PING': '0'})
+@pytest.fixture(autouse=True, scope="module")
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def cli(
+    path: Path,
+    *args: str,
+    via_subprocess: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    cli_args = ['--registry', str(path), '--format', 'json', *args]
+    if via_subprocess:
+        return subprocess.run(
+            [sys.executable, '-m', 'loopx.cli', *cli_args],
+            capture_output=True,
+            text=True,
+            timeout=45,
+            env={**os.environ, 'LOOPX_USAGE_PING': '0'},
+        )
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    old_ping = os.environ.get('LOOPX_USAGE_PING')
+    try:
+        os.environ['LOOPX_USAGE_PING'] = '0'
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                code = cli_main(cli_args)
+                returncode = 0 if code is None else int(code)
+            except SystemExit as exc:
+                if exc.code is None:
+                    returncode = 0
+                elif isinstance(exc.code, int):
+                    returncode = exc.code
+                else:
+                    stderr_buf.write(str(exc.code) + '\n')
+                    returncode = 1
+    finally:
+        if old_ping is None:
+            os.environ.pop('LOOPX_USAGE_PING', None)
+        else:
+            os.environ['LOOPX_USAGE_PING'] = old_ping
+    return subprocess.CompletedProcess(
+        args=['loopx', *cli_args],
+        returncode=returncode,
+        stdout=stdout_buf.getvalue(),
+        stderr=stderr_buf.getvalue(),
+    )
 
 
 @pytest.fixture
@@ -66,7 +114,8 @@ def test_preview_apply_readback_preserves_reference_topics_and_omitted_fields(ma
     assert material.read_bytes() == before
     applied = cli(material, '--runtime-root', str(material.parent / 'runtime'),
                   'update-authority-source', '--goal-id', 'demo', '--source-id', 'guide',
-                  '--freshness', 'stale', '--gate-status', 'needs_access')
+                  '--freshness', 'stale', '--gate-status', 'needs_access',
+                  via_subprocess=True)
     assert applied.returncode == 0, applied.stdout + applied.stderr
     entry = json.loads(applied.stdout)['entry']
     assert entry == {**original, 'freshness': 'stale', 'gate_status': 'needs_access'}
