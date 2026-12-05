@@ -712,7 +712,9 @@ def test_single_request_returns_to_original_transcript_without_second_model_turn
     assert reply_status(root, receipt)[0]["status"] == "delivered"
 
 
-@pytest.mark.parametrize("condition", ["committed", "incomplete", "ambiguous", "receipt_mismatch"])
+@pytest.mark.parametrize(
+    "condition", ["committed", "incomplete", "ambiguous", "ambiguous_legacy", "receipt_mismatch"],
+)
 def test_original_return_uses_only_unique_committed_archived_turn(flow, condition):
     root, registry, store, create = flow
     session, turn, request = create(external=True, native=True)
@@ -727,7 +729,12 @@ def test_original_return_uses_only_unique_committed_archived_turn(flow, conditio
     if condition == "incomplete":
         manifest = published / "manifest.json"
         _write(manifest, json.loads(manifest.read_bytes()) | {"commit_phase": "messages_truncated"})
-    if condition == "ambiguous":
+    if condition in {"ambiguous", "ambiguous_legacy"}:
+        if condition == "ambiguous_legacy":
+            route_path = _root(root) / "roundtrips" / f"{request['request_id']}.json"
+            route = json.loads(route_path.read_bytes())
+            del route["turn_id"], route["source_message_id"]
+            _write(route_path, route)
         second = archives / "duplicate-archive"
         shutil.copytree(published, second)
         manifest = second / "manifest.json"
@@ -765,7 +772,11 @@ def test_original_return_uses_only_unique_committed_archived_turn(flow, conditio
 
 @pytest.mark.parametrize("exact", [False, True], ids=["legacy", "source-session"])
 @pytest.mark.parametrize("old_route", [False, True], ids=["pinned", "unpinned"])
-def test_original_return_ignores_later_live_client_turn_collision(flow, exact, old_route):
+@pytest.mark.parametrize("archive_collision", [False, True], ids=["online-replay", "archived-replay"])
+@pytest.mark.parametrize("replayed_receipt", [True, False], ids=["unique-initial", "two-initial"])
+def test_original_return_disambiguates_client_turn_reuse(
+    flow, exact, old_route, archive_collision, replayed_receipt,
+):
     root, registry, store, create = flow
     if exact:
         config = json.loads(registry.read_bytes())
@@ -784,9 +795,13 @@ def test_original_return_ignores_later_live_client_turn_collision(flow, exact, o
     collision, created = store.create_turn(session_id, client_turn_id=original["client_turn_id"], message="Another question")
     assert created and collision["turn_id"] != original["turn_id"]
     store.update_turn(session_id, collision["turn_id"], status="completing", response={
-        "message": "Unrelated turn", "context_handoff_receipt": {**request, "replayed": True},
+        "message": "Unrelated turn", "context_handoff_receipt": {**request, "replayed": replayed_receipt},
     })
     store.finalize_managed_turn_completion(session_id, collision["turn_id"])
+    if archive_collision:
+        archive = store.archive_session_history(session_id, retain_messages=0, retain_turns=0)
+        assert archive["archived_turn_count"] == 1
+        assert store.turn_for_client(session_id, original["client_turn_id"]) is None
 
     acknowledge(root, "research", "worker", request_id, "adopt", "Accepted.", registry=registry)
     report(root, "research", "worker", request_id, "conclusion", "Original result.", registry=registry)
@@ -796,9 +811,14 @@ def test_original_return_ignores_later_live_client_turn_collision(flow, exact, o
 
     drain(root, registry, ChatSessionStore(root), unexpected)
     drain(root, registry, ChatSessionStore(root), unexpected)
-    assert reply_status(root, request)[0]["status"] == "delivered"
-    returned, = [row for row in store.messages(session_id) if row.get("origin") == "manager_followup"]
-    assert returned["turn_id"] == original["turn_id"]
+    status = reply_status(root, request)[0]["status"]
+    returned = [row for row in store.messages(session_id) if row.get("origin") == "manager_followup"]
+    if old_route and not replayed_receipt:
+        assert status == ("queued" if exact else "retry_pending")
+        assert returned == []
+    else:
+        assert status == "delivered"
+        assert [row["turn_id"] for row in returned] == [original["turn_id"]]
 
 
 @pytest.mark.parametrize("exact", [False, True], ids=["legacy", "source-session"])

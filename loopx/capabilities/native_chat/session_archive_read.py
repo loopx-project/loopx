@@ -38,12 +38,12 @@ def _committed_archives(session_dir: Path, session_id: str) -> Iterator[tuple[Pa
         yield directory, manifest
 
 
-def archived_turn(session_dir: Path, session_id: str, client_turn_id: str, *,
-                  turn_id: str | None = None) -> dict[str, Any] | None:
-    """Resolve the frozen client identity without restoring a Turn to the live store."""
+def _archived_turn_candidates(
+    session_dir: Path, session_id: str, client_turn_id: str, *, turn_id: str | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Read validated Turns from committed archives without restoring them."""
     from ...chat_store import CHAT_TURN_SCHEMA_VERSION, TERMINAL_TURN_STATES, _opaque_id, _read_json
 
-    match = None
     for directory, manifest in _committed_archives(session_dir, session_id):
         turn_ids = manifest.get("archived_turn_ids")
         if (not isinstance(turn_ids, list)
@@ -67,9 +67,18 @@ def archived_turn(session_dir: Path, session_id: str, client_turn_id: str, *,
                     or turn.get("status") not in TERMINAL_TURN_STATES):
                 raise ValueError("archived Turn does not match its manifest")
             if turn.get("client_turn_id") == client_turn_id:
-                if match is not None:
-                    raise ValueError("original client Turn is ambiguous across session archives")
-                match = turn
+                yield turn
+
+
+def archived_turn(
+    session_dir: Path, session_id: str, client_turn_id: str, *, turn_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve one frozen Turn identity, rejecting duplicate archived copies."""
+    match = None
+    for candidate in _archived_turn_candidates(session_dir, session_id, client_turn_id, turn_id=turn_id):
+        if match is not None:
+            raise ValueError("original client Turn is ambiguous across session archives")
+        match = candidate
     return match
 
 
@@ -134,13 +143,20 @@ def original_return_turn(
             return None
     else:
         live = store.turn_for_client(session_id, client_id)
-        archived = archived_turn(session_dir, session_id, client_id)
-        if live and archived and live.get("turn_id") != archived.get("turn_id"):
-            originals = [candidate for candidate in (live, archived)
+        candidates = {live["turn_id"]: live} if live is not None else {}
+        for candidate in _archived_turn_candidates(session_dir, session_id, client_id):
+            identifier = candidate["turn_id"]
+            if identifier in candidates:
+                raise ValueError("duplicate Turn identity in original return history")
+            candidates[identifier] = candidate
+        if len(candidates) > 1:
+            # A client id can be reused after archival. Only the unique
+            # first-delivery receipt identifies the original legacy Turn.
+            originals = [candidate for candidate in candidates.values()
                          if _initial_delivery_receipt_matches(candidate, route)]
             turn = originals[0] if len(originals) == 1 else None
         else:
-            turn = live or archived
+            turn = next(iter(candidates.values()), None)
     if (turn is not None and turn.get("client_turn_id") == client_id and turn.get("session_id") == session_id
             and (turn_id is None or turn.get("turn_id") == turn_id)):
         return turn
