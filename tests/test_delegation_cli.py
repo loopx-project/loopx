@@ -1,5 +1,7 @@
-"""Attached callers use real CLI processes and the existing canonical acceptance."""
+"""Attached callers use CLI entrypoints, representative subprocesses and the existing canonical acceptance."""
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import subprocess
 import sys
@@ -10,13 +12,36 @@ from test_local_delegation import brief, demo, service as delegation_service
 service = delegation_service
 
 
-def cli(runner, action, *args, actor=None):
-    command = [sys.executable, "-m", "loopx.cli", "--registry", str(runner.registry),
-               "--runtime-root", str(runner.root), "--format", "json", "delegation", action,
-               "--goal-id", runner.goal_id, "--agent-id", actor or runner.agent_id,
-               "--execution-config", str(runner.config), *args]
-    completed = subprocess.run(command, capture_output=True, text=True, timeout=40)
-    return completed.returncode, json.loads(completed.stdout)
+def _invoke_loopx_entrypoint(argv: list[str]) -> tuple[int, str, str]:
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buffer, stderr_buffer = io.StringIO(), io.StringIO()
+    with redirect_stdout(stdout_buffer), redirect_stderr(stderr_buffer):
+        try:
+            raw_code: object = entrypoint_main(argv)
+        except SystemExit as exc:
+            raw_code = exc.code
+    if raw_code is None:
+        returncode = 0
+    elif isinstance(raw_code, int):
+        returncode = raw_code
+    else:
+        if raw_code:
+            stderr_buffer.write(f"{raw_code}\n")
+        returncode = 1
+    return returncode, stdout_buffer.getvalue(), stderr_buffer.getvalue()
+
+
+def cli(runner, action, *args, actor=None, via_subprocess: bool = False):
+    argv = ["--registry", str(runner.registry),
+            "--runtime-root", str(runner.root), "--format", "json", "delegation", action,
+            "--goal-id", runner.goal_id, "--agent-id", actor or runner.agent_id,
+            "--execution-config", str(runner.config), *args]
+    if via_subprocess:
+        completed = subprocess.run([sys.executable, "-m", "loopx.cli", *argv], capture_output=True, text=True, timeout=40)
+        return completed.returncode, json.loads(completed.stdout)
+    returncode, stdout, _ = _invoke_loopx_entrypoint(argv)
+    return returncode, json.loads(stdout)
 
 
 def test_attached_cli_disconnect_retry_and_verified_return(service):
@@ -32,7 +57,7 @@ def test_attached_cli_disconnect_retry_and_verified_return(service):
     status, result = cli(runner, "start", *args)
     assert status == 1 and "--execute" in result["error"]
     assert not runner.path("cli-work").exists()
-    status, first = cli(runner, "start", *args, "--execute")
+    status, first = cli(runner, "start", *args, "--execute", via_subprocess=True)
     assert status == 0
     deadline = time.monotonic() + 45
     while not (root / "host-started").exists() and time.monotonic() < deadline:
@@ -41,7 +66,7 @@ def test_attached_cli_disconnect_retry_and_verified_return(service):
     try:
         # Each CLI has exited. Work belongs to the original detached operation,
         # and a new client resumes/reads it without creating another host turn.
-        status, observed = cli(runner, "read", "--operation-id", "cli-work")
+        status, observed = cli(runner, "read", "--operation-id", "cli-work", via_subprocess=True)
         assert status == 0 and observed["request_id"] == first["request_id"]
         status, replay = cli(runner, "start", *args, "--execute")
         assert status == 0 and replay["request_id"] == first["request_id"]
@@ -50,8 +75,10 @@ def test_attached_cli_disconnect_retry_and_verified_return(service):
     finally:
         (root / "release").touch()
     deadline = time.monotonic() + 100
+    waited = False
     while time.monotonic() < deadline:
-        status, result = cli(runner, "wait", "--operation-id", "cli-work")
+        status, result = cli(runner, "wait", "--operation-id", "cli-work", via_subprocess=not waited)
+        waited = True
         assert status == 0, result
         if result["status"] in {"accepted", "rejected"}:
             break
@@ -61,7 +88,7 @@ def test_attached_cli_disconnect_retry_and_verified_return(service):
     assert result["artifacts"][0]["sha256"]
 
     # A fresh CLI needs only the requester binding, not remembered operation ids.
-    status, inventory = cli(runner, "operations")
+    status, inventory = cli(runner, "operations", via_subprocess=True)
     assert status == 0 and inventory["page_readback_complete"]
     assert inventory["items"][0]["operation_id"] == "cli-work"
     assert inventory["items"][0]["status"] == "accepted"
