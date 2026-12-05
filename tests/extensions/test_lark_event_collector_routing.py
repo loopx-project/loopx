@@ -1418,3 +1418,86 @@ def test_read_material_disposition_explicit_route_rejects_dangling_symlink_and_r
         execute=True,
     )
     assert lookup("om_pending_symlink", route_key="requirements-beta")["status"] == "committed"
+
+
+def test_routed_material_lookup_verifies_candidate_events_before_reporting_ambiguous(
+    tmp_path: Path,
+) -> None:
+    from loopx.extensions.lark.event_inbox import load_lark_event_inbox_config
+    from loopx.extensions.lark.routed_inbox import (
+        ingest_routed_lark_event_inbox,
+        read_routed_material_review,
+    )
+
+    project, config, alpha, beta = _two_route_config(tmp_path)
+    alpha_cfg = project / ".loopx/config/lark/requirements-alpha.json"
+    beta_cfg = project / ".loopx/config/lark/requirements-beta.json"
+    for path in (alpha_cfg, beta_cfg):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["material_review"] = {"enabled": True}
+        path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+
+    alpha_inbox = load_lark_event_inbox_config(project=project, config_path=alpha_cfg)["inbox_path"]
+    beta_inbox = load_lark_event_inbox_config(project=project, config_path=beta_cfg)["inbox_path"]
+    assert alpha_inbox is not None and beta_inbox is not None
+
+    def lookup(message_id: str, route_key: str | None = None) -> dict[str, Any]:
+        return read_routed_material_review(
+            project=project, config_path=config, message_id=message_id, route_key=route_key
+        )
+
+    ingest_routed_lark_event_inbox(
+        project=project,
+        config_path=config,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "message_id": "om_dup_invalid_check",
+                "content": "Material: route alpha",
+                "chat_id": alpha,
+                "sender_type": "user",
+            },
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "message_id": "om_dup_invalid_check",
+                "content": "Material: route beta",
+                "chat_id": beta,
+                "sender_type": "user",
+            },
+        ],
+        execute=True,
+    )
+    alpha_file = alpha_inbox / "om_dup_invalid_check.json"
+    beta_file = beta_inbox / "om_dup_invalid_check.json"
+    alpha_valid = alpha_file.read_bytes()
+    beta_valid = beta_file.read_bytes()
+
+    # 3) Two valid captures -> ambiguous_route.
+    ambiguous = lookup("om_dup_invalid_check")
+    assert ambiguous["ok"] is False
+    assert ambiguous["status"] == "ambiguous_route"
+
+    # 2) One valid + one invalid capture -> readback_unavailable (not ambiguous_route).
+    beta_file.write_text("{}", encoding="utf-8")
+    one_invalid = lookup("om_dup_invalid_check")
+    assert one_invalid["ok"] is False
+    assert one_invalid["status"] == "readback_unavailable"
+
+    # 1) Two invalid captures ("" and "{}") -> readback_unavailable (not ambiguous_route).
+    alpha_file.write_text("", encoding="utf-8")
+    both_invalid = lookup("om_dup_invalid_check")
+    assert both_invalid["ok"] is False
+    assert both_invalid["status"] == "readback_unavailable"
+    assert lookup("om_dup_invalid_check", route_key="requirements-alpha")["status"] == "readback_unavailable"
+    assert lookup("om_dup_invalid_check", route_key="requirements-beta")["status"] == "readback_unavailable"
+
+    # Mismatched message_id inside valid event JSON also fails closed as readback_unavailable.
+    alpha_file.write_bytes(alpha_valid)
+    mismatched_payload = json.loads(beta_valid.decode("utf-8"))
+    mismatched_payload["message_id"] = "om_other"
+    beta_file.write_text(json.dumps(mismatched_payload), encoding="utf-8")
+    assert lookup("om_dup_invalid_check")["status"] == "readback_unavailable"
+
+    # Restoring both valid captures brings back ambiguous_route.
+    beta_file.write_bytes(beta_valid)
+    assert lookup("om_dup_invalid_check")["status"] == "ambiguous_route"

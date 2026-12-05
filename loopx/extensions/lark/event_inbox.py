@@ -928,6 +928,23 @@ def inspect_material_review_capture_path(
     return _inspect_state_path(path, directory=False)
 
 
+def read_captured_material_review_event(
+    path: Path, message_id: str
+) -> tuple[Literal["readable", "missing", "unavailable"], dict[str, Any] | None]:
+    """Read and verify one captured Lark event JSON file without following symlinks."""
+    state = inspect_material_review_capture_path(path)
+    if state != "readable":
+        return state, None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        event = _event_from_payload(raw)
+        if event is None or event["message_id"] != message_id:
+            return "unavailable", None
+        return "readable", event
+    except (OSError, ValueError, TypeError):
+        return "unavailable", None
+
+
 def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, Any]:
     """Observe the event-bound decision; ledger commit and inbox ACK are separate facts."""
     if not MESSAGE_ID_PATTERN.fullmatch(message):
@@ -941,16 +958,12 @@ def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, A
         return {**result, "ok": False, "status": "inbox_unavailable"}
     inbox = config["inbox_path"]
     capture_file = inbox / f"{message}.json"
-    capture_state = inspect_material_review_capture_path(capture_file)
+    capture_state, event = read_captured_material_review_event(capture_file, message)
     if capture_state == "missing":
         return {**result, "status": "not_captured"}
-    if capture_state == "unavailable":
+    if capture_state == "unavailable" or event is None:
         return {**result, "ok": False, "status": "readback_unavailable"}
     try:
-        raw = json.loads(capture_file.read_text(encoding="utf-8"))
-        event = _event_from_payload(raw)
-        if event is None or event["message_id"] != message:
-            raise ValueError("captured event identity unavailable")
         # The writer saves the decision before the ACK. Read the ACK first to avoid
         # treating a concurrent successful settlement as an ACK without a receipt.
         processed_path = inbox / "processed.json"

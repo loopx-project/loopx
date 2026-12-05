@@ -17,9 +17,9 @@ from .event_inbox import (
     acknowledge_lark_event_inbox,
     ingest_lark_event_inbox,
     inspect_lark_event_inbox,
-    inspect_material_review_capture_path,
     load_lark_event_inbox_config,
     project_lark_event_inbox_urgency,
+    read_captured_material_review_event,
     read_material_review,
     settle_lark_event_inbox_material_review,
 )
@@ -287,7 +287,9 @@ def _scan_routed_inbox_matches(
             # instead of raising on a None path.
             continue
         available += 1
-        state = inspect_material_review_capture_path(inbox_path / f"{message_id}.json")
+        state, _ = read_captured_material_review_event(
+            inbox_path / f"{message_id}.json", message_id
+        )
         if state == "unavailable":
             unreadable += 1
         elif state == "readable":
