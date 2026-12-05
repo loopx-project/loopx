@@ -1234,9 +1234,12 @@ scopes. Duplicate full identities must be reconciled before board readback.
 Study provenance and case insights bind to this same identity. Dashboard run
 links retain the case; a legacy run-id-only link resolves only when unambiguous.
 Matched comparisons require compatible benchmark, study, case, model, primary
-metric, comparison protocol, score countability, and treatment fidelity. Exact
-protocol revisions remain visible as a warning even when a declared comparison
-protocol says an older credible score remains semantically comparable.
+metric, comparison protocol, score countability, and treatment fidelity. An
+Explore comparison using a control or treatment as its anchor requires qualified
+fidelity on both runs. A pending or failed anchor keeps its observed score and
+leaves the pair ineligible. Exact protocol revisions remain visible as a warning
+even when a declared comparison protocol says an older credible score remains
+semantically comparable.
 
 Metric comparisons preserve the raw `delta` (candidate value minus baseline
 value). When both metrics have positive totals, `delta_rate` determines improvement
@@ -1563,6 +1566,11 @@ A simple baseline/treatment study normally declares one two-level factor. A
 factorized study declares each factor independently and assigns every arm to one
 level of every factor.
 
+The study manifest fixes each arm's role. Uploads validate that binding when
+the manifest or run is registered, and dashboard readback applies the same check.
+Correct a conflicting historical run with a superseding upload for its original
+run identity, using the role supported by its execution evidence.
+
 Validate the public-safe manifest before producing upload records:
 
 ```bash
@@ -1666,6 +1674,12 @@ coverage, while delegating scores and matched comparisons to the experiment boar
 For a qualified Goal/LoopX four-arm study, pass the compact four-arm contract to
 reuse the existing factorial reducer.
 
+Arm `effort` summarizes selected score-countable runs. Arm `terminal_effort`
+sums reported duration, tokens, and estimated USD across closed runs, including
+failed and cancelled attempts. Each field's `measured_run_count` is relative to
+the arm's `terminal_run_count`. The observed sum covers measured runs only. It
+is null when no run reported the field or the sum exceeds the numeric range.
+
 ```bash
 loopx benchmark study-dashboard \
   --manifest-json <study-manifest.json> \
@@ -1689,6 +1703,48 @@ It requires no complete study or run-row upload and has no score authority.
 `loopx benchmark behavior-report` projects active findings through the existing
 local provider. See [the bilingual contract and workflow](../../../docs/reference/benchmark-behavior-findings.md)
 for the required fields, evidence boundary and revision commands.
+
+## Cross-benchmark Golden Cases curation and selection
+
+To avoid single-benchmark tunnel vision while preventing cherry-picking,
+`benchmark-toolkit` validates cross-benchmark `benchmark_golden_cases_catalog_v0`
+portfolios, distills case-level discrimination and concentration diagnostics from
+`experiment-board` history, and selects balanced multi-benchmark waves:
+
+```bash
+loopx benchmark golden-cases-validate \
+  --catalog-json benchmark/golden-cases/catalog.v0.json \
+  --require-balanced \
+  --format json
+
+loopx benchmark golden-cases-curate \
+  --goal-id <GOAL_ID> \
+  --catalog-json benchmark/golden-cases/catalog.v0.json \
+  --format json
+
+loopx benchmark golden-cases-select \
+  --catalog-json benchmark/golden-cases/catalog.v0.json \
+  --goal-id <GOAL_ID> \
+  --budget-tier short \
+  --max-cases 6 \
+  --format json
+```
+
+Each curated case declares its `benchmark_id`, `case_id`, `domain_axis`,
+`selection_role` (`uplift_discriminator`, `regression_sentinel`,
+`capability_probe`, or `fast_gate`), `budget_tiers` (`smoke`, `short`, `medium`,
+`long_horizon`), `harness_signal_axes`, `primary_metric`, `rationale`, and
+public-safe `historical_basis` with explicit `limitations`. Non-smoke selections
+with `max_cases >= 2` anchor both a `regression_sentinel` and an
+`uplift_discriminator` or `capability_probe` task (never letting `fast_gate`
+displace the second balanced role) unless `--allow-unbalanced-diagnostic` is
+explicitly passed; `claim_scope_recommendation` is `matched_study` only when the
+final selected wave is non-`smoke` and includes both role classes, otherwise
+`diagnostic_only`. In `golden-cases-curate`, catalog cases with only `planned`,
+`running`, or non-completed terminal rows remain in `untested_catalog_cases`
+with their board status counts until a `completed` or `score_countable` result
+exists. None of these read-only commands grant runner, launch, or score
+authority.
 
 ## Related commands
 

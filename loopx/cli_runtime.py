@@ -48,6 +48,7 @@ _REGISTRY_OPTIONAL_COMMANDS = frozenset(
 		"sync-global",
 		"uninstall-project",
 		"version",
+		"lark-bridge",
 		"workbench",
 		"host-mode-plan",
 		"migrate-local-state",
@@ -64,7 +65,7 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
 	"todo", "quota", "task-lease", "change-window", "delegation", "turn", "doctor", "commands", "version",
 	"bootstrap", "connect", "configure-goal", "start-goal", "bootstrap-command-pack",
 	"register-agent", "bind-agent-thread",
-	"authority-archive", "coordination-shadow", "extension", "slash-commands",
+	"authority-archive", "remote-authority", "coordination-shadow", "extension", "slash-commands", "workflow-skills",
 	"manager-inbox",
 	"agent-context", "agent-directory", "agent-capabilities",
 	"handoff", "handoff-mode",
@@ -81,7 +82,8 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
 # Retired from Core-only suppression once Explore CLI ships via RESEARCH_DISTRIBUTION.
 # Full-install selected commands bypass the eager full-CLI facade while
 # preserving standalone-core distribution checks and install-hint refusals.
-_WORKSPACE_COMMANDS = frozenset({"chat", "chat-endpoint", "dashboard"})
+_WORKSPACE_CHAT_COMMANDS = frozenset({"chat", "chat-endpoint", "dashboard"})
+_WORKSPACE_COMMANDS = _WORKSPACE_CHAT_COMMANDS | {"serve-status"}
 _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
 	{
 		"explore",
@@ -92,10 +94,13 @@ _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
 		"deepresearch",
 		"external-evidence",
 		"agent-turn-recall",
+		"upgrade-plan",
 	}
-) | _WORKSPACE_COMMANDS
+) | _WORKSPACE_CHAT_COMMANDS
 # Existing CLI vocabulary; this set chooses loading, not operation authority.
 _CAPABILITY_DISCOVERY_COMMANDS = frozenset({"list", "show"})
+_CORE_UPDATE_COMMANDS = frozenset({"update", "upgrade"})
+_CORE_BACKUP_COMMANDS = frozenset({"backup-state", "configuration-backup"})
 
 
 class LoopXArgumentParser(argparse.ArgumentParser):
@@ -107,12 +112,16 @@ class LoopXArgumentParser(argparse.ArgumentParser):
 
 
 class _SelectedParseRejected(Exception):
-	"""Signal that the complete parser must render the canonical diagnostic."""
+	"""A usage error from a command-specific parser."""
+
+	def __init__(self, parser: LoopXArgumentParser, message: str) -> None:
+		super().__init__(message)
+		self.parser = parser
 
 
 class _SelectedArgumentParser(LoopXArgumentParser):
 	def error(self, message: str) -> None:
-		raise _SelectedParseRejected(message)
+		raise _SelectedParseRejected(self, message)
 
 
 def report_json_text(payload: object) -> str:
@@ -198,6 +207,17 @@ def user_supplied_registry(argv: list[str] | None) -> bool:
 	return any(value == "--registry" or value.startswith("--registry=") for value in values)
 
 
+def _static_plan_batch_schema_request(args: argparse.Namespace) -> bool:
+	"""True when plan-batch --schema has no --text and reads no Goal state."""
+
+	return (
+		getattr(args, "command", None) == "todo"
+		and getattr(args, "todo_command", None) == "plan-batch"
+		and bool(getattr(args, "schema", False))
+		and getattr(args, "text", None) is None
+	)
+
+
 def resolve_cli_registry(
 	args: argparse.Namespace, raw_argv: list[str]
 ) -> tuple[Path, bool]:
@@ -218,12 +238,7 @@ def resolve_cli_registry(
 		# native-session scope; machine defaults keep their separate route owner.
 		if args.quota_command in {"context-project", "replan-view"} or has_explicit_context_read_source(args):
 			return registry_path, registry_was_configured
-	if (
-		args.command == "todo"
-		and getattr(args, "todo_command", None) == "plan-batch"
-		and getattr(args, "schema", False)
-		and getattr(args, "text", None) is None
-	):
+	if _static_plan_batch_schema_request(args):
 		# Static plan-batch schema reads no Goal or runtime-root state;
 		# option validation still runs in handle_todo_command.
 		return registry_path, registry_was_configured
@@ -247,7 +262,7 @@ def resolve_cli_registry(
 	if (
 		args.command == "resolve-agent-thread"
 		and not registry_was_configured
-		and not registry_path.exists()
+		and not _registry_path_exists(registry_path)
 	):
 		try:
 			runtime_root = (
@@ -278,7 +293,7 @@ def resolve_cli_registry(
 		and not (args.command == "canary" and not getattr(args, "goal_id", None))
 		and not project_register_uses_default_registry
 		and not registry_was_configured
-		and not registry_path.exists()
+		and not _registry_path_exists(registry_path)
 	):
 		try:
 			runtime_root = (
@@ -292,6 +307,23 @@ def resolve_cli_registry(
 		if fallback_registry.exists():
 			registry_path = fallback_registry
 	return registry_path, registry_was_configured
+
+
+def _registry_path_exists(registry_path: Path) -> bool:
+	"""Stop on an unsearchable registry directory instead of falling back to another registry.
+
+	Path.exists() raises for it before Python 3.14 and returns False from 3.14 on, so ask stat().
+	"""
+	try:
+		registry_path.stat()
+	except (FileNotFoundError, NotADirectoryError):
+		return False
+	except OSError as exc:
+		raise SystemExit(
+			f"Cannot inspect registry {registry_path} ({exc.strerror}). "
+			"Allow read access to it, or pass --registry explicitly."
+		) from exc
+	return True
 
 
 def enforce_native_controller_guard(args: argparse.Namespace) -> int | None:
@@ -449,8 +481,13 @@ def _handle_registry_inspection_command(
 
 
 def _build_selected_parser(command: str) -> LoopXArgumentParser:
-	parser, subparsers = build_cli_parser(parser_class=_SelectedArgumentParser)
-	if command == "workbench":
+	parser_class = LoopXArgumentParser if command in _CORE_UPDATE_COMMANDS else _SelectedArgumentParser
+	parser, subparsers = build_cli_parser(parser_class=parser_class)
+	if command in _CORE_UPDATE_COMMANDS:
+		from .cli_commands.support_control_update import register_update_command
+
+		register_update_command(subparsers, add_subcommand_format, standalone_core=True)
+	elif command == "workbench":
 		from .cli_commands.workbench import register_workbench_command
 
 		register_workbench_command(subparsers, add_subcommand_format)
@@ -536,6 +573,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 		from .cli_commands.agent_capabilities import register_agent_capabilities
 
 		register_agent_capabilities(subparsers, add_subcommand_format)
+	elif command == "remote-authority":
+		from .cli_commands.remote_authority import register_remote_authority_command
+
+		register_remote_authority_command(subparsers, add_subcommand_format)
 	elif command == "authority-archive":
 		from .cli_commands.authority_archive import register_authority_archive_command
 
@@ -552,6 +593,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 		from .cli_commands.slash_commands import register_slash_commands_command
 
 		register_slash_commands_command(subparsers, add_subcommand_format)
+	elif command == "workflow-skills":
+		from .cli_commands.workflow_skills import register_workflow_skills_command
+
+		register_workflow_skills_command(subparsers, add_subcommand_format)
 	elif command == "doctor":
 		from .cli_commands.doctor import register_doctor_command
 
@@ -624,6 +669,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 		from .capabilities.external_research.cli import register_external_evidence_commands
 
 		register_external_evidence_commands(subparsers, add_subcommand_format)
+	elif command == "upgrade-plan":
+		from .cli_commands.support_control_promotion import register_promotion_control_commands
+
+		register_promotion_control_commands(subparsers, add_subcommand_format)
 	elif command in _WORKSPACE_COMMANDS:
 		from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
 
@@ -645,6 +694,7 @@ def _dispatch_common_command(
 
 		return handle_start_goal_command(
 			args, print_payload, runtime_root_arg=args.runtime_root,
+			explicit_registry=registry_path if registry_was_configured else None,
 		)
 	if args.command in {"bootstrap-command-pack", "agent-onboard"}:
 		from .cli_commands.starter_bootstrap import (
@@ -689,6 +739,8 @@ def _dispatch_common_command(
 
 		return handle_host_mode_plan_command(
 			args, output_format=output_format, print_payload=print_payload,
+			registry_path=registry_path if registry_was_configured else None,
+			runtime_root=args.runtime_root,
 		)
 	if args.command == "heartbeat-prompt":
 		from .cli_commands.support_control_heartbeat import handle_heartbeat_prompt_command
@@ -733,6 +785,32 @@ def _dispatch_common_command(
 	if args.command in PROJECT_LIFECYCLE_COMMANDS:
 		from .cli_commands.project_lifecycle import handle_project_lifecycle_command
 		from .cli_rollout import append_cli_rollout_event
+		if args.command == "refresh-state":
+			from .control_plane.runtime.runtime_projection_route import resolve_goal_command_source
+
+			try:
+				lifecycle_registry = None
+				if args.execution_loss_closeout and not args.runtime_root:
+					from .control_plane.projects.registry_codec import load_project_registry
+
+					lifecycle_registry = load_project_registry(registry_path)
+				registry_path, args.runtime_root = resolve_goal_command_source(
+					registry_path, args.runtime_root, args.goal_id, registry=lifecycle_registry,
+				)
+			except (OSError, RuntimeError, ValueError) as exc:
+				from .presentation.renderers.state_refresh_markdown import render_state_refresh_markdown
+
+				print_payload(
+					{
+						"ok": False, "registry": str(registry_path), "runtime_root": args.runtime_root,
+						"goal_id": args.goal_id, "classification": args.classification,
+						"appended": False, "dry_run": bool(args.dry_run), "error": str(exc),
+						"external_sink_delivery_authorized": False,
+					},
+					output_format(args),
+					render_state_refresh_markdown,
+				)
+				return 1
 		if args.command != "refresh-state" or getattr(args, "execution_loss_closeout", False):
 			return handle_project_lifecycle_command(
 				args, registry_path=registry_path, print_payload=print_payload,
@@ -776,6 +854,12 @@ def _dispatch_common_command(
 		return handoff_handler(
 			args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
 			output_format=output_format, print_payload=print_payload,
+		)
+	if args.command == "remote-authority":
+		from .cli_commands.remote_authority import handle_remote_authority_command
+
+		return handle_remote_authority_command(
+			args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
 		)
 	if args.command == "authority-archive":
 		from .cli_commands.authority_archive import handle_authority_archive_command
@@ -902,6 +986,23 @@ def _dispatch_common_command(
 			print_payload=print_payload,
 		)
 	if args.command == "todo":
+		if getattr(args, "goal_id", None) and not _static_plan_batch_schema_request(args):
+			from .control_plane.runtime.runtime_projection_route import resolve_goal_command_source
+
+			try:
+				registry_path, args.runtime_root = resolve_goal_command_source(
+					registry_path, args.runtime_root, args.goal_id,
+				)
+			except ValueError as exc:
+				from .cli_commands.todo_event import todo_error_payload
+				from .control_plane.todos.markdown import render_todo_markdown
+
+				print_payload(
+					todo_error_payload(args, exc, registry_path=registry_path, runtime_root_arg=args.runtime_root),
+					output_format(args),
+					render_todo_markdown,
+				)
+				return 1
 		if args.todo_command == "list":
 			from .cli_commands.todo_list import handle_todo_list_command
 			from .cli_rollout import append_cli_rollout_event
@@ -997,6 +1098,15 @@ def dispatch_common_command(
 
 
 def _dispatch_selected(args: argparse.Namespace, raw_argv: list[str]) -> int:
+	if args.command not in _WORKSPACE_COMMANDS and args.command not in {"version", "workbench"}:
+		from .control_plane.effect_runtime import effect_runtime_request_scope
+
+		with effect_runtime_request_scope():
+			return _dispatch_selected_body(args, raw_argv)
+	return _dispatch_selected_body(args, raw_argv)
+
+
+def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> int:
 	from .usage_ping import select_operation
 	select_operation(args)
 	args.format = resolve_global_output_format(args)
@@ -1009,6 +1119,10 @@ def _dispatch_selected(args: argparse.Namespace, raw_argv: list[str]) -> int:
 		from .cli_commands.workbench import handle_workbench_command
 
 		result = handle_workbench_command(args, print_payload=print_payload, output_format=output_format)
+	elif args.command == "workflow-skills":
+		from .cli_commands.workflow_skills import handle_workflow_skills_command
+
+		result = handle_workflow_skills_command(args, print_payload=print_payload, output_format=output_format)
 	elif args.command in _REGISTRY_INSPECTION_COMMANDS:
 		from .registry import (
 			inspect_registry, inspect_registry_boundary,
@@ -1035,6 +1149,15 @@ def _dispatch_selected(args: argparse.Namespace, raw_argv: list[str]) -> int:
 			args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
 			output_format=output_format, print_payload=print_payload,
 		)
+	elif args.command in _CORE_UPDATE_COMMANDS:
+		from .cli_commands.support_control_update import handle_update_command
+
+		result = handle_update_command(
+			args, registry_path=registry_path,
+			registry_was_supplied=user_supplied_registry(raw_argv),
+			output_format=output_format, print_payload=print_payload,
+			standalone_core=True,
+		)
 	elif args.command == "heartbeat-prequota":
 		from .cli_commands.support_control_heartbeat import handle_heartbeat_prequota_command
 
@@ -1050,6 +1173,15 @@ def _dispatch_selected(args: argparse.Namespace, raw_argv: list[str]) -> int:
 		result = handle_history_command(
 			args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
 			print_payload=print_payload,
+		)
+	elif args.command in _CORE_BACKUP_COMMANDS:
+		if args.command == "backup-state":
+			from .cli_commands.support_control_backup import handle_backup_state_command as handle_backup
+		else:
+			from .cli_commands.configuration_backup import handle_configuration_backup as handle_backup
+
+		result = handle_backup(
+			args, registry_path=registry_path, print_payload=print_payload, output_format=output_format,
 		)
 	elif args.command == "benchmark":
 		from .cli_commands.benchmark_dispatch import handle_benchmark_command
@@ -1081,6 +1213,12 @@ def _dispatch_selected(args: argparse.Namespace, raw_argv: list[str]) -> int:
 		result = handle_pr_review_command(
 			args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
 			runtime_root=effective_runtime_root(registry_path, args.runtime_root) if registry_path.exists() else None,
+		)
+	elif args.command == "upgrade-plan":
+		from .cli_commands.support_control_promotion import handle_promotion_control_command
+
+		result = handle_promotion_control_command(
+			args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
 		)
 	elif args.command in _WORKSPACE_COMMANDS:
 		from .cli_commands.support_control import handle_support_control_command
@@ -1130,7 +1268,7 @@ def _available_selected_commands() -> frozenset[str]:
 	from .capabilities.issue_fix.catalog_entry import issue_fix_workflow_installed
 	from .capabilities.pr_review_queue.catalog_entry import pull_request_review_installed
 
-	commands = set(_SELECTED_COMMANDS)
+	commands = set(_SELECTED_COMMANDS | _CORE_UPDATE_COMMANDS)
 	if benchmark_toolkit_installed(builtin_cli_present=False):
 		commands.add("benchmark")
 	if agent_turn_recall_installed(builtin_cli_present=False):
@@ -1175,7 +1313,6 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
 		WORKSPACE_DISTRIBUTION,
 		(
 			"loopx.chat",
-			"loopx.chat_loopx_mode",
 			"loopx.chat_manager",
 			"loopx.chat_runtime",
 			"loopx.chat_server",
@@ -1196,6 +1333,7 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
 		resources=(
 			"loopx/chat/endpoints.py",
 			"loopx/chat/lark_api.py",
+			"loopx/chat/loopx_mode.py",
 			"loopx/control_plane/collaboration/steward_reports.ts",
 		),
 	)
@@ -1342,9 +1480,28 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 				"this command is unavailable in the standalone core; "
 				"install the matching loopx-workspace wheel in this environment"
 			)
-		from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
+		if command == "serve-status":
+			from .cli_commands.support_control import register_serve_status_command
 
-		register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
+			register_serve_status_command(subparsers)
+		else:
+			from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
+
+			register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
+		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
+	if command in _CORE_BACKUP_COMMANDS and _standalone_core():
+		from importlib.util import find_spec
+
+		# A complete CLI supplied alongside Core still owns its grammar and diagnostics.
+		if find_spec("loopx.cli") is not None:
+			return _run_full_cli(raw_argv)
+		parser, subparsers = build_cli_parser()
+		if command == "backup-state":
+			from .cli_commands.support_control_backup import register_backup_state_command as register_backup
+		else:
+			from .cli_commands.configuration_backup import register_configuration_backup as register_backup
+
+		register_backup(subparsers, add_subcommand_format)
 		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 	if command == "version":
 		version_exports = sys.modules.get("loopx.cli_commands")
@@ -1359,6 +1516,9 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 	if command == "history" and "loopx.cli" in sys.modules:
 		# An explicitly loaded facade keeps its existing handler/renderer bindings.
 		return _run_full_cli(raw_argv)
+	if command in _CORE_UPDATE_COMMANDS and _standalone_core():
+		args = parse_cli_args(_build_selected_parser(command), raw_argv)
+		return _dispatch_selected(args, raw_argv)
 	if command in _SELECTED_COMMANDS or (
 		command in _FULL_INSTALL_SELECTED_COMMANDS and not _standalone_core()
 	):
@@ -1366,18 +1526,19 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 			args = parse_cli_args(_build_selected_parser(command), raw_argv)
 		except _SelectedParseRejected:
 			return _run_full_cli(raw_argv)
+		if command == "capability" and args.capability_command == "inspect" and _standalone_core():
+			return _dispatch_selected(args, raw_argv)
 		if command == "history" and args.history_action is not None and not _standalone_core():
 			# Select ordinary reads; maintenance keeps its complete original route.
 			return _run_full_cli(raw_argv)
-		if command == "capability":
-			if args.capability_command not in _CAPABILITY_DISCOVERY_COMMANDS:
-				return _run_full_cli(raw_argv)
-			try:
-				return _dispatch_selected(args, raw_argv)
-			except _SelectedParseRejected:
-				# Catalog/manifest refusals use their canonical argparse diagnostic.
-				return _run_full_cli(raw_argv)
-		return _dispatch_selected(args, raw_argv)
+		if command == "capability" and args.capability_command not in _CAPABILITY_DISCOVERY_COMMANDS:
+			return _run_full_cli(raw_argv)
+		try:
+			return _dispatch_selected(args, raw_argv)
+		except _SelectedParseRejected as exc:
+			# The handler already selected the parser that owns the diagnostic.
+			# Render its usage without loading the facade or invoking the handler again.
+			LoopXArgumentParser.error(exc.parser, str(exc))
 	return _run_full_cli(raw_argv)
 
 

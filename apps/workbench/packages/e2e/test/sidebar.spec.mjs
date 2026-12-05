@@ -2,7 +2,7 @@
 // section's "+" files the new thread into that section right away.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
+import { startDaemon, openUi, api, launchBrowser, startNewThread } from '../harness.mjs';
 
 let daemon;
 let browser;
@@ -36,7 +36,7 @@ test("the project group's + starts a thread with that directory pre-filled", asy
   // A group only exists once a thread runs there; make one over the API.
   await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir }) });
   await page.reload();
-  await page.locator('.sidebar').getByRole('button', { name: '新对话', exact: true }).waitFor({ timeout: 10_000 });
+  await page.locator('.sidebar').getByRole('button', { name: '新建', exact: true }).waitFor({ timeout: 10_000 });
   await pickPi();
   const name = (await page.locator('.group-name').first().innerText()).trim();
   await page.locator('.thread-group .group-add').first().hover();
@@ -60,7 +60,7 @@ test("the project group's + starts a thread with that directory pre-filled", asy
 test("the section group's + files the new thread into the section", async () => {
   const section = await (await api(daemon, '/api/sections', { method: 'POST', body: JSON.stringify({ name: '支付重构' }) })).json();
   await page.reload();
-  await page.locator('.sidebar').getByRole('button', { name: '新对话', exact: true }).waitFor({ timeout: 10_000 });
+  await page.locator('.sidebar').getByRole('button', { name: '新建', exact: true }).waitFor({ timeout: 10_000 });
   await pickPi();
 
   const group = page.locator('.thread-group', { hasText: '支付重构' });
@@ -95,7 +95,7 @@ test('search sits behind a button, and Escape puts it away', async () => {
 
 test('the settings button holds what is not an everyday thing, and signing out asks first', async () => {
   const list = page.locator('.sidebar');
-  for (const name of ['LoopX 管家', '新对话', '搜索对话', '配置']) {
+  for (const name of ['LoopX 管家', '新建', '搜索对话', '配置']) {
     assert.equal(await list.getByRole('button', { name, exact: true }).isVisible(), true, name);
   }
   assert.equal(await list.getByRole('button', { name: '已归档', exact: true }).count(), 0);
@@ -125,7 +125,7 @@ test('an open thread names its agent and directory in the top bar, not on the co
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.composer-context').count(), 0, 'the strip is only for choosing, before the thread exists');
 
-  await page.locator('.sidebar').getByRole('button', { name: '新对话', exact: true }).click();
+  await startNewThread(page);
   await page.locator('.composer-context .context-btn').first().waitFor();
 });
 
@@ -173,4 +173,66 @@ test("her conversation is reached through her, not listed again among the thread
   await page.getByText('收到「hello」', { exact: false }).waitFor({ timeout: 15_000 });
   assert.equal(await page.locator('.chat-composer textarea').getAttribute('placeholder'), '跟助手说…');
   assert.equal(await sidebar.locator('.side-link.active', { hasText: '助手' }).count(), 1, 'her row stands for her conversation too');
+});
+
+test('leaving activity view (bell off) expands collapsed project/branch and scrolls to the currently viewed thread', async () => {
+  const { mkdirSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const topDir = join(daemon.workdir, 'proj-top');
+  const lowerDir = join(daemon.workdir, 'proj-target');
+  mkdirSync(topDir, { recursive: true });
+  mkdirSync(lowerDir, { recursive: true });
+
+  // Create target parent + grouped forked child in lowerDir first (older), then enough threads in topDir so lowerDir sits below the fold.
+  const lead = await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: lowerDir, title: '主线目标会话' }) })).json();
+  const child = await (await api(daemon, `/api/threads/${lead.id}/fork`, {
+    method: 'POST',
+    body: JSON.stringify({ grouped: true, lightweight: true, forkKind: 'handoff', forkTag: '子分支接力', firstMessage: '子分支第一句' }),
+  })).json();
+  for (let i = 0; i < 18; i++) {
+    await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: topDir, title: `顶部占位会话 ${i}` }) });
+  }
+
+  // Use a compact height so .sidebar-scroll genuinely overflows.
+  await page.setViewportSize({ width: 1280, height: 640 });
+  await openUi(page, daemon);
+  const sidebar = page.locator('.sidebar');
+  const targetGroup = sidebar.locator('.thread-group', { has: page.locator('.group-name', { hasText: 'proj-target' }) });
+  await targetGroup.waitFor({ timeout: 10_000 });
+
+  // Collapse the target project folder in project view, then switch to bell (activity) view and select the grouped forked child.
+  await targetGroup.locator('.group-head').click();
+  assert.equal(await targetGroup.locator('.group-head').getAttribute('aria-expanded'), 'false');
+
+  const bell = sidebar.getByRole('button', { name: '按活动查看' });
+  await bell.click();
+  assert.equal(await bell.getAttribute('aria-pressed'), 'true');
+  const childToggle = sidebar.locator('.handover-group', { hasText: '主线目标会话' }).locator('.handover-toggle');
+  if (await childToggle.getAttribute('aria-expanded') === 'false') await childToggle.click();
+  const childInActivity = sidebar.locator(`.handover-member[data-thread-id="${child.id}"]`);
+  await childInActivity.waitFor({ timeout: 10_000 });
+  await childInActivity.click();
+
+  // Manually fold the branch drawer too, scroll sidebar back to top, then turn the bell OFF.
+  await childToggle.click();
+  assert.equal(await childToggle.getAttribute('aria-expanded'), 'false');
+  await sidebar.locator('.sidebar-scroll').evaluate((el) => { el.scrollTop = 0; });
+  await bell.click();
+  assert.equal(await bell.getAttribute('aria-pressed'), 'false');
+
+  // Both the collapsed project folder and the manually folded branch drawer auto-expand, and the active branch is scrolled into view.
+  assert.equal(await targetGroup.locator('.group-head').getAttribute('aria-expanded'), 'true');
+  const revealed = sidebar.locator(`.handover-member.active[data-thread-id="${child.id}"]`);
+  await revealed.waitFor({ state: 'visible', timeout: 10_000 });
+  const pos = await page.evaluate((id) => {
+    const scroller = document.querySelector('.sidebar-scroll');
+    const el = scroller?.querySelector(`[data-thread-id="${id}"]`);
+    if (!scroller || !el) return null;
+    const s = scroller.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    return { scrollTop: scroller.scrollTop, sTop: s.top, sBottom: s.bottom, rTop: r.top, rBottom: r.bottom };
+  }, child.id);
+  assert.ok(pos, 'revealed thread element must be mounted inside .sidebar-scroll');
+  assert.ok(pos.scrollTop > 0, `expected sidebar to scroll down, got scrollTop=${pos.scrollTop}`);
+  assert.ok(pos.rTop >= pos.sTop - 1 && pos.rBottom <= pos.sBottom + 1, `expected active branch in viewport, got ${JSON.stringify(pos)}`);
 });

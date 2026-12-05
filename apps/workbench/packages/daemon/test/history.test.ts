@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.js';
 import type { EventType } from '../src/events.js';
+import type { HistoryEvent } from '../src/history.js';
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'loochat-history-'));
@@ -104,6 +105,7 @@ test('history HTTP APIs validate scope/cursors and SSE catches up lightly then s
   const base = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`;
   const headers = { Authorization: 'Bearer history-test-token' };
   const request = (path: string) => fetch(base + path, { headers });
+  const controller = new AbortController();
   try {
     f.add('a', 'turn.started', { text: 'question' });
     f.add('a', 'tool.start', { id: 'x', input: { private: true }, title: 'run' });
@@ -128,28 +130,59 @@ test('history HTTP APIs validate scope/cursors and SSE catches up lightly then s
       (manager as any).emitThreadEvent('thread', 'gap', 'tool.end', { id: 'gap-tool', output: 'GAP_OUTPUT', status: 'completed' });
       return snapshot;
     };
-    const controller = new AbortController();
-    const stream = await fetch(base + '/api/threads/thread/stream?view=history&after=0', { headers, signal: controller.signal });
+    const stream = await fetch(base + '/api/threads/thread/stream?view=history&after=0', {
+      headers,
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+    });
+    assert.equal(stream.status, 200);
     const reader = stream.body!.getReader();
-    const first = new TextDecoder().decode((await reader.read()).value);
-    assert.ok(first.includes('history.reset'));
-    assert.ok(first.includes('answer'));
-    assert.ok(!first.includes('private output'));
-    let gap = first;
-    while (!gap.includes('GAP_OUTPUT')) gap += new TextDecoder().decode((await reader.read()).value);
-    assert.equal(gap.split('GAP_OUTPUT').length - 1, 1);
-    assert.ok(gap.includes('GAP_INPUT'));
+    const decoder = new TextDecoder();
+    let pending = '';
+    // A read can yield the connection comment alone or part of an event.
+    async function nextEvent(): Promise<HistoryEvent> {
+      for (;;) {
+        const end = pending.indexOf('\n\n');
+        if (end < 0) {
+          const { value, done } = await reader.read();
+          assert.ok(!done, 'stream ended before the next history event');
+          pending += decoder.decode(value, { stream: true });
+          continue;
+        }
+        const frame = pending.slice(0, end);
+        pending = pending.slice(end + 2);
+        if (frame.startsWith(':')) continue;
+        const [id, name, payload] = frame.split('\n');
+        assert.ok(payload?.startsWith('data: '));
+        const event = JSON.parse(payload.slice(6)) as HistoryEvent;
+        assert.equal(id, `id: ${event.seq}`);
+        assert.equal(name, `event: ${event.type}`);
+        return event;
+      }
+    }
+    async function nextTurn(turn: string) {
+      const events = [await nextEvent(), await nextEvent(), await nextEvent()];
+      assert.deepEqual(events.map(event => [event.turnId, event.type]),
+        [[turn, 'turn.started'], [turn, 'tool.start'], [turn, 'tool.end']]);
+      return events;
+    }
+    const reset = await nextEvent();
+    assert.equal(reset.type, 'history.reset');
+    assert.match(JSON.stringify(reset.data), /answer/);
+    assert.doesNotMatch(JSON.stringify(reset.data), /private output/);
+    const gap = await nextTurn('gap');
+    assert.deepEqual(gap[1].data.input, { command: 'GAP_INPUT' });
+    assert.equal(gap[2].data.output, 'GAP_OUTPUT');
     // The initial history omits outputs; an uninterrupted connection receives them in full.
     (manager as any).emitThreadEvent('thread', 'live', 'turn.started', { text: 'next' });
     (manager as any).emitThreadEvent('thread', 'live', 'tool.start', { id: 'live-tool', input: { command: 'LIVE_INPUT' } });
     (manager as any).emitThreadEvent('thread', 'live', 'tool.end', { id: 'live-tool', status: 'completed', output: 'LIVE_OUTPUT' });
-    let live = '';
-    while (!live.includes('LIVE_OUTPUT')) live += new TextDecoder().decode((await reader.read()).value);
-    assert.ok(live.includes('event: tool.start'));
-    assert.ok(live.includes('LIVE_INPUT'));
-    assert.ok(live.includes('event: tool.end'));
-    controller.abort();
+    const live = await nextTurn('live');
+    assert.deepEqual(live[1].data.input, { command: 'LIVE_INPUT' });
+    assert.equal(live[2].data.output, 'LIVE_OUTPUT');
+    assert.deepEqual([...gap, ...live].map(event => event.seq),
+      [1, 2, 3, 4, 5, 6].map(offset => reset.seq + offset));
   } finally {
+    controller.abort();
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
     f.close(); rmSync(dir, { recursive: true, force: true });
@@ -405,4 +438,31 @@ test('a forward read pages a conversation from its beginning, eight turns at a t
     assert.equal(newest.hasOlder, true);
     assert.equal(newest.hasNewer, undefined);
   } finally { f.close(); }
+});
+
+test('partitionHistory matches cancelled timeline: trailing text stays in summary while earlier notes stay in work', async () => {
+  const { partitionHistory } = await import('../src/history.js');
+  const ev = (seq: number, type: string, data: Record<string, unknown>, turnId: string) =>
+    ({ threadId: 'thread', seq, turnId, type, ts: `2026-11-30T07:00:${String(seq).padStart(2, '0')}.000Z`, data });
+
+  // Turn A: intermediate note before a tool, then cancelled with no trailing text -> note stays inside work block.
+  const noTrailing = partitionHistory([
+    ev(1, 'turn.started', { text: 'a' }, 'A'),
+    ev(2, 'message.delta', { text: 'earlier note' }, 'A'),
+    ev(3, 'history.tool.start', { id: 'c1', kind: 'execute' }, 'A'),
+    ev(4, 'turn.done', { stopReason: 'cancelled' }, 'A'),
+  ]);
+  assert.ok(!noTrailing.summary.some(e => e.type === 'message.delta'), 'earlier note must not be promoted out of a cancelled work block');
+  assert.ok(noTrailing.blocks.get(3)!.some(e => e.type === 'message.delta' && e.data.text === 'earlier note'));
+
+  // Turn B: trailing text emitted after a tool, then cancelled -> trailing text stays in summary, not work block.
+  const withTrailing = partitionHistory([
+    ev(10, 'turn.started', { text: 'b' }, 'B'),
+    ev(11, 'history.tool.start', { id: 'c2', kind: 'other' }, 'B'),
+    ev(12, 'message.delta', { text: 'trailing report' }, 'B'),
+    ev(13, 'history.tool.end', { id: 'c2', status: 'completed' }, 'B'),
+    ev(14, 'turn.done', { stopReason: 'cancelled' }, 'B'),
+  ]);
+  assert.ok(withTrailing.summary.some(e => e.type === 'message.delta' && e.data.text === 'trailing report'));
+  assert.ok(!withTrailing.blocks.get(11)!.some(e => e.type === 'message.delta'));
 });

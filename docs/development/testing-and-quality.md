@@ -111,14 +111,14 @@ golden 来让测试通过。
 ### State Composition Qualification / 状态组合验证
 
 For a change spanning domain machines, select a bounded journey under the
-[composition verification RFC](../architecture/rfcs/composable-state-machines-recovery-verification-v0.md).
+[composition verification RFC](../architecture/rfcs/verify-tree-v0.md).
 Reuse the quality catalog and existing validation matrix. Record independent
 invariants, explored actor/resource counts and trace bounds, fault orderings,
 real-entrypoint/readback evidence and conditional progress assumptions. A
 bounded sequence check is not an unbounded liveness proof. Existing deterministic
 checks, real-backend gates and required validation remain in force.
 
-跨领域状态机变更沿[组合验证 RFC](../architecture/rfcs/composable-state-machines-recovery-verification-v0.zh-CN.md)
+跨领域状态机变更沿[组合验证 RFC](../architecture/rfcs/verify-tree-v0.zh-CN.md)
 选择有界旅程，复用 quality catalog 与已有验证矩阵。记录独立不变量、探索的 actor／
 resource 数与轨迹上限、故障顺序、真实入口／回读证据及有条件推进前提。既有确定性检查、真实后端门禁与必需验证继续适用。
 
@@ -816,13 +816,19 @@ active users and recoverable dependency definitions. Keep this an explicit maint
 `npm run typecheck:control-plane` discovers all TypeScript sources under
 `loopx/control_plane/` and `loopx/zcode_goal_mode/`, including standalone bridges
 launched from Python and control-plane test drivers. New source files in these
-owners need no per-file compiler registration. Tests and examples retain their
-explicit compile entries; `npm run test:control-plane` separately discovers and executes
+owners need no per-file compiler registration. All TypeScript tests under
+`tests/control_plane_ts/` and examples under `examples/coordination/` are included
+by default. The explicit legacy test exclusions in `tsconfig.control-plane.json`
+remain outside this typecheck until their existing errors are fixed; the coverage
+test bounds that list and checks its ordering, uniqueness and paths.
+`npm run test:control-plane` separately discovers and executes
 `tests/control_plane_ts/*.test.ts`.
 
 `npm run typecheck:control-plane` 按既有目录发现全部控制面与 ZCode TypeScript
 源码，包含 Python 启动的独立桥接入口和控制面测试驱动；新增源码无需逐个登记。
-测试与示例仍保留显式编译范围，不代表全部 TypeScript 测试均已通过类型检查；
+`tests/control_plane_ts/` 下的全部 TypeScript 测试及 `examples/coordination/`
+下的示例默认纳入类型检查。`tsconfig.control-plane.json` 中显式排除的历史测试，
+仍需修复已有类型错误后再纳入；覆盖测试约束该列表的数量上限、排序、唯一性和路径。
 `npm run test:control-plane` 另行发现并运行 `tests/control_plane_ts/*.test.ts`。
 
 Run from the repository or dedicated worktree root with `uv`. The project's
@@ -1050,7 +1056,7 @@ queue 必须通过静态准入；纯前端仍保留明确的后端豁免。定�
 完整 collection 中。File authority、mypy 和 CLI 输出预算移到 `kernel-contracts`；
 两个 kernel 通道仍由既有 `checks` 汇总要求通过。
 
-The Linux suite uses six hosted runners with two xdist workers each.
+The Linux suite uses six hosted runners with three xdist workers each.
 `pytest-split` partitions the complete collection using `least_duration`;
 without a timing file, tests have equal weight and alternate between shards.
 Lint, type checks, and the CLI budget run separately. The required `pytest`
@@ -1087,7 +1093,7 @@ successfully; test jobs receive no Sonar secret. The trigger is the union of
 the former Python and Sonar paths. Client-only PRs use the exemption above;
 Sonar-configuration changes remain full, including on forks without a token.
 
-Linux 全套测试分到六台 hosted runner，每台保留两个 xdist worker。`pytest-split`
+Linux 全套测试分到六台 hosted runner，每台使用三个 xdist worker。`pytest-split`
 按完整 collection 分片；没有历史耗时时，等权测试交替分配。lint、类型检查和 CLI
 预算独立执行。必需的 `pytest` 汇总检查会拒绝失败／跳过的分片和缺失的 coverage，
 合并后再执行原有 19.6% 门槛；不要求单个分片达到全套覆盖率。coverage 使用相对路径，
@@ -1808,9 +1814,11 @@ reference would change its consumer contract. Calibrate only this regression
 ceiling to 9,336, retaining the former 694 characters of headroom. Compare
 complete authoring bounds and parsed semantic-closeout arguments with the
 original admitted contract; recovery specializes the completed Task's boundary.
-Spend and settled
-recovery keep their 2,000-character ceilings. This preserves useful guidance.
-Candidate measurements must still pass.
+Spend and settled recovery have a 2,000-character ceiling. The later base
+emitted 9,466 writeback characters on both providers. Once an auxiliary poll
+has committed, its recovery guidance now directs settlement of the original
+advancement and leaves monitor-poll instructions on the ordinary path. The
+matched recovery output is 9,085 characters against the 9,336 ceiling.
 
 辅助 Monitor 的恢复夹具用缩进 JSON 测量完整的原始 writeback 步骤，File 与 SQLite
 均使用固定宽度的临时路由。发布基线均为 8,642 字符，原 7,500 字符回归上限的失败
@@ -1818,7 +1826,22 @@ Candidate measurements must still pass.
 判断、原始身份和命令。删除这些义务或给这段小型恢复指令另加引用都会改变消费
 合同，因此只将该回归上限校准为 9,336，保留原 694 字符余量，并与最初准入合同
 逐字段比较完整 authoring 约束与解析后的 semantic-closeout 命令参数；恢复步骤保留
-已完成 Task 所需的具体结算边界。spend 和 settled 恢复仍受 2,000 字符上限约束。候选版仍须重新测量并通过检查。
+已完成 Task 所需的具体结算边界。spend 和 settled 恢复的上限是 2,000 字符。
+后续基线的两种后端均输出 9,466 字符。辅助轮询提交后，恢复指令引导原推进轮结算，
+轮询指令由普通路径提供。同条件下恢复输出为 9,085 字符，上限为 9,336。
+
+The auxiliary Monitor recovery projection is built beside the existing
+settlement readback. A committed poll keeps the short guidance that names the
+original advancement Todo and confirms that neither refresh nor spend is
+required; a plain advancement plan omits the unrelated Monitor clauses, while
+ordinary Monitor plans retain them. The File and SQLite fixtures remain below
+the 9,336-character recovery ceiling, preserve the original identity, commands
+and Vision authoring, and replay one settlement.
+
+辅助 Monitor 的恢复投影与既有结算读回放在一起。已提交的巡检保留短指引，明确指出
+原推进 Todo 且无需刷新或扣额；普通推进计划省去无关的 Monitor 条件，普通 Monitor
+计划仍保留这些条件。File 和 SQLite 夹具都低于 9,336 字符恢复上限，并保留原身份、
+命令、Vision 编写约束及一次结算重放。
 
 Native progressive-context qualification found an existing default-output
 budget failure: immutable base `fb331f45c` and candidate `edbd56b14` both emit

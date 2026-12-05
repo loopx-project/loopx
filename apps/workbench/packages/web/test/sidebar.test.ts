@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ExternalSession, Section, Thread } from '../src/api.js';
-import { boardStage, buildActivity, buildMerged, buildSidebar, clampSidebarWidth, externalThreadRow, forkGroupsByRoot, isLoopxRow, markTerms, ownRows, navOverflow, defaultSidebarWidth, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, snoozeTimeLabel, taggedAgents, threadAttention, withExternalSessions, type HostSource } from '../src/sidebar.js';
+import { boardStage, buildActivity, buildMerged, buildSidebar, clampSidebarWidth, externalThreadRow, forkGroupsByRoot, isLoopxRow, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, snoozeTimeLabel, taggedAgents, threadAttention, withExternalSessions, type HostSource } from '../src/sidebar.js';
 import { threadMark } from '../src/notices.js';
 
 let clock = 0;
@@ -379,4 +379,34 @@ test('grouped forks fold under their root while orphan forks stay visible at top
   const items = map.get(root.id) ?? [];
   assert.equal(items.length, 2);
   assert.deepEqual(items.map((i) => i.thread.id), [forkB.id, forkA.id]);
+});
+
+test('locateThreadInSidebar finds direct threads, forked branches, team members, and done threads', () => {
+  const pinned = thread('pin-1', { pinned: true });
+  const inSection = thread('sec-1', { sectionId: 's1' });
+  const projectLead = thread('proj-lead', { cwd: '/work/alpha', cwdReal: '/work/alpha' });
+  const projectFork = thread('proj-fork', { cwd: '/work/alpha', cwdReal: '/work/alpha', forkGroup: projectLead.id, forkKind: 'handoff' });
+  const projectMember = thread('proj-member', { cwd: '/work/alpha', cwdReal: '/work/alpha' });
+  const scratchThread = thread('scratch-1', { scratch: true, cwd: '/data/scratch/1' });
+  const doneLead = thread('done-1', { doneAt: '2026-11-30T00:00:00Z' });
+  const doneFork = thread('done-fork', { forkGroup: doneLead.id, forkKind: 'fork' });
+
+  const model = buildSidebar(
+    [pinned, inSection, projectLead, scratchThread, doneLead],
+    sections,
+    '',
+  );
+  const forks = forkGroupsByRoot([projectLead, projectFork, doneLead, doneFork]);
+  const members = new Map<string, Thread[]>([[projectLead.id, [projectMember]]]);
+
+  assert.deepEqual(locateThreadInSidebar(model, pinned.id, members, forks), { groupKey: 'pinned', parallelParentId: null, inDone: false });
+  assert.deepEqual(locateThreadInSidebar(model, inSection.id, members, forks), { groupKey: 'section:s1', parallelParentId: null, inDone: false });
+  assert.deepEqual(locateThreadInSidebar(model, projectLead.id, members, forks), { groupKey: 'project:/work/alpha', parallelParentId: null, inDone: false });
+  assert.deepEqual(locateThreadInSidebar(model, projectFork.id, members, forks), { groupKey: 'project:/work/alpha', parallelParentId: projectLead.id, inDone: false });
+  assert.deepEqual(locateThreadInSidebar(model, projectMember.id, members, forks), { groupKey: 'project:/work/alpha', parallelParentId: projectLead.id, inDone: false });
+  assert.deepEqual(locateThreadInSidebar(model, scratchThread.id, members, forks), { groupKey: 'scratch', parallelParentId: null, inDone: false });
+  assert.deepEqual(locateThreadInSidebar(model, doneLead.id, members, forks), { groupKey: null, parallelParentId: null, inDone: true });
+  assert.deepEqual(locateThreadInSidebar(model, doneFork.id, members, forks), { groupKey: null, parallelParentId: doneLead.id, inDone: true });
+  assert.equal(locateThreadInSidebar(model, 'missing', members, forks), null);
+  assert.equal(locateThreadInSidebar(model, null, members, forks), null);
 });

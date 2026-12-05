@@ -2,51 +2,98 @@
 
 Semantic admission, anti-whitewashing receipt construction, net-gain gating, and
 fail-closed KeepRaw decisions stay owned by TypeScript (`quota/stage_then_swap.ts`).
-This module owns bounded subprocess execution and durable File + SQLite replay IO.
+Low-level bounded subprocess execution and File + SQLite replay IO live in
+`epoch_prefetch_io.py`; this module coordinates token gating, host prompt
+measurement, and Turn/Hook integration while re-exporting those IO primitives.
 """
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
-import selectors
-import signal
-import sqlite3
-import subprocess
-import time
-from typing import Any, cast
+import sys
+import tempfile
+from typing import Any
 
 from ...file_lock import exclusive_file_lock
+from ..content_digest import BARE_SHA256_PATTERN
 from ..quota.turn_envelope import (
     evaluate_epoch_prefetch_prompt_gate,
     evaluate_epoch_prefetch_swap,
     plan_stage_then_swap_prefetch,
 )
+from .decision_capture import open_regular_capture
+from .epoch_prefetch_io import (
+    EPOCH_PREFETCH_SCHEMA_VERSION as EPOCH_PREFETCH_SCHEMA_VERSION,
+    BoundedPrefetchRunResult as BoundedPrefetchRunResult,
+    EpochPrefetchLookupResult as EpochPrefetchLookupResult,
+    _HARD_WIRE_DRAIN_MULTIPLIER as _HARD_WIRE_DRAIN_MULTIPLIER,
+    _MIN_HARD_WIRE_DRAIN_BYTES as _MIN_HARD_WIRE_DRAIN_BYTES,
+    _matching_inline_record as _matching_inline_record,
+    _read_file_record as _read_file_record,
+    _read_sqlite_record as _read_sqlite_record,
+    _record_identity_key as _record_identity_key,
+    _terminate_process_group as _terminate_process_group,
+    _utf8_prefix as _utf8_prefix,
+    _write_file_record as _write_file_record,
+    _write_sqlite_record as _write_sqlite_record,
+    lookup_or_heal_epoch_prefetch_record as lookup_or_heal_epoch_prefetch_record,
+    persist_epoch_prefetch_record as persist_epoch_prefetch_record,
+    run_bounded_prefetch_subprocess as run_bounded_prefetch_subprocess,
+)
+from .host_input import (
+    HostInputRenderer,
+    UNSET_HOST_INPUT_RENDERER,
+    _safe_rendered_prompt,
+    resolve_active_host_renderer as _resolve_active_host_renderer,
+    resolve_host_input_renderer as resolve_host_input_renderer,
+)
 from .quiet_turn_store import (
     QUIET_TURN_SKIP_SCHEMA_VERSION as QUIET_TURN_SKIP_SCHEMA_VERSION,
     QUIET_TURN_STATE_SCHEMA_VERSION as QUIET_TURN_STATE_SCHEMA_VERSION,
-    atomic_write_json as _atomic_write_json,
     commit_quiet_turn_state as commit_quiet_turn_state,
     commit_turn_quiet_state_after_success as commit_turn_quiet_state_after_success,
     effective_turn_agent_id as _effective_agent_id,
-    init_turn_prefetch_sqlite_db as _init_sqlite_db,
     is_turn_option_enabled as _is_turn_option_enabled,
     maybe_skip_quiet_turn_before_admission as maybe_skip_quiet_turn_before_admission,
-    now_iso as _now_iso,
     quiet_turn_target_params as _quiet_turn_target_params,
     resolve_codex_context_quiet_turn_hook as resolve_codex_context_quiet_turn_hook,
     resolve_quiet_turn_metadata as resolve_quiet_turn_metadata,
     sha256_text as _sha256_text,
 )
+from .tiktoken_bundled_cache import (
+    DEFAULT_TOKENIZER_ENCODING as DEFAULT_TOKENIZER_ENCODING,
+    _BUNDLED_ENCODING_CACHE as _BUNDLED_ENCODING_CACHE,
+    _TIKTOKEN_ENCODING_CACHE_SPECS as _TIKTOKEN_ENCODING_CACHE_SPECS,
+    _load_bundled_tiktoken_encoding as _load_bundled_tiktoken_encoding,
+    is_valid_tiktoken_cache_dir as is_valid_tiktoken_cache_dir,
+    tiktoken_cache_filename as tiktoken_cache_filename,
+)
 
-EPOCH_PREFETCH_SCHEMA_VERSION = "loopx_epoch_prefetch_state_v0"
-_HARD_WIRE_DRAIN_MULTIPLIER = 4
-_MIN_HARD_WIRE_DRAIN_BYTES = 262_144
 _MAX_VERIFIED_SOURCE_BYTES = 10 * 1024 * 1024
-DEFAULT_TOKENIZER_ENCODING = "o200k_base"
+# Prompt-gate telemetry injects numeric byte/token counters into the rendered payload; crossing
+# decimal digit widths (e.g. 96->104 amortization tokens or 9999->10005 bytes) can require 4 passes
+# to reach exact fixed-point equality while still failing closed quickly for non-converging renderers.
+_PROMPT_GATE_STABILIZATION_MAX_ITERATIONS = 6
+
+
+def _resolve_bundled_tiktoken_cache_dir(
+    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
+) -> Path | None:
+    """Return a bundled tiktoken cache dir under `sys.prefix` with valid `encoding_name`."""
+    for candidate in (
+        Path(sys.prefix) / "tiktoken-cache",
+        Path(sys.prefix) / "share" / "tiktoken-cache",
+    ):
+        try:
+            resolved = candidate.resolve()
+            if is_valid_tiktoken_cache_dir(resolved, encoding_name=encoding_name):
+                return resolved
+        except OSError:
+            continue
+    return None
 
 
 def count_verifiable_tokens(
@@ -68,7 +115,15 @@ def count_verifiable_tokens(
         from importlib.metadata import version
         import tiktoken
 
-        encoding = tiktoken.get_encoding(encoding_name)
+        encoding = None
+        if "TIKTOKEN_CACHE_DIR" not in os.environ and "DATA_GYM_CACHE_DIR" not in os.environ:
+            default_cache = Path(tempfile.gettempdir()) / "data-gym-cache"
+            if not is_valid_tiktoken_cache_dir(default_cache, encoding_name=encoding_name):
+                bundled_cache = _resolve_bundled_tiktoken_cache_dir(encoding_name)
+                if bundled_cache is not None:
+                    encoding = _load_bundled_tiktoken_encoding(encoding_name, bundled_cache)
+        if encoding is None:
+            encoding = tiktoken.get_encoding(encoding_name)
         count = len(encoding.encode_ordinary(text))
         try:
             pkg_version = version("tiktoken")
@@ -79,13 +134,8 @@ def count_verifiable_tokens(
         return None
 
 
-def _measure_verified_source_ref_tokens(
-    source_ref: Mapping[str, Any] | None,
-    *,
-    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
-    token_counter: Callable[[str], int] | None = None,
-) -> tuple[int, int, dict[str, Any]] | None:
-    """Verify `source_ref` on disk by sha256 and count UTF-8 baseline tokens."""
+def read_verified_prefetch_source(source_ref: object) -> bytes | None:
+    """Read the bounded original bytes behind a prefetch receipt."""
     if not isinstance(source_ref, Mapping):
         return None
     raw_path = source_ref.get("path")
@@ -94,19 +144,31 @@ def _measure_verified_source_ref_tokens(
         not isinstance(raw_path, str)
         or not raw_path
         or not isinstance(expected_sha, str)
-        or len(expected_sha) != 64
+        or BARE_SHA256_PATTERN.fullmatch(expected_sha) is None
     ):
         return None
-    path = Path(raw_path)
     try:
-        if not path.is_file():
-            return None
-        if path.stat().st_size > _MAX_VERIFIED_SOURCE_BYTES:
-            return None
-        raw_bytes = path.read_bytes()
-    except OSError:
+        with os.fdopen(open_regular_capture(Path(raw_path)), "rb") as handle:
+            if os.fstat(handle.fileno()).st_size > _MAX_VERIFIED_SOURCE_BYTES:
+                return None
+            raw_bytes = handle.read(_MAX_VERIFIED_SOURCE_BYTES + 1)
+    except (OSError, ValueError):
         return None
-    if hashlib.sha256(raw_bytes).hexdigest() != expected_sha:
+    if (
+        len(raw_bytes) > _MAX_VERIFIED_SOURCE_BYTES
+        or hashlib.sha256(raw_bytes).hexdigest() != expected_sha
+    ):
+        return None
+    return raw_bytes
+
+
+def _measure_source_tokens(
+    raw_bytes: bytes | None,
+    *,
+    encoding_name: str,
+    token_counter: Callable[[str], int] | None,
+) -> tuple[int, int, dict[str, Any]] | None:
+    if raw_bytes is None:
         return None
     try:
         text = raw_bytes.decode("utf-8")
@@ -119,320 +181,6 @@ def _measure_verified_source_ref_tokens(
         return None
     tokens, tokenizer_meta = counted
     return len(raw_bytes), tokens, tokenizer_meta
-
-
-def _utf8_prefix(data: bytes, max_bytes: int) -> tuple[str, bool]:
-    if len(data) <= max_bytes:
-        return data.decode("utf-8", errors="replace"), False
-    clipped = data[:max_bytes]
-    # Back off past any split UTF-8 continuation bytes so output stays valid text.
-    while clipped and (clipped[-1] & 0xC0) == 0x80:
-        clipped = clipped[:-1]
-    return clipped.decode("utf-8", errors="replace"), True
-
-
-def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
-    try:
-        if os.name == "posix":
-            os.killpg(process.pid, signal.SIGKILL)
-        else:
-            process.kill()
-    except OSError:
-        try:
-            process.kill()
-        except OSError:
-            pass
-
-
-def run_bounded_prefetch_subprocess(
-    argv: list[str],
-    *,
-    timeout_ms: int,
-    max_output_bytes: int,
-    cwd: str | Path | None = None,
-) -> dict[str, Any]:
-    """Execute one bounded single-shot read-only command under timeout and byte caps."""
-    start = time.monotonic()
-    hard_cap = max(max_output_bytes * _HARD_WIRE_DRAIN_MULTIPLIER, _MIN_HARD_WIRE_DRAIN_BYTES)
-    deadline = start + (timeout_ms / 1000.0)
-    stdout_kept = bytearray()
-    stderr_kept = bytearray()
-    raw_stdout_bytes = 0
-    truncated = False
-    timed_out = False
-    hard_overflow = False
-
-    process = subprocess.Popen(
-        argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        stdin=subprocess.DEVNULL,
-        shell=False,
-        cwd=str(cwd) if cwd is not None else None,
-        start_new_session=(os.name == "posix"),
-    )
-    assert process.stdout is not None and process.stderr is not None
-    selector = selectors.DefaultSelector()
-    try:
-        for stream, kind in ((process.stdout, "stdout"), (process.stderr, "stderr")):
-            os.set_blocking(stream.fileno(), False)
-            selector.register(stream, selectors.EVENT_READ, data=kind)
-
-        while selector.get_map():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timed_out = True
-                _terminate_process_group(process)
-                break
-            events = selector.select(timeout=min(remaining, 0.1))
-            if not events and process.poll() is not None and time.monotonic() >= deadline:
-                timed_out = True
-                _terminate_process_group(process)
-                break
-            for key, _ in events:
-                stream = key.fileobj
-                assert hasattr(stream, "fileno")
-                try:
-                    chunk = os.read(stream.fileno(), 4096)
-                except BlockingIOError:
-                    continue
-                if not chunk:
-                    selector.unregister(stream)
-                    continue
-                if key.data == "stdout":
-                    raw_stdout_bytes += len(chunk)
-                    if len(stdout_kept) < max_output_bytes:
-                        take = max_output_bytes - len(stdout_kept)
-                        stdout_kept.extend(chunk[:take])
-                    if raw_stdout_bytes > max_output_bytes:
-                        truncated = True
-                    if raw_stdout_bytes > hard_cap:
-                        hard_overflow = True
-                        _terminate_process_group(process)
-                        selector.unregister(stream)
-                        break
-                else:
-                    if len(stderr_kept) < 1024:
-                        stderr_kept.extend(chunk[: 1024 - len(stderr_kept)])
-            if hard_overflow:
-                break
-
-        if not timed_out and not hard_overflow:
-            remaining = max(0.0, deadline - time.monotonic())
-            try:
-                exit_code: int | None = process.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _terminate_process_group(process)
-                process.wait()
-                exit_code = None
-        else:
-            process.wait()
-            exit_code = None if timed_out else -1
-    finally:
-        selector.close()
-        process.stdout.close()
-        process.stderr.close()
-
-    latency_ms = max(0, int(round((time.monotonic() - start) * 1000)))
-    output_text, utf8_truncated = _utf8_prefix(bytes(stdout_kept), max_output_bytes)
-    truncated = truncated or utf8_truncated
-    stderr_text = stderr_kept.decode("utf-8", errors="replace").strip()
-    error_observation = None
-    if timed_out:
-        error_observation = f"prefetch_command timed out after {timeout_ms}ms"
-    elif hard_overflow:
-        error_observation = f"prefetch_command exceeded hard output ceiling ({hard_cap} bytes)"
-    elif exit_code != 0:
-        detail = f": {stderr_text[:256]}" if stderr_text else ""
-        error_observation = f"prefetch_command failed with exit_code={exit_code}{detail}"
-    return {
-        "exit_code": None if (timed_out or hard_overflow) else exit_code,
-        "timed_out": timed_out,
-        "truncated": truncated,
-        "raw_bytes_read": raw_stdout_bytes,
-        "prefetched_output": "" if hard_overflow else output_text,
-        "latency_ms": latency_ms,
-        "error_observation": error_observation,
-    }
-
-
-def _record_identity_key(
-    *,
-    scope_key: str,
-    context_epoch: str,
-    command_sha256: str,
-    source_sha256: str,
-) -> str:
-    payload = json.dumps(
-        {
-            "scope_key": scope_key,
-            "context_epoch": context_epoch,
-            "command_sha256": command_sha256,
-            "source_sha256": source_sha256,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return _sha256_text(payload)
-
-
-def _read_sqlite_record(
-    sqlite_path: Path,
-    *,
-    scope_key: str,
-    context_epoch: str,
-    command_sha256: str,
-    source_sha256: str,
-) -> dict[str, Any] | None:
-    if not sqlite_path.exists():
-        return None
-    with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as connection:
-        _init_sqlite_db(connection)
-        row = connection.execute(
-            """
-            SELECT record_json, receipt_sha256
-            FROM epoch_prefetch_records
-            WHERE scope_key = ? AND context_epoch = ? AND command_sha256 = ? AND source_sha256 = ?
-            """,
-            (scope_key, context_epoch, command_sha256, source_sha256),
-        ).fetchone()
-    if row is None:
-        return None
-    record = json.loads(row[0])
-    if not isinstance(record, dict) or record.get("receipt_sha256") != row[1]:
-        return None
-    return record
-
-
-def _write_sqlite_record(
-    sqlite_path: Path,
-    *,
-    scope_key: str,
-    context_epoch: str,
-    command_sha256: str,
-    source_sha256: str,
-    record: Mapping[str, Any],
-) -> None:
-    sqlite_path.parent.mkdir(parents=True, exist_ok=True)
-    receipt_sha256 = str(record.get("receipt_sha256") or "")
-    operator = str(record.get("operator") or "KeepRaw")
-    encoded = json.dumps(dict(record), ensure_ascii=False, sort_keys=True)
-    with closing(sqlite3.connect(sqlite_path, timeout=5.0, isolation_level=None)) as connection:
-        _init_sqlite_db(connection)
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            existing = connection.execute(
-                """
-                SELECT receipt_sha256
-                FROM epoch_prefetch_records
-                WHERE scope_key = ? AND context_epoch = ? AND command_sha256 = ? AND source_sha256 = ?
-                """,
-                (scope_key, context_epoch, command_sha256, source_sha256),
-            ).fetchone()
-            if existing is None:
-                connection.execute(
-                    """
-                    INSERT INTO epoch_prefetch_records (
-                      scope_key, context_epoch, command_sha256, source_sha256,
-                      receipt_sha256, operator, record_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        scope_key,
-                        context_epoch,
-                        command_sha256,
-                        source_sha256,
-                        receipt_sha256,
-                        operator,
-                        encoded,
-                        _now_iso(),
-                    ),
-                )
-            elif existing[0] != receipt_sha256:
-                raise ValueError("Conflicting SQLite epoch_prefetch receipt")
-            connection.execute("COMMIT")
-        except BaseException:
-            if connection.in_transaction:
-                connection.execute("ROLLBACK")
-            raise
-
-
-def _read_file_record(
-    file_path: Path,
-    *,
-    scope_key: str,
-    context_epoch: str,
-    command_sha256: str,
-    source_sha256: str,
-) -> dict[str, Any] | None:
-    if not file_path.is_file():
-        return None
-    try:
-        envelope = json.loads(file_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(envelope, dict) or envelope.get("schema_version") != EPOCH_PREFETCH_SCHEMA_VERSION:
-        return None
-    identity = envelope.get("identity")
-    record = envelope.get("record")
-    if (
-        not isinstance(identity, dict)
-        or identity.get("scope_key") != scope_key
-        or identity.get("context_epoch") != context_epoch
-        or identity.get("command_sha256") != command_sha256
-        or identity.get("source_sha256") != source_sha256
-        or not isinstance(record, dict)
-    ):
-        return None
-    return record
-
-
-def _write_file_record(
-    file_path: Path,
-    *,
-    scope_key: str,
-    context_epoch: str,
-    command_sha256: str,
-    source_sha256: str,
-    record: Mapping[str, Any],
-) -> None:
-    _atomic_write_json(
-        file_path,
-        {
-            "schema_version": EPOCH_PREFETCH_SCHEMA_VERSION,
-            "identity": {
-                "scope_key": scope_key,
-                "context_epoch": context_epoch,
-                "command_sha256": command_sha256,
-                "source_sha256": source_sha256,
-            },
-            "record": dict(record),
-            "recorded_at": _now_iso(),
-        },
-    )
-
-
-def _matching_inline_record(
-    candidate: Any,
-    *,
-    context_epoch: str,
-    command_sha256: str,
-    source_sha256: str,
-) -> dict[str, Any] | None:
-    if not isinstance(candidate, Mapping):
-        return None
-    if candidate.get("context_epoch") != context_epoch:
-        return None
-    if candidate.get("command_sha256") != command_sha256:
-        return None
-    ref = candidate.get("source_ref")
-    candidate_source_sha = str(ref.get("sha256") or "") if isinstance(ref, Mapping) else ""
-    if candidate_source_sha != source_sha256:
-        return None
-    if not isinstance(candidate.get("receipt_sha256"), str):
-        return None
-    return dict(candidate)
 
 
 def _conflict_keep_raw_receipt(
@@ -503,8 +251,8 @@ def _evaluate_swap_with_token_gate(
     if evaluated.get("operator") != "EpochReset" or (source_ref is None and not require_token_gate):
         return evaluated
     encoding_name = str(epoch_prefetch.get("tokenizer_encoding") or DEFAULT_TOKENIZER_ENCODING)
-    measured_source = _measure_verified_source_ref_tokens(
-        source_ref, encoding_name=encoding_name, token_counter=token_counter,
+    measured_source = _measure_source_tokens(
+        read_verified_prefetch_source(source_ref), encoding_name=encoding_name, token_counter=token_counter,
     )
     measured_hydrated = count_verifiable_tokens(
         str(evaluated.get("hydrated_text") or ""),
@@ -573,7 +321,8 @@ def resolve_or_execute_epoch_prefetch(
         return None
     assert isinstance(epoch_prefetch, Mapping)
 
-    safety = plan.get("safety") if isinstance(plan.get("safety"), Mapping) else {}
+    raw_safety = plan.get("safety")
+    safety: Mapping[str, Any] = raw_safety if isinstance(raw_safety, Mapping) else {}
     command_sha256 = str(
         safety.get("command_sha256")
         or _sha256_text(json.dumps(epoch_prefetch.get("prefetch_command"), sort_keys=True, default=str))
@@ -588,78 +337,45 @@ def resolve_or_execute_epoch_prefetch(
     file_path = file_store_dir / f"{key_hash}.json"
 
     with exclusive_file_lock(file_path, operation="epoch_prefetch_resolve"):
-        inline_record = _matching_inline_record(
-            existing_inline_record,
-            context_epoch=context_epoch,
-            command_sha256=command_sha256,
-            source_sha256=source_sha256,
-        )
-        file_record = _read_file_record(
-            file_path,
+        lookup = lookup_or_heal_epoch_prefetch_record(
+            file_path=file_path,
+            sqlite_path=sqlite_path,
             scope_key=scope_key,
             context_epoch=context_epoch,
             command_sha256=command_sha256,
             source_sha256=source_sha256,
+            existing_inline_record=existing_inline_record,
         )
-        sqlite_record = _read_sqlite_record(
-            sqlite_path,
-            scope_key=scope_key,
-            context_epoch=context_epoch,
-            command_sha256=command_sha256,
-            source_sha256=source_sha256,
-        )
-
-        observed = [rec for rec in (inline_record, file_record, sqlite_record) if rec is not None]
-        if observed:
-            receipts = {str(rec.get("receipt_sha256") or "") for rec in observed}
-            if len(receipts) != 1:
-                conflict = _conflict_keep_raw_receipt(
-                    epoch_prefetch=epoch_prefetch,
-                    context_epoch=context_epoch,
-                    failure_facts=failure_facts,
-                    open_obligations=open_obligations,
-                    source_ref=source_ref,
-                    baseline_bytes=baseline_bytes,
-                )
-                return {
-                    **conflict,
-                    "fallback_reason": "state_conflict",
-                    "replayed": True,
-                    "executed": False,
-                    "persistence": {
-                        "file_path": str(file_path),
-                        "sqlite_path": str(sqlite_path),
-                        "state_conflict": True,
-                    },
-                }
-            reused = dict(observed[0])
-            if file_record is None:
-                _write_file_record(
-                    file_path,
-                    scope_key=scope_key,
-                    context_epoch=context_epoch,
-                    command_sha256=command_sha256,
-                    source_sha256=source_sha256,
-                    record=reused,
-                )
-            if sqlite_record is None:
-                _write_sqlite_record(
-                    sqlite_path,
-                    scope_key=scope_key,
-                    context_epoch=context_epoch,
-                    command_sha256=command_sha256,
-                    source_sha256=source_sha256,
-                    record=reused,
-                )
+        if lookup.conflict:
+            conflict = _conflict_keep_raw_receipt(
+                epoch_prefetch=epoch_prefetch,
+                context_epoch=context_epoch,
+                failure_facts=failure_facts,
+                open_obligations=open_obligations,
+                source_ref=source_ref,
+                baseline_bytes=baseline_bytes,
+            )
             return {
-                **reused,
+                **conflict,
+                "fallback_reason": "state_conflict",
                 "replayed": True,
                 "executed": False,
                 "persistence": {
                     "file_path": str(file_path),
                     "sqlite_path": str(sqlite_path),
-                    "healed_file": file_record is None,
-                    "healed_sqlite": sqlite_record is None,
+                    "state_conflict": True,
+                },
+            }
+        if lookup.record is not None:
+            return {
+                **lookup.record,
+                "replayed": True,
+                "executed": False,
+                "persistence": {
+                    "file_path": str(file_path),
+                    "sqlite_path": str(sqlite_path),
+                    "healed_file": lookup.healed_file,
+                    "healed_sqlite": lookup.healed_sqlite,
                 },
             }
 
@@ -715,16 +431,9 @@ def resolve_or_execute_epoch_prefetch(
             executed = True
 
         # Persist in BOTH File and SQLite before returning so crash/replay is strictly once-only.
-        _write_sqlite_record(
-            sqlite_path,
-            scope_key=scope_key,
-            context_epoch=context_epoch,
-            command_sha256=command_sha256,
-            source_sha256=source_sha256,
-            record=evaluated,
-        )
-        _write_file_record(
-            file_path,
+        persist_epoch_prefetch_record(
+            file_path=file_path,
+            sqlite_path=sqlite_path,
             scope_key=scope_key,
             context_epoch=context_epoch,
             command_sha256=command_sha256,
@@ -751,21 +460,26 @@ def _turn_epoch_inputs(
     epoch_prefetch: Mapping[str, Any],
     capture: Any = None,
 ) -> dict[str, Any]:
-    work_contract = (
-        plan.get("work_contract")
-        if isinstance(plan.get("work_contract"), Mapping)
-        else request.get("work_contract")
-        if isinstance(request.get("work_contract"), Mapping)
+    raw_plan_wc = plan.get("work_contract")
+    raw_req_wc = request.get("work_contract")
+    work_contract: Mapping[str, Any] = (
+        raw_plan_wc
+        if isinstance(raw_plan_wc, Mapping)
+        else raw_req_wc
+        if isinstance(raw_req_wc, Mapping)
         else {}
     )
-    envelope = (
-        plan.get("turn_envelope")
-        if isinstance(plan.get("turn_envelope"), Mapping)
-        else request.get("turn_envelope")
-        if isinstance(request.get("turn_envelope"), Mapping)
+    raw_plan_env = plan.get("turn_envelope")
+    raw_req_env = request.get("turn_envelope")
+    envelope: Mapping[str, Any] = (
+        raw_plan_env
+        if isinstance(raw_plan_env, Mapping)
+        else raw_req_env
+        if isinstance(raw_req_env, Mapping)
         else {}
     )
-    session = plan.get("session") if isinstance(plan.get("session"), Mapping) else {}
+    raw_session = plan.get("session")
+    session: Mapping[str, Any] = raw_session if isinstance(raw_session, Mapping) else {}
     context_epoch = str(
         epoch_prefetch.get("context_epoch")
         or session.get("context_epoch")
@@ -778,8 +492,10 @@ def _turn_epoch_inputs(
         if isinstance(capture_path, (str, Path)) and isinstance(capture_sha256, str) and len(capture_sha256) == 64:
             source_ref = {"path": str(capture_path), "sha256": capture_sha256}
     open_obligations: list[str] = list(epoch_prefetch.get("open_obligations") or ())
-    route = plan.get("route") if isinstance(plan.get("route"), Mapping) else {}
-    selected_todo = route.get("selected_todo") if isinstance(route.get("selected_todo"), Mapping) else {}
+    raw_route = plan.get("route")
+    route: Mapping[str, Any] = raw_route if isinstance(raw_route, Mapping) else {}
+    raw_selected_todo = route.get("selected_todo")
+    selected_todo: Mapping[str, Any] = raw_selected_todo if isinstance(raw_selected_todo, Mapping) else {}
     if isinstance(selected_todo.get("todo_id"), str) and selected_todo["todo_id"]:
         label = f"todo:{selected_todo['todo_id']}"
         if isinstance(selected_todo.get("text"), str) and selected_todo["text"].strip():
@@ -807,54 +523,6 @@ def _turn_epoch_inputs(
         "source_ref": dict(source_ref) if isinstance(source_ref, Mapping) else None,
         "baseline_bytes": baseline_bytes,
     }
-
-
-HostInputRenderer = Callable[[Mapping[str, Any]], str | None]
-UNSET_HOST_INPUT_RENDERER: object = object()
-
-
-def _render_codex_cli_host_input(request: Mapping[str, Any]) -> str:
-    from .codex_cli import _prompt
-
-    return _prompt(request)
-
-
-def _render_generic_cli_host_input(request: Mapping[str, Any]) -> str:
-    from .executor import serialize_generic_cli_host_input
-
-    return serialize_generic_cli_host_input(request)
-
-
-def _render_dsh_host_input(request: Mapping[str, Any]) -> str | None:
-    from .host_candidate import render_dsh_host_prompt
-
-    return render_dsh_host_prompt(request)
-
-
-def resolve_host_input_renderer(host: str | None) -> HostInputRenderer | None:
-    """Return the actual delivered host-input serializer for measurable hosts, or None."""
-    normalized = (host or "").strip()
-    if normalized in {"codex", "codex-cli"}:
-        return _render_codex_cli_host_input
-    if normalized == "generic-cli":
-        return _render_generic_cli_host_input
-    if normalized == "dsh":
-        return _render_dsh_host_input
-    return None
-
-
-def _safe_rendered_prompt(
-    request: Mapping[str, Any],
-    *,
-    renderer: HostInputRenderer | None = _render_codex_cli_host_input,
-) -> str | None:
-    """Render the exact delivered host input when the host adapter is measurable."""
-    if renderer is None:
-        return None
-    try:
-        return renderer(request)
-    except (ValueError, RuntimeError, TypeError, KeyError):
-        return None
 
 
 _PROMPT_GATE_AUDIT_FIELDS = (
@@ -929,7 +597,8 @@ def _keep_raw_prefetch_payload(
     error_observation: str | None = None,
     adjudicated: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    header_fields = receipt.get("header_fields") if isinstance(receipt.get("header_fields"), Mapping) else {}
+    raw_header_fields = receipt.get("header_fields")
+    header_fields: Mapping[str, Any] = raw_header_fields if isinstance(raw_header_fields, Mapping) else {}
     facts = list(receipt.get("preserved_failure_facts") or header_fields.get("failure_facts") or ())
     obligations = list(receipt.get("preserved_open_obligations") or header_fields.get("open_obligations") or ())
     payload: dict[str, Any] = {
@@ -1020,7 +689,7 @@ def _measure_and_finalize_keep_raw_payload(
         ep["rendered_prompt_baseline_tokens"] = baseline_tokens
 
     keep_prompt = _safe_rendered_prompt(updated_keep, renderer=active_renderer)
-    for _ in range(3):
+    for _ in range(_PROMPT_GATE_STABILIZATION_MAX_ITERATIONS):
         if keep_prompt is None:
             _clear_delivered_prompt_telemetry(ep)
             return updated_keep
@@ -1058,33 +727,39 @@ def _measure_and_finalize_keep_raw_payload(
 
 
 def _external_verified_baseline(
-    receipt: Mapping[str, Any],
     *,
+    verified_source: bytes | None,
     encoding_name: str,
     token_counter: Callable[[str], int] | None,
 ) -> tuple[int | None, int | None]:
-    raw_bytes = receipt.get("baseline_bytes")
-    fallback_bytes = (
-        int(raw_bytes) if isinstance(raw_bytes, int) and not isinstance(raw_bytes, bool) else None
-    )
-    measured = _measure_verified_source_ref_tokens(
-        receipt.get("source_ref") if isinstance(receipt.get("source_ref"), Mapping) else None,
+    measured = _measure_source_tokens(
+        verified_source,
         encoding_name=encoding_name,
         token_counter=token_counter,
     )
     if measured is not None:
         return measured[0], measured[1]
-    receipt_tokens = receipt.get("baseline_tokens")
-    receipt_tokenizer = receipt.get("tokenizer")
-    if (
-        receipt.get("baseline_tokens_verified") is True
-        and isinstance(receipt_tokens, int)
-        and not isinstance(receipt_tokens, bool)
-        and isinstance(receipt_tokenizer, Mapping)
-        and receipt_tokenizer.get("encoding") == encoding_name
-    ):
-        return fallback_bytes, int(receipt_tokens)
-    return fallback_bytes, None
+    return None, None
+
+
+def _keep_raw_after_source_change(
+    request: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+    *,
+    active_renderer: HostInputRenderer | None,
+    encoding_name: str,
+    token_counter: Callable[[str], int] | None = None,
+) -> dict[str, Any]:
+    return _measure_and_finalize_keep_raw_payload(
+        request,
+        receipt,
+        fallback_reason="source_digest_mismatch",
+        net_savings_bytes=0,
+        error_observation="EpochReset source is unavailable or no longer matches the verified digest.",
+        active_renderer=active_renderer,
+        encoding_name=encoding_name,
+        token_counter=token_counter,
+    )
 
 
 def _prompt_gate_policy(
@@ -1103,18 +778,6 @@ def _prompt_gate_policy(
         if key in receipt and receipt[key] is not None:
             policy[key] = receipt[key]
     return policy or None
-
-
-def _resolve_active_host_renderer(
-    *,
-    host: str | None,
-    host_input_renderer: HostInputRenderer | None | object,
-) -> HostInputRenderer | None:
-    if host_input_renderer is not UNSET_HOST_INPUT_RENDERER:
-        return cast(HostInputRenderer | None, host_input_renderer)
-    if host is not None:
-        return resolve_host_input_renderer(host)
-    return _render_codex_cli_host_input
 
 
 def _adjudicate_candidate_prompt_gate(
@@ -1193,6 +856,17 @@ def apply_turn_epoch_prefetch_to_request(
             token_counter=token_counter,
         )
 
+    source_ref = receipt.get("source_ref")
+    verified_source = read_verified_prefetch_source(source_ref)
+    if source_ref is not None and verified_source is None:
+        return _keep_raw_after_source_change(
+            request,
+            receipt,
+            active_renderer=active_renderer,
+            encoding_name=encoding_name,
+            token_counter=token_counter,
+        )
+
     potential_saved = int(receipt.get("bytes_saved") or 0)
     epoch_payload: dict[str, Any] = {
         "schema_version": receipt["schema_version"],
@@ -1211,6 +885,13 @@ def apply_turn_epoch_prefetch_to_request(
     candidate = dict(request)
     candidate["epoch_prefetch"] = epoch_payload
     has_inline_exploratory = "exploratory_context" in request
+    session = request.get("session")
+    native_resume_without_inline = (
+        not has_inline_exploratory
+        and host == "codex-cli"
+        and isinstance(session, Mapping)
+        and session.get("action") == "resume"
+    )
     if replace_exploratory_context and has_inline_exploratory:
         candidate["exploratory_context"] = {
             "replaced_by_epoch_reset": True,
@@ -1221,11 +902,14 @@ def apply_turn_epoch_prefetch_to_request(
     epoch_prompt = _safe_rendered_prompt(candidate, renderer=active_renderer)
     ext_bytes, ext_tokens = (
         (None, None)
-        if has_inline_exploratory
-        else _external_verified_baseline(receipt, encoding_name=encoding_name, token_counter=token_counter)
+        if has_inline_exploratory or native_resume_without_inline
+        else _external_verified_baseline(
+            verified_source=verified_source, encoding_name=encoding_name, token_counter=token_counter,
+        )
     )
     host_input_measurable = (
-        active_renderer is not None
+        not native_resume_without_inline
+        and active_renderer is not None
         and raw_prompt is not None
         and epoch_prompt is not None
         and not (
@@ -1238,7 +922,7 @@ def apply_turn_epoch_prefetch_to_request(
     adjudicated: dict[str, Any] | None = None
     before_bytes: int | None = None
     after_bytes: int | None = None
-    for _ in range(2):
+    for _ in range(_PROMPT_GATE_STABILIZATION_MAX_ITERATIONS):
         adjudicated, before_bytes, after_bytes = _adjudicate_candidate_prompt_gate(
             policy_cfg=policy_cfg,
             encoding_name=encoding_name,
@@ -1267,13 +951,13 @@ def apply_turn_epoch_prefetch_to_request(
             )
         epoch_payload["bytes_saved"] = adjudicated["bytes_saved"]
         epoch_payload["net_savings_bytes"] = adjudicated["net_savings_bytes"]
+        _apply_prompt_gate_audit_fields(epoch_payload, adjudicated)
         final_prompt = _safe_rendered_prompt(candidate, renderer=active_renderer)
         if final_prompt is None:
             host_input_measurable = False
             epoch_prompt = None
             continue
         if final_prompt == epoch_prompt:
-            _apply_prompt_gate_audit_fields(epoch_payload, adjudicated)
             return candidate
         epoch_prompt = final_prompt
 
@@ -1459,24 +1143,79 @@ def prepare_turn_epoch_context(
             )
             adjudicated = updated_request.get("epoch_prefetch")
             if isinstance(adjudicated, Mapping):
-                prefetch_receipt = dict(prefetch_receipt)
-                for field in (
-                    "operator",
-                    "status",
-                    "fallback_reason",
-                    "preserves_raw_state",
-                    "bytes_saved",
-                    "net_savings_bytes",
-                    "potential_bytes_saved",
-                    "round_trips_saved",
-                    "error_observation",
-                    *_PROMPT_GATE_AUDIT_FIELDS,
-                ):
-                    if field in adjudicated:
-                        prefetch_receipt[field] = adjudicated[field]
-                    elif field in _PROMPT_GATE_AUDIT_FIELDS:
-                        prefetch_receipt.pop(field, None)
+                prefetch_receipt = _prefetch_delivery_receipt(prefetch_receipt, adjudicated)
     return prefetch_receipt, quiet_meta, updated_request
+
+
+def _prefetch_delivery_receipt(
+    receipt: Mapping[str, Any], delivered: Mapping[str, Any],
+) -> dict[str, Any]:
+    updated = dict(receipt)
+    for field in (
+        "operator",
+        "status",
+        "fallback_reason",
+        "preserves_raw_state",
+        "preserved_failure_facts",
+        "preserved_open_obligations",
+        "bytes_saved",
+        "net_savings_bytes",
+        "potential_bytes_saved",
+        "round_trips_saved",
+        "error_observation",
+        *_PROMPT_GATE_AUDIT_FIELDS,
+    ):
+        if field in delivered:
+            updated[field] = delivered[field]
+        elif field in _PROMPT_GATE_AUDIT_FIELDS:
+            updated.pop(field, None)
+    return updated
+
+
+def finalize_turn_epoch_prefetch_request(
+    request: Mapping[str, Any],
+    original_request: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+    *,
+    options: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], dict[str, Any] | None]:
+    """Verify the staged source at dispatch while the original request can still be restored."""
+    source_ref = receipt.get("source_ref")
+    if source_ref is None or read_verified_prefetch_source(source_ref) is not None:
+        return request, None
+
+    raw_request = dict(request)
+    raw_request.pop("epoch_prefetch", None)
+    inline = raw_request.get("exploratory_context")
+    if (isinstance(inline, Mapping) and inline.get("replaced_by_epoch_reset") is True
+            and "exploratory_context" in original_request):
+        raw_request["exploratory_context"] = original_request["exploratory_context"]
+    configured_policy = options.get("epoch_prefetch")
+    capture_payload = options.get("decision_capture_payload")
+    if not isinstance(configured_policy, Mapping) and isinstance(capture_payload, Mapping):
+        configured_policy = capture_payload.get("epoch_prefetch")
+    policy = _prompt_gate_policy(configured_policy, receipt)
+    kept = _keep_raw_after_source_change(
+        raw_request,
+        receipt,
+        active_renderer=_resolve_active_host_renderer(
+            host=options.get("host"),
+            host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
+        ),
+        encoding_name=str((policy or {}).get("tokenizer_encoding") or DEFAULT_TOKENIZER_ENCODING),
+    )
+    return kept, _prefetch_delivery_receipt(receipt, kept["epoch_prefetch"])
+
+
+def project_epoch_prefetch_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the Turn verdict's content boundary when reading a Stage receipt."""
+    projected = dict(receipt)
+    if projected.get("operator") == "KeepRaw":
+        # Keep the Stage digest and failure facts for audit. Clear both copies
+        # of the rejected body using the same empty values as a Stage fallback.
+        projected["prefetched_output"] = ""
+        projected["hydrated_text"] = None
+    return projected
 
 
 def attach_turn_replay_epoch_metadata(
@@ -1510,9 +1249,11 @@ def attach_turn_replay_epoch_metadata(
         host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
     )
     if replay_prefetch is not None:
-        payload["epoch_prefetch"] = replay_prefetch
+        payload["epoch_prefetch"] = project_epoch_prefetch_receipt(replay_prefetch)
     if replay_quiet is not None:
         payload["quiet_turn"] = replay_quiet
+    if isinstance(existing_journal.get("semantic_unit_fold"), Mapping):
+        payload["semantic_unit_fold"] = dict(existing_journal["semantic_unit_fold"])
     return payload
 
 
@@ -1531,6 +1272,11 @@ def prepare_turn_execution_epoch_context(
     needs_host: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Prepare opt-in Stage-then-Swap prefetch & Quiet-Turn state before Turn launch."""
+    from .todo_unit_settlement import (
+        extract_semantic_unit_fold_option,
+        prepare_turn_semantic_unit_context,
+    )
+
     epoch_prefetch = options.get("epoch_prefetch")
     quiet_turn = options.get("quiet_turn", False)
     decision_capture_payload = options.get("decision_capture_payload")
@@ -1540,7 +1286,10 @@ def prepare_turn_execution_epoch_context(
     quiet_opted_in = _is_turn_option_enabled(
         quiet_turn, decision_capture_payload, "quiet_turn", allow_bool_true=True,
     )
-    if not (epoch_opted_in or quiet_opted_in):
+    semantic_unit_opted_in = (
+        extract_semantic_unit_fold_option(options) is not None
+    )
+    if not (epoch_opted_in or quiet_opted_in or semantic_unit_opted_in):
         return {}, dict(request)
 
     allow_execute = bool(
@@ -1551,24 +1300,49 @@ def prepare_turn_execution_epoch_context(
         )
     )
     effective_agent_id = _effective_agent_id(plan, settlement_lineage)
-    prefetch_receipt, quiet_meta, updated_request = prepare_turn_epoch_context(
-        plan=plan,
-        request=request,
-        journal_path=journal_path,
-        goal_id=goal_id,
-        agent_id=effective_agent_id,
-        turn_key=turn_key,
-        project=project,
-        epoch_prefetch=epoch_prefetch,
-        quiet_turn=quiet_turn,
-        decision_capture_payload=decision_capture_payload,
-        existing_journal=existing_journal,
-        capture=capture,
-        allow_execute=allow_execute,
-        host=options.get("host"),
-        host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
-    )
-    return {"epoch_prefetch": prefetch_receipt, "quiet_turn": quiet_meta}, updated_request
+    prefetch_receipt: dict[str, Any] | None = None
+    quiet_meta: dict[str, Any] | None = None
+    updated_request = dict(request)
+    if epoch_opted_in or quiet_opted_in:
+        prefetch_receipt, quiet_meta, updated_request = prepare_turn_epoch_context(
+            plan=plan,
+            request=updated_request,
+            journal_path=journal_path,
+            goal_id=goal_id,
+            agent_id=effective_agent_id,
+            turn_key=turn_key,
+            project=project,
+            epoch_prefetch=epoch_prefetch,
+            quiet_turn=quiet_turn,
+            decision_capture_payload=decision_capture_payload,
+            existing_journal=existing_journal,
+            capture=capture,
+            allow_execute=allow_execute,
+            host=options.get("host"),
+            host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
+        )
+    semantic_meta: dict[str, Any] | None = None
+    if semantic_unit_opted_in:
+        semantic_meta, updated_request = prepare_turn_semantic_unit_context(
+            plan=plan,
+            request=updated_request,
+            journal_path=journal_path,
+            goal_id=goal_id,
+            agent_id=effective_agent_id,
+            turn_key=turn_key,
+            settlement_lineage=settlement_lineage,
+            options=options,
+            existing_journal=existing_journal,
+            needs_host=needs_host,
+        )
+    metadata: dict[str, Any] = {}
+    if prefetch_receipt is not None or quiet_meta is not None:
+        metadata["epoch_prefetch"] = prefetch_receipt
+        metadata["quiet_turn"] = quiet_meta
+    if isinstance(semantic_meta, Mapping):
+        for key, value in semantic_meta.items():
+            metadata[str(key)] = value
+    return metadata, updated_request
 
 
 def attach_epoch_metadata_to_journal(
@@ -1581,9 +1355,13 @@ def attach_epoch_metadata_to_journal(
     prefetch_receipt = epoch_metadata.get("epoch_prefetch")
     quiet_meta = epoch_metadata.get("quiet_turn")
     if isinstance(prefetch_receipt, Mapping) and "epoch_prefetch" not in journal:
-        journal["epoch_prefetch"] = dict(prefetch_receipt)
+        journal["epoch_prefetch"] = project_epoch_prefetch_receipt(prefetch_receipt)
     if isinstance(quiet_meta, Mapping):
         journal["quiet_turn"] = dict(quiet_meta)
+    for key in ("semantic_unit_anchor", "semantic_unit_fold"):
+        value = epoch_metadata.get(key)
+        if isinstance(value, Mapping) and key not in journal:
+            journal[key] = dict(value)
 
 
 def reset_failed_turn_journal_with_epoch_metadata(
@@ -1594,7 +1372,8 @@ def reset_failed_turn_journal_with_epoch_metadata(
     epoch_metadata: Mapping[str, Any],
 ) -> None:
     """Reset failed phase fields in-place when retrying an existing Turn journal."""
-    receipt = journal.get("receipt") if isinstance(journal.get("receipt"), dict) else {}
+    raw_receipt = journal.get("receipt")
+    receipt: dict[str, Any] = raw_receipt if isinstance(raw_receipt, dict) else {}
     if receipt.get("failed_phase") == "validation":
         if validation_reinvokes_host:
             journal.pop("host_result", None)

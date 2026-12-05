@@ -263,6 +263,17 @@ def _write_goal_fixture(
     return registry, runtime, state
 
 
+def _evidence_read_event(*, summary, recorded_at):
+    return build_rollout_event(
+        goal_id=GOAL_ID,
+        event_kind="evidence_log_read",
+        agent_id=AGENT_ID,
+        status="completed",
+        summary=summary,
+        recorded_at=recorded_at,
+    )
+
+
 def _append_unrelated_rollout_events(runtime: Path, count: int) -> None:
     log_path = rollout_event_log_path(runtime, GOAL_ID)
     base = datetime(2026, 11, 24, 1, 0, tzinfo=timezone.utc)
@@ -270,14 +281,7 @@ def _append_unrelated_rollout_events(runtime: Path, count: int) -> None:
         ts = (base + timedelta(minutes=idx)).isoformat().replace("+00:00", "Z")
         append_rollout_event(
             log_path,
-            build_rollout_event(
-                goal_id=GOAL_ID,
-                event_kind="evidence_log_read",
-                agent_id=AGENT_ID,
-                status="completed",
-                summary=f"Read fixture {idx}.",
-                recorded_at=ts,
-            ),
+            _evidence_read_event(summary=f"Read fixture {idx}.", recorded_at=ts),
         )
 
 
@@ -475,14 +479,7 @@ def test_status_reused_quota_projection_rejects_stale_and_unavailable_authority(
         fields2 = before2["_todo_fields"]
         append_rollout_event(
             rollout_event_log_path(runtime2, GOAL_ID),
-            build_rollout_event(
-                goal_id=GOAL_ID,
-                event_kind="evidence_log_read",
-                agent_id=AGENT_ID,
-                status="completed",
-                summary="Concurrent log append.",
-                recorded_at="2026-11-24T10:00:00Z",
-            ),
+            _evidence_read_event(summary="Concurrent log append.", recorded_at="2026-11-24T10:00:00Z"),
         )
         with pytest.raises(ValueError, match="quota canonical source changed"):
             select_quota_todo_contexts(
@@ -587,14 +584,7 @@ def _write_pr_wait_status_fixture(
     if seed_rollout_log:
         append_rollout_event(
             log_path,
-            build_rollout_event(
-                goal_id=GOAL_ID,
-                event_kind="evidence_log_read",
-                agent_id=AGENT_ID,
-                status="completed",
-                summary="Baseline log event prior to PR merge.",
-                recorded_at="2026-11-24T09:30:00Z",
-            ),
+            _evidence_read_event(summary="Baseline log event prior to PR merge.", recorded_at="2026-11-24T09:30:00Z"),
         )
     return registry, runtime, log_path
 
@@ -778,11 +768,7 @@ def test_status_agent_lane_fails_closed_after_exhausted_canonical_source_retries
         if attempt_idx == 0:
             append_rollout_event(
                 log_path,
-                build_rollout_event(
-                    goal_id=GOAL_ID,
-                    event_kind="evidence_log_read",
-                    agent_id=AGENT_ID,
-                    status="completed",
+                _evidence_read_event(
                     summary="First concurrent log event before quota batch.",
                     recorded_at="2026-11-24T10:04:00Z",
                 ),
@@ -889,6 +875,15 @@ def test_review_packet_fails_closed_after_exhausted_canonical_source_retries(
     assert captured[0]["goal_id"] == GOAL_ID
 
 
+def _run_agent_pre_quota(registry, runtime):
+    return run_heartbeat_pre_quota(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+    )
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_heartbeat_prequota_empty_fastpath_skips_rollout_scans_with_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
@@ -913,12 +908,7 @@ def test_heartbeat_prequota_empty_fastpath_skips_rollout_scans_with_parity(
 
     monkeypatch.setattr(rollout_event_log_module, "load_rollout_events", tracked_load)
 
-    result = run_heartbeat_pre_quota(
-        registry_path=registry,
-        runtime_root_arg=str(runtime),
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    result = _run_agent_pre_quota(registry, runtime)
     methods = [method for method, _ in calls]
 
     assert result["ok"] is True
@@ -1050,12 +1040,7 @@ def test_heartbeat_prequota_shares_todo_read_and_preserves_active_wait_and_ack_r
 
     monkeypatch.setattr(pr_lifecycle, "fetch_github_pr_lifecycle_payload", fake_fetch)
     calls.clear()
-    active_result = run_heartbeat_pre_quota(
-        registry_path=registry,
-        runtime_root_arg=str(runtime),
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    active_result = _run_agent_pre_quota(registry, runtime)
     assert active_result["checks"]["acknowledged_pr_reviews"]["reconciled_count"] == 1
     assert active_result["checks"]["acknowledged_pr_reviews"]["terminal_count"] == 1
     assert active_result["checks"]["pr_dependencies"]["external_read_count"] == 0
@@ -1072,12 +1057,7 @@ def test_heartbeat_prequota_shares_todo_read_and_preserves_active_wait_and_ack_r
 
     # 3) Next clean heartbeat-prequota turn hits single-read already_reconciled path (1 todo.read total!).
     calls.clear()
-    second_result = run_heartbeat_pre_quota(
-        registry_path=registry,
-        runtime_root_arg=str(runtime),
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    second_result = _run_agent_pre_quota(registry, runtime)
     assert second_result["checks"]["acknowledged_pr_reviews"]["already_reconciled_count"] == 1
     assert second_result["checks"]["acknowledged_pr_reviews"]["reconciled_count"] == 0
     assert sum(m == "todo.read" for m, _ in calls) == 1
@@ -1187,12 +1167,7 @@ def test_heartbeat_prequota_detects_concurrent_subprocess_todo_add_drift(
     # 1) During ACK's OPEN #41 read, another CLI subprocess commits `todo add` for #42.
     #    PR dependency planning must detect provider_revision/cursor drift, re-read authoritative
     #    Todos, plan #42, and execute 1 external observation in the SAME cycle.
-    drifted = run_heartbeat_pre_quota(
-        registry_path=registry,
-        runtime_root_arg=str(runtime),
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    drifted = _run_agent_pre_quota(registry, runtime)
     drifted_methods = [method for method, _ in calls]
     assert drifted["ok"] is True
     assert concurrent_add_committed is True
@@ -1214,12 +1189,7 @@ def test_heartbeat_prequota_detects_concurrent_subprocess_todo_add_drift(
     calls.clear()
     pr_wait_list_calls = 0
     observed_pr_numbers.clear()
-    reused = run_heartbeat_pre_quota(
-        registry_path=registry,
-        runtime_root_arg=str(runtime),
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    reused = _run_agent_pre_quota(registry, runtime)
     reused_methods = [method for method, _ in calls]
     assert reused["ok"] is True
     assert observed_pr_numbers == [41]
@@ -1250,12 +1220,7 @@ def test_heartbeat_prequota_detects_concurrent_subprocess_todo_add_drift(
         failing_witness_rpc,
     )
     pr_wait_list_calls = 0
-    fail_closed = run_heartbeat_pre_quota(
-        registry_path=registry,
-        runtime_root_arg=str(runtime),
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    fail_closed = _run_agent_pre_quota(registry, runtime)
     assert fail_closed["ok"] is True
     assert pr_wait_list_calls == 1
     monkeypatch.setattr(

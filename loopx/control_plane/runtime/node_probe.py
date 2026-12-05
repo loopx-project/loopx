@@ -6,6 +6,7 @@ version probe as an unsupported version.
 """
 from __future__ import annotations
 
+import os
 import platform
 import re
 import shutil
@@ -46,7 +47,9 @@ class NodeProbeOutcome(StrEnum):
 
 _FAILURES = {
     NodeProbeOutcome.MISSING: (
-        "node_unavailable", f"LoopX Effect runtime requires Node.js {MINIMUM_NODE_VERSION_TEXT} or newer on PATH",
+        "node_unavailable",
+        f"LoopX Effect runtime requires Node.js {MINIMUM_NODE_VERSION_TEXT} or newer on PATH "
+        "or in the current Python environment's scripts directory",
     ),
     NodeProbeOutcome.UNSUPPORTED: (
         "node_unavailable", f"LoopX Effect runtime requires Node.js {MINIMUM_NODE_VERSION_TEXT} or newer",
@@ -69,10 +72,10 @@ _FAILURES = {
 }
 _REMEDIATION = {
     "node_unavailable": f"Install or activate Node.js {MINIMUM_NODE_VERSION_TEXT} or newer on PATH, then run `loopx doctor --deep`.",
-    "node_probe_timeout": "Check host load and the Node.js launcher on PATH, then rerun `loopx doctor --deep`. A timed-out probe does not establish version incompatibility.",
-    "node_probe_launch_failed": "Repair the Node.js launcher on PATH, then rerun `loopx doctor --deep`.",
-    "node_probe_exit_failed": "Repair the Node.js launcher on PATH, then rerun `loopx doctor --deep`.",
-    "node_probe_invalid_version": "Verify that the Node.js launcher on PATH returns a valid version, then rerun `loopx doctor --deep`.",
+    "node_probe_timeout": "Check host load and the selected Node.js launcher, then rerun `loopx doctor --deep`. A timed-out probe does not establish version incompatibility.",
+    "node_probe_launch_failed": "Repair the Node.js launcher, then rerun `loopx doctor --deep`.",
+    "node_probe_exit_failed": "Repair the Node.js launcher, then rerun `loopx doctor --deep`.",
+    "node_probe_invalid_version": "Verify that the selected Node.js launcher returns a valid version, then rerun `loopx doctor --deep`.",
     "runtime_host_permission_denied": HOST_PERMISSION_RECOMMENDATION,
 }
 
@@ -111,8 +114,30 @@ class NodeProbe:
         return node_probe_remediation(self.diagnostic_code or "")
 
 
-def probe_node(*, timeout: float = STARTUP_READY_TIMEOUT_SECONDS) -> NodeProbe:
+def resolve_node_executable() -> str | None:
+    """Find Node on PATH or among scripts installed for this Python interpreter."""
     executable = shutil.which("node")
+    if executable is not None:
+        return executable
+
+    # Exported tool commands can use a private interpreter without putting
+    # that interpreter's other installed scripts on the caller's PATH.
+    from sysconfig import get_path
+
+    name = "node.exe" if sys.platform == "win32" else "node"
+    executable = os.path.join(get_path("scripts"), name)
+    if os.path.isfile(executable) and os.access(executable, os.X_OK):
+        return executable
+    return None
+
+
+def probe_node(*, timeout: float = STARTUP_READY_TIMEOUT_SECONDS) -> NodeProbe:
+    # Pure callers import this module cold; the process transport stays
+    # unselected until a probe actually launches a child (see
+    # tests/test_process_runtime_loading.py).
+    from ...extensions.process_runtime import no_console_creationflags
+
+    executable = resolve_node_executable()
     if executable is None:
         return NodeProbe(NodeProbeOutcome.MISSING)
     try:
@@ -121,6 +146,7 @@ def probe_node(*, timeout: float = STARTUP_READY_TIMEOUT_SECONDS) -> NodeProbe:
         completed = subprocess.run(
             [executable, "--version"], check=False, capture_output=True,
             text=True, encoding="utf-8", errors="replace", timeout=timeout,
+            creationflags=no_console_creationflags(),
         )
     except subprocess.TimeoutExpired:
         return NodeProbe(NodeProbeOutcome.TIMED_OUT, executable)

@@ -202,6 +202,17 @@ def project_progress(state: dict[str, Any], events: list[dict[str, Any]], *,
     return header
 
 
+def _suppress_group_progress(record: Mapping[str, Any]) -> bool:
+    """Suppress intermediate progress drafts in flat ordinary Feishu groups."""
+    event = record.get("event")
+    if not isinstance(event, Mapping):
+        return False
+    chat_type = str(event.get("chat_type") or "").strip().lower()
+    chat_mode = str(event.get("chat_mode") or "").strip().lower()
+    thread_id = str(event.get("thread_id") or "").strip()
+    return chat_type == "group" and chat_mode != "topic" and not thread_id
+
+
 class PrivateProgressMixin:
     """Provisional progress draft editing and legacy recovery presentation repair."""
 
@@ -299,6 +310,12 @@ class PrivateProgressMixin:
 
     def _progress(self: LarkPrivateConversations, path: Path, record: dict[str, Any], *, inbox: Callable[[], Path],
                   session_id: str | None = None, turn_id: str | None = None) -> None:
+        if _suppress_group_progress(record):
+            # Ordinary flat group conversations follow 3-point voice discipline
+            # (ack, decision gate/failure, final summary) without intermediate
+            # streaming/tool chatter. Explicit threads, native topic groups, and
+            # owner DMs retain live progress updates.
+            return
         progress_key, progress, stream = self._progress_proof(record)
         events = self.core.controller.store.events_after(session_id or record["session_id"], turn_id or record["turn_id"], stream.get("cursor"))
         text = project_progress(stream, events, owner_private=(

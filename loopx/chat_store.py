@@ -32,6 +32,10 @@ from .chat.ingress import (
     SESSION_QUEUE_MAX_PENDING as SESSION_QUEUE_MAX_PENDING,
     SESSION_QUEUE_TTL_SECONDS as SESSION_QUEUE_TTL_SECONDS,
 )
+from .chat.ingress_common import (
+    QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+    QueuedTurnAttachmentRecoveryError,
+)
 from .control_plane.chat_turn_acceptance import (
     CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA,
     AcceptedManagedTurn,
@@ -55,8 +59,12 @@ CHAT_SESSION_MODES = ("managed_runtime", "attached_host")
 CHAT_SESSION_MODE_MANAGED = CHAT_SESSION_MODES[0]
 CHAT_SESSION_MODE_ATTACHED = CHAT_SESSION_MODES[1]
 RESUMABLE_SESSION_STATES = {"ready", "busy", "stale", "resuming"}
-TERMINAL_TURN_STATES = {"completed", "interrupted", "timed_out", "failed"}
-TERMINAL_EVENT_KINDS = {"turn.completed", "turn.failed", "turn.interrupted"}
+TERMINAL_EVENT_BY_TURN_STATE = {
+    "completed": "turn.completed", "interrupted": "turn.interrupted",
+    "failed": "turn.failed", "timed_out": "turn.failed",
+}
+TERMINAL_TURN_STATES = set(TERMINAL_EVENT_BY_TURN_STATE)
+TERMINAL_EVENT_KINDS = set(TERMINAL_EVENT_BY_TURN_STATE.values())
 REPLAY_ONLY_EVENT_KINDS = {"answer.delta", "assistant.delta", "agent.phase", "turn.activity"}
 
 _SESSION_RELEASE_UNSET = object()
@@ -219,6 +227,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         self.sessions_root = self.root / "sessions"
         self._session_lock_guard = threading.Lock()
         self._session_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
+        self._session_maintenance_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self._event_lock = threading.RLock()
         self._event_cache = ChatEventCache(self._event_lock)
         self._event_pending: dict[tuple[str, str], list[tuple[dict[str, Any], str]]] = {}
@@ -252,6 +261,20 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
     def _locked_session_path(self, session_id: str, operation: str) -> Iterator[Path]:
         path = self._session_path(session_id)
         with self._session_lock(session_id), exclusive_file_lock(path, agent_id="loopx-chat", operation=operation):
+            yield path
+
+    def _session_maintenance_lock(self, session_id: str) -> threading.Lock:
+        token = _opaque_id(session_id, field="session_id")
+        with self._session_lock_guard:
+            return self._session_maintenance_locks.setdefault(token, threading.Lock())
+
+    @contextmanager
+    def locked_session_maintenance(self, session_id: str, operation: str) -> Iterator[Path]:
+        """Serialize session archival rotation and startup event compaction in O(1) FDs."""
+        path = self._session_dir(session_id) / ".maintenance"
+        with self._session_maintenance_lock(session_id), exclusive_file_lock(
+            path, agent_id="loopx-chat", operation=operation
+        ):
             yield path
 
     def _turn_path(self, session_id: str, turn_id: str) -> Path:
@@ -798,6 +821,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         origin: str | None = None,
         message_id: str | None = None,
         goal_draft: dict[str, Any] | None = None,
+        return_dispatch_provider: str | None = None,
     ) -> dict[str, Any]:
         """Append a message, or return an identical explicit-ID retry.
 
@@ -818,6 +842,10 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             **({"origin": _opaque_id(origin, field="origin")} if origin else {}),
             **({"attachments": attachments} if attachments else {}),
             **({"goal_draft": goal_draft} if goal_draft and role == "agent" else {}),
+            # Provenance of the first insertion. An explicit-ID replay returns
+            # the original row, including the absence of this field on upgrade.
+            **({"return_dispatch_provider": _opaque_id(return_dispatch_provider, field="return_dispatch_provider")}
+               if return_dispatch_provider and origin == "manager_followup" and role == "agent" else {}),
             "created_at": utc_now(),
         }
         with exclusive_file_lock(path, agent_id="loopx-chat", operation="append_chat_message"):
@@ -833,8 +861,16 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         return payload
 
     def messages(self, session_id: str, *, strict: bool = False) -> list[dict[str, Any]]:
-        return _read_jsonl(self._session_dir(session_id) / "messages.jsonl",
-                          raise_on_error=strict, strict=strict)
+        if strict:
+            return self._paged_history_messages(session_id, copy_cached=True)
+        try:
+            return self._paged_history_messages(session_id, copy_cached=True)
+        except (OSError, ValueError):
+            return _read_jsonl(
+                self._session_dir(session_id) / "messages.jsonl",
+                raise_on_error=False,
+                strict=False,
+            )
 
     def _paged_history_messages(
         self, session_id: str, *, copy_cached: bool = True,
@@ -1091,6 +1127,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 path = self._turn_path(session_token, turn_id)
                 _atomic_write_json(path, payload)
                 os.chmod(path, 0o600)
+                self._remember_client_turn_hint(session_token, client_id, path)
             else:
                 if existing is None or plan.turn_id != existing_turn_id:
                     raise ValueError("chat turn acceptance selected an invalid replay")
@@ -1226,7 +1263,16 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     turn.get("goal_instance_id") != admitted_goal_instance_id
                 ):
                     raise ValueError("queued Turn Goal instance does not match its Session")
-                self._recover_queued_turn_input(session_id, turn)
+                try:
+                    self._recover_queued_turn_input(session_id, turn)
+                except QueuedTurnAttachmentRecoveryError as exc:
+                    self._fail_unrecoverable_queued_turn(
+                        session_id,
+                        turn_id,
+                        error_code=QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+                        error=str(exc),
+                    )
+                    continue
                 if host_claim_id:
                     now_text = utc_now()
                     # Share the Turn write lock that `begin_turn_interrupt`
@@ -1735,3 +1781,35 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             ),
             "active_turn": public_chat_turn(active_turn),
         }
+
+    def invalidate_session_caches(
+        self,
+        session_id: str,
+        *,
+        archived_turn_ids: tuple[str, ...] = (),
+    ) -> None:
+        """Drop in-memory transcript/event caches after external or archive mutation."""
+        session_token = _opaque_id(session_id, field="session_id")
+        with self._paged_history_lock:
+            self._paged_history.pop(session_token, None)
+        for turn_id in archived_turn_ids:
+            self._event_cache.drop((session_token, turn_id))
+
+    def archive_session_history(
+        self,
+        session_id: str,
+        *,
+        retain_messages: int = 200,
+        retain_turns: int = 80,
+        archive_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Archive older messages and terminal turns cleanly outside ``turns/``."""
+        from .capabilities.native_chat.session_archive import archive_session_history
+
+        return archive_session_history(
+            self,
+            session_id,
+            retain_messages=retain_messages,
+            retain_turns=retain_turns,
+            archive_id=archive_id,
+        )

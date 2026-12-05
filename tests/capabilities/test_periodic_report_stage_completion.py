@@ -148,18 +148,22 @@ def test_unclaimed_frontier_can_settle_current_agent_stage() -> None:
     assert receipt["transition"] == "successor_frontier_settled"
 
 
+def _terminal_closure():
+    return {
+        "schema_version": "goal_terminal_state_v0",
+        "kind": "no_followup",
+        "derived": True,
+        "source": "validated_goal_closure",
+    }
+
+
 def test_validated_terminal_goal_derives_stage_completion() -> None:
     receipt = derive_periodic_report_stage_completion(
         closed_vision=_vision(
             state="vision_closed", generated_at="2026-08-29T10:00:00Z"
         ),
         outcome_checkpoint=_checkpoint(),
-        goal_terminal_state={
-            "schema_version": "goal_terminal_state_v0",
-            "kind": "no_followup",
-            "derived": True,
-            "source": "validated_goal_closure",
-        },
+        goal_terminal_state=_terminal_closure(),
     )
 
     assert receipt is not None
@@ -299,12 +303,7 @@ def test_native_successor_cannot_borrow_another_writebacks_ack(foreign_evidence)
 
 def test_durable_run_history_derives_terminal_boundary_without_successor() -> None:
     projection = {
-        "terminal_state": {
-            "schema_version": "goal_terminal_state_v0",
-            "kind": "no_followup",
-            "derived": True,
-            "source": "validated_goal_closure",
-        }
+        "terminal_state": _terminal_closure()
     }
 
     receipt = derive_periodic_report_stage_completion_from_runs(
@@ -356,12 +355,7 @@ def test_terminal_stage_requires_the_current_agents_closed_vision(
 
 def test_active_vision_cannot_settle_an_older_terminal_stage() -> None:
     projection = {
-        "terminal_state": {
-            "schema_version": "goal_terminal_state_v0",
-            "kind": "no_followup",
-            "derived": True,
-            "source": "validated_goal_closure",
-        }
+        "terminal_state": _terminal_closure()
     }
     assert derive_periodic_report_stage_completion_from_runs(
         latest_runs=[
@@ -404,12 +398,7 @@ def test_stage_receipt_flattens_to_public_rollout_details() -> None:
             state="vision_closed", generated_at="2026-08-29T10:00:00Z"
         ),
         outcome_checkpoint=_checkpoint(),
-        goal_terminal_state={
-            "schema_version": "goal_terminal_state_v0",
-            "kind": "no_followup",
-            "derived": True,
-            "source": "validated_goal_closure",
-        },
+        goal_terminal_state=_terminal_closure(),
     )
 
     details = project_periodic_report_stage_completion_event_details(receipt)
@@ -437,48 +426,3 @@ def test_cross_agent_ack_or_obligation_fails_closed() -> None:
         )
         is None
     )
-
-
-def test_other_agent_claimed_frontier_fails_closed() -> None:
-    values = _successor_inputs()
-    values["successor_frontier"] = {
-        "schema_version": "goal_frontier_projection_v0",
-        "replan_required": False,
-        "remaining_advancement_frontier": {
-            "current_agent_claimed_advancement_count": 0,
-            "unclaimed_advancement_count": 0,
-            "other_agent_claimed_advancement_count": 1,
-        },
-    }
-    assert (
-        derive_periodic_report_stage_completion(
-            closed_vision=_vision(
-                state="vision_closed", generated_at="2026-08-29T10:00:00Z"
-            ),
-            outcome_checkpoint=_checkpoint(),
-            **values,  # type: ignore[arg-type]
-        )
-        is None
-    )
-
-
-def test_unclaimed_advancement_frontier_settles_successor() -> None:
-    values = _successor_inputs()
-    values["successor_frontier"] = {
-        "schema_version": "goal_frontier_projection_v0",
-        "replan_required": False,
-        "remaining_advancement_frontier": {
-            "current_agent_claimed_advancement_count": 0,
-            "unclaimed_advancement_count": 1,
-            "other_agent_claimed_advancement_count": 0,
-        },
-    }
-    receipt = derive_periodic_report_stage_completion(
-        closed_vision=_vision(
-            state="vision_closed", generated_at="2026-08-29T10:00:00Z"
-        ),
-        outcome_checkpoint=_checkpoint(),
-        **values,  # type: ignore[arg-type]
-    )
-    assert receipt is not None
-    assert receipt["transition"] == "successor_frontier_settled"

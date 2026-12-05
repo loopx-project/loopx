@@ -99,6 +99,478 @@ CONTEXT_READ_TOOL = {**deepcopy(READ_TOOL), "name": CONTEXT_TOOL_NAME,
     "Paginate with next_offset. " + _TODO_DETAIL_GUIDANCE +
     "No cross-Goal access, shell, writes or execution authority."}
 
+STEWARD_LEDGER_READ_TOOL_NAME = "steward_ledger_read"
+STEWARD_SESSIONS_FIND_TOOL_NAME = "steward_sessions_find"
+STEWARD_SESSION_READ_TOOL_NAME = "steward_session_read"
+
+STEWARD_LEDGER_READ_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_LEDGER_READ_TOOL_NAME,
+    "description": (
+        "Read the local Workbench open-work ledger on demand: running, waiting-on-user, "
+        "blocked, idle-open and recently completed Workbench threads and local CLI/App "
+        "sessions, folded across handover chains with typed sourceHealth and coverage. "
+        "Read-only: never imports sessions or mutates Core Goals."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "cursor": {"type": "string", "minLength": 1},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            "include_done_since": {"type": "string", "minLength": 1},
+        },
+    },
+}
+
+STEWARD_SESSIONS_FIND_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_SESSIONS_FIND_TOOL_NAME,
+    "description": (
+        "Search local Workbench threads and local CLI/App sessions by CJK/ASCII substring "
+        "query across titles, workspaces, and stored transcripts, using Workbench's "
+        "content-verified exclusion index. Read-only: never imports or resumes a session."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "query": {"type": "string", "maxLength": 200},
+            "repo": {"type": "string", "minLength": 1},
+            "agent": {"type": "string", "minLength": 1},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+        },
+        "required": ["query"],
+    },
+}
+
+STEWARD_SESSION_READ_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_SESSION_READ_TOOL_NAME,
+    "description": (
+        "Read bounded transcript or outline chunks of one local Workbench thread or "
+        "discovered external local session without importing it into Workbench."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "kind": {"type": "string", "enum": ["workbench_thread", "local_session"]},
+            "id": {"type": "string", "minLength": 1},
+            "agent": {"type": "string", "minLength": 1},
+            "mode": {"type": "string", "enum": ["outline", "recent_turns", "turn_range"]},
+            "cursor": {"type": "string", "minLength": 1},
+            "max_chars": {"type": "integer", "minimum": 200, "maximum": 24000},
+        },
+        "required": ["kind", "id"],
+    },
+}
+
+STEWARD_LEDGER_TOOLS = [
+    STEWARD_LEDGER_READ_TOOL,
+    STEWARD_SESSIONS_FIND_TOOL,
+    STEWARD_SESSION_READ_TOOL,
+]
+
+STEWARD_TASK_PLAN_TOOL_NAME = "steward_task_plan"
+STEWARD_SESSION_HANDOFF_TOOL_NAME = "steward_session_handoff"
+STEWARD_AGENT_SEND_TOOL_NAME = "steward_agent_send"
+STEWARD_AGENT_INTERRUPT_TOOL_NAME = "steward_agent_interrupt"
+STEWARD_TASK_LIST_TOOL_NAME = "steward_task_list"
+STEWARD_PLAN_APPROVE_TOOL_NAME = "steward_plan_approve"
+STEWARD_PLAN_REJECT_TOOL_NAME = "steward_plan_reject"
+STEWARD_CONCERN_CREATE_TOOL_NAME = "steward_concern_create"
+STEWARD_CONCERN_REPORT_TOOL_NAME = "steward_concern_report"
+STEWARD_CONCERN_LIST_TOOL_NAME = "steward_concern_list"
+STEWARD_FOLLOWUP_SCHEDULE_TOOL_NAME = "steward_followup_schedule"
+STEWARD_FOLLOWUP_LIST_TOOL_NAME = "steward_followup_list"
+STEWARD_FOLLOWUP_CANCEL_TOOL_NAME = "steward_followup_cancel"
+STEWARD_SUPERVISION_STATUS_TOOL_NAME = "steward_supervision_status"
+STEWARD_SUPERVISION_TICK_TOOL_NAME = "steward_supervision_tick"
+STEWARD_TASK_REVIEW_TOOL_NAME = "steward_task_review"
+STEWARD_TASK_REVIEWS_LIST_TOOL_NAME = "steward_task_reviews_list"
+STEWARD_MEMORY_RECORD_TOOL_NAME = "steward_memory_record"
+STEWARD_MEMORY_LIST_TOOL_NAME = "steward_memory_list"
+
+STEWARD_TASK_PLAN_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_TASK_PLAN_TOOL_NAME,
+    "description": (
+        "Plan and immediately dispatch 1-8 non-Goal Workbench agent tasks (non-blocking). "
+        "Writable tasks require done_when acceptance criteria and default to an isolated git worktree "
+        "(or a durable per-directory FIFO write queue for non-git/shared dirs). "
+        "Starts immediately unless any task declares owner_step (money, outward, irreversible) or require_approval=true."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "tasks": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+            },
+            "require_approval": {"type": "boolean"},
+            "return_route": {"type": "object"},
+        },
+        "required": ["tasks"],
+    },
+}
+
+STEWARD_SESSION_HANDOFF_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_SESSION_HANDOFF_TOOL_NAME,
+    "description": (
+        "Spawn a new non-Goal Workbench task (mode=spawn) or continue an existing Workbench thread / "
+        "allowed local CLI session (mode=continue) with workdir validation, optional expected_last_turn_id "
+        "optimistic concurrency fence (409 user_intervened), and per-directory FIFO write serialization."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "mode": {"type": "string", "enum": ["spawn", "continue"]},
+            "title": {"type": "string", "minLength": 1, "maxLength": 200},
+            "objective": {"type": "string", "minLength": 1},
+            "message": {"type": "string", "minLength": 1},
+            "done_when": {"type": "array", "maxItems": 6},
+            "readonly": {"type": "boolean"},
+            "cwd": {"type": "string", "minLength": 1},
+            "repo": {"type": "string", "minLength": 1},
+            "agent": {"type": "string", "minLength": 1},
+            "model": {"type": "string", "minLength": 1},
+            "effort": {"type": "string", "minLength": 1},
+            "workspace": {"type": "string", "enum": ["new", "existing", "existing_queue", "none"]},
+            "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"]},
+            "require_approval": {"type": "boolean"},
+            "target_kind": {"type": "string", "enum": ["workbench_thread", "local_session"]},
+            "target_id": {"type": "string", "minLength": 1},
+            "expected_last_turn_id": {"type": "string"},
+            "queue": {"type": "boolean"},
+            "return_route": {"type": "object"},
+        },
+        "required": ["mode"],
+    },
+}
+
+STEWARD_AGENT_SEND_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_AGENT_SEND_TOOL_NAME,
+    "description": (
+        "Send a follow-up instruction to an existing Workbench thread, with optional expected_last_turn_id "
+        "concurrency fence (returns 409 user_intervened if the user replied first) and queue=true when busy."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "thread_id": {"type": "string", "minLength": 1},
+            "message": {"type": "string", "minLength": 1},
+            "expected_last_turn_id": {"type": "string"},
+            "queue": {"type": "boolean"},
+        },
+        "required": ["thread_id", "message"],
+    },
+}
+
+STEWARD_AGENT_INTERRUPT_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_AGENT_INTERRUPT_TOOL_NAME,
+    "description": (
+        "Interrupt/cancel a currently running turn on a Workbench thread and immediately release its "
+        "directory write lock so the next FIFO waiter starts."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "thread_id": {"type": "string", "minLength": 1},
+        },
+        "required": ["thread_id"],
+    },
+}
+
+STEWARD_TASK_LIST_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_TASK_LIST_TOOL_NAME,
+    "description": (
+        "List Steward dispatched tasks with done_when criteria, workspace resolution, FIFO queue state, "
+        "and pending red-line approval status."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "status": {
+                "type": "string",
+                "enum": [
+                    "awaiting_approval",
+                    "queued_workspace",
+                    "running",
+                    "idle",
+                    "completed",
+                    "failed",
+                    "cancelled",
+                    "user_intervened",
+                ],
+            },
+            "plan_id": {"type": "string", "minLength": 1},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        },
+    },
+}
+
+STEWARD_PLAN_APPROVE_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_PLAN_APPROVE_TOOL_NAME,
+    "description": "Approve a pending owner_step plan or task after explicit owner confirmation and start its agents.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": "string", "minLength": 1},
+        },
+        "required": ["id"],
+    },
+}
+
+STEWARD_PLAN_REJECT_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_PLAN_REJECT_TOOL_NAME,
+    "description": "Reject/cancel a pending owner_step plan or task without starting any agent.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": "string", "minLength": 1},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 300},
+        },
+        "required": ["id"],
+    },
+}
+
+STEWARD_CONCERN_CREATE_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_CONCERN_CREATE_TOOL_NAME,
+    "description": "Record an owner concern ('watch X and tell me when done') durably until closed by steward_concern_report.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "title": {"type": "string", "minLength": 1, "maxLength": 200},
+            "condition_summary": {"type": "string", "minLength": 1, "maxLength": 400},
+            "target_thread_id": {"type": "string", "minLength": 1},
+            "origin_lane_key": {"type": "string", "minLength": 1},
+        },
+        "required": ["title"],
+    },
+}
+
+STEWARD_CONCERN_REPORT_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_CONCERN_REPORT_TOOL_NAME,
+    "description": "Close an open owner concern with an explicit reported outcome and verifiable evidence.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": "string", "minLength": 1},
+            "summary": {"type": "string", "minLength": 1, "maxLength": 500},
+            "evidence": {"type": "string", "minLength": 1, "maxLength": 500},
+        },
+        "required": ["id", "summary"],
+    },
+}
+
+STEWARD_CONCERN_LIST_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_CONCERN_LIST_TOOL_NAME,
+    "description": "List open or recently reported owner concerns.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "status": {"type": "string", "enum": ["open", "reported", "cancelled"]},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        },
+    },
+}
+
+STEWARD_FOLLOWUP_SCHEDULE_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_FOLLOWUP_SCHEDULE_TOOL_NAME,
+    "description": "Schedule a one-shot or recurring Steward follow-up check (after_minutes / due_at / every_minutes).",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "prompt": {"type": "string", "minLength": 1, "maxLength": 500},
+            "after_minutes": {"type": "integer", "minimum": 0, "maximum": 43200},
+            "due_at": {"type": "string", "minLength": 1},
+            "every_minutes": {"type": "integer", "minimum": 1, "maximum": 43200},
+            "thread_id": {"type": "string", "minLength": 1},
+        },
+        "required": ["prompt"],
+    },
+}
+
+STEWARD_FOLLOWUP_LIST_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_FOLLOWUP_LIST_TOOL_NAME,
+    "description": "List scheduled and due Steward follow-ups.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "status": {"type": "string", "enum": ["scheduled", "due", "fired", "cancelled"]},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        },
+    },
+}
+
+STEWARD_FOLLOWUP_CANCEL_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_FOLLOWUP_CANCEL_TOOL_NAME,
+    "description": "Cancel a scheduled or due Steward follow-up.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": "string", "minLength": 1},
+        },
+        "required": ["id"],
+    },
+}
+
+STEWARD_SUPERVISION_STATUS_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_SUPERVISION_STATUS_TOOL_NAME,
+    "description": (
+        "Inspect Workbench Steward rule-first supervision state: scheduled 429/transient retries, "
+        "active no_progress/error alerts, verbatim-verified free-text questions, and escalated reviews."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {},
+    },
+}
+
+STEWARD_SUPERVISION_TICK_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_SUPERVISION_TICK_TOOL_NAME,
+    "description": "Trigger an immediate rule-first supervision sweep (transient retries, no_progress loop check, closeout parsing, verbatim questions, and idle review).",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {},
+    },
+}
+
+STEWARD_TASK_REVIEW_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_TASK_REVIEW_TOOL_NAME,
+    "description": (
+        "Run an independent read-only review on a Steward task against its done_when criteria, worker closeout, "
+        "and git evidence. Automatically sends bounded rework (<=2 rounds), escalates after round 2, "
+        "or accepts and records local project memory."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "task_id": {"type": "string", "minLength": 1},
+            "verdict": {"type": "string", "enum": ["accepted", "rework"]},
+            "summary": {"type": "string", "minLength": 1, "maxLength": 500},
+            "findings": {"type": "array", "maxItems": 12},
+            "force_escalate": {"type": "boolean"},
+            "record_memory": {"type": "boolean"},
+        },
+        "required": ["task_id"],
+    },
+}
+
+STEWARD_TASK_REVIEWS_LIST_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_TASK_REVIEWS_LIST_TOOL_NAME,
+    "description": "List recorded independent review rounds for a task or across recent Steward tasks.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "task_id": {"type": "string", "minLength": 1},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+        },
+    },
+}
+
+STEWARD_MEMORY_RECORD_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_MEMORY_RECORD_TOOL_NAME,
+    "description": (
+        "Append a deduplicated outcome, decision, or pitfall to Workbench-local project memory "
+        "(stored under Workbench state dir, never inside business git repositories)."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "project_root": {"type": "string", "minLength": 1},
+            "kind": {"type": "string", "enum": ["outcome", "decision", "pitfall"]},
+            "summary": {"type": "string", "minLength": 1, "maxLength": 300},
+            "detail": {"type": "string", "minLength": 1, "maxLength": 600},
+            "task_id": {"type": "string", "minLength": 1},
+            "thread_id": {"type": "string", "minLength": 1},
+            "turn_id": {"type": "string", "minLength": 1},
+            "artifacts": {"type": "array", "maxItems": 5},
+            "verification": {"type": "string", "enum": ["steward_accepted", "agent_reported"]},
+        },
+        "required": ["project_root", "kind", "summary"],
+    },
+}
+
+STEWARD_MEMORY_LIST_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": STEWARD_MEMORY_LIST_TOOL_NAME,
+    "description": "Read recent outcomes, decisions, and pitfalls from Workbench-local project memory.",
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "project_root": {"type": "string", "minLength": 1},
+            "kind": {"type": "string", "enum": ["outcome", "decision", "pitfall"]},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        },
+    },
+}
+
+STEWARD_ACTION_TOOLS = [
+    STEWARD_TASK_PLAN_TOOL,
+    STEWARD_SESSION_HANDOFF_TOOL,
+    STEWARD_AGENT_SEND_TOOL,
+    STEWARD_AGENT_INTERRUPT_TOOL,
+    STEWARD_TASK_LIST_TOOL,
+    STEWARD_PLAN_APPROVE_TOOL,
+    STEWARD_PLAN_REJECT_TOOL,
+    STEWARD_CONCERN_CREATE_TOOL,
+    STEWARD_CONCERN_REPORT_TOOL,
+    STEWARD_CONCERN_LIST_TOOL,
+    STEWARD_FOLLOWUP_SCHEDULE_TOOL,
+    STEWARD_FOLLOWUP_LIST_TOOL,
+    STEWARD_FOLLOWUP_CANCEL_TOOL,
+    STEWARD_SUPERVISION_STATUS_TOOL,
+    STEWARD_SUPERVISION_TICK_TOOL,
+    STEWARD_TASK_REVIEW_TOOL,
+    STEWARD_TASK_REVIEWS_LIST_TOOL,
+    STEWARD_MEMORY_RECORD_TOOL,
+    STEWARD_MEMORY_LIST_TOOL,
+]
+STEWARD_WORKBENCH_TOOLS = [*STEWARD_LEDGER_TOOLS, *STEWARD_ACTION_TOOLS]
+STEWARD_LEDGER_TOOL_BY_NAME = {tool["name"]: tool for tool in STEWARD_WORKBENCH_TOOLS}
+STEWARD_LEDGER_TOOL_NAMES = frozenset(tool["name"] for tool in STEWARD_LEDGER_TOOLS)
+STEWARD_ACTION_TOOL_NAMES = frozenset(tool["name"] for tool in STEWARD_ACTION_TOOLS)
+STEWARD_WORKBENCH_TOOL_NAMES = frozenset(STEWARD_LEDGER_TOOL_BY_NAME)
+
 
 # The published tool schema is the contract the caller sees, so the reader takes
 # its allowlist and ranges from there instead of restating them in prose that can
@@ -234,6 +706,53 @@ def rejected_read_arguments(arguments: dict[str, Any]) -> list[str]:
     return rejected
 
 
+def rejected_steward_ledger_arguments(tool: str, arguments: dict[str, Any]) -> list[str]:
+    schema = STEWARD_LEDGER_TOOL_BY_NAME[tool]["inputSchema"]
+    props = schema["properties"]
+    required = schema.get("required", [])
+    rejected = [
+        f"unknown_argument:{name}"
+        for name in sorted(set(arguments) - set(props))
+    ]
+    for req in required:
+        if req not in arguments or arguments[req] is None:
+            rejected.append(f"{req}:required")
+    for name, spec in props.items():
+        if name not in arguments or arguments[name] is None:
+            continue
+        val = arguments[name]
+        if spec["type"] == "string":
+            if not isinstance(val, str):
+                rejected.append(f"{name}:must_be_a_string")
+            else:
+                if "enum" in spec and val not in spec["enum"]:
+                    rejected.append(f"{name}:must_be_one_of_" + ",".join(spec["enum"]))
+                if "minLength" in spec and len(val.strip()) < spec["minLength"]:
+                    rejected.append(f"{name}:must_be_a_nonempty_string")
+                if "maxLength" in spec and len(val) > spec["maxLength"]:
+                    rejected.append(f"{name}:must_be_at_most_{spec['maxLength']}_characters")
+        elif spec["type"] == "integer":
+            if type(val) is not int or not (spec["minimum"] <= val <= spec["maximum"]):
+                rejected.append(
+                    f"{name}:must_be_an_integer_between_{spec['minimum']}_and_{spec['maximum']}"
+                )
+        elif spec["type"] == "boolean":
+            if not isinstance(val, bool):
+                rejected.append(f"{name}:must_be_a_boolean")
+        elif spec["type"] == "array":
+            if not isinstance(val, list):
+                rejected.append(f"{name}:must_be_an_array")
+            else:
+                if "minItems" in spec and len(val) < spec["minItems"]:
+                    rejected.append(f"{name}:must_have_at_least_{spec['minItems']}_items")
+                if "maxItems" in spec and len(val) > spec["maxItems"]:
+                    rejected.append(f"{name}:must_have_at_most_{spec['maxItems']}_items")
+        elif spec["type"] == "object":
+            if not isinstance(val, dict):
+                rejected.append(f"{name}:must_be_an_object")
+    return rejected
+
+
 def _todo_detail_revision(row: dict[str, Any], source: dict[str, Any]) -> str:
     # Bind both native source and permitted projection, so an old owner-only
     # cursor cannot continue into a different redaction/presentation scope.
@@ -352,6 +871,9 @@ def manager_index(context: dict[str, Any], *, status_on_demand: bool = False) ->
         "context_delegation": context.get("context_delegation"),
         **({"context_execution": execution} if isinstance(execution, dict)
            and (execution.get("bindings") or execution.get("available") is False) else {}),
+        **({"bound_steward": {"managed_steward": context["bound_steward"]["managed_steward"]}}
+           if isinstance(context.get("bound_steward"), dict)
+           and isinstance(context["bound_steward"].get("managed_steward"), dict) else {}),
         "evidence_sources": context.get("evidence_sources", [])[:12],
         "evidence_source_count": len(context.get("evidence_sources", [])),
         "agent_discovery": {"tool": read_tool, "view": "agents", "scope": "permitted_registry",
@@ -572,7 +1094,7 @@ class ManagerInspection:
 
     def _portfolio(self, ids, goal_id, include_stopped, offset, limit):
         from ...control_plane.goals.activation import goal_activation_state
-        from ...chat_manager_context import manager_turn_context
+        from ...chat.manager_context import manager_turn_context
         try:
             inventory_bytes = self.registry_path.read_bytes()
             inventory = self._registered_goals()
@@ -639,8 +1161,161 @@ class ManagerInspection:
                 "initial_snapshot_id": self.context.get("snapshot_id"),
                 "source_id": "local", "source_host": "local"}
 
+    def _read_steward_ledger(self, tool: str, arguments: Any) -> dict[str, Any]:
+        if not isinstance(arguments, dict):
+            return {"ok": False, "error": "unsupported_read_tool"}
+        allowed = list(STEWARD_LEDGER_TOOL_BY_NAME[tool]["inputSchema"]["properties"])
+        rejected = rejected_steward_ledger_arguments(tool, arguments)
+        if rejected:
+            return {
+                "ok": False,
+                "error": "invalid_arguments",
+                "rejected_arguments": rejected,
+                "allowed_arguments": allowed,
+                "detail": (
+                    f"resend {tool} with only the allowed arguments; each rejected "
+                    "entry names the argument and what it must be"
+                ),
+            }
+        if not self.scope_valid():
+            return {"ok": False, "error": "authorization_changed"}
+        if not self.owner_scope or self.context.get("scope") not in {"owner_global", "owner_portfolio"}:
+            return {"ok": False, "error": "workbench_sessions_require_private_owner_scope"}
+        from .workbench_ledger import call_workbench_steward_rpc
+
+        is_action = False
+        if tool == STEWARD_LEDGER_READ_TOOL_NAME:
+            params: dict[str, Any] = {}
+            if "cursor" in arguments:
+                params["cursor"] = arguments["cursor"]
+            if "limit" in arguments:
+                params["limit"] = arguments["limit"]
+            if "include_done_since" in arguments:
+                params["includeDoneSince"] = arguments["include_done_since"]
+            view_name = "workbench_ledger"
+        elif tool == STEWARD_SESSIONS_FIND_TOOL_NAME:
+            params = {"query": arguments["query"]}
+            for key in ("repo", "agent", "limit"):
+                if key in arguments:
+                    params[key] = arguments[key]
+            view_name = "sessions_find"
+        elif tool == STEWARD_SESSION_READ_TOOL_NAME:
+            params = {"kind": arguments["kind"], "id": arguments["id"]}
+            if "agent" in arguments:
+                params["agent"] = arguments["agent"]
+            if "mode" in arguments:
+                params["mode"] = arguments["mode"]
+            if "cursor" in arguments:
+                params["cursor"] = arguments["cursor"]
+            if "max_chars" in arguments:
+                params["maxChars"] = arguments["max_chars"]
+            view_name = "session_read"
+        elif tool == STEWARD_TASK_LIST_TOOL_NAME:
+            params = {}
+            if "status" in arguments:
+                params["status"] = arguments["status"]
+            if "plan_id" in arguments:
+                params["planId"] = arguments["plan_id"]
+            if "limit" in arguments:
+                params["limit"] = arguments["limit"]
+            view_name = "task_list"
+        elif tool == STEWARD_TASK_PLAN_TOOL_NAME:
+            is_action = True
+            params = {"tasks": arguments["tasks"]}
+            if "require_approval" in arguments:
+                params["requireApproval"] = arguments["require_approval"]
+            if "return_route" in arguments:
+                params["returnRoute"] = arguments["return_route"]
+            view_name = "task_plan"
+        elif tool == STEWARD_SESSION_HANDOFF_TOOL_NAME:
+            is_action = True
+            params = dict(arguments)
+            view_name = "session_handoff"
+        elif tool == STEWARD_AGENT_SEND_TOOL_NAME:
+            is_action = True
+            params = {
+                "threadId": arguments["thread_id"],
+                "message": arguments["message"],
+            }
+            if "expected_last_turn_id" in arguments:
+                params["expectedLastTurnId"] = arguments["expected_last_turn_id"]
+            if "queue" in arguments:
+                params["queue"] = arguments["queue"]
+            view_name = "agent_send"
+        elif tool == STEWARD_AGENT_INTERRUPT_TOOL_NAME:
+            is_action = True
+            params = {"threadId": arguments["thread_id"]}
+            view_name = "agent_interrupt"
+        elif tool == STEWARD_PLAN_APPROVE_TOOL_NAME:
+            is_action = True
+            params = {"id": arguments["id"]}
+            view_name = "plan_approve"
+        elif tool == STEWARD_PLAN_REJECT_TOOL_NAME:
+            is_action = True
+            params = {"id": arguments["id"]}
+            if "reason" in arguments:
+                params["reason"] = arguments["reason"]
+            view_name = "plan_reject"
+        elif tool == STEWARD_CONCERN_CREATE_TOOL_NAME:
+            is_action = True
+            params = dict(arguments)
+            view_name = "concern_create"
+        elif tool == STEWARD_CONCERN_REPORT_TOOL_NAME:
+            is_action = True
+            params = dict(arguments)
+            view_name = "concern_report"
+        elif tool == STEWARD_CONCERN_LIST_TOOL_NAME:
+            params = dict(arguments)
+            view_name = "concern_list"
+        elif tool == STEWARD_FOLLOWUP_SCHEDULE_TOOL_NAME:
+            is_action = True
+            params = dict(arguments)
+            view_name = "followup_schedule"
+        elif tool == STEWARD_FOLLOWUP_LIST_TOOL_NAME:
+            params = dict(arguments)
+            view_name = "followup_list"
+        elif tool == STEWARD_FOLLOWUP_CANCEL_TOOL_NAME:
+            is_action = True
+            params = {"id": arguments["id"]}
+            view_name = "followup_cancel"
+        elif tool == STEWARD_SUPERVISION_STATUS_TOOL_NAME:
+            params = {}
+            view_name = "supervision_status"
+        elif tool == STEWARD_SUPERVISION_TICK_TOOL_NAME:
+            is_action = True
+            params = {}
+            view_name = "supervision_tick"
+        elif tool == STEWARD_TASK_REVIEW_TOOL_NAME:
+            is_action = True
+            params = dict(arguments)
+            view_name = "task_review"
+        elif tool == STEWARD_TASK_REVIEWS_LIST_TOOL_NAME:
+            params = dict(arguments)
+            view_name = "task_reviews_list"
+        elif tool == STEWARD_MEMORY_RECORD_TOOL_NAME:
+            is_action = True
+            params = dict(arguments)
+            view_name = "memory_record"
+        else:
+            params = dict(arguments)
+            view_name = "memory_list"
+
+        result = call_workbench_steward_rpc(
+            tool,
+            params,
+            view_name=view_name,
+            is_action=is_action,
+            runtime_root=self.runtime_root,
+        )
+        if not self.scope_valid():
+            return {"ok": False, "error": "authorization_changed"}
+        self.record(result)
+        return result
+
     @effect_runtime_request_scope()
     def read(self, tool: str, arguments: Any) -> dict[str, Any]:
+        if tool in STEWARD_WORKBENCH_TOOL_NAMES:
+            return self._read_steward_ledger(tool, arguments)
         if tool not in {TOOL_NAME, CONTEXT_TOOL_NAME} or not isinstance(arguments, dict):
             return {"ok": False, "error": "unsupported_read_tool"}
         rejected = rejected_read_arguments(arguments)

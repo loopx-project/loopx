@@ -2,6 +2,7 @@
 import type { Attention } from '@calli/extension-api';
 import type { AgentInfo, ExternalSession, Section, Thread } from './api';
 import { folderName } from './paths';
+import { goalOf } from './loopx/launch';
 import type { AgentMarkInfo } from './thread-cache';
 import { t } from './i18n';
 
@@ -125,8 +126,79 @@ export function withExternalSessions(threads: Thread[], external: ExternalSessio
     .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
 }
 
-/** Whether a row (a thread, or a session not yet a thread) is a LoopX Goal conversation. */
-export const isLoopxRow = (thread: Thread): boolean => Boolean(thread.external ? thread.external.loopx : thread.loopxInfo);
+/** Whether a row (a thread, or a session not yet a thread) is a LoopX Goal conversation (main conversation). */
+export const isLoopxRow = (thread: Thread): boolean =>
+  Boolean(thread.external ? thread.external.loopx : (thread.loopxInfo || goalOf(thread)));
+
+export type SidebarKindFilter = 'all' | 'main' | 'ordinary';
+
+export function filterThreadsByKind(threads: Thread[], filter: SidebarKindFilter): Thread[] {
+  if (filter === 'main') return threads.filter(isLoopxRow);
+  if (filter === 'ordinary') return threads.filter((thread) => !isLoopxRow(thread));
+  return threads;
+}
+
+export interface SidebarStatusPartition {
+  need: Thread[];
+  working: Thread[];
+  rest: Thread[];
+}
+
+/**
+ * Splits active (non-done) threads into real-data urgent status buckets ("needs you" / "in progress")
+ * and settled threads (which remain grouped under pins, sections, projects, scratch and done).
+ * Empty buckets are omitted by the sidebar renderer.
+ */
+export function partitionSidebarStatusGroups(
+  threads: Thread[],
+  opts: {
+    selectedId: string | null;
+    needsYouGoals?: ReadonlySet<string>;
+    dispatchedChildren?: ReadonlyMap<string, Thread[]>;
+    members?: ReadonlyMap<string, Thread[]>;
+  },
+): SidebarStatusPartition {
+  const need: Thread[] = [];
+  const working: Thread[] = [];
+  const rest: Thread[] = [];
+
+  for (const thread of threads) {
+    if (thread.doneAt || thread.external) {
+      rest.push(thread);
+      continue;
+    }
+    const goalId = thread.loopxInfo?.goalId ?? goalOf(thread)?.goalId ?? null;
+    const dispatched = opts.dispatchedChildren?.get(thread.id) ?? [];
+    const team = opts.members?.get(thread.id) ?? [];
+    const childWaiting = dispatched.some((c) => c.waiting) || team.some((c) => c.waiting);
+    const goalWaiting = Boolean(goalId && opts.needsYouGoals?.has(goalId));
+    const unreadError = thread.status === 'error' && thread.unread && thread.id !== opts.selectedId;
+
+    if (thread.waiting || childWaiting || goalWaiting || unreadError) {
+      need.push(thread);
+      continue;
+    }
+
+    const childRunning = dispatched.some((c) => c.status === 'running') || team.some((c) => c.status === 'running');
+    if (thread.status === 'running' || childRunning) {
+      working.push(thread);
+      continue;
+    }
+
+    rest.push(thread);
+  }
+
+  const byRecentActivity = (a: Thread, b: Thread) => {
+    const ta = a.updatedAt || a.createdAt || '';
+    const tb = b.updatedAt || b.createdAt || '';
+    return tb > ta ? 1 : tb < ta ? -1 : 0;
+  };
+  need.sort(byRecentActivity);
+  working.sort(byRecentActivity);
+  rest.sort(byRecentActivity);
+
+  return { need, working, rest };
+}
 
 /** A thread appears exactly once: under "pinned" if pinned, else under its section if it has one,
  * else under its project (working directory). Threads keep the order they arrive in.
@@ -176,6 +248,58 @@ export function buildSidebar(threads: Thread[], sections: Section[], search: str
     done: done.sort((a, b) => (a.doneAt! < b.doneAt! ? 1 : -1)),
     count: visible.length,
   };
+}
+
+/** Where the currently viewed thread lives in the project/section sidebar so leaving activity view can reveal it. */
+export interface SidebarLocation {
+  /** Collapsible group key (`pinned`, `section:<id>`, `project:<key>`, `scratch`), or null when in `done`. */
+  groupKey: string | null;
+  /** Parent lead thread id when the viewed thread is a forked sub-conversation or team member nested under it. */
+  parallelParentId: string | null;
+  /** True when the viewed thread (or its parent lead) lives inside the floating "done" drawer. */
+  inDone: boolean;
+}
+
+export function locateThreadInSidebar(
+  model: SidebarModel,
+  selectedId: string | null,
+  members?: Map<string, Thread[]>,
+  forks?: Map<string, ForkSubchatItem[]>,
+  dispatched?: Map<string, Thread[]>,
+  urgent?: Pick<SidebarStatusPartition, 'need' | 'working'> | null,
+): SidebarLocation | null {
+  if (!selectedId) return null;
+  const matchIn = (list: Thread[]): { parallelParentId: string | null } | null => {
+    for (const thread of list) {
+      if (thread.id === selectedId) return { parallelParentId: null };
+      const inTeam = members?.get(thread.id)?.some((m) => m.id === selectedId) ?? false;
+      const inFork = forks?.get(thread.id)?.some((f) => f.thread.id === selectedId) ?? false;
+      const inDispatched = dispatched?.get(thread.id)?.some((d) => d.id === selectedId) ?? false;
+      if (inTeam || inFork || inDispatched) return { parallelParentId: thread.id };
+    }
+    return null;
+  };
+  if (urgent) {
+    const needHit = matchIn(urgent.need);
+    if (needHit) return { groupKey: 'status:need', ...needHit, inDone: false };
+    const workingHit = matchIn(urgent.working);
+    if (workingHit) return { groupKey: 'status:working', ...workingHit, inDone: false };
+  }
+  const pinned = matchIn(model.pinned);
+  if (pinned) return { groupKey: 'pinned', ...pinned, inDone: false };
+  for (const { section, threads } of model.sections) {
+    const found = matchIn(threads);
+    if (found) return { groupKey: `section:${section.id}`, ...found, inDone: false };
+  }
+  for (const project of model.projects) {
+    const found = matchIn(project.threads);
+    if (found) return { groupKey: `project:${project.key}`, ...found, inDone: false };
+  }
+  const scratch = matchIn(model.scratch);
+  if (scratch) return { groupKey: 'scratch', ...scratch, inDone: false };
+  const done = matchIn(model.done);
+  if (done) return { groupKey: null, ...done, inDone: true };
+  return null;
 }
 
 export interface ActivityModel {

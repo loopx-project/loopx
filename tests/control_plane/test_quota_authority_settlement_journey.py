@@ -636,8 +636,36 @@ def test_migrated_hard_lease_can_write_settle_retry_and_continue(tmp_path, provi
     prep = ready["interaction_contract"]["cli_channel"]["execution_preparation"]
     assert prep["state"] == "ready"
     assert prep["lease_proof"] == {"idempotency_key": lease_key, "expected_version": int(version)}
-    code, refreshed = _refresh(project, runtime, registry, *proof_args)
+
+    captures = tmp_path / "captures"
+    captures.mkdir(mode=0o700)
+    code, captured = run(
+        "quota", "should-run", "--codex-app", "--agent-id", cli.AGENT_ID, "--todo-id", cli.TODO_ID,
+        "--turn-instance-id", cli.TURN_ID, "--context-delivery", "on", "--delta-delivery", "off",
+        "--decision-output-root", str(captures), "--codex-context-root", str(captures),
+    )
+    assert code == 0 and captured["ok"], captured
+    selector = "/interaction_contract/cli_channel/settlement_plan/ordered_steps/1/vision_authoring"
+    reader = shlex.split(captured["recovery"]["command"])
+    code, page = cli._run_cli(registry, runtime, *reader[reader.index("quota"):], "--select", selector, cwd=project)
+    assert code == 0 and page["eof"], page
+    authoring = selected_context_values(page["content"])[selector]
+    assert authoring["path_delta"]["open_progress_outcomes"] == ["continue", "no_change", "replan"]
+    assert "wait" in authoring["path_delta"]["outcomes"]
+    assert "resume_when" in authoring["rule"]
+    assert "path_delta.reentry_condition" in authoring["rule"]
+    assert authoring["fields"]["todo_delta"]["retain_existing"] == "retain:todo_<id>"
+
+    dependency = "Continue when the next verification input is available."
+    vision = authoring["minimal_example"]
+    vision["path_delta"]["reentry_condition"] = dependency
+    vision_file = tmp_path / "vision.json"
+    vision_file.write_text(json.dumps(vision))
+    code, refreshed = _refresh(project, runtime, registry, *proof_args, "--agent-vision-json", str(vision_file))
     assert code == 0, refreshed
+    assert refreshed["vision_checkpoint"]["satisfied"] is True
+    persisted = json.loads(Path(refreshed["json_path"]).read_text())
+    assert persisted["agent_vision"]["path_delta"]["reentry_condition"] == dependency
     command = refreshed["settlement_owed"]["command"]
     code, spent = _execute(command, project, runtime, registry)
     assert code == 0 and spent["appended"] is True, spent
@@ -792,7 +820,7 @@ def test_first_blocked_writeback_checks_original_lease(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_original_turn_refuses_readiness_from_a_replacement_lease(hard_lease_todo_cli):
+def test_replacement_lease_requires_original_turn_guard_before_writeback(hard_lease_todo_cli):
     project, runtime, registry, run = hard_lease_todo_cli
 
     code, claim = run("todo", "claim", "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
@@ -814,23 +842,11 @@ def test_original_turn_refuses_readiness_from_a_replacement_lease(hard_lease_tod
     assert replacement_lease["lease_epoch"] > admitted["execution_preparation"]["lease_epoch"]
     before_retry = journal.read_bytes()
 
-    code, recovery = _guard(project, runtime, registry)
-    assert code == 0 and recovery["ok"], recovery
-    assert recovery["normal_delivery_allowed"] is False
-    assert recovery["interaction_contract"]["cli_channel"]["spend_allowed_now"] is False
-    debt = recovery["unsettled_host_turn_recovery"]
-    assert debt["prior_turn_instance_id"] == cli.TURN_ID
-    assert debt["repair"] == "execution_loss_closeout"
-    assert debt["execution_loss"]["original_prepared_epoch"] == admitted["execution_preparation"]["lease_epoch"]
-    assert debt["execution_loss"]["current_lease_epoch"] == replacement_lease["lease_epoch"]
-    assert "settlement_owed" not in recovery
-    assert journal.read_bytes() == before_retry
-
-    code, refused = _refresh(
-        project, runtime, registry,
+    replacement_proof = (
         "--task-lease-idempotency-key", replacement_lease["idempotency_key"],
         "--task-lease-expected-version", str(replacement_lease["version"]),
     )
+    code, refused = _refresh(project, runtime, registry, *replacement_proof)
     assert code == 1 and refused["error_code"] == "refresh_task_lease_unavailable", refused
     assert not refused["appended"]
     assert journal.read_bytes() == before_retry
@@ -844,6 +860,54 @@ def test_original_turn_refuses_readiness_from_a_replacement_lease(hard_lease_tod
 
     assert readback.prepared_lease["prepared_lease_epoch"] == admitted["execution_preparation"]["lease_epoch"]
     assert readback.prepared_lease["prepared_lease_version"] == original_proof["expected_version"]
+
+    code, recovery = _guard(project, runtime, registry)
+    assert code == 0 and recovery["normal_delivery_allowed"] is True, recovery
+    assert recovery["interaction_contract"]["cli_channel"]["spend_allowed_now"] is False
+    assert "settlement_owed" not in recovery
+    receipt = recovery["heartbeat_receipt"]
+    original_receipt = admitted["heartbeat_receipt"]
+    assert receipt["status"] == "upgraded"
+    identity = original_receipt["settlement_identity"]
+    assert receipt["settlement_identity"] == identity
+    assert receipt["lease_takeover"]["original_receipt_event_id"] == original_receipt["event_id"]
+    assert receipt["lease_takeover"]["original_lease_epoch"] == admitted["execution_preparation"]["lease_epoch"]
+    assert receipt["lease_takeover"]["current_lease_epoch"] == replacement_lease["lease_epoch"]
+
+    after_retry = journal.read_bytes()
+    assert after_retry.startswith(before_retry)
+    assert len(after_retry[len(before_retry):].splitlines()) == 1
+    prepared = read_heartbeat_settlement(
+        runtime, goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID, todo_id=cli.TODO_ID,
+        turn_instance_id=cli.TURN_ID, registry_path=registry,
+    )
+    assert prepared is not None and prepared.heartbeat_receipt["event_id"] == receipt["event_id"]
+    assert prepared.prepared_lease["prepared_lease_epoch"] == replacement_lease["lease_epoch"]
+    assert prepared.prepared_lease["prepared_lease_version"] == replacement_lease["version"]
+    assert not prepared.writeback.receipts and not prepared.spend.receipts
+    assert cli._spend_run_count(runtime) == 0
+
+    code, stale = _refresh(
+        project, runtime, registry,
+        "--task-lease-idempotency-key", original_proof["idempotency_key"],
+        "--task-lease-expected-version", str(original_proof["expected_version"]),
+    )
+    assert code == 1 and stale["error_code"] == "refresh_task_lease_unavailable", stale
+    assert not stale["appended"]
+    code, repeated_guard = _guard(project, runtime, registry)
+    assert code == 0 and repeated_guard["heartbeat_receipt"]["event_id"] == receipt["event_id"]
+    assert journal.read_bytes() == after_retry
+
+    closeout = (*replacement_proof, "--settle-turn", "--settlement-receipt")
+    code, settled = _refresh(project, runtime, registry, *closeout)
+    assert code == 0 and settled["settlement_result"]["ok"], settled
+    assert settled["settlement_identity"] == identity
+    assert settled["settlement_progress"]["state"] == "settled"
+    code, replay = _refresh(project, runtime, registry, *closeout)
+    assert code == 0 and replay["idempotent_replay"] and not replay["appended"], replay
+    assert replay["settlement_result"] == settled["settlement_result"]
+    assert cli._classification_count(runtime, "validated_progress") == 1
+    assert cli._spend_run_count(runtime) == 1
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

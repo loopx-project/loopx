@@ -44,6 +44,8 @@ export interface PermissionOption {
 }
 
 export interface ApprovalRequest {
+  /** Ends the card when the native request loses its turn or tool call. */
+  signal?: AbortSignal;
   title: string;
   options: PermissionOption[];
   /** Raw tool-call payload from the agent, shown to the user as-is. */
@@ -294,6 +296,8 @@ export interface StartOptions {
   cwd: string;
   /** Agent-side session id to resume, if the thread already has one. */
   resumeId?: string;
+  /** Title to persist with a new native Goal conversation before publishing its id. */
+  newSessionTitle?: string;
   /** A lazily created native conversation announced its id during a real prompt. */
   onSessionId?: (id: string) => void;
   /** Permission level for this session. Adapters without permission modes ignore it. */
@@ -537,6 +541,8 @@ export function sessionEnvironment(base: Record<string, string>, context?: Recor
     CALLI_TODO_SOCKET: undefined, CALLI_TODO_KEY: undefined,
     CALLI_TOOLS_SOCKET: undefined, CALLI_TOOLS_KEY: undefined, CALLI_TOKEN: undefined,
     LIMI_SOCKET: undefined, LIMI_KEY: undefined, RAH_TOKEN: undefined,
+    LOOPX_WORKBENCH_STEWARD_CREDENTIAL: undefined, LOOCHAT_STEWARD_SOCKET: undefined,
+    LOOCHAT_MAIN_SOCKET: undefined, LOOCHAT_MAIN_TOKEN: undefined,
     ...context,
   };
   if (context?.LOOCHAT_BIN_DIR) env.PATH = `${context.LOOCHAT_BIN_DIR}${process.platform === 'win32' ? ';' : ':'}${base.PATH ?? process.env.PATH ?? ''}`;

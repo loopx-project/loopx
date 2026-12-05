@@ -56,6 +56,7 @@ from ..chat_manager import (
     MANAGER_AGENT_GOAL_ID,
     MANAGER_CONTEXT_VERSION,
     is_manager_channel,
+    is_private_global_manager_scope,
     manager_agent_objective,
     manager_workspace,
     open_manager_session,
@@ -356,10 +357,17 @@ class ChatSessionLifecycleMixin:
             return None, work_dir, objective
         runtime = self.manager_runtime_profile(str(channel_id or "manager"), steward_context=steward_context)
         runtime_profile = str(runtime["runtime_profile"])
+        private_global = is_private_global_manager_scope(runtime.get("conversation_scope"))
         return (
             runtime,
-            manager_workspace(self.store.root, str(channel_id), runtime_profile=runtime_profile),
-            manager_agent_objective(runtime_profile),
+            manager_workspace(
+                self.store.root,
+                str(channel_id),
+                runtime_profile=runtime_profile,
+                steward_context=steward_context,
+                private_global_scope=private_global,
+            ),
+            manager_agent_objective(runtime_profile, private_global_scope=private_global),
         )
 
     def _start_acp_adapter(
@@ -417,7 +425,8 @@ class ChatSessionLifecycleMixin:
             from ..capabilities.native_chat.codex_adapter import native_runtime_context, start_runtime_adapter
             native_context = native_runtime_context(
                 self, goal_id=goal_id, objective=objective, manager_profile=manager_profile,
-                project_coordination=project_coordination, execution_mode=execution_mode)
+                project_coordination=project_coordination, execution_mode=execution_mode,
+                work_dir=work_dir, agent_id=agent_id)
         if agent_id == "antigravity":
             from ..capabilities.native_chat.antigravity_adapter import AntigravityAdapter
             if execution_mode or project_context is not None or read_only_review:

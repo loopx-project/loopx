@@ -535,6 +535,7 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     No live model, active Goal or production state participates.
     """
     import json
+    import shlex
     import sys
 
     from loopx.cli_commands import turn_run_once
@@ -562,6 +563,7 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     run = [*prefix, "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
         "--host", "codex-cli", "--codex-bin", str(executable), "--project", str(project),
+        "--codex-model", "fixture-model",
         "--validation-command-json", json.dumps([sys.executable, "-c",
             "from pathlib import Path; assert Path('validated-artifact').read_text() == 'independent marker'"]),
         "--no-global-sync", "--execute"]
@@ -581,6 +583,9 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     linked_code, linked_inspection = _invoke_turn([*linked, *inspect])
     assert direct_code == linked_code == 0 and direct_inspection == linked_inspection
     assert linked_inspection["journal_status"] == "failed"
+    assert linked_inspection["host_attempt_usage"] == {
+        "recorded_attempts": 1, "unobserved_attempts": 1, "measurements": [],
+    }
 
     managed = [*linked, "turn", "managed-step", "--goal-id", "loopx-turn-fixture",
         "--agent-id", "codex-fixture", "--host", "codex-cli", "--turn-key", turn_key]
@@ -596,10 +601,20 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     assert len(invocations.read_text().splitlines()) == 1
 
     monkeypatch.setenv("FAKE_CODEX_FAIL", "0")
+    monkeypatch.setenv("FAKE_CODEX_TURN_EVENTS", json.dumps([
+        {"type": "turn.started"},
+        {"type": "turn.completed", "usage": {"input_tokens": 150, "cached_input_tokens": 12, "output_tokens": 9}},
+    ]))
     original_spend = turn_run_once.spend_quota_slot
     lost = []
 
+    agent = ["--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture"]
+    turn = ["--turn-instance-id", "controller-retry"]
+    guard = [*prefix, "quota", "should-run", *agent, *turn, "--codex-app", "--context-delivery", "off"]
+
     def lose_response(*args, **kwargs):
+        code, pending = _invoke_turn(guard)
+        assert code == 0 and pending["effective_action"] == "unsettled_host_turn_recovery"
         result = original_spend(*args, **kwargs)
         if lost_spend_response and not lost:
             assert result["ok"] is True
@@ -609,6 +624,9 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
 
     monkeypatch.setattr(turn_run_once, "spend_quota_slot", lose_response)
     run = [*linked, *run[len(prefix):]]
+    stopped_turn = [*run[len(linked):], "--turn-instance-id", "linked-stopped-new-turn"]
+    if lost_spend_response:
+        run.append("--quiet-turn")
     code, committed = _invoke_turn([*run, "--resume-turn-key", turn_key, "--retry-failed-turn"])
     if lost_spend_response:
         assert code == 1 and "synthetic response lost" in json.dumps(committed), committed
@@ -617,10 +635,53 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     assert code == 0 and committed["status"] == "committed", json.dumps(committed)
     saved = load_turn_journal(path)
     assert saved["turn_key"] == turn_key and saved["host_attempt_count"] == 2
+    assert "resume" in json.loads(invocations.read_text().splitlines()[-1])
+    code, inspection = _invoke_turn([*linked, *inspect])
+    assert code == 0 and inspection["host_attempt_usage"] == {
+        "recorded_attempts": 2, "unobserved_attempts": 2, "measurements": [],
+    }
     assert [receipt["step_kind"] for receipt in saved["settlement_result"]["receipts"]] == [
         "validation", "durable_writeback", "quota_spend"]
     identity = saved["receipt"]["settlement_effect_id"]
     assert all(receipt["effect_id"] == identity for receipt in saved["settlement_result"]["receipts"])
+    # A committed debit closes accounting even if this open Todo still owes a checkpoint.
+    code, recovery = _invoke_turn(guard)
+    assert code == 0 and recovery["effective_action"] == "unsettled_host_turn_recovery"
+    assert recovery["normal_delivery_allowed"] is False
+    channel = recovery["interaction_contract"]["cli_channel"]
+    assert channel["spend_allowed_now"] is False and channel["spend_after_validation"] is False
+    command, = channel["next_cli_actions"]
+    argv = shlex.split(command)
+    code, context = _invoke_turn([*prefix, *argv[argv.index("checkpoint-context"):]])
+    assert code == 0 and context["settlement_identity"]["effect_id"] == identity
+    refresh = [*prefix, "refresh-state", *agent, "--no-global-sync", "--suppress-external-sinks"]
+    if lost_spend_response:
+        packet = tmp_path / "checkpoint.json"
+        packet.write_text(json.dumps({
+            "schema_version": "goal_vision_replan_contract_v0", "state": "vision_patch_proposed",
+            "vision_patch": {"acceptance_summary": "Validate the generated marker."},
+            "path_delta": {
+                "schema_version": "goal_path_delta_v0", "outcome": "continue",
+                "prior_assumption": "The marker awaited validation.",
+                "observed_reality": "The validator checked the generated marker.",
+                "retained": ["Keep the existing Todo."], "evidence_refs": ["artifact:validated-artifact"],
+            },
+        }))
+        code, supplement = _invoke_turn([
+            *refresh, *turn, "--todo-id", "todo_fixture0001", "--classification", "fixture_progress",
+            "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
+            "--checkpoint-read-context", context["read_context_id"],
+            "--agent-vision-json", str(packet),
+        ])
+        assert code == 0, supplement.get("error", supplement)
+        assert supplement["vision_checkpoint"]["satisfied"]
+    else:
+        # A later decision by the same agent supersedes the missing original checkpoint.
+        code, later = _invoke_turn([*refresh, "--vision-summary", "Check the next artifact.",
+                                   "--vision-acceptance", "The next artifact passes its validator."])
+        assert code == 0, later
+    code, quiet = _invoke_turn(guard)
+    assert code == 0 and quiet["effective_action"] == "heartbeat_settled_skip", quiet["effective_action"]
     code, replay = _invoke_turn([*run, "--resume-turn-key", turn_key])
     assert code == 0 and replay["replayed"] is True, replay
     assert replay["effects"]["host_invoked"] is False
@@ -631,7 +692,6 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     stop_code, stopped = _invoke_turn([*prefix, "goal-lifecycle", "--goal-id", "loopx-turn-fixture",
         "--operation", "stop", "--actor-kind", "owner", "--execute"])
     assert stop_code == 0 and stopped["ok"], stopped
-    stopped_turn = [*run[len(linked):], "--turn-instance-id", "linked-stopped-new-turn"]
     direct_code, direct_blocked = _invoke_turn([*prefix, *stopped_turn])
     linked_code, linked_blocked = _invoke_turn([*linked, *stopped_turn])
     assert direct_code == linked_code == 1

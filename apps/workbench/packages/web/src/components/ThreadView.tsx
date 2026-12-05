@@ -2,7 +2,7 @@ import { referencePreview, splitReferences, withReferences } from '../context-re
 import { parseReferenceDraft } from '../reference-drafts';
 import { ReferenceChips } from './ContextReferences';
 import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../scroll-anchor';
-import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
+import { MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
 import { ApiError, type Api } from '../api';
 import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type ResourceKind, type WorkFiles } from '../history';
@@ -10,7 +10,8 @@ import { Children, createContext, Fragment, isValidElement, memo, useCallback, u
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { threadLinkIndex, threadMentions, trimAutolinkJunk, type ThreadLinkIndex } from '../markdown-links';
-import { MARKDOWN_REHYPE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
+import { MARKDOWN_REHYPE_PLUGINS, MARKDOWN_SANITIZE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
+import { remarkLatexMath } from '../markdown-math';
 import { placeImages, stripPaths } from '../image-places';
 import { highlightLanguage, languageName } from '../code-language';
 import { enlargeMermaidDiagram, renderMermaidDiagram } from '../mermaid';
@@ -27,7 +28,6 @@ import {
   buildTimeline,
   diffsOf,
   type DetailRef,
-  clockLabel,
   compactionLabel,
   durationLabel,
   firstSentence,
@@ -47,6 +47,7 @@ import {
   stepStatusLabel,
   workHasFollowingOutput,
   workSections,
+  mergeWorkEntries,
   type ApprovalOption,
   type CoordinationNote,
   type DeliveredState,
@@ -173,6 +174,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
     ...(onQuote ? [{ key: 'quote', label: t('references.quote'), icon: IconQuote, run: () => onQuote(text, turnId, historyThreadId) }] : []),
     ...(onHandToAssistant ? [{ key: 'assistant', label: t('messageActions.assistant'), icon: IconSparkle, run: () => onHandToAssistant(text, turnId, historyThreadId) }] : []),
     ...(onMessageContext ? [{ key: 'context', label: t('messageActions.context'), icon: IconPaperclip, run: () => onMessageContext(text, turnId, historyThreadId) }] : []),
+    ...(onFork && (forkAnyTurn || turnId === items[items.length - 1]?.turnId) ? [{ key: 'fork', label: t('sidebar.fork'), icon: IconFork, run: () => onFork(forkAnyTurn ? turnId : undefined) }] : []),
     ...(onHandoff ? [{ key: 'handoff', label: t('actions.handoffContinue'), icon: IconHandover, run: () => onHandoff() }] : []),
     { key: 'select', label: t('messageActions.select'), icon: IconRead, run: () => setSelection({ text, turnId }) },
     ...(element?.querySelector('.message-edit-btn') ? [{ key: 'edit', label: t('view.editMessage'), icon: IconEdit, run: () => element.querySelector<HTMLButtonElement>('.message-edit-btn')?.click() }] : []),
@@ -428,31 +430,25 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
             </div>
           );
         }
-        case 'actions':
+        case 'actions': {
+          const moreActions = [
+            ...actionsFor(item.text, item.turnId).filter((a) => a.key !== 'fork'),
+            ...(onFork && (forkAnyTurn || item.key === lastActionsKey)
+              ? [{
+                  key: 'fork',
+                  label: item.key === lastActionsKey ? t('view.forkLast') : t('view.forkHere'),
+                  icon: IconFork,
+                  run: () => onFork(item.key === lastActionsKey ? undefined : item.turnId),
+                }]
+              : []),
+          ];
           return (
             <div key={item.key} className="row message-actions">
               <CopyButton text={item.text} label={t('view.copyAnswer')} />
-              {onQuote && <button type="button" className="quiet-btn" aria-label={t('references.quote')} title={t('references.quote')} onClick={() => onQuote(item.text, item.turnId, historyThreadId)}><IconQuote size={15} /></button>}
-              {actionsFor(item.text, item.turnId).filter(action => action.key === 'assistant' || action.key === 'context').map(action => <MessageActionButton key={action.key} action={action} />)}
-              {onFork && (forkAnyTurn || item.key === lastActionsKey) && (
-                <button
-                  type="button"
-                  className="quiet-btn"
-                  aria-label={t('sidebar.fork')}
-                  title={item.key === lastActionsKey ? t('view.forkLast') : t('view.forkHere')}
-                  onClick={() => onFork(item.key === lastActionsKey ? undefined : item.turnId)}
-                >
-                  <IconFork size={15} />
-                </button>
-              )}
-              <MessageMore actions={actionsFor(item.text, item.turnId)} />
-              {item.at && (
-                <time className="message-time" dateTime={item.at} title={new Date(item.at).toLocaleString('zh-CN')}>
-                  {clockLabel(item.at)}
-                </time>
-              )}
+              <MessageMore actions={moreActions} />
             </div>
           );
+        }
         case 'error': return (
           <ErrorNotice key={item.key} item={item}>
             {item.planExhausted && item === items[items.length - 1] && (takeover || resume) && <div className="exhausted-actions">
@@ -1069,7 +1065,7 @@ function BreakableCode({ children, ...props }: ComponentProps<'code'>) {
 }
 
 const MARKDOWN_COMPONENTS = { pre: CodeBlock, img: MarkdownImage, a: MarkdownLink, div: MarkdownDiv, code: BreakableCode };
-const MARKDOWN_PLUGINS = [remarkGfm, trimAutolinkJunk, preserveNonHtmlTags];
+const MARKDOWN_PLUGINS = [remarkGfm, remarkLatexMath, trimAutolinkJunk, preserveNonHtmlTags];
 const QUOTE_REMARK_PLUGINS = [remarkGfm, preserveNonHtmlTags];
 
 /**
@@ -1079,7 +1075,7 @@ const QUOTE_REMARK_PLUGINS = [remarkGfm, preserveNonHtmlTags];
 function quoteHtml(text: string, pointer?: string): string {
   const box = document.createElement('div');
   const root = createRoot(box);
-  flushSync(() => root.render(<Markdown remarkPlugins={QUOTE_REMARK_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS}>{text.trim()}</Markdown>));
+  flushSync(() => root.render(<Markdown remarkPlugins={QUOTE_REMARK_PLUGINS} rehypePlugins={MARKDOWN_SANITIZE_PLUGINS}>{text.trim()}</Markdown>));
   const html = box.innerHTML;
   root.unmount();
   const heading = document.createElement('p');
@@ -1302,12 +1298,13 @@ function planTrace(item: Extract<Item, { kind: 'input' }>): Trace {
   return { icon: 'hand', text: t('trace.planReturned', said) };
 }
 
-/** A tool approval: allowed, or refused (which a cancellation amounts to here). */
+/** Keep the history of an approval aligned with the recorded outcome. */
 function approvalTrace(item: Extract<Item, { kind: 'approval' }>, roots: string[]): Trace {
   const decision = item.decision;
   if (!decision) return null;
   const title = shortenPaths(item.title, roots);
-  const allowed = 'optionId' in decision && item.options.find((o) => o.optionId === decision.optionId)?.kind.startsWith('allow');
+  if ('cancelled' in decision) return { icon: 'hand', text: t('trace.approvalCancelled', title) };
+  const allowed = item.options.find((o) => o.optionId === decision.optionId)?.kind.startsWith('allow');
   return { icon: allowed ? 'check' : 'hand', text: allowed ? t('trace.allowed', title) : t('trace.rejected', title) };
 }
 
@@ -1435,7 +1432,7 @@ function WorkGroup({ item, roots, thoughtLive = !item.done }: { item: Extract<It
   const local = useMemo(() => liveWorkFromEvents(item), [item]);
   const loaded = useMemo(() => resource.value ? buildTimeline(hydrateWork(resource.value.events, item.liveEvents ?? [], resource.value.version)).items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work') : undefined, [resource.value, item.liveEvents]);
   const count = item.count ?? item.steps.length;
-  const entries = loaded?.entries ?? local?.entries ?? item.entries;
+  const entries = loaded ? mergeWorkEntries(loaded.entries, item.entries) : (local?.entries ?? item.entries);
   const sections = workSections(entries);
   const activeSteps = running ? entries.flatMap((e) => (e.kind === 'step' && stepActive(e.step) ? [e.step] : [])) : [];
   const activeTitle = activeSteps.length ? (stepCommand(activeSteps[0]) || activeSteps[0].title || t('step.running')) : '';

@@ -102,3 +102,61 @@ def test_completion_rejects_unknown_runtime_model_before_write(
     assert returncode == 1
     assert "coordination.agent_model must be peer_v1" in result["error"]
     assert state_file.read_text(encoding="utf-8") == before
+
+
+def test_initialize_goal_storage_target_shares_single_effect_runtime_request_scope(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import loopx.control_plane.coordination.authority_source_capture as source_capture
+    import loopx.control_plane.coordination.new_goal_storage_transport as transport
+    import loopx.control_plane.effect_runtime as effect_runtime
+
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    project.mkdir()
+    state_file = project / "ACTIVE_GOAL_STATE.md"
+    state_file.write_text("# Active Goal State\n\n## Agent Todo\n", encoding="utf-8")
+    registry_path = project / ".loopx" / "registry.json"
+    registry_path.parent.mkdir()
+    goal = {
+        "id": "fixture-goal",
+        "repo": str(project),
+        "state_file": state_file.name,
+        "coordination": {
+            "registered_agents": ["agent-a"],
+            "storage_target": {
+                "schema_version": "loopx_new_goal_storage_target_v1",
+                "provider": "file",
+                "handoff_mode": "soft_claim",
+            },
+        },
+    }
+    registry_path.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [goal]}), encoding="utf-8")
+
+    observed_scopes = []
+
+    def spy_result(method, request):
+        observed_scopes.append((method, "projection" in request, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        if "projection" not in request:
+            return {"source_capture_required": True}
+        return {"authority_initialized": True}
+
+    def spy_snapshot(**_kwargs):
+        observed_scopes.append(("build_runtime_shadow_source_snapshot", None, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return {"todos": []}, {"source": "snapshot"}
+
+    monkeypatch.setattr(transport, "effect_runtime_result", spy_result)
+    monkeypatch.setattr(source_capture, "build_runtime_shadow_source_snapshot", spy_snapshot)
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    result = transport.initialize_goal_storage_target(runtime, goal, registry_path=registry_path)
+    assert result == {"authority_initialized": True}
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert [(step, has_proj) for step, has_proj, _ in observed_scopes] == [
+        (transport.NEW_GOAL_STORAGE_METHOD, False),
+        ("build_runtime_shadow_source_snapshot", None),
+        (transport.NEW_GOAL_STORAGE_METHOD, True),
+    ]
+    scopes = [scope for _, _, scope in observed_scopes]
+    assert all(scope is not None for scope in scopes)
+    assert len({id(scope) for scope in scopes}) == 1

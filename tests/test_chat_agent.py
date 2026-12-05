@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from loopx.capabilities.native_chat.codex_adapter import failed_request_readback, interrupted_result_readback
 
 import contextlib
@@ -192,7 +193,7 @@ def test_failed_worker_preserves_original_error_and_drains_followup(tmp_path, mo
     adapter = Adapter()
     monkeypatch.setattr(chat_turn_acceptance, "managed_turn_execution_allowed", checked)
     monkeypatch.setattr(runtime, "_ensure_adapter", lambda *a, **kw: adapter)
-    try:
+    with closing(runtime):
         runtime._drain_session_queue(session_id=sid, work_dir=tmp_path, objective="Research")
         result = store.load_turn(sid, first["turn_id"])
         assert result["status"] == ("timed_out" if failure_kind == "timeout" else "failed")
@@ -203,8 +204,6 @@ def test_failed_worker_preserves_original_error_and_drains_followup(tmp_path, mo
         assert calls == ["Keep original request.", "Independent follow-up."]
         assert sum(row["kind"] == "turn.failed" for row in store.events_after(sid, first["turn_id"], None)) == 1
         assert [row["text"] for row in store.messages(sid) if row["role"] == "error"] == ["Original provider failure."]
-    finally:
-        runtime.close()
 
 
 def test_transport_retry_refuses_unavailable_control_without_sending(tmp_path, monkeypatch):
@@ -268,7 +267,7 @@ def test_late_provider_failure_preserves_concurrent_stop_or_completion(tmp_path,
     adapter = SimpleNamespace(upstream_thread_id="saved-thread", start_turn=fail,
         healthcheck=lambda: True, interrupt_turn=lambda: effects.append("cancel"))
     monkeypatch.setattr(chat_turn_acceptance, "managed_turn_execution_allowed", checked)
-    try:
+    with closing(runtime):
         runtime._run_turn(session_id=sid, turn_id=turn["turn_id"], message=turn["message"], attachments=[], adapter=adapter)
         after, (before, original_turn) = store.session_snapshot(sid), preserved[0]
         # Closing the event buffer finishes activity timestamps, not ownership.
@@ -286,8 +285,6 @@ def test_late_provider_failure_preserves_concurrent_stop_or_completion(tmp_path,
         assert observed_turn == original_turn
         assert not effects
         assert not any(row["kind"] == "turn.failed" for row in store.events_after(sid, turn["turn_id"], None))
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("mode", ["chat", "execution", "structured", "review"])
@@ -432,7 +429,7 @@ def test_result_review_enforces_workspace_read_profile_on_the_original_thread_an
     session = chat_agent.CodexChatAgentSession.start(codex_bin="codex", work_dir=tmp_path,
         goal_id=None, objective="project", **options, codex_home=home,
         resume_thread_id="thread-loopx-chat", read_only_review=True, model="synthetic", reasoning_effort="high")
-    try:
+    with closing(session):
         sent = []
         def request(method, params, **_kw):
             assert method == "turn/start"
@@ -462,8 +459,6 @@ def test_result_review_enforces_workspace_read_profile_on_the_original_thread_an
         assert session.metadata_review == metadata
         if not metadata:
             assert "do not re-execute" in turn["input"][0]["text"]
-    finally:
-        session.close()
 
 
 def test_silent_event_reader_releases_dispatch_fence_for_control_receipt(tmp_path, monkeypatch):
@@ -723,7 +718,7 @@ def test_failed_empty_thread_materialization_closes_without_publishing_or_replay
     store = ChatSessionStore(tmp_path)
     controller = chat_runtime.ChatRuntimeController(store=store, codex_bin="codex")
     monkeypatch.setattr(controller, "capabilities", lambda: [{"agent_id": "codex", "available": True}])
-    try:
+    with closing(controller):
         with pytest.raises(chat_agent.CodexChatAgentError, match="rejected thread/name/set") as caught:
             controller.open_session(goal_id="loopx-manager", agent_id="codex", work_dir=tmp_path,
                                     objective="Chat", mode="new", channel_id="manager")
@@ -734,8 +729,6 @@ def test_failed_empty_thread_materialization_closes_without_publishing_or_replay
         methods = [json.loads(line)["method"] for line in process.stdin.getvalue().splitlines()]
         assert methods.count("thread/start") == 1
         assert not set(methods) & {"thread/resume", "thread/fork", "turn/start"}
-    finally:
-        controller.close()
 
 
 @pytest.mark.parametrize("reported", [None, "fixture-model"])
@@ -747,12 +740,10 @@ def test_requested_model_is_not_reported_as_observed_without_native_readback(tmp
     monkeypatch.setattr(chat_agent.subprocess, "Popen", lambda *a, **k: process)
     session = chat_agent.CodexChatAgentSession.start(codex_bin="codex", work_dir=tmp_path,
         goal_id="fixture", objective="Read configuration.", model="fixture-model")
-    try:
+    with closing(session):
         assert session.model == "fixture-model"  # The request remains explicit for execution.
         assert CodexAppServerAdapter(session).current_model_id == reported
         assert not any(json.loads(line).get("method") == "turn/start" for line in process.stdin.getvalue().splitlines())
-    finally:
-        session.close()
 
 
 def _native_control_clock(monkeypatch):
@@ -1653,7 +1644,7 @@ def test_project_filesystem_scope_is_verified_on_start_resume_and_pinned_per_tur
                      "mcp_servers": {"caller_fixture": {"enabled": True}},
                      "shell_environment_policy": {"inherit": "all", "include_only": ["*"],
                                                   "set": {"PRIVATE_FIXTURE": "synthetic"}}})
-    try:
+    with closing(session):
         requests = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         method = "thread/resume" if resume else "thread/start"
         params = next(r["params"] for r in requests if r.get("method") == method)
@@ -1714,8 +1705,6 @@ def test_project_filesystem_scope_is_verified_on_start_resume_and_pinned_per_tur
             assert prompt == chat._turn_prompt("Continue.", context_summary=session.context_summary,
                 runtime_profile=session.runtime_profile, project_work=grant == "workspace_write")
         assert sent[0][1]["threadId"] == session.thread_id == "thread-loopx-chat"
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("resume", [False, True])
@@ -1758,7 +1747,7 @@ def test_host_default_project_does_not_advertise_operator_workspace_reader(monke
     session = chat_agent.CodexChatAgentSession.start(codex_bin="codex", work_dir=tmp_path, goal_id=None,
         objective="project", project_context=context, resume_thread_id="thread-loopx-chat" if resume else None,
         model="synthetic-model", reasoning_effort="high")
-    try:
+    with closing(session):
         turns = []
         monkeypatch.setattr(session, "_request", lambda method, params, **kw:
             turns.append(params) or {"turn": {"id": "owned-turn"}})
@@ -1767,8 +1756,6 @@ def test_host_default_project_does_not_advertise_operator_workspace_reader(monke
         session.send("Read the public documentation.")
         assert "loopx_public_source_read" not in turns[0]["input"][0]["text"]
         assert session.permissions_profile is None
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("response", [
@@ -1845,7 +1832,7 @@ def test_project_git_configuration_preserves_local_config_without_account_inheri
     session = chat_agent.CodexChatAgentSession.start(codex_bin="codex", work_dir=workspace,
         goal_id=None, objective="project", project_context=context,
         codex_home=tmp_path / "account-codex", host_config=host_config)
-    try:
+    with closing(session):
         request = next(json.loads(line) for line in process.stdin.getvalue().splitlines()
                        if json.loads(line).get("method") == "thread/start")
         policy = request["params"]["config"]["shell_environment_policy"]
@@ -1868,8 +1855,6 @@ def test_project_git_configuration_preserves_local_config_without_account_inheri
             assert request["params"]["config"]["mcp_servers"] == snapshot["mcp_servers"]
             assert settings == snapshot["shell_environment_policy"]["set"]
             assert run("rev-parse", "HEAD", environment={**control_env, **settings}).returncode != 0
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("resume", [False, True])
@@ -1922,7 +1907,7 @@ def test_owner_project_git_writes_use_native_permissions_without_isolated_accoun
         goal_id=None, objective="project", project_context=context, codex_home=home,
         model="synthetic-model", reasoning_effort="high", host_config=host_config,
         resume_thread_id="thread-loopx-chat" if resume else None)
-    try:
+    with closing(session):
         requests = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         start = next(r["params"] for r in requests if r.get("method") in {"thread/start", "thread/resume"})
         assert start["approvalPolicy"] == "never"
@@ -1948,8 +1933,6 @@ def test_owner_project_git_writes_use_native_permissions_without_isolated_accoun
         session.send("Perform the authorized repository update.")
         assert "permissions" not in sent[0]
         assert sent[0]["threadId"] == "thread-loopx-chat"
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("fault", ["invalid-roots", "missing-root", "foreign-root", "wrong-policy", "invalid-native-roots", "missing-skills-root"])
@@ -2084,10 +2067,8 @@ def test_codex_chat_app_server_stdio_uses_utf8(
         goal_id="loopx-chat-smoke",
         objective="Keep multilingual chat transport stable.",
     )
-    try:
+    with closing(session):
         assert launch_options["encoding"] == "utf-8"
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize(
@@ -2216,11 +2197,9 @@ def test_codex_chat_pins_explicit_home_in_child_environment(monkeypatch, tmp_pat
         objective="fixture",
         codex_home=tmp_path / "bound",
     )
-    try:
+    with closing(session):
         assert options["env"]["CODEX_HOME"] == str((tmp_path / "bound").resolve())
         assert chat_agent.os.environ["CODEX_HOME"] == str(tmp_path / "ambient")
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("provider", ["openai", "fixture-api-relay"])
@@ -2233,14 +2212,12 @@ def test_resumed_chat_follows_native_account_route_without_replaying(monkeypatch
     session = chat_agent.CodexChatAgentSession.start(codex_bin="codex", work_dir=tmp_path,
         goal_id="fixture", objective="fixture", resume_thread_id="original-thread",
         codex_home=tmp_path / "original-home")
-    try:
+    with closing(session):
         packets = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         resume = next(p["params"] for p in packets if p.get("method") == "thread/resume")
         assert resume["threadId"] == "original-thread" and resume["modelProvider"] == provider
         assert resume["sandbox"] == "read-only" and resume["approvalPolicy"] == "never"
         assert not any(p.get("method") in {"thread/start", "turn/start", "account/login/start"} for p in packets)
-    finally:
-        session.close()
 
 
 def test_native_route_readback_mismatch_blocks_dispatch(monkeypatch, tmp_path):
@@ -2266,7 +2243,7 @@ def test_codex_chat_provider_override_resumes_original_thread_and_preserves_poli
         resume_thread_id="original-thread", model="fixture-model", reasoning_effort="high",
         codex_home=tmp_path / "original-home",
     )
-    try:
+    with closing(session):
         packets = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         resume = next(p for p in packets if p.get("method") == "thread/resume")
         assert resume["params"]["threadId"] == "original-thread"
@@ -2276,8 +2253,6 @@ def test_codex_chat_provider_override_resumes_original_thread_and_preserves_poli
         assert resume["params"]["sandbox"] == "read-only"
         assert resume["params"]["approvalPolicy"] == "never"
         assert not any(p.get("method") in {"thread/start", "turn/start"} for p in packets)
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("actual", [None, "different-provider"])
@@ -2305,12 +2280,10 @@ def test_chat_provider_override_does_not_select_managed_goal_executor_provider(m
         codex_bin="codex", work_dir=tmp_path, goal_id="fixture", objective="fixture",
         execution_mode=True,
     )
-    try:
+    with closing(session):
         packets = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         start = next(p for p in packets if p.get("method") == "thread/start")
         assert "modelProvider" not in start["params"]
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("commentary", ["I will read the context.", '{"answer":"not-final"}'])
@@ -2420,7 +2393,7 @@ def test_trusted_manager_profile_reaches_app_server_and_turn_prompt(
         objective="global",
         runtime_profile="trusted_owner",
     )
-    try:
+    with closing(session):
         requests = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         start = next(row for row in requests if row["method"] == "thread/start")
         assert start["params"]["sandbox"] == "danger-full-access"
@@ -2446,8 +2419,6 @@ def test_trusted_manager_profile_reaches_app_server_and_turn_prompt(
         assert "Do not edit files" not in prompt
         assert "loopx_public_source_read" not in prompt
         assert "For bounded workspace edits" in prompt
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize(
@@ -2531,7 +2502,7 @@ def test_explicit_manager_model_and_effort_reach_start_resume_and_turn(
         reasoning_effort="medium",
         resume_thread_id=resume_thread_id,
     )
-    try:
+    with closing(session):
         requests = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         start = next(
             r for r in requests if r["method"] in {"thread/start", "thread/resume"}
@@ -2557,8 +2528,6 @@ def test_explicit_manager_model_and_effort_reach_start_resume_and_turn(
         assert turns[0][0] == "turn/start"
         assert turns[0][1]["model"] == "gpt-6-astra"
         assert turns[0][1]["effort"] == "medium"
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("grant,sandbox", [
@@ -2583,7 +2552,7 @@ def test_project_resume_uses_effective_host_settings_without_widening_grant(
         codex_bin="codex", work_dir=tmp_path, goal_id=None, objective="project",
         project_context=context, resume_thread_id="thread-loopx-chat", **explicit,
     )
-    try:
+    with closing(session):
         requests = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         assert next(r for r in requests if r.get("method") == "config/read")["params"] == {
             "cwd": str(tmp_path), "includeLayers": False,
@@ -2606,8 +2575,6 @@ def test_project_resume_uses_effective_host_settings_without_widening_grant(
         prompt = sent[0][1]["input"][0]["text"]
         assert ("For bounded workspace edits" in prompt) is (grant == "workspace_write")
         assert ("Do not edit files" in prompt) is (grant == "workspace_read")
-    finally:
-        session.close()
 
 
 @pytest.mark.parametrize("execution_mode", [False, True])
@@ -3007,7 +2974,7 @@ def test_turn_retry_keeps_the_adapter_selected_before_failed_start(tmp_path, mon
     first_starting = threading.Event()
     retry_selected_adapter = threading.Event()
     first_returned = threading.Event()
-    try:
+    with closing(runtime):
         session, _ = runtime.open_session(
             goal_id="fixture", agent_id="codex", work_dir=tmp_path,
             objective="Keep this native conversation.", mode="new",
@@ -3064,5 +3031,3 @@ def test_turn_retry_keeps_the_adapter_selected_before_failed_start(tmp_path, mon
         assert [json.loads(line) for line in native_calls.read_text().splitlines()].count("turn/start") == 1
         assert runtime.close_session(session_id) is True
         assert not adapter.healthcheck()
-    finally:
-        runtime.close()

@@ -3,10 +3,21 @@
 from __future__ import annotations
 
 import importlib
+import warnings
 
 from ..hosts import agy as _target
 
 _SUBMODULES = frozenset({"host_runtime", "launchd_watchdog"})
+
+
+# Reloads reuse this module's namespace.
+if not globals().get("_deprecation_warning_emitted", False):
+    warnings.warn(
+        "loopx.agy_goal_mode is deprecated. Use loopx.hosts.agy.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    _deprecation_warning_emitted = True
 
 
 def __getattr__(name: str) -> object:

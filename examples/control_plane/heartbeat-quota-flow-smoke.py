@@ -99,6 +99,14 @@ def run_cli_result(root: Path, *args: str, registry_path: Path, runtime: Path) -
     return result.returncode, json.loads(result.stdout)
 
 
+def _two_slot_budget(*, allowed_slots):
+    return {
+        "compute": 1.0,
+        "window_hours": 24,
+        "allowed_slots": allowed_slots,
+    }
+
+
 def write_fixture(root: Path, *, initialize: bool = True) -> tuple[Path, Path, Path]:
     project = root / "project"
     runtime = root / "runtime"
@@ -152,11 +160,7 @@ def write_fixture(root: Path, *, initialize: bool = True) -> tuple[Path, Path, P
                             "status": "connected-read-only",
                         },
                         "authority_sources": [],
-                        "quota": {
-                            "compute": 1.0,
-                            "window_hours": 24,
-                            "allowed_slots": 2,
-                        },
+                        "quota": _two_slot_budget(allowed_slots=2),
                     }
                 ],
             },
@@ -238,11 +242,7 @@ def write_monitor_fixture(root: Path) -> tuple[Path, Path, Path]:
                             "agent_model": "peer_v1",
                         },
                         "authority_sources": [],
-                        "quota": {
-                            "compute": 1.0,
-                            "window_hours": 24,
-                            "allowed_slots": 5,
-                        },
+                        "quota": _two_slot_budget(allowed_slots=5),
                         "control_plane": {
                             "self_repair": {
                                 "enabled": True,
@@ -318,11 +318,7 @@ def write_external_evidence_fixture(
             "status": "connected-read-only",
         },
         "authority_sources": [],
-        "quota": {
-            "compute": 1.0,
-            "window_hours": 24,
-            "allowed_slots": 5,
-        },
+        "quota": _two_slot_budget(allowed_slots=5),
     }
     if registry_waiting_on:
         registry_goal["waiting_on"] = "external_evidence"
@@ -409,11 +405,7 @@ def write_external_monitor_advancement_fixture(root: Path) -> tuple[Path, Path, 
                             "status": "connected-read-only",
                         },
                         "authority_sources": [],
-                        "quota": {
-                            "compute": 1.0,
-                            "window_hours": 24,
-                            "allowed_slots": 5,
-                        },
+                        "quota": _two_slot_budget(allowed_slots=5),
                     }
                 ],
             },
@@ -498,11 +490,7 @@ def write_scoped_future_external_monitor_fixture(root: Path) -> tuple[Path, Path
                             "agent_model": "peer_v1",
                         },
                         "authority_sources": [],
-                        "quota": {
-                            "compute": 1.0,
-                            "window_hours": 24,
-                            "allowed_slots": 5,
-                        },
+                        "quota": _two_slot_budget(allowed_slots=5),
                     }
                 ],
             },
@@ -583,11 +571,7 @@ def write_operator_gate_fixture(root: Path) -> tuple[Path, Path, Path]:
                         "authority_sources": [],
                         "waiting_on": "controller",
                         "operator_gate": "controller_opt_in",
-                        "quota": {
-                            "compute": 1.0,
-                            "window_hours": 24,
-                            "allowed_slots": 5,
-                        },
+                        "quota": _two_slot_budget(allowed_slots=5),
                     }
                 ],
             },
@@ -641,24 +625,45 @@ def fake_codex_executor_decision(guard: dict) -> dict:
     return {"quiet_noop_allowed": obligation.get("must_attempt_work") is not True}
 
 
+def _check_app_quota(root, registry_path, runtime):
+    return run_cli(
+        root,
+        "quota",
+        "should-run",
+        "--context-delivery",
+        "off",
+        "--codex-app",
+        "--goal-id",
+        GOAL_ID,
+        registry_path=registry_path,
+        runtime=runtime,
+    )
+
+
+def _check_control_agent_quota(root, registry_path, runtime):
+    return run_cli(
+        root,
+        "quota",
+        "should-run",
+        "--context-delivery",
+        "off",
+        "--codex-app",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        "codex-main-control",
+        registry_path=registry_path,
+        runtime=runtime,
+    )
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="loopx-heartbeat-quota-flow-") as tmp:
         root = Path(tmp)
         project, runtime, registry_path = write_fixture(root)
         registry_before = registry_path.read_text(encoding="utf-8")
 
-        guard = run_cli(
-            root,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--codex-app",
-            "--goal-id",
-            GOAL_ID,
-            registry_path=registry_path,
-            runtime=runtime,
-        )
+        guard = _check_app_quota(root, registry_path, runtime)
         assert guard["should_run"] is True, guard
         assert guard["quota"]["spent_slots"] == 0, guard
         assert guard["quota"]["allowed_slots"] == 2, guard
@@ -721,18 +726,7 @@ def main() -> int:
         assert spend["quota_event"]["after"]["spent_slots"] == 1, spend
         assert count_spend_events(runtime) == 1
 
-        follow_up = run_cli(
-            root,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--codex-app",
-            "--goal-id",
-            GOAL_ID,
-            registry_path=registry_path,
-            runtime=runtime,
-        )
+        follow_up = _check_app_quota(root, registry_path, runtime)
         assert follow_up["should_run"] is True, follow_up
         assert follow_up["state"] == "eligible", follow_up
         # The imported open Todo owns the next action; refresh history remains
@@ -756,18 +750,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="loopx-heartbeat-operator-gate-") as tmp:
         root = Path(tmp)
         project, runtime, registry_path = write_operator_gate_fixture(root)
-        gate_guard = run_cli(
-            root,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--codex-app",
-            "--goal-id",
-            GOAL_ID,
-            registry_path=registry_path,
-            runtime=runtime,
-        )
+        gate_guard = _check_app_quota(root, registry_path, runtime)
         assert gate_guard["should_run"] is False, gate_guard
         assert gate_guard["state"] == "operator_gate", gate_guard
         assert gate_guard["requires_user_action"] is True, gate_guard
@@ -783,20 +766,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="loopx-heartbeat-monitor-poll-") as tmp:
         root = Path(tmp)
         project, runtime, registry_path = write_monitor_fixture(root)
-        first_guard = run_cli(
-            root,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--codex-app",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            "codex-main-control",
-            registry_path=registry_path,
-            runtime=runtime,
-        )
+        first_guard = _check_control_agent_quota(root, registry_path, runtime)
         assert first_guard["decision"] == "skip", first_guard
         assert first_guard["effective_action"] == "monitor_quiet_skip", first_guard
         assert first_guard["should_run"] is False, first_guard
@@ -877,20 +847,7 @@ def main() -> int:
         assert duplicate["ok"] is False, duplicate
         assert count_spend_events(runtime) == 0, duplicate
 
-        post_rejected_spend_guard = run_cli(
-            root,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--codex-app",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            "codex-main-control",
-            registry_path=registry_path,
-            runtime=runtime,
-        )
+        post_rejected_spend_guard = _check_control_agent_quota(root, registry_path, runtime)
         assert post_rejected_spend_guard["effective_action"] == "monitor_quiet_skip", (
             post_rejected_spend_guard
         )
@@ -993,39 +950,13 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="loopx-heartbeat-monitor-replan-surface-only-") as tmp:
         root = Path(tmp)
         project, runtime, registry_path = write_monitor_fixture(root)
-        first_guard = run_cli(
-            root,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--codex-app",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            "codex-main-control",
-            registry_path=registry_path,
-            runtime=runtime,
-        )
+        first_guard = _check_control_agent_quota(root, registry_path, runtime)
         assert first_guard["effective_action"] == "monitor_quiet_skip", first_guard
         interaction = first_guard["interaction_contract"]
         assert interaction["mode"] == "monitor_quiet_skip", interaction
         assert interaction["cli_channel"]["spend_after_validation"] is False, interaction
 
-        post_refresh_guard = run_cli(
-            root,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--codex-app",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            "codex-main-control",
-            registry_path=registry_path,
-            runtime=runtime,
-        )
+        post_refresh_guard = _check_control_agent_quota(root, registry_path, runtime)
         assert post_refresh_guard["effective_action"] == "monitor_quiet_skip", post_refresh_guard
         post_refresh_interaction = post_refresh_guard["interaction_contract"]
         assert post_refresh_interaction["mode"] == "monitor_quiet_skip", post_refresh_interaction
@@ -1054,18 +985,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="loopx-external-evidence-observation-") as tmp:
         root = Path(tmp)
         project, runtime, registry_path = write_external_evidence_fixture(root)
-        guard = run_cli(
-            root,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--codex-app",
-            "--goal-id",
-            GOAL_ID,
-            registry_path=registry_path,
-            runtime=runtime,
-        )
+        guard = _check_app_quota(root, registry_path, runtime)
         assert guard["decision"] == "observe", guard
         assert guard["should_run"] is True, guard
         assert guard["state"] == "waiting", guard
@@ -1134,18 +1054,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="loopx-external-monitor-advancement-") as tmp:
         root = Path(tmp)
         project, runtime, registry_path = write_external_monitor_advancement_fixture(root)
-        guard = run_cli(
-            root,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--codex-app",
-            "--goal-id",
-            GOAL_ID,
-            registry_path=registry_path,
-            runtime=runtime,
-        )
+        guard = _check_app_quota(root, registry_path, runtime)
         assert guard["decision"] == "run", guard
         assert guard["should_run"] is True, guard
         assert guard["effective_action"] == "normal_run", guard
@@ -1220,18 +1129,7 @@ def main() -> int:
             latest_classification="external_evidence_observation_contract_validated_v0",
             registry_waiting_on=False,
         )
-        guard = run_cli(
-            root,
-            "quota",
-            "should-run",
-            "--context-delivery",
-            "off",
-            "--codex-app",
-            "--goal-id",
-            GOAL_ID,
-            registry_path=registry_path,
-            runtime=runtime,
-        )
+        guard = _check_app_quota(root, registry_path, runtime)
         assert guard["decision"] == "observe", guard
         assert guard["should_run"] is True, guard
         assert guard["state"] == "waiting", guard

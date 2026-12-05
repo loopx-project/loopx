@@ -3,10 +3,10 @@
 Anchored on `docs/architecture/rfcs/monorepo-distribution-split-v0.md`
 Section 5: a capability package "may only register providers, capability
 contracts and CLI subcommands through `CapabilityRegistry`; it never imports
-kernel-private modules." Three packages already do. The Section 5 supported
-host integration decision adds MemT's public facade and shared file-lock API,
-not another private-kernel exception. This guard pins those
-edges exactly so a new one needs a recorded decision and a removed one
+kernel-private modules." Existing private edges are migration debt. The
+Section 5 supported host integration decision records the public Turn
+facade and file-lock API used by Ark and MemT. This guard pins every
+edge exactly so a new one needs a recorded decision and a removed one
 lowers the pin in the same PR, following `test_top_level_module_budget`.
 """
 

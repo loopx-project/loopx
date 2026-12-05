@@ -214,6 +214,7 @@ def test_open_todo_settled_turn_cadence_and_evidence_linked_review(
             turn,
             "--no-global-sync",
             "--suppress-external-sinks",
+            cwd=project,
         )
         assert rc == 0, json.dumps(refreshed)
         assert periodic() is None, "unsettled writeback must not advance cadence"

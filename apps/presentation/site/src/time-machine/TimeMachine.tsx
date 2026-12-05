@@ -1,4 +1,5 @@
 import {useEffect, useRef, useState} from "react";
+import {ProductMark} from "../ProductMark";
 import {ArrowLeft, ArrowRight, ArrowUpRight, FolderOpen} from "lucide-react";
 import {usePublicPageNavigation} from "../usePublicPageNavigation";
 import {captureRevision, datasetUrl, readPinnedCapture, type CapturedRecord} from "./records";
@@ -128,7 +129,7 @@ export default function TimeMachine() {
     <a className="skip-link" href={localReading ? "#tm-local-heading" : "#tm-question"}>{localReading ? c.localStage : c.stage}</a>
     <header className="tm-header">
       <a href={`${basePath}${language === "zh" ? "?lang=zh" : ""}`} className="brand" aria-label={c.back}>
-        <span className="product-mark" aria-hidden="true"><span/><span/></span>LoopX <span className="tm-brand-suffix">/ {c.name}</span>
+        <ProductMark />LoopX <span className="tm-brand-suffix">/ {c.name}</span>
       </a>
       <div className="tm-language" aria-label="Language">
         <button type="button" aria-pressed={language === "en"} onClick={() => setLanguage("en")}>EN</button>

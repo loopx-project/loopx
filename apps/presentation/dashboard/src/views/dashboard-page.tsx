@@ -1,6 +1,6 @@
 import {useManagedConversation} from "../data/use-managed-conversation";
 import { normalizeGoalDraft, type GoalDraft } from "../../../../../loopx/control_plane/collaboration/goal_draft.js";
-import { withTurnActivity, type TurnStep } from "../data/turn-steps";
+import { applyTurnStepOutcomes, withTurnActivity, type TurnStep, type TurnStepOutcome } from "../data/turn-steps";
 import { conversationReturnSessions, conversationPendingReturnSessions, reconcileConversationHistory, workspaceImageAttachments, managedReplyDocuments } from "../data/conversation-returns";
 import { readConversationReturns, readTaskSessions } from "../data/conversation-return-observation";
 import { currentChannelSession, useConversationHistory } from "../data/use-conversation-history";
@@ -1976,14 +1976,7 @@ function PersonalGoalHome({
                 text: streamedText,
               });
             },
-            onActivity: (label, step) => {
-              setMessagesByContext((messages) => ({
-                ...messages,
-                [targetContextId]: (messages[targetContextId] ?? []).map((message) =>
-                  message.id !== streamingMessageId ? message : withTurnActivity(message, label, step, Date.now())
-                ),
-              }));
-            },
+            ...turnActivityHandlers(targetContextId, streamingMessageId),
           });
           // The completed Turn's proposal projection outlives this view: the
           // owner may have left for another conversation while it finished, and
@@ -2322,6 +2315,19 @@ function PersonalGoalHome({
     return id;
   }
 
+  function turnActivityHandlers(contextId: string, messageId: number) {
+    const update = (apply: (message: PersonalManagerMessage) => PersonalManagerMessage) => {
+      setMessagesByContext(messages => ({
+        ...messages,
+        [contextId]: (messages[contextId] ?? []).map(message => message.id === messageId ? apply(message) : message),
+      }));
+    };
+    return {
+      onActivity: (label: string, step: TurnStep | null) => update(message => withTurnActivity(message, label, step, Date.now())),
+      onStepOutcomes: (outcomes: readonly TurnStepOutcome[]) => update(message => ({...message, steps: applyTurnStepOutcomes(message.steps, outcomes)})),
+    };
+  }
+
   function updateConversationMessage(
     targetContextId: string,
     messageId: number,
@@ -2497,14 +2503,7 @@ function PersonalGoalHome({
           streamedText += delta;
           updateConversationMessage(targetContextId, streamingMessageId, { text: streamedText, queued: false });
         },
-        onActivity: (label: string, step: TurnStep | null) => {
-          setMessagesByContext((messages) => ({
-            ...messages,
-            [targetContextId]: (messages[targetContextId] ?? []).map((message) =>
-              message.id !== streamingMessageId ? message : withTurnActivity(message, label, step, Date.now())
-            ),
-          }));
-        },
+        ...turnActivityHandlers(targetContextId, streamingMessageId),
         onPhase: (phase: string, turnId: string) => {
           // Queued admission also owns an observer. A later native start may
           // precede the Session read that confirms which Turn owns controls.

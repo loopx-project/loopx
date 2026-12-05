@@ -12,6 +12,7 @@ from loopx.control_plane.goals.acceptance import (
     inspect_goal_acceptance,
     validation_effect_files_current,
 )
+from loopx.control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
 from test_delegation_cli import cli
 from test_local_delegation import brief, demo, service as delegation_service, wait
 
@@ -249,6 +250,34 @@ def test_independent_result_reconnects_and_revalidates_without_goal_binding(serv
         assert changed["ok"], changed
     todo_id = independent_binding(service)
     monkeypatch.setattr(runner, "_spawn", lambda _: None)
+    complete = runner._complete_delegated_todo
+    journals = []
+
+    def complete_after_validation(row, binding):
+        assert row["status"] == "turn_returned"
+        path = turn_journal_path(runner.root, goal_id=runner.goal_id, turn_key=row["turn_key"])
+        before = load_turn_journal(path)
+        assert before["status"] == "in_progress"
+        assert before["task_validation"]["status"] == "passed"
+        assert before["completed_phases"] == ["host_execute", "typed_result", "validation"]
+        assert not demo.canonical_tasks(root)[todo_id]["done"]
+
+        premature = runner._run_turn_once(
+            runner.path("independent-1"), row, binding, "--resume-turn-key", row["turn_key"],
+        )
+        assert premature["status"] == "in_progress", premature
+        assert premature["resume_turn_key"] == row["turn_key"]
+        assert not any(premature["effects"].values())
+        retained = load_turn_journal(path)
+        assert retained["status"] == "in_progress"
+        assert retained["task_validation"] == before["task_validation"]
+        assert retained["completed_phases"] == before["completed_phases"]
+        assert not demo.canonical_tasks(root)[todo_id]["done"]
+
+        journals.append(path)
+        complete(row, binding)
+
+    monkeypatch.setattr(runner, "_complete_delegated_todo", complete_after_validation)
     runner.start("analysis", "independent-1", brief())
     runner.execute("independent-1")
     result = wait(runner, "independent-1")
@@ -257,6 +286,11 @@ def test_independent_result_reconnects_and_revalidates_without_goal_binding(serv
     assert demo.canonical_tasks(root)[todo_id]["completion_continuation"] == "active_goal"
     assert not demo.canonical_tasks(root)["todo_reviewer-initial"]["done"]
     assert (root / "analyst" / "initial" / "host-invocations").read_text() == "1"
+    assert len(journals) == 1
+    settled = load_turn_journal(journals[0])
+    assert settled["status"] == "committed" and settled["host_attempt_count"] == 1
+    settlement_steps = [receipt["step_kind"] for receipt in settled["settlement_result"]["receipts"]]
+    assert settlement_steps.count("durable_writeback") == settlement_steps.count("quota_spend") == 1
     assert runner.read("independent-1")["artifacts"][0]["sha256"]
     runner.resume("independent-1")
     assert (root / "analyst" / "initial" / "host-invocations").read_text() == "1"

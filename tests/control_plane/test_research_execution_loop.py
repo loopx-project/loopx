@@ -220,6 +220,8 @@ def test_sampled_memory_compares_complete_workloads_with_equal_outputs(tmp_path)
     shard_size = 22 * 1024 * 1024
     # All three mechanisms compute the same independent workload. One expands
     # both buffers at once. A streaming contender bounds retained state.
+    # Keep two workers resident in every case so interpreter memory, including
+    # coverage instrumentation, is counted for the same process topology.
     template = """
 import json
 import subprocess
@@ -229,6 +231,8 @@ from pathlib import Path
 
 if len(sys.argv) == 2:
     marker = int(sys.argv[1])
+    print("ready", flush=True)
+    assert sys.stdin.readline().strip() == "start"
     if {streaming}:
         total = 0
         chunk_size = 1024 * 1024
@@ -238,40 +242,44 @@ if len(sys.argv) == 2:
     else:
         scratch = bytearray([marker]) * {shard_size}
         total = sum(scratch)
-    # The parent releases this worker only after reading the amount of live
-    # payload. In the concurrent case both buffers are held at that barrier.
+    # Hold the live payload until the parent observes it.
     print(total, len(scratch), flush=True)
-    sys.stdin.readline()
+    if sys.stdin.readline().strip() == "release":
+        del scratch
+        print("released", flush=True)
+        sys.stdin.readline()
 else:
     def shard(marker):
-        return subprocess.Popen(
+        process = subprocess.Popen(
             [sys.executable, __file__, str(marker)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
-    def read(process):
+        assert process.stdout.readline().strip() == "ready"
+        return process
+    def measure(process):
+        print("start", file=process.stdin, flush=True)
         total, retained = (int(item) for item in process.stdout.readline().split())
         assert process.poll() is None
         return total, retained
+    def release(process):
+        print("release", file=process.stdin, flush=True)
+        assert process.stdout.readline().strip() == "released"
     def finish(process):
         process.stdin.close()
         assert process.wait(timeout=3) == 0
-    first = shard(1)
-    a, retained_a = read(first)
+    first, second = shard(1), shard(2)
+    a, retained_a = measure(first)
+    if not {parallel}:
+        time.sleep(0.60)
+        release(first)
+    b, retained_b = measure(second)
     if {parallel}:
-        second = shard(2)
-        b, retained_b = read(second)
         simultaneous_payload = retained_a + retained_b
-        time.sleep(0.60)
-        finish(first)
-        finish(second)
     else:
-        time.sleep(0.60)
-        finish(first)
-        second = shard(2)
-        b, retained_b = read(second)
         simultaneous_payload = max(retained_a, retained_b)
-        time.sleep(0.60)
-        finish(second)
+    time.sleep(0.60)
+    finish(first)
+    finish(second)
     receipt = dict(values=[a, b], simultaneous_payload=simultaneous_payload)
     Path("last-workload.json").write_text(json.dumps(receipt))
     print(json.dumps(receipt))
@@ -311,7 +319,9 @@ else:
     assert incumbent_run["simultaneous_payload"] == shard_size < limit_bytes
     assert expanded_run["simultaneous_payload"] == 2 * shard_size > limit_bytes
     assert streamed_run["simultaneous_payload"] == 2 * 1024 * 1024 < limit_bytes
-    assert expanded_memory["members_at_peak"] == 3
+    assert [memory["members_at_peak"] for memory in (
+        incumbent_memory, expanded_memory, streamed_memory,
+    )] == [3, 3, 3]
     assert (streamed_memory["peak_sampled_pss_bytes"] < incumbent_memory["peak_sampled_pss_bytes"]
             < expanded_memory["peak_sampled_pss_bytes"])
     assert len({baseline["candidate_sha256"], challenger["candidate_sha256"], contender["candidate_sha256"]}) == 3

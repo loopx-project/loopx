@@ -119,6 +119,51 @@ def codex_thread_deep_link_locator(value: Any) -> dict[str, str]:
     }
 
 
+def antigravity_conversation_deep_link_locator(value: Any) -> dict[str, str]:
+    """Parse one canonical Antigravity conversation deep link without treating it as authority."""
+
+    raw_link = str(value or "").strip()
+    try:
+        parsed = urlsplit(raw_link)
+    except ValueError as exc:
+        raise ValueError(
+            "thread_link must be a canonical Antigravity conversation deep link"
+        ) from exc
+    if (
+        parsed.scheme.lower() != "conversation"
+        or not parsed.netloc
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or "%" in parsed.netloc
+    ):
+        raise ValueError("thread_link must use conversation://<conversation-id>")
+    if parsed.netloc.lower() == "new":
+        raise ValueError("thread_link must address an existing Antigravity conversation")
+    thread_id = normalize_thread_id(parsed.netloc)
+    if thread_id is None or _CODEX_THREAD_ID_RE.fullmatch(thread_id) is None:
+        raise ValueError("thread_link must include an Antigravity conversation id")
+    return {
+        "schema_version": HOST_SESSION_LOCATOR_SCHEMA_VERSION,
+        "kind": "antigravity_deep_link",
+        "status": "parsed",
+        "host_family": "antigravity",
+        "thread_id": thread_id,
+        "deep_link": f"conversation://{thread_id}",
+        "context_scope_ref": f"host-session:antigravity:{thread_id}",
+        "authority": "locator_only",
+    }
+
+
+def host_thread_deep_link_locator(value: Any) -> dict[str, str]:
+    """Parse one canonical Codex or Antigravity task deep link without granting authority."""
+
+    raw_link = str(value or "").strip()
+    if raw_link.lower().startswith("conversation://"):
+        return antigravity_conversation_deep_link_locator(raw_link)
+    return codex_thread_deep_link_locator(raw_link)
+
+
 def _normalized_host_surface(value: Any) -> str:
     surface = str(value or "").strip()
     if not surface:
@@ -325,12 +370,18 @@ def _registry_thread_binding_request(
     session_locator = None
     normalized_thread_id: str | None
     if thread_link:
-        if (
-            normalized_surface is not None
-            and normalized_surface not in CODEX_THREAD_HOST_SURFACES
-        ):
+        session_locator = host_thread_deep_link_locator(thread_link)
+        link_surfaces = (
+            ANTIGRAVITY_THREAD_HOST_SURFACES
+            if session_locator["host_family"] == "antigravity"
+            else CODEX_THREAD_HOST_SURFACES
+        )
+        if normalized_surface is not None and normalized_surface not in link_surfaces:
+            if session_locator["host_family"] == "antigravity":
+                raise ValueError(
+                    "Antigravity conversation deep links require an Antigravity host surface"
+                )
             raise ValueError("Codex task deep links require a Codex host surface")
-        session_locator = codex_thread_deep_link_locator(thread_link)
         normalized_thread_id = session_locator["thread_id"]
     else:
         if normalized_surface is None:
@@ -343,7 +394,14 @@ def _registry_thread_binding_request(
         if normalized_surface in ANTIGRAVITY_THREAD_HOST_SURFACES
         else (normalized_surface,)
         if normalized_surface is not None
-        else tuple(sorted(CODEX_THREAD_HOST_SURFACES))
+        else tuple(
+            sorted(
+                ANTIGRAVITY_THREAD_HOST_SURFACES
+                if session_locator is not None
+                and session_locator["host_family"] == "antigravity"
+                else CODEX_THREAD_HOST_SURFACES
+            )
+        )
     )
     return _RegistryThreadBindingRequest(
         host_surface=normalized_surface,
@@ -426,7 +484,7 @@ def _registry_binding_resolution(
     }
     if request.session_locator is not None:
         result["session_locator"] = request.session_locator
-        result["host_family"] = "codex"
+        result["host_family"] = request.session_locator["host_family"]
     if len(identities) == 1:
         goal_id, agent_id = identities[0]
         result.update(

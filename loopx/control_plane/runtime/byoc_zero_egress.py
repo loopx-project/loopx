@@ -17,7 +17,7 @@ class ByocZeroEgressStatus(TypedDict):
 
 def _process_is_unprivileged() -> bool:
     status = {}
-    for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+    for line in Path("/proc/self/status").read_bytes().decode("ascii").splitlines():
         name, _, value = line.partition(":")
         status[name] = value.strip()
     capability_fields = ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
@@ -48,7 +48,7 @@ def inspect_byoc_zero_egress() -> ByocZeroEgressStatus | None:
     try:
         if [name for _, name in socket.if_nameindex()] != ["lo"]:
             return {"ready": False, "reason": "non_loopback_interface", "telemetry_suppressed": True}
-        if Path("/sys/class/net/lo/type").read_text(encoding="ascii").strip() != "772":
+        if Path("/sys/class/net/lo/type").read_bytes().decode("ascii").strip() != "772":
             return {"ready": False, "reason": "loopback_identity_invalid", "telemetry_suppressed": True}
         if not _process_is_unprivileged():
             return {"ready": False, "reason": "process_can_gain_privileges", "telemetry_suppressed": True}
