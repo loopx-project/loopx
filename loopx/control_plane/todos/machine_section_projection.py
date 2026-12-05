@@ -16,7 +16,9 @@ import re
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
+from ..runtime.time import parse_timestamp
 from ..coordination.coordination_state_contract import (
     TODO_CANONICAL_READ_RECORD_FIELDS,
     TODO_CANONICAL_REQUIRED_READ_FIELDS,
@@ -322,13 +324,30 @@ def _validate_projection_decision_scope(
         ) from exc
 
 
-def _record_sort_key(record: Mapping[str, object]) -> tuple[int, str]:
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _created_at_micros(record: Mapping[str, object]) -> tuple[int, int]:
+    # Same instant rule as the TypeScript read codec (parseTodoTimestampMicros):
+    # exact microseconds, naive times as UTC. Missing and invalid times share
+    # one last bucket, so they tie with each other instead of sorting apart.
+    parsed = parse_timestamp(record.get("created_at")) if isinstance(record.get("created_at"), str) else None
+    if parsed is None:
+        return (1, 0)
+    return (0, (parsed - _UNIX_EPOCH) // timedelta(microseconds=1))
+
+
+def _record_sort_key(record: Mapping[str, object]) -> tuple[int, tuple[int, int], str]:
+    # A native record has no persisted index and its id is a content hash, so
+    # creation time keeps a planner's equal-priority steps in written order.
+    # Equal instants and unusable times then break ties by todo_id, the same
+    # fallback the TypeScript read codec uses.
     raw_index = record.get("index")
     try:
         index = int(raw_index) if isinstance(raw_index, (str, int)) else 2**31 - 1
     except (TypeError, ValueError):
         index = 2**31 - 1
-    return index, str(record.get("todo_id") or "")
+    return index, _created_at_micros(record), str(record.get("todo_id") or "")
 
 
 def _render_record(
