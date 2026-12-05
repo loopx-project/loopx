@@ -61,6 +61,9 @@ test("every file, path and address a message names can be clicked, in an answer 
         // A file link carries no href a browser could follow: it opens in the hub, like every file link in an answer.
         assert.deepEqual(await mine.locator('a').evaluateAll(links => links.map(a => [a.className, a.textContent])), [['file-link', icons], ['file-link', favicon], ['file-link', loochat]]);
         assert.ok(!(await mine.innerText()).includes('file:'), 'the labels gave way to the links');
+        // A link is told apart from the words around it by its underline, in a person's own message as in an answer.
+        const underlined = link => link.evaluate(a => getComputedStyle(a).textDecorationLine);
+        assert.equal(await underlined(mine.locator('a.file-link').first()), 'underline');
         // The answer: the three pictures sit after the passage, each openable to its original, and nothing is left over as words.
         const pictures = answer().locator('.file-image img');
         await pictures.nth(2).waitFor({ timeout: 15_000 });
@@ -84,6 +87,7 @@ test("every file, path and address a message names can be clicked, in an answer 
         await fileLink.waitFor({ timeout: 15_000 });
         assert.equal(await fileLink.count(), 1);
         assert.equal(await fileLink.innerText(), notes);
+        assert.equal(await underlined(fileLink), 'underline');
         const address = answer().locator('a[href="https://example.com/docs/icons"]');
         assert.equal(await address.getAttribute('target'), '_blank');
         await fileLink.click();
