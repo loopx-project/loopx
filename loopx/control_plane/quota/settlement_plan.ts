@@ -153,9 +153,11 @@ export function turnScopedCliSettlementPlan(params: JsonObject): SettlementPlan 
   const auxiliaryPollCommitted = params.auxiliary_monitor_poll_committed === undefined ? false
     : requireBoolean(params.auxiliary_monitor_poll_committed, "auxiliary_monitor_poll_committed");
   const monitorGuidance = auxiliaryPollCommitted
-    ? "The auxiliary Monitor poll is committed. Settle the original advancement under this identity. " +
+    ? " The auxiliary Monitor poll is committed. Settle the original advancement under this identity. " +
       "The observation requires neither refresh nor spend."
-    : "For an admitted open continuous Monitor whose observation is unavailable, " +
+    : identity.binding_kind === "todo" && params.todo_task_class === "advancement_task"
+      ? ""
+      : " For an admitted open continuous Monitor whose observation is unavailable, " +
       "use this original identity for typed blocked outcome_gap; it settles without " +
       "poll or spend and preserves observation clocks/hash/generation. " +
       "A successful check whose condition is unmet (including an absent watched file) is " +
@@ -214,7 +216,7 @@ export function turnScopedCliSettlementPlan(params: JsonObject): SettlementPlan 
         "not this Turn's progress; use them to advance the task first. " +
         (!inFlight && identity.binding_kind === "todo" ? VISION_MATERIAL_CLOSEOUT_HINT + " " : "") +
         "Route elimination needs evidence; failure alone is not progress. outcome_gap requires " +
-        "semantic_closeout plus blocked + blocker/evidence IDs and continuation checks. " + monitorGuidance + inputHint,
+        "semantic_closeout plus blocked + blocker/evidence IDs and continuation checks." + monitorGuidance + inputHint,
       idempotency_key_ref: "$.identity.effect_id", expected_receipt: "durable_writeback_receipt",
       command_template: writeback,
       ...(todoSemanticWriteback !== null ? {semantic_closeout_command_template: todoSemanticWriteback} : {}),

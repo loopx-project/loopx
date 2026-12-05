@@ -90,5 +90,16 @@ def test_monitor_closeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provi
     next_turn = _guard(call, "turn-after-monitor-review")
     assert next_turn["ok"] is True
     assert next_turn["effective_action"] == "terminal_no_followup"
+    observation = call("quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT,
+        "--dry-run", "--scheduler-observation")
+    for terminal in (next_turn, observation):
+        assert terminal["effective_action"] == "terminal_no_followup"
+        assert terminal["should_run"] is False
+        assert terminal["recommended_action"] == terminal["reason"]
+    assert next_turn["recommended_action"] != next_turn["active_state_next_action"]
+    hint = next_turn["goal_route_hint"]
+    assert hint["route_decision"] == next_turn["effective_action"]
+    assert hint["reason"] == next_turn["recommended_action"]
+    assert "current_agent_next_action" not in hint
     rows = [json.loads(line) for line in index.read_text().splitlines()]
     assert sum(row.get("classification") == "quota_slot_spent" for row in rows) == 1

@@ -325,6 +325,10 @@ def _event_from_payload(
         event["root_id"] = root_id
     if isinstance(payload.get("thread_id"), str):
         event["thread_id"] = payload["thread_id"][:200]
+    for field_name in ("chat_type", "chat_mode"):
+        raw_field = payload.get(field_name)
+        if isinstance(raw_field, str) and raw_field.strip():
+            event[field_name] = raw_field.strip()[:40].lower()
     thread_context = payload.get("thread_context")
     if isinstance(thread_context, Mapping):
         # Provider adapter bounds the observation; shared TS validates lineage
@@ -469,6 +473,11 @@ def _event_from_payload(
         event["reply_context_verified"] = False
     elif addressing_source:
         event["addressing_source"] = addressing_source
+    if payload.get("worker_co_addressed") is True:
+        # Keep the provider mention counts, but this manager item is context
+        # unless recovery promotes it before any completion receipt exists.
+        event["worker_co_addressed"] = True
+        event["addressed_to_bot"] = False
     return event
 
 
@@ -524,7 +533,10 @@ def _event_attention_kind(
     bot_display_name: str,
     capture_scope: str,
 ) -> str | None:
-    if event.get("historical_context_only") is True:
+    if (
+        event.get("historical_context_only") is True
+        or event.get("worker_co_addressed") is True
+    ):
         return None
     normalized = dict(event)
     normalized["addressed_to_operator"] = bool(
@@ -812,6 +824,41 @@ def ingest_lark_event_inbox(
         "external_reads_performed": False,
         "external_writes_performed": False,
     }
+
+
+def promote_lark_event_inbox_co_addressed_item(
+    *, project: str | Path, config_path: str | Path, message_id: str
+) -> bool:
+    """Restore direct manager addressing when a deferred item recovers uncompleted."""
+
+    if not MESSAGE_ID_PATTERN.fullmatch(message_id):
+        return False
+    config = load_lark_event_inbox_config(project=project, config_path=config_path)
+    if not config["enabled"]:
+        return False
+    path = Path(config["inbox_path"]) / f"{message_id}.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, dict) or payload.get("worker_co_addressed") is not True:
+        return False
+    updated = dict(payload)
+    updated.pop("worker_co_addressed", None)
+    updated.pop("addressed_to_bot", None)
+    normalized = _event_from_payload(
+        updated,
+        bot_display_name=str(config["reply"].get("bot_display_name") or ""),
+        bot_app_id=str(config["reply"].get("bot_app_id") or ""),
+        bot_open_id=str(config["reply"].get("bot_open_id") or ""),
+        allow_text_addressing=config["capture_scope"] == "addressed_only",
+    )
+    if normalized is None:
+        return False
+    write_private_json_atomic(
+        path, {"schema_version": EVENT_SCHEMA_VERSION, **normalized}
+    )
+    return True
 
 
 def inspect_lark_event_inbox(

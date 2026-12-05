@@ -72,8 +72,6 @@ def attach_reward_memory_ingest_after_spend(
 ) -> None:
     if not execute or payload.get("ok") is not True:
         return
-    from ..capabilities.reward_memory.turn_hooks import run_staged_memory_settlement
-
     identity = readback.identity.value
     writeback_event = readback.writeback_event
     details_value = (
@@ -84,6 +82,17 @@ def attach_reward_memory_ingest_after_spend(
     if (identity is None or not identity.todo_id
             or readback.writeback.failure is not None or readback.spend.failure is not None):
         return
+    if not candidate_id:
+        from ..capabilities.reward_memory.sidecar_paths import (
+            codex_app_outcome_directory_missing,
+        )
+
+        if codex_app_outcome_directory_missing(
+            registry_path, goal_id=identity.goal_id, agent_id=identity.agent_id,
+        ):
+            return
+    from ..capabilities.reward_memory.turn_hooks import run_staged_memory_settlement
+
     result = (
         run_staged_memory_settlement(
             registry_path=registry_path,

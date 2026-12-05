@@ -556,6 +556,7 @@ class ReplyRunner:
         if "+messages-mget" in call:
             message: dict[str, Any] = {
                 "message_id": "om_reply_fixture",
+                "chat_id": "oc_project_review",
                 "content": (
                     self.readback_text
                     if self.readback_text is not None
@@ -1667,3 +1668,57 @@ print("cross-platform reaction lock: ok")
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == "cross-platform reaction lock: ok"
+
+
+@pytest.mark.parametrize(
+    ("event_patch", "expected_placement"),
+    [
+        ({"chat_type": "group"}, "chat_root"),
+        (
+            {
+                "chat_type": "group",
+                "chat_mode": "group",
+                "parent_id": "om_topic_root_fixture",
+                "root_id": "om_topic_root_fixture",
+            },
+            "chat_root",
+        ),
+        (
+            {
+                "chat_type": "group",
+                "chat_mode": "group",
+                "parent_id": "om_topic_root_fixture",
+                "root_id": "om_topic_root_fixture",
+                "thread_id": "omt_fixture_thread",
+            },
+            "source_thread",
+        ),
+        ({"chat_type": "group", "chat_mode": "topic"}, "source_thread"),
+    ],
+)
+def test_source_context_ordinary_group_flat_vs_thread_and_topic_mode(
+    tmp_path: Path,
+    event_patch: dict[str, str],
+    expected_placement: str,
+) -> None:
+    config, inbox, project = _fixture(tmp_path, lifecycle=False)
+    payload = json.loads(config.read_text(encoding="utf-8"))
+    payload["reply"]["placement_policy"] = "source_context"
+    config.write_text(json.dumps(payload), encoding="utf-8")
+    event_path = inbox / "om_reaction_fixture.json"
+    event = json.loads(event_path.read_text(encoding="utf-8"))
+    event.update(event_patch)
+    event_path.write_text(json.dumps(event), encoding="utf-8")
+    runner = ReplyRunner()
+
+    result = _reply_to_fixture_message(project, config, runner)
+
+    assert result["ok"] is True
+    assert result["placement"] == expected_placement
+    send_calls = [
+        call
+        for call in runner.calls
+        if ("+messages-send" in call or "+messages-reply" in call) and "--dry-run" not in call
+    ]
+    assert len(send_calls) == 1
+    assert ("--reply-in-thread" in send_calls[0]) == (expected_placement == "source_thread")

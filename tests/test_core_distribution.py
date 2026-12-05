@@ -254,6 +254,46 @@ def _environment(python, overrides=None):
     return env
 
 
+@pytest.mark.parametrize("global_mirror", [False, True])
+def test_installed_core_inspects_remote_authority_without_checkout(core_python, tmp_path, global_mirror):
+    from tests.control_plane.remote_authority_inspection_fixture import (
+        CREDENTIAL, bind_remote_authority, remote_authority_service, write_global_registry_mirror,
+    )
+
+    registry = tmp_path / "projects.json"
+    runtime = tmp_path / "runtime"
+    with remote_authority_service(tmp_path, "fixture-actor") as (config, control):
+        # A synthetic registered binding is all inspection needs; no local task
+        # creation, cloud package, examples tree or editable source installation.
+        registry.write_text(json.dumps({"goals": [{"id": "fixture-goal",
+            "registered_agents": ["fixture-actor"], "remote_authority": config}]}), encoding="utf-8")
+        invoked_registry = write_global_registry_mirror(registry, tmp_path / "shared-runtime") if global_mirror else registry
+        before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+        arguments = ["--registry", str(invoked_registry), "--runtime-root", str(runtime),
+                     "remote-authority", "inspect", "--goal-id", "fixture-goal",
+                     "--agent-id", "fixture-actor", "--format", "json"]
+        for mode, reason in (("found", "read_verified"), ("denied", "scope_denied"),
+                             ("http", "http"), ("invalid", "response_invalid")):
+            control["mode"] = mode
+            result = _run(core_python, arguments, tmp_path,
+                environment={"LOOPX_AUTHORITY_CREDENTIAL": CREDENTIAL}, expected=0 if mode == "found" else 1)
+            packet = json.loads(result.stdout)
+            assert packet["reason_code"] == f"remote_authority_{reason}"
+            assert packet["execution_admitted"] is False
+            assert CREDENTIAL not in result.stdout + result.stderr
+            assert config["endpoint"] not in result.stdout + result.stderr
+            assert before == {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+            assert not runtime.exists()
+        assert len(control["requests"]) == 4
+        bind_remote_authority(registry, "fixture-goal", {**config, "enabled": False})
+        before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+        disabled = _run(core_python, arguments, tmp_path,
+            environment={"LOOPX_AUTHORITY_CREDENTIAL": CREDENTIAL}, expected=1)
+        assert json.loads(disabled.stdout)["reason_code"] == "remote_authority_disabled"
+        assert len(control["requests"]) == 4
+        assert before == {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+
+
 def _run(python, arguments, cwd, *, environment=None, expected=0):
     result = subprocess.run(_command(python, arguments), cwd=cwd,
         env=_environment(python, environment),

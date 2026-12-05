@@ -2257,4 +2257,27 @@ test("antigravity steward pre-dispatch active-cascade resume_failed after manage
   assert.equal(planBoundConversationRequest({...packet,
     context_recovery: {...packet.context_recovery,
       preparation_observation: {...proof, events: [proof.events[0], proof.events[1], proof.events[2], proof.events[4]]}}}).recovery_candidate, true);
+  // Attachments, later equivalent input, or exhausted 3-attempt lineage disqualify auto-recovery.
+  assert.equal(planBoundConversationRequest({...packet,
+    context_recovery: {...packet.context_recovery, attachments_present: true}}).recovery_candidate, false);
+  assert.equal(planBoundConversationRequest({...packet,
+    context_recovery: {...packet.context_recovery,
+      failed_turn: {...failed, attachments: [{id: "img-1", mime_type: "image/png"}]}}}).recovery_candidate, false);
+  assert.equal(planBoundConversationRequest({...packet,
+    context_recovery: {...packet.context_recovery, later_equivalent_input_present: true}}).recovery_candidate, false);
+  assert.equal(planBoundConversationRequest({...packet,
+    request: {
+      ...packet.request,
+      context_recovery: {
+        version: 23,
+        failed_turn_id: "older-failed",
+        preparation_attempt: 3,
+        client_turn_id: `external-${ref}-recovery-23-preparation-3`,
+      },
+    },
+    context_recovery: {
+      ...packet.context_recovery,
+      failed_turn: {...failed, client_turn_id: `external-${ref}-recovery-23-preparation-3`},
+    },
+  }).recovery_candidate, false);
 });

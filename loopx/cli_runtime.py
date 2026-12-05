@@ -65,7 +65,7 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
 	"todo", "quota", "task-lease", "change-window", "delegation", "turn", "doctor", "commands", "version",
 	"bootstrap", "connect", "configure-goal", "start-goal", "bootstrap-command-pack",
 	"register-agent", "bind-agent-thread",
-	"authority-archive", "coordination-shadow", "extension", "slash-commands", "workflow-skills",
+	"authority-archive", "remote-authority", "coordination-shadow", "extension", "slash-commands", "workflow-skills",
 	"manager-inbox",
 	"agent-context", "agent-directory", "agent-capabilities",
 	"handoff", "handoff-mode",
@@ -82,7 +82,8 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
 # Retired from Core-only suppression once Explore CLI ships via RESEARCH_DISTRIBUTION.
 # Full-install selected commands bypass the eager full-CLI facade while
 # preserving standalone-core distribution checks and install-hint refusals.
-_WORKSPACE_COMMANDS = frozenset({"chat", "chat-endpoint", "dashboard"})
+_WORKSPACE_CHAT_COMMANDS = frozenset({"chat", "chat-endpoint", "dashboard"})
+_WORKSPACE_COMMANDS = _WORKSPACE_CHAT_COMMANDS | {"serve-status"}
 _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
 	{
 		"explore",
@@ -94,7 +95,7 @@ _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
 		"external-evidence",
 		"agent-turn-recall",
 	}
-) | _WORKSPACE_COMMANDS
+) | _WORKSPACE_CHAT_COMMANDS
 # Existing CLI vocabulary; this set chooses loading, not operation authority.
 _CAPABILITY_DISCOVERY_COMMANDS = frozenset({"list", "show"})
 _CORE_UPDATE_COMMANDS = frozenset({"update", "upgrade"})
@@ -259,7 +260,7 @@ def resolve_cli_registry(
 	if (
 		args.command == "resolve-agent-thread"
 		and not registry_was_configured
-		and not registry_path.exists()
+		and not _registry_path_exists(registry_path)
 	):
 		try:
 			runtime_root = (
@@ -290,7 +291,7 @@ def resolve_cli_registry(
 		and not (args.command == "canary" and not getattr(args, "goal_id", None))
 		and not project_register_uses_default_registry
 		and not registry_was_configured
-		and not registry_path.exists()
+		and not _registry_path_exists(registry_path)
 	):
 		try:
 			runtime_root = (
@@ -304,6 +305,23 @@ def resolve_cli_registry(
 		if fallback_registry.exists():
 			registry_path = fallback_registry
 	return registry_path, registry_was_configured
+
+
+def _registry_path_exists(registry_path: Path) -> bool:
+	"""Stop on an unsearchable registry directory instead of falling back to another registry.
+
+	Path.exists() raises for it before Python 3.14 and returns False from 3.14 on, so ask stat().
+	"""
+	try:
+		registry_path.stat()
+	except (FileNotFoundError, NotADirectoryError):
+		return False
+	except OSError as exc:
+		raise SystemExit(
+			f"Cannot inspect registry {registry_path} ({exc.strerror}). "
+			"Allow read access to it, or pass --registry explicitly."
+		) from exc
+	return True
 
 
 def enforce_native_controller_guard(args: argparse.Namespace) -> int | None:
@@ -553,6 +571,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 		from .cli_commands.agent_capabilities import register_agent_capabilities
 
 		register_agent_capabilities(subparsers, add_subcommand_format)
+	elif command == "remote-authority":
+		from .cli_commands.remote_authority import register_remote_authority_command
+
+		register_remote_authority_command(subparsers, add_subcommand_format)
 	elif command == "authority-archive":
 		from .cli_commands.authority_archive import register_authority_archive_command
 
@@ -826,6 +848,12 @@ def _dispatch_common_command(
 		return handoff_handler(
 			args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
 			output_format=output_format, print_payload=print_payload,
+		)
+	if args.command == "remote-authority":
+		from .cli_commands.remote_authority import handle_remote_authority_command
+
+		return handle_remote_authority_command(
+			args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
 		)
 	if args.command == "authority-archive":
 		from .cli_commands.authority_archive import handle_authority_archive_command
@@ -1431,9 +1459,14 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 				"this command is unavailable in the standalone core; "
 				"install the matching loopx-workspace wheel in this environment"
 			)
-		from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
+		if command == "serve-status":
+			from .cli_commands.support_control import register_serve_status_command
 
-		register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
+			register_serve_status_command(subparsers)
+		else:
+			from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
+
+			register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
 		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 	if command == "version":
 		version_exports = sys.modules.get("loopx.cli_commands")
