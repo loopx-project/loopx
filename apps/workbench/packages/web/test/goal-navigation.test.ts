@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Thread } from '../src/api';
-import { goalConversation, goalDestination, goalOverviewHash, goalOverviewRequest, hasGoalConversations, goalsBoardTarget, legacyGoalRoute } from '../src/loopx/goal-navigation';
+import { goalConversation, goalDestination, goalOverviewHash, goalOverviewRequest, hasGoalConversations, goalsBoardTarget, legacyGoalRoute, resolveGoalDetailsExpanded, type GoalDetailsExpandedState, type GoalDetailFocusState } from '../src/loopx/goal-navigation';
 import { extensionStorage } from '../src/extensions/host';
 import { parseFilters } from '@calli/ext-board/filters';
 
@@ -43,12 +43,28 @@ test('bookmarks select a bound conversation, an unbound Core Goal reader, or the
   const moved = goalOverviewHash(files.goalId, files.section);
   assert.equal(moved, '#/steward?goal=core%20goal%2F8&section=files');
   assert.deepEqual(goalOverviewRequest(moved), { goalId: 'core goal/8', section: 'files' });
+  assert.deepEqual(goalOverviewRequest('#/goals/core%20goal%2F8/research'), { goalId: 'core goal/8', section: 'research' });
+  assert.deepEqual(goalOverviewRequest(goalOverviewHash('core goal/8', 'research')), { goalId: 'core goal/8', section: 'research' });
   assert.deepEqual(goalOverviewRequest('#/steward?goal=g&section=nonsense'), { goalId: 'g', section: null });
   assert.deepEqual(goalOverviewRequest('#/goals'), { goalId: null });
   assert.equal(goalOverviewHash(null), '#/steward?goals');
   assert.deepEqual(goalOverviewRequest(goalOverviewHash(null)), { goalId: null });
   assert.equal(goalOverviewRequest('#/steward'), null, 'ordinary steward entry preserves its original behavior');
   assert.equal(goalOverviewRequest('#/board'), null);
+
+  // Report center deep links preserve both section=reports and report=<todoId>.
+  const reportHash = goalOverviewHash('core goal/8', 'reports', 'todo_rep 1');
+  assert.equal(reportHash, '#/steward?goal=core%20goal%2F8&section=reports&report=todo_rep%201');
+  assert.deepEqual(goalOverviewRequest(reportHash), {
+    goalId: 'core goal/8',
+    section: 'reports',
+    reportId: 'todo_rep 1',
+  });
+  assert.deepEqual(goalOverviewRequest('#/steward?goal=g&report=todo_r2'), {
+    goalId: 'g',
+    section: 'reports',
+    reportId: 'todo_r2',
+  });
 });
 
 test('the board shortcut exists only when a Core Goal has a card in the shared projection', () => {
@@ -62,4 +78,47 @@ test('the board shortcut exists only when a Core Goal has a card in the shared p
   assert.equal(hasGoalConversations([{ goalId: 'core-only' }], [bound]), false);
   const member = { ...bound, coordination: { rootId: 'plain', children: 0, paused: false } } as Thread;
   assert.equal(hasGoalConversations(goals, [plain, member]), false, 'a hidden team member is not a board card');
+});
+
+test('explicit Goal navigation overrides a prior remembered collapse once while preserving subsequent manual collapse', () => {
+  // 1. Preview mounts collapsed and remembers { expanded: false, focusSeq: 0 }.
+  let remembered: GoalDetailsExpandedState | null = { threadId: 't1', expanded: false, focusSeq: 0 };
+  let focus: GoalDetailFocusState | null = null;
+  assert.equal(
+    resolveGoalDetailsExpanded({ threadId: 't1', goalId: 'g', remembered, focus }),
+    false,
+  );
+
+  // 2. Navigating to #/steward?goal=g&section=files increments focus seq -> overrides remembered false once.
+  const req = goalOverviewRequest('#/steward?goal=g&section=files')!;
+  const dest = goalDestination(req.goalId, [{ id: 't1', loopxInfo: { goalId: 'g', goalTitle: 'G' } } as Thread]);
+  focus = { threadId: dest.threadId, goalId: req.goalId, section: req.section, seq: 1 };
+  assert.equal(
+    resolveGoalDetailsExpanded({ threadId: 't1', goalId: 'g', remembered, focus }),
+    true,
+  );
+
+  // 3. Subsequent manual collapse records focusSeq >= 1 -> stays collapsed.
+  remembered = { threadId: 't1', expanded: false, focusSeq: 1 };
+  assert.equal(
+    resolveGoalDetailsExpanded({ threadId: 't1', goalId: 'g', remembered, focus }),
+    false,
+  );
+
+  // 4. Another explicit Goal link bumps focus seq to 2 -> expands again.
+  focus = { threadId: 't1', goalId: 'g', section: 'files', seq: 2 };
+  assert.equal(
+    resolveGoalDetailsExpanded({ threadId: 't1', goalId: 'g', remembered, focus }),
+    true,
+  );
+});
+
+test('resolveGoalDetailsSection scopes focused section strictly to matching host, thread, and Goal', async () => {
+  const { resolveGoalDetailsSection } = await import('../src/loopx/goal-navigation.js');
+  const focus: GoalDetailFocusState = { threadId: 'tA', goalId: 'gA', section: 'files', seq: 1 };
+  assert.equal(resolveGoalDetailsSection({ threadId: 'tA', goalId: 'gA', focus }), 'files');
+  assert.equal(resolveGoalDetailsSection({ threadId: 'tB', goalId: 'gB', focus }), null);
+  assert.equal(resolveGoalDetailsSection({ threadId: 'tB', goalId: 'gA', focus }), null);
+  assert.equal(resolveGoalDetailsSection({ threadId: 'tA', goalId: 'gB', focus }), null);
+  assert.equal(resolveGoalDetailsSection({ threadId: 'tA', goalId: 'gA', focus, focusMatchesHost: false }), null);
 });

@@ -97,6 +97,9 @@ interface ScheduleJson {
   catchUp: boolean;
   description: string;
   nextRunAt: string | null;
+  endAt: string | null;
+  maxRuns: number | null;
+  runCount: number;
   lastRun: RunJson | null;
   problem: string | null;
 }
@@ -199,6 +202,57 @@ test('schedules: refuse what could never run', async () => {
   }
 });
 
+test('schedules: HTTP validates stop limits and keeps runCount server-owned', async () => {
+  const s = await createSchedule({ ...scheduleBody, enabled: false, endAt: '2099-01-01T08:00:00+08:00', maxRuns: 2 });
+  assert.equal(s.endAt, '2099-01-01T00:00:00.000Z');
+  assert.equal(s.maxRuns, 2);
+  assert.equal(s.runCount, 0);
+  const invalid = [
+    ...['not-a-date', '2026-02-30T00:00:00Z', '2026-01-01', '2026-01-01T24:00:00Z', 123, ''].map(endAt => ({ endAt })),
+    ...[0, -1, 1.5, '2', true, Number.MAX_SAFE_INTEGER + 1].map(maxRuns => ({ maxRuns })),
+    ...[0, 9, null, -1].map(runCount => ({ runCount })),
+  ];
+  try {
+    for (const fields of invalid) {
+      assert.equal((await api('/api/schedules', { method: 'POST', body: JSON.stringify({ ...scheduleBody, ...fields }) })).status, 400, JSON.stringify(fields));
+      assert.equal((await api(`/api/schedules/${s.id}`, { method: 'PATCH', body: JSON.stringify(fields) })).status, 400, JSON.stringify(fields));
+    }
+    assert.equal((await scheduler.runNow(s.id)).status, 'running', 'disabled schedules can still run manually');
+    await settle(s.id);
+    const cleared = (await (await api(`/api/schedules/${s.id}`, { method: 'PATCH', body: JSON.stringify({ endAt: null, maxRuns: null }) })).json()) as ScheduleJson;
+    assert.equal(cleared.endAt, null);
+    assert.equal(cleared.maxRuns, null);
+    assert.equal(cleared.runCount, 1, 'editing limits never resets the count');
+  } finally {
+    await api(`/api/schedules/${s.id}`, { method: 'DELETE' });
+  }
+});
+
+test('schedules: HTTP concurrent manual fires stop at maxRuns and read back disabled', async () => {
+  const s = await createSchedule({ ...scheduleBody, enabled: false, maxRuns: 1 });
+  hold();
+  try {
+    const replies = await Promise.all(Array.from({ length: 8 }, async () => {
+      const response = await api(`/api/schedules/${s.id}/run`, { method: 'POST' });
+      assert.equal(response.status, 202);
+      return (await response.json()) as { status: string };
+    }));
+    assert.equal(replies.filter(r => r.status === 'running').length, 1);
+    assert.equal(replies.filter(r => r.status === 'skipped').length, 7);
+    const listed = ((await (await api('/api/schedules')).json()) as ScheduleJson[]).find(x => x.id === s.id)!;
+    assert.equal(listed.runCount, 1);
+    assert.equal(listed.enabled, false);
+    assert.equal(listed.nextRunAt, null);
+    const patched = (await (await api(`/api/schedules/${s.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: true }) })).json()) as ScheduleJson;
+    assert.equal(patched.enabled, false, 're-enabling cannot bypass an exhausted limit');
+    assert.equal((await (await api(`/api/schedules/${s.id}/run`, { method: 'POST' })).json() as { status: string }).status, 'skipped');
+  } finally {
+    release();
+    await settle(s.id);
+    await api(`/api/schedules/${s.id}`, { method: 'DELETE' });
+  }
+});
+
 test('schedules: a tick fires, the run lands in a fresh thread, and ends done', async () => {
   const s = await createSchedule({ ...scheduleBody, name: '巡检' });
   await scheduler.tick();
@@ -209,7 +263,7 @@ test('schedules: a tick fires, the run lands in a fresh thread, and ends done', 
   // The thread says what started it, and the turn's text has the date filled in.
   const thread = (await (await api(`/api/threads/${run.threadId}`)).json()) as { schedule: { id: string; name: string } | null; title: string };
   assert.deepEqual(thread.schedule, { id: s.id, name: '巡检' });
-  assert.match(thread.title, /^巡检 · \d{4}-\d{2}-\d{2}$/);
+  assert.match(thread.title, /^\d{2}-\d{2} 巡检$/);
   const events = (await (await api(`/api/threads/${run.threadId}/events?tail=5`)).json()) as Array<{ type: string; data: Record<string, unknown> }>;
   const started = events.find((e) => e.type === 'turn.started');
   assert.equal(started?.data.scheduled, true);
@@ -244,6 +298,7 @@ test('schedules: a previous run still going means the next one is skipped', asyn
     await api(`/api/schedules/${s.id}/run`, { method: 'POST' });
     const skipped = (await (await api(`/api/schedules/${s.id}/run`, { method: 'POST' })).json()) as { status: string; message?: string };
     assert.equal(skipped.status, 'skipped');
+    assert.equal(store.getSchedule(s.id)?.runCount, 1, 'overlap skips do not count');
   } finally {
     release();
   }
@@ -328,6 +383,7 @@ test('schedules: a restart closes interrupted runs and records what downtime mis
     const missed = runs.find((r) => r.status === 'missed');
     assert.ok(missed, 'a missed entry is recorded');
     assert.match(missed?.message ?? '', /2 次/);
+    assert.equal(store.getSchedule(s.id)?.runCount, 0, 'missed entries and recovery errors do not add starts');
   } finally {
     reborn.dispose();
   }
@@ -348,6 +404,7 @@ test('schedules: restart recovery fires once when catchUp is enabled', async () 
     const runs = await runsOf(s.id);
     assert.ok(runs.some((r) => r.status === 'missed'), 'recorded missed entry');
     assert.ok(runs.some((r) => r.status === 'done'), 'also fired once');
+    assert.equal(store.getSchedule(s.id)?.runCount, 1, 'only the catch-up turn counts');
   } finally {
     reborn.dispose();
   }

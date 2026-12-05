@@ -6,6 +6,7 @@
 import { LoopxStatusError } from './status';
 import {
   buildTodoMutationPayload,
+  classifyTodoScopeError,
   defaultTodoActorAgent,
   isUserGateTask,
   nextMorningResumeWhen,
@@ -17,6 +18,7 @@ import {
 
 export {
   buildTodoMutationPayload,
+  classifyTodoScopeError,
   defaultTodoActorAgent,
   isUserGateTask,
   nextMorningResumeWhen,
@@ -60,6 +62,12 @@ export interface Task {
   successorTodoIds: string[];
   unblocksTodoId: string | null;
   supersededBy: string | null;
+  targetKey?: string | null;
+  cadence?: string | null;
+  nextDueAt?: string | null;
+  expiresAt?: string | null;
+  lastCheckedAt?: string | null;
+  watchOnly?: boolean | null;
 }
 
 export interface TaskGroup {
@@ -73,7 +81,14 @@ export interface TaskGroup {
   hiddenDone: number;
 }
 
-export interface GoalTasks { goalId: string; user: TaskGroup; agent: TaskGroup; observedAt: string }
+export interface GoalTasks {
+  goalId: string;
+  user: TaskGroup;
+  agent: TaskGroup;
+  observedAt: string;
+  /** Exact registered agents declared on this Goal when provided by status.json (`run_history.goals`). */
+  registeredAgents?: string[];
+}
 
 export interface TodoActionGate {
   kind: string | null;
@@ -162,6 +177,12 @@ function parseTask(raw: unknown, fallbackRole: TaskRole): Task | null {
     successorTodoIds,
     unblocksTodoId,
     supersededBy: str(r.superseded_by),
+    targetKey: str(r.target_key),
+    cadence: str(r.cadence),
+    nextDueAt: str(r.next_due_at),
+    expiresAt: str(r.expires_at),
+    lastCheckedAt: str(r.last_checked_at),
+    watchOnly: r.watch_only === true || r.watch_only === 'true' ? true : r.watch_only === false || r.watch_only === 'false' ? false : null,
   };
 }
 
@@ -175,6 +196,29 @@ function parseGroup(raw: unknown, role: TaskRole): TaskGroup {
   return { role, tasks, total, open, done, hiddenOpen: Math.max(0, open - (tasks.length - listedDone)), hiddenDone: Math.max(0, done - listedDone) };
 }
 
+function goalRegisteredAgents(sources: readonly (Raw | null | undefined)[]): string[] | undefined {
+  let hasExplicitSurface = false;
+  const collected: string[] = [];
+  for (const src of sources) {
+    if (!src) continue;
+    if (
+      Object.hasOwn(src, 'coordination') ||
+      Object.hasOwn(src, 'registered_agents') ||
+      Object.hasOwn(src, 'spawn_policy')
+    ) {
+      hasExplicitSurface = true;
+    }
+    const coord = rec(src.coordination);
+    const spawn = rec(src.spawn_policy);
+    collected.push(
+      ...strList(coord.registered_agents),
+      ...strList(src.registered_agents),
+      ...strList(spawn.registered_agents),
+    );
+  }
+  return hasExplicitSurface ? uniqueIds(collected) : undefined;
+}
+
 /** A scoped answer for another Goal, or one with no row for this Goal, is an error, never a guess. */
 export function parseGoalTasks(payload: unknown, goalId: string): GoalTasks {
   const p = rec(payload);
@@ -182,7 +226,17 @@ export function parseGoalTasks(payload: unknown, goalId: string): GoalTasks {
   const rows = Array.isArray(rec(p.attention_queue).items) ? rec(p.attention_queue).items as unknown[] : [];
   const row = rows.map(rec).find(item => item.goal_id === goalId && item.status !== 'status_collection_failed');
   if (!row) throw new Error('this Goal is not in the attention queue');
-  return { goalId, user: parseGroup(row.user_todos, 'user'), agent: parseGroup(row.agent_todos, 'agent'), observedAt: str(p.served_at) ?? new Date().toISOString() };
+  const rawGoals = Array.isArray(rec(p.run_history).goals) ? rec(p.run_history).goals as unknown[] : [];
+  const rawGoalRow = rawGoals.find(g => rec(g).id === goalId);
+  const goalRow = rawGoalRow ? rec(rawGoalRow) : null;
+  const registeredAgents = goalRegisteredAgents([goalRow, row]);
+  return {
+    goalId,
+    user: parseGroup(row.user_todos, 'user'),
+    agent: parseGroup(row.agent_todos, 'agent'),
+    observedAt: str(p.served_at) ?? new Date().toISOString(),
+    ...(registeredAgents !== undefined ? { registeredAgents } : {}),
+  };
 }
 
 export async function fetchGoalTasks(token: string | undefined, goalId: string, signal?: AbortSignal): Promise<GoalTasks> {
@@ -360,6 +414,14 @@ export interface TodoDetail {
   completionValidationHistory: TodoValidationRevision[];
   reviewMaterials: string[];
   reviewBasis: Raw | null;
+  targetKey?: string | null;
+  cadence?: string | null;
+  nextDueAt?: string | null;
+  expiresAt?: string | null;
+  lastCheckedAt?: string | null;
+  watchOnly?: boolean | null;
+  consecutiveNoChange?: number | null;
+  materialChange?: boolean | null;
 }
 
 function parseResumeCondition(raw: unknown): string | null {
@@ -442,6 +504,14 @@ export function parseGoalTodoDetail(payload: unknown, fallbackRole: TaskRole = '
     completionValidationHistory: parseValidationHistory(p.completion_validation_revision_history),
     reviewMaterials: parseReviewMaterials(p.review_materials),
     reviewBasis: typeof rawBasis === 'object' && rawBasis !== null && !Array.isArray(rawBasis) ? rawBasis as Raw : null,
+    targetKey: str(p.target_key),
+    cadence: str(p.cadence),
+    nextDueAt: str(p.next_due_at),
+    expiresAt: str(p.expires_at),
+    lastCheckedAt: str(p.last_checked_at),
+    watchOnly: p.watch_only === true || p.watch_only === 'true' ? true : p.watch_only === false || p.watch_only === 'false' ? false : null,
+    consecutiveNoChange: int(p.consecutive_no_change),
+    materialChange: bool(p.material_change),
   };
 }
 
@@ -493,8 +563,9 @@ export async function fetchCompletedGoalTodos(
 
 // ---------------------------------------------------------------- todo mutations
 
-/** All known registered agent ids referenced by this Goal's tasks (claimed, bound or blocked). */
+/** Registered agent actors when provided by Goal status, otherwise inferred from task owners/bindings. */
 export function knownAgents(goal: GoalTasks): string[] {
+  if (goal.registeredAgents !== undefined) return [...goal.registeredAgents];
   const ids = new Set<string>();
   for (const task of [...goal.agent.tasks, ...goal.user.tasks]) {
     if (task.owner) ids.add(task.owner);
@@ -765,6 +836,17 @@ const rank = (task: Task) => PRIORITY_RANK[task.priority ?? ''] ?? 50;
 
 /** Standing monitors are not work to finish; the board lists everything else (the dashboard does the same). */
 export const isWork = (task: Task): boolean => task.taskClass !== 'continuous_monitor' && !task.archived;
+
+/** Active F2 continuous_monitor tasks sorted by soonest `nextDueAt` wakeup. */
+export function monitorTasks(goal: GoalTasks): Task[] {
+  return [...goal.agent.tasks, ...goal.user.tasks]
+    .filter(task => task.taskClass === 'continuous_monitor' && !task.archived && task.state !== 'done')
+    .sort((a, b) => {
+      const aMs = a.nextDueAt && Number.isFinite(Date.parse(a.nextDueAt)) ? Date.parse(a.nextDueAt) : Infinity;
+      const bMs = b.nextDueAt && Number.isFinite(Date.parse(b.nextDueAt)) ? Date.parse(b.nextDueAt) : Infinity;
+      return aMs - bMs || rank(a) - rank(b) || a.title.localeCompare(b.title);
+    });
+}
 
 export function matchesQuery(task: Task, query: string): boolean {
   const q = query.trim().toLocaleLowerCase();

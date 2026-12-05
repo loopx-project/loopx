@@ -104,16 +104,22 @@ test("signal-unavailable custom monitors admit exactly one zero-effect recovery 
     request: {...prior, monitor_restart_recovery: {original_turn_id: original.turn_id}},
     monitor_todo: monitor, monitor_restart_basis: basis};
   assert.equal(admitStewardManagedTurn(input).observation_only, true);
-  assert.equal(
-    admitStewardManagedTurn({
-      ...input,
-      monitor_restart_basis: {
-        ...basis,
-        original: {...original, error: "the portfolio scope changed after observation"},
-      },
-    }).observation_only,
-    true,
-  );
+  for (const recoverableError of [
+    "the portfolio scope changed after observation",
+    "TypeScript Effect runtime returned no verifiable response for collaboration.steward.managed_turn.admit (request budget 10s); the operation may have committed. Read its exact durable receipt before any retry",
+    "TypeScript Effect runtime did not connect for collaboration.steward.managed_turn.admit within 2.0s",
+  ]) {
+    assert.equal(
+      admitStewardManagedTurn({
+        ...input,
+        monitor_restart_basis: {
+          ...basis,
+          original: {...original, error: recoverableError},
+        },
+      }).observation_only,
+      true,
+    );
+  }
 
   for (const changed of [
     {contexts: []},
@@ -124,6 +130,7 @@ test("signal-unavailable custom monitors admit exactly one zero-effect recovery 
     {poll_absent: false},
     {lease_available: false},
     {original: {...original, error: "other transient failure"}},
+    {original: {...original, error: "TypeScript Effect runtime returned no verifiable response for collaboration.steward.monitor.plan (request budget 10s); the operation may have committed. Read its exact durable receipt before any retry"}},
     {original: {...original, upstream_turn_id: "model-started"}},
     {original: {...original, loopx_request: {...prior, monitor_restart_recovery: {original_turn_id: "3".repeat(32)}}}},
   ]) {
@@ -199,6 +206,20 @@ test("native dispatch binds the prepared actor, while an active original Turn pe
     {...active, binding: {...active.binding, goal_scope: "selected"}},
     {...active, request: {...request, validation_command: ["shell\0injection"]}},
   ]) assert.throws(() => admitStewardManagedTurn(changed));
+  const changedPortfolio = {
+    ...active,
+    binding: {...active.binding, goal_scope: "all_registered"},
+    scope: {current: "other-scope", without_actor: "not-the-original-scope"},
+  };
+  const preparation = admitStewardManagedTurn({...changedPortfolio, preparing_model_context: true});
+  assert.equal(preparation.context_rebind_required, true);
+  assert.equal(preparation.refresh_original_scope, false);
+  assert.throws(() => admitStewardManagedTurn({
+    ...changedPortfolio,
+    preparing_model_context: true,
+    binding: {...changedPortfolio.binding, goal_scope: "selected"},
+  }));
+  assert.throws(() => admitStewardManagedTurn({...changedPortfolio, preparing_model_context: "true"}));
 });
 
 test("preparation names one persistent steward, without model or scheduling authority", () => {
@@ -1412,4 +1433,285 @@ test("observeStewardSignalMonitor preserves pre-#9207 upgrade parity and exclude
   });
   assert.equal(withPaginationFieldFalse.result_hash, withoutPaginationField.result_hash);
   assert.equal(withPaginationFieldFalse.material_change, false);
+});
+
+test("observeStewardSignalMonitor fails closed on repository truncation and incomplete review coverage", () => {
+  const mergeableScope = {
+    schema_version: "steward_signal_monitor_scope_v0",
+    include_portfolio: false,
+    include_inbox: false,
+    pr_filter: {
+      exclude_drafts: true,
+      exclude_conflicting: false,
+      effective_verdicts: ["APPROVE"],
+    },
+  };
+  const completePr = {
+    number: 501,
+    title: "Approved PR",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: {login: "alice"},
+    updatedAt: "2026-12-05T10:00:00Z",
+    reviews_coverage_incomplete: false,
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      reviews_coverage_incomplete: false,
+      exact_head_reviews: [
+        {author_login: "bob", reviewer_declaration: "Reviewer: model_agent · GPT-5.4 · OpenAI", verdict: "APPROVE", valid_verdict_review: true, state: "APPROVED"},
+      ],
+    },
+  };
+
+  for (const scope of [null, mergeableScope]) {
+    const baseline = observeStewardSignalMonitor({
+      signal_scope: scope,
+      repository_snapshot: {status: "ok", repository: "acme/widgets", items: [completePr]},
+      observed_at: "2026-12-05T10:05:00Z",
+    });
+    assert.equal(baseline.observation_incomplete, false);
+
+    // Repository-level pagination truncation MUST fail closed and preserve previous_hash.
+    const truncatedRepo = observeStewardSignalMonitor({
+      signal_scope: scope,
+      previous_hash: baseline.result_hash,
+      repository_snapshot: {status: "ok", repository: "acme/widgets", truncated: true, items: [completePr]},
+      observed_at: "2026-12-05T10:10:00Z",
+    });
+    assert.equal(truncatedRepo.observation_incomplete, true);
+    assert.equal(truncatedRepo.material_change, false);
+    assert.equal(truncatedRepo.result_hash, baseline.result_hash);
+
+    // Single-PR incomplete review coverage MUST fail closed and preserve previous_hash.
+    const incompleteReviewPr = {
+      ...completePr,
+      reviews_coverage_incomplete: true,
+      review_summary: {...completePr.review_summary, reviews_coverage_incomplete: true},
+    };
+    const truncatedReviews = observeStewardSignalMonitor({
+      signal_scope: scope,
+      previous_hash: baseline.result_hash,
+      repository_snapshot: {status: "ok", repository: "acme/widgets", items: [incompleteReviewPr]},
+      observed_at: "2026-12-05T10:15:00Z",
+    });
+    assert.equal(truncatedReviews.observation_incomplete, true);
+    assert.equal(truncatedReviews.material_change, false);
+    assert.equal(truncatedReviews.result_hash, baseline.result_hash);
+  }
+
+  // Excluded drafts with incomplete reviews do not poison a non-draft scope.
+  const draftIncomplete = {
+    ...completePr,
+    number: 502,
+    isDraft: true,
+    reviews_coverage_incomplete: true,
+    review_summary: {...completePr.review_summary, reviews_coverage_incomplete: true},
+  };
+  const nonDraftResult = observeStewardSignalMonitor({
+    signal_scope: mergeableScope,
+    repository_snapshot: {status: "ok", repository: "acme/widgets", items: [completePr, draftIncomplete]},
+    observed_at: "2026-12-05T10:20:00Z",
+  });
+  assert.equal(nonDraftResult.observation_incomplete, false);
+  assert.deepEqual((nonDraftResult.scoped_repository_items as Array<{number: number}>).map((p) => p.number), [501]);
+});
+
+test("observeStewardSignalMonitor honors non-author exact-head formal APPROVED parity and projects approval_source_buckets", () => {
+  const gptScope = {
+    schema_version: "steward_signal_monitor_scope_v0",
+    include_portfolio: false,
+    include_inbox: false,
+    pr_filter: {
+      exclude_drafts: true,
+      exclude_conflicting: false,
+      effective_verdicts: ["APPROVE"],
+      required_approver_declarations: ["gpt", "openai"],
+    },
+  };
+  const fullApproveScope = {
+    schema_version: "steward_signal_monitor_scope_v0",
+    include_portfolio: false,
+    include_inbox: false,
+    pr_filter: {
+      exclude_drafts: true,
+      exclude_conflicting: false,
+      effective_verdicts: ["APPROVE"],
+    },
+  };
+
+  // Non-author exact-head formal APPROVED whose old body omitted SHA (valid_verdict_review=false)
+  const formalGptMissingSha = {
+    number: 9916,
+    title: "Formal GPT APPROVED without SHA in body",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: {login: "alice"},
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          author_login: "reviewer-gpt",
+          author_is_pr_author: false,
+          state: "APPROVED",
+          verdict: "APPROVE",
+          formal_github_verdict: "APPROVE",
+          valid_verdict_review: false,
+          reviewer_declaration: "Reviewer: model_agent · GPT-5.4 · OpenAI",
+        },
+      ],
+    },
+  };
+  // Negative: formal APPROVED contradicted by body REQUEST_CHANGES must be rejected.
+  const conflictingFormal = {
+    number: 9917,
+    title: "Conflicting formal APPROVED",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: {login: "alice"},
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          author_login: "reviewer-gpt",
+          author_is_pr_author: false,
+          state: "APPROVED",
+          verdict: "REQUEST_CHANGES",
+          formal_github_verdict: "APPROVE",
+          valid_verdict_review: false,
+          reviewer_declaration: "Reviewer: model_agent · GPT-5.4 · OpenAI",
+        },
+      ],
+    },
+  };
+  // Negative: self-approval without valid bilingual fallback must be rejected.
+  const invalidSelfApprove = {
+    number: 9918,
+    title: "Self approval without valid fallback",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: {login: "alice"},
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          author_login: "alice",
+          author_is_pr_author: true,
+          state: "APPROVED",
+          verdict: "APPROVE",
+          formal_github_verdict: "APPROVE",
+          valid_verdict_review: false,
+          reviewer_declaration: "Reviewer: model_agent · GPT-5.4 · OpenAI",
+        },
+      ],
+    },
+  };
+  const geminiApproved = {
+    number: 10123,
+    title: "Gemini bilingual APPROVE",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: {login: "bob"},
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          author_login: "bob",
+          author_is_pr_author: true,
+          state: "COMMENTED",
+          verdict: "APPROVE",
+          formal_github_verdict: null,
+          valid_verdict_review: true,
+          reviewer_declaration: "Reviewer: model_agent · Gemini · Google · self_reported",
+        },
+      ],
+    },
+  };
+  const legacyNoDecl = {
+    number: 9771,
+    title: "Legacy bilingual APPROVE without Reviewer line",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: {login: "carol"},
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          author_login: "carol",
+          author_is_pr_author: true,
+          state: "COMMENTED",
+          verdict: "APPROVE",
+          formal_github_verdict: null,
+          valid_verdict_review: true,
+          reviewer_declaration: null,
+        },
+      ],
+    },
+  };
+  const humanFormalNoDecl = {
+    number: 9865,
+    title: "Non-author formal APPROVED without Reviewer line",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: {login: "dave"},
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          author_login: "maintainer",
+          author_is_pr_author: false,
+          state: "APPROVED",
+          verdict: null,
+          formal_github_verdict: "APPROVE",
+          valid_verdict_review: false,
+          reviewer_declaration: null,
+        },
+      ],
+    },
+  };
+
+  const gptObserved = observeStewardSignalMonitor({
+    signal_scope: gptScope,
+    repository_snapshot: {
+      status: "ok",
+      repository: "acme/widgets",
+      items: [formalGptMissingSha, conflictingFormal, invalidSelfApprove, geminiApproved, legacyNoDecl, humanFormalNoDecl],
+    },
+    observed_at: "2026-12-05T10:30:00Z",
+  });
+  assert.equal(gptObserved.observation_incomplete, false);
+  assert.deepEqual(
+    (gptObserved.scoped_repository_items as Array<{number: number}>).map((p) => p.number),
+    [9916],
+  );
+  assert.deepEqual(gptObserved.approval_source_buckets, {
+    declared_gpt_openai: [9916],
+  });
+
+  const fullObserved = observeStewardSignalMonitor({
+    signal_scope: fullApproveScope,
+    repository_snapshot: {
+      status: "ok",
+      repository: "acme/widgets",
+      items: [formalGptMissingSha, geminiApproved, legacyNoDecl, humanFormalNoDecl],
+    },
+    observed_at: "2026-12-05T10:35:00Z",
+  });
+  assert.equal(fullObserved.observation_incomplete, false);
+  assert.deepEqual(
+    (fullObserved.scoped_repository_items as Array<{number: number}>).map((p) => p.number),
+    [9916, 10123, 9771, 9865],
+  );
+  assert.deepEqual(fullObserved.approval_source_buckets, {
+    declared_gemini_antigravity: [10123],
+    declared_gpt_openai: [9916],
+    formal_github_approved_no_declaration: [9865],
+    legacy_bilingual_no_declaration: [9771],
+  });
 });

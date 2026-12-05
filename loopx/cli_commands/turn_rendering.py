@@ -9,6 +9,7 @@ from typing import Any
 
 from ..control_plane.effect_runtime import EffectRuntimeRemoteError
 from ..control_plane.quota.effective_action import EffectiveAction
+from ..control_plane.runtime.effect_client_errors import node_probe_diagnostic_fields
 from ..control_plane.turn_driver import (
     LOOPX_TURN_EXECUTION_SCHEMA_VERSION,
     TurnRecoveryBlockedError,
@@ -122,6 +123,7 @@ def build_turn_error_payload(
     return {
         **({"error_code": error_code, **(error_payload if isinstance(error_payload, Mapping) else {})}
            if isinstance(error_code, str) else {}),
+        **node_probe_diagnostic_fields(exc),
         "ok": False,
         "schema_version": (
             LOOPX_TURN_EXECUTION_SCHEMA_VERSION if run_once else "loopx_turn_plan_v0"
@@ -215,6 +217,13 @@ def _codex_role_preview_lines(payload: dict[str, object]) -> list[str]:
     roles = ", ".join(role for role in observed if role in ("controller", "worker")) if isinstance(observed, list) else ""
     lines = [f"- native_role_attempt: {role_preview.get('attempt') or 'not started'}",
              f"- native_roles_observed: {roles or 'none'}"]
+    native_calls = role_preview.get("native_calls")
+    if isinstance(native_calls, dict):
+        for role in ("controller", "worker"):
+            call = native_calls.get(role)
+            if isinstance(call, dict):
+                status = "returned" if call.get("returned") else "result unobserved"
+                lines.append(f"- {role}_native_call: {call.get('sequence')} ({status})")
     token_usage = role_preview.get("token_usage")
     if isinstance(token_usage, dict):
         for role in ("controller", "worker"):
@@ -456,6 +465,7 @@ def render_loopx_turn_journal_progress_markdown(
             "# LoopX Turn Progress",
             f"- journal_status: {payload.get('journal_status')}",
             f"- completed_phases: {completed}",
+            *_codex_role_preview_lines(payload),
             "- effects: none",
         ]
     )

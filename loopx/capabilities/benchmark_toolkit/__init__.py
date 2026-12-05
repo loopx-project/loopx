@@ -96,6 +96,14 @@ if TYPE_CHECKING:
         build_benchmark_four_arm_contract_from_spec as build_benchmark_four_arm_contract_from_spec,
         compact_benchmark_four_arm_contract as compact_benchmark_four_arm_contract,
     )
+    from .golden_cases import (
+        BENCHMARK_GOLDEN_CASES_CATALOG_SCHEMA_VERSION as BENCHMARK_GOLDEN_CASES_CATALOG_SCHEMA_VERSION,
+        BENCHMARK_GOLDEN_CASES_CURATION_SCHEMA_VERSION as BENCHMARK_GOLDEN_CASES_CURATION_SCHEMA_VERSION,
+        BENCHMARK_GOLDEN_CASES_SELECTION_SCHEMA_VERSION as BENCHMARK_GOLDEN_CASES_SELECTION_SCHEMA_VERSION,
+        build_benchmark_golden_cases_curation as build_benchmark_golden_cases_curation,
+        normalize_benchmark_golden_cases_catalog as normalize_benchmark_golden_cases_catalog,
+        select_benchmark_golden_cases as select_benchmark_golden_cases,
+    )
     from .integrity import (
         BENCHMARK_INTEGRITY_POLICY_SCHEMA_VERSION as BENCHMARK_INTEGRITY_POLICY_SCHEMA_VERSION,
         BENCHMARK_INTEGRITY_QUALIFICATION_SCHEMA_VERSION as BENCHMARK_INTEGRITY_QUALIFICATION_SCHEMA_VERSION,
@@ -283,6 +291,9 @@ _EXPORTS = {
     "BENCHMARK_FOUR_ARM_QUALIFICATION_SCOPE": "four_arm_contract",
     "BENCHMARK_FOUR_ARM_RUNNER_OBLIGATIONS": "four_arm_contract",
     "BENCHMARK_FOUR_ARM_SPEC_SCHEMA_VERSION": "four_arm_contract",
+    "BENCHMARK_GOLDEN_CASES_CATALOG_SCHEMA_VERSION": "golden_cases",
+    "BENCHMARK_GOLDEN_CASES_CURATION_SCHEMA_VERSION": "golden_cases",
+    "BENCHMARK_GOLDEN_CASES_SELECTION_SCHEMA_VERSION": "golden_cases",
     "BENCHMARK_INTEGRITY_POLICY_SCHEMA_VERSION": "integrity",
     "BENCHMARK_INTEGRITY_QUALIFICATION_SCHEMA_VERSION": "integrity",
     "BENCHMARK_LOCAL_UPLOAD_RECORD_SCHEMA_VERSION": "study_projection",
@@ -377,6 +388,7 @@ _EXPORTS = {
     "build_benchmark_rebalance_plan_from_inventory": "rebalance_plan",
     "build_benchmark_four_arm_contract": "four_arm_contract",
     "build_benchmark_four_arm_contract_from_spec": "four_arm_contract",
+    "build_benchmark_golden_cases_curation": "golden_cases",
     "build_benchmark_integrity_qualification": "integrity",
     "build_benchmark_runtime_continuity": "runtime_continuity",
     "build_benchmark_runtime_observation": "runtime_observation",
@@ -419,6 +431,7 @@ _EXPORTS = {
     "normalize_benchmark_concurrency_envelope": "concurrency_envelope",
     "normalize_benchmark_concurrency_feedback": "adaptive_concurrency",
     "normalize_benchmark_experiment_board_row": "experiment_board",
+    "normalize_benchmark_golden_cases_catalog": "golden_cases",
     "normalize_benchmark_public_progress": "continuation",
     "normalize_benchmark_resource_headroom_receipt": "concurrency_envelope",
     "normalize_benchmark_rebalance_inventory": "rebalance_plan",
@@ -451,6 +464,7 @@ _EXPORTS = {
     "run_native_goal_process_until_terminal": "native_codex_goal",
     "run_native_goal_turn": "native_codex_goal",
     "run_native_goal_until_terminal": "native_codex_goal",
+    "select_benchmark_golden_cases": "golden_cases",
     "select_exact_docker_container": "container_binding",
     "serve_runner_owned_provider_gateway": "provider_gateway",
     "simulate_benchmark_upload": "study_projection",
