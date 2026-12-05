@@ -49,6 +49,8 @@ from ..hosts.oar_client import (
     oar_execution_engine_selected,
 )
 
+_OAR_PERMISSION_MODES = {"read-only": "read_only", "workspace-write": "workspace_write"}
+
 _IMAGE_MIME_EXTENSIONS: dict[str, str] = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
@@ -91,6 +93,7 @@ def _materialize_oar_attachments(
 def is_ordinary_oar_codex_chat_eligible(
     *,
     resolved_binary: str,
+    selected_sandbox: str,
     permissions_profile: str | None,
     worker_identity: Any,
     dynamic_tools: list[dict[str, Any]] | None,
@@ -122,6 +125,7 @@ def is_ordinary_oar_codex_chat_eligible(
     del account_runtime_root
     if any(
         (
+            selected_sandbox not in _OAR_PERMISSION_MODES,
             permissions_profile is not None,
             worker_identity is not None,
             bool(dynamic_tools),
@@ -177,9 +181,7 @@ def start_oar_codex_chat_session(
     open_params: dict[str, object] = {
         "runtimeId": oar_runtime_id,
         "cwd": str(root),
-        "permissionMode": (
-            "workspace_write" if selected_sandbox == "workspace-write" else "read_only"
-        ),
+        "permissionMode": _OAR_PERMISSION_MODES[selected_sandbox],
     }
     if oar_runtime_id == "codex":
         open_params["executablePath"] = resolved_binary

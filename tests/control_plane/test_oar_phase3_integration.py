@@ -265,6 +265,7 @@ def test_opencode2_goal_worker_cli_routes_oar_engine_while_keeping_api_default(
 @pytest.mark.parametrize(
     ("override_key", "override_val"),
     [
+        ("selected_sandbox", "danger-full-access"),
         ("permissions_profile", "loopx_workspace_only_read"),
         ("worker_identity", object()),
         ("dynamic_tools", [{"name": "loopx_operation"}]),
@@ -290,6 +291,7 @@ def test_codex_chat_oar_eligibility_fails_closed_for_every_isolation_flag(
 ) -> None:
     base: dict[str, object] = {
         "resolved_binary": "/usr/local/bin/codex",
+        "selected_sandbox": "read-only",
         "permissions_profile": None,
         "worker_identity": None,
         "dynamic_tools": None,

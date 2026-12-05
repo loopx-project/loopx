@@ -660,6 +660,7 @@ class CodexChatAgentSession:
         )
         if is_ordinary_oar_codex_chat_eligible(
             resolved_binary=resolved,
+            selected_sandbox=selected_sandbox,
             permissions_profile=permissions_profile,
             worker_identity=worker_identity,
             dynamic_tools=dynamic_tools,
