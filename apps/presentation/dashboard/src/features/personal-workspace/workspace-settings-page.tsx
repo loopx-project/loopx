@@ -268,6 +268,7 @@ export function WorkspaceSettingsPage({
         {tab === "capabilities" && editableGoal ? <div className="personal-goal-capability-content" key={editableGoal.goalId}>
           <GoalRemoteAuthorityInspection goalId={editableGoal.goalId} />
           <GoalCapabilitySettings
+            registeredAgentIds={editableGoal.registeredAgentIds}
             key={editableGoal.goalId}
             callbacks={callbacks}
             goalId={editableGoal.goalId}
