@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
+
+
+_NUMERIC_MATRIX_CHECK = re.compile(
+    r".+ \((?:[1-9][0-9]*|\$\{\{\s*matrix\.[A-Za-z_][A-Za-z0-9_-]*\s*\}\})/[1-9][0-9]*\)"
+)
 
 
 def _attempt_timestamp(item: Mapping[str, Any]) -> float:
@@ -26,11 +32,14 @@ def _attempt_identity(item: Mapping[str, Any]) -> tuple[str, ...] | None:
         or item.get("context")
         or item.get("workflowName")
         or ""
-    ).strip().casefold()
+    ).strip()
     workflow = str(item.get("workflowName") or "").strip().casefold()
     typename = str(item.get("__typename") or "check").strip().casefold()
+    if typename == "checkrun" and _NUMERIC_MATRIX_CHECK.fullmatch(name):
+        # The rollup label does not identify the declared matrix job.
+        return None
     if name and workflow:
-        return (typename, workflow, name)
+        return (typename, workflow, name.casefold())
 
     context = str(item.get("context") or "").strip().casefold()
     app = item.get("app")
