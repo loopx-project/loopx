@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -15,7 +18,7 @@ from loopx.chat_action_store import (
     HUMAN_ACTOR_CLASS,
     ChatActionStore,
 )
-from loopx.control_plane.effect_runtime import EffectRuntimeRejected
+from loopx.control_plane.effect_runtime import EffectRuntimeRejected, restart_effect_runtime
 
 from loopx.capabilities.benchmark_toolkit.trajectory_assessment_store import (
     PackUnavailable,
@@ -26,6 +29,44 @@ from loopx.capabilities.benchmark_toolkit.trajectory_assessment_store import (
     read_citation,
     register_pack,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _invoke_loopx_cli(cmd: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
+    if len(cmd) >= 3 and cmd[1] == "-m" and cmd[2] == "loopx.cli":
+        argv = cmd[3:]
+    elif cmd and Path(cmd[0]).name in {"loopx", "loopx.exe"}:
+        argv = cmd[1:]
+    else:
+        return subprocess.run(cmd, capture_output=True, text=True, check=check)
+
+    from loopx.cli import main as cli_main
+
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+        try:
+            rc = cli_main(argv)
+        except SystemExit as exc:
+            code = exc.code
+            if code is None:
+                rc = 0
+            elif isinstance(code, int):
+                rc = code
+            else:
+                err_buf.write(str(code))
+                rc = 1
+    returncode = int(rc) if isinstance(rc, int) else 0
+    stdout = out_buf.getvalue()
+    stderr = err_buf.getvalue()
+    if check and returncode != 0:
+        raise subprocess.CalledProcessError(returncode, cmd, output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
 
 
 @pytest.fixture
@@ -1009,14 +1050,10 @@ def test_request_usage_native_cli_replay_privacy_and_historical_readback(
         "--usage-session-id",
         "solver-session",
     ]
-    replay = subprocess.run([*prefix, *cli_args], capture_output=True, text=True)
+    replay = _invoke_loopx_cli([*prefix, *cli_args])
     assert replay.returncode == 0, replay.stdout + replay.stderr
     assert json.loads(replay.stdout)["pack_id"] == registered["pack_id"]
-    read = subprocess.run(
-        [*prefix, "trajectory-packs", "--goal-id", scope["owner_goal_id"]],
-        capture_output=True,
-        text=True,
-    )
+    read = _invoke_loopx_cli([*prefix, "trajectory-packs", "--goal-id", scope["owner_goal_id"]])
     assert read.returncode == 0
     current = next(
         p
@@ -1218,7 +1255,7 @@ def test_large_usage_real_cli_register_readback_and_replay(pack, monkeypatch):
     ]
 
     def cli(*args):
-        result = subprocess.run([*prefix, *args], text=True, capture_output=True)
+        result = _invoke_loopx_cli([*prefix, *args])
         assert result.returncode == 0, result.stdout + result.stderr
         return json.loads(result.stdout)
 
@@ -1351,13 +1388,13 @@ def test_observed_usage_real_cli_without_model_dispatch(pack, resumed):
     args = ['trajectory-pack-register', '--goal-id', scope['owner_goal_id'],
             '--input-json', str(input_path), '--source-root', str(sources), '--title', old['title'],
             '--usage-jsonl', 'usage.jsonl', '--usage-session-id', 'solver-session']
-    default = subprocess.run([*prefix, *args], text=True, capture_output=True)
+    default = _invoke_loopx_cli([*prefix, *args])
     reason = 'aborted Turn' if resumed else 'completed Turn'
     assert default.returncode != 0 and reason in default.stdout + default.stderr
-    observed = subprocess.run([*prefix, *args, '--include-incomplete-usage'], text=True, capture_output=True)
+    observed = _invoke_loopx_cli([*prefix, *args, '--include-incomplete-usage'])
     assert observed.returncode == 0, observed.stdout + observed.stderr
     record = json.loads(observed.stdout)
-    discovery = subprocess.run([*prefix, 'trajectory-packs', '--goal-id', scope['owner_goal_id']], text=True, capture_output=True)
+    discovery = _invoke_loopx_cli([*prefix, 'trajectory-packs', '--goal-id', scope['owner_goal_id']])
     assert discovery.returncode == 0
     view = next(x for x in json.loads(discovery.stdout)['packs'] if x['pack_id'] == record['pack_id'])
     projection = view['solver_usage']['projection']
@@ -1789,9 +1826,7 @@ def test_authenticated_loopx_card_decisions_capture_through_registration_cli(
         str(invalid_input) if argument == str(input_path) else argument
         for argument in command
     ]
-    invalid = subprocess.run(
-        invalid_command, capture_output=True, text=True, check=False
-    )
+    invalid = _invoke_loopx_cli(invalid_command, check=False)
     assert invalid.returncode == 1
     assert json.loads(invalid.stdout)["error"] == "source_changed"
     assert {
@@ -1804,7 +1839,7 @@ def test_authenticated_loopx_card_decisions_capture_through_registration_cli(
         for path in scope["runtime_root"].rglob("*")
         if path.is_file()
     } == runtime_before
-    completed = subprocess.run(command, capture_output=True, text=True, check=True)
+    completed = _invoke_loopx_cli(command, check=True)
     registered = json.loads(completed.stdout)
     projection = registered["human_attention"]["projection"]
     assert projection["complete"] is False
@@ -1849,7 +1884,7 @@ def test_authenticated_loopx_card_decisions_capture_through_registration_cli(
     receipt_artifact = next(sources.glob("loopx-human-attention-receipts-*.jsonl"))
     assert "evt_cross_goal" not in receipt_artifact.read_text(encoding="utf-8")
     assert len(list(sources.glob("loopx-human-attention-*.json*"))) == 2
-    replay = subprocess.run(command, capture_output=True, text=True, check=True)
+    replay = _invoke_loopx_cli(command, check=True)
     assert json.loads(replay.stdout)["pack_id"] == registered["pack_id"]
 
     other_principal = json.loads(
@@ -1866,7 +1901,7 @@ def test_authenticated_loopx_card_decisions_capture_through_registration_cli(
     store.path.write_text(
         json.dumps(stored_actions, ensure_ascii=False), encoding="utf-8"
     )
-    mixed = subprocess.run(command, capture_output=True, text=True, check=False)
+    mixed = _invoke_loopx_cli(command, check=False)
     assert mixed.returncode == 1
     assert json.loads(mixed.stdout)["error"] == (
         "LoopX attention capture requires one human principal"
