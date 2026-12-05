@@ -5,7 +5,10 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from ..control_plane.effect_runtime import effect_runtime_result
+from ..control_plane.effect_runtime import (
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..control_plane.quota.turn_envelope import COMPLETE_TURN_HOST_REQUEST_SCHEMA
 
 
@@ -67,17 +70,18 @@ def managed_cadence_start(
                 },
                 retry_safe=False,
             )
-        admission = reserve(start_request_id)
-        legacy_request_id = f"{identity['turn_key']}:{identity['attempt']}" if "turn_key" in identity else None
-        if (request_id is not None and legacy_request_id is not None
-                and start_request_id != legacy_request_id
-                and admission.get("admitted") is not True
-                and admission.get("reason") == "minimum_interval_wait"):
-            # Historical journals reserved by transaction key. Retry only
-            # this exact identity, after a no-write wait, so their unstarted
-            # reservations remain recoverable; never bypass a started request.
-            admission = reserve(legacy_request_id)
-            start_request_id = legacy_request_id
+        with effect_runtime_request_scope():
+            admission = reserve(start_request_id)
+            legacy_request_id = f"{identity['turn_key']}:{identity['attempt']}" if "turn_key" in identity else None
+            if (request_id is not None and legacy_request_id is not None
+                    and start_request_id != legacy_request_id
+                    and admission.get("admitted") is not True
+                    and admission.get("reason") == "minimum_interval_wait"):
+                # Historical journals reserved by transaction key. Retry only
+                # this exact identity, after a no-write wait, so their unstarted
+                # reservations remain recoverable; never bypass a started request.
+                admission = reserve(legacy_request_id)
+                start_request_id = legacy_request_id
         admitted_request.clear()
         if admission.get("admitted") is True:
             admitted_request["request_id"] = start_request_id

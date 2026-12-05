@@ -362,3 +362,64 @@ console.log(JSON.stringify({mode: draft.mode, write: goalExploreWriteValue({...d
     assert after["source"] == ("goal_override" if "mode" in override else "machine_default")
     configure_machine(root, "off")
     assert settings()["effective_configuration"]["configuration"]["mode"] == override.get("mode", "off")
+
+
+def test_initialize_goal_storage_target_source_capture_shares_single_effect_runtime_request_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    import hashlib
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.coordination import goal_storage_initialization
+
+    state_file = tmp_path / "ACTIVE_GOAL_STATE.md"
+    state_bytes = b"# Goal\n## Objective\nVerify storage initialization.\n"
+    state_file.write_bytes(state_bytes)
+    registry = tmp_path / "registry.json"
+    registry.write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(
+        goal_storage_initialization,
+        "authority_registry_source",
+        lambda _path: nullcontext({"registry_sha256": "a" * 64}),
+    )
+    monkeypatch.setattr(
+        goal_storage_initialization,
+        "build_runtime_shadow_source_snapshot",
+        lambda **_kwargs: (
+            {"todos": []},
+            {"state_bytes_sha256": "sha256:" + hashlib.sha256(state_bytes).hexdigest()},
+        ),
+    )
+
+    seen_revisions: list[str | None] = []
+    calls = 0
+
+    def spy_result(effect, request, **kwargs):
+        nonlocal calls
+        assert effect == goal_storage_initialization.NEW_GOAL_STORAGE_METHOD
+        seen_revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        calls += 1
+        if calls == 1:
+            return {"source_capture_required": True}
+        return {"ok": True, "provider": "sqlite"}
+
+    monkeypatch.setattr(goal_storage_initialization, "effect_runtime_result", spy_result)
+    goal = {
+        "id": "goal-a",
+        "repo": str(tmp_path),
+        "state_file": str(state_file),
+        "coordination": {"storage_target": {"schema_version": "loopx_new_goal_storage_target_v1"}},
+    }
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    result = goal_storage_initialization.initialize_goal_storage_target(
+        tmp_path / "runtime",
+        goal,
+        registry_path=registry,
+        validate_source=lambda _text: None,
+    )
+    assert result == {"ok": True, "provider": "sqlite"}
+    assert len(seen_revisions) == 2
+    assert all(revision is not None for revision in seen_revisions)
+    assert len(set(seen_revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
