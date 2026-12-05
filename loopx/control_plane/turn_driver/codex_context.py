@@ -525,7 +525,7 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
                     if same:
                         recovery = state.get("recovery")
                         if name == "PostToolUse":
-                            pages = _verified_context_pages(state, pages)
+                            pages = _verified_context_pages(state, pages, event=event)
                             full_pages = [page for page in pages if "read_sections" not in page
                                           and page.get("schema_version") != "heartbeat_agent_input_v1"]
                             read_state = observe_native_read(state, event, full_pages)
@@ -888,7 +888,7 @@ def _context_pages(value: object) -> list[dict[str, Any]]:
 
 
 def _verified_context_pages(state: dict[str, Any], pages: list[dict[str, Any]], *,
-                            selected_only: bool = False) -> list[dict[str, Any]]:
+                            selected_only: bool = False, event: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     """Compare observed output with trusted journal references before reduction.
 
     Cache each bounded immutable file only within this hook. Neither output
@@ -906,10 +906,11 @@ def _verified_context_pages(state: dict[str, Any], pages: list[dict[str, Any]], 
     defer_section_digests = not any(page.get("eof") is True for page in pages)
     for page in pages:
         if page.get("schema_version") == "heartbeat_agent_input_v1":
-            from .native_heartbeat_wake import verified_wake_receipt
+            from .native_heartbeat_wake import verified_wake_receipt, wake_output_anchor
 
             if not selected_only and (receipt := verified_wake_receipt(state, page)):
-                result.append(receipt)
+                if anchor := wake_output_anchor(event):
+                    result.append({**receipt, "output_anchor": anchor})
             continue
         # These observations originate only below, after byte/source checks.
         page = {key: value for key, value in page.items() if key not in ("read_sections", "source_sha256")}

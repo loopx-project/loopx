@@ -289,9 +289,23 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch):
     def load(*extra):
         return json.loads(subprocess.check_output([*command, *extra]))
 
+    transcript = tmp_path.resolve() / "session.jsonl"
+    transcript.write_text(json.dumps({"type": "session_meta", "payload": {
+        "id": session, "cwd": str(tmp_path.resolve()), "history_mode": "paginated",
+        "cli_version": "0.171.0-alpha.13.2",
+    }}) + "\n")
+
+    def present(output):
+        with transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "response_item", "payload": {
+                "type": "custom_tool_call_output", "call_id": "outer-call",
+                "output": [{"type": "input_text", "text": output}],
+            }}) + "\n")
+
     def event(kind, **fields):
         codex_context_hook(directory, dict(session_id=session, cwd=str(tmp_path.resolve()),
-                                           hook_event_name=kind, **fields))
+                                           hook_event_name=kind, turn_id="turn", model="fixture",
+                                           permission_mode="default", transcript_path=str(transcript), **fields))
 
     def observe(packet, exit_code=0, **fields):
         event("PostToolUse", tool_name="Bash",
@@ -310,6 +324,10 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch):
     observe(cold, agent_id="subagent")
     assert load("--permission-rule", "Keep evidence private.") == cold
     observe(cold)
+    present("0")
+    assert load("--permission-rule", "Keep evidence private.") == cold
+    observe(cold)
+    present(json.dumps(cold))
     warm = load("--permission-rule", "Keep evidence private.")
     assert "wake_nonce" not in warm
     assert len(warm["task_body"].encode()) < len(cold["task_body"].encode()) * 0.6
@@ -326,6 +344,7 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch):
         current = load("--permission-rule", "Keep evidence private.")
         assert current["task_body"] == cold["task_body"] and current["wake_nonce"] != cold["wake_nonce"]
         observe(current)
+        present(json.dumps(current))
         assert load("--permission-rule", "Keep evidence private.") == warm
         cold = current
     with monkeypatch.context() as other_thread:

@@ -3,10 +3,73 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import hashlib
+import json
 import os
 from pathlib import Path
 from typing import Any
 import uuid
+
+
+_WAKE_WRITER_VERSIONS = ("0.171.0-alpha.13.2",)
+
+
+def wake_output_anchor(event: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    from .codex_context_history import _snapshot
+
+    if not event or not event.get("turn_id"):
+        return None
+    try:
+        with _snapshot(event, additional_writer_versions=_WAKE_WRITER_VERSIONS) as (facts, _):
+            return {**facts, "turn_id": event["turn_id"]}
+    except (AttributeError, ValueError, OSError, TypeError):
+        return None
+
+
+def _presented(state: dict[str, Any], anchor: dict[str, Any]) -> bool:
+    """Qualify a model-facing response item; an inner shell hook alone is insufficient."""
+    from .codex_context_history_replay import _records
+    from .codex_context_history import _snapshot
+
+    event = {**anchor, "transcript_path": anchor["path"],
+             "session_id": state["session_id"], "cwd": state["cwd"]}
+    window = 128 * 1024
+    with _snapshot(event, additional_writer_versions=_WAKE_WRITER_VERSIONS) as (facts, stream):
+        if any(facts[key] != anchor[key] for key in ("device", "inode", "metadata_sha256")):
+            return False
+        size = int(facts["observed_bytes"])
+        offset = int(anchor["observed_bytes"])
+        if not 0 <= size - offset <= window:
+            return False
+        for _, record in _records(stream, offset, size):
+            payload = record.get("payload")
+            if not isinstance(payload, dict):
+                return False
+            if record.get("type") == "event_msg" and payload.get("type") == "task_started":
+                break
+            if record.get("type") != "response_item" or payload.get("type") not in (
+                "function_call_output", "custom_tool_call_output",
+            ):
+                continue
+            output = payload.get("output")
+            if isinstance(output, str):
+                texts = [output]
+            elif isinstance(output, list):
+                texts = [item["text"] for item in output if isinstance(item, dict)
+                         and item.get("type") == "input_text" and isinstance(item.get("text"), str)]
+            else:
+                continue
+            for text in texts:
+                for line in text.splitlines():
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        packet = json.loads(line)
+                    except ValueError:
+                        continue
+                    if (isinstance(packet, dict) and packet.get("schema_version") == "heartbeat_agent_input_v1"
+                            and packet.get("ok") is True and verified_wake_receipt(state, packet)):
+                        return True
+    return False
 
 
 def _wake_observation(
@@ -39,12 +102,19 @@ def _wake_observation(
             }
             wake = state.get("heartbeat_wake")
             if isinstance(wake, dict) and wake.get("identity") == identity:
-                return wake.get("observed") is True, wake["nonce"]
+                if wake.get("presentation_verified") is True:
+                    return True, wake["nonce"]
+                anchor = wake.get("output_anchor")
+                if isinstance(anchor, dict) and _presented(state, anchor):
+                    wake["presentation_verified"] = True
+                    _save(root, state)
+                    return True, wake["nonce"]
+                return False, wake["nonce"]
             nonce = uuid.uuid4().hex
-            state["heartbeat_wake"] = {"identity": identity, "nonce": nonce, "observed": False}
+            state["heartbeat_wake"] = {"identity": identity, "nonce": nonce}
             _save(root, state)
             return False, nonce
-    except (KeyError, OSError, TypeError, ValueError):
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
         return False, None
 
 

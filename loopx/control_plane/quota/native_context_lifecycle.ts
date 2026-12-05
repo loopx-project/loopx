@@ -149,11 +149,12 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
     applySemanticUnitEventState();
   }
   const wake = jsonObject(state.heartbeat_wake);
-  if (same && wake && request.pages_verified === true && Array.isArray(request.pages)
-      && request.pages.some(value => {
-        const page = jsonObject(value);
-        return page?.schema_version === "heartbeat_agent_input_v1" && page.wake_nonce === wake.nonce;
-      })) state.heartbeat_wake = {...wake, observed: true};
+  if (same && wake && request.pages_verified === true && Array.isArray(request.pages)) {
+    const page = request.pages.map(jsonObject).find(item =>
+      item?.schema_version === "heartbeat_agent_input_v1" && item.wake_nonce === wake.nonce
+      && jsonObject(item.output_anchor));
+    if (page) state.heartbeat_wake = {...wake, output_anchor: page.output_anchor};
+  }
   const recovery = jsonObject(state.recovery), pending = jsonObject(state.pending);
   if (!recovery || !jsonObject(recovery.target)) return state;
   const pages = Array.isArray(request.pages) ? request.pages : [];
