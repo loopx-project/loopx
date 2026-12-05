@@ -476,7 +476,10 @@ def render_concise_help(
 ) -> str:
     program = _program_name(program)
     if standalone_core:
-        workspace = ["  loopx dashboard                Open the local workspace."] if workspace_installed else []
+        workspace = [
+            "  loopx dashboard                Open the local workspace.",
+            "  loopx worker-bridge --help     Bind and serve an attached host session.",
+        ] if workspace_installed else []
         return "\n".join([
             "LoopX keeps long-running agent work moving with durable state and evidence.",
             "", "Usage:", f"  {program} [global options] <command> [command options]",
