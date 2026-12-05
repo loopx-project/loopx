@@ -34,6 +34,13 @@ def _render(payload: dict[str, object]) -> str:
             lines.append(
                 f"- {item.get('surface')}: `{item.get('status')}` at `{item.get('target')}`"
             )
+    worktree_items = payload.get("worktrees")
+    for item in worktree_items if isinstance(worktree_items, list) else []:
+        if isinstance(item, dict):
+            line = f"- worktree skill: `{item['status']}` at `{item['target']}`"
+            if item.get("error"):
+                line += f" ({item['error']})"
+            lines.append(line)
     if payload.get("error"):
         lines.append(f"- error: `{payload.get('error')}`")
     return "\n".join([*lines, ""])
@@ -42,6 +49,10 @@ def _render(payload: dict[str, object]) -> str:
 def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--project", default=".")
     parser.add_argument("--skill", required=True)
+    parser.add_argument(
+        "--all-worktrees", action="store_true",
+        help="Share one managed skill across this Git repository's worktrees.",
+    )
     parser.add_argument(
         "--surface",
         action="append",
@@ -79,6 +90,10 @@ def register_project_skill_commands(
     _add_common_arguments(uninstall)
     uninstall.add_argument("--execute", action="store_true")
     add_subcommand_format(uninstall)
+    sync = commands.add_parser("sync", help="Reconcile shared skills into Git worktrees.")
+    sync.add_argument("--project", default=".")
+    sync.add_argument("--execute", action="store_true")
+    add_subcommand_format(sync)
 
 
 def handle_project_skill_command(
@@ -89,9 +104,20 @@ def handle_project_skill_command(
 ) -> int | None:
     if args.command != "project-skill":
         return None
-    surfaces = tuple(args.surface or ("codex",))
+    surfaces = tuple(getattr(args, "surface", None) or ("codex",))
     try:
-        if args.project_skill_command == "status":
+        if args.project_skill_command == "sync":
+            from .worktrees import sync_repository_skills
+
+            payload = sync_repository_skills(args.project, execute=args.execute)
+        elif args.all_worktrees:
+            from .worktrees import manage_repository_skill
+
+            payload = manage_repository_skill(
+                args.project, args.skill, operation=args.project_skill_command,
+                surfaces=surfaces, execute=getattr(args, "execute", False),
+            )
+        elif args.project_skill_command == "status":
             payload = inspect_project_skill(
                 args.project,
                 args.skill,
@@ -115,7 +141,7 @@ def handle_project_skill_command(
         payload = {
             "ok": False,
             "status": "blocked",
-            "skill_id": args.skill,
+            "skill_id": getattr(args, "skill", None),
             "error": str(exc),
             "surfaces": [],
         }
