@@ -914,6 +914,30 @@ def _reconcile_same_batch_event(
     return merged
 
 
+def _reconcile_disk_view_with_prior(
+    disk_view: dict[str, Any],
+    prior_verified: Mapping[str, str],
+    prior_identities: Mapping[str, Mapping[str, str]],
+) -> dict[str, Any] | None:
+    mid = disk_view["message_id"]
+    prior_time = prior_verified.get(mid)
+    prior_id_fields = prior_identities.get(mid) or {}
+    seeded_candidate: dict[str, Any] = {
+        "message_id": disk_view["message_id"],
+        "content": disk_view["content"],
+        **({"route_key": disk_view["route_key"]} if "route_key" in disk_view else {}),
+        **({"create_time": prior_time} if prior_time else {}),
+        **{
+            key: str(prior_id_fields[key])
+            for key in ("root_id", "thread_id")
+            if prior_id_fields.get(key)
+        },
+    }
+    if len(seeded_candidate) <= (3 if "route_key" in disk_view else 2):
+        return disk_view
+    return _reconcile_same_batch_event(disk_view, seeded_candidate)
+
+
 def ingest_lark_event_inbox(
     *,
     project: str | Path,
@@ -941,6 +965,11 @@ def ingest_lark_event_inbox(
     duplicate_count = 0
     verified_times_out: dict[str, str] = {}
     verified_identities_out: dict[str, dict[str, str]] = {}
+    raw_disk_events: dict[str, dict[str, Any]] = {}
+    conflicting_message_ids: set[str] = set()
+    seen_in_batch: dict[str, dict[str, Any]] = {}
+    prior_verified = verified_create_times or {}
+    prior_identities = verified_identities or {}
 
     if not recover_history_parent:
         # Ordinary ingest only needs existing message IDs in memory so large
@@ -983,7 +1012,6 @@ def ingest_lark_event_inbox(
             event["message_id"] for event in parsed_events if event is not None
         }
         existing_events: dict[str, dict[str, Any]] = {}
-        conflicting_message_ids: set[str] = set()
         if inbox.is_dir() and incoming_ids:
             for path in inbox.glob("*.json"):
                 if path.name == "processed.json":
@@ -994,30 +1022,15 @@ def ingest_lark_event_inbox(
                         existing["message_id"], _compact_reconcile_view(existing)
                     )
         raw_disk_events = dict(existing_events)
-        prior_verified = verified_create_times or {}
-        prior_identities = verified_identities or {}
         for mid, existing in list(existing_events.items()):
-            prior_time = prior_verified.get(mid)
-            prior_id_fields = prior_identities.get(mid) or {}
-            seeded_candidate: dict[str, Any] = {
-                "message_id": existing["message_id"],
-                "content": existing["content"],
-                **({"route_key": existing["route_key"]} if "route_key" in existing else {}),
-                **({"create_time": prior_time} if prior_time else {}),
-                **{
-                    key: str(prior_id_fields[key])
-                    for key in ("root_id", "thread_id")
-                    if prior_id_fields.get(key)
-                },
-            }
-            if len(seeded_candidate) > (3 if "route_key" in existing else 2):
-                seeded = _reconcile_same_batch_event(existing, seeded_candidate)
-                if seeded is None:
-                    conflicting_message_ids.add(mid)
-                else:
-                    existing_events[mid] = seeded
+            seeded = _reconcile_disk_view_with_prior(
+                existing, prior_verified, prior_identities
+            )
+            if seeded is None:
+                conflicting_message_ids.add(mid)
+            else:
+                existing_events[mid] = seeded
 
-        seen_in_batch: dict[str, dict[str, Any]] = {}
         for event in parsed_events:
             if event is None:
                 invalid_count += 1
@@ -1051,6 +1064,50 @@ def ingest_lark_event_inbox(
             if event.get("parent_id"):
                 parent_candidates[message_id] = event
             accepted[message_id] = event
+
+    recovered = False
+    if execute and (accepted or parent_candidates):
+        inbox.mkdir(parents=True, exist_ok=True)
+        os.chmod(inbox, 0o700)
+        # A concurrent first capture must not overwrite an already recovered parent.
+        with exclusive_file_lock(inbox / ".state" / "capture", operation="capture_lark_event_inbox"):
+            for message_id, event in list(accepted.items()):
+                path = inbox / f"{message_id}.json"
+                if path.exists() and (on_disk := _event_from_file(path)) is not None:
+                    del accepted[message_id]
+                    if recover_history_parent:
+                        # Reconcile against the actual winner on disk so supplemental
+                        # cursor evidence and parent recovery never miss a raced capture.
+                        disk_view = _compact_reconcile_view(on_disk)
+                        raw_disk_events[message_id] = disk_view
+                        seeded_disk = _reconcile_disk_view_with_prior(
+                            disk_view, prior_verified, prior_identities
+                        )
+                        merged = (
+                            None
+                            if seeded_disk is None
+                            else _reconcile_same_batch_event(
+                                seeded_disk, seen_in_batch[message_id]
+                            )
+                        )
+                        if merged is None:
+                            conflicting_message_ids.add(message_id)
+                            parent_candidates.pop(message_id, None)
+                            invalid_count += 1
+                            continue
+                        seen_in_batch[message_id] = merged
+                        if merged.get("parent_id") and "parent_id" not in disk_view:
+                            parent_candidates[message_id] = merged
+                        else:
+                            parent_candidates.pop(message_id, None)
+                    duplicate_count += 1
+                    continue
+                write_private_json_atomic(path, {"schema_version": EVENT_SCHEMA_VERSION, **event})
+            for message_id in parent_candidates.keys() - accepted.keys():
+                path = inbox / f"{message_id}.json"
+                recovered |= _recover_history_parent(path, parent_candidates[message_id])
+
+    if recover_history_parent:
         for mid, item in seen_in_batch.items():
             if mid in conflicting_message_ids or mid in accepted:
                 continue
@@ -1081,23 +1138,6 @@ def ingest_lark_event_inbox(
             }
             if id_fields:
                 verified_identities_out[mid] = id_fields
-
-    recovered = False
-    if execute and (accepted or parent_candidates):
-        inbox.mkdir(parents=True, exist_ok=True)
-        os.chmod(inbox, 0o700)
-        # A concurrent first capture must not overwrite an already recovered parent.
-        with exclusive_file_lock(inbox / ".state" / "capture", operation="capture_lark_event_inbox"):
-            for message_id, event in list(accepted.items()):
-                path = inbox / f"{message_id}.json"
-                if path.exists() and _event_from_file(path) is not None:
-                    duplicate_count += 1
-                    del accepted[message_id]
-                    continue
-                write_private_json_atomic(path, {"schema_version": EVENT_SCHEMA_VERSION, **event})
-            for message_id in parent_candidates.keys() - accepted.keys():
-                path = inbox / f"{message_id}.json"
-                recovered |= _recover_history_parent(path, parent_candidates[message_id])
     return {
         "ok": True,
         "schema_version": "lark_event_inbox_ingest_v0",

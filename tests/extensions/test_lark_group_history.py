@@ -1935,3 +1935,95 @@ def test_history_multi_page_complete_messages_keep_cursor_compact(
     replayed = _catch_up(project, config, PageRunner([]), execute=True)
     assert replayed["ok"] is True
     assert replayed["cursor_transition"] == "replayed"
+
+
+def test_history_concurrent_capture_before_lock_preserves_supplemental_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import loopx.extensions.lark.event_inbox as event_inbox
+
+    project, config = _project(tmp_path)
+    collector_payload = {
+        "schema_version": event_inbox.EVENT_SCHEMA_VERSION,
+        "event_id": "om_race_1",
+        "message_id": "om_race_1",
+        "chat_id": "oc_fixture_a",
+        "create_time": "2026-08-20T01:00:00Z",
+        "content": "Need root check",
+        "sender_type": "user",
+        "thread_id": "omt_race_1",
+    }
+    page1_msg = {
+        **_message("om_race_1", "Need root check", create_time="2026-08-20T01:00:00Z"),
+        "chat_id": "oc_fixture_a",
+        "thread_id": "omt_race_1",
+        "root_id": "om_root_a",
+        "parent_id": "om_parent_1",
+    }
+    page2_conflict = {
+        **page1_msg,
+        "root_id": "om_root_b",
+    }
+
+    original_lock = event_inbox.exclusive_file_lock
+    injected = False
+
+    def race_before_lock(lock_path: Path, *, operation: str = ""):
+        nonlocal injected
+        if not injected and operation == "capture_lark_event_inbox":
+            injected = True
+            race_receipt = ingest_routed_lark_event_inbox(
+                project=project,
+                config_path=config,
+                events=[collector_payload],
+                execute=True,
+            )
+            assert race_receipt["accepted_count"] == 1
+        return original_lock(lock_path, operation=operation)
+
+    monkeypatch.setattr(event_inbox, "exclusive_file_lock", race_before_lock)
+    page1 = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [page1_msg], "has_more": True, "page_token": "page_2"}]),
+        execute=True,
+    )
+    assert injected is True
+    assert page1["ok"] is True
+    assert page1["status"] == "page_captured"
+    assert page1["readback"]["verified"] is True
+
+    saved = json.loads(
+        (project / ".loopx" / "inbox" / "requirements-a" / "om_race_1.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert saved["parent_id"] == "om_parent_1"
+    assert "root_id" not in saved
+
+    cursor_path = project / ".loopx" / "inbox" / ".history" / "requirements-a.json"
+    cursor = json.loads(cursor_path.read_text(encoding="utf-8"))
+    assert cursor["next_page_token"] == "page_2"
+    assert cursor["verified_identities"] == {"om_race_1": {"root_id": "om_root_a"}}
+    assert "verified_create_times" not in cursor
+
+    page2_fail = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [page2_conflict], "has_more": False}]),
+        execute=True,
+    )
+    assert page2_fail["ok"] is False
+    assert page2_fail["status"] == "group_history_inbox_readback_failed"
+    assert page2_fail["cursor_state_mutated"] is False
+    assert json.loads(cursor_path.read_text(encoding="utf-8"))["next_page_token"] == "page_2"
+
+    page2_ok = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [page1_msg], "has_more": False}]),
+        execute=True,
+    )
+    assert page2_ok["ok"] is True
+    assert page2_ok["status"] == "history_complete"
+    assert page2_ok["readback"]["verified"] is True
