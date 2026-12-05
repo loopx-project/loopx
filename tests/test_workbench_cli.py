@@ -1,6 +1,7 @@
 """Public Workbench CLI: side-effect boundaries and the packaged application journey."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -321,6 +322,70 @@ def test_workbench_updates_discovered_projects_while_external_core_runs(workbenc
         finally:
             core.terminate()
             core.wait(timeout=10)
+
+
+@pytest.mark.skipif(not (APP / "packages/daemon/dist/index.js").exists(), reason="Requires the built Workbench")
+@pytest.mark.parametrize("selection", ["discovered", "state_file", "launcher_env"])
+def test_legacy_launcher_workspace_selection(workbench_tmp_path, selection):
+    root = workbench_tmp_path.resolve()
+    home, state, project, configured, override = (root / name for name in ("home", "state", "project", "config", "override"))
+    for directory in (home, state, project, configured, override):
+        directory.mkdir()
+    ref = "workspace-" + hashlib.sha256(str(project).encode()).hexdigest()[:12]
+    projects = [{"goal_workspace_ref": ref, "grant": "workspace_write"}]
+
+    class Core(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/api/chat/projects":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"projects": projects}).encode())
+
+    core = ThreadingHTTPServer(("127.0.0.1", 0), Core)
+    threading.Thread(target=core.serve_forever, daemon=True).start()
+    token = "isolated-workbench-test"
+    port = free_port()
+    state_config = (
+        f"LOOCHAT_TOKEN={token}\nLOOCHAT_LOOPX_CORE_URL=http://127.0.0.1:{core.server_port}\n"
+        'LOOCHAT_AUTO_JOIN=off\nLOOCHAT_LOCAL_SCAN=off\nLOOCHAT_AGENTS_JSON={"agents":[]}\n'
+    )
+    if selection != "discovered":
+        state_config += f"LOOCHAT_WORKDIRS={configured}\n"
+    (state / ".env").write_text(state_config)
+    env = {
+        "PATH": os.environ["PATH"], "HOME": str(home), "WORKBENCH_STATE_DIR": str(state),
+        "WORKBENCH_PRINT_LINK": "0", "WORKBENCH_EXTENSIONS": "", "WORKBENCH_PORT": str(port),
+        "LOOPX_GOAL_WORKSPACES": str(project), "LOOCHAT_WORKDIRS": str(home),
+    }
+    if selection == "launcher_env":
+        env["WORKBENCH_WORKDIRS"] = str(override)
+    script = ["bash", str(APP / "scripts/workbench.sh")]
+
+    def roots():
+        _, body = api(f"http://127.0.0.1:{port}", "/api/config", token)
+        return {Path(path).resolve() for path in json.loads(body)["workdirs"]}
+
+    try:
+        subprocess.run([*script, "start"], env=env, check=True, capture_output=True, timeout=60)
+        before = roots()
+        assert Path("/tmp").resolve() not in before
+        assert home not in before
+        expected = {"discovered": project, "state_file": configured, "launcher_env": override}[selection]
+        assert before & {project, configured, override} == {expected}
+        projects.clear()
+        after = roots()
+        if selection == "discovered":
+            assert project not in after
+        else:
+            assert expected in after
+    finally:
+        try:
+            subprocess.run([*script, "stop"], env=env, check=True, capture_output=True, timeout=10)
+        finally:
+            core.shutdown()
+            core.server_close()
 
 
 @pytest.mark.skipif(not (APP / "packages/daemon/dist/workbench-lifecycle.js").exists(), reason="Build Workbench before the real CLI integration check")
