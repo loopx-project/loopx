@@ -379,3 +379,93 @@ test('GoalResearch loadMore conflicting replay retains page 1, surfaces 409 aler
     globalThis.fetch = saved;
   }
 });
+
+test('GoalResearch keeps loadMore & retry visible on edge-only page 1 with next_cursor and shows empty only when cursor exhausted', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let mode: 'paged-retry' | 'empty' = 'paged-retry';
+  let failPage2 = true;
+
+  const edgePage1 = makeFinding({
+    event_id: 'edge-1',
+    event_kind: 'edge',
+    result_id: 'edge-1',
+    title: '',
+    summary: '',
+    status: '',
+    node_kind: '',
+    node_id: '',
+    from_node: 'q-1',
+    to_node: 'h-1',
+    edge_type: 'supports',
+    evidence_refs: [],
+    confidence: null,
+  });
+  const findingPage2 = makeFinding({
+    event_id: 'f-2',
+    result_id: 'r-2',
+    title: 'Page 2 Finding Behind Edge Page',
+    summary: 'Discovered after loading beyond edge-only page 1.',
+  });
+
+  globalThis.fetch = async input => {
+    const url = String(input);
+    if (mode === 'empty') {
+      return Response.json({ ok: true, goal_id: 'g-res', items: [], total: 0, next_cursor: null });
+    }
+    if (url.includes('cursor=c2')) {
+      if (failPage2) {
+        return new Response(JSON.stringify({ error: 'temporary unavailable' }), { status: 503 });
+      }
+      return Response.json({ ok: true, goal_id: 'g-res', items: [findingPage2], total: 2, next_cursor: null });
+    }
+    return Response.json({ ok: true, goal_id: 'g-res', items: [edgePage1], total: 2, next_cursor: 'c2' });
+  };
+
+  try {
+    // 1. Edge-only page 1 with non-null next_cursor: must NOT show terminal empty state; must expose loadMore.
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+    const page1Json = JSON.stringify(renderer!.toJSON());
+    assert.doesNotMatch(page1Json, new RegExp(t('loopx.research.empty')));
+    const loadMoreBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.research.loadMore')))[0];
+    assert.ok(loadMoreBtn, 'loadMore button must remain reachable on edge-only page 1 with next_cursor');
+
+    // 2. Page 2 failure surfaces inline retry and keeps loadMore reachable; retry reveals page 2 finding.
+    await act(async () => {
+      loadMoreBtn.props.onClick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1);
+    assert.ok(
+      renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.research.loadMore'))).length === 1,
+      'loadMore must stay visible after page 2 error',
+    );
+    const retryBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('common.retry')))[0];
+    assert.ok(retryBtn, 'inline retry button must be rendered on page 2 failure');
+
+    failPage2 = false;
+    await act(async () => {
+      retryBtn.props.onClick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 0);
+    assert.match(JSON.stringify(renderer!.toJSON()), /Page 2 Finding Behind Edge Page/);
+    await act(async () => renderer!.unmount());
+
+    // 3. Truly empty history (next_cursor: null) displays terminal empty state without loadMore.
+    mode = 'empty';
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+    const emptyJson = JSON.stringify(renderer!.toJSON());
+    assert.match(emptyJson, new RegExp(t('loopx.research.empty')));
+    assert.equal(renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.research.loadMore'))).length, 0);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});

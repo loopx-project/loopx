@@ -450,8 +450,9 @@ export function GoalResearch({ token, goalId }: { token?: string; goalId: string
     projection.comparisonGroups.length > 0 ||
     projection.findings.length > 0 ||
     projection.nodes.length > 0;
+  const hasMore = state.nextCursor !== null;
 
-  if (!hasAnyContent) {
+  if (!hasAnyContent && !hasMore && !state.error) {
     return (
       <div className="goal-research">
         <div className="goal-research-toolbar">
@@ -523,7 +524,7 @@ export function GoalResearch({ token, goalId }: { token?: string; goalId: string
         </div>
       )}
 
-      {activeSubview === 'comparison' ? (
+      {hasAnyContent && (activeSubview === 'comparison' ? (
         <>
           {projection.candidateRefs.length > 1 && (
             <div
@@ -574,7 +575,7 @@ export function GoalResearch({ token, goalId }: { token?: string; goalId: string
           </section>
           <NodeProgressionList nodes={projection.nodes} />
         </>
-      )}
+      ))}
     </div>
   );
 }
