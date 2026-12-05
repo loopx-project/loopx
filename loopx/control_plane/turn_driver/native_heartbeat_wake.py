@@ -10,7 +10,7 @@ from typing import Any
 import uuid
 
 
-_WAKE_WRITER_VERSIONS = ("0.171.0-alpha.13.2",)
+_WAKE_WRITER_VERSIONS = ("0.162.0-alpha.2", "0.171.0-alpha.13.2")
 
 
 def wake_output_anchor(event: Mapping[str, Any] | None) -> dict[str, Any] | None:
