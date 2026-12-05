@@ -82,7 +82,11 @@ include = ["loopx*"]
 [tool.setuptools.package-data]
 "loopx" = ["web/chat/*.html", "web/chat/*.json", "web/chat/assets/*", "web/chat/manifest.webmanifest", "web/chat/pwa/*"]
 "loopx.cli_commands" = ["public_default_contract.json"]
-"loopx.control_plane" = ["*.json", "*.ts", "hosts/*.ts", "presentation/*.ts"]
+"loopx.control_plane" = [
+  "*.json", "*.ts", "hosts/*.ts", "presentation/*.ts", "measure-worker.cjs",
+  "meter_assets/LICENSE", "meter_assets/data/Unicode-LICENSE.txt", "meter_assets/cjs/package.json",
+  "meter_assets/cjs/*.js", "meter_assets/cjs/*/*.js", "meter_assets/cjs/_virtual/_rolldown/*.js",
+]
 "loopx.semantics" = ["*.json"]
 "loopx.control_plane.agents" = ["*.ts"]
 "loopx.control_plane.capabilities" = ["*.ts"]

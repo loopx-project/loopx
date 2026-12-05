@@ -279,11 +279,14 @@ def _is_autonomous_replan_plan(plan: Mapping[str, Any]) -> bool:
 
 
 def _redact_remediation_detail(raw: object, *, limit: int = 240) -> str:
+    from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
     from ..runtime.public_safety import PUBLIC_SAFE_LOCAL_PATH_PATTERNS, compact_text
 
     text = str(raw or "").strip()
     for pattern in PUBLIC_SAFE_LOCAL_PATH_PATTERNS:
         text = pattern.sub("<local-path-redacted>", text)
+    if classify_private_text(text, categories=TEXT_OWNER_CATEGORIES, include_path_gaps=True):
+        return "private diagnostic omitted"
     return compact_text(text, limit=limit)
 
 
@@ -311,8 +314,8 @@ def host_result_contract_retry_remediation(
         return (
             f"Prior host_result_contract failed{detail}. "
             "Do not replay the rejected JSON unchanged: fix the rejected fields "
-            "(keep summary, work_evidence, and validation_evidence public-safe without "
-            "raw host/temp paths or secrets) before returning the JSON result."
+            "before returning the JSON result. Replace absolute local paths in evidence "
+            "with workspace-relative paths or logical artifact labels."
         )
     receipt = journal.get("receipt")
     failed_phase = receipt.get("failed_phase") if isinstance(receipt, Mapping) else None
