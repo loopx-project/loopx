@@ -228,3 +228,30 @@ test("the narrower tier still rejects every value and assignment shape", () => {
     assert.doesNotThrow(() => checkpoint(value), value.slice(0, 24));
   }
 });
+
+test("URL userinfo credential scan stays bounded on long separator runs and still rejects valid schemes", () => {
+  const secretPart = "sample" + "123";
+  for (const url of [
+    `https://deploy:${secretPart}@internal.example.com/repo`,
+    `http://deploy:${secretPart}@internal.example.com/repo`,
+    `ssh://deploy:${secretPart}@internal.example.com/repo`,
+    `git+https://deploy:${secretPart}@internal.example.com/repo`,
+    `postgres://deploy:${secretPart}@internal.example.com/app`,
+    `-https://deploy:${secretPart}@internal.example.com/repo`,
+  ]) {
+    assert.ok(
+      INTERNAL_STATE_SHAPE_PATTERNS.some((pattern) => pattern.test(url)),
+      url.split("://")[0],
+    );
+  }
+  for (const sep of ["-", ".", "+"]) {
+    const payload = `/* ${`a${sep}`.repeat(50000)} */`;
+    const started = performance.now();
+    assert.equal(
+      INTERNAL_STATE_SHAPE_PATTERNS.some((pattern) => pattern.test(payload)),
+      false,
+    );
+    const elapsedMs = performance.now() - started;
+    assert.ok(elapsedMs < 1000, `sep=${sep} took ${elapsedMs.toFixed(1)}ms`);
+  }
+});
