@@ -545,6 +545,13 @@ def catch_up_lark_group_history(
         execute=execute,
         recover_history_parent=True,
     )
+    if int(ingest.get("invalid_count") or 0) > 0:
+        return _failed_receipt(
+            route_key=route_key,
+            status="group_history_inbox_readback_failed",
+            external_read_performed=True,
+            inbox_state_mutated=bool(ingest.get("write_performed")),
+        )
     if not execute:
         return {
             "ok": True,

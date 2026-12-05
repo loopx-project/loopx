@@ -1402,3 +1402,125 @@ def test_ordinary_ingest_preserves_first_wins_dedup_single_and_split_batches(tmp
     assert single_stored["content"] == "First body"
     assert split_stored["content"] == "First body"
     assert single_stored["message_id"] == split_stored["message_id"]
+
+
+@pytest.mark.parametrize("pre_existing", [True, False])
+def test_history_same_page_conflicting_times_fail_preview_and_execute_even_when_captured(
+    tmp_path: Path, pre_existing: bool
+) -> None:
+    project, config = _project(tmp_path)
+    base_msg = {
+        **_message("om_conflict_ts", "Same body and parent, conflicting time", create_time="2026-08-20T01:00:00Z"),
+        "chat_id": "oc_fixture_a",
+        "reply_to": "om_parent_b",
+    }
+    if pre_existing:
+        ingest = ingest_routed_lark_event_inbox(
+            project=project,
+            config_path=config,
+            events=[
+                {
+                    **_message("om_conflict_ts", "Same body and parent, conflicting time", create_time="2026-08-20T01:00:00Z"),
+                    "schema_version": "lark_event_inbox_event_v0",
+                    "chat_id": "oc_fixture_a",
+                    "parent_id": "om_parent_b",
+                }
+            ],
+            execute=True,
+        )
+        assert ingest["accepted_count"] == 1
+
+    conflicting_rows = [
+        base_msg,
+        {**base_msg, "create_time": "2026-08-20T01:00:10Z"},
+    ]
+    preview = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": conflicting_rows, "has_more": False}]),
+        execute=False,
+    )
+    assert preview["ok"] is False
+    assert preview["status"] == "group_history_inbox_readback_failed"
+    assert preview["inbox_state_mutated"] is False
+    assert preview["cursor_state_mutated"] is False
+
+    executed = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": conflicting_rows, "has_more": False}]),
+        execute=True,
+    )
+    assert executed["ok"] is False
+    assert executed["status"] == "group_history_inbox_readback_failed"
+    assert executed["cursor_state_mutated"] is False
+    if not pre_existing:
+        assert not (project / ".loopx/inbox/requirements-a/om_conflict_ts.json").exists()
+
+    # Retrying with identical conflicting page does NOT replay any false completion.
+    retried = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": conflicting_rows, "has_more": False}]),
+        execute=True,
+    )
+    assert retried["ok"] is False
+    assert retried["status"] == "group_history_inbox_readback_failed"
+    assert retried["cursor_state_mutated"] is False
+
+
+def test_history_equivalent_duplicate_rows_complete_and_replay_idempotently(tmp_path: Path) -> None:
+    project, config = _project(tmp_path)
+    ingest_routed_lark_event_inbox(
+        project=project,
+        config_path=config,
+        events=[
+            {
+                **_message("om_equiv_dup", "Equivalent duplicate rows", create_time="2026-08-20T01:00:10Z"),
+                "schema_version": "lark_event_inbox_event_v0",
+                "chat_id": "oc_fixture_a",
+                "parent_id": "om_parent_b",
+            }
+        ],
+        execute=True,
+    )
+    equiv_rows = [
+        {
+            **_message("om_equiv_dup", "Equivalent duplicate rows", create_time="2026-08-20T01:00Z"),
+            "chat_id": "oc_fixture_a",
+            "reply_to": "om_parent_b",
+        },
+        {
+            **_message("om_equiv_dup", "Equivalent duplicate rows", create_time="2026-08-20T01:00:10Z"),
+            "chat_id": "oc_fixture_a",
+            "reply_to": "om_parent_b",
+        },
+    ]
+    preview = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": equiv_rows, "has_more": False}]),
+        execute=False,
+    )
+    assert preview["ok"] is True
+    assert preview["status"] == "preview_ready"
+
+    completed = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": equiv_rows, "has_more": False}]),
+        execute=True,
+    )
+    assert completed["ok"] is True
+    assert completed["status"] == "history_complete"
+    assert completed["cursor_state_mutated"] is True
+
+    replayed = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": equiv_rows, "has_more": False}]),
+        execute=True,
+    )
+    assert replayed["ok"] is True
+    assert replayed["cursor_transition"] == "replayed"
+    assert replayed["cursor_state_mutated"] is False
