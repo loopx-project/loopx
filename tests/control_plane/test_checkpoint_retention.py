@@ -269,3 +269,27 @@ def test_cli_watcher_revisits_grace_expiry_without_a_new_capture(bank, policy, t
     assert len(packets) == 2
     assert {p["id"] for p in packets[1]["deleted"]} == {"p4", "p5"}
     assert [p.name for p in sorted(bank.glob("p*"))] == ["p0", "p6", "p7"]
+
+
+def test_checkpoint_retention_plan_and_rotate_share_request_scope(tmp_path, monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.hosts import checkpoint_retention
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def fake_effect(method, payload, **_kw):
+        assert method == "runtime.checkpoint_artifacts"
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        if payload["action"] == "retention_inventory":
+            return {"points": [], "incomplete": []}
+        if payload["action"] == "retention_plan":
+            return {"plan_sha256": "p0", "points": [], "retained": [], "removed": []}
+        raise AssertionError(f"unexpected action: {payload['action']}")
+
+    monkeypatch.setattr(checkpoint_retention, "effect_runtime_result", fake_effect)
+    res = checkpoint_retention.rotate_bank(tmp_path, policy={"history_slots": 1}, execute=False)
+    assert res["dry_run"] is True and res["plan_sha256"] == "p0"
+    assert len(revisions) == 2 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
