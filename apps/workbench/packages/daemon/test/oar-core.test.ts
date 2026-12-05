@@ -6,14 +6,13 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { OarAdapter } from '../src/adapters/oar.js';
+import { OarAdapter, isSupportedOarNodeVersion } from '../src/adapters/oar.js';
 import type { AgentSession, TurnHooks } from '../src/adapters/types.js';
 import type { EmittedEvent } from '../src/events.js';
 
 const root = fileURLToPath(new URL('../../../../../', import.meta.url));
 const entry = join(root, 'loopx/hosts/workbench_oar.py');
-const [major, minor] = process.versions.node.split('.').map(Number);
-const skip = major < 24 || (major === 24 && minor < 21) ? 'Managed Core requires Node 24.21+' :
+const skip = !isSupportedOarNodeVersion(process.versions.node) ? 'Managed Core requires Node 24.21+' :
   !existsSync(entry) || !existsSync(join(root, 'node_modules/@botiverse/oar/package.json')) ? 'Full LoopX Core installation required' : false;
 
 test('managed Workbench uses the same Core-owned Grok session for streaming, status, cancellation and native resume',

@@ -10,7 +10,9 @@ export { projectOarEvent } from './oar-events.js';
 
 const MINIMUM_OAR_NODE_VERSION = [24, 21, 0] as const;
 
-function isSupportedOarNodeVersion(version: string): boolean {
+const OAR_NODE_REQUIREMENT = `Node.js ${MINIMUM_OAR_NODE_VERSION.join('.')}+`;
+
+export function isSupportedOarNodeVersion(version: string): boolean {
   const parts = version.replace(/^v/u, '').split('.').map(part => Number.parseInt(part, 10));
   if (parts.length < 3 || parts.some(part => !Number.isFinite(part))) return false;
   for (let i = 0; i < MINIMUM_OAR_NODE_VERSION.length; i += 1) {
@@ -28,15 +30,15 @@ function enforceIsolatedPlacement(runtime: Runtime): Runtime {
 
 /** These are additional providers; existing adapters keep their native contracts. */
 export const OAR_AGENTS = [
-  { adapter: 'cursor', label: 'Cursor', binary: null, installGuide: 'Node.js 24+; Cursor SDK is included. Sign in from the agent row.' },
-  { adapter: 'codebuddy', label: 'CodeBuddy Code', binary: 'codebuddy', installGuide: 'Node.js 24+', installUrl: 'https://github.com/botiverse/oar/blob/main/docs/runtimes/codebuddy.md' },
-  { adapter: 'devin', label: 'Devin', binary: 'devin', installGuide: 'Node.js 24+', installUrl: 'https://github.com/botiverse/oar/blob/main/docs/runtimes/devin.md' },
-  { adapter: 'factory', label: 'Factory Droid', binary: 'droid', installGuide: 'Node.js 24+', installUrl: 'https://github.com/botiverse/oar/blob/main/docs/runtimes/factory.md' },
-  { adapter: 'grok', label: 'Grok Build', binary: 'grok', installGuide: 'Node.js 24+', installUrl: 'https://github.com/botiverse/oar/blob/main/docs/runtimes/grok.md' },
-  { adapter: 'kimi', label: 'Kimi Code', binary: 'kimi', installGuide: 'Node.js 24+', installUrl: 'https://github.com/botiverse/oar/blob/main/docs/runtimes/kimi.md' },
-  { adapter: 'opencode', label: 'OpenCode', binary: 'opencode', installGuide: 'Node.js 24+', installUrl: 'https://github.com/botiverse/oar/blob/main/docs/runtimes/opencode.md' },
-  { adapter: 'qoder', label: 'Qoder', binary: 'qodercli', installGuide: 'Node.js 24+', installUrl: 'https://github.com/botiverse/oar/blob/main/docs/runtimes/qoder.md' },
-  { adapter: 'qwen', label: 'Qwen Code', binary: 'qwen', installGuide: 'Node.js 24+', installUrl: 'https://github.com/botiverse/oar/blob/main/docs/runtimes/qwen.md' },
+  { adapter: 'cursor', label: 'Cursor', binary: null, installGuide: `${OAR_NODE_REQUIREMENT}; Cursor SDK is included. Sign in from the agent row.` },
+  { adapter: 'codebuddy', label: 'CodeBuddy Code', binary: 'codebuddy', installGuide: OAR_NODE_REQUIREMENT, installUrl: 'https://github.com/botiverse/oar/blob/main/docs/runtimes/codebuddy.md' },
+  { adapter: 'devin', label: 'Devin', binary: 'devin', installGuide: OAR_NODE_REQUIREMENT, installUrl: 'https://github.com/botiverse/oar/blob/main/docs/runtimes/devin.md' },
+  { adapter: 'factory', label: 'Factory Droid', binary: 'droid', installGuide: OAR_NODE_REQUIREMENT, installUrl: 'https://github.com/botiverse/oar/blob/main/docs/runtimes/factory.md' },
+  { adapter: 'grok', label: 'Grok Build', binary: 'grok', installGuide: OAR_NODE_REQUIREMENT, installUrl: 'https://github.com/botiverse/oar/blob/main/docs/runtimes/grok.md' },
+  { adapter: 'kimi', label: 'Kimi Code', binary: 'kimi', installGuide: OAR_NODE_REQUIREMENT, installUrl: 'https://github.com/botiverse/oar/blob/main/docs/runtimes/kimi.md' },
+  { adapter: 'opencode', label: 'OpenCode', binary: 'opencode', installGuide: OAR_NODE_REQUIREMENT, installUrl: 'https://github.com/botiverse/oar/blob/main/docs/runtimes/opencode.md' },
+  { adapter: 'qoder', label: 'Qoder', binary: 'qodercli', installGuide: OAR_NODE_REQUIREMENT, installUrl: 'https://github.com/botiverse/oar/blob/main/docs/runtimes/qoder.md' },
+  { adapter: 'qwen', label: 'Qwen Code', binary: 'qwen', installGuide: OAR_NODE_REQUIREMENT, installUrl: 'https://github.com/botiverse/oar/blob/main/docs/runtimes/qwen.md' },
 ] as const;
 const loginUrl = (value: string): string => {
   const url = new URL(value);
@@ -88,7 +90,7 @@ export class OarAdapter implements AgentAdapter {
 
   private engine(): Promise<Runtime> {
     if (!isSupportedOarNodeVersion(process.versions.node)) {
-      throw new Error('OAR requires Node.js 24.21.0 or newer.');
+      throw new Error(`OAR requires ${OAR_NODE_REQUIREMENT}.`);
     }
     return this.runtime ??= this.runtimeLoader(this.id)
       .then(enforceIsolatedPlacement)

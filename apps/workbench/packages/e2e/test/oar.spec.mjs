@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { isSupportedOarNodeVersion } from '../../daemon/dist/adapters/oar.js';
 import { startDaemon, launchBrowser, openUi, api } from '../harness.mjs';
 
 const fixture = fileURLToPath(new URL('../../daemon/test/fixtures/fake-oar-grok.mjs', import.meta.url));
@@ -29,7 +30,7 @@ test('OAR dependencies cannot shadow the existing native Pi on the shipped serve
 });
 
 for (const mobile of [false, true]) for (const colorScheme of ['light', 'dark']) {
-  test(`OAR discovery and native ACP chat: ${mobile ? 'phone' : 'desktop'} ${colorScheme}`, { timeout: 90000 }, async () => {
+  test(`OAR discovery and native ACP chat: ${mobile ? 'phone' : 'desktop'} ${colorScheme}`, { timeout: 90000, skip: !isSupportedOarNodeVersion(process.versions.node) }, async () => {
     const daemon = await startDaemon({ PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'grok', adapter: 'grok', command: [fixture] }] }) });
     const browser = await launchBrowser();
     const context = await browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 1000 }, isMobile: mobile, hasTouch: mobile, colorScheme });

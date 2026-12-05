@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { scriptedRuntime } from '@botiverse/oar/testing';
-import { OarAdapter } from '../src/adapters/oar.js';
+import { OarAdapter, isSupportedOarNodeVersion } from '../src/adapters/oar.js';
 import type { AgentSession, OarSessionObservation } from '../src/adapters/types.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
@@ -14,7 +14,7 @@ import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 
 test('OAR status reads only an existing session on the authenticated thread', {
-  skip: Number(process.versions.node.split('.')[0]) < 24,
+  skip: !isSupportedOarNodeVersion(process.versions.node),
   timeout: 15_000,
 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'loochat-oar-status-'));
