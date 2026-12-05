@@ -1704,6 +1704,43 @@ It requires no complete study or run-row upload and has no score authority.
 local provider. See [the bilingual contract and workflow](../../../docs/reference/benchmark-behavior-findings.md)
 for the required fields, evidence boundary and revision commands.
 
+## Cross-benchmark Golden Cases curation and selection
+
+To avoid single-benchmark tunnel vision while preventing cherry-picking,
+`benchmark-toolkit` validates cross-benchmark `benchmark_golden_cases_catalog_v0`
+portfolios, distills case-level discrimination and concentration diagnostics from
+`experiment-board` history, and selects balanced multi-benchmark waves:
+
+```bash
+loopx benchmark golden-cases-validate \
+  --catalog-json benchmark/golden-cases/catalog.v0.json \
+  --require-balanced \
+  --format json
+
+loopx benchmark golden-cases-curate \
+  --goal-id <GOAL_ID> \
+  --catalog-json benchmark/golden-cases/catalog.v0.json \
+  --format json
+
+loopx benchmark golden-cases-select \
+  --catalog-json benchmark/golden-cases/catalog.v0.json \
+  --goal-id <GOAL_ID> \
+  --budget-tier short \
+  --max-cases 6 \
+  --format json
+```
+
+Each curated case declares its `benchmark_id`, `case_id`, `domain_axis`,
+`selection_role` (`uplift_discriminator`, `regression_sentinel`,
+`capability_probe`, or `fast_gate`), `budget_tiers` (`smoke`, `short`, `medium`,
+`long_horizon`), `harness_signal_axes`, `primary_metric`, `rationale`, and
+public-safe `historical_basis` with explicit `limitations`. Non-smoke selections
+with `max_cases >= 2` require at least one `regression_sentinel` alongside
+`uplift_discriminator` or `capability_probe` tasks unless
+`--allow-unbalanced-diagnostic` is explicitly passed (which downgrades
+`claim_scope_recommendation` to `diagnostic_only`). None of these read-only
+commands grant runner, launch, or score authority.
+
 ## Related commands
 
 ```bash
