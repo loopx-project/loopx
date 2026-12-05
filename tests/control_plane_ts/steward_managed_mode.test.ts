@@ -206,6 +206,20 @@ test("native dispatch binds the prepared actor, while an active original Turn pe
     {...active, binding: {...active.binding, goal_scope: "selected"}},
     {...active, request: {...request, validation_command: ["shell\0injection"]}},
   ]) assert.throws(() => admitStewardManagedTurn(changed));
+  const changedPortfolio = {
+    ...active,
+    binding: {...active.binding, goal_scope: "all_registered"},
+    scope: {current: "other-scope", without_actor: "not-the-original-scope"},
+  };
+  const preparation = admitStewardManagedTurn({...changedPortfolio, preparing_model_context: true});
+  assert.equal(preparation.context_rebind_required, true);
+  assert.equal(preparation.refresh_original_scope, false);
+  assert.throws(() => admitStewardManagedTurn({
+    ...changedPortfolio,
+    preparing_model_context: true,
+    binding: {...changedPortfolio.binding, goal_scope: "selected"},
+  }));
+  assert.throws(() => admitStewardManagedTurn({...changedPortfolio, preparing_model_context: "true"}));
 });
 
 test("preparation names one persistent steward, without model or scheduling authority", () => {
