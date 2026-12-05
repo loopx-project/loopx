@@ -524,8 +524,34 @@ def _explicit_placement_readback_matches(
     )
 
 
-def _default_reply_placement(policy: object, source_event: Mapping[str, Any] | None) -> str:
-    if source_event is None or (policy == "source_context" and not (source_event.get("parent_id") or source_event.get("root_id"))):
+def _default_reply_placement(
+    policy: object,
+    source_event: Mapping[str, Any] | None,
+    topic_root_message_id: str = "",
+) -> str:
+    if source_event is None:
+        return "chat_root"
+    chat_type = str(source_event.get("chat_type") or "").strip().lower()
+    chat_mode = str(source_event.get("chat_mode") or "").strip().lower()
+    thread_id = str(source_event.get("thread_id") or "").strip()
+    if chat_type == "group":
+        # Ordinary Feishu groups default to flat main-group replies; only an
+        # explicit thread_id, native topic-group mode, or pinned Goal Topic
+        # thread enters reply-in-thread.
+        source_is_threaded = bool(
+            chat_mode == "topic"
+            or thread_id
+            or (
+                topic_root_message_id
+                and str(source_event.get("root_id") or "").strip()
+                == topic_root_message_id
+            )
+        )
+    else:
+        source_is_threaded = bool(
+            source_event.get("parent_id") or source_event.get("root_id")
+        )
+    if policy == "source_context" and not source_is_threaded:
         return "chat_root"
     return "source_thread"
 
@@ -614,7 +640,11 @@ def _deliver_lark_inbox_outbound(
 
     profile = str(reply_config["sender_profile"])
     chat_id = str(reply_config["chat_id"])
-    placement = reply_placement or _default_reply_placement(reply_config["placement_policy"], source_event)
+    placement = reply_placement or _default_reply_placement(
+        reply_config["placement_policy"],
+        source_event,
+        str(config.get("topic_root_message_id") or "").strip(),
+    )
     if delivery_id is not None and (not isinstance(delivery_id, str)
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}", delivery_id)):
         raise ValueError("invalid native delivery identity")
