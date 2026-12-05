@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { t } from '../i18n';
+import { formatDateTime, t } from '../i18n';
 import {
   applyTodoMutation,
   classifyTodoScopeError,
@@ -246,6 +246,34 @@ export function GoalTodoInspector({
             {detail.updatedAt ? <div><dt>{t('loopx.tasks.updated')}</dt><dd>{detail.updatedAt}</dd></div> : null}
             {detail.completedAt ? <div><dt>{t('loopx.tasks.inspector.completedAt')}</dt><dd>{detail.completedAt}</dd></div> : null}
           </dl>
+
+          {(detail.taskClass === 'continuous_monitor' || detail.cadence || detail.nextDueAt || detail.lastCheckedAt || detail.targetKey) ? (
+            <section className="goal-todo-inspector-section" data-inspector-section="monitor">
+              <h5>{t('loopx.monitors.lane')}</h5>
+              {detail.cadence ? <p><strong>{t('loopx.monitors.cadence')}:</strong> <code>{detail.cadence}</code></p> : null}
+              <p>
+                <strong>{t('loopx.monitors.nextWakeup')}:</strong>{' '}
+                {detail.nextDueAt && Number.isFinite(Date.parse(detail.nextDueAt))
+                  ? (Date.parse(detail.nextDueAt) <= Date.now()
+                      ? `${t('loopx.monitors.dueNow')} · ${formatDateTime(detail.nextDueAt)}`
+                      : formatDateTime(detail.nextDueAt))
+                  : t('loopx.monitors.unscheduled')}
+              </p>
+              {detail.lastCheckedAt && Number.isFinite(Date.parse(detail.lastCheckedAt)) ? (
+                <p><strong>{t('loopx.monitors.lastChecked')}:</strong> {formatDateTime(detail.lastCheckedAt)}</p>
+              ) : null}
+              {detail.expiresAt && Number.isFinite(Date.parse(detail.expiresAt)) ? (
+                <p><strong>{t('loopx.monitors.expiresAt')}:</strong> {formatDateTime(detail.expiresAt)}</p>
+              ) : null}
+              {detail.targetKey ? <p><strong>{t('loopx.monitors.targetKey')}:</strong> <code>{detail.targetKey}</code></p> : null}
+              {detail.watchOnly !== null && detail.watchOnly !== undefined ? (
+                <p><strong>{t('loopx.monitors.watchOnly')}:</strong> {detail.watchOnly ? t('loopx.tasks.yes') : t('loopx.tasks.no')}</p>
+              ) : null}
+              {detail.consecutiveNoChange !== null && detail.consecutiveNoChange !== undefined ? (
+                <p><strong>{t('loopx.monitors.noChangeCount')}:</strong> {detail.consecutiveNoChange}</p>
+              ) : null}
+            </section>
+          ) : null}
 
           {(detail.dependsOn.length > 0 || detail.blocks.length > 0 || detail.supersededBy) ? (
             <section className="goal-todo-inspector-section">

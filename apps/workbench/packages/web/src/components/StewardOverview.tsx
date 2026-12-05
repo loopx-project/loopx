@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Api, StewardGovernanceTier, StewardLedgerItem, StewardLedgerSnapshot, Thread, Todo } from '../api';
-import { t } from '../i18n';
+import { formatDateTime, t } from '../i18n';
 import { joinGoalConversation } from '../loopx/join';
+import { fetchLarkBridgeSnapshot, isBridgeListenerLive, type LarkBridgeSnapshot } from '../loopx/lark-bridge';
 import { goalConversation, hasGoalConversations, type GoalRequest, type GoalSection } from '../loopx/goal-navigation';
-import { needsYouGoalIds, type LoopxAttention, type LoopxGoal, type LoopxStatusFailure } from '../loopx/status';
+import { needsYouGoalIds, countHostTurnStates, type LoopxAttention, type LoopxGoal, type LoopxStatusFailure } from '../loopx/status';
 import { GoalDetails } from './GoalDetails';
 import { GoalLifecycle } from './GoalLifecycle';
 import { MatterSignals } from './MatterSignals';
@@ -55,6 +56,7 @@ export function StewardOverview({
   focusedGoal,
   ledger,
   onPeekSession,
+  onOpenLarkBridge,
 }: {
   workerReview?: { api: Api; matters: Todo[]; retry?: () => void };
   token: string | undefined;
@@ -74,11 +76,23 @@ export function StewardOverview({
   focusedGoal?: GoalRequest;
   ledger?: StewardLedgerSnapshot | null;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
+  onOpenLarkBridge?: () => void;
 }) {
   const [expandedGoalId, setExpandedGoalId] = useState(focusedGoal?.goalId ?? null);
   const [tierFilter, setTierFilter] = useState<LedgerFilter>('all');
   const [promotedMap, setPromotedMap] = useState<Record<string, { goalId: string; goalTitle: string }>>({});
+  const [bridgeSnap, setBridgeSnap] = useState<LarkBridgeSnapshot | null>(null);
   useEffect(() => { setExpandedGoalId(focusedGoal?.goalId ?? null); }, [focusedGoal]);
+  useEffect(() => {
+    if (failure || !api || !onOpenLarkBridge) { setBridgeSnap(null); return; }
+    let active = true;
+    const controller = new AbortController();
+    void fetchLarkBridgeSnapshot(token, controller.signal).then(
+      snap => { if (active) setBridgeSnap(snap); },
+      () => { if (active) setBridgeSnap(null); },
+    );
+    return () => { active = false; controller.abort(); };
+  }, [token, failure, api, onOpenLarkBridge, goals.length]);
 
   const needsYou = needsYouGoalIds(attention);
   const stopped = goals.filter(goal => goal.activationState === 'stopped');
@@ -214,6 +228,10 @@ export function StewardOverview({
           </button>
         ))}
       </div>
+
+      {bridgeSnap && (bridgeSnap.connections.length > 0 || bridgeSnap.goalConnections.length > 0 || bridgeSnap.stopRecoveries.length > 0) && (
+        <StewardBridgeStrip snap={bridgeSnap} onManage={onOpenLarkBridge} />
+      )}
 
       {!failure && cannotJoin && showGoals && <p className="overview-empty" role="status">{t('loopx.overview.noAgent')}</p>}
 
@@ -597,6 +615,42 @@ function SupervisedTaskRow({
   );
 }
 
+function StewardBridgeStrip({ snap, onManage }: { snap: LarkBridgeSnapshot; onManage?: () => void }) {
+  const total = snap.connections.length;
+  const live = snap.connections.filter(c => isBridgeListenerLive(c.listenerStatus)).length;
+  const stewardConn = snap.connections.find(c => c.bindingId === snap.appStewardBindingId)
+    ?? snap.connections.find(c => c.contextKind === 'steward')
+    ?? null;
+  const monitor = stewardConn?.managedSteward?.monitor ?? null;
+  return (
+    <div className="steward-bridge-strip" data-testid="steward-bridge-strip">
+      <div className="steward-bridge-strip-main">
+        {total > 0 && (
+          <span className="steward-bridge-strip-status">
+            <span className={`loopx-bridge-dot is-${live > 0 ? 'live' : 'muted'}`} aria-hidden="true" />
+            <span>{t('loopx.bridge.openSummary', live, total)}</span>
+          </span>
+        )}
+        {monitor?.nextDueAt && Number.isFinite(Date.parse(monitor.nextDueAt)) && (
+          <span className="steward-bridge-strip-sub">
+            {t('loopx.bridge.nextWakeup', formatDateTime(monitor.nextDueAt))}
+          </span>
+        )}
+        {snap.stopRecoveries.length > 0 && (
+          <span className="steward-bridge-strip-sub personal-warning">
+            {t('loopx.bridge.stopRecoveries', snap.stopRecoveries.length)}
+          </span>
+        )}
+      </div>
+      {onManage && (
+        <button type="button" className="overview-more" onClick={onManage}>
+          {t('loopx.bridge.manage')}
+        </button>
+      )}
+    </div>
+  );
+}
+
 function GoalGroup({ label, count, icon, waiting = false, initiallyOpen = true, focusOpen = false, focusSignal, children }: {
   label: string; count: number; icon: ReactNode; waiting?: boolean; initiallyOpen?: boolean; children: ReactNode; focusOpen?: boolean; focusSignal?: { goalId: string | null };
 }) {
@@ -624,6 +678,8 @@ function GoalRow({ token, goal, attention, waiting, onChanged, threads, onOpenTh
   const [error, setError] = useState<string | null>(null);
   const bound = goalConversation(goal.goalId, threads);
   const summary = attention?.topTodo?.text ?? (waiting ? attention?.recommendedAction : attention?.nextAction) ?? null;
+  const { live: liveTurns, idle: idleTurns } = countHostTurnStates(goal.hostTurns);
+  const monitorSummary = attention?.monitorSummary ?? null;
   const open = async () => {
     if (joiningRef.current) return;
     setError(null);
@@ -644,10 +700,28 @@ function GoalRow({ token, goal, attention, waiting, onChanged, threads, onOpenTh
   };
   return <div ref={rowRef} className="overview-goal" data-goal-id={goal.goalId} data-governance-tier="goal">
     <div className="overview-goal-heading">
+      {liveTurns > 0 && <span className="loopx-bridge-dot is-live" title={t('loopx.hostTurns.liveBadge', liveTurns)} aria-hidden="true" />}
       <span className="overview-goal-title" title={goal.title}>{goal.title}</span>
       <span className="steward-tier-badge is-goal">{tierBadgeText('goal')}</span>
     </div>
     {summary && <div className="overview-goal-summary" title={summary}>{summary}</div>}
+    {(liveTurns > 0 || idleTurns > 0 || monitorSummary) && (
+      <div className="overview-goal-vitals">
+        {liveTurns > 0 && <span>{t('loopx.hostTurns.liveBadge', liveTurns)}</span>}
+        {liveTurns === 0 && idleTurns > 0 && <span>{t('loopx.hostTurns.idleBadge', idleTurns)}</span>}
+        {monitorSummary && (
+          <span>
+            {t(
+              'loopx.monitors.summaryLine',
+              monitorSummary.count,
+              monitorSummary.nextDueAt && Number.isFinite(Date.parse(monitorSummary.nextDueAt))
+                ? (monitorSummary.dueCount > 0 ? t('loopx.monitors.dueNow') : formatDateTime(monitorSummary.nextDueAt))
+                : t('loopx.monitors.unscheduled'),
+            )}
+          </span>
+        )}
+      </div>
+    )}
     <div className="overview-goal-actions">
       {goal.activationState !== 'stopped' && <button type="button" className="overview-more" disabled={joining || (!defaultAgent && !bound)} aria-busy={joining} onClick={() => void open()}>{t('loopx.overview.openConversation')}</button>}
       <button type="button" className="overview-more" aria-expanded={expanded} onClick={onToggle}>{t(expanded ? 'loopx.panel.closeGoal' : 'loopx.panel.openGoal')}</button>

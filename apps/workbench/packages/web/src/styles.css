@@ -15753,8 +15753,8 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 .goal-host-turns p, .goal-host-turns ul { margin: 4px 0; }
 .goal-host-turns ul { padding-inline-start: 18px; }
 .goal-details .goal-tasks-controls { min-width: 0; }
-.goal-details .goal-tasks-filters { flex-wrap: nowrap; overflow-x: auto; }
-.goal-details .goal-tasks-filters > button { flex-shrink: 0; white-space: nowrap; }
+.goal-details .goal-tasks-filters { flex-wrap: wrap; }
+.goal-details .goal-tasks-filters > button { white-space: nowrap; }
 .goal-details .goal-tasks-controls input { min-width: 0; width: 100%; }
 .goal-details .goal-files, .goal-details .goal-acceptance { min-width: 0; }
 .goal-details .goal-acceptance-head { flex-wrap: wrap; }
