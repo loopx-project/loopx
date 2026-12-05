@@ -81,7 +81,7 @@ def test_oar_session_client_roundtrip_health_probe_and_shutdown(tmp_path: Path) 
         client.close_transport()
 
 
-@pytest.mark.parametrize("control_method", ["abort", "close_session"])
+@pytest.mark.parametrize("control_method", ["abort", "close_session", "shutdown"])
 def test_oar_client_live_control_operations_do_not_block_behind_inflight_prompt(
     tmp_path: Path, control_method: str,
 ) -> None:
@@ -154,7 +154,7 @@ def test_oar_client_live_control_operations_do_not_block_behind_inflight_prompt(
         t = threading.Thread(target=run_prompt)
         t.start()
         assert prompt_started.wait(timeout=3.0)
-        controlled = getattr(client, control_method)("s1")
+        controlled = client.shutdown() if control_method == "shutdown" else getattr(client, control_method)("s1")
         assert controlled["outcome"] == {"kind": "accepted"}
         t.join(timeout=3.0)
         assert not t.is_alive()
