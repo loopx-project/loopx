@@ -444,6 +444,30 @@ def _handle_turn_command_scoped(
                             or (decision.get("selected_todo") or {}).get("todo_id") != prepared_todo
                             or decision.get("normal_delivery_allowed") is not True):
                         raise ValueError(preparation_error)
+            if (
+                args.turn_command == "run-once"
+                and args.execute
+                and getattr(args, "turn_instance_id", None)
+                and not getattr(args, "resume_turn_key", None)
+                and decision.get("effective_action") == EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY.value
+            ):
+                from ..turn_identity import normalize_turn_instance_id
+
+                exact_instance_id = normalize_turn_instance_id(args.turn_instance_id)
+                recovery = decision.get("unsettled_host_turn_recovery")
+                progress = decision.get("settlement_progress")
+                if (
+                    exact_instance_id is not None
+                    and isinstance(recovery, Mapping)
+                    and recovery.get("scope") == "current_turn"
+                    and recovery.get("turn_instance_id") == exact_instance_id
+                    and isinstance(progress, Mapping)
+                    and progress.get("state") == "settled"
+                ):
+                    raise ValueError(
+                        "This Turn is already settled; use --resume-turn-instance-id "
+                        f"{exact_instance_id} to read its confirmed journal before new work"
+                    )
             # Operation-equipped app-server sessions retain their Todo-bound
             # approval/handoff contract; this option controls exec conversation reuse.
             session_scope = resolve_turn_session_scope(

@@ -553,7 +553,7 @@ def test_turn_confirmed_phase_timeout_sets_budget_exhausted_and_stops_scheduler_
         cli_advance_clock_seconds=25.5,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     direct_receipt = _receipt(env)
     assert direct_receipt["ok"] is False
     assert direct_receipt["budget_exhausted"] is True
@@ -593,7 +593,7 @@ def test_turn_stop_unconfirmed_at_deadline_preserves_failure_and_replan_unknown(
         cli_advance_clock_seconds=29.5,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 1
+    assert worker.main([]) == 1
     direct_receipt = _receipt(env)
     assert direct_receipt["ok"] is False
     assert not direct_receipt.get("budget_exhausted")
@@ -654,7 +654,7 @@ def test_turn_unregistered_or_invalid_host_failure_exits_1_without_budget_exhaus
         cli_advance_clock_seconds=29.5,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 1
+    assert worker.main([]) == 1
     receipt = _receipt(env)
     assert receipt["ok"] is False
     assert not receipt.get("budget_exhausted")
@@ -676,7 +676,7 @@ def test_turn_timeout_needs_evidence_of_current_host_attempt(
         cli_advance_clock_seconds=60.0,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 1
+    assert worker.main([]) == 1
     receipt = _receipt(env)
     assert receipt["ok"] is False
     assert not receipt.get("budget_exhausted")
@@ -694,7 +694,7 @@ def test_turn_independent_earlier_timeout_does_not_set_budget_exhausted(
         cli_advance_clock_seconds=10.0,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    rc = worker.main()
+    rc = worker.main([])
     assert rc == 1
     receipt = _receipt(env)
     assert not receipt.get("budget_exhausted")
@@ -735,7 +735,7 @@ def test_turn_early_non_budget_failures_exit_1_without_budget_exhausted(
         cli_advance_clock_seconds=0.5,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    rc = worker.main()
+    rc = worker.main([])
     assert rc == 1
     receipt = _receipt(env)
     assert not receipt.get("budget_exhausted")
@@ -770,7 +770,7 @@ def test_turn_fresh_wake_exhausting_phase_budget_during_pending_turn_unlinks_and
 
     monkeypatch.setattr(worker, "pending_turn", slow_pending_turn)
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     receipt = _receipt(env)
     assert receipt["ok"] is True
     assert receipt["budget_exhausted"] is True
@@ -815,7 +815,7 @@ def test_turn_existing_pending_exhausting_phase_budget_during_pending_turn_prese
 
     monkeypatch.setattr(worker, "pending_turn", slow_pending_turn)
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     receipt = _receipt(env)
     assert receipt["ok"] is True
     assert receipt["budget_exhausted"] is True
@@ -849,7 +849,7 @@ def test_turn_before_popen_guard_rolls_back_new_pending_without_spawning_child(
 
     monkeypatch.setattr(worker, "child_process", slow_pre_popen)
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     receipt = _receipt(env)
     assert receipt["ok"] is True
     assert receipt["budget_exhausted"] is True
@@ -903,7 +903,7 @@ def test_turn_reduced_post_pending_budget_rebuilds_timeout_and_preserves_stop_un
     monkeypatch.setattr(worker, "pending_turn", slow_pending_turn)
     monkeypatch.setattr(worker, "native_child_process", slow_child)
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 1
+    assert worker.main([]) == 1
     receipt = _receipt(env)
     assert receipt["ok"] is False
     assert not receipt.get("budget_exhausted")
@@ -1022,7 +1022,7 @@ out_path.write_text(json.dumps({{
     }
     monkeypatch.setenv("HOME", env["HOME"])
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    rc = worker.main()
+    rc = worker.main([])
     assert rc == 1
     assert len(popen_commands) == 1
     recorded_argv = popen_commands[0]
@@ -1079,7 +1079,7 @@ def test_turn_positive_shrink_flips_phase_selected_timeout_and_sets_budget_exhau
     monkeypatch.setattr(worker, "child_process", shrink_before_popen)
     monkeypatch.setattr(worker, "native_child_process", run_to_deadline)
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     assert len(popen_commands) == 1
     recorded_argv = popen_commands[0]
     timeout_arg = float(recorded_argv[recorded_argv.index("--timeout-seconds") + 1])
@@ -1122,7 +1122,7 @@ def test_turn_entry_subsecond_phase_budget_exits_75_and_preserves_existing_pendi
             encoding="utf-8",
         )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    assert worker.main() == 75
+    assert worker.main([]) == 75
     receipt = _receipt(env)
     assert receipt["ok"] is True
     assert receipt["budget_exhausted"] is True
@@ -1273,7 +1273,7 @@ out_path.write_text(json.dumps({{
     }
     monkeypatch.setenv("HOME", env["HOME"])
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    rc = worker.main()
+    rc = worker.main([])
     assert rc == 75
     assert len(popen_commands) == 0
     assert not committed_marker.exists()

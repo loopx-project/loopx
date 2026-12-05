@@ -575,8 +575,8 @@ def _apply_recovery_projection(
     payload.pop("selected_todo", None)
     payload.pop("todo_id", None)
     payload.pop("action_portfolio", None)
-    # The selected Todo and its ordinary claim both belong to fresh work.
-    # Recovery only authorizes the original Turn's bounded closeout.
+    # Ordinary preparation belongs to fresh work; neither prior nor settled
+    # Turn recovery may reuse its claim. Only the original bounded recovery is authorized.
     payload.pop("execution_preparation", None)
     payload.update(
         {

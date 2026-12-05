@@ -118,10 +118,14 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
     raw = _native_output_bytes(wire_payload) if publish_wire else b""
     reference = ({"path": str(wire), "sha256": hashlib.sha256(raw).hexdigest()}
         if publish_wire else captured_recovery or projected["recovery"])
+    from ..control_plane.effect_runtime import MAX_REQUEST_BYTES
+
     current = captured_recovery or (projected.get("recovery") if typed else None) or reference
     if typed or captured_recovery is not None:
         try:
-            verified_path, current_raw, current_document = read_context_capture_file(current["path"], current["sha256"])
+            verified_path, current_raw, current_document = read_context_capture_file(
+                current["path"], current["sha256"], allow_oversized=(typed and mode == "delta"),
+            )
         except (OSError, ValueError) as exc:
             raise QuotaDecisionTransportError(
                 "Current context capture is unreadable; restore its original bytes without rerunning admission."
@@ -222,18 +226,19 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
                 page_bytes=page_bytes, output_bytes=output_bytes, reader_argv=reader_argv)
         except (QuotaDecisionTransportError, ValueError) as exc:
             result, delta_error = None, exc
-        try:
-            full = view("full", current, current_raw)
-            # Every full page contains the original bytes plus JSON framing.
-            # This lower bound avoids paging a large body when delta wins already.
-            if delta_cost is None or len(_native_output_bytes(full)) + len(current_raw) <= delta_cost:
-                full_cost = _native_context_read_bytes(full, current_raw,
-                    page_bytes=page_bytes, output_bytes=output_bytes, stop_after=delta_cost,
-                    reader_argv=reader_argv)
-                if delta_cost is None or full_cost <= delta_cost:
-                    result, publish_wire, ancestry = full, False, 0
-        except (QuotaDecisionTransportError, ValueError):
-            pass  # An optional full alternative cannot break a readable delta.
+        if len(current_raw) <= MAX_REQUEST_BYTES:
+            try:
+                full = view("full", current, current_raw)
+                # Every full page contains the original bytes plus JSON framing.
+                # This lower bound avoids paging a large body when delta wins already.
+                if delta_cost is None or len(_native_output_bytes(full)) + len(current_raw) <= delta_cost:
+                    full_cost = _native_context_read_bytes(full, current_raw,
+                        page_bytes=page_bytes, output_bytes=output_bytes, stop_after=delta_cost,
+                        reader_argv=reader_argv)
+                    if delta_cost is None or full_cost <= delta_cost:
+                        result, publish_wire, ancestry = full, False, 0
+            except (QuotaDecisionTransportError, ValueError):
+                pass  # An optional full alternative cannot break a readable delta.
         if result is None:
             assert delta_error is not None
             raise delta_error

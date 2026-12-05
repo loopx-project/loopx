@@ -46,7 +46,10 @@ def test_interleaved_todos_keep_their_own_epoch_reset(tmp_path, monkeypatch, cap
         todo_id = request["task_context"]["selected_todo"]["todo_id"]
         session_id = args[-2] if "resume" in args else f"todo-session-{turn_number}"
         rollout = Path(os.environ["CODEX_HOME"]) / "sessions" / f"rollout-{session_id}.jsonl"
+        is_new_rollout = not rollout.exists()
         with rollout.open("a") as stream:
+            if is_new_rollout:
+                stream.write(json.dumps({"type": "session_meta", "payload": {"id": session_id}}) + "\n")
             stream.write(json.dumps({"type": "event_msg", "payload": {
                 "type": "agent_trace", "text": "Rejected the redundant index scan during Alpha exploration. " * 450
                 if turn_number == 1 else "Independent fixture work."
