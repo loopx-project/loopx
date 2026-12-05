@@ -134,7 +134,13 @@ def test_durable_admission_feedback_precedes_blocked_execution_recovery(ordinary
     assert transport.core.read_request(row['request_ref'])['delivery_verified'] is True
     assert provider.writes == [('notes-app', 'Runtime response.')]
     if group:
-        assert provider.topic_writes == [(event['chat_id'], event['message_id'], 'Runtime response.')]
+        final_message = next(
+            msg for msg in provider.messages.values()
+            if msg['message_id'].startswith('om_out_')
+        )
+        assert provider.topic_writes == []
+        assert final_message['chat_id'] == event['chat_id']
+        assert not final_message.get('thread_id')
     before = list(provider.reaction_creates), list(provider.writes)
     transport.reconcile_request(path)
     assert (provider.reaction_creates, provider.writes) == before
