@@ -1844,15 +1844,16 @@ def test_initial_read_uses_current_navigation_without_hiding_peer_constraints(tm
     assert capture_page_range(page, raw=Path(view["recovery"]["path"]).read_bytes(), digest=page["sha256"]) is None
 
 
-@pytest.mark.parametrize(("large", "ready", "known_source", "max_page_output_bytes"), [
-    (False, True, True, None),
-    (True, True, True, None),
-    (True, True, True, 64000),
-    (True, False, True, None),
-    (True, True, False, None),
+@pytest.mark.parametrize(("large", "ready", "known_source", "max_page_output_bytes", "historical"), [
+    (False, True, True, None, False),
+    (True, True, True, None, False),
+    (True, True, True, 64000, False),
+    (True, False, True, None, False),
+    (True, True, False, None, False),
+    (True, True, True, None, True),
 ])
 def test_native_ready_opening_bounds_suggested_outcomes(
-    tmp_path, monkeypatch, navigated_decision, large, ready, known_source, max_page_output_bytes,
+    tmp_path, monkeypatch, navigated_decision, large, ready, known_source, max_page_output_bytes, historical,
 ):
     from test_codex_context_lifecycle import deliver, setup
 
@@ -1884,6 +1885,13 @@ def test_native_ready_opening_bounds_suggested_outcomes(
         "basis_current": False, "independently_verified": False,
         "note": "The dependency was still missing.", "evidence_refs": ["original-check"],
     }
+    if historical:
+        outcomes.extend({
+            "id": f"history-{index}", "objective": "An independent prior outcome.", "revision": 1,
+            "owner_agent_id": "other-agent", "todo_ids": [f"old-task-{index}"],
+            "sources": [{"ref": f"fixture:history-{index}", "summary": "Previous verification."}],
+            "requirements": [{"id": "past", "description": "A prior acceptance requirement."}],
+        } for index in range(5))
     short_opening = large and ready and known_source and max_page_output_bytes is None
     directory = tmp_path / "capture"
     directory.mkdir(mode=0o700)
@@ -1935,8 +1943,12 @@ def test_native_ready_opening_bounds_suggested_outcomes(
     if short_opening:
         instruction = opening["/context_details/instruction"]
         assert "This view retains complete requirements" not in instruction
+        assert "Active/suggested outcomes retain complete requirements" not in instruction
         assert "Before dependent work" in instruction
         assert "recovery.command" in instruction and "remove /id" in instruction
+        if historical:
+            assert "Historical non-selected requirements" in instruction
+            assert "unread_context_index.pointers" in instruction
         assert f"{outcomes_path}/0" in instruction and f"{outcomes_path}/1" in instruction
         selection_row = next(row for row in json.loads(opening_raw)["selections"]
             if row["pointer"] == "/context_details/instruction")
@@ -1960,8 +1972,15 @@ def test_native_ready_opening_bounds_suggested_outcomes(
         # remain lossless. The shorter plan belongs to this native presentation.
         _, cold = read_selection(view["recovery"]["command"] + " --initial-read")
         assert cold[outcomes_path + "/0"]["requirements"] == outcomes[0]["requirements"]
-        assert "This view retains complete requirements" in cold["/context_details/instruction"]
+        if historical:
+            assert "Historical non-selected requirements" in cold["/context_details/instruction"]
+        else:
+            assert "This view retains complete requirements" in cold["/context_details/instruction"]
         source_command = opening["/context_details/command_template"]
+        if historical:
+            address = f"{outcomes_path}/{len(outcomes) - 1}/requirements"
+            _, history = read_selection(source_command.replace("<pointer>", address))
+            assert history[address] == outcomes[-1]["requirements"]
         for index, original in enumerate(outcomes[:2]):
             address = f"{outcomes_path}/{index}"
             _, evidence = read_selection(source_command.replace("<pointer>", address))
