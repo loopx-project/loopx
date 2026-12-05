@@ -230,7 +230,7 @@
         "should_run": false,
         "state": "terminal_no_followup",
         "effective_action": "terminal_no_followup",
-        "reason": "validated closure evidence derives terminal no-follow-up from complete todo sources and an empty frontier; stop recurring automation until an explicit resume",
+        "reason": "Closure evidence and complete Todo sources confirm no remaining work in this scope. Stop recurring execution for this scope until explicit resume or newly projected work.",
         "quota_patch": {
           "state": "terminal_no_followup",
           "reason": "derived terminal no-follow-up is confirmed by complete todo sources and an empty frontier"
@@ -251,7 +251,7 @@
         "should_run": false,
         "state": "terminal_no_followup",
         "effective_action": "terminal_no_followup",
-        "reason": "validated closure evidence derives terminal no-follow-up from complete todo sources and an empty frontier; stop recurring automation until an explicit resume",
+        "reason": "Closure evidence and complete Todo sources confirm no remaining work in this scope. Stop recurring execution for this scope until explicit resume or newly projected work.",
         "quota_patch": {
           "state": "terminal_no_followup",
           "reason": "derived terminal no-follow-up is confirmed by complete todo sources and an empty frontier"
