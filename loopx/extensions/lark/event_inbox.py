@@ -5,12 +5,13 @@ import heapq
 import json
 import os
 import re
+import stat
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from time import time_ns
-from typing import Any, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 from ...control_plane.work_items.operator_inbox import (
     CAPTURE_SCOPES,
@@ -240,7 +241,7 @@ def load_lark_event_inbox_config(
     }
 
 
-def _load_processed(path: Path) -> set[str]:
+def _load_processed(path: Path, *, strict: bool = False) -> set[str]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -251,6 +252,11 @@ def _load_processed(path: Path) -> set[str]:
     ):
         raise ValueError("lark inbox processed-state schema is invalid")
     values = payload.get("message_ids") if isinstance(payload, Mapping) else []
+    if strict and not (
+        isinstance(values, list)
+        and all(isinstance(value, str) and MESSAGE_ID_PATTERN.fullmatch(value) for value in values)
+    ):
+        raise ValueError("lark inbox processed-state message IDs are invalid")
     return {
         str(value)
         for value in (values if isinstance(values, list) else [])
@@ -936,6 +942,127 @@ def _material_review_ledger(inbox: Path) -> tuple[Path, dict[str, Any]]:
     ):
         raise ValueError("lark material-review receipt ledger is invalid")
     return path, payload
+
+
+def _inspect_state_path(
+    path: Path,
+    *,
+    directory: bool = False,
+) -> Literal["readable", "missing", "unavailable"]:
+    """Inspect a local inbox state file or directory without following symlinks."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unavailable"
+    if directory:
+        return "readable" if stat.S_ISDIR(st.st_mode) else "unavailable"
+    if not stat.S_ISREG(st.st_mode):
+        return "unavailable"
+    try:
+        with path.open("rb"):
+            pass
+    except OSError:
+        return "unavailable"
+    return "readable"
+
+
+def inspect_material_review_capture_path(
+    path: Path,
+) -> Literal["readable", "missing", "unavailable"]:
+    """Inspect a captured Lark event path without following symlinks."""
+    return _inspect_state_path(path, directory=False)
+
+
+def read_captured_material_review_event(
+    path: Path, message_id: str
+) -> tuple[Literal["readable", "missing", "unavailable"], dict[str, Any] | None]:
+    """Read and verify one captured Lark event JSON file without following symlinks."""
+    state = inspect_material_review_capture_path(path)
+    if state != "readable":
+        return state, None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        event = _event_from_payload(raw)
+        if event is None or event["message_id"] != message_id:
+            return "unavailable", None
+        return "readable", event
+    except (OSError, ValueError, TypeError):
+        return "unavailable", None
+
+
+def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, Any]:
+    """Observe the event-bound decision; ledger commit and inbox ACK are separate facts."""
+    if not MESSAGE_ID_PATTERN.fullmatch(message):
+        raise ValueError("material review requires a valid Lark message id")
+    result = {
+        "ok": True,
+        "schema_version": "lark_material_review_readback_v0",
+        "write_performed": False,
+    }
+    if not config["enabled"]:
+        return {**result, "ok": False, "status": "inbox_unavailable"}
+    inbox = config["inbox_path"]
+    capture_file = inbox / f"{message}.json"
+    capture_state, event = read_captured_material_review_event(capture_file, message)
+    if capture_state == "missing":
+        return {**result, "status": "not_captured"}
+    if capture_state == "unavailable" or event is None:
+        return {**result, "ok": False, "status": "readback_unavailable"}
+    try:
+        # The writer saves the decision before the ACK. Read the ACK first to avoid
+        # treating a concurrent successful settlement as an ACK without a receipt.
+        processed_path = inbox / "processed.json"
+        processed_state = _inspect_state_path(processed_path)
+        if processed_state == "unavailable":
+            return {**result, "ok": False, "status": "readback_unavailable"}
+        processed = (
+            False
+            if processed_state == "missing"
+            else message in _load_processed(processed_path, strict=True)
+        )
+        ledger_path = inbox / "material-review" / "receipts.json"
+        ledger_dir_state = _inspect_state_path(ledger_path.parent, directory=True)
+        if ledger_dir_state == "unavailable":
+            return {**result, "ok": False, "status": "readback_unavailable"}
+        ledger_state = (
+            "missing"
+            if ledger_dir_state == "missing"
+            else _inspect_state_path(ledger_path)
+        )
+        if ledger_state == "unavailable":
+            return {**result, "ok": False, "status": "readback_unavailable"}
+        ledger: dict[str, Any] = (
+            {"schema_version": MATERIAL_REVIEW_LEDGER_SCHEMA_VERSION, "receipts": {}}
+            if ledger_state == "missing"
+            else _material_review_ledger(inbox)[1]
+        )
+        if message in ledger["receipts"]:
+            receipt = ledger["receipts"][message]
+            if not isinstance(receipt, dict):
+                raise ValueError("invalid disposition")
+            event_ref = external_event_ref(event["event_id"])
+            effect_ref = receipt.get("effect_ref")
+            if (receipt.get("event_ref") != event_ref or receipt.get("status") != "committed"
+                    or not isinstance(effect_ref, str) or not re.fullmatch(r"sha256:[0-9a-f]{24}", effect_ref)):
+                raise ValueError("invalid disposition reference")
+            effect = ExternalEffectKind(receipt.get("effect_kind"))
+            return {**result, "status": "committed", "receipt": {
+                "event_ref": event_ref, "effect_ref": effect_ref, "effect_kind": effect.value,
+            }}
+        addressed = _event_attention_kind(
+            event,
+            bot_display_name=str(config["reply"].get("bot_display_name") or ""),
+            capture_scope=str(config["capture_scope"]),
+        )
+        if addressed is not None or not config["material_review"]["enabled"]:
+            return {**result, "status": "not_material_review"}
+        if processed:
+            return {**result, "status": "processed_without_receipt"}
+        return {**result, "status": "pending"}
+    except (OSError, ValueError, TypeError):
+        return {**result, "ok": False, "status": "readback_unavailable"}
 
 
 def _write_material_review_ledger(path: Path, payload: Mapping[str, Any]) -> None:

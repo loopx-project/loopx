@@ -40,6 +40,12 @@ MAX_EXTENSION_REQUEST_BYTES = 1_000_000
 MAX_EXTENSION_RESPONSE_BYTES = 1_000_000
 
 
+class ExtensionDoctorNotReadyError(ValueError):
+    """The active entrypoint needs a new doctor receipt in this runtime."""
+
+    error_code = EXTENSION_DOCTOR_NOT_READY_STATUS
+
+
 class ExtensionRuntimeBinding(TypedDict):
     """Strict runtime binding packet resolved from an active extension manifest."""
 
@@ -369,7 +375,7 @@ def _resolved_active_extension(
         manifest=manifest,
     )
     if verified_entrypoint is None:
-        raise ValueError(
+        raise ExtensionDoctorNotReadyError(
             f"extension `{extension_id}` doctor readiness is stale; run "
             f"`loopx extension doctor {extension_id} --execute`"
         )

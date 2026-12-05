@@ -35,6 +35,7 @@ from loopx.extensions.readiness import (
 from loopx.extensions.runtime import (
     MAX_EXTENSION_REQUEST_BYTES,
     MAX_EXTENSION_RESPONSE_BYTES,
+    ExtensionDoctorNotReadyError,
     disable_extension,
     doctor_enabled_extensions,
     doctor_installed_extension,
@@ -724,7 +725,7 @@ def test_python_module_runtime_uses_current_interpreter_without_console_script(
         module_path.read_text(encoding="utf-8") + "# replaced\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="doctor readiness is stale"):
+    with pytest.raises(ExtensionDoctorNotReadyError, match="doctor readiness is stale"):
         resolve_extension_activation(
             "test-lark-module-extension",
             state_file=state_file,
