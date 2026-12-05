@@ -88,7 +88,7 @@ import { QuotaNavigation, quotaPushed } from './quota-reading';
 import { noteSource, SelectionMenu } from './components/SelectionMenu';
 import { AgentPanel } from './components/AgentPanel';
 import { memberProgress, ThreadOverview, type OverviewSection } from './components/ThreadOverview';
-import { goalConversation, goalDestination, goalOverviewHash, goalOverviewRequest, goalsBoardTarget, resolveGoalDetailsExpanded, type GoalDetailsExpandedState, type GoalDetailFocusState, type GoalSection } from './loopx/goal-navigation';
+import { goalConversation, goalDestination, goalOverviewHash, goalOverviewRequest, goalsBoardTarget, resolveGoalDetailsExpanded, resolveGoalDetailsSection, type GoalDetailsExpandedState, type GoalDetailFocusState, type GoalSection } from './loopx/goal-navigation';
 import { extensionStorage } from './extensions/host';
 import { prepareOverview } from './overview-reading';
 import { ChangeDiffDialog } from './components/ChangeDiffDialog';
@@ -3110,7 +3110,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         remembered: goalDetailsExpanded,
         focus: goalDetailFocus,
         focusMatchesHost: goalDetailFocus?.api === api,
-      })} section={goalDetailFocus?.section ?? null} /> : undefined}
+      })} section={resolveGoalDetailsSection({
+        threadId: selected.id,
+        goalId: selected.loopxInfo.goalId,
+        focus: goalDetailFocus,
+        focusMatchesHost: goalDetailFocus?.api === api,
+      })} /> : undefined}
       loadFile={loadFile} persistent={persistent}
       onOpenMember={(member) => { setAgentsStart(member ?? null); setAgentsOpen(true); setFiles(null); }}
       onOpenDiff={(file) => setDiffFile({ threadId: selected.id, file })}

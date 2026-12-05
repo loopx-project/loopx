@@ -96,3 +96,13 @@ test('explicit Goal navigation overrides a prior remembered collapse once while 
     true,
   );
 });
+
+test('resolveGoalDetailsSection scopes focused section strictly to matching host, thread, and Goal', async () => {
+  const { resolveGoalDetailsSection } = await import('../src/loopx/goal-navigation.js');
+  const focus: GoalDetailFocusState = { threadId: 'tA', goalId: 'gA', section: 'files', seq: 1 };
+  assert.equal(resolveGoalDetailsSection({ threadId: 'tA', goalId: 'gA', focus }), 'files');
+  assert.equal(resolveGoalDetailsSection({ threadId: 'tB', goalId: 'gB', focus }), null);
+  assert.equal(resolveGoalDetailsSection({ threadId: 'tB', goalId: 'gA', focus }), null);
+  assert.equal(resolveGoalDetailsSection({ threadId: 'tA', goalId: 'gB', focus }), null);
+  assert.equal(resolveGoalDetailsSection({ threadId: 'tA', goalId: 'gA', focus, focusMatchesHost: false }), null);
+});

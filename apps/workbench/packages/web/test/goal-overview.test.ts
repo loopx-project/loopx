@@ -294,3 +294,112 @@ test('opening a Goal files link expands LoopxGoalGroup and reads files once even
     globalThis.fetch = saved;
   }
 });
+
+test('switching from thread A files link to thread B and manually expanding B keeps files collapsed until clicked', async () => {
+  const saved = globalThis.fetch;
+  const goalResultsGoals: string[] = [];
+  const makeBinding = (goalId: string) => ({ goalId, goalAgentId: 'codex', managedAgentId: null, goalInstanceId: null, workspace: '/workspace', permission: 'read_only' });
+  const gA = goal('gA');
+  const gB = goal('gB');
+  const tA = {
+    id: 'tA',
+    status: 'idle',
+    loopx: makeBinding('gA'),
+    loopxInfo: { goalId: 'gA', goalTitle: 'Goal gA', missing: false, basis: 'workbench', source: 'test' },
+  } as Partial<Thread> as Thread;
+  const tB = {
+    id: 'tB',
+    status: 'idle',
+    loopx: makeBinding('gB'),
+    loopxInfo: { goalId: 'gB', goalTitle: 'Goal gB', missing: false, basis: 'workbench', source: 'test' },
+  } as Partial<Thread> as Thread;
+  const threads = [tA, tB];
+  const goalsById: Record<string, LoopxGoal> = { gA, gB };
+  const threadsById: Record<string, Thread> = { tA, tB };
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    const parsed = new URL(url, 'http://localhost');
+    const goalId = parsed.searchParams.get('goal_id') ?? '';
+    if (url.includes('/api/loopx/api/chat/goal-results')) {
+      goalResultsGoals.push(goalId);
+      return Response.json({ items: [], unavailable_count: 0, unavailable_todo_ids: [], next_cursor: null });
+    }
+    if (url.includes('/api/loopx/status.json')) {
+      return Response.json({
+        goal_filter: goalId,
+        served_at: '2026-12-05T00:00:00Z',
+        run_history: { goals: [{ id: goalId, coordination: { registered_agents: ['codex'] } }] },
+        attention_queue: { items: [{ goal_id: goalId, status: 'ok', user_todos: { items: [], total_count: 0, open_count: 0, done_count: 0 }, agent_todos: { items: [], total_count: 0, open_count: 0, done_count: 0 } }] },
+      });
+    }
+    const id = goalId || 'gA';
+    return Response.json({ ok: true, binding: makeBinding(id), state: null, freshness: 'fresh', goal_id: id, entries: [] });
+  };
+
+  const { goalDestination, goalOverviewRequest, resolveGoalDetailsExpanded, resolveGoalDetailsSection } = await import('../src/loopx/goal-navigation.js');
+  const { GoalDetails } = await import('../src/components/GoalDetails.js');
+
+  let renderer: ReactTestRenderer | undefined;
+  let focusSeq = 0;
+  let remembered: { threadId: string; expanded: boolean; focusSeq: number } | null = null;
+  let focus: { threadId: string | null; goalId: string | null; section?: 'files' | 'overview' | 'tasks' | 'acceptance' | 'conversations' | null; seq: number } | null = null;
+
+  const renderFor = async (threadId: 'tA' | 'tB') => {
+    const thread = threadsById[threadId]!;
+    const goalId = thread.loopxInfo!.goalId;
+    const initiallyExpanded = resolveGoalDetailsExpanded({ threadId, goalId, remembered, focus });
+    const section = resolveGoalDetailsSection({ threadId, goalId, focus });
+    const el = createElement(LoopxGoalGroup, {
+      key: threadId,
+      token: undefined,
+      thread,
+      goal: goalsById[goalId],
+      threads,
+      onChanged() {},
+      initiallyExpanded,
+      section,
+      onExpandedChange(id, expanded) {
+        remembered = { threadId: id, expanded, focusSeq };
+      },
+    });
+    if (!renderer) {
+      await act(async () => { renderer = create(el); await tick(); });
+    } else {
+      await act(async () => { renderer!.update(el); await tick(); });
+    }
+  };
+
+  try {
+    // 1. Navigate to Thread A's files deep link -> fetches goal-results for gA.
+    const req = goalOverviewRequest('#/steward?goal=gA&section=files')!;
+    const dest = goalDestination(req.goalId, threads);
+    focus = { threadId: dest.threadId, goalId: req.goalId, section: req.section, seq: ++focusSeq };
+    await renderFor('tA');
+    assert.equal(renderer!.root.findByType(GoalDetails).props.section, 'files');
+    assert.deepEqual(goalResultsGoals, ['gA']);
+
+    // 2. Switch sidebar to Thread B while focus still points to Thread A -> B stays collapsed.
+    await renderFor('tB');
+    assert.equal(renderer!.root.findAllByType(GoalDetails).length, 0);
+    assert.deepEqual(goalResultsGoals, ['gA']);
+
+    // 3. Manually expand Thread B -> files section stays collapsed with zero goal-results fetch for gB.
+    await act(async () => { renderer!.root.findByProps({ className: 'overview-more loopx-group-open' }).props.onClick(); await tick(); });
+    assert.equal(renderer!.root.findAllByType(GoalDetails).length, 1);
+    assert.equal(renderer!.root.findByType(GoalDetails).props.section, null);
+    const filesToggle = renderer!.root
+      .findAllByProps({ className: 'goal-detail-toggle' })
+      .find(node => node.findAll(child => child.children.includes(t('loopx.tabFiles'))).length > 0)!;
+    assert.equal(filesToggle.props['aria-expanded'], false);
+    assert.deepEqual(goalResultsGoals, ['gA']);
+
+    // 4. Only after explicitly clicking Files on Thread B does it expand and fetch gB goal-results.
+    await act(async () => { filesToggle.props.onClick(); await tick(); });
+    assert.equal(filesToggle.props['aria-expanded'], true);
+    assert.deepEqual(goalResultsGoals, ['gA', 'gB']);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});

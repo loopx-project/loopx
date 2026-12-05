@@ -77,6 +77,29 @@ export interface GoalDetailsExpandedState {
   focusSeq?: number;
 }
 
+function goalFocusMatches(opts: {
+  threadId: string;
+  goalId: string;
+  focus: GoalDetailFocusState | null;
+  focusMatchesHost?: boolean;
+}): boolean {
+  return (
+    (opts.focusMatchesHost ?? true) &&
+    opts.focus?.threadId === opts.threadId &&
+    opts.focus?.goalId === opts.goalId
+  );
+}
+
+/** Explicit section deep links apply only to the matched host, conversation, and Goal. */
+export function resolveGoalDetailsSection(opts: {
+  threadId: string;
+  goalId: string;
+  focus: GoalDetailFocusState | null;
+  focusMatchesHost?: boolean;
+}): GoalSection | null {
+  return goalFocusMatches(opts) ? (opts.focus?.section ?? null) : null;
+}
+
 /** Explicit Goal navigation overrides a prior remembered collapse once, while allowing later manual collapses. */
 export function resolveGoalDetailsExpanded(opts: {
   threadId: string;
@@ -87,10 +110,7 @@ export function resolveGoalDetailsExpanded(opts: {
   focusMatchesHost?: boolean;
 }): boolean {
   if (opts.detailAll) return true;
-  const focusMatches =
-    (opts.focusMatchesHost ?? true) &&
-    opts.focus?.threadId === opts.threadId &&
-    opts.focus?.goalId === opts.goalId;
+  const focusMatches = goalFocusMatches(opts);
   const focusSeq = opts.focus?.seq ?? 0;
   if (
     opts.remembered?.threadId === opts.threadId &&
