@@ -44,8 +44,13 @@ the same registry, Goal, Agent and Turn through host-approved access; do not
 enable optional capabilities, replace authority or spend before guard success.
 A method such as `capabilities.pr_review.configuration` can be called to
 normalize stored configuration during generic collection; its name is not
-evidence that PR review ran. Failures after dispatch retain the existing
-ambiguous-response fence and require receipt recovery before replay.
+evidence that PR review ran. When this method or `explore.configuration.plan`
+loses a response, repeat the configuration calculation with current inputs.
+The calculation returns a value in memory and has no durable receipt.
+On POSIX, a read-only diagnostic can use the supported process-local
+`LOOPX_EFFECT_RUNTIME_TRANSPORT=stdio` transport if the shared runtime
+times out. Check any enclosing command for its own effects. For operations
+that may have written state, recover the original receipt before replay.
 
 In v0.1, quota means **compute quota only**.
 
