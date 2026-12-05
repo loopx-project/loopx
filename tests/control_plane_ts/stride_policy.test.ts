@@ -532,4 +532,9 @@ test("all decision codecs reject non-string reference identities without coercio
     assert.throws(() => normalizeStrideDecision({...proposal, previous_review: {...previous, reference_decision_ref: wrap(previous.reference_decision_ref)}}), /string/);
     assert.throws(() => normalizeStrideDecision({...proposal, explore_review: {...explore, revision: wrap(explore.revision)}}), /string/);
   }
+  const initialContract = strideControlContract({stride_strategy: "evidence_conditioned_v1", context_id: contextId}, proposal.reference_obligation_id)!;
+  assert.equal(initialContract.previous_decision_ref, null);
+  assert.equal(initialContract.explore_basis, null);
+  assert.match(String(initialContract.rule), /Omit previous_review when stride_control\.previous_decision_ref is null/);
+  assert.match(String(initialContract.rule), /When stride_control\.explore_basis is null, omit explore_review or report no_applicable_evidence or unavailable/);
 });

@@ -4220,6 +4220,66 @@ def test_run_once_does_not_refuse_a_launchable_managed_executor(tmp_path):
         )
 
 
+def test_unchanged_path_delta_with_invalid_agent_vision_json_avoids_cascade_error() -> None:
+    plan = _plan()
+    result = {
+        **_host_result(plan),
+        "path_delta_mode": "unchanged",
+        "agent_vision_json": "{not-valid-json",
+        "vision_unchanged_reason": "",
+    }
+    checked = validate_loopx_turn_host_result(plan, result)
+    assert not checked["ok"]
+    joined = " | ".join(checked["errors"])
+    assert "invalid agent_vision_json:" in joined
+    assert "unchanged path_delta_mode requires vision_unchanged_reason" not in joined
+
+
+def test_host_result_contract_retry_keeps_ordinary_turn_remediation(
+    tmp_path: Path,
+) -> None:
+    plan = _plan()
+    seen_remediations: list[str] = []
+    calls = {"host": 0, "writeback": 0, "spend": 0, "scheduler": 0}
+    writeback, spend, scheduler = _callbacks(calls)
+
+    def host_runner(request: Mapping[str, object]) -> dict[str, object]:
+        calls["host"] += 1
+        seen_remediations.append(str(request.get("retry_remediation") or ""))
+        if calls["host"] == 1:
+            return {
+                **_host_result(plan),
+                "path_delta_mode": "unchanged",
+                "agent_vision_json": "{bad-json",
+                "vision_unchanged_reason": "",
+            }
+        return _host_result(plan)
+
+    common = dict(
+        host_runner=host_runner,
+        project=tmp_path,
+        runtime_root=tmp_path / "runtime",
+        goal_id="fixture-goal",
+        timeout_seconds=5,
+        execute=True,
+        task_validator=_passing_validator,
+        writeback=writeback,
+        spend=spend,
+        scheduler=scheduler,
+    )
+    failed = run_loopx_turn_once(plan, **common)
+    assert failed["status"] == "failed"
+    assert failed["validation_stage"] == "host_result_contract"
+    assert "unchanged path_delta_mode requires vision_unchanged_reason" not in failed["reason"]
+
+    recovered = run_loopx_turn_once(plan, retry_failed=True, **common)
+    assert recovered["status"] == "committed", recovered
+    assert calls == {"host": 2, "writeback": 1, "spend": 1, "scheduler": 1}
+    assert "Prior host_result_contract failed" in seen_remediations[1]
+    assert "invalid agent_vision_json" in seen_remediations[1]
+    assert "stride_control" not in seen_remediations[1]
+
+
 def test_real_host_duration_is_observed_but_settlement_replay_is_not(
     tmp_path, monkeypatch
 ):
