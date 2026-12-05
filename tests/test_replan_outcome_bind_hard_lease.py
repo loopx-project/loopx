@@ -1589,11 +1589,20 @@ def test_writeback_abort_read_failure_omits_unknown_status_instead_of_reporting_
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("failure_mode", ["one_shot_lookup", "lookup_and_defer_fail_then_read_open", "persistent_outage"])
+@pytest.mark.parametrize(
+    "failure_mode",
+    [
+        "one_shot_lookup",
+        "lookup_and_defer_fail_then_read_open",
+        "persistent_outage",
+        "lost_add_reply_and_reads_unavailable",
+        "lost_add_reply_then_cleanup_defers",
+    ],
+)
 def test_retry_existing_reopened_successor_status_read_failure_preserves_identity_and_cleanup_contract(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, failure_mode: str,
 ) -> None:
-    """Retrying the original Turn after reopening its staged successor must retain todo_id and cleanup state if status lookup raises OSError."""
+    """Retrying the original Turn after reopening its staged successor must retain todo_id and cleanup state if add reply or status lookup raises OSError."""
     from loopx.cli_commands import turn_todo_writeback as writeback_mod
 
     _project, runtime, registry, host_project = _setup_hard_lease_outcome_fixture(
@@ -1677,6 +1686,11 @@ def test_retry_existing_reopened_successor_status_read_failure_preserves_identit
     def arm_read_failure_after_reacquiring_existing_id(*args: Any, **kwargs: Any) -> dict[str, Any]:
         created = cast(dict[str, Any], real_add(*args, **kwargs))
         if not kwargs.get("dry_run") and (created.get("already_exists") or created.get("status") in {"recovered", "replayed"}):
+            if failure_mode == "lost_add_reply_and_reads_unavailable":
+                state["remaining_read_failures"] = 10
+                raise OSError("simulated retry status read I/O error")
+            if failure_mode == "lost_add_reply_then_cleanup_defers":
+                raise OSError("simulated retry status read I/O error")
             state["remaining_read_failures"] = (
                 1 if failure_mode == "one_shot_lookup"
                 else 2 if failure_mode == "lookup_and_defer_fail_then_read_open"
@@ -1707,7 +1721,7 @@ def test_retry_existing_reopened_successor_status_read_failure_preserves_identit
     assert isinstance(staged_meta, dict), out_retry
     assert staged_meta.get("todo_id") == succ_id, staged_meta
 
-    if failure_mode == "one_shot_lookup":
+    if failure_mode in ("one_shot_lookup", "lost_add_reply_then_cleanup_defers"):
         assert staged_meta.get("status") == "deferred", staged_meta
         assert "cleanup_pending" not in staged_meta, staged_meta
         assert "cleanup_diagnostics" not in out_retry, out_retry
@@ -1736,3 +1750,68 @@ def test_retry_existing_reopened_successor_status_read_failure_preserves_identit
             "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "open",
         ])
         assert any(t["todo_id"] == succ_id and t["status"] == "open" for t in open_list["todos"])
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_first_attempt_add_failure_before_creation_does_not_claim_created_or_deferred_when_reads_confirm_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """If _run_successor_add fails before creating the Todo and store reads work, do not claim staged_replan_successor was created."""
+    from loopx.cli_commands import turn_todo_writeback as writeback_mod
+
+    _project, runtime, registry, host_project = _setup_hard_lease_outcome_fixture(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+    )
+    _run_initial_turn(
+        monkeypatch, runtime=runtime, registry=registry,
+        host_project=host_project, result_kind="validated_completion",
+    )
+
+    real_add = getattr(writeback_mod, "_run_successor_add")
+
+    def fail_before_creating(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        if not kwargs.get("dry_run"):
+            raise OSError("add failed before writing successor")
+        return cast(dict[str, Any], real_add(*args, **kwargs))
+
+    monkeypatch.setattr(writeback_mod, "_run_successor_add", fail_before_creating)
+    _patch_codex_cli_host(
+        monkeypatch,
+        lambda req, _p, _s: {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req["turn_key"],
+            "result_kind": "replan_required",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "replan_successor",
+            "recommended_action": "Execute follow-up.",
+            "next_action": "Execute follow-up.",
+            "delivery_batch_scale": "implementation",
+            "delivery_outcome": "outcome_progress",
+            "path_delta_mode": "unchanged",
+            "vision_unchanged_reason": "Same path.",
+            "agent_vision_json": "",
+            "progress_observation_json": "",
+            "replan_successor_json": json.dumps({
+                "schema_version": "turn_replan_successor_v0",
+                "mode": "create_successor",
+                "text": "Follow-up aborted before add writes",
+                "priority": "P1",
+                "action_kind": "implement",
+                "target_key": "abort-before-add",
+            }),
+            "summary": "Stage successor.",
+            "work_evidence": ["artifact:plan"],
+            "validation_evidence": ["check:plan"],
+        },
+    )
+
+    rc_fail, out_fail = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", f"abort-before-add-{provider}", "--no-global-sync", "--execute",
+    ])
+    assert rc_fail == 1 and out_fail.get("ok") is False, out_fail
+    assert "add failed before writing successor" in str(out_fail.get("error") or ""), out_fail
+    assert "staged_replan_successor" not in out_fail, out_fail
+    assert "cleanup_diagnostics" not in out_fail, out_fail
