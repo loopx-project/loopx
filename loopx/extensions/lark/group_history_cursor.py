@@ -184,6 +184,26 @@ def load_group_history_cursor(
             ):
                 raise ValueError("Lark group-history cursor verified_create_times is invalid")
             verified_create_times[key] = value
+    raw_verified_identities = payload.get("verified_identities")
+    verified_identities: dict[str, dict[str, str]] = {}
+    if raw_verified_identities is not None:
+        if not isinstance(raw_verified_identities, Mapping):
+            raise ValueError("Lark group-history cursor verified_identities is invalid")
+        for mid, raw_fields in raw_verified_identities.items():
+            if not isinstance(mid, str) or not mid.strip() or not isinstance(raw_fields, Mapping):
+                raise ValueError("Lark group-history cursor verified_identities is invalid")
+            cleaned: dict[str, str] = {}
+            for field, val in raw_fields.items():
+                if (
+                    field not in {"root_id", "thread_id"}
+                    or not isinstance(val, str)
+                    or not val.strip()
+                    or len(val) > 200
+                ):
+                    raise ValueError("Lark group-history cursor verified_identities is invalid")
+                cleaned[field] = val
+            if cleaned:
+                verified_identities[mid] = cleaned
     return {
         "schema_version": CURSOR_SCHEMA_VERSION,
         "route_key": route_key,
@@ -200,6 +220,7 @@ def load_group_history_cursor(
         "message_count": message_count,
         "last_page_digest": last_page_digest,
         **({"verified_create_times": verified_create_times} if verified_create_times else {}),
+        **({"verified_identities": verified_identities} if verified_identities else {}),
     }
 
 
@@ -220,6 +241,7 @@ def _new_group_history_cursor(
     coverage_end: str,
     earlier_start_used: bool,
     verified_create_times: Mapping[str, str] | None = None,
+    verified_identities: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     return {
         "schema_version": CURSOR_SCHEMA_VERSION,
@@ -237,6 +259,11 @@ def _new_group_history_cursor(
         "message_count": 0,
         "last_page_digest": "",
         **({"verified_create_times": dict(verified_create_times)} if verified_create_times else {}),
+        **(
+            {"verified_identities": {str(k): dict(v) for k, v in verified_identities.items() if v}}
+            if verified_identities
+            else {}
+        ),
     }
 
 
@@ -302,6 +329,7 @@ def resolve_group_history_window(
                 coverage_end=str(state["coverage_end"]),
                 earlier_start_used=True,
                 verified_create_times=state.get("verified_create_times"),
+                verified_identities=state.get("verified_identities"),
             ),
             "earlier_window_initialized",
             False,
@@ -317,6 +345,7 @@ def resolve_group_history_window(
             coverage_end=str(state["coverage_end"]),
             earlier_start_used=bool(state["earlier_start_used"]),
             verified_create_times=state.get("verified_create_times"),
+            verified_identities=state.get("verified_identities"),
         ),
         "forward_window_initialized",
         False,

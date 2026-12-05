@@ -382,10 +382,12 @@ def _verify_inbox_events(
     events: Sequence[Mapping[str, Any]],
     *,
     verified_create_times: Mapping[str, str] | None = None,
+    verified_identities: Mapping[str, Mapping[str, str]] | None = None,
 ) -> int:
     inbox = route["inbox"]["inbox_path"]
     verified = 0
     prior_times = verified_create_times or {}
+    prior_identities = verified_identities or {}
     for event in events:
         path = inbox / f"{event['message_id']}.json"
         expected_content = " ".join(str(event.get("content") or "").split())[:1200]
@@ -393,13 +395,23 @@ def _verify_inbox_events(
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError("Lark group-history inbox readback failed") from exc
-        prior_time = prior_times.get(str(event["message_id"]))
+        mid = str(event["message_id"])
+        prior_time = prior_times.get(mid)
+        prior_identity = prior_identities.get(mid) or {}
         if (
             not isinstance(payload, Mapping)
             or payload.get("message_id") != event["message_id"]
             or payload.get("route_key") != route["route_key"]
             or payload.get("content") != expected_content
             or (event.get("parent_id") and payload.get("parent_id") != event["parent_id"])
+            or any(
+                event.get(field)
+                and (
+                    (payload.get(field) and payload[field] != event[field])
+                    or (prior_identity.get(field) and prior_identity[field] != event[field])
+                )
+                for field in ("root_id", "thread_id")
+            )
             or (
                 payload.get("create_time")
                 and event.get("create_time")
@@ -560,6 +572,11 @@ def catch_up_lark_group_history(
         route_key=route_key,
     )
     prior_verified_times = dict(state.get("verified_create_times") or {})
+    prior_verified_identities = {
+        str(k): dict(v)
+        for k, v in (state.get("verified_identities") or {}).items()
+        if isinstance(k, str) and isinstance(v, Mapping)
+    }
     ingest = ingest_routed_lark_event_inbox(
         project=config["project"],
         config_path=config["config_path"],
@@ -567,6 +584,7 @@ def catch_up_lark_group_history(
         execute=execute,
         recover_history_parent=True,
         verified_create_times=prior_verified_times,
+        verified_identities=prior_verified_identities,
     )
     if int(ingest.get("invalid_count") or 0) > 0:
         return _failed_receipt(
@@ -607,7 +625,10 @@ def catch_up_lark_group_history(
 
     try:
         verified_count = _verify_inbox_events(
-            route, events, verified_create_times=prior_verified_times
+            route,
+            events,
+            verified_create_times=prior_verified_times,
+            verified_identities=prior_verified_identities,
         )
     except ValueError:
         return _failed_receipt(
@@ -624,6 +645,17 @@ def catch_up_lark_group_history(
             if isinstance(k, str) and isinstance(v, str) and v
         },
     }
+    merged_verified_identities: dict[str, dict[str, str]] = {
+        k: dict(v) for k, v in prior_verified_identities.items()
+    }
+    for mid, raw_fields in (ingest.get("verified_identities") or {}).items():
+        if not isinstance(mid, str) or not isinstance(raw_fields, Mapping):
+            continue
+        bucket = merged_verified_identities.setdefault(mid, {})
+        for field in ("root_id", "thread_id"):
+            val = raw_fields.get(field)
+            if isinstance(val, str) and val:
+                bucket[field] = val
     updated = {
         **state,
         "next_page_token": next_page_token,
@@ -632,6 +664,7 @@ def catch_up_lark_group_history(
         "message_count": int(state["message_count"]) + len(events),
         "last_page_digest": _page_digest(events, next_page_token),
         **({"verified_create_times": merged_verified_times} if merged_verified_times else {}),
+        **({"verified_identities": merged_verified_identities} if merged_verified_identities else {}),
     }
     if not has_more:
         if updated["window_kind"] == "earlier":

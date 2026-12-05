@@ -922,6 +922,7 @@ def ingest_lark_event_inbox(
     execute: bool = False,
     recover_history_parent: bool = False,
     verified_create_times: Mapping[str, str] | None = None,
+    verified_identities: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Persist canonical compact events supplied by a host collector or backfill."""
 
@@ -939,6 +940,7 @@ def ingest_lark_event_inbox(
     invalid_count = 0
     duplicate_count = 0
     verified_times_out: dict[str, str] = {}
+    verified_identities_out: dict[str, dict[str, str]] = {}
 
     if not recover_history_parent:
         # Ordinary ingest only needs existing message IDs in memory so large
@@ -992,25 +994,27 @@ def ingest_lark_event_inbox(
                         existing["message_id"], _compact_reconcile_view(existing)
                     )
         prior_verified = verified_create_times or {}
-        for mid, existing in existing_events.items():
+        prior_identities = verified_identities or {}
+        for mid, existing in list(existing_events.items()):
             prior_time = prior_verified.get(mid)
-            if not prior_time:
-                continue
-            saved_time = existing.get("create_time")
-            if saved_time:
-                if not equivalent_create_time(saved_time, prior_time):
+            prior_id_fields = prior_identities.get(mid) or {}
+            seeded_candidate: dict[str, Any] = {
+                "message_id": existing["message_id"],
+                "content": existing["content"],
+                **({"route_key": existing["route_key"]} if "route_key" in existing else {}),
+                **({"create_time": prior_time} if prior_time else {}),
+                **{
+                    key: str(prior_id_fields[key])
+                    for key in ("root_id", "thread_id")
+                    if prior_id_fields.get(key)
+                },
+            }
+            if len(seeded_candidate) > (3 if "route_key" in existing else 2):
+                seeded = _reconcile_same_batch_event(existing, seeded_candidate)
+                if seeded is None:
                     conflicting_message_ids.add(mid)
-                    continue
-                parsed_saved = _parse_create_time(saved_time)
-                parsed_prior = _parse_create_time(prior_time)
-                if (
-                    parsed_saved is not None
-                    and parsed_prior is not None
-                    and _TIME_PRECISION_RANK[parsed_prior[1]] > _TIME_PRECISION_RANK[parsed_saved[1]]
-                ):
-                    existing["create_time"] = prior_time
-            else:
-                existing["create_time"] = prior_time
+                else:
+                    existing_events[mid] = seeded
 
         seen_in_batch: dict[str, dict[str, Any]] = {}
         for event in parsed_events:
@@ -1051,6 +1055,16 @@ def ingest_lark_event_inbox(
             for mid, item in seen_in_batch.items()
             if mid not in conflicting_message_ids and item.get("create_time")
         }
+        for mid, item in seen_in_batch.items():
+            if mid in conflicting_message_ids:
+                continue
+            id_fields = {
+                key: str(item[key])
+                for key in ("root_id", "thread_id")
+                if isinstance(item.get(key), str) and item[key]
+            }
+            if id_fields:
+                verified_identities_out[mid] = id_fields
 
     recovered = False
     if execute and (accepted or parent_candidates):
@@ -1077,7 +1091,14 @@ def ingest_lark_event_inbox(
         "invalid_count": invalid_count,
         "duplicate_count": duplicate_count,
         "write_performed": bool(execute and (accepted or recovered)),
-        **({"verified_create_times": verified_times_out} if recover_history_parent else {}),
+        **(
+            {
+                "verified_create_times": verified_times_out,
+                "verified_identities": verified_identities_out,
+            }
+            if recover_history_parent
+            else {}
+        ),
         "local_private_content_returned": False,
         "external_reads_performed": False,
         "external_writes_performed": False,

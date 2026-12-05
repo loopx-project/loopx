@@ -1828,3 +1828,66 @@ def test_ordinary_ingest_retains_only_ids_without_full_bodies_in_memory(
     assert receipt["accepted_count"] == 1
     # 1000 x 1200 UCS-2 chars alone would add >2.4 MB if retained; ID-only peak stays < 900 KB.
     assert peak_ordinary < 900_000
+
+
+@pytest.mark.parametrize("field", ["root_id", "thread_id"])
+def test_history_three_page_identity_field_consistency_and_conflict(
+    tmp_path: Path, field: str
+) -> None:
+    project, config = _project(tmp_path)
+    base_msg = {
+        **_message(f"om_id_{field}", f"Cross-page {field} test", create_time="2026-08-20T01:00:00Z"),
+        "chat_id": "oc_fixture_a",
+        "reply_to": "om_parent_b",
+    }
+    page1_msg = dict(base_msg)
+    page2_msg = {**base_msg, field: f"om_{field}_A"}
+    page3_conflict = {**base_msg, field: f"om_{field}_B"}
+
+    p1 = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [page1_msg], "has_more": True, "page_token": "page_2"}]),
+        execute=True,
+    )
+    assert p1["ok"] is True
+    assert p1["status"] == "page_captured"
+
+    p2_runner = PageRunner([{"messages": [page2_msg], "has_more": True, "page_token": "page_3"}])
+    p2 = _catch_up(project, config, p2_runner, execute=True)
+    assert p2["ok"] is True
+    assert p2["status"] == "page_captured"
+    assert p2_runner.calls[0][-2:] == ["--page-token", "page_2"]
+
+    # Missing -> A -> B must fail both preview and execute while preserving page 2's cursor (page_3).
+    p3_preview = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [page3_conflict], "has_more": False}]),
+        execute=False,
+    )
+    assert p3_preview["ok"] is False
+    assert p3_preview["status"] == "group_history_inbox_readback_failed"
+    assert p3_preview["cursor_state_mutated"] is False
+
+    p3_fail_runner = PageRunner([{"messages": [page3_conflict], "has_more": False}])
+    p3_fail = _catch_up(project, config, p3_fail_runner, execute=True)
+    assert p3_fail["ok"] is False
+    assert p3_fail["status"] == "group_history_inbox_readback_failed"
+    assert p3_fail["cursor_state_mutated"] is False
+    assert p3_fail_runner.calls[0][-2:] == ["--page-token", "page_3"]
+
+    # Missing -> A -> A completes cleanly with verified readback and replays thereafter.
+    p3_ok_runner = PageRunner([{"messages": [page2_msg], "has_more": False}])
+    p3_ok = _catch_up(project, config, p3_ok_runner, execute=True)
+    assert p3_ok["ok"] is True
+    assert p3_ok["status"] == "history_complete"
+    assert p3_ok["readback"]["verified"] is True
+    assert p3_ok["cursor_state_mutated"] is True
+    assert p3_ok_runner.calls[0][-2:] == ["--page-token", "page_3"]
+
+    replay_runner = PageRunner([])
+    replayed = _catch_up(project, config, replay_runner, execute=True)
+    assert replayed["ok"] is True
+    assert replayed["cursor_transition"] == "replayed"
+    assert replay_runner.calls == []
