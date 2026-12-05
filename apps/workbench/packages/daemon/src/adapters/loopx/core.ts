@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
+import { isWithinWorkdirs } from '../../workdirs.js';
 import { promisify } from 'node:util';
 import { coreUrl } from './proxy.js';
 import type { LoopxCli } from './status.js';
@@ -9,11 +13,12 @@ export class CoreError extends Error {
   constructor(readonly status: number, message: string, readonly code?: string, readonly body?: unknown) { super(message); }
 }
 
-export async function coreJson<T = any>(path: string, init: { method?: string; body?: unknown; timeoutMs?: number } = {}, core: URL = coreUrl()): Promise<T> {
+export async function coreJson<T = any>(path: string, init: { method?: string; body?: unknown; timeoutMs?: number; redirect?: RequestRedirect } = {}, core: URL = coreUrl()): Promise<T> {
   let res: Response;
   try {
     res = await fetch(new URL(path, core), {
       method: init.method ?? (init.body === undefined ? 'GET' : 'POST'),
+      redirect: init.redirect,
       headers: init.body === undefined ? undefined : { 'Content-Type': 'application/json' },
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
       signal: AbortSignal.timeout(init.timeoutMs ?? 60000),
@@ -33,7 +38,7 @@ export function workspaceRef(root: string): string {
   return `workspace-${createHash('sha256').update(root).digest('hex').slice(0, 12)}`;
 }
 
-export interface CoreProject { title: string; goal_workspace_ref?: string }
+export interface CoreProject { title: string; goal_workspace_ref?: string; grant?: string }
 
 /**
  * The directories the core lets a Goal be created in, by their opaque creation reference and display title.
@@ -46,16 +51,44 @@ export async function grantedWorkspaces(core?: URL): Promise<{ ref: string; titl
 }
 
 /** Core's registry command owns decoding and validation, including strict envelopes and their digest. */
-export async function registeredGoalRoot(goalId: string, cli: LoopxCli): Promise<string | null> {
-  if (!cli.registry) return null;
+async function registeredGoals(cli: LoopxCli): Promise<{ id?: string; repo?: string; status?: string }[]> {
+  if (!cli.registry) return [];
   const [exe, ...prefix] = cli.command;
   const { stdout } = await promisify(execFile)(exe, [...prefix, '--registry', cli.registry, '--format', 'json', 'registry'], {
     cwd: cli.cwd, timeout: 20000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LOOPX_USAGE_PING: '0' },
   });
   const result = JSON.parse(stdout);
-  if (result?.ok !== true || !Array.isArray(result.goals)) return null;
-  const goal = result.goals.find((g: { id?: unknown; repo?: unknown } | null) => g?.id === goalId);
+  return result?.ok === true && Array.isArray(result.goals) ? result.goals : [];
+}
+
+export async function registeredGoalRoot(goalId: string, cli: LoopxCli): Promise<string | null> {
+  const goal = (await registeredGoals(cli)).find(g => g?.id === goalId);
   return goal && typeof goal.repo === 'string' && goal.repo ? goal.repo : null;
+}
+
+/** Match local paths to opaque Core grants. Never turn an HTTP label into a host path. */
+export async function discoverWorkbenchRoots(cli: LoopxCli, core: URL, checkout: string, candidates: string[]): Promise<string[]> {
+  const localCore = ['127.0.0.1', 'localhost', '[::1]'].includes(core.hostname) && core.protocol === 'http:';
+  const [goals, response] = await Promise.all([
+    registeredGoals(cli).catch(() => []),
+    localCore ? coreJson<{ projects: CoreProject[] }>('/api/chat/projects', { timeoutMs: 1800, redirect: 'error' }, core).catch(() => null) : null,
+  ]);
+  const projects = Array.isArray(response?.projects) ? response.projects : [];
+  const grants = new Map(projects.filter(p => typeof p?.goal_workspace_ref === 'string').map(p => [p.goal_workspace_ref, p.grant]));
+  const registered = goals.filter(g => g?.status === 'active' && typeof g.repo === 'string').map(g => g.repo!);
+  const result = new Set<string>();
+  for (const path of [checkout, ...registered, ...candidates]) {
+    if (!path || !isAbsolute(path) || path.includes(',') || path.trim() !== path) continue;
+    try {
+      const real = realpathSync(path);
+      // The root, home, and ancestors of home are never an inferred project.
+      if (!statSync(real).isDirectory() || isWithinWorkdirs(homedir(), [real]) || real.includes(',')) continue;
+      const ref = workspaceRef(real);
+      if (grants.has(ref) && grants.get(ref) !== 'workspace_write') continue;
+      if (grants.get(ref) === 'workspace_write' || (path === checkout && existsSync(join(real, '.git')))) result.add(real);
+    } catch { /* A removed or inaccessible local candidate is not an available workspace. */ }
+  }
+  return [...result];
 }
 
 export interface GoalDraft {

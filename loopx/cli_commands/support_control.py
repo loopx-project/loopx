@@ -227,7 +227,8 @@ def handle_support_control_command(
 
     if args.command == "workbench":
         from .workbench import handle_workbench_command
-        return handle_workbench_command(args, print_payload=print_payload, output_format=output_format)
+        return handle_workbench_command(args, print_payload=print_payload, output_format=output_format,
+                                        explicit_registry=registry_path if registry_was_supplied else None)
 
     if args.command == "dsh-launch":
         return handle_dsh_launch_command(args)

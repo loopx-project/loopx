@@ -12,6 +12,7 @@ import { WorkbenchAutostart, privateWrite } from './workbench_autostart.ts';
 import { isSupportedNodeVersion } from './node_version.ts';
 
 export type Options = { action: 'start' | 'status' | 'stop'; stateDir?: string; appDir?: string;
+  registry?: string; defaultRegistry?: string; workdirs?: string[]; discoveryCwd?: string;
   envFile?: string; port?: number; withCore?: boolean; corePort?: number; pythonExecutable?: string;
   force?: boolean; autostart?: boolean; disableAutostart?: boolean; sourceRoot: string };
 type CoreSummary = { url: string; reachable: boolean; managed: boolean };
@@ -166,7 +167,7 @@ function collectScanRoots(workdirs: string, dataDir: string | undefined, fallbac
 }
 
 async function ensureManagedCore(
-  state: string, app: string, workdirs: string, options: Options, dataDir?: string,
+  state: string, app: string, workdirs: string, options: Options, dataDir?: string, registry?: string,
 ): Promise<{ url: string; spawned?: ReturnType<typeof spawn>; createdRecord: boolean }> {
   if (options.corePort != null && (!Number.isInteger(options.corePort) || options.corePort < 1 || options.corePort > 65535)) {
     throw new Error('Core port must be between 1 and 65535.');
@@ -197,7 +198,7 @@ async function ensureManagedCore(
   // Keep --scan-path strictly to static LOOCHAT_WORKDIRS and let --scan-roots-file track dynamic
   // Workbench workdirs.json additions and revocations without requiring a Core restart.
   const scanRoots = collectScanRoots(workdirs, undefined, options.sourceRoot);
-  const args = ['-m', CORE_CLI_MODULE, 'chat', '--global-registry', '--host', '127.0.0.1', '--port', String(corePort), '--no-open'];
+  const args = ['-m', CORE_CLI_MODULE, 'chat', ...(registry ? [] : ['--global-registry']), '--host', '127.0.0.1', '--port', String(corePort), '--no-open'];
   for (const dir of scanRoots) args.push('--scan-path', dir);
   if (dataDir) {
     args.push('--scan-roots-file', join(dataDir, 'workdirs.json'));
@@ -214,7 +215,7 @@ async function ensureManagedCore(
   try {
     child = spawn(options.pythonExecutable || 'python3', args, {
       cwd: options.sourceRoot,
-      env: { ...process.env, LOOPX_USAGE_PING: '0' },
+      env: { ...process.env, ...(registry ? { LOOPX_REGISTRY: registry } : {}), LOOPX_USAGE_PING: '0' },
       detached: true,
       stdio: ['ignore', fd, fd],
     });
@@ -367,6 +368,16 @@ function builtEntry(app: string): string {
   return entry;
 }
 
+function projectDirectory(path: string): string {
+  const dir = realpathSync(path);
+  const home = realpathSync(homedir());
+  if (!statSync(dir).isDirectory() || dir.includes(',') || dir.trim() !== dir ||
+      dir === dirname(dir) || dir === home || home.startsWith(dir + '/')) {
+    throw new Error('--workdir requires an individual project directory.');
+  }
+  return dir;
+}
+
 export async function prepareLaunch(state: string, options: Options, initialize = false) {
   const savedPath = join(state, 'launch.json');
   const saved = existsSync(savedPath) ? JSON.parse(readFileSync(savedPath, 'utf8')) as Partial<Options> : {};
@@ -383,9 +394,35 @@ export async function prepareLaunch(state: string, options: Options, initialize 
   const port = options.port ?? Number(process.env.WORKBENCH_PORT || saved.port || config.LOOCHAT_PORT || 8796);
   if (!Number.isInteger(port) || port < 1 || port > 65534) throw new Error('Port must be between 1 and 65534 (preview uses the next port).');
   const env = launchEnvironment(config, state, app);
+  const registry = options.registry || saved.registry;
+  const defaultRegistry = options.defaultRegistry || saved.defaultRegistry;
+  const workdirs = options.workdirs?.length ? options.workdirs : saved.workdirs;
+  const discoveryCwd = options.discoveryCwd || saved.discoveryCwd || process.cwd();
+  const configuredRegistry = config.LOOCHAT_LOOPX_REGISTRY && resolve(app, 'packages/daemon',
+    config.LOOCHAT_LOOPX_CWD || '.', config.LOOCHAT_LOOPX_REGISTRY);
+  const selectedRegistry = registry || configuredRegistry ||
+    (defaultRegistry && existsSync(defaultRegistry) ? defaultRegistry : undefined);
+  if (selectedRegistry) env.LOOCHAT_LOOPX_REGISTRY = selectedRegistry;
+  if (workdirs?.length) {
+    env.LOOCHAT_WORKDIRS = [...new Set(workdirs.map(projectDirectory))].join(',');
+  } else if (!config.LOOCHAT_WORKDIRS) {
+    const checkout = dirname(dirname(app));
+    const discoveryModule = join(app, 'packages/daemon/dist/adapters/loopx/core.js');
+    const discover = existsSync(discoveryModule)
+      ? (await import(pathToFileURL(discoveryModule).href)).discoverWorkbenchRoots : undefined;
+    const cli = { command: [join(options.sourceRoot, 'scripts/loopx')], registry: selectedRegistry, cwd: options.sourceRoot };
+    const core = options.corePort ? `http://127.0.0.1:${options.corePort}` : config.LOOCHAT_LOOPX_CORE_URL || DEFAULT_CORE_URL;
+    const candidates = [discoveryCwd, ...(process.env.LOOPX_GOAL_WORKSPACES || '').split(',').filter(Boolean)];
+    const dirs: string[] = discover ? await discover(cli, new URL(core), checkout, candidates) :
+      (existsSync(join(checkout, '.git')) ? [projectDirectory(checkout)] : []);
+    const scratch = join(env.LOOCHAT_DATA_DIR!, 'scratch');
+    if (!dirs.length) mkdirSync(scratch, { recursive: true, mode: 0o700 });
+    env.LOOCHAT_WORKDIRS = dirs.length ? dirs.join(',') : scratch;
+  }
+  const preferences = { registry, defaultRegistry, workdirs, discoveryCwd };
   env.LOOCHAT_PORT = String(port);
   env.LOOCHAT_HOST = config.LOOCHAT_HOST || process.env.WORKBENCH_HOST || '127.0.0.1';
-  return { app, entry, envFile, port, env };
+  return { app, entry, envFile, port, env, preferences };
 }
 
 export async function workbench(options: Options): Promise<Report> {
@@ -477,11 +514,13 @@ export async function workbench(options: Options): Promise<Report> {
   if (options.corePort != null && !options.withCore) throw new Error('--core-port requires --with-core.');
   if (current) {
     const savedPath = join(state, 'launch.json');
-    const saved = options.envFile && existsSync(savedPath) ? JSON.parse(readFileSync(savedPath, 'utf8')) as Partial<Options> : {};
+    const saved = existsSync(savedPath) ? JSON.parse(readFileSync(savedPath, 'utf8')) as Partial<Options> : {};
     const currentCoreUrl = typeof (current.core as { url?: unknown } | undefined)?.url === 'string'
       ? new URL((current.core as { url: string }).url).origin : null;
     if ((options.port != null && options.port !== Number(new URL(current.url!).port || 80)) ||
         (options.appDir && realpathSync(options.appDir) !== current.app_dir) ||
+        (options.registry && options.registry !== saved.registry) ||
+        (options.workdirs?.length && JSON.stringify(options.workdirs) !== JSON.stringify(saved.workdirs)) ||
         (options.envFile && resolve(options.envFile) !== saved.envFile) ||
         (options.withCore && options.corePort != null && currentCoreUrl && currentCoreUrl !== `http://127.0.0.1:${options.corePort}`))
       throw new Error('Workbench already runs with its saved configuration. Stop it before changing launch options.');
@@ -489,7 +528,7 @@ export async function workbench(options: Options): Promise<Report> {
       if (options.withCore) {
         const launch = await prepareLaunch(state, { ...options, appDir: current.app_dir || options.appDir }, false);
         const targetPort = options.corePort ?? (currentCoreUrl ? Number(new URL(currentCoreUrl).port || DEFAULT_CORE_PORT) : DEFAULT_CORE_PORT);
-        const managedCore = await ensureManagedCore(state, launch.app, launch.env.LOOCHAT_WORKDIRS || options.sourceRoot, { ...options, corePort: targetPort }, launch.env.LOOCHAT_DATA_DIR);
+        const managedCore = await ensureManagedCore(state, launch.app, launch.env.LOOCHAT_WORKDIRS || options.sourceRoot, { ...options, corePort: targetPort }, launch.env.LOOCHAT_DATA_DIR, launch.env.LOOCHAT_LOOPX_REGISTRY);
         managedCore.spawned?.unref();
         const refreshed = await observed();
         return access(refreshed ?? current);
@@ -539,13 +578,13 @@ export async function workbench(options: Options): Promise<Report> {
       rmSync(socket);
     }
     if (options.withCore) {
-      const managedCore = await ensureManagedCore(state, app, env.LOOCHAT_WORKDIRS || options.sourceRoot, options, env.LOOCHAT_DATA_DIR);
+      const managedCore = await ensureManagedCore(state, app, env.LOOCHAT_WORKDIRS || options.sourceRoot, options, env.LOOCHAT_DATA_DIR, env.LOOCHAT_LOOPX_REGISTRY);
       coreChild = managedCore.spawned;
       createdCoreRecord = managedCore.createdRecord;
       env.LOOCHAT_LOOPX_CORE_URL = managedCore.url;
     }
     if (managed) {
-      privateWrite(savedPath, JSON.stringify({ appDir: app, appDirPinned, envFile, port }) + '\n');
+      privateWrite(savedPath, JSON.stringify({ appDir: app, appDirPinned, envFile, port, ...launch.preferences }) + '\n');
       if (options.autostart) await native.install(env.LOOCHAT_HOST!);
       await native.start(Boolean(options.autostart));
       for (let i = 0; i < 150; i++) {
@@ -573,7 +612,7 @@ export async function workbench(options: Options): Promise<Report> {
       const ready = await observed();
       if (ready) {
         if (ready.pid !== child.pid) throw new Error('Another process answered startup; no ownership was assumed.');
-        privateWrite(savedPath, JSON.stringify({ appDir: app, appDirPinned, envFile, port }) + '\n');
+        privateWrite(savedPath, JSON.stringify({ appDir: app, appDirPinned, envFile, port, ...launch.preferences }) + '\n');
         child.unref();
         child = undefined;
         coreChild?.unref();
