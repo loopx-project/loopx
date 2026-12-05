@@ -1,6 +1,7 @@
 """Real Windows descendant cleanup, including loss of the Python owner."""
 from __future__ import annotations
 
+import csv
 import json
 import os
 import subprocess
@@ -194,12 +195,54 @@ def _shared_job_members(name: str) -> set[int]:
     handle = _checked(_kernel.OpenJobObjectW(0x0004, False, name))
     try:
         info = ProcessIds()
-        # JobObjectBasicProcessIdList = 3; the fixture expects at most three.
+        # JobObjectBasicProcessIdList = 3; allow room for console hosts.
         _checked(_kernel.QueryInformationJobObject(handle, 3, ctypes.byref(info), ctypes.sizeof(info), None))
         assert info.assigned == info.returned <= len(info.pids), "Incomplete Job membership snapshot"
         return set(info.pids[:info.returned])
     finally:
         _checked(_kernel.CloseHandle(handle))
+
+
+def _job_membership_matches(
+    expected: set[int], actual: set[int], count: int | None, unexpected: dict[int, str],
+) -> bool:
+    # Windows can create a console host for each Node fixture process, even
+    # when no visible window is requested. It is still a real Job member.
+    extra = actual - expected
+    if not expected <= actual or count != len(actual) or set(unexpected) != extra:
+        return False
+    if len(extra) > len(expected):
+        return False
+    for pid, listing in unexpected.items():
+        try:
+            rows = list(csv.reader(listing.splitlines(), strict=True))
+            if len(rows) != 1 or len(rows[0]) < 2:
+                return False
+            if rows[0][0].casefold() != "conhost.exe" or int(rows[0][1]) != pid:
+                return False
+        except (csv.Error, ValueError):
+            return False
+    return True
+
+
+@pytest.mark.parametrize(
+    ("actual", "count", "unexpected", "matches"),
+    [
+        ({1}, 1, {}, True),
+        ({1, 2}, 2, {2: '"conhost.exe","2","Console","2","7,116 K"'}, True),
+        ({2}, 1, {2: '"conhost.exe","2"'}, False),
+        ({1, 2}, 2, {2: '"node.exe","2"'}, False),
+        ({1, 2}, 1, {2: '"conhost.exe","2"'}, False),
+        ({1, 2}, 2, {2: '"conhost.exe","3"'}, False),
+        ({1, 2}, 2, {2: "INFO: No tasks are running"}, False),
+        ({1, 2, 3}, 3, {2: '"conhost.exe","2"', 3: '"conhost.exe","3"'}, False),
+        ({1, 2}, 2, {}, False),
+    ],
+)
+def test_shared_oar_job_membership_classifies_console_hosts(
+    actual: set[int], count: int, unexpected: dict[int, str], matches: bool,
+) -> None:
+    assert _job_membership_matches({1}, actual, count, unexpected) is matches
 
 
 def _job_membership_mismatch(name: str, expected: set[int]) -> str | None:
@@ -216,7 +259,7 @@ def _job_membership_mismatch(name: str, expected: set[int]) -> str | None:
                 ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
                 capture_output=True, encoding="utf-8", errors="replace", timeout=3,
             )
-            unexpected[pid] = result.stdout.strip() or result.stderr.strip()
+            unexpected[pid] = result.stdout.strip() if result.returncode == 0 else ""
         except (OSError, subprocess.TimeoutExpired) as exc:
             unexpected[pid] = str(exc)
     detail = (
@@ -224,7 +267,7 @@ def _job_membership_mismatch(name: str, expected: set[int]) -> str | None:
         f"accounting_count={count}, unexpected_images={unexpected}"
     )
     print(detail, flush=True)
-    return detail
+    return None if _job_membership_matches(expected, actual, count, unexpected) else detail
 
 
 def test_shared_oar_job_lives_with_daemon_after_launcher_exits(tmp_path: Path) -> None:
@@ -317,7 +360,7 @@ if (role === 'daemon') {
         assert marker.read_bytes() == before, "A descendant escaped the Job and continued writing"
         drained = True
         # Do not let a count mismatch prevent exercising descendant cleanup.
-        # Still fail qualification if either exact membership check failed.
+        # Still fail qualification for missing fixture PIDs or unexpected members.
         assert not mismatches, "\n".join(mismatches)
     finally:
         stop.touch()
