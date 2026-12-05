@@ -19,6 +19,9 @@ nodeTest('discovery advertises the same minimum Node version required to open an
   }
   assert.equal(isSupportedOarNodeVersion('24.20.9'), false);
   assert.equal(isSupportedOarNodeVersion('24.21.0'), true);
+  assert.equal(isSupportedOarNodeVersion('v24.21.0-rc.1'), false);
+  assert.equal(isSupportedOarNodeVersion('24.21.0+build.1'), true);
+  assert.equal(isSupportedOarNodeVersion('25.0.0-rc.1'), true);
 });
 
 const expected = ['cursor', 'codebuddy', 'devin', 'factory', 'grok', 'kimi', 'opencode', 'qoder', 'qwen'];

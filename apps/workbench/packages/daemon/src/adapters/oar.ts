@@ -13,13 +13,14 @@ const MINIMUM_OAR_NODE_VERSION = [24, 21, 0] as const;
 const OAR_NODE_REQUIREMENT = `Node.js ${MINIMUM_OAR_NODE_VERSION.join('.')}+`;
 
 export function isSupportedOarNodeVersion(version: string): boolean {
-  const parts = version.replace(/^v/u, '').split('.').map(part => Number.parseInt(part, 10));
-  if (parts.length < 3 || parts.some(part => !Number.isFinite(part))) return false;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u.exec(version);
+  if (!match) return false;
+  const parts = match.slice(1, 4).map(Number);
   for (let i = 0; i < MINIMUM_OAR_NODE_VERSION.length; i += 1) {
     if (parts[i]! > MINIMUM_OAR_NODE_VERSION[i]!) return true;
     if (parts[i]! < MINIMUM_OAR_NODE_VERSION[i]!) return false;
   }
-  return true;
+  return match[4] === undefined;
 }
 
 function enforceIsolatedPlacement(runtime: Runtime): Runtime {

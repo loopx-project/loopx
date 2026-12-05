@@ -75,7 +75,7 @@ def test_eof_releases_only_the_handle_owned_by_the_pipe(client):
         }
     assert client.method_calls == [
         call.open_session({**OPEN, "workbenchEnvironment": True}),
-        call.close_session("owned-handle", existing_host_only=True),
+        call.close_session("owned-handle", existing_host_only=True, timeout=30.0),
         call.close_transport(),
     ]
 
@@ -92,21 +92,21 @@ def test_open_and_prompt_cannot_select_a_foreign_handle(client, key_field):
         send(stream, 3, "prompt", input="Continue", **foreign)
         assert "error" in reply(stream, 3)
         client.prompt_stream.assert_not_called()
-    client.close_session.assert_called_once_with("owned-handle", existing_host_only=True)
+    client.close_session.assert_called_once_with("owned-handle", existing_host_only=True, timeout=30.0)
 
 
 def test_a_mismatched_resumed_native_id_never_becomes_the_pipe_session(client):
     with connection(client) as stream:
         send(stream, 1, "open", resume="another-native-thread", **OPEN)
         assert "error" in reply(stream, 1)
-        client.close_session.assert_called_once_with("owned-handle", existing_host_only=True)
+        client.close_session.assert_called_once_with("owned-handle", existing_host_only=True, timeout=30.0)
         send(stream, 2, "status")
         assert "error" in reply(stream, 2)
         send(stream, 3, "prompt", input="Continue")
         assert "error" in reply(stream, 3)
     client.session_telemetry.assert_not_called()
     client.prompt_stream.assert_not_called()
-    client.close_session.assert_called_once_with("owned-handle", existing_host_only=True)
+    client.close_session.assert_called_once_with("owned-handle", existing_host_only=True, timeout=30.0)
 
 
 def test_status_is_projected_from_the_owned_handle_and_rejects_a_sibling_reading(
@@ -145,8 +145,46 @@ def test_status_is_projected_from_the_owned_handle_and_rejects_a_sibling_reading
         assert "sibling-handle" not in json.dumps(frame)
     assert (
         client.session_telemetry.call_args_list
-        == [call("owned-handle", status_only=True)] * 2
+        == [call("owned-handle", status_only=True, timeout=5.0)] * 2
     )
+
+
+def test_slow_status_does_not_hold_stop_behind_a_read(client):
+    reading, sent, release_status, finish_prompt = (threading.Event() for _ in range(4))
+
+    def telemetry(*args, **kwargs):
+        reading.set()
+        assert release_status.wait(5)
+        return {"session_key": "owned-handle", "status": {"kind": "running"}}
+
+    def prompt_stream(params, *, launch_guard, **kwargs):
+        with launch_guard():
+            sent.set()
+        assert finish_prompt.wait(5)
+        return {"kind": "interrupted"}
+
+    client.session_telemetry.side_effect = telemetry
+    client.prompt_stream.side_effect = prompt_stream
+    client.abort.return_value = {"outcome": {"kind": "accepted"}}
+    with connection(client) as stream:
+        send(stream, 1, "open", **OPEN)
+        assert "result" in reply(stream, 1)
+        send(stream, 2, "prompt", input="Continue")
+        assert sent.wait(2)
+        send(stream, 3, "status")
+        assert reading.wait(2)
+        try:
+            send(stream, 4, "abort")
+            send(stream, 5, "status")
+            assert reply(stream, 4)["result"] == {"outcome": {"kind": "accepted"}}
+            assert client.abort.call_args.kwargs["timeout"] > 0
+        finally:
+            release_status.set()
+            finish_prompt.set()
+        frames = [json.loads(stream.readline()) for _ in range(3)]
+        assert {frame["id"] for frame in frames} == {2, 3, 5}
+        for frame in frames:
+            assert "result" in frame
 
 
 def test_cancel_before_prompt_dispatch_sends_no_prompt_or_abort_to_the_shared_host(

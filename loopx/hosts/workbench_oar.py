@@ -7,7 +7,9 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, suppress
+from functools import partial
 from pathlib import Path
 from typing import TextIO
 from uuid import uuid4
@@ -45,6 +47,8 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
     sent = False
     cancelled = False
     output_lock = threading.Lock()
+    status_reader = ThreadPoolExecutor(max_workers=1)
+    pending_status: Future[dict[str, object]] | None = None
 
     def write(frame: dict[str, object]) -> None:
         with output_lock:
@@ -69,6 +73,24 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
                 },
             }
         )
+
+    def read_status(session_key: str) -> dict[str, object]:
+        telemetry = client.session_telemetry(session_key, status_only=True, timeout=5.0)
+        return public_oar_status(telemetry, session_key)
+
+    def return_status(request_id: int, future: Future[dict[str, object]]) -> None:
+        with suppress(BrokenPipeError):
+            try:
+                result = future.result()
+            except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+                error(request_id, exc)
+            else:
+                write({"id": request_id, "result": result})
+
+    def close_owned(session_key: str) -> None:
+        # Bounded control operations use a dedicated connection to the attached
+        # host; a stalled telemetry response cannot hold up Stop or release.
+        client.close_session(session_key, existing_host_only=True, timeout=30.0)
 
     @contextmanager
     def dispatch_guard() -> Iterator[None]:
@@ -95,7 +117,7 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
         deadline = time.monotonic() + 2
         while True:
             try:
-                reply = client.abort(session_key, expected_turn_id=turn_id)
+                reply = client.abort(session_key, expected_turn_id=turn_id, timeout=30.0)
             except OarHostError as exc:
                 if exc.code == "oar_turn_mismatch":
                     return inactive
@@ -186,7 +208,7 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
                         or (params.get("resume") and observed_id != params["resume"])
                         or not isinstance(opened.get("capabilities"), dict)
                     ):
-                        client.close_session(session_key, existing_host_only=True)
+                        close_owned(session_key)
                         raise ValueError(
                             "OAR did not confirm the requested native session identity or capabilities"
                         )
@@ -198,7 +220,7 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
                     }
                 elif method == "close":
                     if key:
-                        client.close_session(key, existing_host_only=True)
+                        close_owned(key)
                         key = None
                     write({"id": request_id, "result": {}})
                     break
@@ -224,9 +246,10 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
                 elif method == "abort":
                     result = cancel(key)
                 elif method == "status":
-                    result = public_oar_status(
-                        client.session_telemetry(key, status_only=True), key
-                    )
+                    if pending_status is None or pending_status.done():
+                        pending_status = status_reader.submit(read_status, key)
+                    pending_status.add_done_callback(partial(return_status, request_id))
+                    continue
                 else:
                     raise ValueError("Unknown Workbench OAR request")
                 write({"id": request_id, "result": result})
@@ -237,12 +260,13 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
     finally:
         try:
             if key is not None:
-                client.close_session(key, existing_host_only=True)
+                close_owned(key)
         except (OarHostError, OSError):
             # Closing the owner socket releases the session even if the host
             # can no longer acknowledge the explicit close.
             pass
         finally:
+            status_reader.shutdown(wait=True)
             client.close_transport()
 
 
