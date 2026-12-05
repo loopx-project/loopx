@@ -182,11 +182,12 @@ managed 与 attached 的工作对话都应能持续在 LoopX 中进行：沿用�
 
 在 [Issue #9852](https://github.com/loopx-project/loopx/issues/9852)（`P0-1`，见
 [L0 会话与额度底座 RFC](session-and-quota-fabric-v0.zh-CN.md)）单栈收敛方向下，本地交互统一收敛至
-`apps/workbench`，同时保持 `loopx-core` 的单写者权威。
-[数字员工工作台、飞书协作与本地会话迁移路线图](../../product/roadmaps/digital-worker-workbench-feishu-paths.zh-CN.md)
-串联四条端到端验证路径：[原生飞书桥接快速接入](../../integrations/feishu-native-bridge.md)
-（[#9899](https://github.com/loopx-project/loopx/pull/9899)）、普通群默认主群平铺三点静默发声与双 `@` 防重、
-同一 `(Goal, Agent)` 原会话上的日常对话与受管 `native_turn`／`continuous_monitor`／`/stop` 闭环，
+`apps/workbench`（分 `F1`–`F6` 六模块吸收旧 `apps/presentation/dashboard` 治理与研究视图，随后推进 `C2`/`C4` 服务与桌面壳瘦身），同时保持 `loopx-core` 的单写者权威。
+[数字员工工作台、前端底座融合与飞书协作全景路线图](../../product/roadmaps/digital-worker-workbench-feishu-paths.zh-CN.md)
+串联六种核心“人 × Agent”交互场景（双轨闲聊+受管 Turn、`Stop`/`Steer`/`Queue` 运行中干预、多角色入群三级通道绑定、忙时并发 `0-Token Fork -> Merge`、Controller 异步 HTML 战报与渐进式托管升级）与五条端到端验证路径：[原生飞书桥接快速接入](../../integrations/feishu-native-bridge.md)
+（[#9899](https://github.com/loopx-project/loopx/pull/9899)）、单仓多 `loop` 目标（[#10072](https://github.com/loopx-project/loopx/pull/10072)）与普通群默认主群平铺三点静默发声及双 `@` 防重、
+同一 `(Goal, Agent)` 原会话上的日常对话与受管 `native_turn`／`continuous_monitor`／`/stop` 闭环、
+独立 Origin 异步 HTML 战报审阅与只读 `Explore` 多臂实验对比，
 以及既有本机会话与 Attached Goal 的零拷贝迁入，并严格区分已合入基线与在审候选 PR。
 
 ## 2. 全领域工作流：目标、缺口与执行切片
