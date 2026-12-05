@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -73,6 +75,127 @@ def test_retired_demo_commands_reject_execution_without_writing_state(
     assert "invalid choice" in result.stderr and command in result.stderr
     assert not result.stdout
     assert {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("module", ["loopx.entrypoint", "loopx.cli"])
+@pytest.mark.parametrize(
+    ("argv", "suggestion"),
+    [
+        (["stauts"], "did you mean 'status'?"),
+        (["todo", "lst", "--goal-id", "example-goal"], "did you mean 'list'?"),
+        (["quota", "--goal-id", "example-goal", "--include-detail", "vison"], "did you mean 'vision'?"),
+    ],
+)
+def test_mistyped_choice_names_the_closest_match_without_listing_every_command(
+    tmp_path: Path, module: str, argv: list[str], suggestion: str,
+) -> None:
+    registry, runtime = write_command_fixture(tmp_path)
+    result = run_cli_main(module, [
+        "--registry", str(registry), "--runtime-root", str(runtime), *argv,
+    ], environment={"LOOPX_USAGE_PING": "0"})
+    assert result.returncode == 2, result.stderr
+    assert not result.stdout
+    assert "invalid choice" in result.stderr and suggestion in result.stderr
+    # Neither the top-level command list nor a multi-kilobyte option list
+    # is repeated for one mistyped word.
+    assert "bootstrap-command-pack" not in result.stderr
+    assert len(result.stderr) < 1000, result.stderr
+
+
+@pytest.mark.parametrize("module", ["loopx.entrypoint", "loopx.cli"])
+@pytest.mark.parametrize(
+    ("argv", "suffix"),
+    [
+        (["stauts"], "commands --registered"),
+        (["todo", "lst", "--goal-id", "example-goal"], "--help"),
+        (["quota", "--goal-id", "example-goal", "--runtime-profile", "codex"], "--help"),
+    ],
+)
+def test_module_launch_help_hint_runs(
+    tmp_path: Path, module: str, argv: list[str], suffix: str,
+) -> None:
+    # Before Python 3.14 argparse names a module launch after its file
+    # (`cli.py`). The hint printed in the error must be a command that runs.
+    # This is the Python 3.11 regression for both public module entries,
+    # across a root command, a subcommand, and an enum value.
+    environment = {**os.environ, "LOOPX_USAGE_PING": "0", "PYTHONPATH": str(REPO_ROOT)}
+    rejected = subprocess.run([sys.executable, "-m", module, *argv], cwd=tmp_path,
+                              env=environment, capture_output=True, text=True, timeout=120)
+    assert rejected.returncode == 2, rejected.stderr
+    hint = re.search(r"see: (.+?)\)", rejected.stderr)
+    assert hint is not None, rejected.stderr
+    assert hint.group(1).endswith(suffix), rejected.stderr
+    assert not re.search(r"\b(cli|entrypoint)\.py\b", rejected.stderr), rejected.stderr
+    shown = subprocess.run(shlex.split(hint.group(1)), cwd=tmp_path,
+                           env=environment, capture_output=True, text=True, timeout=180)
+    assert shown.returncode == 0, (hint.group(1), shown.stderr)
+    assert shown.stdout.strip()
+
+
+@pytest.mark.parametrize("module", ["loopx.entrypoint", "loopx.cli"])
+def test_registered_command_list_includes_command_absent_from_home_page(
+    tmp_path: Path, module: str,
+) -> None:
+    environment = {**os.environ, "LOOPX_USAGE_PING": "0", "PYTHONPATH": str(REPO_ROOT)}
+    rejected = subprocess.run(
+        [sys.executable, "-m", module, "zzzzzzzzzz"], cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=120,
+    )
+    assert rejected.returncode == 2, rejected.stderr
+    hint = re.search(r"see: (.+ commands --registered)\)", rejected.stderr)
+    assert hint is not None, rejected.stderr
+    listed = subprocess.run(
+        shlex.split(hint.group(1)), cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=180,
+    )
+    assert listed.returncode == 0, listed.stderr
+    home = subprocess.run(
+        [sys.executable, "-m", module, "--help"], cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=120,
+    )
+    assert home.returncode == 0, home.stderr
+    assert "pr-review" not in home.stdout
+    assert re.search(r"(?m)^- pr-review$", listed.stdout), listed.stdout
+    direct = subprocess.run(
+        [sys.executable, "-m", module, "pr-review", "--help"], cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=120,
+    )
+    assert direct.returncode == 0, direct.stderr
+    assert direct.stdout.strip()
+
+
+def test_console_script_help_hint_stays_runnable(tmp_path: Path) -> None:
+    script = tmp_path / "loopx"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "from loopx.entrypoint import main\n"
+        "if __name__ == '__main__':\n"
+        "    raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    environment = {
+        **os.environ,
+        "LOOPX_USAGE_PING": "0",
+        "PYTHONPATH": str(REPO_ROOT),
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}",
+    }
+    rejected = subprocess.run(
+        ["loopx", "todo", "lst", "--goal-id", "example-goal"], cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=120,
+    )
+    assert rejected.returncode == 2, rejected.stderr
+    assert not re.search(r"\b(cli|entrypoint)\.py\b", rejected.stderr), rejected.stderr
+    hint = re.search(r"see: (.+ --help)\)", rejected.stderr)
+    assert hint is not None, rejected.stderr
+    assert shlex.split(hint.group(1))[0] == "loopx"
+    shown = subprocess.run(
+        shlex.split(hint.group(1)), cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=120,
+    )
+    assert shown.returncode == 0, (hint.group(1), shown.stderr)
+    assert shown.stdout.strip()
 
 
 def test_command_reference_omits_retired_demo_launchers() -> None:
