@@ -39,6 +39,13 @@ MANAGED_HOST_CHAT_TIMEOUT = "managed_host_chat_timeout"
 MANAGED_HOST_CHAT_FAILED = "managed_host_chat_failed"
 MANAGED_HOST_CHAT_SEGMENT_IN_FLIGHT = "managed_host_chat_segment_in_flight"
 SEGMENT_HANDOFF_GRACE_SEC = 5.0
+_OAR_TERMINAL_SESSION_ERRORS = frozenset({
+    "oar_session_not_found",
+    "oar_session_unavailable",
+    "oar_session_archived",
+    "session_released",
+    "runtime_exited",
+})
 
 
 @dataclass
@@ -71,6 +78,7 @@ class DshChatAdapter:
     credential: Mapping[str, str] | None = None
     oar_client: OarSessionClient | None = None
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
+    _oar_unhealthy: bool = field(default=False, init=False, repr=False)
     _slot: _SegmentSlot | None = field(default=None, init=False, repr=False)
     _slot_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
@@ -160,6 +168,7 @@ class DshChatAdapter:
             native_id = str(opened.get("native_session_id") or "")
             with self._slot_lock:
                 self._oar_session_key = session_key
+                self._oar_unhealthy = False
                 if native_id:
                     self.session_id = native_id
                 already_interrupted = slot.interrupted
@@ -205,6 +214,8 @@ class DshChatAdapter:
                     gate=None,
                     error_code=MANAGED_HOST_CHAT_TIMEOUT,
                 ) from exc
+            if exc.code in _OAR_TERMINAL_SESSION_ERRORS or exc.failure_kind == "transport_lost":
+                self._invalidate_oar_session(session_key)
             raise CodexChatAgentError(
                 "The managed host failed to run this segment.",
                 gate=None,
@@ -234,6 +245,11 @@ class DshChatAdapter:
                     "events": [],
                     "_streamed_visible": streamed_visible,
                 }
+            if (
+                (res.get("kind") == "rejected" and str(res.get("code") or "") in _OAR_TERMINAL_SESSION_ERRORS)
+                or (outcome.get("kind") == "failed" and outcome.get("failure") == "runtime_exited")
+            ):
+                self._invalidate_oar_session(session_key)
             raise CodexChatAgentError(
                 "The managed host failed to run this segment.",
                 gate=None,
@@ -374,6 +390,12 @@ class DshChatAdapter:
             except Exception:
                 pass
 
+    def _invalidate_oar_session(self, session_key: str) -> None:
+        with self._slot_lock:
+            if self._oar_session_key == session_key:
+                self._oar_session_key = None
+            self._oar_unhealthy = True
+
     def close_session(self) -> None:
         with self._slot_lock:
             session_key = self._oar_session_key
@@ -385,4 +407,5 @@ class DshChatAdapter:
                 pass
 
     def healthcheck(self) -> bool:
-        return True
+        with self._slot_lock:
+            return not self._oar_unhealthy

@@ -33,6 +33,14 @@ _PUBLIC_DETAIL_FIELDS = (
     "completion_validation_revision",
     "completion_validation_revision_history",
     "review_materials",
+    "target_key",
+    "cadence",
+    "next_due_at",
+    "expires_at",
+    "last_checked_at",
+    "watch_only",
+    "consecutive_no_change",
+    "material_change",
 )
 
 

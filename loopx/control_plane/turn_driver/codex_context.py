@@ -521,12 +521,14 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
                     read_state = state
                     same_session = state.get("session_id") == session
                     same = same_session and state.get("cwd") == event.get("cwd")
+                    full_pages: list[dict[str, Any]] = []
                     if same:
                         recovery = state.get("recovery")
                         if name == "PostToolUse":
-                            pages = _verified_context_pages(state, pages)
-                            read_state = observe_native_read(state, event,
-                                [page for page in pages if "read_sections" not in page])
+                            pages = _verified_context_pages(state, pages, event=event)
+                            full_pages = [page for page in pages if "read_sections" not in page
+                                          and page.get("schema_version") != "heartbeat_agent_input_v1"]
+                            read_state = observe_native_read(state, event, full_pages)
                     elif same_session and name == "PostToolUse":
                         # Tool workdirs are not host lifecycle transitions. Keep
                         # only byte-verified selections from the current capture.
@@ -539,7 +541,6 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
                         resume_verified=resume_verified,
                         resume_sections=native_resume_sections(state, event) if name == "SessionStart" and not resume_verified else None)
                     if name == "PostToolUse" and same:
-                        full_pages = [page for page in pages if "read_sections" not in page]
                         checkpoint_native_read(read_state, updated, event, full_pages)
                         observe_completed_native_reread(read_state, updated, event, full_pages)
                         checkpoint_native_selection(state, updated, event, raw_pages, pages)
@@ -865,6 +866,9 @@ def _context_pages(value: object) -> list[dict[str, Any]]:
             return pages
     if not isinstance(value, dict):
         return []
+    if value.get("schema_version") == "heartbeat_agent_input_v1":
+        # Keep the full record until the IO adapter can hash the actual body.
+        return [value] if value.get("ok") is True and value.get("wake_nonce") else []
     if value.get("schema_version") in ("context_capture_page_v1", "context_capture_selection_page_v1"):
         return [value]
     if isinstance(value.get("output"), str):
@@ -875,13 +879,16 @@ def _context_pages(value: object) -> list[dict[str, Any]]:
         pages = [page for item in content if isinstance(item, dict)
                  for page in _context_pages(item.get("text"))] if isinstance(content, list) else []
         failed = False
+    if value.get("session_id") is not None or value.get("truncated") is True:
+        pages = [p for p in pages if p["schema_version"] != "heartbeat_agent_input_v1"]
     if pages and (failed or value.get("isError") is True):
-        return [{"schema_version": "context_capture_page_v1", "ok": False}]
+        return ([{"schema_version": "context_capture_page_v1", "ok": False}]
+                if any(p["schema_version"] != "heartbeat_agent_input_v1" for p in pages) else [])
     return pages
 
 
 def _verified_context_pages(state: dict[str, Any], pages: list[dict[str, Any]], *,
-                            selected_only: bool = False) -> list[dict[str, Any]]:
+                            selected_only: bool = False, event: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     """Compare observed output with trusted journal references before reduction.
 
     Cache each bounded immutable file only within this hook. Neither output
@@ -898,6 +905,13 @@ def _verified_context_pages(state: dict[str, Any], pages: list[dict[str, Any]], 
     # One tool response can contain the terminal page anywhere in its batch.
     defer_section_digests = not any(page.get("eof") is True for page in pages)
     for page in pages:
+        if page.get("schema_version") == "heartbeat_agent_input_v1":
+            from .native_heartbeat_wake import verified_wake_receipt, wake_output_anchor
+
+            if not selected_only and (receipt := verified_wake_receipt(state, page)):
+                if anchor := wake_output_anchor(event):
+                    result.append({**receipt, "output_anchor": anchor})
+            continue
         # These observations originate only below, after byte/source checks.
         page = {key: value for key, value in page.items() if key not in ("read_sections", "source_sha256")}
         source = state.get("source_recovery")

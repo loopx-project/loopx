@@ -16,6 +16,7 @@ from typing import Any
 from ...chat_action_store import ChatActionStore
 from ...chat_actions import ChatActionService
 from ..collaboration.goal_instance_scope import collaboration_goal_scope
+from ..collaboration.operation_delivery_journal import OperationDeliveryJournalRouteConflict
 from ..collaboration.operation_handoff import (
     agent_operation_action,
     managed_operation_binding_current,
@@ -185,7 +186,7 @@ def operation_tool_handler(
                     raise ValueError("operation tool prepares only typed operations")
                 request["normalized_parameters"] = terms
                 service = ChatActionService(
-                    store=ChatActionStore(runtime_root / "chat" / "actions"),
+                    store=ChatActionStore.for_runtime(runtime_root),
                     registry_path=registry_path,
                 )
                 return {
@@ -221,6 +222,8 @@ def operation_tool_handler(
                             "Select a registered return audience with --codex-operation-source-route-json in the host invocation; source routing is not executor authority."
                         )}
             return {"ok": False, "error": "operation_admission_rejected", "execution_allowed": False}
+        except OperationDeliveryJournalRouteConflict as exc:
+            return {"ok": False, "error": exc.blocker, "execution_allowed": False, "next_action": str(exc)}
         except (ValueError, KeyError, TypeError, RuntimeError):
             # Private payloads, paths and adapter error text never enter the model tool error.
             return {

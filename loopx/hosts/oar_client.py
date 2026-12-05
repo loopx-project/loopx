@@ -858,7 +858,7 @@ class OarSessionClient:
         return self._call_control("oar.close_session", {"session_key": session_key})
 
     def shutdown(self) -> dict[str, object]:
-        return self.call("oar.shutdown")
+        return self._call_control("oar.shutdown")
 
 
 _DEFAULT_CLIENT_LOCK = threading.Lock()
