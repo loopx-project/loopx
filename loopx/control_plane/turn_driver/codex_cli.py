@@ -246,6 +246,11 @@ def codex_cli_result_schema(
     return _result_schema(request)
 
 
+def serialize_codex_cli_result_schema(schema: Mapping[str, Any]) -> str:
+    """Serialize a Codex --output-schema payload deterministically for KV-cache stability."""
+    return json.dumps(schema, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
 def _result_schema(
     request: Mapping[str, Any] | None, *, checked: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -548,8 +553,8 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
             instructions.append(
                 "Stage-then-Swap EpochReset prefetch aborted atomically to KeepRaw "
                 f"(reason={prefetch.get('fallback_reason')}; original context and obligations preserved; "
-                f"failure_facts={json.dumps(prefetch.get('preserved_failure_facts', []), ensure_ascii=False)}; "
-                f"open_obligations={json.dumps(prefetch.get('preserved_open_obligations', []), ensure_ascii=False)})."
+                f"failure_facts={json.dumps(prefetch.get('preserved_failure_facts', []), ensure_ascii=False, sort_keys=True)}; "
+                f"open_obligations={json.dumps(prefetch.get('preserved_open_obligations', []), ensure_ascii=False, sort_keys=True)})."
             )
     retry_remediation = request.get("retry_remediation")
     if isinstance(retry_remediation, str) and retry_remediation.strip():
@@ -565,8 +570,8 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
             instructions.append(
                 "Todo semantic-unit fold kept raw context intact (KeepRaw: "
                 f"reason={fold.get('fallback_reason')}; "
-                f"failure_facts={json.dumps(fold.get('preserved_failure_facts', []), ensure_ascii=False)}; "
-                f"open_obligations={json.dumps(fold.get('preserved_open_obligations', []), ensure_ascii=False)})."
+                f"failure_facts={json.dumps(fold.get('preserved_failure_facts', []), ensure_ascii=False, sort_keys=True)}; "
+                f"open_obligations={json.dumps(fold.get('preserved_open_obligations', []), ensure_ascii=False, sort_keys=True)})."
             )
     instructions.extend(["Turn request:", request_json])
     return "\n".join(instructions)
@@ -1255,7 +1260,7 @@ def run_codex_cli_host(
             defer_binding = fresh_iteration and _mapping(source.get("epoch_prefetch")).get("operator") == "EpochReset"
             prompt, result_schema = prepare_codex_cli_input(source, **write_context)
             schema_path.write_text(
-                json.dumps(result_schema, ensure_ascii=False, separators=(",", ":")),
+                serialize_codex_cli_result_schema(result_schema),
                 encoding="utf-8",
             )
             prepared_input = prompt

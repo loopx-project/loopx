@@ -299,19 +299,35 @@ def replan_prompt_instruction(
     packet = _mapping(authority.get("replan_action_packet"))
     if not packet:
         return ""
-    source = (
-        f"Read {packet_path}.review and the applicable acceptance/evidence reads. "
-        "Decide the next work and route from those facts before reading "
-        f"{packet_path}.writeback for the semantic result format. "
-        "The readers verify the original source hash; check their Goal/Agent and "
-        "obligation/context identity against this Turn. "
-        if packet.get("review") else
-        "Use replan_action_packet to choose one permitted semantic outcome. "
-        "Before choosing it, read autonomous_replan_obligation.replan_context "
-        "through detail_ref.full_decision from the saved original observation "
-        "identified by detail_ref.captured_decision; check Goal/Agent/Turn and "
-        "action_signature.source_decision_hash. "
+    has_context_read = bool(
+        authority.get("context_read")
+        or _mapping(authority.get("detail_ref")).get("context_read")
     )
+    if packet.get("review"):
+        source = (
+            f"Read {packet_path}.review and the applicable acceptance/evidence reads. "
+            "Decide the next work and route from those facts before reading "
+            f"{packet_path}.writeback for the semantic result format. "
+            "The readers verify the original source hash; check their Goal/Agent and "
+            "obligation/context identity against this Turn. "
+        )
+    elif has_context_read:
+        source = (
+            f"Use {packet_path} to choose one permitted semantic outcome. "
+            "Before choosing it, run detail_ref.context_read with "
+            "--select '/autonomous_replan_obligation/replan_context' from the saved "
+            "original observation identified by detail_ref.captured_decision "
+            "(follow recovery_command or next_command if needed); check Goal/Agent/Turn "
+            "and source_decision_hash. "
+        )
+    else:
+        source = (
+            "Use replan_action_packet to choose one permitted semantic outcome. "
+            "Before choosing it, read autonomous_replan_obligation.replan_context "
+            "through detail_ref.full_decision from the saved original observation "
+            "identified by detail_ref.captured_decision; check Goal/Agent/Turn and "
+            "action_signature.source_decision_hash. "
+        )
     return source + (
         "Never re-enter quota admission for a detail read. Missing or invalid "
         "original evidence holds dependent replanning; independent work retains "
@@ -406,8 +422,8 @@ def render_prompt(
         elif raw_fold.get("operator") == "KeepRaw":
             fold_instruction = (
                 f"Todo semantic-unit fold kept raw context intact (KeepRaw: reason={raw_fold.get('fallback_reason')}; "
-                f"failure_facts={json.dumps(raw_fold.get('preserved_failure_facts', []), ensure_ascii=False)}; "
-                f"open_obligations={json.dumps(raw_fold.get('preserved_open_obligations', []), ensure_ascii=False)}).\n\n"
+                f"failure_facts={json.dumps(raw_fold.get('preserved_failure_facts', []), ensure_ascii=False, sort_keys=True)}; "
+                f"open_obligations={json.dumps(raw_fold.get('preserved_open_obligations', []), ensure_ascii=False, sort_keys=True)}).\n\n"
             )
     authority_json = json.dumps(
         model_input if model_input is not None else dict(authority),
@@ -477,11 +493,19 @@ def render_prompt(
             "continue under its existing authority; this grants no new permissions.\n"
             if authority.get("unavailable_context") else ""
         )
+        legacy_detail = _mapping(authority.get("detail_ref"))
+        has_legacy_context_read = bool(legacy_detail.get("context_read"))
         planning_context_instruction = (
             "Read agent_context before planning; its guidance and facts grant no permissions. "
-            "Only an agent_context.detail_ref requires capability detail: use detail_ref.full_decision "
-            "only for the saved original observation identified by detail_ref.captured_decision, "
-            "checking its Goal/Agent/Turn and source hash. Never re-enter quota admission for a detail read. "
+            + (
+                "Only an agent_context.detail_ref requires capability detail: run detail_ref.context_read "
+                "with --select '<pointer>' for the saved original observation identified by "
+                "detail_ref.captured_decision (follow recovery_command or next_command if needed), "
+                if has_legacy_context_read else
+                "Only an agent_context.detail_ref requires capability detail: use detail_ref.full_decision "
+                "only for the saved original observation identified by detail_ref.captured_decision, "
+            )
+            + "checking its Goal/Agent/Turn and source hash. Never re-enter quota admission for a detail read. "
             "Missing or invalid original evidence holds dependent planning until recovery; "
             "independent work retains its existing authority.\n"
             if authority.get("agent_context") else ""
@@ -491,9 +515,15 @@ def render_prompt(
         if acceptance_instruction:
             acceptance_instruction += (
                 "Selected Todo completion alone cannot close the Goal. "
-                "For additional acceptance or coverage evidence, use detail_ref.full_decision "
-                "only for the saved original observation identified by detail_ref.captured_decision; "
-                "check its Goal/Agent/Turn and action_signature.source_decision_hash. "
+                + (
+                    "For additional acceptance or coverage evidence, run detail_ref.context_read "
+                    "with --select '<pointer>' for the saved original observation identified by "
+                    "detail_ref.captured_decision (follow recovery_command or next_command if needed); "
+                    if has_legacy_context_read else
+                    "For additional acceptance or coverage evidence, use detail_ref.full_decision "
+                    "only for the saved original observation identified by detail_ref.captured_decision; "
+                )
+                + "check its Goal/Agent/Turn and action_signature.source_decision_hash. "
                 "Never re-enter quota admission for a detail read. Missing or invalid evidence "
                 "holds dependent closure; independent work retains its existing authority. "
                 "Do not execute its state or scheduler commands; report the semantic result "
