@@ -193,6 +193,7 @@ def record_predispatch_launch_rejection(
     reason: str,
     receipt: Mapping[str, Any],
     result_kind: str,
+    native_session_sha256: str | None = None,
     persist_journal: Callable[[dict[str, Any]], None],
 ) -> None:
     """Settle journal for pre-dispatch launch rejection and stamp non-invoked effects."""
@@ -202,6 +203,8 @@ def record_predispatch_launch_rejection(
         receipt=receipt,
         result_kind=result_kind,
         failure_kind="contract_rejected",
+        recovery_kind="resume_session" if native_session_sha256 is not None else None,
+        native_session_sha256=native_session_sha256,
         persist_journal=persist_journal,
     )
     existing = getattr(exc, "execution_effects", None)

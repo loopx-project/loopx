@@ -983,6 +983,7 @@ def _host_result_stage(
         from ...usage_goal import observe_goal_execution
 
         rejected_launch = None
+        pinned_session = (request.get("session") or {}).get("native_session_sha256")
 
         def record_role_observation(fields: Mapping[str, Any]) -> None:
             observation = journal.setdefault("codex_role_observation", {
@@ -1026,7 +1027,8 @@ def _host_result_stage(
                     )
                     record_predispatch_launch_rejection(
                         exc, journal, reason=failure["reason"], receipt=failure["receipt"],
-                        result_kind=LoopXTurnResultKind.HOST_FAILURE.value, persist_journal=persist_journal,
+                        result_kind=LoopXTurnResultKind.HOST_FAILURE.value,
+                        native_session_sha256=pinned_session, persist_journal=persist_journal,
                     )
                 raise
             rejected_launch = exc.code
@@ -1042,8 +1044,6 @@ def _host_result_stage(
                 failed_phase="host_execute",
                 reason=str(host_observation.get("reason") or "host execution failed"),
             )
-            # A failed retry retains the original native-session witness.
-            pinned_session = (request.get("session") or {}).get("native_session_sha256")
             record_failed_host_stage_journal(
                 journal, reason=failure["reason"], receipt=failure["receipt"],
                 result_kind=LoopXTurnResultKind.HOST_FAILURE.value,
