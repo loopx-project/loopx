@@ -450,3 +450,33 @@ test('the workspace row shows only the few primary chips that fit and keeps the 
   assert.deepEqual(visibleWorkspaceChips(chips, '/b', 2).map((c) => c.key), ['/a', '/b'], 'an already visible folder is not moved');
   assert.deepEqual(visibleWorkspaceChips([], null, 2), []);
 });
+
+test('workspace chips that share a folder name say the shortest tail that tells them apart', () => {
+  const rows = [
+    thread('a', { cwd: '/home/me/code/loopx', updatedAt: '2026-01-01T09:00:00Z' }),
+    thread('b', { cwd: '/home/me/workspace/loopx', updatedAt: '2026-01-01T10:00:00Z' }),
+    thread('c', { cwd: '/home/me/code/web-app', updatedAt: '2026-01-01T11:00:00Z' }),
+    thread('d', { cwd: '/data00/me/code/loopx', updatedAt: '2026-01-01T12:00:00Z' }),
+    thread('e', { cwd: '/elsewhere/x/y/code/loopx', updatedAt: '2026-01-01T13:00:00Z' }),
+  ];
+  const chips = buildWorkspaceChips(rows, { label: (cwd) => folderName(cwd) });
+  const byKey = Object.fromEntries(chips.map((c) => [c.key, c.label]));
+  assert.equal(byKey['/home/me/workspace/loopx'], 'workspace/loopx', 'a parent no rival shares is shown');
+  assert.equal(byKey['/home/me/code/loopx'], 'home/me/code/loopx', 'as many steps as it takes, up to three');
+  assert.equal(byKey['/data00/me/code/loopx'], 'data00/me/code/loopx');
+  assert.equal(byKey['/elsewhere/x/y/code/loopx'], 'y/code/loopx');
+  assert.equal(byKey['/home/me/code/web-app'], 'web-app', 'a unique name stays bare');
+  assert.equal(isSecondaryWorkspace('/home/me/code/web-kit/.worktrees/1cef0d56'), true, 'a hidden segment anywhere on the path marks a worktree folder');
+  assert.equal(isSecondaryWorkspace('/home/me/code/33706522'), true, 'short hash-named folders are noise too');
+  assert.equal(isSecondaryWorkspace('/home/me/code/loopx'), false);
+  // The same folder reached through a symlink and its real path is one chip, keyed by the real path.
+  const linked = [
+    thread('l1', { cwd: '/home/me/code/loopx', cwdReal: '/data00/me/code/loopx', updatedAt: '2026-01-01T09:00:00Z' }),
+    thread('l2', { cwd: '/data00/me/code/loopx', cwdReal: '/data00/me/code/loopx', updatedAt: '2026-01-01T10:00:00Z' }),
+  ];
+  const folded = buildWorkspaceChips(linked, { label: (cwd) => folderName(cwd) });
+  assert.equal(folded.length, 1, 'two spellings of one folder fold into one chip');
+  assert.equal(folded[0]!.key, '/data00/me/code/loopx');
+  assert.equal(folded[0]!.label, 'loopx', 'a lone folder keeps its bare name');
+  assert.equal(folded[0]!.count, 2);
+});

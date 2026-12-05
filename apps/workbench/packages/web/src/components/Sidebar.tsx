@@ -276,7 +276,7 @@ export function Sidebar({
   const wsHidden = workspaceChips.filter((c) => !wsVisible.some((v) => v.key === c.key));
   const [wsMenu, setWsMenu] = useState<[number, number] | null>(null);
   const withExternal = activeWsFilter
-    ? kindFilteredRows.filter((thread) => !thread.scratch && projectDir(thread).cwd === activeWsFilter)
+    ? kindFilteredRows.filter((thread) => !thread.scratch && (projectDir(thread).real || projectDir(thread).cwd).replace(/\/+$/, '') === activeWsFilter)
     : kindFilteredRows;
   const filteredMerged = merged
     ? merged.map((source) => ({ ...source, threads: filterThreadsByKind(source.threads, kindFilter) }))
