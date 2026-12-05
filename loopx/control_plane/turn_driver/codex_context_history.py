@@ -64,6 +64,7 @@ from .codex_context_history_replay import (
 @contextmanager
 def _snapshot(
     event: Mapping[str, object], *, additional_writer_versions: tuple[str, ...] = (),
+    wake_workspace: str | None = None,
 ) -> Iterator[tuple[dict[str, object], BinaryIO]]:
     path = Path(str(event.get("transcript_path") or ""))
     if not path.is_absolute() or path.resolve(strict=True) != path:
@@ -88,10 +89,18 @@ def _snapshot(
         if not isinstance(first, Mapping):
             raise ValueError("invalid native session metadata")
         meta = _mapping_field(first, "payload")
+        original_workspace = meta.get("cwd")
+        workspace = event.get("cwd")
+        # Only a wake anchored by the current native journal may use a new
+        # workspace. General replay still requires the original header scope.
+        workspace_matches = original_workspace == workspace or (
+            wake_workspace is not None and wake_workspace == workspace
+            and isinstance(original_workspace, str) and Path(original_workspace).is_absolute()
+        )
         if (
             first.get("type") != "session_meta"
             or meta.get("id") != event.get("session_id")
-            or meta.get("cwd") != event.get("cwd")
+            or not workspace_matches
             or meta.get("forked_from_id")
             or meta.get("history_mode") != "paginated"
             or meta.get("cli_version")
