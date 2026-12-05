@@ -65,12 +65,12 @@ type Store = {
   reservations: Reservation[];
 };
 
-const fail = (message: string): never => {
+function fail(message: string): never {
   throw new EffectRuntimeRequestError(message, "spend_ceiling_invalid");
-};
-const conflict = (message: string): never => {
+}
+function conflict(message: string): never {
   throw new EffectRuntimeConflictError(message, "spend_ceiling_revision_conflict");
-};
+}
 function text(value: unknown, name: string): string {
   const s = requireNonEmptyString(value, name).trim();
   if (!s || s.length > 256 || /[\u0000-\u001f]/.test(s)) fail(`${name} is invalid`);
