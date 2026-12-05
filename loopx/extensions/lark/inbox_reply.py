@@ -549,7 +549,9 @@ def _default_reply_placement(
         )
     else:
         source_is_threaded = bool(
-            source_event.get("parent_id") or source_event.get("root_id")
+            source_event.get("parent_id")
+            or source_event.get("root_id")
+            or source_event.get("thread_id")
         )
     if policy == "source_context" and not source_is_threaded:
         return "chat_root"
