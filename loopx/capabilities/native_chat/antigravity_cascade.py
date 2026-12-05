@@ -45,6 +45,7 @@ ANTIGRAVITY_IDLE_TIMEOUT_SEC = 300.0
 ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD = 200
 ANTIGRAVITY_MAX_CASCADE_STEPS = 500
 ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES = 2
+ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES = 6
 ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC = 1.0
 ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT = (
     "[LoopX internal transient-network continuation] "
@@ -145,6 +146,36 @@ def _trailing_effective_step(steps: Sequence[IndexedStep]) -> IndexedStep | None
     return None
 
 
+def _segment_has_tool_progress(seg: Sequence[IndexedStep]) -> bool:
+    """Return True when a continuation segment executed at least one tool step or tool call."""
+    for _, step in seg[1:]:
+        step_type = step.get("type")
+        if step_type not in _NON_TOOL_STEP_TYPES and (
+            step.get("status") in {"CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR"}
+            or _is_detached_background_task_step(step)
+        ):
+            return True
+        if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" and _subdict(step, "plannerResponse").get(
+            "toolCalls"
+        ):
+            return True
+    return False
+
+
+def _transient_continuation_budget_exhausted(segments: Sequence[Sequence[IndexedStep]]) -> bool:
+    """Bound both consecutive zero-progress retries and total continuations per turn."""
+    total_continuations = max(0, len(segments) - 1)
+    if total_continuations >= ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES:
+        return True
+    consecutive_no_progress = 0
+    for seg in segments[1:]:
+        if _segment_has_tool_progress(seg):
+            consecutive_no_progress = 0
+        else:
+            consecutive_no_progress += 1
+    return consecutive_no_progress >= ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES
+
+
 def _split_turn_segments(current_steps: Sequence[IndexedStep]) -> list[list[IndexedStep]] | None:
     """Split a turn across bounded transient-continuation USER_INPUT boundaries."""
     if not current_steps:
@@ -155,7 +186,7 @@ def _split_turn_segments(current_steps: Sequence[IndexedStep]) -> list[list[Inde
             effective = _trailing_effective_step(segments[-1])
             if (
                 not _is_transient_continue_input(step)
-                or len(segments) > ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES
+                or _transient_continuation_budget_exhausted(segments)
                 or effective is None
                 or effective[1].get("type") != "CORTEX_STEP_TYPE_ERROR_MESSAGE"
             ):

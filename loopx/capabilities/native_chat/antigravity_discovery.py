@@ -268,6 +268,44 @@ def _cascade_summary_entry(resp: object, cascade_id: str) -> JsonDict | None:
     return entry if _is_dict(entry) else None
 
 
+def _probe_cascade_status(
+    url: str,
+    csrf_token: str,
+    cascade_id: str,
+    *,
+    timeout: float,
+    fallback_timeout: float,
+    confirm_status: str | None = None,
+    rpc_post_fn: RpcPostFn = _rpc_post,
+) -> str | None:
+    """Read one cascade status string via summary lookup with trajectory confirmation/fallback."""
+    try:
+        resp = rpc_post_fn(url, csrf_token, "GetAllCascadeTrajectories", {}, timeout=timeout)
+        entry = _cascade_summary_entry(resp, cascade_id)
+        if entry is not None:
+            raw = entry.get("status")
+            status = raw if isinstance(raw, str) else ""
+            if confirm_status is None or status != confirm_status:
+                return status
+    except CodexChatAgentError as exc:
+        if exc.error_code != "antigravity_rpc_error":
+            return None
+    try:
+        traj = rpc_post_fn(
+            url,
+            csrf_token,
+            "GetCascadeTrajectory",
+            {"cascadeId": cascade_id},
+            timeout=fallback_timeout,
+        )
+    except CodexChatAgentError:
+        return None
+    if not _is_dict(traj):
+        return None
+    raw = traj.get("status")
+    return raw if isinstance(raw, str) else ""
+
+
 def probe_cascade_idle(
     url: str,
     csrf_token: str,
@@ -277,25 +315,46 @@ def probe_cascade_idle(
     rpc_post_fn: RpcPostFn = _rpc_post,
 ) -> bool:
     """Return whether `cascade_id` is idle using summary polling with trajectory fallback."""
-    try:
-        resp = rpc_post_fn(url, csrf_token, "GetAllCascadeTrajectories", {}, timeout=timeout)
-        entry = _cascade_summary_entry(resp, cascade_id)
-        if entry is not None:
-            return entry.get("status") == "CASCADE_RUN_STATUS_IDLE"
-    except CodexChatAgentError as exc:
-        if exc.error_code != "antigravity_rpc_error":
-            return False
-    try:
-        traj = rpc_post_fn(
+    return (
+        _probe_cascade_status(
             url,
             csrf_token,
-            "GetCascadeTrajectory",
-            {"cascadeId": cascade_id},
-            timeout=max(timeout, 5.0),
+            cascade_id,
+            timeout=timeout,
+            fallback_timeout=max(timeout, 5.0),
+            rpc_post_fn=rpc_post_fn,
         )
-    except CodexChatAgentError:
+        == "CASCADE_RUN_STATUS_IDLE"
+    )
+
+
+def probe_cascade_running(
+    cascade_id: str,
+    *,
+    timeout: float = 1.5,
+    discover_fn: DiscoverFn | None = None,
+    rpc_post_fn: RpcPostFn = _rpc_post,
+) -> bool:
+    """Return True only when the discovered Antigravity cascade explicitly reports RUNNING."""
+    target = str(cascade_id or "").strip()
+    if not target:
         return False
-    return _is_dict(traj) and traj.get("status") == "CASCADE_RUN_STATUS_IDLE"
+    discover = discover_fn or discover_antigravity_language_server
+    found = discover(deadline=time.monotonic() + timeout)
+    if found is None:
+        return False
+    return (
+        _probe_cascade_status(
+            str(found["url"]),
+            str(found["csrf_token"]),
+            target,
+            timeout=timeout,
+            fallback_timeout=timeout,
+            confirm_status="CASCADE_RUN_STATUS_RUNNING",
+            rpc_post_fn=rpc_post_fn,
+        )
+        == "CASCADE_RUN_STATUS_RUNNING"
+    )
 
 
 def _default_run_command(cmd: list[str], *, timeout: float) -> str:

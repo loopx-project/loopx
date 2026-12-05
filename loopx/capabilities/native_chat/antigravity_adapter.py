@@ -34,6 +34,7 @@ from .antigravity_cascade import (
     ANTIGRAVITY_IDLE_TIMEOUT_SEC,
     ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD,
     ANTIGRAVITY_MAX_CASCADE_STEPS,
+    ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES,
     ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES,
     ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT,
     _MISSING_STEPS,
@@ -77,6 +78,7 @@ __all__ = [
     "ANTIGRAVITY_IDLE_TIMEOUT_SEC",
     "ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD",
     "ANTIGRAVITY_MAX_CASCADE_STEPS",
+    "ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES",
     "ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES",
     "ANTIGRAVITY_MODEL_OPTIONS",
     "ANTIGRAVITY_MODEL_PLACEHOLDERS",
@@ -90,6 +92,7 @@ __all__ = [
     "offered_antigravity_model_options",
     "probe_antigravity_endpoint",
     "probe_cascade_idle",
+    "probe_cascade_running",
     "resolve_antigravity_model_placeholder",
 ]
 
@@ -134,6 +137,16 @@ def probe_cascade_idle(
     """Return whether `cascade_id` is idle using summary polling with trajectory fallback."""
     return _discovery.probe_cascade_idle(
         url, csrf_token, cascade_id, timeout=timeout, rpc_post_fn=_rpc_post,
+    )
+
+
+def probe_cascade_running(cascade_id: str, *, timeout: float = 1.5) -> bool:
+    """Return True only when the discovered Antigravity cascade explicitly reports RUNNING."""
+    return _discovery.probe_cascade_running(
+        cascade_id,
+        timeout=timeout,
+        discover_fn=discover_antigravity_language_server,
+        rpc_post_fn=_rpc_post,
     )
 
 
