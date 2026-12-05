@@ -5,3 +5,8 @@ benchmark/frontiercs2-single-host-v1/** text eol=lf
 # Published study archives bind sha256 of their own LF bytes in index.json, so
 # a CRLF checkout must not rewrite them either.
 benchmark/edgebench/studies/**/data/** text eol=lf
+
+# The fold-meter verifier compares these files to the pinned npm archive.
+loopx/control_plane/meter_assets/** -text
+# The upstream o200k rank table ends with a blank line.
+loopx/control_plane/meter_assets/cjs/bpeRanks/o200k_base.js whitespace=-blank-at-eof
