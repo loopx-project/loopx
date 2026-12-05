@@ -50,7 +50,12 @@ export function nextMorningResumeWhen(now: Date = new Date()): string {
 export function defaultTodoActorAgent(
   todo: { role: TaskRole; taskClass?: string | null; owner?: string | null; boundAgent?: string | null; blocksAgent?: string | null },
   availableAgents: readonly string[],
+  hasExplicitRegisteredAgents = false,
 ): string {
+  // Never fall back to a stale bound/blocked agent when the Goal explicitly declares zero registered agents.
+  if (hasExplicitRegisteredAgents && availableAgents.length === 0) {
+    return '';
+  }
   if (todo.role === 'user') {
     const preferred = isUserGateTask(todo.taskClass)
       ? (todo.blocksAgent ?? todo.boundAgent)

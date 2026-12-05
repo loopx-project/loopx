@@ -73,8 +73,20 @@ def _maybe_claim_for_reassign(
         if isinstance(target_todo, Mapping)
         else None
     )
+    current_status = (
+        as_optional_str(target_todo.get("status"))
+        if isinstance(target_todo, Mapping)
+        else None
+    )
+    handoff_mode = (
+        as_optional_str(snapshot.get("handoff_mode"))
+        if isinstance(snapshot, Mapping)
+        else None
+    )
     if snapshot is not None and not (
-        isinstance(target_todo, Mapping) and current_claimed_by in {None, agent_id}
+        isinstance(target_todo, Mapping)
+        and current_claimed_by in {None, agent_id}
+        and (current_status == "open" or handoff_mode == "hard_lease")
     ):
         return None
     return update_goal_todo(
@@ -93,6 +105,16 @@ def _maybe_claim_for_reassign(
         claim_expected_provider_revision=claim_rev,
         claim_expected_registry_sha256=claim_sha,
     )
+
+
+_REASSIGN_EDIT_FIELDS = (
+    "text",
+    "status",
+    "note",
+    "resume_when",
+    "successor_todo_ids",
+    "clear_priority",
+)
 
 
 def _dispatch_todo_update_mutation(
@@ -119,7 +141,11 @@ def _dispatch_todo_update_mutation(
         status = "deferred"
     todo_id = str(parameters["todo_id"])
     update_op, update_rev, update_sha = parse_reviewed_update_options(basis, operation_id)
-    if operation == "reassign":
+    has_accompanying_edits = (
+        "priority" in parameters
+        or any(bool(parameters.get(field)) for field in _REASSIGN_EDIT_FIELDS)
+    )
+    if operation == "reassign" and not has_accompanying_edits:
         claimed = _maybe_claim_for_reassign(
             source,
             goal_id=goal_id,

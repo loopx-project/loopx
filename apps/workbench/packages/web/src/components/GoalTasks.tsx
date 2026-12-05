@@ -723,7 +723,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
       task,
       kind,
       decision,
-      agentId: defaultTodoActorAgent(task, actorAgents),
+      agentId: defaultTodoActorAgent(task, actorAgents, data?.registeredAgents !== undefined),
       note: '',
       resumeWhen: kind === 'defer' && !task.resumeWhen && task.role === 'user' ? nextMorningResumeWhen() : (task.resumeWhen ?? ''),
       proposal: null,

@@ -320,3 +320,105 @@ def test_reviewed_claim_acquires_hard_lease_while_enforcing_actor_and_binding_sc
     assert hijacked.value.code in {"handoff_mode_requires_lease", "update_owner_mismatch"}
     assert "outside the actor's registered owner/binding scope" not in str(hijacked.value)
     assert records(registry) == before
+
+
+@pytest.mark.parametrize("handoff_mode", ["soft_claim", "hard_lease"])
+def test_chat_reassign_preserves_accompanying_edits_and_respects_non_open_status(
+    tmp_path: Path, handoff_mode: str
+) -> None:
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    state = project / ".codex/goals/goal-a/ACTIVE_GOAL_STATE.md"
+    state.parent.mkdir(parents=True)
+    rows = "\n".join(
+        "- [ ] " + text + "\n" + format_todo_metadata_line(
+            todo_id=todo_id, status=status, task_class="advancement_task", note=note,
+        )
+        for todo_id, text, status, note in [
+            ("todo_open", "Unclaimed open task", "open", "Original note"),
+            ("todo_blocked", "Blocked unassigned task", "blocked", None),
+        ]
+    )
+    state.write_text(
+        "# Goal\n\n## User Todo / Owner Review Reading Queue\n\n## Agent Todo\n\n" + rows + "\n\n## Completed Work Archive\n",
+        encoding="utf-8",
+    )
+    registry = project / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "common_runtime_root": str(runtime),
+                "goals": [
+                    {
+                        "id": "goal-a",
+                        "status": "active",
+                        "repo": str(project),
+                        "state_file": ".codex/goals/goal-a/ACTIVE_GOAL_STATE.md",
+                        "coordination": {
+                            "registered_agents": ["agent-a", "agent-b"],
+                            "handoff_mode": handoff_mode,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    todos = read_fixture_todos(state)
+    projection = build_todo_runtime_shadow_projection(
+        goal_id="goal-a", todos=todos, handoff_mode=handoff_mode
+    )
+    initialize_canonical_authority(runtime, "goal-a", projection, state_path=state, provider="file")
+    state.unlink()
+
+    service = ChatActionService(store=ChatActionStore(tmp_path / "actions"), registry_path=registry)
+
+    # 1. Reassign with an accompanying note must NEVER silently drop the note.
+    reassign_with_note = {
+        "action_kind": "todo.update",
+        "summary": "Reassign with note",
+        "normalized_parameters": {
+            "goal_id": "goal-a",
+            "todo_id": "todo_open",
+            "agent_id": "agent-a",
+            "operation": "reassign",
+            "note": "New handoff note",
+        },
+        "context": {},
+        "idempotency_key": f"reassign-with-note-{handoff_mode}",
+    }
+    if handoff_mode == "soft_claim":
+        proposal = service.preview(reassign_with_note)
+        applied = service.apply(proposal["proposal_id"])["proposal"]
+        assert applied["status"] == "applied"
+        updated = records(registry)["todo_open"]
+        assert updated["claimed_by"] == "agent-a"
+        assert updated["note"] == "New handoff note"
+    else:
+        with pytest.raises(LocalCoordinationAuthorityRejection) as exc_info:
+            service.preview(reassign_with_note)
+        assert exc_info.value.code == "handoff_mode_requires_lease"
+        assert records(registry)["todo_open"].get("note") == "Original note"
+
+    # 2. Pure reassign on an unassigned blocked todo succeeds on soft_claim and rejects on hard_lease.
+    reassign_blocked = {
+        "action_kind": "todo.update",
+        "summary": "Reassign blocked task",
+        "normalized_parameters": {
+            "goal_id": "goal-a",
+            "todo_id": "todo_blocked",
+            "agent_id": "agent-a",
+            "operation": "reassign",
+        },
+        "context": {},
+        "idempotency_key": f"reassign-blocked-{handoff_mode}",
+    }
+    if handoff_mode == "soft_claim":
+        proposal = service.preview(reassign_blocked)
+        applied = service.apply(proposal["proposal_id"])["proposal"]
+        assert applied["status"] == "applied"
+        assert records(registry)["todo_blocked"]["claimed_by"] == "agent-a"
+    else:
+        with pytest.raises(LocalCoordinationAuthorityRejection, match="todo claim requires status=open"):
+            service.preview(reassign_blocked)

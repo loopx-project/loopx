@@ -2772,9 +2772,14 @@ test('sync: threads without a session, or with an agent that cannot read history
   assert.equal((await api(`/api/threads/${agy.id}/sync`, { method: 'POST' })).status, 400);
 });
 
-test('sync: unknown upstream Codex thread returns 200 added=0 while real RPC failures stay 500', async () => {
-  // Fake Codex returns RpcError(-32602, "unknown thread") for non-hist session ids on thread/turns/list.
-  const adapter = new CodexAppServerAdapter([process.execPath, join(here, 'fixtures', 'fake-codex.mjs')], {});
+test('sync: unknown upstream Codex thread (-32602 and real app-server -32600) returns 200 added=0 while persisted-rollout and RPC failures stay 500', async () => {
+  // Fake Codex returns RpcError(-32602, "unknown thread"); real codex app-server returns -32600
+  // "thread not loaded: <uuid>" when no rollout exists and "invalid thread id: ..." for synthetic ids.
+  const codexHome = mkdtempSync(join(tmpdir(), 'codex-sync-home-'));
+  const adapter = new CodexAppServerAdapter(
+    [process.execPath, join(here, 'fixtures', 'fake-codex.mjs')],
+    { CODEX_HOME: codexHome },
+  );
   const m = new ThreadManager(store, new Map([['codex', adapter]]), [workdir], new AttachmentStore(dataDir));
   const srv = createHttpServer({ manager: m, token: TOKEN, webDir: null, version: 'test' });
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
@@ -2793,8 +2798,40 @@ test('sync: unknown upstream Codex thread returns 200 added=0 while real RPC fai
     assert.deepEqual(await res.json(), { added: 0, terminalActivity: false });
 
     const origLoadHistory = adapter.loadHistory.bind(adapter);
-    adapter.loadHistory = async () => { throw new RpcError('upstream internal error', -32603); };
     try {
+      // 1. Real app-server -32600 "invalid thread id: ..." -> HTTP 200 added=0.
+      adapter.loadHistory = async () => { throw new RpcError('invalid thread id: goal-synthetic-thread-1', -32600); };
+      const invalidIdRes = await fetch(`${root}/api/threads/${thread.id}/sync`, { method: 'POST', headers: auth });
+      assert.equal(invalidIdRes.status, 200);
+      assert.deepEqual(await invalidIdRes.json(), { added: 0, terminalActivity: false });
+
+      // 2. Real app-server -32600 "thread not loaded: <uuid>" with NO persisted rollout on disk -> HTTP 200 added=0.
+      const missingUuid = '0195f000-0000-7000-8000-000000000001';
+      store.updateThread(thread.id, { agentSessionId: missingUuid });
+      adapter.loadHistory = async () => { throw new RpcError(`thread not loaded: ${missingUuid}`, -32600); };
+      const missingUuidRes = await fetch(`${root}/api/threads/${thread.id}/sync`, { method: 'POST', headers: auth });
+      assert.equal(missingUuidRes.status, 200);
+      assert.deepEqual(await missingUuidRes.json(), { added: 0, terminalActivity: false });
+
+      // 3. Same -32600 "thread not loaded: <uuid>" when a persisted rollout DOES exist on disk -> HTTP 500 (never swallowed).
+      const persistedUuid = '0195f000-0000-7000-8000-000000000002';
+      const sessionsDir = join(codexHome, 'sessions', '2026', '12', '05');
+      mkdirSync(sessionsDir, { recursive: true });
+      writeFileSync(join(sessionsDir, `rollout-2026-12-05T00-00-00-${persistedUuid}.jsonl`), '{}\n');
+      store.updateThread(thread.id, { agentSessionId: persistedUuid });
+      adapter.loadHistory = async () => { throw new RpcError(`thread not loaded: ${persistedUuid}`, -32600); };
+      const corruptedRolloutRes = await fetch(`${root}/api/threads/${thread.id}/sync`, { method: 'POST', headers: auth });
+      assert.equal(corruptedRolloutRes.status, 500);
+
+      // 4. Persisted history readback appends fresh terminal turns cleanly (HTTP 200 added=1).
+      store.updateThread(thread.id, { agentSessionId: 'hist-sync-persisted' });
+      adapter.loadHistory = origLoadHistory;
+      const synced = await fetch(`${root}/api/threads/${thread.id}/sync`, { method: 'POST', headers: auth });
+      assert.equal(synced.status, 200);
+      assert.deepEqual(await synced.json(), { added: 2, terminalActivity: true });
+
+      // 5. Internal RPC failure (-32603) stays HTTP 500.
+      adapter.loadHistory = async () => { throw new RpcError('upstream internal error', -32603); };
       const failed = await fetch(`${root}/api/threads/${thread.id}/sync`, { method: 'POST', headers: auth });
       assert.equal(failed.status, 500);
     } finally {
@@ -2803,6 +2840,7 @@ test('sync: unknown upstream Codex thread returns 200 added=0 while real RPC fai
   } finally {
     await m.shutdown();
     srv.close();
+    rmSync(codexHome, { recursive: true, force: true });
   }
 });
 

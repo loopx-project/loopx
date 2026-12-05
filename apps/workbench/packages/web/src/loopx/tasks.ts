@@ -184,6 +184,29 @@ function parseGroup(raw: unknown, role: TaskRole): TaskGroup {
   return { role, tasks, total, open, done, hiddenOpen: Math.max(0, open - (tasks.length - listedDone)), hiddenDone: Math.max(0, done - listedDone) };
 }
 
+function goalRegisteredAgents(sources: readonly (Raw | null | undefined)[]): string[] | undefined {
+  let hasExplicitSurface = false;
+  const collected: string[] = [];
+  for (const src of sources) {
+    if (!src) continue;
+    if (
+      Object.hasOwn(src, 'coordination') ||
+      Object.hasOwn(src, 'registered_agents') ||
+      Object.hasOwn(src, 'spawn_policy')
+    ) {
+      hasExplicitSurface = true;
+    }
+    const coord = rec(src.coordination);
+    const spawn = rec(src.spawn_policy);
+    collected.push(
+      ...strList(coord.registered_agents),
+      ...strList(src.registered_agents),
+      ...strList(spawn.registered_agents),
+    );
+  }
+  return hasExplicitSurface ? uniqueIds(collected) : undefined;
+}
+
 /** A scoped answer for another Goal, or one with no row for this Goal, is an error, never a guess. */
 export function parseGoalTasks(payload: unknown, goalId: string): GoalTasks {
   const p = rec(payload);
@@ -192,11 +215,9 @@ export function parseGoalTasks(payload: unknown, goalId: string): GoalTasks {
   const row = rows.map(rec).find(item => item.goal_id === goalId && item.status !== 'status_collection_failed');
   if (!row) throw new Error('this Goal is not in the attention queue');
   const rawGoals = Array.isArray(rec(p.run_history).goals) ? rec(p.run_history).goals as unknown[] : [];
-  const goalRow = rawGoals.map(rec).find(g => g.id === goalId);
-  const rawCoord = goalRow ? rec(goalRow.coordination) : null;
-  const registeredAgents = goalRow
-    ? uniqueIds(strList(rawCoord?.registered_agents))
-    : undefined;
+  const rawGoalRow = rawGoals.find(g => rec(g).id === goalId);
+  const goalRow = rawGoalRow ? rec(rawGoalRow) : null;
+  const registeredAgents = goalRegisteredAgents([goalRow, row]);
   return {
     goalId,
     user: parseGroup(row.user_todos, 'user'),

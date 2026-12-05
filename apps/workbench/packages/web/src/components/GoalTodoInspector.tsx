@@ -113,7 +113,7 @@ export function GoalTodoInspector({
     setPending({
       kind,
       decision,
-      agentId: defaultTodoActorAgent(detail, availableAgents),
+      agentId: defaultTodoActorAgent(detail, availableAgents, hasExplicitRegisteredAgents),
       note: '',
       resumeWhen: kind === 'defer' && !detail.resumeWhen && detail.role === 'user' ? nextMorningResumeWhen() : (detail.resumeWhen ?? ''),
       proposal: null,

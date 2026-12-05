@@ -276,6 +276,35 @@ test('parseGoalTasks prefers Goal coordination.registered_agents and honors agen
   assert.deepEqual(emptyRegistered.registeredAgents, []);
   assert.deepEqual(knownAgents(emptyRegistered), []);
 
+  // Omitted coordination / registered_agents / spawn_policy keeps registeredAgents undefined so baseline inference stays intact.
+  const omittedGoal = parseGoalTasks({
+    ...payload([todo('a1', { claimed_by: 'legacy-owner', bound_agent: 'legacy-bound' })], []),
+    run_history: { goals: [{ id: 'g' }] },
+  }, 'g');
+  assert.equal(omittedGoal.registeredAgents, undefined);
+  assert.deepEqual(knownAgents(omittedGoal), ['legacy-bound', 'legacy-owner']);
+
+  // Merge coordination.registered_agents, goal.registered_agents, and spawn_policy.registered_agents (matches Core registered_agent_ids_for_goal).
+  const spawnRegistered = parseGoalTasks({
+    ...payload([todo('a1', { claimed_by: null })], []),
+    run_history: {
+      goals: [{
+        id: 'g',
+        coordination: { registered_agents: ['worker-a'] },
+        registered_agents: ['worker-b'],
+        spawn_policy: { registered_agents: ['worker-s', 'worker-a'] },
+      }],
+    },
+  }, 'g');
+  assert.deepEqual(spawnRegistered.registeredAgents, ['worker-a', 'worker-b', 'worker-s']);
+  assert.deepEqual(knownAgents(spawnRegistered), ['worker-a', 'worker-b', 'worker-s']);
+
+  // Explicitly empty registry must not fall back to stale boundAgent or blocksAgent.
+  assert.equal(defaultTodoActorAgent({ role: 'agent', owner: null, boundAgent: 'former-worker' }, [], true), '');
+  assert.equal(defaultTodoActorAgent({ role: 'user', taskClass: 'user_gate', blocksAgent: 'former-worker', boundAgent: 'former-worker' }, [], true), '');
+  // Legacy omitted registry retains boundAgent compatibility.
+  assert.equal(defaultTodoActorAgent({ role: 'agent', owner: null, boundAgent: 'former-worker' }, []), 'former-worker');
+
   assert.equal(classifyTodoScopeError("Todo update is outside the actor's registered owner/binding scope. Resolve and retry."), 'actor_scope');
   assert.equal(classifyTodoScopeError("claimed_by is not registered for this goal. Resolve and retry."), 'actor_scope');
   assert.equal(classifyTodoScopeError("Todo is bound to another agent. Resolve and retry."), 'actor_scope');

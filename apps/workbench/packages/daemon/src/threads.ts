@@ -2536,10 +2536,18 @@ export class ThreadManager {
   /** How many hub-only turns may be skipped while matching the agent's history. See syncThread. */
   private static readonly SYNC_SKIP_TOLERANCE = 3;
 
-  private static isUnknownUpstreamSessionError(err: unknown): boolean {
-    return err instanceof RpcError
-      && err.code === -32602
-      && /\b(?:unknown thread|session not found|no such thread)\b/i.test(err.message);
+  private static isUnknownUpstreamSessionError(err: unknown): 'definitive' | 'check_location' | false {
+    if (!(err instanceof RpcError)) return false;
+    if (err.code === -32602 && /\b(?:unknown thread|session not found|no such thread)\b/i.test(err.message)) {
+      return 'definitive';
+    }
+    if (err.code === -32600 && /^invalid thread id:/i.test(err.message)) {
+      return 'definitive';
+    }
+    if (err.code === -32600 && /^thread not loaded:/i.test(err.message)) {
+      return 'check_location';
+    }
+    return false;
   }
 
   /**
@@ -2581,8 +2589,15 @@ export class ThreadManager {
     try {
       agentTurns = await adapter.loadHistory(thread.agentSessionId, thread.cwd);
     } catch (err) {
-      if (ThreadManager.isUnknownUpstreamSessionError(err)) {
+      const unknown = ThreadManager.isUnknownUpstreamSessionError(err);
+      if (unknown === 'definitive') {
         return { added: 0, terminalActivity: this.view(thread).terminalActivity };
+      }
+      if (unknown === 'check_location' && adapter.sessionLocation) {
+        const location = await adapter.sessionLocation(thread.agentSessionId, thread.cwd).catch(() => null);
+        if (location && location.sessionPath === null) {
+          return { added: 0, terminalActivity: this.view(thread).terminalActivity };
+        }
       }
       throw err;
     }
