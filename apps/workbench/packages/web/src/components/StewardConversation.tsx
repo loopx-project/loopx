@@ -185,7 +185,11 @@ export function StewardConversation({
       setMessages(deferSessionOpen ? [] : null);
       showTurn(null);
     }
-    if (deferSessionOpen || openingSession.current || coreDown || (sessionRef.current && openedFor.current === token)) return;
+    if (deferSessionOpen) {
+      if (!sessionRef.current && !turnRef.current) setMessages(current => current === null ? [] : current);
+      return;
+    }
+    if (openingSession.current || coreDown || (sessionRef.current && openedFor.current === token)) return;
     let alive = true;
     const controller = new AbortController();
     setError(null);

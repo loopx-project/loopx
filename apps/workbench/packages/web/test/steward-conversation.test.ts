@@ -672,3 +672,42 @@ test('retry a lost POST receipt with the same identity only for the restored dra
     else Reflect.deleteProperty(globalThis, 'location');
   }
 });
+
+test('deferring session open while a session open is pending clears the loading hint and shows the greeting', async () => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async (input) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return new Promise<Response>(() => {});
+    throw new Error(`unexpected request: ${path}`);
+  };
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardConversation, {
+        token: 'steward-token',
+        failure: null,
+        deferSessionOpen: false,
+      }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-hint' }).length, 1);
+
+    await act(async () => {
+      renderer!.update(createElement(StewardConversation, {
+        token: 'steward-token',
+        failure: null,
+        deferSessionOpen: true,
+      }));
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-hint' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-greeting' }).length, 1);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+  }
+});

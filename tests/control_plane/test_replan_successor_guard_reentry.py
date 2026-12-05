@@ -78,7 +78,7 @@ def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, *, 
         # This fixture inspects the authority decision; checkpoint tests cover
         # presentation and follow its captured reader to the delivered policy.
         if args[:2] == ("quota", "should-run") and not any(
-            arg == "--context-delivery" or arg.startswith("--context-delivery=") for arg in args
+            arg in {"--context-delivery", "--scheduler-observation"} or arg.startswith("--context-delivery=") for arg in args
         ):
             args = (*args, "--context-delivery", "off")
         result = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry),

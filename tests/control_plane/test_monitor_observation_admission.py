@@ -403,6 +403,7 @@ def test_completed_advancement_retains_auxiliary_monitor_admission(
         assert "The auxiliary Monitor poll is committed. Settle the original advancement" in guidance
         assert "record quota monitor-poll" not in guidance
         assert resume["next_step"]["vision_authoring"] == original_writeback["vision_authoring"]
+        assert "An already committed Monitor poll" not in resume["next_step"]["precondition"]
 
         def parsed_closeout(step):
             command = step["semantic_closeout_command_template"].replace(
