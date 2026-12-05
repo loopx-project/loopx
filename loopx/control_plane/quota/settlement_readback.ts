@@ -1,5 +1,6 @@
 import { isAbsolute, join } from "node:path";
 import {isDeepStrictEqual} from "node:util";
+import {ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import {EXECUTION_LOSS_CLOSEOUT_SCHEMA, isExecutionLossCloseout} from "./execution_loss_closeout_record.ts";
 
@@ -1526,8 +1527,15 @@ function readQuotaSettlementFromRequest(
     writebackRun.classification === "execution_loss_closeout" ||
     writebackRun.execution_loss_closeout !== undefined || writebackRun.execution_loss_commit !== undefined ||
     jsonObject(writebackRun.blocked_retry)?.schema_version === EXECUTION_LOSS_CLOSEOUT_SCHEMA);
-  const originalPreparedReceipt = executionLoss || includeOriginalPreparedReceipt
+  const readsNextActionBasis = identity.binding_kind === "todo" &&
+    typeof request.refresh_retry?.mutation?.next_action === "string";
+  const originalPreparedReceipt = executionLoss || includeOriginalPreparedReceipt || readsNextActionBasis
     ? heartbeatValidationEvent(events, heartbeatReceipt, identity) : null;
+  const nextActionBasis = readsNextActionBasis && originalPreparedReceipt
+    ? details(originalPreparedReceipt).admission_next_action_basis : undefined;
+  if (nextActionBasis !== undefined && (typeof nextActionBasis !== "string" || !ENVELOPED_SHA256_PATTERN.test(nextActionBasis))) {
+    throw new EffectRuntimeRequestError("Turn admission Next Action basis is malformed", "malformed_settlement_state");
+  }
   if (executionLoss && writebackRun !== null) {
     const closeout = jsonObject(writebackRun.execution_loss_closeout);
     const commit = jsonObject(writebackRun.execution_loss_commit);
@@ -1720,6 +1728,7 @@ function readQuotaSettlementFromRequest(
     ...(includeOriginalPreparedReceipt && originalPreparedReceipt &&
       heartbeatPreparedWorkAdmission(originalPreparedReceipt, identity)
       ? {original_prepared_receipt: originalPreparedReceipt} : {}),
+    ...(nextActionBasis === undefined ? {} : {admission_next_action_basis: nextActionBasis}),
     ...(preparedLease === null ? {} : {prepared_lease: preparedLease}),
     ...(receiptDetails.prepared_lease_required === true ? {prepared_lease_required: true} : {}),
     admission_recorded_at: typeof admissionReceipt?.recorded_at === "string"
