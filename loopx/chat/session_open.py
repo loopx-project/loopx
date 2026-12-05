@@ -379,6 +379,8 @@ class ChatSessionLifecycleMixin:
     ) -> ChatRuntimeAdapter:
         return ACPStdioAdapter.start(
             command=command, work_dir=work_dir,
+            # The endpoint contract specifies stdio, including cwd mapping and resume.
+            allow_oar=False,
             **({"agent_work_dir": agent_work_dir} if agent_work_dir is not None else {}),
             resume_thread_id=resume_thread_id, startup_timeout_sec=self.acp_startup_timeout_sec,
             idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec,

@@ -226,8 +226,13 @@ async function handleMethod(
         requireNonEmptyString(params.session_key, "session_key"),
         requireNonEmptyString(params.input_id, "input_id"),
       );
-    case "oar.abort":
-      return hub.abortTurn(requireNonEmptyString(params.session_key ?? params.sessionKey, "session_key"));
+    case "oar.abort": {
+      const expectedTurnId = params.expected_turn_id !== undefined ? params.expected_turn_id : params.expectedTurnId;
+      return hub.abortTurn(
+        requireNonEmptyString(params.session_key ?? params.sessionKey, "session_key"),
+        expectedTurnId === undefined ? undefined : requireNonEmptyString(expectedTurnId, "expected_turn_id"),
+      );
+    }
     case "oar.stop_task":
       return hub.stopTask(
         requireNonEmptyString(params.session_key ?? params.sessionKey, "session_key"),

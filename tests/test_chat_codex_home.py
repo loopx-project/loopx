@@ -362,3 +362,68 @@ def test_http_resume_keeps_the_exact_original_session_and_actionable_failure(tmp
         server.shutdown()
         thread.join(5)
         server.server_close()
+
+
+@pytest.mark.parametrize("home_setting", [None, "CODEX_HOME", "LOOPX_CHAT_CODEX_HOME"])
+def test_public_project_chat_pins_codex_account_across_oar_open_and_native_resume(tmp_path, monkeypatch, home_setting):
+    from unittest.mock import Mock
+
+    from loopx.capabilities.native_chat.project_context import ChatProjectContexts
+    from loopx.hosts.oar_client import OarSessionClient
+    from test_chat_agent import _FakeAppServerProcess, _stub_app_server_process
+
+    home = tmp_path / "user"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("LOOPX_CHAT_CODEX_HOME", raising=False)
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+    if home_setting:
+        # An explicit operator selection stays on its native transport even for the same path.
+        monkeypatch.setenv(home_setting, str(home / ".codex"))
+    project = tmp_path / "project"
+    project.mkdir()
+    contexts = ChatProjectContexts([project])
+    store = ChatSessionStore(tmp_path / "store")
+    runtime = ChatRuntimeController(store=store, codex_bin=sys.executable, project_contexts=contexts)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "changed-after-startup"))
+    monkeypatch.setenv("OPENVIKING_API_KEY", "fixture")
+    client = Mock(spec=OarSessionClient)
+    client.open_session.return_value = {"session_key": "shared-core", "native_session_id": "original-thread"}
+    monkeypatch.setattr("loopx.chat.oar_codex_chat.default_oar_client", lambda: client)
+    monkeypatch.setattr("loopx.chat.oar_codex_chat._codex_binary_supports_oar", lambda _binary: True)
+    direct = _FakeAppServerProcess(thread_id="original-thread", model_provider="current-provider",
+                                   config_response={"config": {"model_provider": "current-provider"}})
+    if home_setting:
+        # Fresh native threads are materialized with thread/name/set after thread/start.
+        direct.stdout.seek(0, os.SEEK_END)
+        direct.stdout.write(json.dumps({"id": 3, "result": {}}) + "\n")
+        direct.stdout.seek(0)
+    launches = []
+    _stub_app_server_process(monkeypatch, direct, launched=launches)
+    try:
+        row, _ = runtime.open_session(goal_id=None, agent_id="codex", work_dir=project, objective="",
+                                      mode="new", project_ref=contexts.available()[0]["project_ref"])
+        assert row["codex_home"] == str(home / ".codex")
+        assert row["upstream_thread_id"] == "original-thread"
+        adapter = runtime.adapters[row["session_id"]]
+        if home_setting:
+            client.open_session.assert_not_called()
+            assert adapter.session.process is direct
+        else:
+            assert adapter.session._oar_session_key == "shared-core"
+            assert not launches
+            opened = client.open_session.call_args.args[0]
+            assert opened["env"]["CODEX_HOME"] == row["codex_home"]
+            assert opened["env"]["OPENVIKING_API_KEY"] is None
+            runtime.adapters.pop(row["session_id"]).close_session()
+            restored = runtime.resume_session(session_id=row["session_id"], work_dir=project, objective="")
+            assert restored["upstream_thread_id"] == row["upstream_thread_id"]
+            requests = [json.loads(line) for line in direct.stdin.getvalue().splitlines()]
+            resume, = [r["params"] for r in requests if r["method"] == "thread/resume"]
+            assert resume["threadId"] == "original-thread" and resume["modelProvider"] == "current-provider"
+            assert all(r["method"] != "thread/start" for r in requests)
+            client.open_session.assert_called_once()
+        assert len(launches) == 1 and launches[0]["env"]["CODEX_HOME"] == row["codex_home"]
+    finally:
+        runtime.close()

@@ -100,6 +100,7 @@ def is_ordinary_oar_codex_chat_eligible(
     answer_review_context: Mapping[str, Any] | None,
     owner_git_write: bool,
     codex_home: Path | None,
+    implicit_codex_home: Path | None = None,
     compatibility_catalog_path: Path | None,
     fork_thread_id: str | None,
     account_runtime_root: Path | None,
@@ -128,7 +129,7 @@ def is_ordinary_oar_codex_chat_eligible(
             metadata_review_context is not None,
             answer_review_context is not None,
             owner_git_write,
-            codex_home is not None,
+            codex_home is not None and codex_home != implicit_codex_home,
             compatibility_catalog_path is not None,
             fork_thread_id is not None,
             bool(host_config),
@@ -148,6 +149,7 @@ def start_oar_codex_chat_session(
     *,
     resolved_binary: str,
     root: Path,
+    runtime_home: Path,
     goal_id: str | None,
     objective: str,
     selected_sandbox: str,
@@ -177,7 +179,10 @@ def start_oar_codex_chat_session(
         ),
     }
     if oar_runtime_id == "codex":
+        from ..capabilities.steward_memory.runtime import OPENVIKING_SCRUB_ENV_KEYS
+
         open_params["executablePath"] = resolved_binary
+        open_params["env"] = {**dict.fromkeys(OPENVIKING_SCRUB_ENV_KEYS), "CODEX_HOME": str(runtime_home)}
     if resume_thread_id:
         open_params["resume"] = resume_thread_id
     elif thread_name and oar_runtime_id != "scripted":
@@ -580,12 +585,21 @@ def steer_oar_codex_chat(
     return confirmed_turn_id
 
 
-def interrupt_oar_codex_chat(session: Any) -> None:
-    if session._oar_client is not None and session._oar_session_key is not None:
-        try:
-            session._oar_client.abort(session._oar_session_key)
-        except Exception:
-            pass
+def interrupt_oar_codex_chat(session: Any, turn_id: str | None) -> None:
+    target = turn_id or session.current_turn_id
+    if not target:
+        return
+    # Chat publishes the turn ID before prompt dispatch. The control socket
+    # can arrive first; retry only while the selected prompt is still in flight.
+    deadline = time.monotonic() + session.response_timeout_sec
+    while session.current_turn_id == target:
+        reply = session._oar_client.abort(session._oar_session_key, expected_turn_id=target)
+        outcome = reply.get("outcome") or {}
+        if outcome.get("kind") == "accepted":
+            return
+        if outcome.get("code") != "no_active_turn" or time.monotonic() >= deadline:
+            raise session._runtime_error("OAR could not confirm cancellation of the selected Codex turn.")
+        time.sleep(0.025)
 
 
 def healthcheck_oar_codex_chat(session: Any) -> bool:

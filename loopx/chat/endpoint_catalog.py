@@ -56,6 +56,10 @@ def oar_chat_endpoints(*, include_unavailable: bool = False) -> list[dict[str, A
         readiness = _executable_readiness(spec["executable"])
         if not include_unavailable and readiness.get("available") is not True:
             continue
+        # Core Chat opens these runtimes read-only. Their native tools currently
+        # have no verified read-only mode, even when the executable is installed.
+        if readiness["available"]:
+            readiness.update(available=False, unavailable_reason="oar_read_only_unavailable")
         rows.append(
             {
                 "agent_id": spec["agent_id"],

@@ -276,11 +276,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.project_contexts = project_contexts or project_context_policy.ChatProjectContexts([])
         self.codex_bin = codex_bin
         # Capture once; the service's startup environment is not session identity.
-        self.codex_home = Path(
-            os.environ.get("LOOPX_CHAT_CODEX_HOME")
-            or os.environ.get("CODEX_HOME")
-            or "~/.codex"
-        ).expanduser().resolve()
+        configured_home = os.environ.get("LOOPX_CHAT_CODEX_HOME") or os.environ.get("CODEX_HOME")
+        self.codex_home = Path(configured_home or "~/.codex").expanduser().resolve()
+        self.implicit_codex_home = None if configured_home else self.codex_home
         self.claude_bin, self.kiro_cli_bin = claude_bin, kiro_cli_bin
         self.acp_startup_timeout_sec = startup_timeout_sec
         self.startup_timeout_sec = 30.0 if startup_timeout_sec is None else startup_timeout_sec

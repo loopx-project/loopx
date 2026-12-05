@@ -1034,8 +1034,11 @@ class OarSessionClient:
     def withdraw(self, session_key: str, input_id: str) -> dict[str, object]:
         return self.call("oar.withdraw", {"session_key": session_key, "input_id": input_id})
 
-    def abort(self, session_key: str) -> dict[str, object]:
-        return self._call_control("oar.abort", {"session_key": session_key})
+    def abort(self, session_key: str, *, expected_turn_id: str | None = None) -> dict[str, object]:
+        params = {"session_key": session_key}
+        if expected_turn_id is not None:
+            params["expected_turn_id"] = expected_turn_id
+        return self._call_control("oar.abort", params)
 
     def answer_question(
         self,

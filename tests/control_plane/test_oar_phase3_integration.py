@@ -32,7 +32,7 @@ from loopx.cli_commands.opencode2_goal_worker import (
     register_opencode2_goal_worker_command,
 )
 from loopx.control_plane.turn_driver.codex_cli import run_codex_cli_host
-from loopx.hosts.oar_client import OarSessionClient
+from loopx.hosts.oar_client import OarHostError, OarSessionClient
 from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
 from tests.capabilities.test_native_child_receipts import AGENT, GOAL, TURN, _admit
 from tests.test_loopx_turn_codex_cli import _request
@@ -860,6 +860,13 @@ def test_codex_chat_oar_steer_enforces_expected_turn_id_and_rejects_stale_target
         with pytest.raises(CodexChatAgentError) as mismatch_exc:
             session.steer("wrong target", expected_turn_id="oar-turn-stale-999")
         assert mismatch_exc.value.error_code == "steer_turn_mismatch"
+
+        # A delayed stop from the previous turn cannot interrupt this prompt.
+        session.interrupt("oar-turn-stale-999")
+        assert session._oar_session_key is not None
+        with pytest.raises(OarHostError) as stale_abort:
+            client.abort(session._oar_session_key, expected_turn_id="oar-turn-stale-999")
+        assert stale_abort.value.code == "oar_turn_mismatch"
 
         # Matching active turn ID succeeds and returns exact confirmed turn_id.
         confirmed = session.steer("focus on edge cases", expected_turn_id=active_turn_id)
