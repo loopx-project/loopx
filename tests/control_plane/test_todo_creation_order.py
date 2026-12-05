@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -35,7 +37,16 @@ def _loopx(runtime: Path, project: Path, *arguments: str, created_at: str | None
     return result.stdout
 
 
-def _goal(tmp_path: Path, created_at: list[str | None]) -> tuple[Path, Path]:
+def _goal(
+    tmp_path: Path,
+    created_at: list[str | None],
+    *,
+    steps: list[str] | None = None,
+    operation_ids: list[str] | None = None,
+) -> tuple[Path, Path, list[str]]:
+    chosen = list(STEPS if steps is None else steps)
+    if len(created_at) != len(chosen) or (operation_ids is not None and len(operation_ids) != len(chosen)):
+        raise AssertionError("creation times and operation ids must align with steps")
     project, runtime = tmp_path / "project", tmp_path / "runtime"
     project.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=project, check=True)
@@ -44,14 +55,23 @@ def _goal(tmp_path: Path, created_at: list[str | None]) -> tuple[Path, Path]:
            "--adapter-status", "connected-read-only")
     _loopx(runtime, project, "register-agent", "--goal-id", "order-goal", "--agent-id", "dev-a",
            "--require-new", "--execute")
-    for step, instant in zip(STEPS, created_at):
+    for index, step in enumerate(chosen):
+        identity = ("--operation-id", operation_ids[index]) if operation_ids is not None else ()
         _loopx(runtime, project, "todo", "add", "--goal-id", "order-goal", "--project", ".",
                "--role", "agent", "--claimed-by", "dev-a", "--task-class", "advancement_task",
-               "--action-kind", "implement", "--text", f"[P1] {step}", "--execute", created_at=instant)
-    return project, runtime
+               "--action-kind", "implement", "--text", f"[P1] {step}", "--execute", *identity,
+               created_at=created_at[index])
+    return project, runtime, chosen
 
 
-def _orders(project: Path, runtime: Path) -> tuple[list[str], list[str], str, list[str]]:
+def _reader_argv(command: str) -> list[str]:
+    # The quota reader is a host shell command. POSIX quoting (shlex.join) keeps
+    # a runtime path that contains spaces as one argument; str.split does not.
+    argv = shlex.split(command) if os.name == "posix" else command.split()
+    return [sys.executable, *argv[1:]]
+
+
+def _orders(project: Path, runtime: Path, steps: list[str]) -> tuple[list[str], list[str], str, list[str]]:
     listed = json.loads(_loopx(runtime, project, "--format", "json", "todo", "list", "--goal-id", "order-goal"))
     assert listed["source"] == "sqlite_v0"
     titles = [todo["title"] for todo in listed["todos"]]
@@ -60,7 +80,7 @@ def _orders(project: Path, runtime: Path) -> tuple[list[str], list[str], str, li
     quota = json.loads(_loopx(runtime, project, "--format", "json", "quota", "should-run",
                               "--goal-id", "order-goal", "--agent-id", "dev-a", "--runtime-profile", "codex_cli"))
     reader = subprocess.run(
-        [sys.executable, *quota["first_read_command"].split()[1:]],
+        _reader_argv(quota["first_read_command"]),
         cwd=project, capture_output=True, text=True, timeout=120,
         env={**os.environ, "LOOPX_USAGE_PING": "0"},
     )
@@ -70,7 +90,7 @@ def _orders(project: Path, runtime: Path) -> tuple[list[str], list[str], str, li
 
     _loopx(runtime, project, "refresh-state", "--goal-id", "order-goal", "--project", ".")
     state = (project / ".loopx" / "goals" / "order-goal" / "ACTIVE_GOAL_STATE.md").read_text(encoding="utf-8")
-    projected = sorted(STEPS, key=lambda step: state.index(f"[P1] {step}"))
+    projected = sorted(steps, key=lambda step: state.index(f"[P1] {step}"))
     return titles, ids, selected.group(1), projected
 
 
@@ -88,10 +108,58 @@ def test_creation_order_keeps_microseconds_within_one_millisecond(tmp_path: Path
     # The creation path stores microseconds. Distinct instants inside one
     # millisecond must order the same way for the list, quota and Markdown.
     instants = [f"2026-12-03T16:48:27.000{micro}+08:00" for micro in (100, 250, 400, 550, 700, 900)]
-    titles, ids, selected, projected = _orders(*_goal(tmp_path, instants))
-    by_title = dict(zip(titles, ids))
-    creation_ids = [by_title[step] for step in STEPS]
-    assert creation_ids != sorted(creation_ids), "fixture must use ids that disagree with creation order"
+    titles, _, selected, projected = _orders(*_goal(tmp_path, instants))
     assert titles == STEPS
     assert selected == STEPS[0]
     assert projected == STEPS
+
+
+def test_same_millisecond_creation_order_beats_reversed_todo_ids(tmp_path: Path) -> None:
+    # These operation ids hash to Todo ids in the opposite order of the two
+    # production microsecond timestamps below. Id order would list the later
+    # write first; list, quota and Markdown must keep the earlier instant first.
+    steps = ["step 1 of the export", "step 2 of the export"]
+    operation_ids = ["op-7101", "op-10529"]
+    instants = ["2026-12-03T16:48:27.000100+08:00", "2026-12-03T16:48:27.000900+08:00"]
+    expected = ["todo_" + hashlib.sha256(operation.encode()).hexdigest()[:24] for operation in operation_ids]
+    assert expected == sorted(expected, reverse=True)
+    titles, ids, selected, projected = _orders(*_goal(
+        tmp_path, instants, steps=steps, operation_ids=operation_ids,
+    ))
+    assert ids == expected
+    assert titles == steps
+    assert selected == steps[0]
+    assert projected == steps
+
+
+def test_quota_reader_keeps_a_path_that_contains_spaces(tmp_path: Path) -> None:
+    if os.name != "posix":
+        import pytest
+        pytest.skip("POSIX shell quoting")
+    spaced = tmp_path / "goal root"
+    spaced.mkdir()
+    titles, _, selected, projected = _orders(*_goal(spaced, [None] * len(STEPS)))
+    assert titles == STEPS
+    assert selected == STEPS[0]
+    assert projected == STEPS
+
+
+def test_creation_time_fallbacks_match_the_read_codec() -> None:
+    # Same fixture the TypeScript read assigns positions for: one instant in two
+    # spellings, then missing, blank, invalid, and non-string values. Markdown
+    # orders that as time, then todo_id.
+    from loopx.control_plane.todos.machine_section_projection import _record_sort_key
+
+    records = [
+        {"todo_id": "todo_f", "created_at": 123},
+        {"todo_id": "todo_e", "created_at": "   "},
+        {"todo_id": "todo_d", "created_at": "not a time"},
+        {"todo_id": "todo_c"},
+        {"todo_id": "todo_b", "created_at": "2026-12-03T17:00:00+08:00"},
+        {"todo_id": "todo_a", "created_at": "  2026-12-03T09:00:00Z  "},
+        {"todo_id": "todo_ffff", "created_at": "2026-12-03T16:48:27.000100+08:00"},
+        {"todo_id": "todo_0000", "created_at": "2026-12-03T16:48:27.000900+08:00"},
+    ]
+    assert [row["todo_id"] for row in sorted(records, key=_record_sort_key)] == [
+        "todo_ffff", "todo_0000", "todo_a", "todo_b", "todo_c", "todo_d", "todo_e", "todo_f",
+    ]

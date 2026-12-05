@@ -230,13 +230,19 @@ function createdAtMicros(value: JsonObject): bigint | null {
   return typeof value.created_at === "string" ? parseTodoTimestampMicros(value.created_at.trim()) : null;
 }
 
+function creationTodoId(value: JsonObject): string {
+  return typeof value.todo_id === "string" ? value.todo_id : "";
+}
+
 /**
  * Display positions in creation order. Providers store Todos by `todo_id`, a
  * content hash, so the stored order says nothing about the order in which a
  * planner wrote equal-priority steps. `created_at` carries microseconds and
  * mixed UTC offsets, so it is compared as an exact instant through the shared
  * Todo timestamp codec (the Markdown projection uses its Python peer).
- * Missing or invalid times sort last; equal instants keep stored order.
+ * Missing or invalid times sort last. Equal instants and unusable times then
+ * break ties by `todo_id`, the same fallback as that projection; a duplicate
+ * id keeps stored order.
  */
 function creationPositions(values: JsonObject[]): number[] {
   const created = values.map(createdAtMicros);
@@ -247,7 +253,8 @@ function creationPositions(values: JsonObject[]): number[] {
       if (b === null) return -1;
       return a < b ? -1 : 1;
     }
-    return left - right;
+    return authorityUnicodeCompare(creationTodoId(values[left]!), creationTodoId(values[right]!))
+      || left - right;
   });
   const positions = new Array<number>(values.length);
   order.forEach((offset, rank) => { positions[offset] = rank + 1; });
