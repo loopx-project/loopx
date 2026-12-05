@@ -563,17 +563,18 @@ function reconcileInFlightDispatchFromRecords(
   return outcome?.kind === "completed" ? "completed" : "uncertain";
 }
 
+function goalWorkerRuntime(id: string) {
+  const runtime = id === "scripted" ? id : resolveOarRuntimeId(id);
+  if (!runtime) throw new Error(`Unsupported OAR runtime '${id}' for goal worker`);
+  return runtime;
+}
+
 export async function runOarGoalWorker(
   options: RunOarGoalWorkerOptions,
 ): Promise<RunOarGoalWorkerResult> {
   const now = options.now ?? (() => Date.now());
   const sleepImpl = options.sleepImpl ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
-  const rawRuntime = options.runtimeId ?? "opencode";
-  const isScripted = rawRuntime === "scripted";
-  const resolvedRuntime = isScripted ? "scripted" : resolveOarRuntimeId(rawRuntime);
-  if (!resolvedRuntime) {
-    throw new Error(`Unsupported OAR runtime '${rawRuntime}' for goal worker`);
-  }
+  let resolvedRuntime = goalWorkerRuntime(options.runtimeId ?? "codex");
   const store =
     options.stateStore ??
     createGoalWorkerStateStore({ root: options.stateDir, now });
@@ -678,6 +679,17 @@ export async function runOarGoalWorker(
 
   try {
     const existing = await store.read(options.goalId);
+    // A native session ID belongs to the runtime that issued it, including
+    // checkpoints written before Codex became the default for new workers.
+    if (existing?.nativeSessionId || existing?.inFlightDispatch) {
+      const boundRuntime = goalWorkerRuntime(existing.runtimeId);
+      if (options.runtimeId && resolvedRuntime !== boundRuntime) {
+        throw new Error(`The saved Goal session belongs to '${boundRuntime}'; resume it with that runtime.`);
+      }
+      resolvedRuntime = boundRuntime;
+    } else if (options.sessionId && !options.runtimeId) {
+      throw new Error("--runtime is required to attach a native --session-id without a saved runtime binding");
+    }
     const state: GoalWorkerState = existing
       ? {
           ...existing,
@@ -1167,7 +1179,7 @@ export async function runOarGoalWorker(
 export function parseOarGoalWorkerArgs(argv: readonly string[]): {
   readonly goalId?: string;
   readonly directory?: string;
-  readonly runtimeId: string;
+  readonly runtimeId?: string;
   readonly agentId?: string;
   readonly registryPath?: string;
   readonly sessionId?: string;
@@ -1186,7 +1198,7 @@ export function parseOarGoalWorkerArgs(argv: readonly string[]): {
   const availableCapabilities: string[] = [];
   let goalId: string | undefined;
   let directory: string | undefined;
-  let runtimeId = "opencode";
+  let runtimeId: string | undefined;
   let agentId: string | undefined;
   let registryPath: string | undefined;
   let sessionId: string | undefined;
@@ -1314,7 +1326,7 @@ async function main(): Promise<void> {
   const args = parseOarGoalWorkerArgs(process.argv.slice(2));
   if (args.help || !args.goalId || !args.directory) {
     process.stdout.write(
-      "usage: goal_worker.ts --goal-id <id> --directory <dir> [--runtime opencode|pi|codex|dsh|claude|...]\n",
+      "usage: goal_worker.ts --goal-id <id> --directory <dir> [--runtime <id>] (new OAR workers default to codex with workspace-write)\n",
     );
     return;
   }

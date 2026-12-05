@@ -161,7 +161,7 @@ def test_opencode2_goal_worker_cli_routes_oar_engine_while_keeping_api_default(
         ["opencode2-goal-worker", "--goal-id", "g1", "--directory", "/tmp"]
     )
     assert default_parsed.engine == "api"
-    assert default_parsed.runtime == "opencode"
+    assert default_parsed.runtime is None
 
     oar_parsed = parser.parse_args(
         [
@@ -406,6 +406,7 @@ def _write_fake_direct_codex_app_server(tmp_path: Path, log_path: Path) -> Path:
         "                          'private_keys': [k for k in private_keys if k in os.environ]}), file=fh)\n"
         "if '--version' in sys.argv: record('version'); print('codex-cli 0.170.0'); sys.exit()\n"
         "if '--help' in sys.argv: record('help'); print('Usage: codex app-server'); sys.exit()\n"
+        "record('launch', sys.argv[1:])\n"
         "for raw in sys.stdin:\n"
         "    line = raw.strip()\n"
         "    if not line:\n"
@@ -437,6 +438,48 @@ def _write_fake_direct_codex_app_server(tmp_path: Path, log_path: Path) -> Path:
     )
     os.chmod(script, 0o755)
     return script
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses executable probe fixtures")
+def test_default_oar_goal_worker_dispatches_a_workspace_scoped_turn(tmp_path, monkeypatch):
+    import subprocess
+
+    quota = tmp_path / "quota"
+    decision = {"ok": True, "should_run": True, "scheduler_hint": {"action": "run_now"}}
+    quota.write_text(f"#!{sys.executable}\nprint({json.dumps(decision)!r})\n")
+    quota.chmod(0o755)
+    monkeypatch.setenv("LOOPX_BIN", str(quota))
+    log = tmp_path / "native.jsonl"
+    binary = _write_fake_direct_codex_app_server(tmp_path, log)
+    monkeypatch.setenv("OAR_CODEX_BIN", str(binary))
+    opencode = tmp_path / "opencode"
+    opencode.write_text(f"#!{sys.executable}\nimport sys\nprint('opencode v2.2.7' if '--version' in sys.argv else 'OpenCode command line interface')\n")
+    opencode.chmod(0o755)
+    monkeypatch.setenv("OAR_OPENCODE_BIN", str(opencode))
+    argv = [sys.executable, "-m", "loopx.entrypoint", "--format", "json", "opencode2-goal-worker",
+            "--engine", "oar", "--goal-id", "worker-default", "--directory", str(tmp_path),
+            "--state-dir", str(tmp_path / "state"), "--task-body", "Read the task", "--max-turns", "1"]
+    run = subprocess.run(argv, capture_output=True, text=True, timeout=20)
+    assert run.returncode == 0, run.stdout + run.stderr
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [row["method"] for row in records].count("turn/start") == 1
+    result = json.loads(run.stdout)["result"]
+    assert (result["runtimeId"], result["turns"]) == ("codex", 1)
+    launch_args = next(row["params"] for row in records if row["method"] == "launch")
+    assert 'sandbox_mode="workspace-write"' in launch_args
+    assert 'approval_policy="never"' in launch_args
+
+    # A saved native session keeps its original runtime on upgrade.
+    state_file, = (tmp_path / "state").glob("*.json")
+    saved = json.loads(state_file.read_text())
+    saved["runtimeId"] = "opencode"
+    state_file.write_text(json.dumps(saved))
+    resumed = subprocess.run(argv, capture_output=True, text=True, timeout=20)
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert json.loads(resumed.stdout)["result"]["runtimeId"] == "opencode"
+    mismatch = subprocess.run([*argv, "--runtime", "codex"], capture_output=True, text=True, timeout=20)
+    assert mismatch.returncode == 1 and "belongs to 'opencode'" in mismatch.stdout
+    assert json.loads(state_file.read_text())["nativeSessionId"] == result["sessionId"]
 
 
 @pytest.mark.parametrize("home_variable", [None, "CODEX_HOME", "LOOPX_CHAT_CODEX_HOME"])

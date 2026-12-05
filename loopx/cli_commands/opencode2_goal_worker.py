@@ -88,8 +88,7 @@ def register_opencode2_goal_worker_command(
     )
     parser.add_argument(
         "--runtime",
-        default="opencode",
-        help="OAR runtime id when --engine oar is selected (default: opencode).",
+        help="OAR runtime. New workers default to Codex with workspace-write. Resume uses the saved runtime.",
     )
     parser.add_argument("--model", help="Optional model override when --engine oar is selected.")
     parser.add_argument(
@@ -118,9 +117,9 @@ def handle_opencode2_goal_worker_command(
             args.goal_id,
             "--directory",
             args.directory,
-            "--runtime",
-            str(getattr(args, "runtime", "opencode") or "opencode"),
         ]
+        if args.runtime:
+            node_args += ["--runtime", args.runtime]
         model = getattr(args, "model", None)
         if model:
             node_args += ["--model", str(model)]
