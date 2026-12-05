@@ -693,7 +693,7 @@ class ACPStdioAdapter:
             )
         except OarHostError as exc:
             if exc.code == "oar_prompt_timeout" or exc.failure_kind == "executor_timeout":
-                self.interrupt_turn()
+                # The streaming client has already handled cancellation for this turn.
                 hard_expired = self.hard_timeout_sec is not None and time.monotonic() - started_at >= self.hard_timeout_sec
                 error_code = "hard_timeout" if hard_expired else "idle_timeout"
                 summary = "ACP Chat turn reached its hard time limit." if hard_expired else "ACP Chat turn stopped producing activity."

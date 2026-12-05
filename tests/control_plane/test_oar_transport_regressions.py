@@ -309,7 +309,7 @@ def test_dsh_oar_rejects_unsupported_cordis_instead_of_dropping_it(tmp_path, mon
 
 
 @pytest.mark.parametrize("hard_limit", [0.5, 60])
-def test_acp_idle_limit_is_a_stream_read_deadline_and_aborts_the_turn(tmp_path, hard_limit):
+def test_acp_timeout_reports_the_stream_deadline_without_a_second_abort(tmp_path, hard_limit):
     client = ResultClient(OarHostError("oar_prompt_timeout", "idle", failure_kind="executor_timeout"))
     adapter = acp.ACPStdioAdapter(process=None, messages=queue.Queue(), session_id="fixture-native",
                                  work_dir=tmp_path, agent_work_dir=tmp_path, agent_capabilities={},
@@ -321,7 +321,7 @@ def test_acp_idle_limit_is_a_stream_read_deadline_and_aborts_the_turn(tmp_path, 
     assert client.read_timeout == hard_limit + 15
     assert client.prompt_timeout_ms == int(hard_limit * 1000)
     assert client.idle_timeout == 0.25
-    assert client.aborted == ["fixture-handle"]
+    assert client.aborted == []
 
 
 def test_custom_acp_arguments_retain_the_exact_stdio_invocation(tmp_path, monkeypatch):

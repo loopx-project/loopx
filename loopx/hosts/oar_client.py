@@ -885,11 +885,16 @@ class OarSessionClient:
                 if hard_deadline is not None:
                     _rpc_timeout(self._timeout, hard_deadline)
                 resolved_params = params() if callable(params) else params
-                session_key = str(
-                    resolved_params.get("sessionKey")
-                    or resolved_params.get("session_key")
-                    or ""
-                )
+                # The host accepts both spellings and gives snake_case precedence.
+                # Allocate the same fence here that the host would otherwise generate
+                # privately, so an expired reader can cancel only its own native turn.
+                wire_turn = resolved_params.get("turn_id", resolved_params.get("turnId"))
+                if wire_turn is None or (isinstance(wire_turn, str) and not wire_turn.strip()):
+                    wire_turn = f"oar-turn-{uuid.uuid4().hex[:12]}"
+                    resolved_params = {**resolved_params, "turn_id": wire_turn}
+                turn_id = wire_turn.strip() if isinstance(wire_turn, str) else None
+                wire_session = resolved_params.get("session_key", resolved_params.get("sessionKey"))
+                session_key = wire_session if isinstance(wire_session, str) else ""
                 payload = {
                     "request_id": uuid.uuid4().hex,
                     "token": endpoint.auth_nonce,
@@ -909,11 +914,9 @@ class OarSessionClient:
                 hard_expired = hard_deadline is not None and now >= hard_deadline
                 idle_expired = nl < 0 and idle_deadline is not None and now >= idle_deadline
                 if hard_expired or idle_expired:
-                    if session_key:
+                    if session_key and turn_id:
                         try:
-                            turn_id = resolved_params.get("turnId") or resolved_params.get("turn_id")
-                            self.abort(session_key, expected_turn_id=turn_id if isinstance(turn_id, str) else None,
-                                       timeout=0.25)
+                            self.abort(session_key, expected_turn_id=turn_id, timeout=0.25)
                         except Exception:
                             pass
                     if hard_expired:

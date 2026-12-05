@@ -118,7 +118,9 @@ def test_expired_prompt_sends_fenced_abort_with_shared_control_channel_busy(tmp_
         try:
             started = time.monotonic()
             with pytest.raises(OarHostError, match="timed out"):
-                client.prompt_stream({"sessionKey": key, "input": "Slow", "turnId": "slow"}, timeout=0.1)
+                # Snake-case wins for both identities in the host's prompt decoder.
+                client.prompt_stream({"session_key": key, "sessionKey": "other-session", "input": "Slow",
+                                      "turn_id": "slow", "turnId": "other-turn"}, timeout=0.1)
             assert time.monotonic() - started < 2
             assert client.prompt_stream({"sessionKey": key, "input": "Continue"}, timeout=2)["text"] == "Ready"
             assert client.close_session(key, timeout=0.25)["closed"] is True
@@ -130,6 +132,52 @@ def test_expired_prompt_sends_fenced_abort_with_shared_control_channel_busy(tmp_
     finally:
         client.shutdown()
         client.close_transport()
+
+
+def test_expired_reader_without_a_turn_id_leaves_the_next_clients_turn_running(tmp_path: Path) -> None:
+    first = OarSessionClient(runtime_dir=tmp_path, allow_scripted_runtime=True)
+    second = OarSessionClient(runtime_dir=tmp_path, allow_scripted_runtime=True)
+    held, release = threading.Event(), threading.Event()
+
+    def delay_first_completion(event: dict[str, object]) -> None:
+        if event.get("kind") == "turn_ended":
+            held.set()
+            assert release.wait(5)
+
+    try:
+        session = first.open_session({
+            "runtimeId": "scripted", "cwd": str(tmp_path),
+            "scriptedTurns": [{"text": "first"}, {"delayMs": 1500, "text": "second"}],
+        })
+        key = str(session["session_key"])
+        second.health()
+        with ThreadPoolExecutor(2) as pool:
+            stale = pool.submit(first.prompt_stream, {"sessionKey": key, "input": "first"},
+                                timeout=0.35, on_event=delay_first_completion)
+            try:
+                assert held.wait(3)
+                release_after = time.monotonic() + 0.4
+                deadline = time.monotonic() + 3
+                while second.session_telemetry(key, status_only=True)["status"]["kind"] != "idle":
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                active = pool.submit(second.prompt_stream, {"sessionKey": key, "input": "second"}, timeout=4)
+                while second.session_telemetry(key, status_only=True)["status"]["kind"] != "running":
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                time.sleep(max(0, release_after - time.monotonic()))
+            finally:
+                release.set()
+            with pytest.raises(OarHostError) as error:
+                stale.result(timeout=2)
+            assert error.value.code == "oar_prompt_timeout"
+            outcome = active.result(timeout=4)
+            assert outcome["outcome"]["kind"] == "completed" and outcome["text"] == "second"
+    finally:
+        release.set()
+        second.shutdown()
+        first.close_transport()
+        second.close_transport()
 
 
 @pytest.mark.parametrize("failure", [TimeoutError, ConnectionResetError])
