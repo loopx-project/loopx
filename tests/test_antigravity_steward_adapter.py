@@ -4492,3 +4492,102 @@ def test_poll_refreshed_endpoint_rpc_error_respects_hard_deadline_vs_in_budget(
             for srv in (s1, s2):
                 srv.shutdown()
                 srv.server_close()
+
+
+def test_poll_refreshed_endpoint_incomplete_200_respects_hard_deadline_vs_in_budget(
+    tmp_path, monkeypatch
+) -> None:
+    from loopx.capabilities.native_chat import antigravity_adapter as provider
+    from loopx.chat_agent import CodexChatAgentError
+
+    real_monotonic = provider.time.monotonic
+    clock_offset = {"sec": 0.0}
+    monkeypatch.setattr(provider.time, "monotonic", lambda: real_monotonic() + clock_offset["sec"])
+
+    for expired_during_retry in (True, False):
+        clock_offset["sec"] = 0.0
+        sent_prompts: list[str] = []
+        cancel_calls: list[str] = []
+        s2_steps_calls = 0
+
+        def s1_handler(
+            method: str, body: dict[str, Any], token: str | None,
+            *, _sent: list[str] = sent_prompts, _cancels: list[str] = cancel_calls,
+        ) -> tuple[int, dict[str, Any]]:
+            if method == "GetCascadeTrajectory":
+                if _sent:
+                    return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2}
+                return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 0}
+            if method == "GetCascadeTrajectorySteps":
+                return 403, {}
+            if method == "SendUserCascadeMessage":
+                _sent.append(body["items"][0]["text"])
+                return 200, {}
+            if method == "CancelCascadeInvocation":
+                _cancels.append(f"s1:{body.get('cascadeId') or ''}")
+                return 200, {}
+            raise AssertionError(f"unexpected s1 method: {method}")
+
+        def s2_handler(
+            method: str, body: dict[str, Any], token: str | None,
+            *, _exp: bool = expired_during_retry, _cancels: list[str] = cancel_calls,
+        ) -> tuple[int, dict[str, Any]]:
+            nonlocal s2_steps_calls
+            if method == "GetCascadeTrajectorySteps":
+                s2_steps_calls += 1
+                clock_offset["sec"] += 0.65 if _exp else 0.05
+                return 200, {}
+            if method == "GetCascadeTrajectory":
+                if _cancels:
+                    return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2}
+                return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2}
+            if method == "CancelCascadeInvocation":
+                _cancels.append(f"s2:{body.get('cascadeId') or ''}")
+                return 200, {}
+            raise AssertionError(f"unexpected s2 method: {method}")
+
+        s1, s1_url, s1_calls = _start_mock_antigravity_ls(handler_fn=s1_handler)
+        s2, s2_url, s2_calls = _start_mock_antigravity_ls(handler_fn=s2_handler)
+
+        def fake_discover(env=None, *, deadline=None, include_model_config=False, _u=s2_url):
+            clock_offset["sec"] += 0.05
+            return {"url": _u, "csrf_token": "tok-2"}
+
+        monkeypatch.setattr(provider, "discover_antigravity_language_server", fake_discover)
+        try:
+            adapter = provider.AntigravityAdapter(
+                work_dir=tmp_path,
+                objective="Steward",
+                cascade_id=f"c-incomplete200-{'exp' if expired_during_retry else 'inbudget'}",
+                ls_url=s1_url,
+                csrf_token="tok-1",
+                model_id=ANTIGRAVITY_DEFAULT_MODEL,
+                model_placeholder="MODEL_PLACEHOLDER_M417",
+                hard_timeout_sec=0.6,
+            )
+            events: list[tuple[str, dict[str, Any]]] = []
+            with pytest.raises(CodexChatAgentError) as err:
+                adapter.start_turn(
+                    "incomplete 200 after refresh check",
+                    lambda kind, data: events.append((kind, data)),
+                )
+
+            assert sum(1 for m, _ in s1_calls if m == "SendUserCascadeMessage") == 1
+            assert sum(1 for m, _ in s2_calls if m == "SendUserCascadeMessage") == 0
+            assert s2_steps_calls == 1
+            assert len(cancel_calls) == 1
+            timeout_events = [
+                data for kind, data in events
+                if kind == "agent.phase" and data.get("method") == "native/timeout"
+            ]
+            if expired_during_retry:
+                assert err.value.error_code == "response_timeout"
+                assert len(timeout_events) == 1
+                assert (timeout_events[0].get("timeout") or {}).get("kind") == "hard"
+            else:
+                assert err.value.error_code == "antigravity_rpc_error"
+                assert timeout_events == []
+        finally:
+            for srv in (s1, s2):
+                srv.shutdown()
+                srv.server_close()

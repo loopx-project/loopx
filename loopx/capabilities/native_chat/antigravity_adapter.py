@@ -651,8 +651,6 @@ class AntigravityAdapter:
             sent_url, sent_token = self._current_endpoint()
             try:
                 result = _rpc_post(sent_url, sent_token, method, payload, timeout=remaining)
-                transport_error_since = None
-                return result
             except CodexChatAgentError as exc:
                 failure_exc = exc
                 if _is_endpoint_refreshable_error(exc) and self._refresh_endpoint(
@@ -661,10 +659,13 @@ class AntigravityAdapter:
                     retry_timeout = _observe_budget(final_read_deadline)
                     try:
                         result = self._post(method, payload, timeout=retry_timeout)
-                        transport_error_since = None
-                        return result
                     except CodexChatAgentError as retry_exc:
                         failure_exc = retry_exc
+                    else:
+                        transport_error_since = None
+                        if deadline is not None and time.monotonic() >= deadline:
+                            timeout("hard")
+                        return result
                 if deadline is not None and time.monotonic() >= deadline:
                     timeout("hard")
                 if failure_exc.error_code != "antigravity_transport_error":
@@ -683,6 +684,11 @@ class AntigravityAdapter:
                     1.0 if deadline is None else min(1.0, max(0.0, deadline - err_now))
                 )
                 return None
+            else:
+                transport_error_since = None
+                if deadline is not None and time.monotonic() >= deadline:
+                    timeout("hard")
+                return result
 
         while True:
             now = time.monotonic()
