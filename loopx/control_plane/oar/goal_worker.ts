@@ -885,6 +885,24 @@ export async function runOarGoalWorker(
       };
     };
 
+    const settleRecoveredTurn = async (dispatch: GoalWorkerInFlightDispatch): Promise<void> => {
+      state.turns += 1;
+      if (dispatch.isInitialTask) {
+        state.initialTaskDelivered = true;
+        state.pendingTaskBody = null;
+      }
+      state.inFlightDispatch = null;
+      state.dispatchRejectionCount = 0;
+      state.unchangedPolls = 0;
+      state.schedulerToken = "";
+      allowDiscardExistingUncertain = false;
+      await store.write(state.goalId, state);
+      options.onNotice?.({
+        kind: "dispatch_reconciled",
+        message: "Reconciled previously in-flight goal turn from durable native session records.",
+      });
+    };
+
     let cycles = 0;
     while (true) {
       if (leaseLost) {
@@ -904,6 +922,23 @@ export async function runOarGoalWorker(
       cycles += 1;
       if (!(await refreshLeaseChecked())) {
         return leaseLostResult(state);
+      }
+
+      // The old stream can settle work even if quota has closed the Goal or the
+      // provider is offline. Older checkpoints can still reconcile after native resume.
+      let recoveredTurn = false;
+      const pending = state.inFlightDispatch;
+      if (cycles === 1 && pending?.sessionKey) {
+        const receipt = reconcileInFlightDispatchFromStream(hub, pending.sessionKey, pending);
+        if (receipt === "handled") return await pauseAfterNativeHandling();
+        if (receipt === "completed") {
+          await settleRecoveredTurn(pending);
+          recoveredTurn = true;
+        } else if (receipt === "not_executed") {
+          state.inFlightDispatch = null;
+          allowDiscardExistingUncertain = false;
+          await store.write(state.goalId, state);
+        }
       }
 
       if (state.turns >= maxTurns) {
@@ -967,6 +1002,8 @@ export async function runOarGoalWorker(
       }
 
       if (shouldGoalRunNow(decision)) {
+        // Recovery already accounted for this cycle's turn. Re-poll for any new work.
+        if (recoveredTurn) continue;
         if (openSessionKey === null) {
           const opened = await hub.openSession({
             runtimeId: resolvedRuntime,
@@ -998,21 +1035,7 @@ export async function runOarGoalWorker(
             return await pauseAfterNativeHandling();
           }
           if (reconciled === "completed") {
-            state.turns += 1;
-            if (state.inFlightDispatch.isInitialTask) {
-              state.initialTaskDelivered = true;
-              state.pendingTaskBody = null;
-            }
-            state.inFlightDispatch = null;
-            state.dispatchRejectionCount = 0;
-            state.unchangedPolls = 0;
-            state.schedulerToken = "";
-            allowDiscardExistingUncertain = false;
-            await store.write(state.goalId, state);
-            options.onNotice?.({
-              kind: "dispatch_reconciled",
-              message: "Reconciled previously in-flight goal turn from durable native session records.",
-            });
+            await settleRecoveredTurn(state.inFlightDispatch);
             continue;
           }
           if (reconciled === "not_executed") {
