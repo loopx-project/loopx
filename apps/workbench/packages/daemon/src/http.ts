@@ -35,10 +35,12 @@ import { LinkTokens } from './link-tokens.js';
 import { todoStages } from './todo-stage.js';
 import { teamMessage } from './teams.js';
 import type { LoopDiscovery } from './loop-discovery.js';
+import type { LoopGoalDraft } from './loop-goal-draft.js';
 
 export interface HttpDeps {
   loopx?: LoopxService;
   loopDiscovery?: LoopDiscovery;
+  loopGoalDraft?: LoopGoalDraft;
   /** Optional explicit LoopX Core URL override (defaults to `loopx.coreEndpoint` when attached). */
   coreUrl?: URL;
   push?: PushService;
@@ -384,6 +386,15 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, result.statusCode, result.status);
       }
       throw new HttpError(405, 'method not allowed');
+    }
+
+    // Read-only: a starter or candidate made concrete by the agent configured for loop discovery.
+    // Nothing is stored; the static draft comes back whenever the model cannot help.
+    if (path === '/api/loopx/goal-draft') {
+      if (method !== 'POST') throw new HttpError(405, 'method not allowed');
+      const goalDraft = deps.loopGoalDraft ?? manager.loopGoalDraft;
+      if (!goalDraft) throw new HttpError(503, 'goal draft unavailable');
+      return sendJson(res, 200, await goalDraft.draft(await readJson(req)));
     }
 
     // LoopX core (goals, todos, steward, status): forwarded behind this hub's auth and workdir guard.
