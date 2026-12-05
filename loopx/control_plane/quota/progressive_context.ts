@@ -486,7 +486,8 @@ export function contextReadSectionDigests(request: JsonObject, paths: Path[], ex
 
 /** Only registered, previously delivered bodies may use a reference. Current
  * decisions, stops, selection, settlement and unknown source shapes stay inline. */
-function observedFirstRead(request: JsonObject, pointers: string[], exactBody?: ReusableExactBody): JsonObject | undefined {
+function observedFirstRead(request: JsonObject, pointers: string[], deferredOutcomes: readonly string[],
+    openingBudget: number | undefined, exactBody?: ReusableExactBody): JsonObject | undefined {
   const context = requireJsonObject(request.context, "current first read");
   const seen = requireJsonObject(request.consumed_pointers, "observed sections");
   if (typeof jsonObject(context.selected_todo)?.todo_id !== "string") return undefined;
@@ -504,11 +505,33 @@ function observedFirstRead(request: JsonObject, pointers: string[], exactBody?: 
         observedSectionDigest(body, authoring) === seen[authoringAddress])
       retainedAuthoring[authoringAddress] = seen[authoringAddress];
   }
-  const authoringOnly = () => Object.keys(retainedAuthoring).length === 0 ? undefined :
-    request.include_initial_read_plan === true
-      ? {selection_splice: {start: 0, end: 0, selections: []}, reused: retainedAuthoring}
-      : {selections: capturedContextSelection({context, initial_read: true}, pointers).selections,
-        reused: retainedAuthoring};
+  const includeDeferred = (observed: JsonObject): JsonObject => {
+    const retained = {...observed, ...retainedAuthoring};
+    if (!deferredOutcomes.length || openingBudget === undefined) return retained;
+    // Keep the older inline reductions if the optional pointers would exceed
+    // the native reader's observed-pointer budget.
+    const pointerBytes = (address: string) => Buffer.byteLength(address) + 4;
+    let remaining = Math.floor(openingBudget / 4) - Object.keys(retained)
+      .reduce((total, address) => total + pointerBytes(address), 0);
+    for (const address of deferredOutcomes) {
+      const field = fields.get(address), proof = seen[address], cost = pointerBytes(address);
+      if (!field || typeof proof !== "string" || cost > remaining) continue;
+      const value = at(context, field.path);
+      const body = identity(value, ["context", ...field.path]);
+      if (Buffer.byteLength(body) >= field.minimumBytes && matchesObservedSection(proof, body, value, field)) {
+        retained[address] = proof;
+        remaining -= cost;
+      }
+    }
+    return retained;
+  };
+  const retainedOnly = () => {
+    const retained = includeDeferred({});
+    if (!Object.keys(retained).length) return undefined;
+    return request.include_initial_read_plan === true
+      ? {selection_splice: {start: 0, end: 0, selections: []}, reused: retained}
+      : {selections: capturedContextSelection({context, initial_read: true}, pointers).selections, reused: retained};
+  };
   // Match semantic fields before the reader groups complete parents. Otherwise
   // selecting every outcome hides the individual unchanged bodies from reuse.
   const selections = capturedContextSelection({context, select: pointers,
@@ -537,12 +560,12 @@ function observedFirstRead(request: JsonObject, pointers: string[], exactBody?: 
   const note = current.find(row => fields.get(row.pointer)?.appendText);
   const value = note && at(context, note.path);
   const append = note && observedTextAppend(value, seen[note.pointer], identity, fields.get(note.pointer));
-  if (!append && !Object.keys(reused).length) return authoringOnly();
+  if (!append && !Object.keys(reused).length) return retainedOnly();
   const grouped = capturedContextSelection({context, initial_read: true}, current.map(row => row.pointer)).selections as typeof selections;
   const textAppend = note && append && grouped.some(row => row.pointer === note.pointer)
     ? {pointer: note.pointer, prefix_bytes: append.prefixBytes} : undefined;
   if (textAppend) reused[textAppend.pointer] = seen[textAppend.pointer];
-  if (!Object.keys(reused).length) return authoringOnly();
+  if (!Object.keys(reused).length) return retainedOnly();
   const original = capturedContextSelection({context, initial_read: true}, pointers).selections as typeof selections;
   const bytes = (rows: typeof selections) => rows.reduce((total, row) => total + Buffer.byteLength(
     JSON.stringify({pointer: row.pointer}).slice(0, -1) + ',"value":' + identity(at(context, row.path), ["context", ...row.path]) + '}'), 0);
@@ -552,9 +575,8 @@ function observedFirstRead(request: JsonObject, pointers: string[], exactBody?: 
   const appendSavings = textAppend && append
     ? Buffer.byteLength(JSON.stringify(value)) - Buffer.byteLength(JSON.stringify(append.suffix)) - 128 : 0;
   if (bytes(grouped) - appendSavings + Buffer.byteLength(JSON.stringify(Object.keys({...reused, ...retainedAuthoring})))
-      + MIN_REUSABLE_BODY_BYTES >= bytes(original)) return authoringOnly();
-  Object.assign(reused, retainedAuthoring);
-  const observation = {reused, ...(textAppend ? {text_append: textAppend} : {})};
+      + MIN_REUSABLE_BODY_BYTES >= bytes(original)) return retainedOnly();
+  const observation = {reused: includeDeferred(reused), ...(textAppend ? {text_append: textAppend} : {})};
   if (request.include_initial_read_plan === true) {
     // The IO adapter already has the ordinary plan. Keep unchanged runs even
     // when reused sections are far apart in the ordered selection.
@@ -1083,8 +1105,9 @@ export function prepareProgressiveContextDelivery(request: JsonObject, legacyFie
   // The Python edit adapter already reconstructs this exact required view.
   // Full native delivery can use that copy; delta still carries its own edits.
   if (request.source_edits === true && delivery.mode === "full") delete delivery.context;
-  const observed = observe && pointers.length
-    ? withLinkedObservedRemainder(observedFirstRead(codec, pointers, exactBody), initial, openingSplit?.details) : undefined;
+  const observed = observe && pointers.length ? withLinkedObservedRemainder(
+    observedFirstRead(codec, pointers, initial?.deferred_suggested_outcomes ?? [], openingBudget, exactBody),
+    initial, openingSplit?.details) : undefined;
   const {operation: _operation, source_edits: _edits, source_number_tokens: _numbers, ...source} = request;
   const detail = initial?.initial && request.include_vision_detail !== true && options?.progressive_enabled !== false
     ? pendingInboxSettlementSelectors(requireJsonObject(request.context, "current projection")) : undefined;
@@ -1210,7 +1233,8 @@ function deferredOutcomesInstruction(context: JsonObject): string | undefined {
   if (!instruction) return undefined;
   return "Some suggested outcomes are shown only by id, objective and revision. "
     + "Before dependent work, remove /id from each applicable outcome's selected pointer. "
-    + "Pass that parent to --select on recovery.command for its requirements and current checks, "
+    + "Reuse the complete outcome only if its parent is listed in previously_delivered_fields and the body is available. "
+    + "Otherwise pass that parent to --select on recovery.command for its requirements and current checks, "
     + "or on context_details.command_template to include its original supporting material. "
     + instruction;
 }

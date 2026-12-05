@@ -1954,7 +1954,35 @@ def test_native_ready_opening_bounds_suggested_outcomes(
             *detail_words[detail_words.index("quota"):]]))
         assert detail_page["ok"] and detail_page["eof"]
         deliver(tmp_path, event, [detail_page])
-        assert f"{outcomes_path}/0" in codex_context._state(tmp_path).get("consumed_pointers", {})
+        parent = f"{outcomes_path}/0"
+        other = f"{outcomes_path}/1"
+        assert parent in codex_context._state(tmp_path).get("consumed_pointers", {})
+
+        def later_capture(name):
+            directory = tmp_path / name
+            directory.mkdir(mode=0o700)
+            prepared = codex_context.prepare_codex_context(source, directory=str(tmp_path),
+                capture_directory=directory, goal_id="fixture", agent_id="author", surface="quota_packet",
+                capture_id=name, progressive_enabled=True)
+            return model_context_reference(native_context_capture_view(prepared.delivery, directory,
+                context_directory=str(tmp_path), initial_read_plan=prepared.initial_read_plan))
+
+        warm = later_capture("previously-observed-outcome")
+        first, _ = read_selection(warm["first_read_command"])
+        assert parent in first["previously_delivered_fields"]
+        assert other not in first["previously_delivered_fields"]
+
+        # A new review can change acceptance even when the outcome revision is stable.
+        outcomes[0]["requirements"][0]["agent_review"] = {
+            "id": outcomes[0]["requirements"][0]["id"], "conclusion": "uncertain",
+            "basis_current": True, "independently_verified": False,
+        }
+        changed = later_capture("current-outcome-review")
+        changed_page, _ = read_selection(changed["first_read_command"])
+        assert parent not in changed_page.get("previously_delivered_fields", [])
+        _, fresh = read_selection(changed["recovery"]["command"] + " --select " + parent)
+        assert fresh[parent]["requirements"][0]["agent_review"]["conclusion"] == "uncertain"
+        del outcomes[0]["requirements"][0]["agent_review"]
 
         # An explicit ordinary initial read and the immutable supporting source
         # remain lossless. The shorter plan belongs to this native presentation.
