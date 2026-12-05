@@ -947,8 +947,13 @@ GitHub may retain or reassociate an approval after an update-from-base commit;
 the gate still requires the public review body to name the observed exact head.
 For check-runs with a reliable workflow/job identity and start time, it evaluates
 only the latest attempt and reports raw and superseded counts; ambiguous rows are
-retained so the gate fails closed. It also rejects missing, pending, failed, or
-unknown effective checks and incomplete or unresolved review threads. A branch
+retained so the gate fails closed. The GitHub rollup does not identify the
+declared job behind a matrix label. Both unexpanded numeric matrix placeholders
+and numbered shards stay visible when only job labels are available. Complete
+GitHub suite evidence on the exact head can retire cancellations from an older
+cancelled suite after a successful replacement for the same workflow and event.
+The gate also rejects missing, pending, failed, or unknown effective checks and
+incomplete or unresolved review threads. A branch
 update is not required merely because GitHub reports `BEHIND`: the gate also
 reads GitHub's independent `mergeable` result and permits a conflict-free
 `MERGEABLE` head when every other check passes. `CONFLICTING` or `DIRTY` still
@@ -984,6 +989,10 @@ and the immediately-before-merge gate remains mandatory.
 详情读取可能返回 `UNKNOWN`，误使已核验项目反复排入队首。列表与详情之间的
 版本漂移会使来源不完整，须重新发现后再选择工作。真实未知状态仍需核验，
 合并前的精确版本检查和独立授权要求保持。
+
+GitHub 检查汇总只有数字矩阵作业显示名时，旧取消占位和失败分片继续参与合并门禁。
+在精确提交上取得完整的 GitHub 检查套件证据后，同一工作流和事件的成功替代套件可以
+移除旧取消套件中的取消记录。
 
 They must not include raw logs, private connector payloads, credentials, local
 absolute paths, private source bodies, or hidden CI artifacts.
