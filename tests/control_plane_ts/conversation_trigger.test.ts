@@ -261,8 +261,20 @@ test("bot loop guard blocks old/stale human replay, keeps rejection stable after
   assert.equal(staleHuman.reason, "stale_human_event");
   assert.equal(staleHuman.mutated, false);
 
-  const dBlocked = guard({
+  // A delayed human event created AFTER hop 2 (10:00:06Z) but BEFORE hop 3 (10:00:10Z, which tripped cooldown)
+  // must ALSO be rejected as stale_human_event and keep cooldown active.
+  const delayedBetweenHop2AndCooldown = guard({
     state: staleHuman.state,
+    sender_kind: "human",
+    message_id: "om_h_between_hop2_and_hop3",
+    now: "2026-12-05T10:00:18Z",
+    event_at: "2026-12-05T10:00:08Z",
+  });
+  assert.equal(delayedBetweenHop2AndCooldown.reason, "stale_human_event");
+  assert.equal(delayedBetweenHop2AndCooldown.mutated, false);
+
+  const dBlocked = guard({
+    state: delayedBetweenHop2AndCooldown.state,
     sender_kind: "bot",
     message_id: "om_d",
     recipient_key: "r_steward",
@@ -289,9 +301,48 @@ test("bot loop guard blocks old/stale human replay, keeps rejection stable after
     message_id: "om_fresh_after_cooldown",
     recipient_key: "r_steward",
     now: "2026-12-05T10:10:01Z",
+    event_at: "2026-12-05T10:10:01Z",
   });
   assert.equal(freshAfterCooldown.allowed, true);
   assert.equal(freshAfterCooldown.consecutive_bot_hops, 1);
+
+  // Even after 64+ newer rejections evict om_c from decisions, replaying om_c with its original event_at
+  // after cooldown expires STILL stays blocked by evicted_rejected_event_at, while a brand-new message is admitted.
+  let floodState = dBlocked.state;
+  for (let idx = 0; idx < 65; idx += 1) {
+    const ts = new Date(Date.parse("2026-12-05T10:00:21Z") + idx * 1000).toISOString();
+    const res = guard({
+      state: floodState,
+      sender_kind: "bot",
+      message_id: `om_flood_${idx}`,
+      recipient_key: "r_steward",
+      now: ts,
+      event_at: ts,
+    });
+    assert.equal(res.allowed, false);
+    floodState = res.state;
+  }
+  const evictedReplay = guard({
+    state: floodState,
+    sender_kind: "bot",
+    message_id: "om_c",
+    recipient_key: "r_steward",
+    now: "2026-12-05T10:20:00Z",
+    event_at: "2026-12-05T10:00:10Z",
+  });
+  assert.equal(evictedReplay.allowed, false);
+  assert.equal(evictedReplay.reason, "bot_loop_cooldown");
+
+  const postEvictionFresh = guard({
+    state: floodState,
+    sender_kind: "bot",
+    message_id: "om_post_eviction_fresh",
+    recipient_key: "r_steward",
+    now: "2026-12-05T10:20:05Z",
+    event_at: "2026-12-05T10:20:05Z",
+  });
+  assert.equal(postEvictionFresh.allowed, true);
+  assert.equal(postEvictionFresh.consecutive_bot_hops, 1);
 });
 
 test("bot loop guard decays stale streaks, handles backward skew monotonically, and validates cross-field invariants", () => {

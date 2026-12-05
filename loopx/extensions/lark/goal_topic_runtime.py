@@ -1192,15 +1192,15 @@ def _process_lark_goal_topic_event(
             recipient_key=recipient_key,
         )
         if not loop_guard["allowed"]:
-            if ingress_mode != "async_inbox":
-                # Record terminal processed ACK so durable ProfileTopicIntake
-                # unlinks its started input file instead of stalling recovery.
-                acknowledge_lark_event_inbox(
-                    project=root,
-                    config_path=config_path,
-                    message_ids=[source_message_id],
-                    execute=True,
-                )
+            # Record terminal processed ACK for every worker ingress mode so
+            # durable intake cleans up and replays stay rejected even if guard
+            # decision history evicts older entries.
+            acknowledge_lark_event_inbox(
+                project=root,
+                config_path=config_path,
+                message_ids=[source_message_id],
+                execute=True,
+            )
             return {
                 "ok": True,
                 "status": "ignored",

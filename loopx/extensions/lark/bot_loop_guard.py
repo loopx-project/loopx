@@ -241,45 +241,30 @@ def evaluate_lark_bot_loop_guard(
             "bot_loop_cooldown_active": False,
             "consecutive_bot_hops": 0,
         }
-    with exclusive_file_lock(path, operation="lark_bot_loop_guard"):
-        # Sample wall clock inside the lock so concurrent writers preserve
-        # monotonic hop and cooldown timestamps.
-        now_iso = _utc_iso(now)
-        existing_state, load_status = _load_raw_state(path)
-        if load_status == "io_error":
-            return _blocked_cooldown_result() if sender_kind == "bot" else {
-                "allowed": True,
-                "reason": "guard_state_unavailable",
-                "bot_loop_hop_limit_reached": False,
-                "bot_loop_cooldown_active": False,
-                "consecutive_bot_hops": 0,
-            }
-        corrupted = load_status == "corrupted"
-        if corrupted:
-            if sender_kind == "human":
-                existing_state = None
-            else:
-                return _blocked_cooldown_result()
-        try:
-            evaluated = conversation_bot_loop_guard(
-                state=existing_state,
-                sender_kind=sender_kind,
-                message_id=message_id,
-                now=now_iso,
-                recipient_key=recipient_key,
-                event_at=event_at,
-                historical=False,
-                max_bot_hops=max_bot_hops,
-                hop_window_seconds=hop_window_seconds,
-                cooldown_seconds=cooldown_seconds,
-            )
-        except ValueError:
-            if existing_state is None:
-                raise
-            if sender_kind == "human":
+    try:
+        with exclusive_file_lock(path, operation="lark_bot_loop_guard"):
+            # Sample wall clock inside the lock so concurrent writers preserve
+            # monotonic hop and cooldown timestamps.
+            now_iso = _utc_iso(now)
+            existing_state, load_status = _load_raw_state(path)
+            if load_status == "io_error":
+                return _blocked_cooldown_result() if sender_kind == "bot" else {
+                    "allowed": True,
+                    "reason": "guard_state_unavailable",
+                    "bot_loop_hop_limit_reached": False,
+                    "bot_loop_cooldown_active": False,
+                    "consecutive_bot_hops": 0,
+                }
+            corrupted = load_status == "corrupted"
+            if corrupted:
+                if sender_kind == "human":
+                    existing_state = None
+                else:
+                    return _blocked_cooldown_result()
+            try:
                 evaluated = conversation_bot_loop_guard(
-                    state=None,
-                    sender_kind="human",
+                    state=existing_state,
+                    sender_kind=sender_kind,
                     message_id=message_id,
                     now=now_iso,
                     recipient_key=recipient_key,
@@ -289,17 +274,41 @@ def evaluate_lark_bot_loop_guard(
                     hop_window_seconds=hop_window_seconds,
                     cooldown_seconds=cooldown_seconds,
                 )
+            except ValueError:
+                if existing_state is None:
+                    raise
+                if sender_kind == "human":
+                    evaluated = conversation_bot_loop_guard(
+                        state=None,
+                        sender_kind="human",
+                        message_id=message_id,
+                        now=now_iso,
+                        recipient_key=recipient_key,
+                        event_at=event_at,
+                        historical=False,
+                        max_bot_hops=max_bot_hops,
+                        hop_window_seconds=hop_window_seconds,
+                        cooldown_seconds=cooldown_seconds,
+                    )
+                    write_private_json_atomic(path, evaluated["state"])
+                    return {
+                        "allowed": True,
+                        "reason": "human_reset",
+                        "bot_loop_hop_limit_reached": False,
+                        "bot_loop_cooldown_active": False,
+                        "consecutive_bot_hops": 0,
+                    }
+                return _blocked_cooldown_result()
+            if evaluated.get("mutated") is True or (corrupted and sender_kind == "human"):
                 write_private_json_atomic(path, evaluated["state"])
-                return {
-                    "allowed": True,
-                    "reason": "human_reset",
-                    "bot_loop_hop_limit_reached": False,
-                    "bot_loop_cooldown_active": False,
-                    "consecutive_bot_hops": 0,
-                }
-            return _blocked_cooldown_result()
-        if evaluated.get("mutated") is True or (corrupted and sender_kind == "human"):
-            write_private_json_atomic(path, evaluated["state"])
+    except OSError:
+        return _blocked_cooldown_result() if sender_kind == "bot" else {
+            "allowed": True,
+            "reason": "guard_state_unavailable",
+            "bot_loop_hop_limit_reached": False,
+            "bot_loop_cooldown_active": False,
+            "consecutive_bot_hops": 0,
+        }
     hop_limit = bool(evaluated.get("bot_loop_hop_limit_reached"))
     cooldown = bool(evaluated.get("bot_loop_cooldown_active"))
     hops = int(evaluated.get("consecutive_bot_hops") or 0)

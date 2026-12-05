@@ -642,10 +642,13 @@ while eligibility and state transitions live in
 rapid consecutive bot-triggered turns within the recency window (default `2`
 hops in `300s`, cooldown `300s`) and does not attempt cross-host causal graph
 tracing. Admission and rejection dispositions are persisted per receiving
-binding so retries and post-cooldown redeliveries stay stable; historical
+binding (up to a bounded `64`-entry window plus a monotonic evicted-rejection
+`event_at` watermark, backed by durable inbox `processed.json` ACKs on worker
+routes) so retries and post-cooldown redeliveries stay stable; historical
 backfill never mutates live loop state; and live verified human messages are
-deduplicated by `message_id` and provider event-time watermarks so replayed or
-stale human events cannot clear a newer cooldown. After tripping
+deduplicated by `message_id` and provider event-time watermarks (including
+events that tripped or hit cooldown) so replayed or delayed human events
+cannot clear a newer cooldown. After tripping
 `bot_loop_hop_limit` / `bot_loop_cooldown`, manager routes persist
 `bot_loop_guarded=true` so the event stays readable in the next authorized
 manager Turn's context without triggering a model call, reply, or reply-due

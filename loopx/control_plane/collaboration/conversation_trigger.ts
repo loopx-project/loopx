@@ -23,6 +23,7 @@ type BotLoopDecisionEntry = {
   key: string;
   disposition: BotLoopDisposition;
   decided_at: string;
+  event_at?: string | null;
 };
 
 type BotLoopGuardState = {
@@ -30,6 +31,7 @@ type BotLoopGuardState = {
   consecutive_bot_hops: number;
   last_bot_hop_at: string | null;
   last_bot_hop_event_at: string | null;
+  evicted_rejected_event_at: string | null;
   cooldown_until: string | null;
   counted_message_ids: string[];
   decisions: BotLoopDecisionEntry[];
@@ -43,6 +45,7 @@ type NormalizedState = {
   state: BotLoopGuardState;
   lastBotHopMs: number | null;
   lastBotHopEventMs: number | null;
+  evictedRejectedEventMs: number | null;
   cooldownUntilMs: number | null;
   lastHumanEventMs: number | null;
   lastObservedMs: number | null;
@@ -117,9 +120,15 @@ function normalizeDecisions(raw: unknown): BotLoopDecisionEntry[] {
       throw new EffectRuntimeRequestError("bot loop guard decisions entry is invalid");
     }
     const decidedAt = requireIsoTimestampMs(row.decided_at, "decisions.decided_at");
+    const entryEventAt = optionalIsoTimestampMs(row.event_at, "decisions.event_at");
     if (!seen.has(key)) {
       seen.add(key);
-      out.push({key, disposition, decided_at: decidedAt.iso});
+      out.push({
+        key,
+        disposition,
+        decided_at: decidedAt.iso,
+        ...(entryEventAt !== null ? {event_at: entryEventAt.iso} : {}),
+      });
     }
   }
   return out;
@@ -133,6 +142,7 @@ function normalizeBotLoopGuardState(raw: unknown): NormalizedState {
         consecutive_bot_hops: 0,
         last_bot_hop_at: null,
         last_bot_hop_event_at: null,
+        evicted_rejected_event_at: null,
         cooldown_until: null,
         counted_message_ids: [],
         decisions: [],
@@ -143,6 +153,7 @@ function normalizeBotLoopGuardState(raw: unknown): NormalizedState {
       },
       lastBotHopMs: null,
       lastBotHopEventMs: null,
+      evictedRejectedEventMs: null,
       cooldownUntilMs: null,
       lastHumanEventMs: null,
       lastObservedMs: null,
@@ -164,6 +175,9 @@ function normalizeBotLoopGuardState(raw: unknown): NormalizedState {
     throw new EffectRuntimeRequestError("bot loop guard consecutive_bot_hops requires last_bot_hop_at");
   }
   const lastBotHopEvent = optionalIsoTimestampMs(obj.last_bot_hop_event_at, "last_bot_hop_event_at");
+  const evictedRejectedEvent = optionalIsoTimestampMs(
+    obj.evicted_rejected_event_at, "evicted_rejected_event_at",
+  );
   const cooldownUntil = optionalIsoTimestampMs(obj.cooldown_until, "cooldown_until");
   const lastHuman = optionalIsoTimestampMs(obj.last_human_at, "last_human_at");
   const lastHumanEvent = optionalIsoTimestampMs(obj.last_human_event_at, "last_human_event_at");
@@ -184,6 +198,7 @@ function normalizeBotLoopGuardState(raw: unknown): NormalizedState {
       consecutive_bot_hops: hops,
       last_bot_hop_at: lastBotHop?.iso ?? null,
       last_bot_hop_event_at: lastBotHopEvent?.iso ?? null,
+      evicted_rejected_event_at: evictedRejectedEvent?.iso ?? null,
       cooldown_until: cooldownUntil?.iso ?? null,
       counted_message_ids: countedIds,
       decisions,
@@ -194,6 +209,7 @@ function normalizeBotLoopGuardState(raw: unknown): NormalizedState {
     },
     lastBotHopMs: lastBotHop?.ms ?? null,
     lastBotHopEventMs: lastBotHopEvent?.ms ?? null,
+    evictedRejectedEventMs: evictedRejectedEvent?.ms ?? null,
     cooldownUntilMs: cooldownUntil?.ms ?? null,
     lastHumanEventMs: lastHumanEvent?.ms ?? null,
     lastObservedMs: lastObserved?.ms ?? null,
@@ -203,9 +219,32 @@ function normalizeBotLoopGuardState(raw: unknown): NormalizedState {
 function appendDecision(
   decisions: BotLoopDecisionEntry[],
   entry: BotLoopDecisionEntry,
-): BotLoopDecisionEntry[] {
+  existingEvictedIso: string | null,
+  existingEvictedMs: number | null,
+): {decisions: BotLoopDecisionEntry[]; evictedRejectedEventAt: string | null} {
   const filtered = decisions.filter(item => item.key !== entry.key);
-  return [...filtered, entry].slice(-MAX_DECISION_HISTORY);
+  const combined = [...filtered, entry];
+  let evictedIso = existingEvictedIso;
+  let evictedMs = existingEvictedMs;
+  if (combined.length > MAX_DECISION_HISTORY) {
+    const overflow = combined.slice(0, combined.length - MAX_DECISION_HISTORY);
+    for (const evicted of overflow) {
+      if (evicted.disposition !== "admitted" && evicted.event_at) {
+        const parsed = parseIsoTimestamp(evicted.event_at);
+        if (parsed !== null) {
+          const ms = parsed.valueOf();
+          if (evictedMs === null || ms >= evictedMs) {
+            evictedIso = parsed.toISOString();
+            evictedMs = ms;
+          }
+        }
+      }
+    }
+  }
+  return {
+    decisions: combined.slice(-MAX_DECISION_HISTORY),
+    evictedRejectedEventAt: evictedIso,
+  };
 }
 
 function maxTimestampIso(
@@ -304,6 +343,7 @@ export function evaluateConversationBotLoopGuard(input: JsonObject): JsonObject 
     state,
     lastBotHopMs,
     lastBotHopEventMs,
+    evictedRejectedEventMs,
     cooldownUntilMs,
     lastHumanEventMs,
     lastObservedMs,
@@ -338,7 +378,7 @@ export function evaluateConversationBotLoopGuard(input: JsonObject): JsonObject 
       };
     }
     const olderThanLatestBotEvent =
-      eventAt !== null && lastBotHopEventMs !== null && eventAt.ms < lastBotHopEventMs;
+      eventAt !== null && lastBotHopEventMs !== null && eventAt.ms <= lastBotHopEventMs;
     const olderThanLatestHumanEvent =
       eventAt !== null && lastHumanEventMs !== null && eventAt.ms < lastHumanEventMs;
     if (olderThanLatestBotEvent || olderThanLatestHumanEvent) {
@@ -360,6 +400,7 @@ export function evaluateConversationBotLoopGuard(input: JsonObject): JsonObject 
       consecutive_bot_hops: 0,
       last_bot_hop_at: state.last_bot_hop_at,
       last_bot_hop_event_at: state.last_bot_hop_event_at,
+      evicted_rejected_event_at: state.evicted_rejected_event_at,
       cooldown_until: null,
       // Keep durable per-recipient bot decisions so previously rejected/admitted
       // bot messages keep stable dispositions even after a human reset.
@@ -429,15 +470,41 @@ export function evaluateConversationBotLoopGuard(input: JsonObject): JsonObject 
       state,
     };
   }
+  if (
+    eventAt !== null
+    && evictedRejectedEventMs !== null
+    && eventAt.ms <= evictedRejectedEventMs
+  ) {
+    return {
+      allowed: false,
+      reason: "bot_loop_cooldown",
+      bot_loop_hop_limit_reached: false,
+      bot_loop_cooldown_active: true,
+      consecutive_bot_hops: state.consecutive_bot_hops,
+      mutated: false,
+      state,
+    };
+  }
+
+  const nextBotEventAt = maxTimestampIso(state.last_bot_hop_event_at, lastBotHopEventMs, eventAt);
 
   if (cooldownUntilMs !== null && effectiveNowMs < cooldownUntilMs) {
-    const nextState: BotLoopGuardState = {
-      ...state,
-      decisions: appendDecision(state.decisions, {
+    const appended = appendDecision(
+      state.decisions,
+      {
         key: decisionKey,
         disposition: "bot_loop_cooldown",
         decided_at: effectiveNowIso,
-      }),
+        ...(eventAt !== null ? {event_at: eventAt.iso} : {}),
+      },
+      state.evicted_rejected_event_at,
+      evictedRejectedEventMs,
+    );
+    const nextState: BotLoopGuardState = {
+      ...state,
+      last_bot_hop_event_at: nextBotEventAt,
+      evicted_rejected_event_at: appended.evictedRejectedEventAt,
+      decisions: appended.decisions,
       last_observed_at: effectiveNowIso,
     };
     return {
@@ -458,15 +525,24 @@ export function evaluateConversationBotLoopGuard(input: JsonObject): JsonObject 
 
   if (effectiveHops >= maxBotHops) {
     const cooldownUntil = new Date(effectiveNowMs + cooldownSeconds * 1000).toISOString();
-    const nextState: BotLoopGuardState = {
-      ...state,
-      consecutive_bot_hops: effectiveHops,
-      cooldown_until: cooldownUntil,
-      decisions: appendDecision(state.decisions, {
+    const appended = appendDecision(
+      state.decisions,
+      {
         key: decisionKey,
         disposition: "bot_loop_hop_limit",
         decided_at: effectiveNowIso,
-      }),
+        ...(eventAt !== null ? {event_at: eventAt.iso} : {}),
+      },
+      state.evicted_rejected_event_at,
+      evictedRejectedEventMs,
+    );
+    const nextState: BotLoopGuardState = {
+      ...state,
+      consecutive_bot_hops: effectiveHops,
+      last_bot_hop_event_at: nextBotEventAt,
+      evicted_rejected_event_at: appended.evictedRejectedEventAt,
+      cooldown_until: cooldownUntil,
+      decisions: appended.decisions,
       last_observed_at: effectiveNowIso,
     };
     return {
@@ -483,18 +559,26 @@ export function evaluateConversationBotLoopGuard(input: JsonObject): JsonObject 
   const nextHops = effectiveHops + 1;
   const nextIds = [...state.counted_message_ids.filter(id => id !== decisionKey), decisionKey]
     .slice(-MAX_COUNTED_MESSAGE_IDS);
+  const appended = appendDecision(
+    state.decisions,
+    {
+      key: decisionKey,
+      disposition: "admitted",
+      decided_at: effectiveNowIso,
+      ...(eventAt !== null ? {event_at: eventAt.iso} : {}),
+    },
+    state.evicted_rejected_event_at,
+    evictedRejectedEventMs,
+  );
   const nextState: BotLoopGuardState = {
     schema_version: BOT_LOOP_GUARD_SCHEMA_VERSION,
     consecutive_bot_hops: nextHops,
     last_bot_hop_at: effectiveNowIso,
-    last_bot_hop_event_at: maxTimestampIso(state.last_bot_hop_event_at, lastBotHopEventMs, eventAt),
+    last_bot_hop_event_at: nextBotEventAt,
+    evicted_rejected_event_at: appended.evictedRejectedEventAt,
     cooldown_until: null,
     counted_message_ids: nextIds,
-    decisions: appendDecision(state.decisions, {
-      key: decisionKey,
-      disposition: "admitted",
-      decided_at: effectiveNowIso,
-    }),
+    decisions: appended.decisions,
     processed_human_reset_ids: state.processed_human_reset_ids,
     last_human_at: state.last_human_at,
     last_human_event_at: state.last_human_event_at,

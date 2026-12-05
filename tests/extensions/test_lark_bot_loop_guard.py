@@ -541,6 +541,7 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
 
 def test_bot_loop_guard_thread_id_isolation_and_binary_corrupt_fail_closed(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """thread_id scopes stay isolated, non-UTF-8 corrupt state fails closed for bots and heals on human."""
 
@@ -646,3 +647,45 @@ def test_bot_loop_guard_thread_id_isolation_and_binary_corrupt_fail_closed(
     assert repaired["cooldown_until"] is None
     assert "om_tb_human_recover" in repaired["processed_human_reset_ids"]
     assert os.path.isfile(path_beta)
+
+    # 3. Guard state write OSError must NEVER break normal human intake (fail open for humans, closed for bots).
+    from loopx.extensions.lark import bot_loop_guard as guard_module
+
+    def _raise_disk_full(_path: Path, _payload: object) -> None:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(guard_module, "write_private_json_atomic", _raise_disk_full)
+
+    human_on_write_err = evaluate_lark_bot_loop_guard(
+        runtime_root,
+        event=_event(
+            message_id="om_human_write_err",
+            sender_type="user",
+            sender_id="ou_owner_human",
+            mentions=[],
+            content="normal human turn during disk failure",
+            thread_id="omt_write_err",
+        ),
+        message_id="om_human_write_err",
+        turn_authorized=True,
+        now=t0 + timedelta(seconds=30),
+    )
+    assert human_on_write_err["allowed"] is True
+    assert human_on_write_err["reason"] == "guard_state_unavailable"
+
+    bot_on_write_err = evaluate_lark_bot_loop_guard(
+        runtime_root,
+        event=_event(
+            message_id="om_bot_write_err",
+            sender_type="app",
+            sender_id=WORKER_APP_ID,
+            mentions=[],
+            content="bot mention during disk failure",
+            thread_id="omt_write_err",
+        ),
+        message_id="om_bot_write_err",
+        turn_authorized=True,
+        now=t0 + timedelta(seconds=31),
+    )
+    assert bot_on_write_err["allowed"] is False
+    assert bot_on_write_err["reason"] == "bot_loop_cooldown"
