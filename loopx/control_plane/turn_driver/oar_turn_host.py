@@ -38,26 +38,8 @@ from .codex_sessions import (
     _store_codex_cli_session,
     codex_cli_session_binding,
 )
+from .execution_profile import OAR_TURN_RUNTIME_CHOICES as OAR_TURN_RUNTIME_CHOICES
 from .host_failure import BuiltInHostError, bind_recovery_native_session
-
-OAR_TURN_RUNTIME_CHOICES: tuple[str, ...] = (
-    "codex",
-    "claude",
-    "dsh",
-    "pi",
-    "pi-durable",
-    "opencode",
-    "antigravity",
-    "kimi",
-    "qwen",
-    "devin",
-    "factory",
-    "grok",
-    "codebuddy",
-    "qoder",
-    "bottega",
-    "cursor",
-)
 
 _OAR_RUNTIME_ALIASES: dict[str, str] = {
     "codex-cli": "codex",

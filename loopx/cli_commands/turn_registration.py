@@ -14,8 +14,10 @@ from ..control_plane.turn_driver.host_binding import (
     MANAGED_TURN_HOST,
     resolve_default_turn_host,
 )
-from ..control_plane.turn_driver.execution_profile import REASONING_EFFORTS
-from ..control_plane.turn_driver.oar_turn_host import OAR_TURN_RUNTIME_CHOICES
+from ..control_plane.turn_driver.execution_profile import (
+    OAR_TURN_RUNTIME_CHOICES,
+    REASONING_EFFORTS,
+)
 from .turn_dsh_options import register_dsh_turn_options
 
 # Explicit host choices stay per-command: planning may name any host the Turn
