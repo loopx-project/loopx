@@ -146,7 +146,7 @@ export interface SidebarStatusPartition {
 
 /** One project folder in the sidebar's workspace strip. */
 export interface WorkspaceChip {
-  /** The directory, as the filter stores it. */
+  /** The directory with symlinks resolved, as the filter stores it: the same folder reached by two spellings is one chip. */
   key: string;
   label: string;
   /** A folder worth a place in the row; false for scratch, task worktrees and hidden or hash-named folders. */
@@ -161,21 +161,21 @@ export interface WorkspaceChip {
   latest: string;
 }
 
-const HIDDEN_OR_HASH_FOLDER = /(^|\/)\.[^/]+|^[0-9a-f-]{16,}$/i;
+const HASH_FOLDER = /^[0-9a-f]{8,}$/i;
 const TEMP_FOLDER = /^(tmp|temp|workdir|\.tmp)$|^[^/]*-probe$|^\/tmp\b|^\/var\/tmp\b/i;
 const TASK_WORKTREE_FOLDER = /^task-todo_/i;
 
 /**
  * Whether a folder is a real project or the kind of directory sessions accrue in by accident:
- * hidden folders (settings folders especially), temp folders, per-task worktrees and hash-named
- * folders. The person's own directory is a real project wherever it sits.
+ * hidden folders (settings folders especially, anywhere on the path), temp folders, per-task
+ * worktrees and hash-named folders. The person's own directory is a real project wherever it sits.
  */
 export function isSecondaryWorkspace(cwd: string, personalDirectory?: string | null): boolean {
   if (personalDirectory && cwd === personalDirectory) return false;
-  const name = folderName(cwd);
-  if (HIDDEN_OR_HASH_FOLDER.test(name) || TASK_WORKTREE_FOLDER.test(name)) return true;
   const segments = cwd.split('/').filter(Boolean);
-  return TEMP_FOLDER.test(name) || segments.some((part) => TEMP_FOLDER.test(part));
+  const name = segments[segments.length - 1] ?? cwd;
+  if (HASH_FOLDER.test(name) || TASK_WORKTREE_FOLDER.test(name)) return true;
+  return segments.some((part) => part.startsWith('.') || TEMP_FOLDER.test(part));
 }
 
 /**
@@ -189,12 +189,12 @@ export function buildWorkspaceChips(
   opts: { personalDirectory?: string | null; label: (cwd: string) => string; needsYouGoals?: ReadonlySet<string>; members?: ReadonlyMap<string, Thread[]> },
 ): WorkspaceChip[] {
   const fold = (cwd: string) => (cwd.replace(/\/+$/, '') || '/');
-  const stats = new Map<string, { count: number; latest: string; waiting: boolean; running: boolean; native: boolean }>();
+  const stats = new Map<string, { count: number; latest: string; waiting: boolean; running: boolean; native: boolean; cwd: string }>();
   for (const thread of rows) {
     if (thread.doneAt || thread.scratch) continue;
-    const cwd = projectDir(thread).cwd;
+    const { cwd, real } = projectDir(thread);
     if (!cwd) continue;
-    const key = fold(cwd);
+    const key = fold(real || cwd);
     const goalId = thread.loopxInfo?.goalId ?? goalOf(thread)?.goalId ?? null;
     const childList = opts.members?.get(thread.id) ?? [];
     const waiting = Boolean(thread.waiting || (goalId && opts.needsYouGoals?.has(goalId)) || childList.some((c) => c.waiting));
@@ -202,9 +202,10 @@ export function buildWorkspaceChips(
     const at = thread.updatedAt || thread.createdAt || '';
     const prev = stats.get(key);
     if (!prev) {
-      stats.set(key, { count: 1, latest: at, waiting, running, native: !thread.external });
+      stats.set(key, { count: 1, latest: at, waiting, running, native: !thread.external, cwd: fold(cwd) });
       continue;
     }
+    if (at >= prev.latest) prev.cwd = fold(cwd);
     prev.count += 1;
     if (at > prev.latest) prev.latest = at;
     prev.waiting ||= waiting;
@@ -213,10 +214,32 @@ export function buildWorkspaceChips(
   }
   const rank = (s: { waiting: boolean; running: boolean; native: boolean; count: number; latest: string }) =>
     (s.waiting ? 3 : s.running ? 2 : s.native ? 1 : 0);
+  // Folders may share a name (~/code/loopx and ~/workspace/loopx): those walk up until their
+  // paths part, and say that differing step, so two chips never read the same.
+  const base = new Map([...stats.entries()].map(([key, s]) => [key, opts.label(s.cwd)]));
+  const byName = new Map<string, string[]>();
+  for (const [key, name] of base) byName.set(name, [...(byName.get(name) ?? []), key]);
+  const labelOf = (key: string) => {
+    const name = base.get(key)!;
+    if (key === opts.personalDirectory || (byName.get(name)?.length ?? 0) < 2) return name;
+    // Up to three steps above the folder, the shortest tail that tells the rivals apart (the
+    // same repository reached through two mounts); otherwise the bare name, with the full path
+    // on the chip's title for whoever needs it.
+    const segments = key.split('/').filter(Boolean);
+    const rivals = byName.get(name)!.filter((other) => other !== key);
+    for (const take of [1, 2, 3]) {
+      if (segments.length <= take) break;
+      const tail = segments.slice(-1 - take, -1);
+      if (rivals.every((other) => { const r = other.split('/').filter(Boolean); return r.slice(-1 - take, -1).join('/') !== tail.join('/'); })) {
+        return `${tail.join('/')}/${name}`;
+      }
+    }
+    return name;
+  };
   return [...stats.entries()]
     .map(([key, s]) => ({
       key,
-      label: opts.label(key),
+      label: labelOf(key),
       primary: !isSecondaryWorkspace(key, opts.personalDirectory),
       waiting: s.waiting,
       running: s.running,
