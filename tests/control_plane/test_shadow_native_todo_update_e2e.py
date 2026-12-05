@@ -8,8 +8,11 @@ these tests do not claim that shadow bootstrap can promote a canonical provider.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import contextlib
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import select
 import subprocess
@@ -31,7 +34,7 @@ from loopx.control_plane.coordination.shadow_management import (
     read_shadow_management_state,
     shadow_management_state_path,
 )
-from loopx.control_plane.effect_runtime import effect_runtime_result
+from loopx.control_plane.effect_runtime import effect_runtime_result, restart_effect_runtime
 from loopx.control_plane.goals import deletion_service, source_session_recreation
 from loopx.control_plane.goals.activation_service import set_goal_activation_state
 from loopx.control_plane.goals.deletion_service import delete_stopped_goal
@@ -192,15 +195,48 @@ def inspect(workspace: Workspace, operation_id: str | None = None) -> dict:
     return value
 
 
+@pytest.fixture(autouse=True)
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _invoke_loopx_cli(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
+    from loopx.cli import main as cli_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = cli_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
 def invoke(workspace: Workspace, transport: str, **changes: object) -> dict:
     if transport == "rpc":
         return effect_runtime_result("coordination.local_authority.todo_update", workspace.request(**changes))
     args = workspace.command()
     if changes.get("dry_run"):
         args.append("--dry-run")
-    result = subprocess.run(args, cwd=REPO, capture_output=True, text=True, timeout=20)
-    assert "Traceback" not in result.stderr, result.stderr
-    return json.loads(result.stdout)
+    _rc, stdout, stderr = _invoke_loopx_cli(args[3:], cwd=REPO)
+    assert "Traceback" not in stderr, stderr
+    return json.loads(stdout)
 
 
 def bootstrap_request(workspace: Workspace) -> dict:
@@ -645,3 +681,102 @@ def test_goal_deletion_waits_for_an_admitted_canonical_update(
         stop(writer)
         if thread is not None:
             thread.join(timeout=10)
+
+
+def test_compact_todo_summary_items_shares_request_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.todos import summary_item
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    monkeypatch.setattr(effect_runtime, "MAX_REQUEST_BYTES", 4120)
+
+    def fake_project(request: dict) -> list[dict]:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return [{"todo_id": row["record"]["todo_id"]} for row in request["items"]]
+
+    monkeypatch.setattr(summary_item, "_project", fake_project)
+    rows = summary_item.compact_todo_summary_items([
+        {"todo_id": "todo_a", "text": "x" * 30},
+        {"todo_id": "todo_b", "text": "y" * 30},
+    ])
+    assert [row["todo_id"] for row in rows] == ["todo_a", "todo_b"]
+    assert len(revisions) >= 2 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_project_agent_next_actions_shares_request_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.agents import agent_lane_recommendation
+    from loopx.control_plane.work_items import recommendation_source_io
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    monkeypatch.setattr(
+        agent_lane_recommendation,
+        "build_agent_lane_next_action",
+        lambda *, agent_identity, **_kw: {"todo_id": "todo_1", "agent_id": agent_identity["agent_id"]},
+    )
+
+    def fake_runtime(name: str, payload: dict) -> dict:
+        assert name == "work_item.refresh_recommendation.lane"
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {
+            "basis": f"basis-{payload['agent_id']}",
+            "selected_todo": {
+                "agent_id": payload["agent_id"],
+                "todo_id": "todo_1",
+                "text": "Run",
+                "next_step": "run",
+                "next_action_basis": f"basis-{payload['agent_id']}",
+            },
+        }
+
+    monkeypatch.setattr(recommendation_source_io, "effect_runtime_result", fake_runtime)
+    routes = recommendation_source_io.project_agent_next_actions(
+        {"id": "goal-1", "coordination": {"registered_agents": ["agent-a", "agent-b"]}},
+        {"agent_todos": {"items": [{"todo_id": "todo_1", "text": "Run"}]}},
+        source={"kind": "synthetic"},
+        runs=[],
+    )
+    assert [r["agent_id"] for r in routes] == ["agent-a", "agent-b"]
+    assert len(revisions) == 2 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_resume_creation_requests_shares_request_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.capabilities.native_chat import creation_queue
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    class _FakeActions:
+        def list(self) -> list[dict]:
+            return [
+                {
+                    "proposal_id": f"prop-{idx}",
+                    "action_kind": "goal.create",
+                    "normalized_parameters": {"start_execution": True},
+                    "receipt": {"original_task_request": {"session_id": f"sess-{idx}"}},
+                }
+                for idx in (1, 2)
+            ]
+
+    class _FakeController:
+        original_task_action_store = _FakeActions()
+        closed = threading.Event()
+
+    monkeypatch.setattr(creation_queue, "creation_request_facts", lambda _ctrl, sid, **_kw: {"session_id": sid})
+
+    def fake_project(facts: dict | None) -> dict | None:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return None
+
+    monkeypatch.setattr(creation_queue, "project_creation_request", fake_project)
+    creation_queue.resume_creation_requests(_FakeController())
+    assert len(revisions) == 2 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -239,8 +239,22 @@ def _project(request: dict[str, Any]) -> list[dict[str, Any]]:
 def compact_todo_summary_items(
     items: list[dict[str, Any]], *, texts: list[str | None] | None = None, strip_text: bool = False,
 ) -> list[dict[str, Any]]:
-    from ..effect_runtime import MAX_REQUEST_BYTES
+    """Compact summary items inside one effect-runtime request scope across chunks."""
+    from ..effect_runtime import MAX_REQUEST_BYTES, effect_runtime_request_scope
 
+    with effect_runtime_request_scope():
+        return _compact_todo_summary_items_scoped(
+            items, texts=texts, strip_text=strip_text, max_request_bytes=MAX_REQUEST_BYTES,
+        )
+
+
+def _compact_todo_summary_items_scoped(
+    items: list[dict[str, Any]],
+    *,
+    texts: list[str | None] | None = None,
+    strip_text: bool = False,
+    max_request_bytes: int,
+) -> list[dict[str, Any]]:
     if texts is not None and len(texts) != len(items):
         raise ValueError("summary text cardinality mismatch")
     sources = [todo_read_source(item, **({"text": texts[i]} if texts is not None else {}))
@@ -249,7 +263,7 @@ def compact_todo_summary_items(
     start, size = 0, 0
     for i in range(len(sources) + 1):
         row_size = 0 if i == len(sources) else len(json.dumps(sources[i], separators=(",", ":")).encode()) + 2
-        if i > start and (i == len(sources) or size + row_size > MAX_REQUEST_BYTES - 4096):
+        if i > start and (i == len(sources) or size + row_size > max_request_bytes - 4096):
             rows = _project({"items": sources[start:i], "strip_text": strip_text})
             if len(rows) != i - start:
                 raise ValueError("summary display cardinality mismatch")
@@ -279,25 +293,45 @@ def todo_planning_source_items(value: dict[str, Any], *, include_terminal: bool 
 
 def todo_source_display_views(value: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     """Compose displays only for a caller consuming all three existing views."""
-    from ..effect_runtime import MAX_REQUEST_BYTES, EffectRuntimeRejected, effect_runtime_result
+    from ..effect_runtime import (
+        MAX_REQUEST_BYTES, EffectRuntimeRejected, effect_runtime_request_scope, effect_runtime_result,
+    )
     from .handoff_gate import todo_summary_handoff_gates
 
+    with effect_runtime_request_scope():
+        return _todo_source_display_views_scoped(
+            value,
+            max_request_bytes=MAX_REQUEST_BYTES,
+            rejected_error=EffectRuntimeRejected,
+            runtime_result=effect_runtime_result,
+            handoff_gates_fn=todo_summary_handoff_gates,
+        )
+
+
+def _todo_source_display_views_scoped(
+    value: dict[str, Any],
+    *,
+    max_request_bytes: int,
+    rejected_error: type[Exception],
+    runtime_result: Any,
+    handoff_gates_fn: Any,
+) -> dict[str, list[dict[str, Any]]]:
     has_summary = any(value.get(key) for key in TODO_SUMMARY_SOURCE_KEYS)
     has_planning = any(value.get(key) for key in TODO_PLANNING_SOURCE_KEYS)
     if not has_summary and not has_planning:
         return {"summary": [], "planning": [], "terminal": []}
     request = {"summary_display_views": {
-        "source": todo_read_source(value), "handoff_gates": todo_summary_handoff_gates(value),
+        "source": todo_read_source(value), "handoff_gates": handoff_gates_fn(value),
     }}
     # This bounds the opt-in batch input; it does not predict response size or
     # promise inline transport. Large sources retain the existing view limits.
-    if len(json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="backslashreplace")) > MAX_REQUEST_BYTES // 4:
+    if len(json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="backslashreplace")) > max_request_bytes // 4:
         return {"summary": todo_summary_source_items(value),
                 "planning": todo_planning_source_items(value),
                 "terminal": todo_planning_source_items(value, include_terminal=True)}
     try:
-        result = effect_runtime_result("todo.context.page", request, large_local_snapshot=True)
-    except EffectRuntimeRejected as error:
+        result = runtime_result("todo.context.page", request, large_local_snapshot=True)
+    except rejected_error as error:
         raise ValueError(str(error)) from error
     return {"summary": result["summary"] if has_summary else [],
             "planning": result["planning"] if has_planning else [],

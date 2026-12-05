@@ -93,6 +93,13 @@ def queued_turn_unstarted(turn: dict[str, Any]) -> bool:
 
 def resume_creation_requests(controller: Any) -> None:
     """Discover only saved requests at service setup; hints grant no execution."""
+    from ...control_plane.effect_runtime import effect_runtime_request_scope
+
+    with effect_runtime_request_scope():
+        _resume_creation_requests_scoped(controller)
+
+
+def _resume_creation_requests_scoped(controller: Any) -> None:
     actions = getattr(controller, "original_task_action_store", None)
     if actions is None or controller.closed.is_set():
         return

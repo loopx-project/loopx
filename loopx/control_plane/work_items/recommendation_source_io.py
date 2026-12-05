@@ -10,7 +10,9 @@ from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_
 from ...file_lock import exclusive_cross_runtime_file_lock
 from ...history import load_index, load_registry
 from ...registry import registry_goals
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected, effect_runtime_request_scope, effect_runtime_result,
+)
 from ..runtime.local_state_write_correctness import stable_write_digest
 from ..runtime.runtime_projection_route import resolve_goal_source_runtime_route
 from ..runtime.time import chronology_key
@@ -188,6 +190,20 @@ def lane_recommendation_context(
 
 
 def project_agent_next_actions(
+    goal: Mapping[str, object],
+    todo_fields: Mapping[str, object],
+    *,
+    source: Mapping[str, object],
+    runs: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Project per-agent next actions inside one effect-runtime request scope."""
+    with effect_runtime_request_scope():
+        return _project_agent_next_actions_scoped(
+            goal, todo_fields, source=source, runs=runs,
+        )
+
+
+def _project_agent_next_actions_scoped(
     goal: Mapping[str, object],
     todo_fields: Mapping[str, object],
     *,
