@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="packages/web/public/loochat-icon.png" alt="LooChat：浅蓝背景上举着一大一小双钳的蓝色螃蟹" width="160" />
+  <img src="packages/web/public/loochat-icon.png" alt="LoopX：浅色圆角底上的蓝紫渐变无限循环轨道标志" width="160" />
 </p>
 
 <h1 align="center">LooChat</h1>
@@ -17,7 +17,7 @@ LooChat 是一个开源的 agent 工作台。用简单的界面管理 TRAE、zco
 - 用实时语音和 agent 边聊边做：说出任务交给后台，接着聊别的，结果回来再念给你听
 - 按需安装线程看板、Memory 记忆看板，或连接 LoopX 查看目标进度
 
-LooChat 不动 agent 本身的目录、配置和会话，装好即用。LooChat 是自创品牌名，呼应随时叫上 AI 伙伴的感觉；图标采用一只举着大小双钳的蓝色小螃蟹，配浅蓝背景，保持简单、亲切的形象。
+LooChat 不动 agent 本身的目录、配置和会话，装好即用。图标统一使用 LoopX 的蓝紫渐变无限循环（`∞`）轨道标志，象征长程任务的持续推进与状态闭环。
 
 ## 使用方式
 
