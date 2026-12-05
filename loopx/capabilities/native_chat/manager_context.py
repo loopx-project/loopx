@@ -28,9 +28,53 @@ NATIVE_MANAGER_READ_INSTRUCTION = (
     "report that exact unread coverage; do not infer no progress or expand permissions.\n\n"
 )
 
+NATIVE_ON_DEMAND_MANAGER_GUIDANCE = (
+    "Goal status, todos, delivery history, and remote sources were deferred on demand to avoid "
+    "blocking turn startup. Sections marked not_read or remote_read=on_demand are unread coverage, "
+    "never proof of idle or zero progress. When the user's question depends on live Goal status, "
+    "todos, blockers, or remote evidence, read them on demand through the host's permitted shell "
+    "(for example `loopx status --goal-id <id>`, `loopx todo list --goal-id <id>`, or "
+    "`loopx global-summary`) before answering."
+)
+
 _INLINE_SECTION_BUDGET_BYTES = 2048
 _PREVIEW_ITEM_LIMIT = 3
 _PREVIEW_TEXT_CHARS = 96
+
+
+def _antigravity_context_delivery_enabled(runtime_root: Path) -> bool:
+    """Return True unless env or machine configuration explicitly disables Antigravity slimming."""
+    if os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off":
+        return False
+    from ..machine_configuration.builtins import build_builtin_machine_configuration_registry
+    from ..machine_configuration.store import read_machine_configuration
+
+    try:
+        registry = build_builtin_machine_configuration_registry()
+        configuration = read_machine_configuration(
+            runtime_root, registry=registry, namespace_ids=("context_delivery",),
+        )
+        namespaces = configuration.get("namespaces") if isinstance(configuration, dict) else None
+        setting = namespaces.get("context_delivery") if isinstance(namespaces, dict) else None
+        if not isinstance(setting, dict):
+            descriptor = registry.resolve("context_delivery")
+            template = descriptor.public_descriptor().get("configuration_template") if descriptor is not None else None
+            setting = template if isinstance(template, dict) else {}
+        return bool(setting.get("antigravity_mode", "on") != "off")
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def antigravity_on_demand_context_enabled(adapter: object, *, runtime_root: Path) -> bool:
+    """Enable on-demand Goal context reads only for trusted-owner Antigravity shell hosts."""
+    from .antigravity_adapter import AntigravityAdapter
+
+    return (
+        isinstance(adapter, AntigravityAdapter)
+        and adapter.runtime_profile == "trusted_owner"
+        and not getattr(adapter, "_read_only_review", False)
+        and _antigravity_context_delivery_enabled(runtime_root)
+    )
 
 
 def _evidence_bytes(value: object) -> int:
@@ -138,8 +182,8 @@ def native_manager_context(context: dict[str, Any], adapter: object, *, runtime_
     }
     if not (histories or oversized_todos or oversized_attentions):
         return context
-    from ..machine_configuration.builtins import build_builtin_machine_configuration_registry
-    from ..machine_configuration.store import read_machine_configuration
+    if not _antigravity_context_delivery_enabled(runtime_root):
+        return context
     from ...control_plane.turn_driver.decision_capture import (
         capture_context_projection, context_capture_read_command,
         private_capture_uid, write_context_read_reference,
@@ -147,16 +191,6 @@ def native_manager_context(context: dict[str, Any], adapter: object, *, runtime_
 
     directory = None
     try:
-        registry = build_builtin_machine_configuration_registry()
-        configuration = read_machine_configuration(runtime_root, registry=registry, namespace_ids=("context_delivery",))
-        namespaces = configuration.get("namespaces") if isinstance(configuration, dict) else None
-        setting = namespaces.get("context_delivery") if isinstance(namespaces, dict) else None
-        if not isinstance(setting, dict):
-            descriptor = registry.resolve("context_delivery")
-            template = descriptor.public_descriptor().get("configuration_template") if descriptor is not None else None
-            setting = template if isinstance(template, dict) else {}
-        if setting.get("antigravity_mode", "on") == "off":
-            return context
         # Even the reader instructions alone must fit inside the removed text.
         # Avoid private capture IO entirely for common short inputs.
         inline_history_bytes = {
