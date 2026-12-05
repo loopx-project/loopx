@@ -6,14 +6,15 @@ import { executeLark, parseLarkOutput, summary, timestamp } from './channels/lar
 import { HttpError } from './errors.js';
 import type { Store } from './store.js';
 import type { ThreadManager } from './threads.js';
-import { isWithinWorkdirs } from './workdirs.js';
+import { isWithinWorkdirs, realPath } from './workdirs.js';
 
 export type LoopDiscoverySourceId = 'lark-calendar' | 'loochat-threads' | 'git-activity' | 'lark-messages';
 export interface LoopDiscoveryStep {
   source: LoopDiscoverySourceId;
   state: 'pending' | 'running' | 'done' | 'skipped' | 'failed';
-  line?: string;
-  read?: string;
+  /** How many candidates the source found; the page words it in the language on screen. */
+  count?: number;
+  /** Why a step was skipped or failed, as a code the page translates. */
   reason?: string;
 }
 export interface LoopSuggestedSchedule {
@@ -45,6 +46,7 @@ export interface LoopDiscoveryStatus {
   steps: LoopDiscoveryStep[];
   candidates: LoopDiscoveryCandidate[];
   model?: 'ok' | 'fallback' | 'rules';
+  /** Why the whole scan failed, as a code the page translates. */
   error?: string;
   startedAt?: string;
   finishedAt?: string;
@@ -161,7 +163,8 @@ export class LoopDiscovery {
     return { ...status, steps: status.steps.map(step => ({ ...step })), candidates: status.candidates.filter(candidate => {
       if (ignored.has(candidate.id)) return false;
       if (candidate.cwd && !isWithinWorkdirs(candidate.cwd, this.manager.allowedWorkdirs)) return false;
-      return !existing.some(loop => loop.proposal === candidate.id || ((!candidate.cwd || resolve(loop.cwd) === candidate.cwd) && topic(loop.title) === topic(candidate.title)));
+      // A Goal may be registered through a symlinked path (macOS /var -> /private/var, a person's own link): compare both sides resolved.
+      return !existing.some(loop => loop.proposal === candidate.id || ((!candidate.cwd || realPath(loop.cwd) === candidate.cwd) && topic(loop.title) === topic(candidate.title)));
     }).map(candidate => ({ ...candidate, schedule: candidate.schedule ? { ...candidate.schedule } : candidate.schedule })) };
   }
 
@@ -217,7 +220,7 @@ export class LoopDiscovery {
             return step.source === 'lark-calendar' ? this.calendar(signal) : this.messages(signal);
           });
           step.state = 'done';
-          step.line = `${candidates.length} 条候选`;
+          step.count = candidates.length;
           return candidates;
         } catch (error) {
           const reason = error instanceof Error ? error.message : '';

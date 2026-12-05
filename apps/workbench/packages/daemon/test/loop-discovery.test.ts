@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, symlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -211,6 +212,27 @@ test('discovery: existing Goal bindings and latest dismissals filter cached cand
     const dismissed = f.store.hubSetting<string[]>('loopDiscoveryDismissed', []);
     assert.equal(dismissed.length, 200); assert.equal(new Set(dismissed).size, 200); assert.equal(dismissed.at(-1), 'dismiss-204');
   } finally { await f.close(discovery); }
+});
+
+test('discovery: a Goal registered through a symlinked workspace path still hides its candidate', async () => {
+  const f = fixture(); f.makeThread('launch', 'Release symlinked');
+  // macOS hands out /var/folders paths that are really /private/var/folders; people also open a project through their own link.
+  const alias = join(tmpdir(), `loop-discovery-alias-${randomUUID()}`); const nested = `${alias}-nested`;
+  symlinkSync(f.cwd, alias); symlinkSync(alias, nested);
+  let bound: LoopxBinding | null = null;
+  f.manager.loopx = { binding: id => (id === 'launch' ? bound : null) } as LoopxHooks;
+  const discovery = new LoopDiscovery(f.store, f.manager, { now: () => NOW, lark: missing, git: async () => '' });
+  try {
+    discovery.start(f.cwd); const first = await ready(discovery, f.cwd);
+    const candidate = first.candidates.find(item => item.category === 'launch')!; assert.ok(candidate);
+    assert.equal(candidate.cwd, realpathSync(f.cwd)); assert.notEqual(candidate.cwd, nested);
+    assert.equal(discovery.start(nested).statusCode, 200, 'a scan opened through the link is the same scan');
+    bound = { goalId: 'g1', goalTitle: candidate.title, workspace: nested, goalAgentId: 'stub', managedAgentId: null, goalInstanceId: null, permission: 'read_only' };
+    assert.equal(discovery.start(f.cwd).status.candidates.length, 0, 'the alias path is recognised as the candidate workspace');
+    bound = { ...bound, workspace: realpathSync(f.cwd) }; assert.equal(discovery.get(f.cwd).candidates.length, 0);
+    // A Goal whose directory is gone is some other workspace: the plain path is compared, and nothing over-matches.
+    bound = { ...bound, workspace: join(f.cwd, 'moved-away') }; assert.equal(discovery.get(f.cwd).candidates.length, 1);
+  } finally { rmSync(nested, { force: true }); rmSync(alias, { force: true }); await f.close(discovery); }
 });
 
 test('discovery: dismiss ids survive SQLite close and reopen', async () => {

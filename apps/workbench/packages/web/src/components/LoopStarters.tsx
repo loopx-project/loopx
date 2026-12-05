@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Api } from '../api';
 import { t } from '../i18n';
-import { discoveryIsRunning, visibleCandidates } from '../loopx/discovery';
+import { discoveryErrorText, discoveryIsRunning, stepReasonText, visibleCandidates } from '../loopx/discovery';
 import { LoopDiscoverySession, type DiscoveryView } from '../loopx/discovery-session';
 import type { GoalPermission } from '../loopx/launch';
 import { createLoopOneClick, type CreatedLoop, type OneClickSource } from '../loopx/one-click';
@@ -57,6 +57,7 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, permission
     } finally { busyRef.current = false; setBusy(null); }
   };
   const failure = (key: string) => errors[key] ? <p className="loop-starter-error" role="alert">{t('loopStarter.createFailed', errors[key])}</p> : null;
+  const scanError = view.error ?? (view.status?.error ? discoveryErrorText(view.status.error) : null);
   return <section className="loop-starters" aria-label={t('loopStarter.label')}>
     <div className="loop-starter-grid">
       {starterTemplates().map(template => {
@@ -85,9 +86,9 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, permission
       <p className="loop-discovery-note" role="status">{view.busy && !view.status ? t('loopDiscovery.loading') : view.status ? t(`loopDiscovery.state.${view.status.state}`) : t('loopDiscovery.state.idle')}</p>
       {view.status?.steps.length ? <ul className="loop-discovery-steps">{view.status.steps.map(step => <li key={step.source} data-state={step.state}>
         <span><strong>{t(`loopDiscovery.source.${step.source}`)}</strong><span>{t(`loopDiscovery.step.${step.state}`)}</span></span>
-        {step.line && <p>{step.line}</p>}{step.read && <p>{step.read}</p>}{step.reason && <p>{step.reason}</p>}
+        {step.count != null && <p>{t('loopDiscovery.stepCount', step.count)}</p>}{step.reason && <p>{stepReasonText(step.reason)}</p>}
       </li>)}</ul> : null}
-      {(view.error || view.status?.error) && <div className="loop-discovery-error" role="alert"><p>{view.error ?? view.status?.error}</p>
+      {scanError && <div className="loop-discovery-error" role="alert"><p>{scanError}</p>
         <button type="button" className="loop-discovery-action" disabled={view.busy} onClick={() => session.current?.open(true)}>{t('loopDiscovery.retry')}</button></div>}
       <div className="loop-discovery-candidates">{candidates.map(candidate => {
         const schedule = boundedSchedule(candidate.schedule);

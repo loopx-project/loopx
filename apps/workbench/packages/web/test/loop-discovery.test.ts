@@ -6,7 +6,7 @@ import { zh } from '../src/i18n/locales/zh';
 import { en } from '../src/i18n/locales/en';
 import { ja } from '../src/i18n/locales/ja';
 import { LoopDiscoverySession, type DiscoveryView } from '../src/loopx/discovery-session';
-import { discoveryIsRunning, visibleCandidates, type LoopDiscoveryCandidate, type LoopDiscoveryStatus } from '../src/loopx/discovery';
+import { discoveryErrorText, discoveryIsRunning, stepReasonText, visibleCandidates, type LoopDiscoveryCandidate, type LoopDiscoveryStatus } from '../src/loopx/discovery';
 import { boundedSchedule, cadenceLabel, cronLabel, defaultMaxRuns, goalPrefill, starterTemplates } from '../src/loopx/starter-templates';
 import { goalDraftInput } from '../src/loopx/goal-draft';
 import { createConfirmedGoal } from '../src/loopx/goal-creation';
@@ -91,6 +91,39 @@ test('visible candidates only use endpoint rows, suppress dismissed ids and dedu
   assert.deepEqual(visibleCandidates(status('ready', [candidate, candidate, other]), new Set([candidate.id])), [other]);
   for (const state of ['idle', 'ready', 'failed'] as const) assert.equal(discoveryIsRunning(status(state)), false);
   for (const state of ['collecting', 'judging'] as const) assert.equal(discoveryIsRunning(status(state)), true);
+});
+
+test('why a source was skipped or a scan failed is said in the language on screen; an unknown code is still named', () => {
+  try {
+    setLocale('zh');
+    assert.equal(stepReasonText('cli_missing'), '找不到 lark-cli，这一项没有读取');
+    assert.equal(stepReasonText('lark_not_logged_in'), '飞书尚未登录，这一项没有读取');
+    assert.equal(stepReasonText('no_allowed_project'), '没有授权范围内的项目目录可读');
+    assert.equal(stepReasonText('source_timeout'), '读取超时');
+    assert.equal(stepReasonText('source_unavailable'), '暂时读取不到');
+    assert.equal(stepReasonText('a_new_code'), '读取失败（a_new_code）');
+    assert.equal(discoveryErrorText('discovery_unavailable'), '发现服务暂时不可用，请重试');
+    assert.equal(discoveryErrorText('HTTP 503'), 'HTTP 503');
+    assert.equal(t('loopDiscovery.stepCount', 1), '1 条候选'); assert.equal(t('loopDiscovery.stepCount', 3), '3 条候选');
+    setLocale('en');
+    assert.equal(stepReasonText('cli_missing'), 'lark-cli not found, so this source was not read');
+    assert.equal(stepReasonText('a_new_code'), 'Read failed (a_new_code)');
+    assert.equal(discoveryErrorText('discovery_unavailable'), 'Discovery is unavailable right now. Try again.');
+    assert.equal(t('loopDiscovery.stepCount', 1), '1 candidate'); assert.equal(t('loopDiscovery.stepCount', 3), '3 candidates');
+    setLocale('ja');
+    assert.equal(stepReasonText('source_timeout'), '確認がタイムアウトしました');
+    assert.equal(stepReasonText('a_new_code'), '取得失敗（a_new_code）');
+    assert.equal(discoveryErrorText('discovery_unavailable'), '現在は発見を実行できません。もう一度お試しください。');
+    assert.equal(t('loopDiscovery.stepCount', 2), '2 件の候補');
+    // No code the daemon sends today reaches the screen as itself, in any language.
+    for (const locale of ['zh', 'en', 'ja'] as const) {
+      setLocale(locale);
+      for (const code of ['cli_missing', 'lark_not_logged_in', 'no_allowed_project', 'source_timeout', 'source_unavailable']) {
+        assert.ok(!stepReasonText(code).includes(code), `${locale}: ${code}`);
+      }
+      assert.ok(!discoveryErrorText('discovery_unavailable').includes('discovery_unavailable'), locale);
+    }
+  } finally { setLocale('zh'); }
 });
 
 test('discovery API preserves authenticated methods, cwd encoding, payloads and cancellation', async context => {
