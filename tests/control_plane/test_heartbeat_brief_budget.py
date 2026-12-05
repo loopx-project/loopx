@@ -161,3 +161,65 @@ def test_nonbrief_feature_off_keeps_existing_null_metadata_shape(mode: str) -> N
     }
     assert "heartbeat-prequota" not in payload["task_body"]
     assert json.loads(_render(payload, "json"))["pr_review_pre_quota_command"] is None
+
+
+def test_heartbeat_cli_handlers_share_request_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import argparse
+
+    from canonical_authority_fixture import isolate_sqlite_runtime
+    from loopx.cli import main
+    from loopx.cli_commands.support_control_heartbeat import handle_heartbeat_prequota_command
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.testing.canary_harness import write_fixture_registry
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
+    state.write_text("# Heartbeat Scope\n\n## Agent Todo\n", encoding="utf-8")
+    write_fixture_registry(
+        project=tmp_path,
+        runtime_root=runtime,
+        registry_path=registry,
+        goal_id="hb-scope",
+        domain="software",
+        adapter_kind="generic_project_goal_v0",
+        state_file=str(state),
+        registered_agents=["agent-a"],
+        quota_allowed_slots=None,
+    )
+    seen: list[tuple[str, object]] = []
+    original = effect_runtime.effect_runtime_request
+
+    def spy(method: str, params: object, **kwargs: Any) -> Any:
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return original(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy)
+    rc = main([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "heartbeat-prompt", "--thin", "--goal-id", "hb-scope", "--agent-id", "agent-a",
+        "--available-capability", "external_evidence_poll",
+    ])
+    capsys.readouterr()
+    assert rc == 0 and seen
+    scopes = [scope for _, scope in seen]
+    assert all(scope is not None for scope in scopes)
+    assert len(set(map(id, scopes))) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    observed_prequota_scopes: list[object] = []
+    args = argparse.Namespace(
+        goal_id="hb-scope", agent_id="agent-a", runtime_root=str(runtime), fetch_timeout_seconds=1.0,
+    )
+    rc_pre = handle_heartbeat_prequota_command(
+        args,
+        registry_path=registry,
+        registry_was_supplied=True,
+        print_payload=lambda *_args, **_kwargs: None,
+        output_format=lambda _args: "json",
+        runner=lambda **_kwargs: observed_prequota_scopes.append(
+            effect_runtime._REQUEST_RUNTIME_REVISION.get()
+        ) or {"ok": True},
+    )
+    assert rc_pre == 0 and observed_prequota_scopes and observed_prequota_scopes[0] is not None
+    assert observed_prequota_scopes[0] is not scopes[0]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -48,6 +48,7 @@ from ..pr_review_merge_readiness import (
 from ..registry import atomic_write_json, find_registry_goal
 from ..capabilities.pr_review_queue.goal_configuration import resolve_configuration
 from ..capabilities.pr_review_queue.order import configuration as order_configuration
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..thread_agent_binding import resolve_thread_agent_binding
 from ._host_thread import ambient_host_thread_id
 
@@ -237,6 +238,7 @@ def _resolve_pr_review_state_filter(
     return normalize_pr_state_filter(raw_state)
 
 
+@effect_runtime_request_scope()
 def handle_pr_review_command(
     args: argparse.Namespace,
     *,
