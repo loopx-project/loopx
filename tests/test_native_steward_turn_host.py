@@ -1303,7 +1303,8 @@ def test_native_steward_advancement_and_report_run_on_qualified_antigravity_fall
 
     def fake_start(cls, *, work_dir, objective, resume_thread_id=None, history=None,
                    runtime_profile="restricted", team_plan_context=None, executor_model=None,
-                   env=None, idle_timeout_sec=None, hard_timeout_sec=None):
+                   env=None, idle_timeout_sec=None, hard_timeout_sec=None,
+                   workspace_instructions_loaded=False):
         return cls(
             work_dir=work_dir,
             objective=objective,
@@ -1314,6 +1315,7 @@ def test_native_steward_advancement_and_report_run_on_qualified_antigravity_fall
             model_placeholder="MODEL_PLACEHOLDER_M427",
             reasoning_effort="high",
             runtime_profile=runtime_profile,
+            workspace_instructions_loaded=workspace_instructions_loaded,
         )
 
     def fake_turn(self, message, event_sink=None, **_kwargs):
