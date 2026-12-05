@@ -478,10 +478,15 @@ def _verify_explicit_placement_readback(
     source_message_id: str,
     source_event: Mapping[str, Any] | None,
 ) -> bool | None:
-    if reply_placement is None:
-        return True
     if message is None or not message.get("chat_id"):
         return None
+    if reply_placement is None:
+        if message.get("chat_id") != chat_id:
+            return False
+        parents = _reply_parents(message)
+        if parents is None:
+            return None
+        return not any(parent != source_message_id for parent in parents)
     if reply_placement == "chat_root":
         locator = message.get("message_id")
         if not isinstance(locator, str) or not MESSAGE_ID_PATTERN.fullmatch(locator):
@@ -517,6 +522,12 @@ def _explicit_placement_readback_matches(
             source_event=source_event,
         )
     )
+
+
+def _default_reply_placement(policy: object, source_event: Mapping[str, Any] | None) -> str:
+    if source_event is None or (policy == "source_context" and not (source_event.get("parent_id") or source_event.get("root_id"))):
+        return "chat_root"
+    return "source_thread"
 
 
 def _deliver_lark_inbox_outbound(
@@ -603,20 +614,7 @@ def _deliver_lark_inbox_outbound(
 
     profile = str(reply_config["sender_profile"])
     chat_id = str(reply_config["chat_id"])
-    source_is_threaded = bool(
-        source_event and (source_event.get("parent_id") or source_event.get("root_id"))
-    )
-    placement = (
-        "source_thread"
-        if reply_placement == "source_thread"
-        else "chat_root"
-        if reply_placement == "chat_root" or source_event is None
-        or (
-            reply_config["placement_policy"] == "source_context"
-            and not source_is_threaded
-        )
-        else "source_thread"
-    )
+    placement = reply_placement or _default_reply_placement(reply_config["placement_policy"], source_event)
     if delivery_id is not None and (not isinstance(delivery_id, str)
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}", delivery_id)):
         raise ValueError("invalid native delivery identity")
@@ -792,6 +790,9 @@ def _deliver_lark_inbox_outbound(
                         receipt=receipt, placement=placement, format_preflight_passed=True,
                         provider_preview_performed=True, provider_preview_verified=True),
                         "content_format": "markdown", "delivery_part_count": len(parts)}
+                # The batch can publish a part or a stall notice before it returns a locator.
+                if before_provider_send is not None:
+                    before_provider_send()
                 return deliver_post_parts(receipt=receipt,
                     intent_digest=_intent_digest(profile, chat_id, receipt),
                     template=call["body"], reply_text=reply_text, arguments={
@@ -861,6 +862,8 @@ def _deliver_lark_inbox_outbound(
         try:
             authorized = (all(verify_source()) and publisher == original_publisher
                           and scoped_hook(intent_digest).get("continue_delivery") is True)
+            if authorized and before_provider_send is not None:
+                before_provider_send()
         except (OSError, ValueError, KeyError, RuntimeError):
             authorized = False
         elapsed = (time() - started[0], monotonic() - started[1])
