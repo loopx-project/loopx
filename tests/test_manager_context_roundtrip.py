@@ -763,18 +763,94 @@ def test_original_return_uses_only_unique_committed_archived_turn(flow, conditio
     assert store.turn_for_client(session_id, turn["client_turn_id"]) is None
 
 
-def test_manager_return_replay_does_not_reappend_archived_message(flow):
-    _, _, store, create = flow
-    session, turn, _ = create()
+@pytest.mark.parametrize("exact", [False, True], ids=["legacy", "source-session"])
+@pytest.mark.parametrize("old_route", [False, True], ids=["pinned", "unpinned"])
+def test_original_return_ignores_later_live_client_turn_collision(flow, exact, old_route):
+    root, registry, store, create = flow
+    if exact:
+        config = json.loads(registry.read_bytes())
+        config.update(profile_id="source_session_v1", session_bindings=[], session_receipts=[], lifetime_receipts=[])
+        config["goals"][0].update(status="active", goal_instance_id="ginst_" + "a" * 32)
+        registry.write_text(json.dumps(config))
+    session, original, request = create()
+    session_id, request_id = session["session_id"], request["request_id"]
+    route_path = _root(root) / "roundtrips" / f"{request_id}.json"
+    route = json.loads(route_path.read_bytes())
+    assert route["turn_id"] == original["turn_id"]
+    if old_route:
+        del route["turn_id"], route["source_message_id"]
+        _write(route_path, route)
+    store.archive_session_history(session_id, retain_messages=0, retain_turns=0)
+    collision, created = store.create_turn(session_id, client_turn_id=original["client_turn_id"], message="Another question")
+    assert created and collision["turn_id"] != original["turn_id"]
+    store.update_turn(session_id, collision["turn_id"], status="completing", response={
+        "message": "Unrelated turn", "context_handoff_receipt": {**request, "replayed": True},
+    })
+    store.finalize_managed_turn_completion(session_id, collision["turn_id"])
+
+    acknowledge(root, "research", "worker", request_id, "adopt", "Accepted.", registry=registry)
+    report(root, "research", "worker", request_id, "conclusion", "Original result.", registry=registry)
+
+    def unexpected(*_):
+        pytest.fail("Owner-only result must use the original local transcript")
+
+    drain(root, registry, ChatSessionStore(root), unexpected)
+    drain(root, registry, ChatSessionStore(root), unexpected)
+    assert reply_status(root, request)[0]["status"] == "delivered"
+    returned, = [row for row in store.messages(session_id) if row.get("origin") == "manager_followup"]
+    assert returned["turn_id"] == original["turn_id"]
+
+
+@pytest.mark.parametrize("exact", [False, True], ids=["legacy", "source-session"])
+@pytest.mark.parametrize("damage", ["journal", "manifest"])
+def test_fresh_live_return_isolated_from_older_archive_damage(flow, exact, damage):
+    root, registry, store, create = flow
+    if exact:
+        config = json.loads(registry.read_bytes())
+        config.update(profile_id="source_session_v1", session_bindings=[], session_receipts=[], lifetime_receipts=[])
+        config["goals"][0].update(status="active", goal_instance_id="ginst_" + "a" * 32)
+        registry.write_text(json.dumps(config))
+    session, _, _ = create()
     session_id = session["session_id"]
-    fields = dict(role="agent", text="Original result.", origin="manager_followup",
-                  turn_id=turn["turn_id"], message_id="handoff.retained")
-    saved = store.append_message(session_id, **fields, return_dispatch_provider="original-provider")
     archive = store.archive_session_history(session_id, retain_messages=0, retain_turns=0)
-    assert not store.messages(session_id)
+    archive_dir = store._session_dir(session_id) / "archives" / archive["archive_id"]
+    filename = "messages.archived.jsonl" if damage == "journal" else "manifest.json"
+    (archive_dir / filename).write_bytes(b"damaged\n")
+    turn, created = store.create_turn(session_id, client_turn_id="fresh-question", message="Fresh question")
+    assert created
+    request = deliver(root, registry, session=store.load_session(session_id), turn=turn,
+                      request={"goal_id": "research", "agent_id": "worker"})
+    store.update_turn(session_id, turn["turn_id"], status="completing",
+                      response={"message": "Delegated.", "context_handoff_receipt": request})
+    store.finalize_managed_turn_completion(session_id, turn["turn_id"])
+    acknowledge(root, "research", "worker", request["request_id"], "adopt", "Accepted.", registry=registry)
+    report(root, "research", "worker", request["request_id"], "conclusion", "Fresh result.", registry=registry)
+
+    def unexpected(*_):
+        pytest.fail("Owner-only result must use the original local transcript")
+
+    drain(root, registry, ChatSessionStore(root), unexpected)
+    drain(root, registry, ChatSessionStore(root), unexpected)
+    returned, = [row for row in store.messages(session_id) if row.get("origin") == "manager_followup"]
+    assert returned["turn_id"] == turn["turn_id"]
+    assert reply_status(root, request)[0]["status"] == "delivered"
+
+
+def test_manager_return_replay_does_not_reappend_archived_message(flow):
+    root, _, store, create = flow
+    session, turn, request = create()
+    session_id = session["session_id"]
+    route = json.loads((_root(root) / "roundtrips" / f"{request['request_id']}.json").read_bytes())
+    fields = dict(role="agent", text="Original result.", origin="manager_followup",
+                  turn_id=turn["turn_id"], message_id="handoff.retained",
+                  return_source_message_id=route["source_message_id"])
+    saved = store.append_message(session_id, **fields, return_dispatch_provider="original-provider")
+    archive = store.archive_session_history(session_id, retain_messages=0, retain_turns=1)
+    later_user_message = store.append_message(session_id, role="user", text="A later user message.",
+                                               turn_id=turn["turn_id"])
     assert store.read_history_message(session_id, fields["message_id"], include_archived=True) == saved
     assert store.append_message(session_id, **fields) == saved
-    assert not store.messages(session_id)
+    assert store.messages(session_id) == [later_user_message]
     with pytest.raises(ValueError, match="conflicts with existing message payload"):
         store.append_message(session_id, **(fields | {"text": "Changed result."}))
 
@@ -782,10 +858,11 @@ def test_manager_return_replay_does_not_reappend_archived_message(flow):
     journal.write_bytes(journal.read_bytes() + b"\n")
     with pytest.raises(ValueError, match="journal does not match its manifest"):
         store.append_message(session_id, **fields)
-    assert not store.messages(session_id)
+    assert store.messages(session_id) == [later_user_message]
 
 
-def test_manager_return_recovers_an_archived_committed_append(flow, monkeypatch):
+@pytest.mark.parametrize("retain_turns", [0, 1], ids=["archived-turn", "retained-turn"])
+def test_manager_return_recovers_an_archived_committed_append(flow, monkeypatch, retain_turns):
     root, registry, store, create = flow
     config = json.loads(registry.read_bytes())
     config.update(profile_id="source_session_v1", session_bindings=[], session_receipts=[], lifetime_receipts=[])
@@ -813,9 +890,9 @@ def test_manager_return_recovers_an_archived_committed_append(flow, monkeypatch)
         with pytest.raises(InterruptedAfterAppend):
             drain(root, registry, store, unexpected, now=started)
     saved, = [row for row in store.messages(session_id) if row.get("origin") == "manager_followup"]
-    store.archive_session_history(session_id, retain_messages=0, retain_turns=0)
+    store.archive_session_history(session_id, retain_messages=0, retain_turns=retain_turns)
     assert not store.messages(session_id)
-    assert store.turn_for_client(session_id, turn["client_turn_id"]) is None
+    assert (store.turn_for_client(session_id, turn["client_turn_id"]) is not None) == bool(retain_turns)
     reopened = ChatSessionStore(root)
     monkeypatch.setattr(reopened, "append_message", unexpected)
     assert drain(root, registry, reopened, unexpected, now=started + timedelta(seconds=3)) == 1

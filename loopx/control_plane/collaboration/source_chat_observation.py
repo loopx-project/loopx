@@ -48,6 +48,28 @@ def is_source_chat_host(coordination_root: Path, route: dict[str, Any], store: C
     return _source_chat_root(coordination_root, route) == store.root.parent.resolve()
 
 
+def _source_session_dir(coordination_root: Path, route: dict[str, Any]) -> Path:
+    session_id = _opaque_id(route.get("session_id"), field="session_id")
+    if session_id in {".", ".."}:
+        raise ValueError("original source Chat session identity is invalid")
+    return _source_chat_root(coordination_root, route) / "chat" / "sessions" / session_id
+
+
+def original_return_message_anchor(coordination_root: Path, route: dict[str, Any]) -> str | None:
+    """Observe a committed source message before first exposing the request."""
+    from ...chat_store import CHAT_MESSAGE_SCHEMA_VERSION, _read_jsonl
+
+    turn_id = _opaque_id(route["turn_id"], field="turn_id")
+    journal = _source_session_dir(coordination_root, route) / "messages.jsonl"
+    try:
+        rows = _read_jsonl(journal, strict=True, raise_on_error=True)
+    except (OSError, ValueError):
+        return None  # The return can still use verified archive replay.
+    return next((row["message_id"] for row in rows if row.get("schema_version") == CHAT_MESSAGE_SCHEMA_VERSION
+                 and row.get("role") == "user" and row.get("turn_id") == turn_id
+                 and isinstance(row.get("message_id"), str) and _OPAQUE_ID.fullmatch(row["message_id"])), None)
+
+
 def original_turn_reader(store: ChatSessionStore, session_id: str) -> Callable[[str], dict[str, Any] | None]:
     """Locate a batch within one read; reread each original Turn on use.
 
@@ -82,17 +104,19 @@ def original_turn_reader(store: ChatSessionStore, session_id: str) -> Callable[[
 
 
 def observe_source_chat(coordination_root: Path, route: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    source_root = _source_chat_root(coordination_root, route)
-    session_id = _opaque_id(route.get("session_id"), field="session_id")
+    session_dir = _source_session_dir(coordination_root, route)
+    session_id = session_dir.name
     client_turn_id = _opaque_id(route.get("client_turn_id"), field="client_turn_id")
-    if session_id in {".", ".."}:
-        raise ValueError("original source Chat session identity is invalid")
-    session_dir = source_root / "chat" / "sessions" / session_id
     session = _read_json(session_dir / "session.json")
-    turns = [value for path in sorted((session_dir / "turns").glob("*.json"))
+    turns_dir = session_dir / "turns"
+    turn_id = route.get("turn_id")
+    paths = (sorted(turns_dir.glob("*.json")) if turn_id is None
+             else [turns_dir / f"{_opaque_id(turn_id, field='turn_id')}.json"])
+    turns = [value for path in paths
              if not path.name.endswith(".events.json")
              and (value := _read_json(path)).get("schema_version") == CHAT_TURN_SCHEMA_VERSION
-             and value.get("client_turn_id") == client_turn_id]
+             and value.get("client_turn_id") == client_turn_id
+             and (turn_id is None or value.get("turn_id") == turn_id)]
     if (session.get("schema_version") != CHAT_SESSION_SCHEMA_VERSION
             or session.get("session_id") != session_id or session.get("status") == "closed"
             or session.get("channel_id") != route.get("channel_id") or len(turns) != 1
@@ -111,6 +135,55 @@ def trusted_source_chat_root(store, route):
     return str(root)
 
 
+def _initial_delivery_receipt_matches(turn, route):
+    response = turn.get("response")
+    if not isinstance(response, dict):
+        return False
+    singular = response.get("context_handoff_receipt")
+    receipts = response.get("context_handoff_receipts")
+    if receipts is None:
+        receipts = [singular]
+    elif singular is not None or not isinstance(receipts, list):
+        return False
+    matches = [receipt for receipt in receipts if isinstance(receipt, dict)
+               and receipt.get("request_id") == route["request_id"]]
+    return (len(matches) == 1 and matches[0].get("status") == "delivered"
+            and matches[0].get("replayed") is False
+            and all(matches[0].get(key) == route.get(key) for key in ("goal_id", "agent_id", "goal_ref")))
+
+
+def original_return_turn(
+    store: ChatSessionStore, route: dict[str, Any], *, turn_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve the original Turn with archived history as a trusted source."""
+    from ...capabilities.native_chat.session_archive_read import archived_turn
+
+    session_id, client_id = route["session_id"], route["client_turn_id"]
+    session_dir = store._session_dir(session_id)
+    pinned_id = route.get("turn_id")
+    if pinned_id is not None:
+        if turn_id is not None and turn_id != pinned_id:
+            return None
+        turn = store.load_turn(session_id, pinned_id)
+        if turn is None:
+            turn = archived_turn(session_dir, session_id, client_id, turn_id=pinned_id)
+        if turn is not None and turn.get("turn_id") != pinned_id:
+            return None
+    else:
+        live = store.turn_for_client(session_id, client_id)
+        archived = archived_turn(session_dir, session_id, client_id)
+        if live and archived and live.get("turn_id") != archived.get("turn_id"):
+            originals = [candidate for candidate in (live, archived)
+                         if _initial_delivery_receipt_matches(candidate, route)]
+            turn = originals[0] if len(originals) == 1 else None
+        else:
+            turn = live or archived
+    if (turn is not None and turn.get("client_turn_id") == client_id and turn.get("session_id") == session_id
+            and (turn_id is None or turn.get("turn_id") == turn_id)):
+        return turn
+    return None
+
+
 def original_delivery_facts(row: dict[str, Any], route: dict[str, Any], turn: dict[str, Any],
                             *, source_id: str | None) -> dict[str, Any]:
     # Adapt trusted store/authority facts only. The common typed owner decides
@@ -121,6 +194,7 @@ def original_delivery_facts(row: dict[str, Any], route: dict[str, Any], turn: di
         "route": route,
         "authorized_source_id": source_id,
         "turn": {
+            "turn_id": turn.get("turn_id"),
             "client_turn_id": turn.get("client_turn_id"),
             "status": turn.get("status"),
             "context_handoff_receipt": (turn.get("response") or {}).get("context_handoff_receipt"),

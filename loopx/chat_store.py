@@ -822,6 +822,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         message_id: str | None = None,
         goal_draft: dict[str, Any] | None = None,
         return_dispatch_provider: str | None = None,
+        return_source_message_id: str | None = None,
     ) -> dict[str, Any]:
         """Append a message, or return an identical explicit-ID retry.
 
@@ -850,14 +851,25 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         }
         with exclusive_file_lock(path, agent_id="loopx-chat", operation="append_chat_message"):
             if message_id:
-                for existing in _read_jsonl(path):
+                check_anchor = origin == "manager_followup" and return_source_message_id is not None
+                rows = _read_jsonl(path, strict=check_anchor, raise_on_error=check_anchor)
+                for existing in rows:
                     if existing.get("message_id") == payload["message_id"]:
                         require_matching_message_replay(
                             existing,
                             payload,
                         )
                         return existing
-                if origin == "manager_followup":
+                # The source message preceded publication of this request. Archives
+                # remove journal prefixes under this lock, so none can contain the
+                # return while its original predecessor is still in the live suffix.
+                source_still_live = check_anchor and any(
+                    row.get("message_id") == return_source_message_id
+                    and row.get("schema_version") == CHAT_MESSAGE_SCHEMA_VERSION
+                    and row.get("role") == "user" and row.get("turn_id") == payload["turn_id"]
+                    for row in rows
+                )
+                if origin == "manager_followup" and not source_still_live:
                     from .capabilities.native_chat.session_archive_read import archived_message
 
                     existing = archived_message(session_dir, session_dir.name, payload["message_id"])
