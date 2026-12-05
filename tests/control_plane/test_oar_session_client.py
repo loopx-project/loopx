@@ -295,6 +295,52 @@ def test_run_codex_cli_host_executes_and_maps_failures_via_oar(tmp_path: Path) -
         client.close_transport()
 
 
+@pytest.mark.parametrize("outcome", ["accept", "timeout", "fallback"])
+def test_codex_oar_only_adopts_a_fresh_epoch_session_after_settlement(tmp_path: Path, outcome: str) -> None:
+    from loopx.control_plane.turn_driver.codex_sessions import adopt_codex_session_candidate
+    from loopx.control_plane.turn_driver.host_binding import HostResultWithSessionCandidate
+    from test_loopx_turn_codex_cli import _request, _session_files
+
+    client = OarSessionClient(runtime_dir=tmp_path / "host", allow_scripted_runtime=True)
+    root = tmp_path / "runtime"
+    req = _request()
+    text = json.dumps({"result_kind": "validated_progress", "classification": "progress", "summary": "Checked state."})
+    options = dict(runtime_root=root, project=tmp_path, oar_client=client, oar_runtime_id="scripted")
+    try:
+        run_codex_cli_host(req, **options, oar_scripted_turns=[{"text": text}])
+        binding, = _session_files(root)
+        previous = binding.read_bytes()
+        req["session"]["context_policy"] = {"mode": "fresh"}
+        req["epoch_prefetch"] = {"operator": "EpochReset" if outcome == "fallback" else "KeepRaw"}
+
+        def finalize(source):
+            return {**source, "epoch_prefetch": {"operator": "KeepRaw" if outcome == "fallback" else "EpochReset"}}
+
+        if outcome == "timeout":
+            with pytest.raises(BuiltInHostError) as error:
+                run_codex_cli_host(req, **options, finalize_request=finalize, timeout_seconds=1,
+                                   oar_scripted_turns=[{"delayMs": 2000, "text": text}])
+            assert error.value.failure_kind == "executor_timeout"
+            assert error.value.native_session_sha256 is None
+            assert binding.read_bytes() == previous
+            return
+
+        result = run_codex_cli_host(req, **options, finalize_request=finalize, oar_scripted_turns=[{"text": text}])
+        if outcome == "fallback":
+            assert not isinstance(result, HostResultWithSessionCandidate)
+            assert json.loads(binding.read_bytes())["session_id"] != json.loads(previous)["session_id"]
+            return
+        assert isinstance(result, HostResultWithSessionCandidate)
+        assert binding.read_bytes() == previous
+        assert result.candidate["previous_binding"] == json.loads(previous)
+        assert result.candidate["session_id"] != json.loads(previous)["session_id"]
+        assert adopt_codex_session_candidate(root, result.candidate, None)
+        assert json.loads(binding.read_bytes())["session_id"] == result.candidate["session_id"]
+    finally:
+        client.shutdown()
+        client.close_transport()
+
+
 @pytest.mark.parametrize("control_method", ["abort", "close_session", "shutdown"])
 def test_oar_client_live_control_operations_do_not_block_behind_inflight_prompt(
     tmp_path: Path, control_method: str,

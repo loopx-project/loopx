@@ -72,7 +72,12 @@ from .executor import (
     HOST_RESULT_TEXT_LIMITS,
     MATERIAL_HOST_RESULT_KINDS,
 )
-from .host_candidate import assert_turn_host_request_version, execution_profile_present
+from .host_binding import HostResultWithSessionCandidate
+from .host_candidate import (
+    PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
+    assert_turn_host_request_version,
+    execution_profile_present,
+)
 from .host_failure import BuiltInHostError, bind_recovery_native_session
 from .host_process_transport import (
     HostOutputLines as HostOutputLines,
@@ -429,6 +434,7 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
         "Do not write LoopX state, spend quota, or apply scheduler changes; the adapter owns those effects.",
         "Return only the schema-constrained result. Use validated_completion when the selected Todo's full requirements are met; the adapter runs its declared completion validation and durably completes it before accountable writeback. Use validated_progress for partial work; progress alone never completes a Todo. Neither result proves Goal closure. For validated_progress, validated_completion, repair_required, or replan_required, fill every material field with public-safe evidence.",
         "For those material results, preserve the actual delivery_batch_scale and delivery_outcome selected from the signed execution_profile's work and outcome requirements. Return work_evidence and validation_evidence as separate non-empty arrays of short public-safe strings; name the artifact or observed work in the first and the independent command or readback in the second. For legacy requests without execution_profile, use null when evidence is not supplied. For stop results, set both evidence fields to null.",
+        PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
         "For those material results, set path_delta_mode=material_replan and result_kind=replan_required only when this Turn changes a prior assumption, route, scope, acceptance rule, or stops prior work; then provide a complete bounded agent vision packet with goal_path_delta_v0 in agent_vision_json and leave vision_unchanged_reason empty.",
         "For routine continuation, retry, successor creation, or no-change replanning, explicitly set path_delta_mode=unchanged. Reuse the current checkpoint with vision_unchanged_reason and empty agent_vision_json, or record new progress/completion evidence in a fresh agent_vision_json packet with path_delta.outcome continue or no_change and empty vision_unchanged_reason.",
         "On a Todo-less autonomous_replan Turn, material results MUST set result_kind=replan_required (which may use path_delta_mode=unchanged when continuing the same Goal path via a successor, or path_delta_mode=material_replan when changing direction). When autonomous_replan_obligation or replan_action_packet requires new_runnable_successor (or resolution_mode=todo_lifecycle_settlement), supply replan_successor_json as JSON {\"schema_version\":\"turn_replan_successor_v0\",\"mode\":\"create_successor\",\"text\":\"...\",\"priority\":\"P1\",\"action_kind\":\"implement|validate|research|submit|repair\",\"target_key\":\"<kebab-key>\"} (with optional \"outcome_id\" to link an uncovered Goal outcome) when useful in-scope work remains, OR {\"schema_version\":\"turn_replan_successor_v0\",\"mode\":\"settle_no_followup\"} paired with path_delta_mode=material_replan, agent_vision.state=\"no_followup\", and path_delta.outcome=\"stop\" only when all Goal acceptance requirements are satisfied or exhausted; otherwise leave replan_successor_json=\"\". Keep replan_successor_json.text concise (<= 600 chars), and whenever agent_vision_json modifies any durable vision field (vision_summary, role_scope, success_bar, non_goals), include path_delta with schema_version=\"goal_path_delta_v0\" and outcome=\"replan\" (or omit agent_vision_json and set vision_unchanged_reason when vision is unchanged).",
@@ -835,7 +841,8 @@ def _run_codex_via_oar(
     timeout_seconds: float | None,
     launch_guard: Callable[[], AbstractContextManager[None]],
     check_running: Callable[[], None] | None,
-    store_session: Callable[[str], None],
+    store_session: Callable[[str], str | None],
+    finish_result: Callable[[dict[str, Any], str | None], dict[str, Any]],
     discard_session: Callable[[], None],
     oar_client: OarSessionClient,
     runtime_id: str = "codex",
@@ -965,12 +972,11 @@ def _run_codex_via_oar(
             if admission_error:
                 raise admission_error[0] from exc
             if exc.code == "oar_prompt_timeout" or exc.failure_kind == "executor_timeout":
-                if observed_session:
-                    store_session(observed_session[0])
+                stored_id = store_session(native_id) if native_id else None
                 raise BuiltInHostError(
                     "codex_cli_timeout",
                     failure_kind="executor_timeout",
-                    native_session_id=(observed_session[0] if observed_session else None),
+                    native_session_id=stored_id,
                 ) from exc
             raise BuiltInHostError(
                 f"codex_cli_{exc.code}",
@@ -992,12 +998,11 @@ def _run_codex_via_oar(
 
     outcome = _mapping(prompt_result.get("outcome"))
     if prompt_result.get("kind") == "interrupted" and prompt_result.get("interrupted_by") == "timeout":
-        if observed_session:
-            store_session(observed_session[0])
+        stored_id = store_session(native_id) if native_id else None
         raise BuiltInHostError(
             "codex_cli_timeout",
             failure_kind="executor_timeout",
-            native_session_id=(observed_session[0] if observed_session else None),
+            native_session_id=stored_id,
         )
     if prompt_result.get("kind") in {"rejected", "handled", "interrupted"} or outcome.get("kind") not in {"completed", "failed"}:
         raise BuiltInHostError("codex_cli_turn_not_completed", failure_kind="contract_rejected")
@@ -1006,18 +1011,15 @@ def _run_codex_via_oar(
         failure_kind = str(loopx_failure.get("failure_kind") or "unknown")
         session_invalidated = bool(loopx_failure.get("session_invalidated"))
         recovery = loopx_failure.get("recovery_kind")
+        stored_id = None
         if session_scope == "todo" and session_invalidated:
             discard_session()
-        elif observed_session and not session_invalidated:
-            store_session(observed_session[0])
+        elif native_id and not session_invalidated:
+            stored_id = store_session(native_id)
         raise BuiltInHostError(
             f"codex_cli_{failure_kind}",
             failure_kind=failure_kind,
-            native_session_id=(
-                observed_session[0]
-                if observed_session and not session_invalidated and recovery == "resume_session"
-                else None
-            ),
+            native_session_id=stored_id if recovery == "resume_session" else None,
         )
     if observed_session:
         store_session(observed_session[0])
@@ -1033,7 +1035,7 @@ def _run_codex_via_oar(
         raise BuiltInHostError("codex_cli_final_result_missing") from exc
     if not isinstance(result, dict):
         raise BuiltInHostError("codex_cli_final_result_not_object")
-    return normalize_codex_result(request, result)
+    return finish_result(normalize_codex_result(request, result), native_id)
 
 
 def _codex_exec_usage(event_usage: Any, model: str | None) -> dict[str, Any] | None:
@@ -1126,6 +1128,17 @@ def _codex_cli_planned_session_id(
     return str(binding.get("session_id")) if binding else None
 
 
+def _read_codex_cli_output(request: Mapping[str, Any], output_path: Path) -> dict[str, Any]:
+    """Read and normalize the final native Codex result object."""
+    try:
+        result = json.loads(output_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BuiltInHostError("codex_cli_final_result_missing") from exc
+    if not isinstance(result, dict):
+        raise BuiltInHostError("codex_cli_final_result_not_object")
+    return normalize_codex_result(request, result)
+
+
 def run_codex_cli_host(
     request: Mapping[str, Any],
     *,
@@ -1211,7 +1224,34 @@ def run_codex_cli_host(
     goal_ref = request.get("goal_ref")
     exact_goal_ref = dict(goal_ref) if isinstance(goal_ref, Mapping) else None
 
-    def store_session(observed_session_id: str) -> None:
+    # Publish a fresh EpochReset session only after the Turn's validation and settlement.
+    # When prefetch is staged, the actual operator is decided by the guarded pre-dispatch read.
+    defer_binding = fresh_iteration and (
+        finalize_request is not None or _mapping(request.get("epoch_prefetch")).get("operator") == "EpochReset"
+    )
+
+    def finalize_for_dispatch(source: Mapping[str, Any]) -> Mapping[str, Any]:
+        nonlocal defer_binding
+        assert finalize_request is not None
+        finalized = finalize_request(source)
+        defer_binding = fresh_iteration and _mapping(finalized.get("epoch_prefetch")).get("operator") == "EpochReset"
+        return finalized
+
+    def finish_result(normalized: dict[str, Any], native_id: str | None) -> dict[str, Any]:
+        if defer_binding and native_id:
+            return HostResultWithSessionCandidate(normalized, {
+                "lineage": lineage,
+                "session_scope": session_scope,
+                "session_id": native_id,
+                "goal_ref": exact_goal_ref,
+                "session_profile_digest": profile_digest,
+                "previous_binding": selected_document,
+            })
+        return normalized
+
+    def store_session(observed_session_id: str) -> str | None:
+        if defer_binding:
+            return None
         written_doc: dict[str, Any] | None = None
 
         def commit() -> None:
@@ -1232,8 +1272,12 @@ def run_codex_cli_host(
             goal_admission.accept_result(commit)
         if written_doc is not None and on_session_stored is not None:
             on_session_stored(written_doc)
+        return observed_session_id
 
     def discard_session() -> None:
+        if binding is None:
+            return
+
         def commit() -> None:
             _discard_codex_cli_session(
                 runtime_root,
@@ -1289,6 +1333,7 @@ def run_codex_cli_host(
             launch_guard=launch_guard_cb,
             check_running=check_running_cb,
             store_session=store_session,
+            finish_result=finish_result,
             discard_session=discard_session,
             oar_client=oar_client or default_oar_client(),
             runtime_id=oar_runtime_id,
@@ -1297,7 +1342,7 @@ def run_codex_cli_host(
             invocation_id=invocation_id,
             goal_admission=goal_admission,
             on_usage_observed=on_usage_observed,
-            finalize_request=finalize_request,
+            finalize_request=finalize_for_dispatch if finalize_request is not None else None,
             input_text=initial_prompt if finalize_request is None else None,
         )
 
@@ -1322,9 +1367,10 @@ def run_codex_cli_host(
         launch_guard_cb=launch_guard_cb,
         check_running_cb=check_running_cb,
         store_session=store_session,
+        finish_result=finish_result,
         discard_session=discard_session,
         on_usage_observed=on_usage_observed,
-        finalize_request=finalize_request,
+        finalize_request=finalize_for_dispatch if finalize_request is not None else None,
     )
 
 
@@ -1349,7 +1395,8 @@ def _run_codex_cli_exec_session(
     invocation_id: str,
     launch_guard_cb: Callable[[], AbstractContextManager[Any]],
     check_running_cb: Callable[[], None] | None,
-    store_session: Callable[[str], None],
+    store_session: Callable[[str], str | None],
+    finish_result: Callable[[dict[str, Any], str | None], dict[str, Any]],
     discard_session: Callable[[], None],
     on_usage_observed: Callable[[Mapping[str, Any]], None] | None,
     finalize_request: HostRequestFinalizer | None,
@@ -1454,35 +1501,26 @@ def _run_codex_cli_exec_session(
             prompt=prepared_input,
         )
         if timed_out:
-            if observed_session:
-                store_session(observed_session[0])
+            stored_id = store_session(observed_session[0]) if observed_session else None
             raise BuiltInHostError(
                 "codex_cli_timeout",
                 failure_kind="executor_timeout",
-                native_session_id=observed_session[0] if observed_session else None,
+                native_session_id=stored_id,
             )
         category = failures.category(complete=not output_observation_incomplete)
         if binding is not None and session_scope == "todo" and returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES:
             discard_session()
+        stored_id = None
         if observed_session and (
             returncode == 0 or category not in SESSION_INVALIDATING_FAILURE_CATEGORIES
         ):
-            store_session(observed_session[0])
+            stored_id = store_session(observed_session[0])
         if returncode != 0:
             raise BuiltInHostError(
                 f"codex_cli_{category}",
                 failure_kind=_FAILURE_KINDS.get(category, "unknown"),
-                native_session_id=(
-                    observed_session[0]
-                    if observed_session
-                    and category in _SESSION_RESUMABLE_FAILURE_CATEGORIES
-                    else None
-                ),
+                native_session_id=stored_id if category in _SESSION_RESUMABLE_FAILURE_CATEGORIES else None,
             )
-        try:
-            result = json.loads(output_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise BuiltInHostError("codex_cli_final_result_missing") from exc
-        if not isinstance(result, dict):
-            raise BuiltInHostError("codex_cli_final_result_not_object")
-        return normalize_codex_result(request, result)
+        normalized = _read_codex_cli_output(request, output_path)
+        candidate_id = observed_session[0] if observed_session and not output_observation_incomplete else None
+        return finish_result(normalized, candidate_id)

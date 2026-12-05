@@ -187,6 +187,9 @@ def test_oar_runner_preserves_the_cli_deadline(tmp_path: Path, monkeypatch: pyte
 def test_oar_complete_turn_resumes_through_the_public_plan(
     complete_host_request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from unittest.mock import patch
+
+    from loopx.control_plane.turn_driver import oar_turn_host
     from loopx.control_plane.turn_driver.executor import (
         build_loopx_turn_host_request,
         validate_loopx_turn_host_result,
@@ -213,8 +216,12 @@ def test_oar_complete_turn_resumes_through_the_public_plan(
             "--include-transaction-detail"]
     try:
         for index, expected_action in enumerate(("start_new", "resume")):
-            code, plan = fixture._run_cli([*argv, "--turn-instance-id", f"oar-fixture-{index}"])
+            with patch.object(
+                oar_turn_host, "codex_cli_session_binding", wraps=oar_turn_host.codex_cli_session_binding,
+            ) as binding:
+                code, plan = fixture._run_cli([*argv, "--turn-instance-id", f"oar-fixture-{index}"])
             assert code == 0, plan
+            assert binding.call_args.kwargs["read_only"] is True
             assert plan["session"]["action"] == expected_action
             request = build_loopx_turn_host_request(plan)
             assert request["schema_version"] == "loopx_turn_host_request_v1"
@@ -328,7 +335,8 @@ def test_run_oar_turn_host_executes_resumes_and_enforces_goal_admission(tmp_path
 
                 return nullcontext()
 
-            def select_state(self, *, read_state, goal_ref_of):
+            def select_state(self, *, read_state, goal_ref_of, read_only=False):
+                assert read_only is False
                 return read_state()
 
             def require_current(self) -> None:

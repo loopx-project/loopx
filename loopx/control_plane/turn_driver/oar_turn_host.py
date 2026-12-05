@@ -77,13 +77,13 @@ def oar_turn_session_file(runtime_id: str) -> NativeSessionFile:
 
 def oar_turn_session_binding(
     runtime_root: Path, *, runtime_id: str, work_contract: Mapping[str, Any],
-    goal_admission: FirstPartyHostGoalAdmission | None = None,
+    goal_admission: FirstPartyHostGoalAdmission | None = None, read_only: bool = False,
 ) -> dict[str, str] | None:
     """Read OAR conversations through the existing identity and Goal lifetime owner."""
     return codex_cli_session_binding(
         runtime_root, work_contract=work_contract, host="oar",
         goal_admission=goal_admission, session_file=oar_turn_session_file(runtime_id),
-        include_native_session_digest=True,
+        include_native_session_digest=True, read_only=read_only,
     )
 
 

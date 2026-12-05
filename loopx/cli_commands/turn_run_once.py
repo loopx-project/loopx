@@ -53,12 +53,17 @@ from ..control_plane.turn_driver.transaction import LoopXTurnResultKind
 from ..quota import spend_quota_slot
 from ..state_refresh import refresh_state_run
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
+from ..control_plane.turn_driver.codex_sessions import adopt_codex_session_candidate
 from .turn_cadence import managed_cadence_start, uses_effect_bound_start_identity
 from .turn_host_request import (
     bind_codex_role_preview, build_codex_cli_host_runner, build_codex_role_host_runner, prepare_turn_host_request,
 )
 from .turn_decision import collect_turn_status_payload, current_turn_host_launch_decision
-from .turn_rendering import build_turn_error_payload
+from .turn_rendering import (
+    attach_failed_turn_journal_observation,
+    build_turn_error_payload,
+    read_turn_journal_readback,
+)
 from .turn_post_writeback import drain_committed_turn_post_writeback_hooks
 from .turn_settlement_probes import (
     EXACT_SETTLEMENT_READBACK_NOT_FOUND as EXACT_SETTLEMENT_READBACK_NOT_FOUND,
@@ -1160,11 +1165,20 @@ def execute_turn_run_once(
                 goal_admission.with_launch_decision(current_launch_decision).launch_lifetime,
                 operation="turn_external_host_launch",
             ) if raw_argv is not None and goal_admission is not None else None),
+            adopt_session_candidate=(partial(
+                adopt_codex_session_candidate, runtime_root, goal_admission=goal_admission,
+            ) if args.host == "codex-cli" else None),
             epoch_prefetch=getattr(args, "epoch_prefetch_json", None),
             quiet_turn=quiet_turn_option,
             semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
             host_input_renderer=resolve_host_input_renderer(args.host, options=vars(args)),
         )
+        if args.execute:
+            attach_failed_turn_journal_observation(
+                result, payload=payload, runtime_root=runtime_root,
+                goal_id=args.goal_id, agent_id=args.agent_id,
+                inspect_journal=inspect_loopx_turn_journal,
+            )
         if args.execute and strategy_config.get("mode") == "auto":
             restore_session_binding_on_unsettled_epoch_reset(
                 runtime_root=runtime_root,
@@ -1231,15 +1245,11 @@ def execute_turn_run_once(
         journal_readback = None
         if execution_started:
             transaction = payload.get("transaction") or {}
-            try:
-                journal_readback = inspect_loopx_turn_journal(
-                    runtime_root,
-                    goal_id=args.goal_id,
-                    agent_id=args.agent_id,
-                    turn_key=str(transaction.get("turn_key") or ""),
-                )
-            except Exception:  # noqa: BLE001 - retain original error and unknown effects
-                pass
+            journal_readback = read_turn_journal_readback(
+                runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
+                turn_key=str(transaction.get("turn_key") or ""),
+                inspect_journal=inspect_loopx_turn_journal,
+            )
         err_payload = build_turn_error_payload(
             payload,
             exc,

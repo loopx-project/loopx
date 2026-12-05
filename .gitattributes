@@ -9,3 +9,8 @@ benchmark/edgebench/studies/**/data/** text eol=lf
 # Snapshot and desktop OAR bundles bind the exact Git bytes of both npm inputs.
 /package.json text eol=lf
 /package-lock.json text eol=lf
+
+# The fold-meter verifier compares these files to the pinned npm archive.
+loopx/control_plane/meter_assets/** -text
+# The upstream o200k rank table ends with a blank line.
+loopx/control_plane/meter_assets/cjs/bpeRanks/o200k_base.js whitespace=-blank-at-eof

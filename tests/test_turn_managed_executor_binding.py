@@ -57,6 +57,7 @@ def test_trusted_host_args_project_the_same_last_explicit_profile_without_raw_ar
             "--dsh-model",
             "fixture-model",
             "--dsh-reasoning-effort=max",
+            "--dsh-max-tokens", "1024", "--dsh-max-tokens=2048",
         ],
         environ={"DEEPSEEK_API_KEY": "fixture-operator-token"},
         module_probe=lambda _: pytest.fail("ordinary OAR Turn probed the Python SDK"),
@@ -66,6 +67,8 @@ def test_trusted_host_args_project_the_same_last_explicit_profile_without_raw_ar
     assert binding["execution_profile"] == "fixture-provider/fixture-model@max"
     assert binding["available"] is None
     assert binding["runtime_probe"] is None
+    assert binding["output_token_budget"]["max_tokens"] == 2048
+    assert binding["output_token_budget"]["source"] == "explicit_argument"
     assert "host_args" not in binding
     assert "fixture-operator-token" not in json.dumps(binding)
     assert (
@@ -89,6 +92,49 @@ def test_trusted_host_args_project_the_same_last_explicit_profile_without_raw_ar
         is None
     )
     assert turn_host_arg_option(["--dsh-model", "fixture"], "--host") is None
+
+
+@pytest.mark.parametrize("token_args", [
+    ["--dsh-max-tokens=0"],
+    ["--dsh-max-tokens", "-1"],
+    ["--dsh-max-tokens="],
+    ["--dsh-max-tokens", "not-an-integer"],
+    ["--dsh-max-tokens", "bad", "--dsh-max-tokens=2048"],
+    ["--dsh-max-tokens=", "--dsh-max-tokens", "2048"],
+])
+def test_trusted_dsh_binding_refuses_an_explicit_invalid_token_limit(token_args):
+    binding = managed_executor_binding_from_host_args(
+        ["--host=dsh", *token_args],
+        environ={"DEEPSEEK_API_KEY": "disposable-fixture"},
+        module_probe=_RUNTIME,
+    )
+
+    assert binding["available"] is False
+    assert binding["unavailable_reason"] == "invalid_output_token_limit"
+    assert binding["unavailable_remediation"] == [
+        REMEDY_CORRECT_EXECUTION_PROFILE, REMEDY_SELECT_INDIVIDUAL_HOST,
+    ]
+    assert binding["output_token_budget"]["max_tokens"] is None
+    assert binding["output_token_budget"]["source"] == "explicit_argument"
+
+
+@pytest.mark.parametrize(("limit", "ordinary", "operation"), [
+    (0, False, False), (1, True, True), (32768, True, True), (32769, True, False),
+])
+@pytest.mark.parametrize("engine", ["legacy", "oar"])
+def test_delegated_token_limit_matches_selected_transport(limit, ordinary, operation, engine):
+    argv = ["--host=dsh", "--dsh-model=test-model", "--dsh-reasoning-effort=high",
+            f"--dsh-max-tokens={limit}"]
+    options = {"environ": {"DEEPSEEK_API_KEY": "fixture-key", "LOOPX_EXECUTION_ENGINE": engine}, "module_probe": _RUNTIME}
+    plain = managed_executor_binding_from_host_args(argv, **options)
+    native = managed_executor_binding_from_host_args(
+        [*argv, "--dsh-operation-module=/fixture/native.js"], **options,
+    )
+    assert plain["available"] is (None if ordinary and engine == "oar" else ordinary)
+    assert plain["output_token_budget"]["valid"] is ordinary
+    assert native["available"] is operation
+    if not operation:
+        assert native["unavailable_reason"] == "invalid_output_token_limit"
 
 
 def test_trusted_codex_binding_projects_its_independent_agent_profile():
@@ -269,8 +315,9 @@ def test_runner_conflict_does_not_supply_credentials_or_runtime_readiness(select
     assert conflicting["operator_credential_bound"] is False
     assert conflicting["runtime_probe"] is None or conflicting["runtime_probe"]["available"] is False
     # Removing either option restores the remaining transport's own checks.
+    # A declared runner path in delegated argv does not prove the callable was loaded.
     assert managed_executor_binding_from_host_args(args[:-2], **options) == managed_executor_binding(
-        "dsh", dsh_runner_configured=True, **options,
+        "dsh", ordinary_dsh_uses_oar=True, **options,
     )
     selected = managed_executor_binding_from_host_args([*args, "--dsh-runner="], **options)
     assert selected == managed_executor_binding("dsh", dsh_operation_module=selector, **options)

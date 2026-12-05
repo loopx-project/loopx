@@ -37,6 +37,10 @@ _ABSENT_WORK_CONTRACT = object()
 _ABSENT_EXECUTOR_ADAPTER = object()
 
 
+class _SessionBindingChanged(ValueError):
+    """The selected native binding was superseded by another writer."""
+
+
 def _host_session_schema(host: str) -> str:
     if host == "codex-cli":
         return CODEX_CLI_SESSION_SCHEMA_VERSION
@@ -192,6 +196,7 @@ def codex_cli_session_binding(
     ordinary_dsh: bool = False,
     session_file: NativeSessionFile | None = None,
     include_native_session_digest: bool = False,
+    read_only: bool = False,
 ) -> dict[str, str] | None:
     """Read the original native session from one complete source.
 
@@ -225,6 +230,7 @@ def codex_cli_session_binding(
         goal_admission=goal_admission,
         host=host,
         session_file=session_file or DEFAULT_NATIVE_SESSION_FILE,
+        read_only=read_only,
     )
     if session is None:
         return None
@@ -277,7 +283,7 @@ def _store_codex_cli_session(
             runtime_root, lineage=lineage, session_scope=session_scope, session_file=session_file,
         )
         if expected_document is not _UNCHECKED_SESSION_DOCUMENT and current != expected_document:
-            raise ValueError("session binding changed during native execution")
+            raise _SessionBindingChanged("session binding changed during native execution")
         # Provenance survives ordinary observations of this exact conversation,
         # but cannot migrate to a replacement session, profile or Goal lifetime.
         prior = _session_document_value(current, lineage=lineage, session_scope=session_scope, host=host)
@@ -328,6 +334,43 @@ def _store_codex_cli_session(
             checkpoint_context_refresh=refresh_value,
             checkpoint_model_transition=transition,
         )
+
+
+def adopt_codex_session_candidate(
+    runtime_root: Path,
+    candidate: Mapping[str, Any],
+    goal_admission: FirstPartyHostGoalAdmission | None,
+) -> bool:
+    """Adopt a validated candidate if the original binding is still current."""
+    lineage = candidate["lineage"]
+    scope = candidate["session_scope"]
+    previous = candidate["previous_binding"]
+    identity = (
+        candidate["session_id"],
+        candidate["goal_ref"],
+        candidate["session_profile_digest"],
+    )
+
+    def commit() -> bool:
+        try:
+            _store_codex_cli_session(
+                runtime_root, lineage=lineage, session_scope=scope,
+                session_id=identity[0], goal_ref=identity[1],
+                session_profile_digest=identity[2], expected_document=previous,
+            )
+        except _SessionBindingChanged:
+            current = _read_codex_cli_session_document(
+                runtime_root, lineage=lineage, session_scope=scope,
+            )
+            # A lost reply after successful adoption is safe to read back.
+            # A different writer wins without letting this Turn overwrite it.
+            binding = _session_document_value(current, lineage=lineage, session_scope=scope)
+            return binding is not None and (
+                binding["session_id"], binding.get("goal_ref"), binding.get("session_profile_digest"),
+            ) == identity
+        return True
+
+    return goal_admission.accept_result(commit) if goal_admission is not None else commit()
 
 
 def restore_codex_cli_session_if_current(
@@ -599,6 +642,7 @@ def select_codex_cli_session(
     host: str = "codex-cli",
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
+    read_only: bool = False,
 ) -> dict[str, Any] | None:
     """Select through the existing Goal lifetime fence, then validate identity.
 
@@ -607,7 +651,7 @@ def select_codex_cli_session(
     """
     _, binding = _select_codex_cli_session_snapshot(
         runtime_root, lineage=lineage, session_scope=session_scope, host=host,
-        goal_admission=goal_admission, session_file=session_file,
+        goal_admission=goal_admission, session_file=session_file, read_only=read_only,
     )
     return binding
 
@@ -621,6 +665,7 @@ def _select_codex_cli_session_snapshot(
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
     fresh: bool = False,
+    read_only: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Return the document read at selection and the binding qualified for reuse."""
     session_identity_fields(session_scope)
@@ -655,6 +700,7 @@ def _select_codex_cli_session_snapshot(
                 session_scope=session_scope,
                 host=host,
             ),
+            read_only=read_only,
         )
         if goal_admission is not None
         else read()

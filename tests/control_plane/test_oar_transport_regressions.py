@@ -497,6 +497,28 @@ def test_oar_codex_timeout_preserves_native_session_sha256_and_blocks_replaced_b
     assert check["reason"] == "session_binding_identity_mismatch"
 
 
+@pytest.mark.parametrize("failure", [
+    OarHostError("oar_prompt_timeout", "deadline"),
+    {"kind": "ended", "outcome": {"kind": "failed"},
+     "loopx_failure": {"session_invalidated": True, "failure_kind": "session_missing"}},
+])
+def test_failed_fresh_oar_epoch_never_discards_or_publishes_a_resume_handle(tmp_path, failure):
+    from tests.test_loopx_turn_codex_cli import _session_files
+
+    req = _request()
+    root = tmp_path / "runtime"
+    success = ResultClient({"kind": "ended", "outcome": {"kind": "completed"}, "text": ANSWER})
+    codex_cli.run_codex_cli_host(req, runtime_root=root, project=tmp_path, oar_client=success)
+    binding, = _session_files(root)
+    previous = binding.read_bytes()
+    req["session"]["context_policy"] = {"mode": "fresh"}
+    req["epoch_prefetch"] = {"operator": "EpochReset"}
+    with pytest.raises(BuiltInHostError) as failed:
+        codex_cli.run_codex_cli_host(req, runtime_root=root, project=tmp_path, oar_client=ResultClient(failure))
+    assert failed.value.native_session_sha256 is None
+    assert binding.read_bytes() == previous
+
+
 def test_oar_codex_defers_finalize_request_until_prompt_send_and_reports_usage(tmp_path):
     events: list[str] = []
     sent_inputs: list[str] = []
