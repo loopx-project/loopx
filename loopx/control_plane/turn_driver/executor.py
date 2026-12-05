@@ -73,7 +73,12 @@ from .host_binding import (
     managed_executor_unavailable_payload,
     settle_validated_session_candidate,
 )
-from .host_failure import BuiltInHostError, record_host_failure
+from .host_failure import (
+    PRE_DISPATCH_RE_RAISED_LAUNCH_CODES,
+    BuiltInHostError,
+    record_failed_host_stage_journal,
+    record_predispatch_launch_rejection,
+)
 from .journal_store import (
     LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
     TURN_KEY_RE,
@@ -102,10 +107,7 @@ from .replan_successor import (
 from .post_settlement import PostSettlement, recover_post_settlement, run_post_settlement_callback
 from ..capability_hooks import capability_result_fields, project_turn_context
 from ..reward_memory import reward_memory_automation_enabled
-from .session_recovery import (
-    SessionBindingResolver,
-    build_host_recovery_record,
-)
+from .session_recovery import SessionBindingResolver
 from .settlement import (
     SourceJournalPersist,
     TurnEffectResolver,
@@ -985,6 +987,7 @@ def _host_result_stage(
         from ...usage_goal import observe_goal_execution
 
         rejected_launch = None
+        pinned_session = (request.get("session") or {}).get("native_session_sha256")
 
         def record_role_observation(fields: Mapping[str, Any]) -> None:
             observation = journal.setdefault("codex_role_observation", {
@@ -1021,6 +1024,16 @@ def _host_result_stage(
             # Stdio checks the Goal only before spawn. A native Host can reject
             # after dispatch too, so retain reconciliation for other failures.
             if host_runner is not None and exc.code != "current_turn_work_changed":
+                if exc.code in PRE_DISPATCH_RE_RAISED_LAUNCH_CODES:
+                    failure = _host_failure(
+                        plan, kind=LoopXTurnResultKind.HOST_FAILURE,
+                        completed_phases=[], failed_phase="host_execute", reason=str(exc),
+                    )
+                    record_predispatch_launch_rejection(
+                        exc, journal, reason=failure["reason"], receipt=failure["receipt"],
+                        result_kind=LoopXTurnResultKind.HOST_FAILURE.value,
+                        native_session_sha256=pinned_session, persist_journal=persist_journal,
+                    )
                 raise
             rejected_launch = exc.code
             host_observation = {"ok": False, "reason": str(exc), "failure_kind": "contract_rejected"}
@@ -1035,29 +1048,14 @@ def _host_result_stage(
                 failed_phase="host_execute",
                 reason=str(host_observation.get("reason") or "host execution failed"),
             )
-            journal.update(
-                status="failed",
-                reason=failure["reason"],
-                receipt=failure["receipt"],
-                completed_phases=[],
+            record_failed_host_stage_journal(
+                journal, reason=failure["reason"], receipt=failure["receipt"],
                 result_kind=LoopXTurnResultKind.HOST_FAILURE.value,
+                failure_kind=str(host_observation.get("failure_kind") or "unknown"),
+                recovery_kind="resume_session" if pinned_session is not None else host_observation.get("recovery_kind"),
+                native_session_sha256=pinned_session or host_observation.get("native_session_sha256"),
+                persist_journal=persist_journal,
             )
-            record_host_failure(
-                journal,
-                kind=str(host_observation.get("failure_kind") or "unknown"),
-            )
-            # A failed retry must retain the original witness, including a
-            # refusal after the earlier binding check but before native launch.
-            pinned_session = (request.get("session") or {}).get("native_session_sha256")
-            recovery_kind = "resume_session" if pinned_session is not None else host_observation.get("recovery_kind")
-            if recovery_kind is not None:
-                journal["host_recovery"] = build_host_recovery_record(
-                    recovery_kind,
-                    native_session_sha256=pinned_session or host_observation.get("native_session_sha256"),
-                )
-            else:
-                journal.pop("host_recovery", None)
-            persist_journal(journal)
             terminal = execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
             if rejected_launch is not None:
                 terminal["error_code"] = rejected_launch
