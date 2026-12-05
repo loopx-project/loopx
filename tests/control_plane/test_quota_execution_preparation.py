@@ -780,11 +780,12 @@ def test_restored_native_capture_does_not_claim_after_manual_writeback(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("replace_stage", ["guard", "record", "version"])
-def test_prepared_hook_refuses_a_replaced_ready_capture_without_reclaim(
+@pytest.mark.parametrize("replace_stage", ["guard", "record", "version", "released"])
+def test_prepared_hook_refuses_invalid_ready_context_without_reclaim(
     tmp_path, monkeypatch, capsys, provider, replace_stage,
 ):
     import io
+    from test_quota_settlement_cli import _spend_run_count
     from loopx.cli import main
     from loopx.control_plane.turn_driver import codex_context
 
@@ -833,6 +834,15 @@ def test_prepared_hook_refuses_a_replaced_ready_capture_without_reclaim(
         record(*args, **kwargs)
         if replace_stage == "record":
             replace_capture()
+        elif replace_stage == "released":
+            proof = kwargs["receipt"]["execution_preparation"]["lease_proof"]
+            code, payload = run_json_cli_result(
+                "task-lease", "release", "--goal-id", GOAL, "--todo-id", TODO, "--owner", AGENT,
+                "--expected-version", str(proof["expected_version"]), "--idempotency-key", proof["idempotency_key"],
+                registry_path=tmp_path / "registry.json", runtime_root=tmp_path / "runtime", cwd=tmp_path,
+            )
+            assert code == 0 and payload["ok"], payload
+            verified["released"] = payload["lease"]
 
     monkeypatch.setattr(codex_context, "record_native_execution_preparation", replace_after_ready)
     command = ["--registry", str(tmp_path / "registry.json"), "--runtime-root", str(tmp_path / "runtime"),
@@ -850,8 +860,23 @@ def test_prepared_hook_refuses_a_replaced_ready_capture_without_reclaim(
     receipt = json.loads(result.rsplit("Receipt: ", 1)[1])
     assert receipt["claim_operation_id"].startswith("todo-claim:")
     context = receipt["context"]
-    assert context["ok"] is False
+    assert context["ok"] is False and receipt["normal_delivery_allowed"] is False
     recovery = shlex.split(context["recovery_command"])
+    if replace_stage == "released":
+        assert "original task lease is no longer current" in context["reason"]
+        assert [recovery[index + 1] for index, word in enumerate(recovery) if word == "--select"] == ["/heartbeat_receipt"]
+        diagnostic = subprocess.run(recovery, cwd=tmp_path, check=True, text=True, capture_output=True)
+        page = json.loads(diagnostic.stdout)
+        assert json.loads(page["content"])["selections"] == [
+            {"pointer": "/heartbeat_receipt", "value": context["heartbeat_receipt"]},
+        ]
+        code, current = run_json_cli_result(
+            "task-lease", "inspect", "--goal-id", GOAL, "--todo-id", TODO,
+            registry_path=tmp_path / "registry.json", runtime_root=tmp_path / "runtime", cwd=tmp_path,
+        )
+        assert code == 0 and current["lease"] == verified["released"]
+        assert _spend_run_count(tmp_path / "runtime", goal_id=GOAL) == 0
+        return
     if replace_stage == "version":
         assert "Unsupported" in context["reason"]
         assert context["recovery_command"] == context["recovery"]["command"]

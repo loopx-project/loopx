@@ -917,15 +917,17 @@ def codex_execution_preparation_context(receipt: Mapping[str, Any]) -> str:
 
     context = receipt.get("context")
     guidance = ""
+    if isinstance(context, Mapping) and context.get("ok") is False:
+        return (
+            "The original claim and readiness check completed, but ready context was not published. "
+            "Follow the recovery instructions for this Turn and retain the original claim reference. "
+            "Receipt: " + json.dumps(dict(receipt), ensure_ascii=False, separators=(",", ":"))
+        )
     if isinstance(context, Mapping):
-        if context.get("ok") is False:
-            guidance = ("Ready context delivery failed. Follow the recovery instructions in this receipt. "
-                        "Use verified context for this Turn before work. Retain the original claim reference. ")
-        else:
-            guidance = ("Read the ready context in this receipt for current work and settlement, "
-                        "replacing the earlier pre-claim view. Retain its original claim reference "
-                        "for managed progress or completion. A saved context is not proof of "
-                        "model consumption. ")
+        guidance = ("Read the ready context in this receipt for current work and settlement, "
+                    "replacing the earlier pre-claim view. Retain its original claim reference "
+                    "for managed progress or completion. A saved context is not proof of "
+                    "model consumption. ")
     return (
         "LoopX Host automatically restored the exact selected Todo lease and "
         "rechecked the same Todo/Turn before this model step. Treat the earlier "
