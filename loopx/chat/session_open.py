@@ -298,7 +298,9 @@ def goal_creation_display_message(store: ChatSessionStore, *, session_id: str, c
 
 
 def _supports_live_model_id(adapter: object) -> bool:
-    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter)) or (
+    from .oar_chat_adapter import OarChatAdapter
+
+    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, OarChatAdapter)) or (
         getattr(adapter, "adapter_kind", None) == "antigravity_ls"
     )
 

@@ -120,7 +120,8 @@ def _source_fingerprint() -> str:
     root = _repo_root()
     control_plane_dir = root / "loopx" / "control_plane"
     digest = hashlib.sha256()
-    digest.update(b"loopx_oar_host_fingerprint_v1\0")
+    # Older locators can refer to a daemon with different inherited storage.
+    digest.update(b"loopx_oar_host_fingerprint_v2\0")
     digest.update(os.fsencode(os.path.normcase(os.fspath(root.resolve()))))
     digest.update(b"\0")
     sources = []
@@ -147,6 +148,17 @@ def _source_fingerprint() -> str:
             digest.update(path.read_bytes())
             digest.update(b"\0")
     return digest.hexdigest()
+
+
+def _storage_path(override: Path | None, env_key: str) -> Path | None:
+    if override is None:
+        value = os.environ.get(env_key, "").strip()
+        if not value:
+            return None
+        # The daemon runs from the package root, including for relative env paths.
+        override = _repo_root() / value
+    # Leave symlinks visible for the daemon's storage permission checks.
+    return Path(os.path.abspath(override))
 
 
 def _default_runtime_dir() -> Path:
@@ -388,6 +400,8 @@ class OarSessionClient:
         idle_ms: int | None = None,
         timeout_seconds: float = DEFAULT_RPC_TIMEOUT_SECONDS,
         allow_scripted_runtime: bool = False,
+        sessions_db_path: Path | None = None,
+        legacy_chat_sessions_dir: Path | None = None,
         _platform_name: str | None = None,
         _windows_job_factory: Callable[[], _WindowsJobHandle] | None = None,
     ) -> None:
@@ -395,6 +409,10 @@ class OarSessionClient:
         self._idle_ms = idle_ms
         self._timeout = timeout_seconds
         self._allow_scripted_runtime = allow_scripted_runtime
+        self._sessions_db_path = _storage_path(sessions_db_path, "LOOPX_OAR_SESSIONS_DB")
+        self._legacy_chat_sessions_dir = _storage_path(
+            legacy_chat_sessions_dir, "LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR"
+        )
         self._containment = _OarDaemonContainment(
             platform_name=_platform_name,
             windows_job_factory=_windows_job_factory,
@@ -431,6 +449,16 @@ class OarSessionClient:
         fingerprint = _source_fingerprint()
         _ensure_private_runtime_dir(self._runtime_dir)
         suffix = "-scripted" if self._allow_scripted_runtime else ""
+        if self._sessions_db_path is not None:
+            db_hash = hashlib.sha256(
+                os.fsencode(os.fspath(self._sessions_db_path))
+            ).hexdigest()[:10]
+            suffix = f"{suffix}-db-{db_hash}"
+        if self._legacy_chat_sessions_dir is not None:
+            legacy_hash = hashlib.sha256(
+                os.fsencode(os.fspath(self._legacy_chat_sessions_dir))
+            ).hexdigest()[:8]
+            suffix = f"{suffix}-lg-{legacy_hash}"
         info_path = self._runtime_dir / f"oar-host-{fingerprint[:16]}{suffix}.json"
 
         existing = _read_locator(info_path, fingerprint)
@@ -472,6 +500,8 @@ class OarSessionClient:
                 env["LOOPX_OAR_HOST_IDLE_MS"] = str(self._idle_ms)
             if self._allow_scripted_runtime:
                 env["LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME"] = "1"
+            env["LOOPX_OAR_SESSIONS_DB"] = str(self._sessions_db_path or "")
+            env["LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR"] = str(self._legacy_chat_sessions_dir or "")
 
             cmd = [
                 probe.executable,
@@ -819,6 +849,34 @@ class OarSessionClient:
 
     def list_sessions(self) -> dict[str, object]:
         return self.call("oar.list_sessions")
+
+    def list_persisted_sessions(
+        self,
+        *,
+        limit: int = 100,
+        status: str | None = None,
+    ) -> dict[str, object]:
+        params: dict[str, object] = {"limit": limit}
+        if status is not None:
+            params["status"] = status
+        return self._call_control("oar.list_persisted_sessions", params)
+
+    def read_persisted_session(
+        self,
+        session_key: str,
+        *,
+        after_seq: int = -1,
+        limit: int = 500,
+        legacy_chat_sessions_dir: str | None = None,
+    ) -> dict[str, object]:
+        params: dict[str, object] = {
+            "session_key": session_key,
+            "after_seq": after_seq,
+            "limit": limit,
+        }
+        if legacy_chat_sessions_dir is not None:
+            params["legacy_chat_sessions_dir"] = legacy_chat_sessions_dir
+        return self._call_control("oar.read_persisted_session", params)
 
     def probe_runtime(
         self,

@@ -74,6 +74,7 @@ import {
   buildLoopxSessionOptions,
   type LoopxPermissionMode,
 } from "./session_policy.ts";
+import { OarSessionSqliteStore } from "./session_sqlite_store.ts";
 
 export interface OpenOarSessionParams {
   readonly sessionKey?: string;
@@ -529,6 +530,7 @@ function decodeTurnGrantInput(raw: unknown): TurnCapabilityGrantInput {
   const goalInstanceId = optionalStringField(raw, "goal_instance_id", "goalInstanceId");
   const leaseEpoch = optionalNumberField(raw, "lease_epoch", "leaseEpoch");
   const sqliteAuthorityDir = optionalStringField(raw, "sqlite_authority_dir", "sqliteAuthorityDir");
+  const registeredAgents = optionalStringArrayField(raw, "registered_agents", "registeredAgents");
   return {
     goalId,
     ...(goalInstanceId !== undefined ? { goalInstanceId } : {}),
@@ -537,6 +539,7 @@ function decodeTurnGrantInput(raw: unknown): TurnCapabilityGrantInput {
     ...(leaseEpoch !== undefined ? { leaseEpoch } : {}),
     allowWrite,
     ...(sqliteAuthorityDir !== undefined ? { sqliteAuthorityDir } : {}),
+    ...(registeredAgents !== undefined ? { registeredAgents } : {}),
   };
 }
 
@@ -948,11 +951,15 @@ export class OarSessionHub {
   private readonly pendingSessionKeys = new Set<string>();
   private readonly resolveRuntime: RuntimeResolver;
   private readonly maxBufferedRecords: number;
+  private readonly sessionStore: OarSessionSqliteStore | null;
+  private readonly legacyChatSessionsDir: string | undefined;
   private readonly startedAtMs = Date.now();
 
   constructor(options: {
     readonly runtimeResolver?: RuntimeResolver;
     readonly maxBufferedRecords?: number;
+    readonly sessionStore?: OarSessionSqliteStore | null;
+    readonly legacyChatSessionsDir?: string;
   } = {}) {
     this.resolveRuntime = options.runtimeResolver ?? (async (rawId: string): Promise<Runtime> => {
       const id: OarBuiltinRuntimeId | null = resolveOarRuntimeId(rawId);
@@ -965,6 +972,8 @@ export class OarSessionHub {
       return loadOarRuntime(id);
     });
     this.maxBufferedRecords = Math.max(64, options.maxBufferedRecords ?? DEFAULT_MAX_BUFFERED_RECORDS);
+    this.sessionStore = options.sessionStore ?? null;
+    this.legacyChatSessionsDir = options.legacyChatSessionsDir;
   }
 
   get activeSessionCount(): number {
@@ -994,6 +1003,7 @@ export class OarSessionHub {
       loaded_runtimes: loadedOarRuntimeIds(),
       rss_bytes: mem.rss,
       heap_used_bytes: mem.heapUsed,
+      sessions_db_path: this.sessionStore?.dbPath ?? null,
       process_containment: {
         platform: process.platform,
         windows_job_object_supported: process.platform === "win32",
@@ -1101,7 +1111,24 @@ export class OarSessionHub {
     let mcpBridge: LoopxControlPlaneMcpBridge | null = null;
     let openedSession: Session | null = null;
     let dshBudgetOverlay: DshMaxTokensOverlay | null = null;
+    let persistedSessionRow = false;
+    let legacySessionId: string | null = null;
     try {
+      if (params.sessionKey && this.sessionStore) {
+        const saved = this.sessionStore.getSession(sessionKey);
+        const legacy = !saved && this.legacyChatSessionsDir
+          ? this.sessionStore.readLegacySessionMetadata(sessionKey, this.legacyChatSessionsDir)
+          : null;
+        const savedKeyUnavailable = saved &&
+          (saved.legacy_session_id === null || saved.status === "open" || saved.native_session_id !== params.resume);
+        if (savedKeyUnavailable || (legacy && legacy.upstreamThreadId !== params.resume)) {
+          throw new EffectRuntimeRequestError(
+            `OAR session key '${sessionKey}' already belongs to a persisted stream`,
+            "oar_session_exists",
+          );
+        }
+        legacySessionId = legacy ? sessionKey : null;
+      }
       const isScripted =
         params.runtimeId === "scripted" &&
         process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME === "1";
@@ -1184,6 +1211,9 @@ export class OarSessionHub {
 
       const session = await runtime.session(effectiveInstallation, built.sessionOptions);
       openedSession = session;
+      if (legacySessionId && session.id !== params.resume) {
+        throw new EffectRuntimeRequestError("OAR did not resume the archived native session", "oar_session_exists");
+      }
       if (runtime.id === "codex") assertCodexResumePermissions(params, session);
       if (dshBudgetOverlay !== null) {
         const applied =
@@ -1226,6 +1256,21 @@ export class OarSessionHub {
         cleanupOverlay: dshBudgetOverlay?.cleanup ?? null,
       };
 
+      this.sessionStore?.upsertSession({
+        sessionKey,
+        runtimeId: runtime.id,
+        nativeSessionId: session.id,
+        cwd: params.cwd,
+        permissionMode: params.permissionMode ?? "workspace_write",
+        model: session.model().value ?? params.model ?? null,
+        effort: session.effort().value ?? params.effort ?? null,
+        serviceTier: session.serviceTier().value ?? params.serviceTier ?? null,
+        openedAtMs: entry.openedAtMs,
+        legacySessionId,
+        openStream: true,
+      });
+      persistedSessionRow = this.sessionStore !== null;
+
       const unsub = session.rawEvents(
         (record: RawEvent) => {
           entry.lastActivityMs = Date.now();
@@ -1241,12 +1286,18 @@ export class OarSessionHub {
           entry.view = reduceSessionView(entry.view, sanitized, session.id);
           entry.conversation = reduceConversation(entry.conversation, sanitized, session.id);
           entry.tasks = reduceTaskState(entry.tasks, sanitized);
+          try {
+            this.sessionStore?.appendRecord(sessionKey, session.id, sanitized);
+          } catch {
+            // Persistence failure must never interrupt live session reduction.
+          }
         },
         { sessionId: session.id, afterSeq: -1 },
       );
       (entry as { unsubscribe: () => void }).unsubscribe = unsub;
       this.sessions.set(sessionKey, entry);
       openedSession = null;
+      persistedSessionRow = false;
 
       const snapshotRecords =
         typeof session.records === "function" ? session.records() : entry.records;
@@ -1273,6 +1324,13 @@ export class OarSessionHub {
     } catch (error) {
       if (openedSession) {
         await openedSession.dispose().catch(() => {});
+      }
+      if (persistedSessionRow) {
+        try {
+          this.sessionStore?.markSessionClosed(sessionKey);
+        } catch {
+          // Best-effort cleanup of half-opened session row.
+        }
       }
       dshBudgetOverlay?.cleanup();
       if (mcpBridge) {
@@ -1411,6 +1469,12 @@ export class OarSessionHub {
         );
       }
     }
+    const reservationId = this.sessionStore?.createSteeringReservation({
+      sessionKey: entry.sessionKey,
+      inputId: normalizedInputId ?? null,
+      expectedTurnId: params.expectedTurnId ?? activeTurnId ?? null,
+    }) ?? null;
+    let result: Awaited<ReturnType<Session["steerOrQueue"]>>;
     try {
       if (params.requireSteer === true) {
         if (typeof entry.session.steer !== "function") {
@@ -1435,26 +1499,36 @@ export class OarSessionHub {
             "oar_turn_mismatch",
           );
         }
-        return {
-          schema_version: "loopx_oar_steer_result_v0",
-          session_key: entry.sessionKey,
-          turn_id: activeTurnId,
-          result: { landed: "steered", result: outcome },
-        };
+        result = { landed: "steered", result: outcome };
+      } else {
+        result = await entry.session.steerOrQueue(
+          params.input,
+          normalizedInputId !== undefined ? { inputId: normalizedInputId } : undefined,
+        );
       }
-      const result = await entry.session.steerOrQueue(
-        params.input,
-        normalizedInputId !== undefined ? { inputId: normalizedInputId } : undefined,
-      );
-      return {
-        schema_version: "loopx_oar_steer_result_v0",
-        session_key: entry.sessionKey,
-        turn_id: activeTurnId,
-        result,
-      };
     } catch (error) {
+      if (reservationId) {
+        try {
+          this.sessionStore?.settleSteeringReservation(reservationId, "rejected");
+        } catch {
+          // Never mask the original steering error.
+        }
+      }
       throw normalizeOarError(error);
     }
+    if (reservationId) {
+      try {
+        this.sessionStore?.settleSteeringReservation(reservationId, result.landed);
+      } catch {
+        // Delivery already happened. Leave the reservation pending for reconciliation.
+      }
+    }
+    return {
+      schema_version: "loopx_oar_steer_result_v0",
+      session_key: entry.sessionKey,
+      turn_id: activeTurnId,
+      result,
+    };
   }
 
   async withdraw(sessionKey: string, inputId: string): Promise<Record<string, unknown>> {
@@ -1621,16 +1695,68 @@ export class OarSessionHub {
   }
 
   readRecords(params: ReadRecordsParams) {
-    const entry = this.requireEntry(params.sessionKey);
-    entry.lastActivityMs = Date.now();
     const afterSeq = params.afterSeq ?? -1;
     const limit = Math.max(1, Math.min(2_000, params.limit ?? 500));
-    const filtered = entry.records.filter((record) => record.seq > afterSeq).slice(0, limit);
+    const entry = this.sessions.get(params.sessionKey);
+    if (!entry) {
+      if (this.sessionStore) {
+        const persisted = this.sessionStore.getSession(params.sessionKey);
+        if (persisted) {
+          const { records, lastSeq } = this.sessionStore.readRecords(params.sessionKey, {
+            afterSeq,
+            limit,
+          });
+          let view: SessionView | undefined;
+          let conversation: ConversationState | undefined;
+          let tasks: TaskState | undefined;
+          if (params.includeView || params.includeConversation || params.includeTasks) {
+            const allRecords =
+              afterSeq === -1 && (records.at(-1)?.seq ?? -1) === lastSeq
+                ? records
+                : this.sessionStore.recordsThrough(params.sessionKey, lastSeq);
+            view = initialSessionView(persisted.native_session_id);
+            conversation = initialConversation();
+            tasks = initialTaskState();
+            for (const rec of allRecords) {
+              view = reduceSessionView(view, rec, persisted.native_session_id);
+              conversation = reduceConversation(conversation, rec, persisted.native_session_id);
+              tasks = reduceTaskState(tasks, rec);
+            }
+          }
+          return {
+            schema_version: "loopx_oar_records_v0",
+            session_key: persisted.session_key,
+            native_session_id: persisted.native_session_id,
+            source: "sqlite",
+            status: persisted.status,
+            usage: null,
+            context_usage: null,
+            last_seq: lastSeq,
+            records,
+            ...(params.includeView ? { view, conversation } : {}),
+            ...(params.includeConversation ? { conversation } : {}),
+            ...(params.includeTasks ? { tasks } : {}),
+          };
+        }
+      }
+      throw new EffectRuntimeRequestError(
+        `OAR session '${params.sessionKey}' is not open`,
+        "oar_session_not_found",
+      );
+    }
+    entry.lastActivityMs = Date.now();
+    let filtered = entry.records.filter((record) => record.seq > afterSeq).slice(0, limit);
+    const firstBuffered = entry.records[0];
+    if (this.sessionStore && firstBuffered && afterSeq < firstBuffered.seq - 1) {
+      const archived = this.sessionStore.readRecords(params.sessionKey, { afterSeq, limit }).records;
+      filtered = [...archived.filter(record => record.seq < firstBuffered.seq), ...filtered].slice(0, limit);
+    }
     const lastSeq = entry.records.length > 0 ? entry.records[entry.records.length - 1]!.seq : -1;
     return {
       schema_version: "loopx_oar_records_v0",
       session_key: entry.sessionKey,
       native_session_id: entry.session.id,
+      source: "live",
       status: entry.session.status().value,
       usage: entry.session.usage().value,
       context_usage: entry.session.contextUsage().value,
@@ -1647,6 +1773,46 @@ export class OarSessionHub {
     };
   }
 
+  listPersistedSessions(
+    options: { readonly limit?: number; readonly status?: "open" | "closed" } = {},
+  ): Record<string, unknown> {
+    const sessions = this.sessionStore ? this.sessionStore.listSessions(options) : [];
+    return {
+      schema_version: "loopx_oar_persisted_sessions_v0",
+      store_enabled: this.sessionStore !== null,
+      count: sessions.length,
+      sessions,
+    };
+  }
+
+  readPersistedSession(
+    sessionKey: string,
+    options: {
+      readonly afterSeq?: number;
+      readonly limit?: number;
+      readonly legacyChatSessionsDir?: string;
+    } = {},
+  ): Record<string, unknown> {
+    if (!this.sessionStore) {
+      throw new EffectRuntimeRequestError(
+        "OAR SQLite session store is not enabled on this host",
+        "oar_session_store_disabled",
+      );
+    }
+    const result = this.sessionStore.readSessionWithLegacyFallback(sessionKey, {
+      legacyChatSessionsDir: options.legacyChatSessionsDir ?? this.legacyChatSessionsDir,
+      afterSeq: options.afterSeq,
+      limit: options.limit,
+    });
+    if (!result) {
+      throw new EffectRuntimeRequestError(
+        `Persisted OAR session '${sessionKey}' not found`,
+        "oar_session_not_found",
+      );
+    }
+    return { ...result };
+  }
+
   async closeSession(sessionKey: string): Promise<Record<string, unknown>> {
     const entry = this.sessions.get(sessionKey);
     if (!entry) {
@@ -1659,13 +1825,18 @@ export class OarSessionHub {
     this.sessions.delete(sessionKey);
     entry.mcpBridge?.revokeActiveGrant("session_closed");
     entry.activeTurnAbort?.abort(new Error("session_closed"));
-    entry.unsubscribe();
     try {
       await entry.session.dispose();
     } finally {
+      entry.unsubscribe();
       entry.cleanupOverlay?.();
       if (entry.mcpBridge) {
         await entry.mcpBridge.close();
+      }
+      try {
+        this.sessionStore?.markSessionClosed(sessionKey);
+      } catch {
+        // Best-effort status update during session disposal.
       }
     }
     return {

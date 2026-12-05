@@ -399,7 +399,6 @@ def run_oar_operation_host(
             prompt=prompt,
             lineage=lineage,
             turn_key=str(request["turn_key"]),
-            sandbox=sandbox,
             timeout_seconds=timeout_seconds,
             child_observer=child_observer,
             session_id=session_id,
@@ -429,7 +428,6 @@ def _execute_watched_oar_operation_prompt(
     prompt: str,
     lineage: Mapping[str, str],
     turn_key: str,
-    sandbox: str,
     timeout_seconds: float,
     child_observer: Any = None,
     session_id: str = "",
@@ -444,7 +442,8 @@ def _execute_watched_oar_operation_prompt(
             "goalId": lineage["goal_id"],
             "turnId": turn_key,
             "actorId": lineage["agent_id"],
-            "allowWrite": sandbox != "read-only",
+            # Managed operations use the approval-bound callback.
+            "allowWrite": False,
         },
     }
     admission_rejected: list[FirstPartyHostRuntimeRejected] = []

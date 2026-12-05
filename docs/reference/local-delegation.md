@@ -1218,6 +1218,18 @@ persisted policy requires a new session.
 受限 OAR Codex 和 Claude 会话拒绝通过原始启动参数覆盖权限或工具范围。Codex
 恢复或分叉会话时，还会核对原生沙箱读回；持久权限超出请求范围或无法确认时，须新建会话。
 
+An OAR host that issues a canonical write grant must bind the Goal's SQLite
+authority directory and the actor's registration from the Goal registry to that
+turn. `loopx_turn_grant_status.allow_write` reports whether the grant meets
+these requirements. LoopX managed-operation sessions use the approval-bound
+`loopx_operation` callback and report canonical write access as disabled,
+including in a writable workspace.
+
+OAR 宿主签发控制面写入授权时，须为当前 Turn 绑定 Goal 的 SQLite 权威目录，
+并从 Goal 注册表确认执行者已登记。`loopx_turn_grant_status.allow_write`
+反映授权是否满足这些条件。LoopX 托管操作通过受审批约束的 `loopx_operation`
+回调执行，在可写工作区中也保持控制面直接写入关闭。
+
 For DSH operations using OAR, inspection reports `owned_oar_mcp` and a null
 runtime probe. Output limits outside 1–32,768 tokens fail with
 `invalid_output_token_limit`. A valid limit still requires a transport that

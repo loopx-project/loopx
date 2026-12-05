@@ -1,0 +1,62 @@
+"""Public Chat readback for the currently attached OAR session."""
+import http.client
+import json
+import threading
+
+from loopx import chat_server
+from loopx.chat.oar_chat_adapter import OarChatAdapter
+from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat_store import ChatSessionStore
+from loopx.hosts.oar_client import OarSessionClient
+
+
+def test_http_observation_uses_only_the_bound_chat_session(tmp_path, monkeypatch):
+    store = ChatSessionStore(tmp_path / "chat")
+    controller = ChatRuntimeController(store=store, codex_bin="codex")
+    client = OarSessionClient(runtime_dir=tmp_path / "oar", allow_scripted_runtime=True)
+    adapter = OarChatAdapter.start(
+        runtime_id="scripted", display_name="Fixture", work_dir=tmp_path, oar_client=client,
+        oar_scripted_turns=[{"text": "A reply visible only in normal history."}],
+    )
+    active = store.create_session(goal_id="test", agent_id="oar-scripted", adapter_kind="oar_runtime",
+                                  upstream_thread_id=adapter.upstream_thread_id)["session_id"]
+    detached = store.create_session(goal_id="test", agent_id="oar-scripted", adapter_kind="oar_runtime",
+                                    upstream_thread_id=adapter.upstream_thread_id)["session_id"]
+    controller.adapters[active] = adapter
+    monkeypatch.setattr(chat_server.ChatRequestHandler, "_session_context", lambda _self, _session: {})
+    server = chat_server.ChatHTTPServer(("127.0.0.1", 0), chat_server.ChatRequestHandler)
+    server.verbose = False
+    server.chat_store, server.runtime_controller = store, controller
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def observe(session_id):
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            conn.request("GET", f"/api/chat/sessions/{session_id}/oar-status")
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    try:
+        assert observe(detached) == (200, {"ok": True, "session_id": detached, "observation": None})
+        assert observe("missing")[0] == 404
+        assert observe(active) == (200, {"ok": True, "session_id": active, "observation": {"kind": "idle"}})
+        adapter.start_turn("Read status.", lambda *_: None)
+        status, result = observe(active)
+        assert status == 200
+        percent = result["observation"].pop("context_percent")
+        assert 0 < percent <= 100
+        assert result == {"ok": True, "session_id": active, "observation": {"kind": "idle", "last_outcome": "completed"}}
+        client.close_session(adapter._oar_session_key)
+        status, error = observe(active)
+        assert status == 503
+        assert adapter._oar_session_key not in json.dumps(error)
+        assert observe(detached)[1]["observation"] is None
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+        client.shutdown()
+        client.close_transport()
