@@ -4141,3 +4141,191 @@ def test_start_cascade_retries_only_on_pre_execution_failure(tmp_path, monkeypat
         for srv in (s1, s2):
             srv.shutdown()
             srv.server_close()
+
+
+def test_poll_rediscovery_past_hard_deadline_skips_ordinary_reads_and_cancels(
+    tmp_path, monkeypatch
+) -> None:
+    from loopx.capabilities.native_chat import antigravity_adapter as provider
+    from loopx.chat_agent import CodexChatAgentError
+
+    model_cfg = {
+        "clientModelConfigs": [
+            {"modelId": "gemini-4-argon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}},
+        ]
+    }
+    sent_prompts: list[str] = []
+    pre_cancel_s2_methods: list[str] = []
+    cancel_seen = {"flag": False}
+
+    def s1_handler(method: str, body: dict[str, Any], token: str | None) -> tuple[int, dict[str, Any]]:
+        if method == "GetCascadeModelConfigData":
+            return 200, model_cfg
+        if method == "StartCascade":
+            return 200, {"cascadeId": "c-deadline"}
+        if method == "GetCascadeTrajectory":
+            return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 0}
+        if method == "SendUserCascadeMessage":
+            sent_prompts.append(body["items"][0]["text"])
+            return 200, {}
+        raise AssertionError(f"unexpected s1 method: {method}")
+
+    def s2_handler(method: str, body: dict[str, Any], token: str | None) -> tuple[int, dict[str, Any]]:
+        if token != "tok-2":
+            return 403, {}
+        if method == "CancelCascadeInvocation":
+            cancel_seen["flag"] = True
+            return 200, {}
+        if not cancel_seen["flag"]:
+            pre_cancel_s2_methods.append(method)
+        if method == "GetCascadeTrajectory":
+            return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2}
+        if method == "GetCascadeTrajectorySteps":
+            return 200, {"steps": []}
+        raise AssertionError(f"unexpected s2 method: {method}")
+
+    s1, s1_url, s1_calls = _start_mock_antigravity_ls(handler_fn=s1_handler)
+    s2, s2_url, s2_calls = _start_mock_antigravity_ls(handler_fn=s2_handler)
+
+    real_monotonic = provider.time.monotonic
+    clock_offset = {"sec": 0.0}
+    monkeypatch.setattr(provider.time, "monotonic", lambda: real_monotonic() + clock_offset["sec"])
+    orig_rpc = provider._rpc_post
+
+    def drop_s1_on_first_poll(base_url, csrf_token, method, payload, *, timeout=15.0):
+        if base_url == s1_url and method == "GetCascadeTrajectory" and sent_prompts:
+            s1.shutdown()
+            s1.server_close()
+        return orig_rpc(base_url, csrf_token, method, payload, timeout=timeout)
+
+    monkeypatch.setattr(provider, "_rpc_post", drop_s1_on_first_poll)
+    discover_deadlines: list[float | None] = []
+
+    def fake_discover(env=None, *, deadline=None, include_model_config=False):
+        discover_deadlines.append(deadline)
+        # Advance clock past the 0.6s hard deadline during endpoint rediscovery.
+        clock_offset["sec"] += 0.65
+        return {"url": s2_url, "csrf_token": "tok-2", "clientModelConfigs": model_cfg["clientModelConfigs"]}
+
+    monkeypatch.setattr(provider, "discover_antigravity_language_server", fake_discover)
+    try:
+        adapter = provider.AntigravityAdapter(
+            work_dir=tmp_path,
+            objective="Steward",
+            cascade_id="c-deadline",
+            ls_url=s1_url,
+            csrf_token="tok-1",
+            model_id=ANTIGRAVITY_DEFAULT_MODEL,
+            model_placeholder="MODEL_PLACEHOLDER_M417",
+            hard_timeout_sec=0.6,
+        )
+        events: list[tuple[str, dict[str, Any]]] = []
+        with pytest.raises(CodexChatAgentError) as err:
+            adapter.start_turn("check deadline", lambda kind, data: events.append((kind, data)))
+        assert err.value.error_code == "response_timeout"
+        assert sum(1 for m, _ in s1_calls if m == "SendUserCascadeMessage") == 1
+        assert pre_cancel_s2_methods == []
+        assert not any(m == "GetCascadeTrajectorySteps" for m, _ in s2_calls)
+        assert any(m == "CancelCascadeInvocation" for m, _ in s2_calls)
+        assert any(
+            kind == "agent.phase" and data.get("method") == "native/timeout"
+            and (data.get("timeout") or {}).get("kind") == "hard"
+            for kind, data in events
+        )
+        assert len(discover_deadlines) >= 1 and discover_deadlines[0] is not None
+    finally:
+        for srv in (s1, s2):
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_poll_rediscovery_within_hard_deadline_recomputes_budget_and_recovers(
+    tmp_path, monkeypatch
+) -> None:
+    from loopx.capabilities.native_chat import antigravity_adapter as provider
+
+    model_cfg = {
+        "clientModelConfigs": [
+            {"modelId": "gemini-4-argon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}},
+        ]
+    }
+    sent_prompts: list[str] = []
+    rpc_timeouts_on_s2: list[tuple[str, float]] = []
+    s1_holder: dict[str, ThreadingHTTPServer] = {}
+
+    def s1_handler(method: str, body: dict[str, Any], token: str | None) -> tuple[int, dict[str, Any]]:
+        if method == "GetCascadeTrajectory":
+            if sent_prompts:
+                threading.Thread(target=s1_holder["srv"].shutdown, daemon=True).start()
+                return 403, {}
+            return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 0}
+        if method == "SendUserCascadeMessage":
+            sent_prompts.append(body["items"][0]["text"])
+            return 200, {}
+        raise AssertionError(f"unexpected s1 method: {method}")
+
+    def s2_handler(method: str, body: dict[str, Any], token: str | None) -> tuple[int, dict[str, Any]]:
+        if token != "tok-2":
+            return 403, {}
+        if method == "GetCascadeTrajectory":
+            return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2}
+        if method == "GetCascadeTrajectorySteps":
+            return 200, {
+                "steps": [
+                    {
+                        "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "userInput": {"items": [{"text": sent_prompts[-1]}]},
+                    },
+                    {
+                        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "plannerResponse": {
+                            "stopReason": "STOP_REASON_STOP_PATTERN",
+                            "response": "recovered within deadline",
+                        },
+                    },
+                ]
+            }
+        raise AssertionError(f"unexpected s2 method: {method}")
+
+    s1, s1_url, _ = _start_mock_antigravity_ls(handler_fn=s1_handler)
+    s1_holder["srv"] = s1
+    s2, s2_url, _ = _start_mock_antigravity_ls(handler_fn=s2_handler)
+
+    real_monotonic = provider.time.monotonic
+    clock_offset = {"sec": 0.0}
+    monkeypatch.setattr(provider.time, "monotonic", lambda: real_monotonic() + clock_offset["sec"])
+    orig_rpc = provider._rpc_post
+
+    def spy_rpc(base_url, csrf_token, method, payload, *, timeout=15.0):
+        if base_url == s2_url:
+            rpc_timeouts_on_s2.append((method, timeout))
+        return orig_rpc(base_url, csrf_token, method, payload, timeout=timeout)
+
+    monkeypatch.setattr(provider, "_rpc_post", spy_rpc)
+
+    def fake_discover(env=None, *, deadline=None, include_model_config=False):
+        clock_offset["sec"] += 0.25
+        return {"url": s2_url, "csrf_token": "tok-2", "clientModelConfigs": model_cfg["clientModelConfigs"]}
+
+    monkeypatch.setattr(provider, "discover_antigravity_language_server", fake_discover)
+    try:
+        adapter = provider.AntigravityAdapter(
+            work_dir=tmp_path,
+            objective="Steward",
+            cascade_id="c-recover",
+            ls_url=s1_url,
+            csrf_token="tok-1",
+            model_id=ANTIGRAVITY_DEFAULT_MODEL,
+            model_placeholder="MODEL_PLACEHOLDER_M417",
+            hard_timeout_sec=2.0,
+        )
+        result = adapter.start_turn("recover within budget")
+        assert result["message"] == "recovered within deadline"
+        assert rpc_timeouts_on_s2
+        assert all(timeout < 2.0 for _, timeout in rpc_timeouts_on_s2)
+    finally:
+        for srv in (s1, s2):
+            srv.shutdown()
+            srv.server_close()

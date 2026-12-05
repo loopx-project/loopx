@@ -630,3 +630,82 @@ def _extract_user_model_quota(
         float(fraction) if isinstance(fraction, int) else fraction,
         reset,
     )
+
+
+def is_endpoint_refreshable_error(exc: CodexChatAgentError) -> bool:
+    """Return whether an RPC error justifies rediscovering a rotated/restarted server."""
+    if exc.error_code == "antigravity_transport_error":
+        return True
+    if exc.error_code == "antigravity_rpc_error":
+        message = str(exc)
+        return "HTTP 401" in message or "HTTP 403" in message
+    return False
+
+
+def can_retry_start_cascade(exc: CodexChatAgentError) -> bool:
+    """Retry StartCascade only when failure proves the first request never ran."""
+    if exc.error_code == "antigravity_rpc_error":
+        message = str(exc)
+        return "HTTP 401" in message or "HTTP 403" in message
+    if exc.error_code != "antigravity_transport_error":
+        return False
+    cause = exc.__cause__
+    if isinstance(cause, ConnectionRefusedError):
+        return True
+    return isinstance(cause, urllib.error.URLError) and isinstance(
+        cause.reason, ConnectionRefusedError
+    )
+
+
+def refresh_endpoint_binding(
+    *,
+    current_fn: Callable[[], tuple[str, str]],
+    apply_fn: Callable[[str, str], bool],
+    failed_url: str,
+    failed_token: str,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 5.0,
+    deadline: float | None = None,
+    discover_fn: DiscoverFn = discover_antigravity_language_server,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> bool:
+    """Rediscover and update endpoint coordinates when `(failed_url, failed_token)` is stale."""
+    if current_fn() != (failed_url, failed_token):
+        return True
+    now = monotonic_fn()
+    if deadline is not None and now >= deadline:
+        return False
+    discovery_deadline = (
+        min(deadline, now + max(0.0, timeout))
+        if deadline is not None
+        else now + max(0.5, timeout)
+    )
+    discovered = discover_fn(env=env, deadline=discovery_deadline)
+    if discovered is None:
+        return False
+    new_url, new_token = str(discovered["url"]), str(discovered["csrf_token"])
+    if (new_url, new_token) == (failed_url, failed_token):
+        return False
+    return apply_fn(new_url, new_token)
+
+
+def post_idempotent_with_refresh(
+    *,
+    current_fn: Callable[[], tuple[str, str]],
+    refresh_fn: Callable[[str, str, float], bool],
+    method: str,
+    payload: JsonMap,
+    timeout: float,
+    rpc_post_fn: RpcPostFn = _rpc_post,
+) -> AntigravityRpcResponseDict:
+    """Execute one idempotent RPC, refreshing endpoint once on refreshable failure."""
+    sent_url, sent_token = current_fn()
+    try:
+        return rpc_post_fn(sent_url, sent_token, method, payload, timeout=timeout)
+    except CodexChatAgentError as exc:
+        if is_endpoint_refreshable_error(exc) and refresh_fn(
+            sent_url, sent_token, min(5.0, max(0.5, timeout))
+        ):
+            fresh_url, fresh_token = current_fn()
+            return rpc_post_fn(fresh_url, fresh_token, method, payload, timeout=timeout)
+        raise
