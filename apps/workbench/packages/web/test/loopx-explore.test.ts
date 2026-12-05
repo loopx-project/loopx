@@ -280,7 +280,21 @@ test('parseExploreHistoryPage and projectExploreComparison enforce canonical mea
       event_id: 'evt-contradictory',
       result_id: 'res-contradictory',
       title: 'Contradictory execution attribution',
-      execution_observation: { input_revision: 'rev-1', result_ref: 'ev://actual-output' },
+      execution_observation: {
+        schema_version: 'explore_execution_observation_v0',
+        candidate_sha256: 'a'.repeat(64),
+        input_revision: 'rev-1',
+        planned_method_id: 'bench_eval',
+        executed_method_id: 'bench_eval',
+        change_reason: null,
+        elapsed_seconds: 1.5,
+        limit_seconds: 30,
+        search_iterations: 2,
+        stop_reason: 'process_exit:0',
+        evidence_refs: ['ev://actual-output'],
+        result_ref: 'ev://actual-output',
+        result_candidate_sha256: 'a'.repeat(64),
+      },
       measurements: [makeMeasurement({
         metric: 'latency',
         unit: 'ms',
@@ -470,4 +484,107 @@ test('parseExploreHistoryPage rejects duplicate candidate/metric/scope inside on
   assert.equal(projection.comparisonGroups[0].bestValue, 9);
   assert.equal(projection.comparisonGroups[0].leaderCount, 1);
   assert.equal(projection.comparisonGroups[0].hasTie, false);
+});
+
+test('parseExploreHistoryPage and mergeExploreHistoryEvents enforce canonical execution_observation validation and key-order-independent replay', () => {
+  const shaA = '1'.repeat(64);
+  const shaB = '2'.repeat(64);
+  const validObsOrder1 = {
+    schema_version: 'explore_execution_observation_v0',
+    candidate_sha256: shaA,
+    input_revision: 'rev-1',
+    planned_method_id: 'bench_eval',
+    executed_method_id: 'bench_eval',
+    change_reason: null,
+    elapsed_seconds: 4.5,
+    limit_seconds: 30,
+    search_iterations: 3,
+    stop_reason: 'process_exit:0',
+    evidence_refs: ['ev://b', 'ev://a'],
+    result_ref: 'ev://a',
+    result_candidate_sha256: shaA,
+    verification_evidence: {
+      host: 'host-1',
+      baseline: { ref: 'ev://b', sha256: shaA },
+    },
+  };
+  const validObsOrder2 = {
+    verification_evidence: {
+      baseline: { sha256: shaA, ref: 'ev://b' },
+      host: 'host-1',
+    },
+    result_candidate_sha256: shaA,
+    result_ref: 'ev://a',
+    evidence_refs: ['ev://a', 'ev://b'],
+    stop_reason: 'process_exit:0',
+    search_iterations: 3,
+    limit_seconds: 30,
+    elapsed_seconds: 4.5,
+    change_reason: null,
+    executed_method_id: 'bench_eval',
+    planned_method_id: 'bench_eval',
+    input_revision: 'rev-1',
+    candidate_sha256: shaA,
+    schema_version: 'explore_execution_observation_v0',
+  };
+
+  // 1. Mismatched result_candidate_sha256 rejected fail-closed in both parser and comparison projection
+  const badObs = { ...validObsOrder1, result_candidate_sha256: shaB };
+  assert.throws(() => parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [makeEvent({
+      event_id: 'evt-bad-obs',
+      execution_observation: badObs,
+      measurements: [makeMeasurement({ value: 2, candidate_ref: 'cand-A', evidence_ref: 'ev://a' })],
+    })],
+    total: 1,
+    next_cursor: null,
+  }, 'goal-1'), /executed candidate/);
+
+  assert.throws(() => projectExploreComparison([makeEvent({
+    event_id: 'evt-bad-obs',
+    execution_observation: badObs,
+    measurements: [makeMeasurement({ value: 2, candidate_ref: 'cand-A', evidence_ref: 'ev://a' })],
+  })], 'goal-1'), /executed candidate/);
+
+  // 2. Same event_id replayed with different execution_observation key order deduplicates cleanly
+  const page1 = parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [makeEvent({
+      event_id: 'evt-replay',
+      execution_observation: validObsOrder1,
+      measurements: [makeMeasurement({ value: 2, candidate_ref: 'cand-A', evidence_ref: 'ev://a' })],
+    })],
+    total: 2,
+    next_cursor: 'c2',
+  }, 'goal-1');
+  const page2Reordered = parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [makeEvent({
+      event_id: 'evt-replay',
+      execution_observation: validObsOrder2,
+      measurements: [makeMeasurement({ value: 2, candidate_ref: 'cand-A', evidence_ref: 'ev://a' })],
+    })],
+    total: 2,
+    next_cursor: null,
+  }, 'goal-1');
+  const deduped = mergeExploreHistoryEvents(page1.items, page2Reordered.items, 'goal-1');
+  assert.equal(deduped.length, 1);
+
+  // 3. Changing elapsed_seconds on the same event_id still throws conflicting_replay (409)
+  const page2ElapsedChanged = parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [makeEvent({
+      event_id: 'evt-replay',
+      execution_observation: { ...validObsOrder2, elapsed_seconds: 9.9 },
+      measurements: [makeMeasurement({ value: 2, candidate_ref: 'cand-A', evidence_ref: 'ev://a' })],
+    })],
+    total: 2,
+    next_cursor: null,
+  }, 'goal-1');
+  assert.throws(() => mergeExploreHistoryEvents(page1.items, page2ElapsedChanged.items, 'goal-1'), /Conflicting replay/);
 });

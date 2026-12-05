@@ -177,6 +177,42 @@ const hasControlChars = (text: string): boolean => {
   return false;
 };
 
+const EXPLORE_EXECUTION_OBSERVATION_SCHEMA = 'explore_execution_observation_v0' as const;
+const BARE_SHA256_RE = /^[0-9a-f]{64}$/;
+const METHOD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/;
+const HOST_ID_RE = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
+const CRITERION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+const EXECUTION_OBS_REQUIRED_KEYS = [
+  'schema_version',
+  'candidate_sha256',
+  'input_revision',
+  'planned_method_id',
+  'executed_method_id',
+  'change_reason',
+  'elapsed_seconds',
+  'limit_seconds',
+  'search_iterations',
+  'stop_reason',
+  'evidence_refs',
+] as const;
+const EXECUTION_OBS_ALLOWED_KEYS = new Set<string>([
+  ...EXECUTION_OBS_REQUIRED_KEYS,
+  'exit_code',
+  'result_ref',
+  'result_candidate_sha256',
+  'verification_evidence',
+]);
+const VERIFICATION_EVIDENCE_ALLOWED_KEYS = new Set(['baseline', 'environment', 'source', 'host', 'proofs', 'costs']);
+const PROOF_KEYS = new Set(['external_verifier', 'warm_session_cache', 'white_box_hooks', 'receipt_compaction']);
+const COST_KEYS = new Set(['warm_cache_tokens', 'cold_cache_tokens', 'verifier_seconds', 'human_confirmations', 'tool_interceptions']);
+
+const requireSingleLineValue = (raw: unknown, field: string, maxLen: number): string => {
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > maxLen || hasControlChars(raw)) {
+    throw new ActionError(502, 'bad_explore_event', `Explore "${field}" requires bounded single-line text`);
+  }
+  return raw.trim();
+};
+
 const requireSingleLineText = (entry: Record<string, unknown>, key: string, maxLen: number): string => {
   const raw = entry[key];
   if (typeof raw !== 'string' || !raw.trim() || raw.length > maxLen || hasControlChars(raw)) {
@@ -193,6 +229,207 @@ const requireOpaqueRef = (entry: Record<string, unknown>, key: string): string =
     throw new ActionError(502, 'bad_explore_event', `Explore measurement "${key}" requires an opaque reference`);
   }
   return value;
+};
+
+const requireNonNegativeNumberOrNull = (
+  raw: unknown,
+  field: string,
+  integer = false,
+  positive = false,
+): number | null => {
+  if (raw === null) return null;
+  if (
+    typeof raw !== 'number' ||
+    !Number.isFinite(raw) ||
+    raw < 0 ||
+    (positive && raw === 0) ||
+    (integer && !Number.isSafeInteger(raw))
+  ) {
+    throw new ActionError(502, 'bad_explore_event', `Explore "${field}" requires a nonnegative measurement or explicit null`);
+  }
+  return raw;
+};
+
+const normalizeEvidencePair = (raw: unknown, allowedRefs: ReadonlySet<string>): { ref: string; sha256: string } => {
+  if (!isRecord(raw)) {
+    throw new ActionError(502, 'bad_explore_event', 'Verification evidence reference must be an object');
+  }
+  if (
+    Object.keys(raw).length !== 2 ||
+    typeof raw.ref !== 'string' ||
+    !allowedRefs.has(raw.ref) ||
+    typeof raw.sha256 !== 'string' ||
+    !BARE_SHA256_RE.test(raw.sha256)
+  ) {
+    throw new ActionError(502, 'bad_explore_event', 'Verification evidence requires a captured reference and its exact SHA-256');
+  }
+  return { ref: raw.ref, sha256: raw.sha256 };
+};
+
+const normalizeVerificationEvidence = (raw: unknown, evidenceRefs: readonly string[]): Record<string, unknown> => {
+  if (!isRecord(raw)) {
+    throw new ActionError(502, 'bad_explore_event', 'Candidate verification evidence must be an object');
+  }
+  for (const key of Object.keys(raw)) {
+    if (!VERIFICATION_EVIDENCE_ALLOWED_KEYS.has(key)) {
+      throw new ActionError(502, 'bad_explore_event', `Unsupported candidate verification evidence field "${key}"`);
+    }
+  }
+  const allowedRefs = new Set(evidenceRefs);
+  const result: Record<string, unknown> = {};
+  for (const key of ['baseline', 'environment', 'source'] as const) {
+    if (Object.hasOwn(raw, key)) result[key] = normalizeEvidencePair(raw[key], allowedRefs);
+  }
+  if (Object.hasOwn(raw, 'host')) {
+    if (typeof raw.host !== 'string' || !isExploreEvidenceRef(raw.host) || !HOST_ID_RE.test(raw.host)) {
+      throw new ActionError(502, 'bad_explore_event', 'Verification host requires an opaque identifier');
+    }
+    result.host = raw.host;
+  }
+  if (Object.hasOwn(raw, 'proofs')) {
+    if (!isRecord(raw.proofs)) {
+      throw new ActionError(502, 'bad_explore_event', 'Verification proofs must be an object');
+    }
+    const proofs: Record<string, unknown> = {};
+    for (const key of Object.keys(raw.proofs).sort()) {
+      if (!PROOF_KEYS.has(key)) {
+        throw new ActionError(502, 'bad_explore_event', `Unsupported verification proof "${key}"`);
+      }
+      const rawProof = raw.proofs[key];
+      if (!isRecord(rawProof)) {
+        throw new ActionError(502, 'bad_explore_event', 'Verification proof must be an object');
+      }
+      const { criterion_id: criterionId, ...pair } = rawProof;
+      if (typeof criterionId !== 'string' || !CRITERION_ID_RE.test(criterionId)) {
+        throw new ActionError(502, 'bad_explore_event', 'Verification proof requires its owning acceptance criterion');
+      }
+      const normalizedPair = normalizeEvidencePair(pair, allowedRefs);
+      proofs[key] = { ref: normalizedPair.ref, sha256: normalizedPair.sha256, criterion_id: criterionId };
+    }
+    result.proofs = proofs;
+  }
+  if (Object.hasOwn(raw, 'costs')) {
+    if (!isRecord(raw.costs)) {
+      throw new ActionError(502, 'bad_explore_event', 'Verification costs must be an object');
+    }
+    const costs: Record<string, unknown> = {};
+    for (const key of Object.keys(raw.costs).sort()) {
+      if (!COST_KEYS.has(key)) {
+        throw new ActionError(502, 'bad_explore_event', `Unsupported verification cost "${key}"`);
+      }
+      const cost = raw.costs[key];
+      if (
+        !isRecord(cost) ||
+        Object.keys(cost).length !== 2 ||
+        typeof cost.value !== 'number' ||
+        !Number.isFinite(cost.value) ||
+        cost.value < 0 ||
+        (key !== 'verifier_seconds' && !Number.isSafeInteger(cost.value)) ||
+        typeof cost.evidence_ref !== 'string' ||
+        !allowedRefs.has(cost.evidence_ref)
+      ) {
+        throw new ActionError(502, 'bad_explore_event', 'Verification cost requires a nonnegative measurement and a captured reference');
+      }
+      costs[key] = { value: cost.value, evidence_ref: cost.evidence_ref };
+    }
+    result.costs = costs;
+  }
+  return result;
+};
+
+/** Validate and canonically normalize execution_observation matching Core explore_execution_observation_v0. */
+const normalizeExecutionObservation = (raw: unknown): Record<string, unknown> => {
+  if (!isRecord(raw)) {
+    throw new ActionError(502, 'bad_explore_event', 'Explore execution observation must be an object');
+  }
+  if (
+    raw.schema_version !== EXPLORE_EXECUTION_OBSERVATION_SCHEMA ||
+    EXECUTION_OBS_REQUIRED_KEYS.some(key => !Object.hasOwn(raw, key)) ||
+    Object.keys(raw).some(key => !EXECUTION_OBS_ALLOWED_KEYS.has(key))
+  ) {
+    throw new ActionError(502, 'bad_explore_event', 'Explore execution observation fields are missing or unsupported');
+  }
+  if (typeof raw.candidate_sha256 !== 'string' || !BARE_SHA256_RE.test(raw.candidate_sha256)) {
+    throw new ActionError(502, 'bad_explore_event', 'Explore execution candidate requires its exact SHA-256');
+  }
+  const planned = requireSingleLineValue(raw.planned_method_id, 'planned_method_id', 128);
+  const executed = requireSingleLineValue(raw.executed_method_id, 'executed_method_id', 128);
+  if (!METHOD_ID_RE.test(planned) || !METHOD_ID_RE.test(executed)) {
+    throw new ActionError(502, 'bad_explore_event', 'Explore execution method id requires an opaque identifier');
+  }
+  const changeReason = raw.change_reason === null ? null : requireSingleLineValue(raw.change_reason, 'change_reason', 240);
+  if (planned !== executed && changeReason === null) {
+    throw new ActionError(502, 'bad_explore_event', 'Explore execution requires change_reason when executed method differs');
+  }
+  if (!Array.isArray(raw.evidence_refs) || raw.evidence_refs.length === 0 || raw.evidence_refs.length > 8) {
+    throw new ActionError(502, 'bad_explore_event', 'Explore execution observation requires one to eight evidence references');
+  }
+  const evidenceRefs = Array.from(
+    new Set(
+      raw.evidence_refs.map(ref => {
+        const text = requireSingleLineValue(ref, 'execution evidence_ref', 128);
+        if (!isExploreEvidenceRef(text)) {
+          throw new ActionError(502, 'bad_explore_event', 'Explore execution evidence_ref requires an opaque identifier');
+        }
+        return text;
+      }),
+    ),
+  ).sort();
+
+  const normalized: Record<string, unknown> = {
+    schema_version: EXPLORE_EXECUTION_OBSERVATION_SCHEMA,
+    candidate_sha256: raw.candidate_sha256,
+    input_revision: requireSingleLineValue(raw.input_revision, 'input_revision', 160),
+    planned_method_id: planned,
+    executed_method_id: executed,
+    change_reason: changeReason,
+    elapsed_seconds: requireNonNegativeNumberOrNull(raw.elapsed_seconds, 'elapsed_seconds'),
+    limit_seconds: requireNonNegativeNumberOrNull(raw.limit_seconds, 'limit_seconds', false, true),
+    search_iterations: requireNonNegativeNumberOrNull(raw.search_iterations, 'search_iterations', true),
+    stop_reason: raw.stop_reason === null ? null : requireSingleLineValue(raw.stop_reason, 'stop_reason', 160),
+    evidence_refs: evidenceRefs,
+  };
+  if (Object.hasOwn(raw, 'exit_code')) {
+    if (raw.exit_code !== null && (typeof raw.exit_code !== 'number' || !Number.isSafeInteger(raw.exit_code))) {
+      throw new ActionError(502, 'bad_explore_event', 'Explore exit_code requires an integer process status or null');
+    }
+    normalized.exit_code = raw.exit_code;
+  }
+  if (Object.hasOwn(raw, 'result_ref') || Object.hasOwn(raw, 'result_candidate_sha256')) {
+    const resultRef = requireSingleLineValue(raw.result_ref, 'result_ref', 128);
+    if (!isExploreEvidenceRef(resultRef)) {
+      throw new ActionError(502, 'bad_explore_event', 'Explore result_ref requires an opaque identifier');
+    }
+    if (typeof raw.result_candidate_sha256 !== 'string' || !BARE_SHA256_RE.test(raw.result_candidate_sha256)) {
+      throw new ActionError(502, 'bad_explore_event', 'Explore execution result_candidate_sha256 requires an exact SHA-256');
+    }
+    if (raw.result_candidate_sha256 !== normalized.candidate_sha256 || !evidenceRefs.includes(resultRef)) {
+      throw new ActionError(
+        502,
+        'bad_explore_event',
+        'Explore result evidence must name this executed candidate and an included evidence reference',
+      );
+    }
+    normalized.result_ref = resultRef;
+    normalized.result_candidate_sha256 = raw.result_candidate_sha256;
+  }
+  if (Object.hasOwn(raw, 'verification_evidence')) {
+    normalized.verification_evidence = normalizeVerificationEvidence(raw.verification_evidence, evidenceRefs);
+  }
+  return normalized;
+};
+
+const stableSerialize = (value: unknown): string => {
+  if (Array.isArray(value)) {
+    return `[${value.map(item => stableSerialize(item === undefined ? null : item)).join(',')}]`;
+  }
+  if (isRecord(value)) {
+    const keys = Object.keys(value)
+      .filter(key => value[key] !== undefined)
+      .sort();
+    return `{${keys.map(key => `${JSON.stringify(key)}:${stableSerialize(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
 };
 
 const MEASUREMENT_FIELDS = new Set([
@@ -296,7 +533,9 @@ export function parseExploreHistoryEvent(raw: unknown, expectedGoalId: string): 
     supersedes: asText(raw.supersedes),
     confidence,
   };
-  if (raw.execution_observation !== undefined) parsed.execution_observation = raw.execution_observation;
+  if (raw.execution_observation !== undefined) {
+    parsed.execution_observation = normalizeExecutionObservation(raw.execution_observation);
+  }
   const measurements = parseMeasurementList(raw.measurements, 'measurements');
   if (measurements !== undefined) parsed.measurements = measurements;
   const yardstickMeasurements = parseMeasurementList(raw.yardstick_measurements, 'yardstick_measurements');
@@ -314,7 +553,7 @@ export function parseExploreHistoryPage(raw: unknown, expectedGoalId: string): E
     throw new ActionError(502, 'goal_mismatch', `Explore response goal_id "${String(raw.goal_id ?? '')}" does not match "${expectedGoalId}"`);
   }
   const { items, total, next_cursor: nextCursor } = raw;
-  if (!Array.isArray(items) || typeof total !== 'number' || !Number.isInteger(total) || total < 0) {
+  if (!Array.isArray(items) || typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0) {
     throw new ActionError(502, 'bad_explore_page', 'Explore history page is missing valid items or total');
   }
   if (nextCursor !== null && typeof nextCursor !== 'string') {
@@ -361,15 +600,18 @@ export function mergeExploreHistoryEvents(
   expectedGoalId?: string,
 ): ExploreHistoryEvent[] {
   const merged = new Map<string, ExploreHistoryEvent>();
-  for (const event of [...existing, ...incoming]) {
-    if (expectedGoalId && event.goal_id !== expectedGoalId) {
-      throw new ActionError(502, 'goal_mismatch', `Explore event goal_id "${event.goal_id}" does not match "${expectedGoalId}"`);
+  for (const rawEvent of [...existing, ...incoming]) {
+    if (expectedGoalId && rawEvent.goal_id !== expectedGoalId) {
+      throw new ActionError(502, 'goal_mismatch', `Explore event goal_id "${rawEvent.goal_id}" does not match "${expectedGoalId}"`);
     }
-    if (event.schema_version !== EXPLORE_EVENT_SCHEMA_VERSION) {
-      throw new ActionError(502, 'bad_explore_schema', `Unsupported Explore event schema: ${event.schema_version}`);
+    if (rawEvent.schema_version !== EXPLORE_EVENT_SCHEMA_VERSION) {
+      throw new ActionError(502, 'bad_explore_schema', `Unsupported Explore event schema: ${rawEvent.schema_version}`);
     }
+    const event = rawEvent.execution_observation !== undefined
+      ? { ...rawEvent, execution_observation: normalizeExecutionObservation(rawEvent.execution_observation) }
+      : rawEvent;
     const previous = merged.get(event.event_id);
-    if (previous && JSON.stringify(previous) !== JSON.stringify(event)) {
+    if (previous && stableSerialize(previous) !== stableSerialize(event)) {
       throw new ActionError(409, 'conflicting_replay', `Conflicting replay for Explore event "${event.event_id}"`);
     }
     if (!previous) merged.set(event.event_id, event);

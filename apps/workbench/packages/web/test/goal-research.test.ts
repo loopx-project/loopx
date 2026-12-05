@@ -671,3 +671,159 @@ test('GoalResearch rejects duplicate in-finding batch measurements while keeping
     globalThis.fetch = saved;
   }
 });
+
+test('GoalResearch rejects mismatched execution_observation candidate SHA, deduplicates reordered replay keys, and rejects elapsed_seconds conflicts', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let scenario: 'mismatch-sha' | 'reordered-replay' | 'elapsed-conflict' = 'mismatch-sha';
+
+  const shaA = '1'.repeat(64);
+  const shaB = '2'.repeat(64);
+  const obsBase = {
+    schema_version: 'explore_execution_observation_v0',
+    candidate_sha256: shaA,
+    input_revision: 'rev-1',
+    planned_method_id: 'bench_eval',
+    executed_method_id: 'bench_eval',
+    change_reason: null,
+    elapsed_seconds: 3.2,
+    limit_seconds: 30,
+    search_iterations: 1,
+    stop_reason: 'process_exit:0',
+    evidence_refs: ['ev://ok'],
+    result_ref: 'ev://ok',
+    result_candidate_sha256: shaA,
+  };
+  const obsReordered = {
+    result_candidate_sha256: shaA,
+    result_ref: 'ev://ok',
+    evidence_refs: ['ev://ok'],
+    stop_reason: 'process_exit:0',
+    search_iterations: 1,
+    limit_seconds: 30,
+    elapsed_seconds: 3.2,
+    change_reason: null,
+    executed_method_id: 'bench_eval',
+    planned_method_id: 'bench_eval',
+    input_revision: 'rev-1',
+    candidate_sha256: shaA,
+    schema_version: 'explore_execution_observation_v0',
+  };
+
+  const makeArmMeasurement = (candidateRef: string, value: number) => ({
+    metric: 'score',
+    value,
+    unit: 'pts',
+    higher_is_better: true,
+    comparison_scope: 'bench:exec-obs',
+    input_revision: 'rev-1',
+    evaluation_ref: 'eval://exec',
+    candidate_ref: candidateRef,
+    evidence_ref: 'ev://ok',
+  });
+
+  globalThis.fetch = async input => {
+    const url = String(input);
+    if (scenario === 'mismatch-sha') {
+      return Response.json({
+        ok: true,
+        goal_id: 'g-res',
+        items: [makeFinding({
+          event_id: 'e-bad',
+          result_id: 'r-bad',
+          title: 'Mismatched Candidate SHA',
+          execution_observation: { ...obsBase, result_candidate_sha256: shaB },
+          measurements: [makeArmMeasurement('cand-A', 2)],
+        })],
+        total: 1,
+        next_cursor: null,
+      });
+    }
+    if (url.includes('cursor=c2')) {
+      const replayObs = scenario === 'elapsed-conflict'
+        ? { ...obsReordered, elapsed_seconds: 8.8 }
+        : obsReordered;
+      return Response.json({
+        ok: true,
+        goal_id: 'g-res',
+        items: [
+          makeFinding({
+            event_id: 'e-1',
+            result_id: 'r-1',
+            title: 'Arm A Obs',
+            execution_observation: replayObs,
+            measurements: [makeArmMeasurement('cand-A', 2)],
+          }),
+          makeFinding({
+            event_id: 'e-2',
+            result_id: 'r-2',
+            title: 'Arm B Obs',
+            measurements: [makeArmMeasurement('cand-B', 5)],
+          }),
+        ],
+        total: 2,
+        next_cursor: null,
+      });
+    }
+    return Response.json({
+      ok: true,
+      goal_id: 'g-res',
+      items: [makeFinding({
+        event_id: 'e-1',
+        result_id: 'r-1',
+        title: 'Arm A Obs',
+        execution_observation: obsBase,
+        measurements: [makeArmMeasurement('cand-A', 2)],
+      })],
+      total: 2,
+      next_cursor: 'c2',
+    });
+  };
+
+  try {
+    // 1. Mismatched result_candidate_sha256 fails closed without rendering score 2 as leader
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+    const badJson = JSON.stringify(renderer!.toJSON());
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1);
+    assert.match(badJson, /executed candidate/);
+    assert.equal(renderer!.root.findAll(n => n.type === 'tr').length, 0);
+    await act(async () => renderer!.unmount());
+
+    // 2. Key-order permutation on replayed event_id deduplicates cleanly during Load more
+    scenario = 'reordered-replay';
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+    const loadMoreBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.research.loadMore')))[0];
+    await act(async () => {
+      loadMoreBtn.props.onClick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 0);
+    const reorderedJson = JSON.stringify(renderer!.toJSON());
+    assert.match(reorderedJson, /cand-A/);
+    assert.match(reorderedJson, /cand-B/);
+    await act(async () => renderer!.unmount());
+
+    // 3. Changing elapsed_seconds on same event_id still triggers conflicting_replay alert
+    scenario = 'elapsed-conflict';
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+    const loadMoreConflictBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.research.loadMore')))[0];
+    await act(async () => {
+      loadMoreConflictBtn.props.onClick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1);
+    assert.match(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.research.errorConflict')));
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
