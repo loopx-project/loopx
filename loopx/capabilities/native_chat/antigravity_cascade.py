@@ -691,7 +691,8 @@ def _process_turn_steps(
     on_retire_active_turn: Callable[[], None],
 ) -> tuple[str, bool]:
     """Validate observed steps and emit bounded activity/delta events."""
-    segments = None if read_only_review else _split_turn_segments(current_steps)
+    # Read-only review checks its entire suffix and verifies one input at completion.
+    segments = [] if read_only_review else _split_turn_segments(current_steps)
     if segments is None or (
         segments and sum(s.get("type") == "CORTEX_STEP_TYPE_USER_INPUT" for _, s in segments[0]) > 1
     ):

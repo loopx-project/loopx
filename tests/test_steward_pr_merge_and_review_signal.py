@@ -10,8 +10,10 @@ import pytest
 
 from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings
 from loopx.capabilities.native_chat.github_pr_evidence import (
+    _GITHUB_PR_LIST_MAX_PAGES,
     _normalize_graphql_pr_node,
     inspect_github_pull_request,
+    observe_github_repository_prs,
     parse_github_pr_target,
     summarize_github_pr_signal,
 )
@@ -353,6 +355,34 @@ def test_observe_github_repository_prs_fails_closed_on_page_error(monkeypatch) -
 
     monkeypatch.setattr("loopx.capabilities.native_chat.steward_monitor.subprocess.run", graphql_errors_run)
     assert _observe_github_repository_prs("org/repo") == {"status": "unavailable", "repository": "org/repo"}
+
+
+def test_observe_github_repository_prs_paginates_beyond_top_100_and_marks_truncation(monkeypatch) -> None:
+    pages: list[list[dict[str, Any]]] = [
+        [_graphql_node(_sample_pr(number=page * 20 + idx + 1)) for idx in range(20)]
+        for page in range(7)
+    ]
+
+    def paged_run(cmd, **_kwargs):
+        cursor_args = [arg for arg in cmd if arg.startswith("cursor=")]
+        page_idx = 0 if not cursor_args else int(cursor_args[0].split("cursor-p", 1)[1])
+        has_next = page_idx < len(pages) - 1
+        body = _graphql_page(pages[page_idx], has_next_page=has_next, end_cursor=f"cursor-p{page_idx + 1}")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+
+    monkeypatch.setattr("loopx.capabilities.native_chat.steward_monitor.subprocess.run", paged_run)
+    assert _GITHUB_PR_LIST_MAX_PAGES >= 25
+    full = _observe_github_repository_prs("org/repo")
+    assert full["status"] == "ok" and "truncated" not in full
+    assert [item["number"] for item in full["items"]] == list(range(1, 141))
+
+    capped = observe_github_repository_prs("org/repo", runner=paged_run, max_pages=6)
+    assert capped["status"] == "ok" and capped.get("truncated") is True
+    assert [item["number"] for item in capped["items"]] == list(range(1, 121))
+
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="max_pages"):
+            observe_github_repository_prs("org/repo", runner=paged_run, max_pages=bad)
 
 
 def test_inspect_github_pull_request_attaches_rest_html_url() -> None:

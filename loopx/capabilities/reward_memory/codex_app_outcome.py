@@ -27,14 +27,13 @@ from ...control_plane.todos.completion_validation_projection import (
     project_completion_validation_authority,
 )
 from .outcome_lifecycle import (
-    _goal_repo,
-    _identity_token,
     _reflection,
     _reflection_digest,
     _validated_reflection_evidence,
     _write_sidecar,
     run_configured_turn_outcome_ingest,
 )
+from .sidecar_paths import _goal_repo, codex_app_outcome_candidate_sidecar_path
 
 
 CODEX_APP_OUTCOME_CANDIDATE_SCHEMA_VERSION = (
@@ -61,24 +60,6 @@ def _load_candidate_sidecar(path: Path) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         raise ValueError("Codex App reward memory candidate sidecar is invalid")
     return value
-
-
-def codex_app_outcome_candidate_sidecar_path(
-    repo: Path,
-    *,
-    goal_id: str,
-    agent_id: str,
-    candidate_id: str,
-) -> Path:
-    return (
-        repo
-        / ".local"
-        / "loopx"
-        / "reward-memory-app-outcomes"
-        / _identity_token(goal_id, fallback="goal")
-        / _identity_token(agent_id, fallback="agent")
-        / f"{_identity_token(candidate_id, fallback='candidate')}.json"
-    )
 
 
 def _candidate_base(

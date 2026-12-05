@@ -539,7 +539,7 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
 
 
 _GITHUB_PR_LIST_PAGE_SIZE = 20
-_GITHUB_PR_LIST_MAX_PAGES = 5
+_GITHUB_PR_LIST_MAX_PAGES = 25
 _GITHUB_PR_COMMENT_MAX_BACKFILL_PAGES = 3
 _GITHUB_PR_COMMENTS_PAGE_QUERY = """query($owner: String!, $name: String!, $number: Int!, $before: String!) {
   repository(owner: $owner, name: $name) {
@@ -798,16 +798,20 @@ def observe_github_repository_prs(
     *,
     runner: Callable[..., Any] = subprocess.run,
     backfill_comments: bool = False,
+    max_pages: int = _GITHUB_PR_LIST_MAX_PAGES,
 ) -> dict[str, Any]:
     """Read bounded public/authorized open PR signal metadata without side effects."""
+    if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1:
+        raise ValueError("max_pages must be a positive integer")
     normalized = normalize_github_repo_slug(repo_slug)
     if not normalized or "/" not in normalized:
         return {"status": "unavailable", "repository": repo_slug}
     owner, name = normalized.split("/", 1)
     raw_nodes_by_number: dict[int, Mapping[str, Any]] = {}
     cursor: str | None = None
+    truncated = False
     try:
-        for page_index in range(_GITHUB_PR_LIST_MAX_PAGES):
+        for page_index in range(max_pages):
             cmd = [
                 "gh",
                 "api",
@@ -850,8 +854,12 @@ def observe_github_repository_prs(
                 break
             next_cursor = str(page_info.get("endCursor") or "").strip()
             if not next_cursor or next_cursor == cursor:
-                if page_index < _GITHUB_PR_LIST_MAX_PAGES - 1:
+                if page_index < max_pages - 1:
                     return {"status": "unavailable", "repository": repo_slug}
+                truncated = True
+                break
+            if page_index == max_pages - 1:
+                truncated = True
                 break
             cursor = next_cursor
         items: list[dict[str, Any]] = []
@@ -868,7 +876,10 @@ def observe_github_repository_prs(
                     runner=runner,
                 )
             items.append(summary)
-        return {"status": "ok", "repository": repo_slug, "items": items}
+        result: dict[str, Any] = {"status": "ok", "repository": repo_slug, "items": items}
+        if truncated:
+            result["truncated"] = True
+        return result
     except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
         return {"status": "unavailable", "repository": repo_slug}
 
