@@ -45,6 +45,7 @@ from .event_inbox import (
     ingest_lark_event_inbox,
     inspect_lark_event_inbox,
     is_lark_event_inbox_processed,
+    mark_lark_event_inbox_bot_loop_guarded,
     promote_lark_event_inbox_co_addressed_item,
 )
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN as MESSAGE_ID_PATTERN
@@ -1234,6 +1235,11 @@ def _process_lark_goal_topic_event(
             owner_kind="worker", goal_id=str(goal_id), target_ref=_str_field(route, "target_ref"),
         )
     ingest = ingest_lark_event_inbox(project=root, config_path=config_path, events=[canonical], execute=True)
+    if manager and canonical.get("bot_loop_guarded") is True and not _int_field(ingest, "accepted_count"):
+        mark_lark_event_inbox_bot_loop_guarded(
+            project=root, config_path=config_path, message_id=source_message_id,
+            reason=str(canonical.get("bot_loop_guard_reason") or trigger_reason or ""),
+        )
     if manager and authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED:
         promote_lark_event_inbox_co_addressed_item(
             project=root, config_path=config_path, message_id=source_message_id,

@@ -566,6 +566,87 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
     assert evicted_untimed_replay["turn_authorized"] is False
     assert len(answers) == 3
 
+    # Pre-existing unacknowledged inbox item (e.g. written earlier by historical sync)
+    # must still persist bot_loop_guarded when first live delivery is held by loop guard,
+    # so an untimed replay after 64-entry eviction and cooldown expiry never starts a turn.
+    from loopx.extensions.lark.event_inbox import (
+        existing_lark_event_inbox_bot_loop_guard,
+        ingest_lark_event_inbox,
+    )
+
+    preexisting_event = _event(
+        message_id="om_preexisting_sync_bot",
+        sender_type="app",
+        sender_id=WORKER_APP_ID,
+        mentions=[{"id": STEWARD_APP_ID, "name": "LoopX Steward"}],
+        content="@LoopX Steward pre-synced bot event",
+        root_id=TOPIC_ROOT_A,
+    )
+    preexisting_canonical = runtime._canonical_topic_event(preexisting_event)
+    preexisting_canonical["historical_context_only"] = True
+    seed_ingest = ingest_lark_event_inbox(
+        project=runtime_root,
+        config_path=Path(str(hop3["inbox_config_ref"])),
+        events=[preexisting_canonical],
+        execute=True,
+    )
+    assert seed_ingest["accepted_count"] == 1, seed_ingest
+    assert (
+        existing_lark_event_inbox_bot_loop_guard(
+            project=runtime_root,
+            config_path=Path(str(hop3["inbox_config_ref"])),
+            message_id="om_preexisting_sync_bot",
+        )
+        is None
+    )
+    # Put guard in active cooldown (2 consecutive hops already recorded).
+    guard_state = json.loads(state_file.read_text(encoding="utf-8"))
+    guard_state["consecutive_bot_hops"] = 2
+    guard_state["last_bot_hop_at"] = (datetime.now(UTC) - timedelta(seconds=5)).isoformat()
+    guard_state["cooldown_until"] = (datetime.now(UTC) + timedelta(seconds=240)).isoformat()
+    state_file.write_text(json.dumps(guard_state), encoding="utf-8")
+
+    preexisting_live = runtime.process_lark_goal_topic_event(
+        target_payload=fixture["targets"],
+        binding_payloads=fixture["manager_bindings"],
+        event=preexisting_event,
+        runtime_root=runtime_root,
+        answer=answer,
+        reply_runner=runner,
+    )
+    assert preexisting_live["status"] == "context_only_already_captured"
+    assert preexisting_live["reason"] == LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value
+    assert preexisting_live["turn_authorized"] is False
+    assert (
+        existing_lark_event_inbox_bot_loop_guard(
+            project=runtime_root,
+            config_path=Path(str(hop3["inbox_config_ref"])),
+            message_id="om_preexisting_sync_bot",
+        )
+        == LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value
+    )
+    assert len(answers) == 3
+
+    # Evict guard decisions and clear cooldown, then replay untimed preexisting_event.
+    guard_state = json.loads(state_file.read_text(encoding="utf-8"))
+    guard_state["decisions"] = []
+    guard_state["consecutive_bot_hops"] = 0
+    guard_state["cooldown_until"] = None
+    state_file.write_text(json.dumps(guard_state), encoding="utf-8")
+
+    preexisting_replay = runtime.process_lark_goal_topic_event(
+        target_payload=fixture["targets"],
+        binding_payloads=fixture["manager_bindings"],
+        event=preexisting_event,
+        runtime_root=runtime_root,
+        answer=answer,
+        reply_runner=runner,
+    )
+    assert preexisting_replay["status"] == "context_only_already_captured"
+    assert preexisting_replay["reason"] == LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value
+    assert preexisting_replay["turn_authorized"] is False
+    assert len(answers) == 3
+
 
 def test_bot_loop_guard_thread_id_isolation_and_binary_corrupt_fail_closed(
     tmp_path: Path,

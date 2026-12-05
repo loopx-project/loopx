@@ -871,6 +871,63 @@ def promote_lark_event_inbox_co_addressed_item(
     return True
 
 
+def mark_lark_event_inbox_bot_loop_guarded(
+    *,
+    project: str | Path,
+    config_path: str | Path,
+    message_id: str,
+    reason: str,
+) -> bool:
+    """Persist loop-guard downgrade metadata onto an already-captured inbox item."""
+
+    if not MESSAGE_ID_PATTERN.fullmatch(message_id):
+        return False
+    config = load_lark_event_inbox_config(project=project, config_path=config_path)
+    if not config["enabled"]:
+        return False
+    inbox = Path(config["inbox_path"])
+    path = inbox / f"{message_id}.json"
+    if not path.is_file():
+        return False
+    with exclusive_file_lock(
+        inbox / ".state" / "settlement",
+        operation="mark_lark_event_inbox_bot_loop_guarded",
+    ):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        guard_reason = (
+            reason
+            if reason in {"bot_loop_hop_limit", "bot_loop_cooldown"}
+            else "bot_loop_cooldown"
+        )
+        if (
+            payload.get("bot_loop_guarded") is True
+            and payload.get("bot_loop_guard_reason") == guard_reason
+            and payload.get("addressed_to_bot") is False
+        ):
+            return False
+        updated = dict(payload)
+        updated["bot_loop_guarded"] = True
+        updated["bot_loop_guard_reason"] = guard_reason
+        normalized = _event_from_payload(
+            updated,
+            bot_display_name=str(config["reply"].get("bot_display_name") or ""),
+            bot_app_id=str(config["reply"].get("bot_app_id") or ""),
+            bot_open_id=str(config["reply"].get("bot_open_id") or ""),
+            allow_text_addressing=config["capture_scope"] == "addressed_only",
+        )
+        if normalized is None:
+            return False
+        write_private_json_atomic(
+            path, {"schema_version": EVENT_SCHEMA_VERSION, **normalized}
+        )
+        return True
+
+
 def inspect_lark_event_inbox(
     *, project: str | Path, config_path: str | Path, limit: int = 20
 ) -> dict[str, Any]:
