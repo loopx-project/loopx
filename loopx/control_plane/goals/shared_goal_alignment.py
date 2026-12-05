@@ -17,7 +17,11 @@ from typing import Any
 from ...agent_registry import registered_agent_ids_for_goal
 from ...history import load_registry
 from ...registry import registry_goals
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..todos.contract import normalize_todo_claimed_by
 from .shared_goal_work_source import SharedGoalWorkSource, read_shared_goal_work_source
 from .active_state_metadata import parse_state_frontmatter
@@ -80,6 +84,7 @@ def _source_basis_facts_envelope(
     }
 
 
+@effect_runtime_request_scope()
 def project_shared_goal_alignment(
     *, goal_id: str, agent_id: str | None, project: Path,
     registry_path: Path | None = None, runtime_root: Path | None = None,
@@ -92,6 +97,7 @@ def project_shared_goal_alignment(
         status_item=status_item, project_asset=project_asset)
 
 
+@effect_runtime_request_scope()
 def _project_shared_goal_alignment(
     *,
     goal_id: str,

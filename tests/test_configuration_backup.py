@@ -543,3 +543,34 @@ def test_cli_compare_exported_snapshots_then_restore_exact_after(environment, tm
         rejected = json.loads(failure.stdout)
         assert failure.returncode == 1 and rejected['ok'] is False
         assert 'changes' not in rejected and 'change_count' not in rejected
+
+
+def test_configuration_backup_functions_enter_effect_runtime_request_scope(environment, tmp_path, monkeypatch):
+    from loopx.capabilities import configuration_backup as cfg_backup
+    from loopx.control_plane import effect_runtime
+
+    _source, runtime, registry, _ = environment
+    seen: list[tuple[str, object]] = []
+
+    def _fake_backup(_method, payload, **_kw):
+        action = str(payload.get("action"))
+        seen.append((action, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        if action == "capture":
+            return {"data": payload["data"]}
+        return {"ok": True}
+
+    monkeypatch.setattr(cfg_backup, "effect_runtime_result", _fake_backup)
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    captured = cfg_backup.capture_configuration_backup(registry_path=registry, runtime_root=runtime)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert cfg_backup.verify_configuration_backup(captured) == {"ok": True}
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert cfg_backup.compare_configuration_backups(captured, captured) == {"ok": True}
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert cfg_backup.restore_configuration_backup(
+        captured, destination=tmp_path / "dest", expected_sha256="a" * 64,
+    ) == {"ok": True}
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert [action for action, _ in seen] == ["capture", "verify", "compare", "restore"]
+    assert all(rev is not None for _, rev in seen)
