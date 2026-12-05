@@ -2549,7 +2549,7 @@ export class ThreadManager {
 
   private static isUnknownUpstreamSessionError(err: unknown): 'definitive' | 'check_location' | false {
     if (!(err instanceof RpcError)) return false;
-    if (err.code === -32602 && /\b(?:unknown thread|session not found|no such thread)\b/i.test(err.message)) {
+    if ((err.code === -32602 || err.code === -32002) && /\b(?:unknown thread|session not found|no such thread|not found)\b/i.test(err.message)) {
       return 'definitive';
     }
     if (err.code === -32600 && /^invalid thread id:/i.test(err.message)) {
