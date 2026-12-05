@@ -16,7 +16,7 @@ test('status reads only the expanded session on the selected transport, includin
     assert.equal(new Headers(init.headers).get('authorization'), 'Bearer test-token');
     const response = url.includes('/hosts/')
       ? { thread_id: 'workbench-thread', observation: { kind: 'running', phase: 'tool', context_percent: 0, model: 'native-reported', effort: 'high', persistence_degraded: true, failed_record_count: 2 } }
-      : { session_id: 'core-session', observation: null };
+      : { session_id: 'core-session', goal_id: 'goal', managed_agent_id: 'agent', goal_instance_id: null, observation: null };
     return Response.json({ ok: true, ...response });
   });
   const local = create(React.createElement(OarSessionStatus, { source: 'thread', id: 'workbench-thread', api }));

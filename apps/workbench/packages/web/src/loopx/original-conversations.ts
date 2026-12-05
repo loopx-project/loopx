@@ -109,6 +109,9 @@ export async function originalOarStatus(
 ): Promise<OriginalOarStatus | null> {
   if (!target.sessionId) return null;
   const reply = await get(`${base}/${encodeURIComponent(target.sessionId)}/oar-status`, token, signal);
+  if (reply.goal_id !== target.goalId || reply.managed_agent_id !== target.agentId || reply.goal_instance_id !== target.instance) {
+    throw new Error('OAR status managed session identity mismatch');
+  }
   return parseOarObservation(reply, 'core', target.sessionId);
 }
 

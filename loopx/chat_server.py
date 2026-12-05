@@ -797,6 +797,7 @@ class ChatRequestHandler(
             self._send_error("Chat history is temporarily unavailable", status=503)
 
     def _session_oar_status(self, session_id: str) -> None:
+        from .capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
         from .chat.oar_observation import conversation_oar_status
         from .hosts.oar_client import OarHostError
 
@@ -804,7 +805,21 @@ class ChatRequestHandler(
             session = self.server.chat_store.load_session(session_id)
             if session is None:
                 raise KeyError(session_id)
-            self._session_context(session)
+            identity = {}
+            if session.get("managed_agent_id") is not None:
+                # The selection can outlive its registered Agent or Goal lifetime.
+                try:
+                    binding = registered_managed_session_identity(
+                        registry_path=self.server.registry_path, goal_id=session["goal_id"],
+                        agent_id=session["managed_agent_id"], session=session,
+                    )
+                except (KeyError, ValueError, RuntimeError, OSError):
+                    self._send_error("The registered Agent's original managed conversation is unavailable.", status=409)
+                    return
+                identity = {"goal_id": session["goal_id"], "managed_agent_id": binding["managed_agent_id"],
+                            "goal_instance_id": binding["goal_instance_id"]}
+            else:
+                self._session_context(session)
             observation = conversation_oar_status(self.server.runtime_controller, session_id)
         except KeyError:
             self._send_error("Chat session was not found.", status=404)
@@ -812,7 +827,7 @@ class ChatRequestHandler(
         except (OarHostError, OSError, ValueError):
             self._send_error("Runtime status is unavailable for this conversation.", status=503)
             return
-        self._send_json({"ok": True, "session_id": session_id, "observation": observation})
+        self._send_json({"ok": True, "session_id": session_id, **identity, "observation": observation})
 
     def _list_sessions(self) -> None:
         query = parse_qs(urlparse(self.path).query, keep_blank_values=True)

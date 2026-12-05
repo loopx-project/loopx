@@ -149,7 +149,7 @@ test('originalOarStatus reads bound Core session OAR telemetry and rejects sibli
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     assert.equal(init.method ?? 'GET', 'GET');
     calls.push(url);
-    return Response.json(replies.shift());
+    return Response.json({ goal_id: target.goalId, managed_agent_id: target.agentId, goal_instance_id: target.instance, ...replies.shift() });
   });
   const live = await originalOarStatus(target, 'tok', signal);
   assert.deepEqual(live, {
@@ -165,4 +165,13 @@ test('originalOarStatus reads bound Core session OAR telemetry and rejects sibli
     '/api/loopx/api/chat/sessions/second/oar-status',
     '/api/loopx/api/chat/sessions/second/oar-status',
   ]);
+});
+
+test('original OAR status refuses a removed, reassigned or unverified managed selection', async ctx => {
+  const response = { ok: true, session_id: target.sessionId, goal_id: target.goalId, managed_agent_id: target.agentId,
+    goal_instance_id: target.instance, observation: { kind: 'idle', model: 'old-agent-model' } };
+  const replies = [{ ...response, goal_id: 'replacement' }, { ...response, managed_agent_id: 'peer' },
+    { ...response, goal_instance_id: null }, { ...response, goal_instance_id: 'replacement' }, { ...response, goal_instance_id: undefined }];
+  ctx.mock.method(globalThis, 'fetch', async () => Response.json(replies.shift()));
+  while (replies.length) await assert.rejects(originalOarStatus(target, 'tok', signal), /identity mismatch/);
 });

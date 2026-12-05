@@ -12,7 +12,8 @@ from loopx.hosts.oar_client import OarSessionClient
 
 def test_http_observation_uses_only_the_bound_chat_session(tmp_path, monkeypatch):
     store = ChatSessionStore(tmp_path / "chat")
-    controller = ChatRuntimeController(store=store, codex_bin="codex")
+    registry = tmp_path / "registry.json"
+    controller = ChatRuntimeController(store=store, codex_bin="codex", registry_path=registry)
     client = OarSessionClient(runtime_dir=tmp_path / "oar", allow_scripted_runtime=True)
     adapter = OarChatAdapter.start(
         runtime_id="scripted", display_name="Fixture", work_dir=tmp_path, oar_client=client,
@@ -26,6 +27,7 @@ def test_http_observation_uses_only_the_bound_chat_session(tmp_path, monkeypatch
     monkeypatch.setattr(chat_server.ChatRequestHandler, "_session_context", lambda _self, _session: {})
     server = chat_server.ChatHTTPServer(("127.0.0.1", 0), chat_server.ChatRequestHandler)
     server.verbose = False
+    server.registry_path = registry
     server.chat_store, server.runtime_controller = store, controller
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -43,6 +45,23 @@ def test_http_observation_uses_only_the_bound_chat_session(tmp_path, monkeypatch
         assert observe(detached) == (200, {"ok": True, "session_id": detached, "observation": None})
         assert observe("missing")[0] == 404
         assert observe(active) == (200, {"ok": True, "session_id": active, "observation": {"kind": "idle", "model": "scripted-1"}})
+        # A Workbench detail can stay open while the Agent registration or Goal lifetime changes.
+        goal = {"id": "test", "repo": str(tmp_path), "status": "active", "goal_instance_id": "first",
+                "coordination": {"registered_agents": ["writer"]}}
+        registry.write_text(json.dumps({"goals": [goal]}))
+        managed = store.create_session(goal_id="test", agent_id="codex", adapter_kind="codex_app_server",
+                                       executor_endpoint_id="codex", channel_id="agent.writer",
+                                       goal_instance_id="first", managed_agent_id="writer",
+                                       managed_workspace_path=str(tmp_path), upstream_thread_id="managed-thread")["session_id"]
+        for replacement in [{"goal_instance_id": "second"}, {"goal_instance_id": None},
+                            {"coordination": {"registered_agents": []}}]:
+            registry.write_text(json.dumps({"goals": [{**goal, **replacement}]}))
+            status, error = observe(managed)
+            assert status == 409
+            assert "observation" not in error
+        registry.write_text(json.dumps({"goals": [goal]}))
+        assert observe(managed) == (200, {"ok": True, "session_id": managed, "goal_id": "test",
+                                          "managed_agent_id": "writer", "goal_instance_id": "first", "observation": None})
         adapter.start_turn("Read status.", lambda *_: None)
         status, result = observe(active)
         assert status == 200
