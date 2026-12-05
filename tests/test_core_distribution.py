@@ -576,6 +576,33 @@ def test_installed_core_discovers_capabilities_without_benchmark_execution(core_
     assert not list(tmp_path.iterdir())
 
 
+def test_installed_core_applies_only_the_previewed_machine_configuration(core_python, tmp_path):
+    registry, runtime = tmp_path / "registry.json", tmp_path / "runtime"
+    base = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", "machine-config"]
+    catalog = json.loads(_run(core_python, [*base, "describe"], tmp_path).stdout)
+    context = next(item for item in catalog["namespaces"] if item["namespace"] == "context_delivery")
+    assert "context_delivery_machine_defaults_v1" in context["schema_versions"]
+
+    settings = tmp_path / "context.json"
+    policy = {"schema_version": "context_delivery_machine_defaults_v1", "mode": "off", "delta_delivery": "auto"}
+    settings.write_text(json.dumps(policy), encoding="utf-8")
+    arguments = ["--namespace", "context_delivery", "--config-json", str(settings)]
+    preview = json.loads(_run(core_python, [*base, "preview", *arguments], tmp_path).stdout)
+    stored = runtime / "machine/configuration.json"
+    assert not stored.exists() and not registry.exists()
+
+    apply = [*base, "apply", *arguments, "--expected-plan-revision", preview["plan_revision"], "--execute"]
+    applied = json.loads(_run(core_python, apply, tmp_path).stdout)
+    assert applied["readback_verified"] is True
+    before = stored.read_bytes()
+    assert json.loads(before)["namespaces"]["context_delivery"] == policy
+
+    settings.write_text(json.dumps({**policy, "delta_delivery": "off"}), encoding="utf-8")
+    refused = json.loads(_run(core_python, apply, tmp_path, expected=2).stdout)
+    assert refused["ok"] is False
+    assert stored.read_bytes() == before and not registry.exists()
+
+
 def test_installed_core_catalog_entries_have_executable_parsers(core_python, tmp_path):
     reference = json.loads(_run(core_python, ["commands", "--format", "json"], tmp_path).stdout)
     for group in reference["groups"]:
