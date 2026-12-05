@@ -2,15 +2,55 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import partial
 import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 import uuid
 
 
 _WAKE_WRITER_VERSIONS = ("0.162.0-alpha.2", "0.171.0-alpha.13.2")
+_WAKE_TRANSCRIPT_WINDOW = 128 * 1024
+
+
+def _matches_turn_workspace(
+    stream: BinaryIO, metadata_end: int, size: int, *, event: Mapping[str, Any],
+    anchor_end: int | None = None,
+) -> bool:
+    """Qualify a new workspace from native records for the exact hook turn."""
+    from .codex_context_history_replay import _mapping_field, _records, _turn_boundary
+
+    turn_id, cwd = event.get("turn_id"), event.get("cwd")
+    end = size if anchor_end is None else anchor_end
+    if not turn_id or not cwd or not metadata_end <= end <= size:
+        return False
+    start = max(metadata_end, end - _WAKE_TRANSCRIPT_WINDOW)
+    if start > metadata_end:
+        stream.seek(start - 1)
+        if stream.read(1) != b"\n":
+            stream.readline(end - start)
+            start = stream.tell()
+
+    active_turn = False
+    seen_workspace = False
+    for _, record in _records(stream, start, end):
+        kind = record.get("type")
+        if kind not in ("event_msg", "turn_context"):
+            continue
+        payload = _mapping_field(record, "payload")
+        if _turn_boundary(record):
+            active_turn = payload.get("turn_id") == turn_id
+            seen_workspace = False
+        elif active_turn and kind == "turn_context" and payload.get("turn_id") == turn_id:
+            if payload.get("cwd") != cwd:
+                return False
+            seen_workspace = True
+        elif active_turn and kind == "event_msg" and payload.get("turn_id") == turn_id:
+            if payload.get("type") in ("task_complete", "turn_aborted"):
+                active_turn = False
+    return active_turn and seen_workspace
 
 
 def wake_output_anchor(event: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -19,9 +59,10 @@ def wake_output_anchor(event: Mapping[str, Any] | None) -> dict[str, Any] | None
     if not event or not event.get("turn_id"):
         return None
     try:
-        with _snapshot(event, additional_writer_versions=_WAKE_WRITER_VERSIONS) as (facts, _):
+        with _snapshot(event, additional_writer_versions=_WAKE_WRITER_VERSIONS,
+                       verify_workspace=partial(_matches_turn_workspace, event=event)) as (facts, _):
             return {**facts, "turn_id": event["turn_id"]}
-    except (AttributeError, ValueError, OSError, TypeError):
+    except (AttributeError, ValueError, OSError, TypeError, RecursionError):
         return None
 
 
@@ -33,12 +74,13 @@ def _presented(state: dict[str, Any], anchor: dict[str, Any]) -> bool:
     event = {**anchor, "transcript_path": anchor["path"],
              "session_id": state["session_id"], "cwd": state["cwd"]}
     offset = int(anchor["observed_bytes"])
-    eligible_sizes = range(offset, offset + 128 * 1024 + 1)
+    eligible_sizes = range(offset, offset + _WAKE_TRANSCRIPT_WINDOW + 1)
     # A path observation can reject an oversized tail. Only the verified
     # descriptor below can establish presentation, including after a size race.
     if Path(anchor["path"]).lstat().st_size not in eligible_sizes:
         return False
-    with _snapshot(event, additional_writer_versions=_WAKE_WRITER_VERSIONS) as (facts, stream):
+    with _snapshot(event, additional_writer_versions=_WAKE_WRITER_VERSIONS,
+                   verify_workspace=partial(_matches_turn_workspace, event=event, anchor_end=offset)) as (facts, stream):
         if any(facts[key] != anchor[key] for key in ("device", "inode", "metadata_sha256")):
             return False
         size = int(facts["observed_bytes"])
@@ -118,7 +160,7 @@ def _wake_observation(
             state["heartbeat_wake"] = {"identity": identity, "nonce": nonce}
             _save(root, state)
             return False, nonce
-    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, RecursionError):
         return False, None
 
 

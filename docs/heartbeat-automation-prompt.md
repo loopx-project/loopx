@@ -440,8 +440,11 @@ output following that cursor for the complete packet and matching body digest.
 A wrapper that returns only the exit code leaves the next wake in full.
 A verified repeat carries the current scope, caller rules and admission commands.
 A changed body, unavailable evidence, session start, interruption or compaction
-restores the full instructions. Markdown always shows the full body. The
-receipt covers presentation and grants no execution or settlement authority.
+restores the full instructions. After a workspace move, the next repeat can
+shorten only after the native transcript confirms the exact hook turn in the
+new workspace and shows that turn's full packet. Markdown always shows the full
+body. The receipt covers presentation and grants no execution or settlement
+authority.
 
 `upgrade-plan --format json` also carries that richer budget summary inside
 each generated prompt, so local default-promotion checks can flag prompt bloat
