@@ -562,3 +562,84 @@ def test_earlier_or_unrelated_old_head_empty_commented_skips_comments_fetch():
         assert row["review_action_kind"] is None
         assert row["independent_review"]["review_id"] == 10
         assert row["independent_review"]["source_complete"] is True
+
+
+def test_rebase_boundary_requires_matching_trees_and_effective_prior_approval(tmp_path, monkeypatch):
+    import subprocess
+
+    monkeypatch.chdir(tmp_path)
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], text=True).strip()
+
+    def commit(message):
+        git("add", "--", "guide.md", "dependency.txt")
+        git("commit", "--allow-empty", "-qm", message)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q")
+    git("config", "user.name", "Example")
+    git("config", "user.email", "example@example.invalid")
+    git("remote", "add", "origin", "https://github.com/owner/repo.git")
+    guide = tmp_path / "guide.md"
+    dependency = tmp_path / "dependency.txt"
+    guide.write_text("original\n")
+    dependency.write_text("original\n")
+    original_base = commit("original base")
+    guide.write_text("reviewed\n")
+    approved = commit("reviewed change")
+
+    def rebased(*, upstream="original\n", before="original\n", text="reviewed\n"):
+        git("checkout", "--detach", "-q", original_base)
+        dependency.write_text(upstream)
+        guide.write_text(before)
+        base = commit("upstream")
+        guide.write_text(text)
+        return base, commit("replayed change")
+
+    def opinion(state="APPROVED", reviewer="contributor", identity=1):
+        row = review(identity, state=state, login=reviewer, head=approved)
+        row["submittedAt"] = f"2099-01-01T00:00:{identity:02d}Z"
+        return row
+
+    def observe(base, head, opinions=None, *, complete=True, source="github_cli", additions=2):
+        pr = raw_pr([opinion()] if opinions is None else opinions, head=head, complete=complete)
+        pr.update(baseRefOid=base, reviewDecision="REVIEW_REQUIRED", additions=additions)
+        result = build_pr_review_packet(pull_requests=[pr], repository="owner/repo", limit=1,
+                                        source=source, wait_for_ci=False)
+        row = result["pull_requests"][0]
+        assert row["review_action_kind"] == "review_pull_request_exact_head"
+        assert row["review_conclusion"]["valid"] is False
+        assert row["review_template"] and row["evidence_commands"]
+        comparison = row["review_plan"].get("rebase_boundary_check")
+        if comparison:
+            assert comparison["full_diff_command"] == "gh pr diff 42 --patch"
+            assert comparison["full_diff_command"] not in row["evidence_commands"]
+            assert "gh api 'repos/{owner}/{repo}/pulls/42/reviews/1'" in row["evidence_commands"]
+        else:
+            assert "gh pr diff 42 --patch" in row["evidence_commands"]
+        return comparison
+
+    base, head = rebased()
+    proof = observe(base, head)
+    assert proof["prior_head_oid"] == approved and proof["head_oid"] == head
+    assert proof["prior_base_oid"] == original_base and proof["base_oid"] == base
+    assert proof["prior_review_id"] == 1
+    assert proof["head_tree_oid"] == git("rev-parse", "HEAD^{tree}")
+    assert observe(base, head, [opinion(), opinion("DISMISSED", identity=2)]) is None
+    assert observe(base, head, [opinion(), opinion("CHANGES_REQUESTED", "other", 2)]) is None
+    dissent = [opinion(), opinion("CHANGES_REQUESTED", "other", 2), opinion("COMMENTED", "other", 3)]
+    assert observe(base, head, dissent) is None
+    assert observe(base, head, [*dissent, opinion("DISMISSED", "other", 4)]) is not None
+    assert observe(base, head, [opinion(reviewer="author")]) is None
+    assert observe(base, head, complete=False) is None
+    assert observe(base, head, source="fixture") is None
+    assert observe(base, head, additions=900) is None
+    assert observe(original_base, head) is None
+    assert observe(base, "0" * 40) is None
+    assert observe(*rebased(upstream="changed\n")) is None
+    assert observe(*rebased(text="different change\n")) is None
+    assert observe(*rebased(before="different preimage\n")) is None
+    assert observe(base, head, [opinion() | {"submittedAt": "2000-01-01T00:00:00Z"}]) is None
+    git("remote", "set-url", "origin", "https://github.com/other/project.git")
+    assert observe(base, head) is None

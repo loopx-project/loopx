@@ -305,8 +305,27 @@ loopx --format json pr-review --repo owner/repo \
 ```
 
 The option is repeatable. A remote head mismatch fails closed. Use
-`--fresh-audit-exact-head` in addition only when an unchanged target already has
-a valid conclusion and the user explicitly requests new evidence.
+`--fresh-audit-exact-head` to explicitly request new evidence for a concluded
+or independently reviewed head.
+Open, non-draft PRs with merge conflicts follow the ordinary review and re-review queue. Merge readiness reports the conflict until it is resolved.
+
+有合并冲突的开放非草稿 PR 照常进入评审与复审。合并就绪检查会持续报告冲突，直至冲突解决。
+
+An actionable review plan can suggest a starting reasoning effort. Small, complete
+prose-only diffs under `docs/` can suggest `medium`. A high regression-risk estimate
+can suggest `xhigh`. An absent suggestion leaves the host's choice in effect.
+Inspect the exact diff for changes to policy, behavior and callers before applying
+the advice. All required review evidence and independent acceptance still apply.
+
+For a live, actionable single-commit PR rebased directly onto its target tip,
+the queue can include a `rebase_boundary_check` in its exact-head review plan.
+It links an earlier independent approval and records the Git tree IDs of both
+the bases and the resulting revisions. Both pairs must match in the local
+repository. Changes to upstream dependencies, the effective diff, or the final
+tree fall back to ordinary review, as do incomplete review history and missing
+local objects. The reviewer checks the current target, intent, threads,
+commit-sensitive behavior and environment before reusing specific evidence.
+The new head still needs its own independent verdict and validation.
 
 The live source scan keeps the list query lightweight and enriches each PR's
 nested commits, reviews, and checks with a bounded pool of concurrent
