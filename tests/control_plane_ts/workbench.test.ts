@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, existsSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { launchEnvironment, oarHostEnvironment, prepareLaunch, workbench } from '../../loopx/control_plane/runtime/workbench.ts';
@@ -62,6 +63,32 @@ test('managed launch keeps its Core locator across service restarts and Workbenc
     const restarted = await prepareLaunch(dir, { ...options, oarHostEnv: { PATH: '/registered-bin', LOOPX_OAR_HOST_DIR: '/registered-host' } });
     assert.deepEqual(JSON.parse(restarted.env.LOOCHAT_OAR_CORE_ENV!), { PATH: '/registered-bin', LOOPX_OAR_HOST_DIR: '/registered-host' });
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('--with-core and the Workbench bridge resolve relative OAR storage from the same directory', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-host-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const app = workbenchBuild(dir);
+  const envFile = join(dir, 'account.env');
+  writeFileSync(envFile, 'LOOPX_OAR_HOST_DIR=/workbench-account-override\n');
+  const python = join(dir, 'capture-core-env');
+  writeFileSync(python, `#!${process.execPath}\nconsole.log(require('node:path').resolve(process.env.LOOPX_OAR_HOST_DIR));\n`, { mode: 0o700 });
+  const old = process.env.LOOPX_OAR_HOST_DIR;
+  process.env.LOOPX_OAR_HOST_DIR = './project-oar-host';
+  t.after(() => { if (old === undefined) delete process.env.LOOPX_OAR_HOST_DIR; else process.env.LOOPX_OAR_HOST_DIR = old; });
+
+  const server = createServer();
+  await new Promise<void>((ready, reject) => server.once('error', reject).listen(0, '127.0.0.1', ready));
+  const corePort = (server.address() as { port: number }).port;
+  await new Promise<void>(done => server.close(() => done()));
+  const options = { action: 'start' as const, stateDir: dir, sourceRoot: dir, appDir: app,
+    pythonExecutable: python, envFile, withCore: true, corePort };
+  const launch = await prepareLaunch(dir, options);
+  const host = JSON.parse(launch.env.LOOCHAT_OAR_CORE_ENV!).LOOPX_OAR_HOST_DIR;
+  assert.equal(host, resolve('./project-oar-host'));
+  // The fixture prints the effective Core host directory into the launcher's log and exits.
+  await assert.rejects(workbench(options), /Core failed to start/);
+  assert.equal(readFileSync(join(dir, 'core.log'), 'utf8').trim(), host);
 });
 
 test('managed launch rejects an old lifecycle build even with a leftover newer adapter', async () => {
