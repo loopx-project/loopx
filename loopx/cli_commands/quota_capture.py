@@ -27,6 +27,7 @@ from ..control_plane.turn_driver.decision_capture import (
     write_context_read_reference,
     private_capture_supported,
     private_capture_uid as private_capture_uid,
+    read_context_capture_file,
     open_regular_capture as open_regular_capture,
 )
 from ..control_plane.turn_driver.native_context_profile import (
@@ -117,13 +118,18 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
     reference = ({"path": str(wire), "sha256": hashlib.sha256(raw).hexdigest()}
         if publish_wire else captured_recovery or projected["recovery"])
     current = captured_recovery or (projected.get("recovery") if typed else None) or reference
-    current_raw = Path(current["path"]).read_bytes() if typed or captured_recovery is not None else raw
-    if hashlib.sha256(current_raw).hexdigest() != current["sha256"]:
-        raise QuotaDecisionTransportError("Current context capture changed; restore its original bytes without rerunning admission.")
+    if typed or captured_recovery is not None:
+        try:
+            verified_path, current_raw, current_document = read_context_capture_file(current["path"], current["sha256"])
+        except (OSError, ValueError) as exc:
+            raise QuotaDecisionTransportError(
+                "Current context capture is unreadable; restore its original bytes without rerunning admission."
+            ) from exc
+    else:
+        verified_path, current_raw, current_document = Path(current["path"]), raw, json.loads(raw)
     if initial_read_plan is not None and initial_read_plan.get("capture") != {
             key: current[key] for key in ("path", "sha256")}:
         raise QuotaDecisionTransportError("Native read plan does not match the current immutable capture.")
-    current_document = json.loads(current_raw)
     if not publish_wire:
         raw = current_raw
 
@@ -169,7 +175,8 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
             selection = navigation_plan.get("initial_read_plan")
             if selection is not None:
                 initial_read_plan = {"initial": True, "plan": selection,
-                    "inline_opening": navigation_plan.get("inline_opening")}
+                    "inline_opening": navigation_plan.get("inline_opening"),
+                    "settlement_detail_select": navigation_plan.get("settlement_detail_select")}
             else:
                 field_index = _context_index_fields(current_document, navigation_plan["selections"][0]["children"])
                 initial_read_pointers = navigation_plan.get("initial_read_pointers")
@@ -242,6 +249,12 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
     opening_observation = None
     if include_work_opening and not page_attached and initial_read_plan and initial_read_plan.get("inline_opening"):
         result["inline_opening"] = initial_read_plan["inline_opening"]
+    if progressive_enabled and include_work_opening and not page_attached and initial_read_plan:
+        if selectors := initial_read_plan.get("settlement_detail_select"):
+            source = initial_read_plan.get("settlement_detail_source", current)
+            result["settlement_detail_command"] = context_capture_read_command(
+                Path(source["path"]), source["sha256"], select=selectors, page_bytes=first_page_bytes,
+                max_page_output_bytes=first_output_bytes, reader_argv=reader_argv)
     if (progressive_enabled and observed and "first_read_command" in result
             and observed["pointer_bytes"] <= first_output_bytes // 4):
         first = Path(observed["path"])
@@ -253,7 +266,7 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
         if opening_observation is None or opening_observation["path"] != str(first):
             return result
     if not page_attached and initial_read_plan and initial_read_plan.get("linked_opening_detail"):
-        return budgeted_ready_opening(result, initial_read_plan, current_document, initial_read_content,
+        return budgeted_ready_opening(result, initial_read_plan, verified_path, current_document, initial_read_content,
             page_bytes=first_page_bytes, output_bytes=first_output_bytes, reader_argv=reader_argv,
             context_directory=context_directory, observation=opening_observation)
     return result
@@ -263,7 +276,15 @@ def _present_work_opening(view: dict[str, Any], *, reader_argv: list[str] | None
                           output_limit: int | None) -> dict[str, Any]:
     """Attach current inline work facts to the same digest-bound recovery view."""
     opening = view.pop("inline_opening", None)
+    detail = view.pop("settlement_detail_command", None)
     reference = model_context_reference(view, reader_argv=reader_argv)
+    if detail and reference.get("schema_version") == "context_capture_navigation_v1":
+        candidate = {**reference, "settlement_detail_command": detail, "instruction": reference["instruction"] + (
+            " After the required work reads, use settlement_detail_command for Vision authoring, optional attachment "
+            "details and the matching scheduler hint. Keep the ordered settlement steps from the initial read.")}
+        _, budget = native_context_page_budget()
+        if len(_native_output_bytes(candidate)) <= min(budget, output_limit if output_limit is not None else budget):
+            return candidate
     # The conventional view retains its existing reader when the full opening
     # cannot fit. Never truncate a Todo, permission, or source to fit a ceiling.
     if not opening or reference.get("schema_version") != "context_capture_navigation_v1":

@@ -104,24 +104,17 @@ button {
 }
 
 .product-mark {
-  position: relative;
-  display: grid;
+  display: inline-grid;
   width: 26px;
   height: 26px;
   place-items: center;
+  flex-shrink: 0;
 }
 
-.product-mark span {
-  position: absolute;
-  width: 17px;
-  height: 10px;
-  border: 2px solid var(--ink);
-  border-radius: 999px;
-  transform: rotate(36deg);
-}
-
-.product-mark span:last-child {
-  transform: rotate(-36deg);
+.product-mark svg {
+  width: 100%;
+  height: 100%;
+  display: block;
 }
 
 .desktop-nav {
@@ -1101,8 +1094,8 @@ body[data-language="zh"] .hero h1 {
   background: #111;
 }
 
-.terminal-agent-mark .product-mark span {
-  border-color: #f2f2f2;
+.terminal-agent-mark .product-mark circle:first-of-type {
+  fill: #c7d2fe;
 }
 
 .terminal-session-header > div {

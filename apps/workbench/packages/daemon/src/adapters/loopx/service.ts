@@ -1,16 +1,17 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError } from '../../errors.js';
 import type { AgentAdapter, ApprovalRequest } from '../types.js';
 import { isWithinWorkdirs, type Workdirs } from '../../workdirs.js';
-import type { ThreadManager } from '../../threads.js';
+import type { ThreadManager, ThreadView } from '../../threads.js';
 import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding, type LoopxPermission } from './binding.js';
 import { goalContextBlock } from './context.js';
 import { applyProposal, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
 import { coreUrl } from './proxy.js';
-import { cliFromEnv, GoalStateCache, GoalStatusUnavailable, readGoalState, type GoalState, type LoopxCli } from './status.js';
+import { cliFromEnv, GoalStateCache, GoalStatusUnavailable, readControllerTurn, readGoalState, submitControllerInput, type GoalState, type LoopxCli } from './status.js';
 import type { LoopxLookup, SessionLoopx } from '../../session-enrich.js';
 
 export interface LoopxDeps {
@@ -26,6 +27,8 @@ export interface LoopxHooks {
   binding(threadId: string): LoopxBinding | null;
   /** The block that rides with a Goal conversation's message; empty for an ordinary one. */
   context(threadId: string): Promise<string>;
+  /** A C1 Controller session accepts input through its original Turn entrypoint. */
+  requireOrdinaryTurn(thread: Pick<ThreadView, 'agent' | 'agentSessionId' | 'cwd'>): Promise<void>;
   /** What marks this thread as a Goal conversation in a list: its binding, or what the scan read from its session. */
   info(threadId: string, scanned?: SessionLoopx): SessionLoopx | null;
   /** A Goal conversation never asks the person: its boundary is the sandbox, not a prompt. */
@@ -44,9 +47,14 @@ const asText = (v: unknown, field: string, max = 4000): string => {
   return v.trim();
 };
 
-async function body(req: IncomingMessage): Promise<any> {
+async function body(req: IncomingMessage, maxBytes = Infinity): Promise<any> {
   const chunks: Buffer[] = [];
-  for await (const c of req) chunks.push(c as Buffer);
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).byteLength;
+    if (size > maxBytes) throw new HttpError(413, 'Request body is too large');
+    chunks.push(chunk as Buffer);
+  }
   if (!chunks.length) return {};
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new HttpError(400, 'invalid JSON body'); }
 }
@@ -873,6 +881,71 @@ export class LoopxService implements LoopxHooks {
     catch (err) { return { binding, state: null, freshness: 'unavailable', observedAt, error: err instanceof Error ? err.message : String(err) }; }
   }
 
+  async requireOrdinaryTurn(thread: Pick<ThreadView, 'agent' | 'agentSessionId' | 'cwd'>): Promise<void> {
+    const adapter = this.deps.adapters.get(thread.agent);
+    if (adapter?.id !== 'codex' || !thread.agentSessionId) return;
+    const configDir = (await adapter.sessionLocation?.(null, thread.cwd))?.configDir;
+    if (configDir && await this.hasControllerLocator(configDir, thread.agentSessionId)) {
+      throw new HttpError(409, 'Send input through the original Controller Turn', { code: 'controller_input_required' });
+    }
+  }
+
+  private async hasControllerLocator(configDir: string, sessionId: string): Promise<boolean> {
+    // The locator distinguishes ordinary conversations. Core validates the original journal for C1 input.
+    const key = createHash('sha256').update(sessionId).digest('hex');
+    try {
+      await lstat(join(configDir, 'loopx', 'controller-sessions', `${key}.json`));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw new HttpError(503, 'Original Controller session could not be checked', { code: 'controller_input_unavailable' });
+    }
+    return true;
+  }
+
+  private async controllerTurn(threadId: string, query: URLSearchParams, input?: { workerSequence: number; operationId: string; text: string }) {
+    if (!this.manager) throw new HttpError(503, 'Original Turn reader is unavailable');
+    const subject = input || query.size > 0 ? {
+      goalId: asText(query.get('goalId'), 'goalId', 200),
+      agentId: asText(query.get('agentId'), 'agentId', 200),
+      turnKey: asText(query.get('turnKey'), 'turnKey', 71),
+    } : undefined;
+    if (subject && !/^sha256:[a-f0-9]{64}$/.test(subject.turnKey)) throw new HttpError(400, 'Invalid Turn key');
+    const thread = this.manager.getThread(threadId);
+    const session = thread.agentSessionId;
+    const binding = this.bindings.get(threadId);
+    const adapter = this.deps.adapters.get(thread.agent);
+    if (!session || adapter?.id !== 'codex') {
+      if (!subject) return null;
+      throw new HttpError(409, 'Conversation does not match the original Controller');
+    }
+    const configDir = input ? undefined : (await adapter.sessionLocation?.(null, thread.cwd))?.configDir;
+    const located = !subject && configDir ? await this.hasControllerLocator(configDir, session) : undefined;
+    if (located === false) return null;
+    if (!this.cli.registry) {
+      if (!subject && !located) return null;
+      throw new HttpError(503, 'Original Turn reader is unavailable');
+    }
+    if ((binding && subject && binding.goalId !== subject.goalId) || !isWithinWorkdirs(thread.cwd, this.deps.dirs.all())) {
+      throw new HttpError(409, 'Conversation does not match the original Controller');
+    }
+    const requested = input && subject
+      ? submitControllerInput(this.cli, subject.goalId, subject.agentId, subject.turnKey, session, input)
+      : readControllerTurn(this.cli, session, subject, configDir);
+    const turn = await requested.catch((error: Error) => {
+      throw new HttpError(409, 'Original Controller Turn is unavailable', { code: error.message });
+    });
+    if (located && !turn) {
+      throw new HttpError(409, 'Original Controller Turn is unavailable', { code: 'original_turn_unavailable' });
+    }
+    const current = this.manager.getThread(threadId);
+    if (current.agentSessionId !== session || current.cwd !== thread.cwd || this.bindings.get(threadId) !== binding
+        || (binding && turn && 'goalId' in turn && turn.goalId !== binding.goalId)
+        || !isWithinWorkdirs(current.cwd, this.deps.dirs.all())) {
+      throw new HttpError(409, 'Conversation changed during the original Turn read');
+    }
+    return turn;
+  }
+
   async health() {
     const core = await fetch(new URL('/healthz', this.core), { signal: AbortSignal.timeout(3000) }).then((r) => r.ok, () => false);
     return { core: { ok: core, url: this.core.origin } };
@@ -905,6 +978,18 @@ export class LoopxService implements LoopxHooks {
     if (path === '/api/loopx/launch/join' && method === 'POST') { send(res, 200, await this.join(await body(req))); return true; }
     const goal = /^\/api\/loopx\/goal\/([^/]+)$/.exec(path);
     if (goal && method === 'GET') { send(res, 200, await this.goal(decodeURIComponent(goal[1]), url.searchParams.get('refresh') === '1')); return true; }
+    const turn = /^\/api\/loopx\/controller-turn\/([^/]+)$/.exec(path);
+    if (turn && method === 'GET') { send(res, 200, await this.controllerTurn(decodeURIComponent(turn[1]), url.searchParams)); return true; }
+    if (turn && method === 'POST') {
+      const input = await body(req, 32 * 1024);
+      if (!input || typeof input.text !== 'string' || !input.text.trim() || Buffer.byteLength(input.text) > 4096
+          || typeof input.operationId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(input.operationId)
+          || !Number.isSafeInteger(input.workerSequence) || input.workerSequence < 1) {
+        throw new HttpError(400, 'Expected text, operationId and the observed Worker sequence');
+      }
+      send(res, 202, await this.controllerTurn(decodeURIComponent(turn[1]), url.searchParams, input));
+      return true;
+    }
     return false;
   }
 }

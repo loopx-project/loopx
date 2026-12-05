@@ -24,6 +24,7 @@ from ..quota.turn_envelope import (
 )
 from .epoch_prefetch import (
     DEFAULT_TOKENIZER_ENCODING,
+    _PROMPT_GATE_STABILIZATION_MAX_ITERATIONS,
     _adjudicate_candidate_prompt_gate,
     _apply_prompt_gate_audit_fields,
 )
@@ -369,7 +370,7 @@ def _apply_fold_to_next_request(
     folded_prompt = _safe_rendered_prompt(candidate, renderer=renderer)
     adjudicated: dict[str, object] | None = None
     stabilized = False
-    for _ in range(3):
+    for _ in range(_PROMPT_GATE_STABILIZATION_MAX_ITERATIONS):
         adjudicated_raw, _, _ = _adjudicate_candidate_prompt_gate(
             policy_cfg=gate_policy,
             encoding_name=encoding_name,

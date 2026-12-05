@@ -6,6 +6,12 @@ import { blockedResumeInstant, isBlockedLifecycleWait, isCausalBlockedWait, isMo
 import {isExecutionLossCloseout} from "./execution_loss_closeout_record.ts";
 import { isTurnScopedSettlementOutcome } from "../work_items/delivery_outcome.ts";
 
+/** Shared eligibility for reading and supplementing an explicitly missing checkpoint. */
+export function needsCheckpointSupplement(value: unknown): boolean {
+  const checkpoint = jsonObject(value);
+  return checkpoint?.decision === "missing_required" && checkpoint.satisfied === false;
+}
+
 function retryDelayIsBounded(seconds: number): boolean {
   return Number.isFinite(seconds) && seconds >= 60 && seconds <= 30 * 60;
 }

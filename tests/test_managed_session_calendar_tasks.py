@@ -1193,11 +1193,13 @@ def test_partial_progress_keeps_period_open_without_an_automatic_retry(steward, 
             "--goal-id", actor["goal_id"], "--agent-id", actor["agent_id"],
             "--turn-key", native["resume_turn_key"],
         )
-        assert observation["journal_consistent"] is True and observation["journal_status"] == "failed"
+        # Keep the validated original Turn resumable after Todo completion.
+        assert observation["journal_consistent"] is True and observation["journal_status"] == "in_progress"
         assert observation["completed_phases"] == ["host_execute", "typed_result", "validation"]
         effects = observation["recorded_effects"]
         assert effects["host_invoked"] is True
-        assert effects["state_written"] is False and effects["quota_spent"] is False
+        assert effects["state_written"] is None and effects["quota_spent"] is False
+        assert effects["scheduler_acknowledged"] is False
         service = SessionCalendarTasks(runtime)
         assert not service.health(session["session_id"])["completion_verified"]
         calls = capture.read_bytes()

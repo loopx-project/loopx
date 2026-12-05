@@ -7,6 +7,7 @@ import time
 from typing import Protocol, cast
 
 from ...chat_agent import CodexChatAgentError
+from .antigravity_cascade import _is_detached_background_task_step
 
 ProofObject = dict[str, object]
 ProofMapping = Mapping[str, object]
@@ -260,7 +261,12 @@ def _antigravity_trajectory_steps(
 
 
 def _antigravity_has_running_step(steps: Sequence[ProofMapping]) -> bool:
-    return any(step.get("status") == "CORTEX_STEP_STATUS_RUNNING" for step in steps)
+    last_index = len(steps) - 1
+    return any(
+        step.get("status") == "CORTEX_STEP_STATUS_RUNNING"
+        and not (index < last_index and _is_detached_background_task_step(step))
+        for index, step in enumerate(steps)
+    )
 
 
 def _antigravity_has_final_response(steps: Sequence[ProofMapping]) -> bool:

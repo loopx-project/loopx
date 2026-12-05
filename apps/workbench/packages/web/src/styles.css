@@ -401,20 +401,20 @@
  */
 [data-palette='codex'] {
   --p-bg: #ffffff;
-  --p-side: #f9f9f9;
-  --p-fg: #0d0d0d;
-  --p-dim: #6b6b6b;
-  --p-accent: #0d0d0d;
+  --p-side: #f8f8f7;
+  --p-fg: #1c1c21;
+  --p-dim: #6e6e77;
+  --p-accent: #1c1c21;
   --p-accent-fg: #ffffff;
 }
 
 [data-palette='codex'][data-theme='dark'] {
-  --p-bg: #212121;
-  --p-side: #181818;
-  --p-fg: #ececec;
-  --p-dim: #9b9b9b;
-  --p-accent: #ececec;
-  --p-accent-fg: #212121;
+  --p-bg: #1b1a1f;
+  --p-side: #1b1a1f;
+  --p-fg: #ededf1;
+  --p-dim: #8e8e98;
+  --p-accent: #ededf1;
+  --p-accent-fg: #1b1a1f;
 }
 
 /*
@@ -478,9 +478,26 @@
    pins three tokens to the measured values: the card surface, the hairline, and the muted
    terracotta ring a selected control wears. The :not is only there to out-rank the mixing above. */
 [data-palette='codex']:not([data-palette='paper']) {
-  --surface: #fafaf8;
-  --border: #ebebe9;
-  --shadow-selected: inset 0 0 0 1px #a98d7f;
+  --surface: #ffffff;
+  --surface-2: #f8f8fa;
+  --border: #eaeae8;
+  --border-strong: #dedee3;
+  --hover: rgba(28, 28, 33, 0.045);
+  --active: #eae9ec;
+  --user-bg: #f2f2f4;
+  --code-bg: #f5f5f7;
+  --shadow-selected: inset 0 0 0 1px #dedee3;
+}
+
+[data-palette='codex'][data-theme='dark']:not([data-palette='paper']) {
+  --surface: #222127;
+  --surface-2: #25242b;
+  --border: #2a2930;
+  --border-strong: #35343d;
+  --hover: rgba(255, 255, 255, 0.05);
+  --active: #29282d;
+  --user-bg: #292830;
+  --code-bg: #24232a;
 }
 
 /* Only the Codex light composer shares its canvas. Other palettes and dark mode
@@ -13711,6 +13728,14 @@ body:has(.chat-home) .pet { visibility: hidden; }
 .personal-setting-line small.personal-talk-hint, small.personal-talk-hint { display: block; margin: 2px 0 10px; color: var(--faint); font-size: 12px; line-height: 1.6; }
 .desk-signals-note { margin: 6px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
 .desk-signals-note.problem { color: var(--warn); }
+.worker-review-matters { padding: 12px 14px; }
+.topbar-chip.worker-review-entry { pointer-events: auto; cursor: pointer; }
+.worker-review-matters h3 { margin: 0 0 6px; font-size: 13px; }
+.worker-review-matters .desk-subscriptions-toggle { min-height: 38px; flex-wrap: wrap; text-align: start; color: var(--text); overflow-wrap: anywhere; }
+.worker-review-matters .desk-signals > ul { max-height: min(42dvh, 360px); overflow: auto; }
+.worker-review-matters .desk-signal-row { flex-wrap: wrap; }
+.worker-review-matters .desk-signal-summary { flex-basis: 100%; white-space: normal; overflow-wrap: anywhere; }
+.matter-signal-pages { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .desk-subscriptions.desk-signals > ul > li { display: block; color: var(--muted); }
 .desk-signal-row { display: flex; align-items: center; gap: 6px 10px; min-width: 0; }
 .desk-signals time { flex: none; color: var(--faint); }
@@ -15745,8 +15770,8 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 .goal-host-turns p, .goal-host-turns ul { margin: 4px 0; }
 .goal-host-turns ul { padding-inline-start: 18px; }
 .goal-details .goal-tasks-controls { min-width: 0; }
-.goal-details .goal-tasks-filters { flex-wrap: nowrap; overflow-x: auto; }
-.goal-details .goal-tasks-filters > button { flex-shrink: 0; white-space: nowrap; }
+.goal-details .goal-tasks-filters { flex-wrap: wrap; }
+.goal-details .goal-tasks-filters > button { white-space: nowrap; }
 .goal-details .goal-tasks-controls input { min-width: 0; width: 100%; }
 .goal-details .goal-files, .goal-details .goal-acceptance { min-width: 0; }
 .goal-details .goal-acceptance-head { flex-wrap: wrap; }

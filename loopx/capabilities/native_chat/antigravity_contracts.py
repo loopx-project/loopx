@@ -28,6 +28,7 @@ class AntigravityStepDict(TypedDict, total=False):
     generic: dict[str, object]
     checkpoint: dict[str, object]
     systemMessage: dict[str, object]
+    taskDetails: dict[str, object]
 
 
 class AntigravityTrajectoryDict(TypedDict, total=False):

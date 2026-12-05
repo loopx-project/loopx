@@ -63,7 +63,7 @@ from .codex_context_history_replay import (
 
 @contextmanager
 def _snapshot(
-    event: Mapping[str, object],
+    event: Mapping[str, object], *, additional_writer_versions: tuple[str, ...] = (),
 ) -> Iterator[tuple[dict[str, object], BinaryIO]]:
     path = Path(str(event.get("transcript_path") or ""))
     if not path.is_absolute() or path.resolve(strict=True) != path:
@@ -104,6 +104,7 @@ def _snapshot(
                 "0.167.0-alpha.3.2",
                 "0.169.0-alpha.11.1",
                 "0.171.0-alpha.13",
+                *additional_writer_versions,
             )
             or not event.get("model")
             or not event.get("permission_mode")
