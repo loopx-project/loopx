@@ -184,6 +184,7 @@ def test_microbench_m2_l0_turn2_readback_rejects_malformed_host_inputs(
         "omit_turn2_observation_in_rendered_prompt",
         "drop_parent_prefix_in_rendered_prompt",
         "drop_fold_receipt_header_in_rendered_prompt",
+        "clear_fold_receipt_body_in_rendered_prompt",
     ],
 )
 def test_microbench_m2_l0_turn2_readback_rejects_rendered_prompt_omissions(
@@ -191,7 +192,7 @@ def test_microbench_m2_l0_turn2_readback_rejects_rendered_prompt_omissions(
     monkeypatch: pytest.MonkeyPatch,
     render_mutation: str,
 ) -> None:
-    """Renderer-only counterexamples: omitting current Turn 2 observation, prefix, or fold receipt header revokes coverage."""
+    """Renderer-only counterexamples: omitting current Turn 2 observation, prefix, fold receipt header, or receipt body revokes coverage."""
     orig_render = microbench_scenarios.render_host_candidate_prompt
 
     def _mutated_render(authority: Any, **kwargs: Any) -> str:
@@ -208,6 +209,13 @@ def test_microbench_m2_l0_turn2_readback_rejects_rendered_prompt_omissions(
             )
         if render_mutation == "drop_fold_receipt_header_in_rendered_prompt":
             return rendered.replace("Todo Semantic-Unit Fold Receipt:\n", "")
+        if render_mutation == "clear_fold_receipt_body_in_rendered_prompt":
+            header = "Todo Semantic-Unit Fold Receipt:\n"
+            turn_marker = "\n\nTurn request:\n"
+            start = rendered.find(header)
+            end = rendered.find(turn_marker, start + len(header)) if start >= 0 else -1
+            if start >= 0 and end >= 0:
+                return rendered[: start + len(header)] + rendered[end:]
         return rendered
 
     monkeypatch.setattr(microbench_scenarios, "render_host_candidate_prompt", _mutated_render)

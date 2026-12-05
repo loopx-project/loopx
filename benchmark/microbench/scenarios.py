@@ -1291,6 +1291,7 @@ def run_m2_deterministic_arm(
         expected_receipt_id="evt_m2_prod_1",
         expected_receipt_sha256=str(prod_settled_map.get("receipt_sha256") or ""),
         expected_completion_sha256=str(prod_settled_mu.get("sha256") or ""),
+        expected_replacement_text=str(prod_settled_map.get("replacement_text") or ""),
         expected_source_path=str(prod_settled_source_ref.get("path") or ""),
         expected_source_sha256=str(prod_settled_source_ref.get("sha256") or ""),
         expected_turn2_item=expected_turn2_item_snapshot,
@@ -1446,11 +1447,12 @@ def _verify_m2_prod_turn2_readback(
     expected_receipt_id: str,
     expected_receipt_sha256: str,
     expected_completion_sha256: str,
+    expected_replacement_text: str,
     expected_source_path: str,
     expected_source_sha256: str,
     expected_turn2_item: Mapping[str, Any],
 ) -> bool:
-    """Independently verify Turn 2 host prompt and request kept frozen parent_prefix, readable source path+sha256, Turn 1 digests, and removed raw text."""
+    """Independently verify Turn 2 host prompt and request kept frozen parent_prefix, readable source path+sha256, Turn 1 receipt body+digests, and removed raw text."""
     if not isinstance(prod_t2_meta, Mapping) or not isinstance(prod_t2_req, Mapping):
         return False
     if (
@@ -1458,6 +1460,7 @@ def _verify_m2_prod_turn2_readback(
         or not expected_prefix_digest.strip()
         or not expected_receipt_sha256.strip()
         or not expected_completion_sha256.strip()
+        or not expected_replacement_text.strip()
         or not expected_source_path.strip()
         or not expected_source_sha256.strip()
     ):
@@ -1491,6 +1494,7 @@ def _verify_m2_prod_turn2_readback(
         or req_fold.get("todo_id") != folded_todo_id
         or req_fold.get("prefix_digest") != expected_prefix_digest
         or req_fold.get("receipt_sha256") != expected_receipt_sha256
+        or req_fold.get("replacement_text") != expected_replacement_text
         or req_receipt_mu.get("completion_receipt_id") != expected_receipt_id
         or req_receipt_mu.get("sha256") != expected_completion_sha256
         or req_mu_source_ref.get("path") != expected_source_path
@@ -1520,7 +1524,8 @@ def _verify_m2_prod_turn2_readback(
         return False
     delivered_prompt = render_host_candidate_prompt({"_model_input": dict(prod_t2_req)})
     unfolded_prompt = render_host_candidate_prompt({"_model_input": dict(unfolded_turn2_req)})
-    if "Todo Semantic-Unit Fold Receipt:\n" not in delivered_prompt:
+    expected_fold_block = f"Todo Semantic-Unit Fold Receipt:\n{expected_replacement_text}\n\nTurn request:\n"
+    if expected_fold_block not in delivered_prompt:
         return False
     if folded_raw_text in delivered_prompt or (raw_marker and raw_marker in delivered_prompt):
         return False
