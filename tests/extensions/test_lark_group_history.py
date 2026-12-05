@@ -1891,3 +1891,47 @@ def test_history_three_page_identity_field_consistency_and_conflict(
     assert replayed["ok"] is True
     assert replayed["cursor_transition"] == "replayed"
     assert replay_runner.calls == []
+
+
+def test_history_multi_page_complete_messages_keep_cursor_compact(
+    tmp_path: Path,
+) -> None:
+    project, config = _project(tmp_path)
+    pages = [
+        {
+            "messages": [
+                {
+                    **_message(
+                        f"om_p{page_idx}_{msg_idx:02d}",
+                        f"Unique complete message {page_idx}-{msg_idx}",
+                        create_time="2026-08-20T01:00:00Z",
+                    ),
+                    "chat_id": "oc_fixture_a",
+                    "root_id": f"om_root_{page_idx}_{msg_idx:02d}",
+                    "thread_id": f"omt_{page_idx}_{msg_idx:02d}",
+                }
+                for msg_idx in range(50)
+            ],
+            "has_more": page_idx < 7,
+            **({"page_token": f"page_{page_idx + 2}"} if page_idx < 7 else {}),
+        }
+        for page_idx in range(8)
+    ]
+
+    for page_idx, page in enumerate(pages):
+        receipt = _catch_up(project, config, PageRunner([page]), execute=True)
+        assert receipt["ok"] is True
+        expected_status = "page_captured" if page_idx < 7 else "history_complete"
+        assert receipt["status"] == expected_status
+
+    cursor_path = project / ".loopx" / "inbox" / ".history" / "requirements-a.json"
+    cursor = json.loads(cursor_path.read_text(encoding="utf-8"))
+    assert cursor["page_count"] == 8
+    assert cursor["message_count"] == 400
+    assert "verified_create_times" not in cursor
+    assert "verified_identities" not in cursor
+    assert cursor_path.stat().st_size < 1024
+
+    replayed = _catch_up(project, config, PageRunner([]), execute=True)
+    assert replayed["ok"] is True
+    assert replayed["cursor_transition"] == "replayed"

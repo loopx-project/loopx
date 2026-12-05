@@ -993,6 +993,7 @@ def ingest_lark_event_inbox(
                     existing_events.setdefault(
                         existing["message_id"], _compact_reconcile_view(existing)
                     )
+        raw_disk_events = dict(existing_events)
         prior_verified = verified_create_times or {}
         prior_identities = verified_identities or {}
         for mid, existing in list(existing_events.items()):
@@ -1050,18 +1051,33 @@ def ingest_lark_event_inbox(
             if event.get("parent_id"):
                 parent_candidates[message_id] = event
             accepted[message_id] = event
-        verified_times_out = {
-            mid: str(item["create_time"])
-            for mid, item in seen_in_batch.items()
-            if mid not in conflicting_message_ids and item.get("create_time")
-        }
         for mid, item in seen_in_batch.items():
-            if mid in conflicting_message_ids:
+            if mid in conflicting_message_ids or mid in accepted:
                 continue
+            disk_item = raw_disk_events.get(mid)
+            if disk_item is None:
+                continue
+            item_time = item.get("create_time")
+            if item_time:
+                disk_time = disk_item.get("create_time")
+                if not disk_time:
+                    verified_times_out[mid] = str(item_time)
+                else:
+                    parsed_item = _parse_create_time(item_time)
+                    parsed_disk = _parse_create_time(disk_time)
+                    if (
+                        parsed_item is not None
+                        and parsed_disk is not None
+                        and _TIME_PRECISION_RANK[parsed_item[1]]
+                        > _TIME_PRECISION_RANK[parsed_disk[1]]
+                    ):
+                        verified_times_out[mid] = str(item_time)
             id_fields = {
                 key: str(item[key])
                 for key in ("root_id", "thread_id")
-                if isinstance(item.get(key), str) and item[key]
+                if isinstance(item.get(key), str)
+                and item[key]
+                and not disk_item.get(key)
             }
             if id_fields:
                 verified_identities_out[mid] = id_fields
