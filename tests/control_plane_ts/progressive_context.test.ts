@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {visionAuthoringContract} from "../../loopx/control_plane/goals/vision_checkpoint.ts";
 import {exploreResultWritebackAffordance} from "../../loopx/control_plane/capabilities/explore_context_delivery.ts";
-import {contextReadSectionDigests, initialContextReadPointers,
+import {contextReadSectionDigests, initialContextReadPointers, pendingInboxSettlementSelectors,
   prepareProgressiveContextDelivery, progressiveContextPlan} from "../../loopx/control_plane/quota/progressive_context.ts";
 import {evaluateTurnEnvelope} from "../../loopx/control_plane/quota/turn_envelope.ts";
 import {referenceExploreGuidance} from "../../loopx/control_plane/quota/turn_envelope_references.ts";
@@ -265,6 +265,26 @@ test("ready work defers exact settlement authoring to the original capture", () 
     interaction_contract: {user_channel: {action_required: false}, agent_channel: {delivery_allowed: true},
       cli_channel: {execution_preparation: {state: "ready", todo_id: "t"},
         settlement_plan: {schema_version: "quota_settlement_plan_v2", identity, ordered_steps: [step]}}}};
+  const channel = payload.interaction_contract.agent_channel;
+  const observed = {host_action: "ack_observed_rrule_without_update",
+    host_action_contract: "quota_scheduler_ack_from_matching_host_observation",
+    ack_hint: {schema_version: "app_automation_scheduler_ack_hint_v0", after: "matching_host_rrule_observed",
+      route_binding: {registry_bound: true, runtime_root_bound: true, turn_instance_bound: true},
+      execute: true, no_spend: true, args: {...identity, host_match_observed: true}}};
+  const pending = {...payload, scheduler_hint: {app_automation: observed}, interaction_contract: {
+    ...payload.interaction_contract, agent_channel: {...channel, required_reads: [
+      {kind: "operator_inbox", capability_id: "manager-context", ordering: "before_work",
+        source: "turn_start_capability_hook", hook_id: "manager.context_inbox", command: "read inbox"}]}}};
+  const detailRoot = "/interaction_contract/cli_channel/settlement_plan/ordered_steps/0";
+  assert.deepEqual(pendingInboxSettlementSelectors(pending), [detailRoot + "/vision_authoring",
+    detailRoot + "/optional_attachments", "/scheduler_hint/app_automation/host_action", "/scheduler_hint/app_automation/ack_hint"]);
+  for (const changed of [payload, {...pending, autonomous_replan_obligation: {}},
+    {...pending, interaction_contract: payload.interaction_contract},
+    {...pending, selected_todo: {todo_id: "different"}},
+    {...pending, scheduler_hint: {app_automation: {...observed, host_action: "update_current_heartbeat_rrule"}}},
+    {...pending, scheduler_hint: {app_automation: {...observed, ack_hint: {...observed.ack_hint,
+      args: {...observed.ack_hint.args, turn_instance_id: "previous"}}}}}])
+    assert.equal(pendingInboxSettlementSelectors(changed), undefined);
   const before = structuredClone(payload);
   const path = ["interaction_contract", "cli_channel", "settlement_plan", "ordered_steps", 0];
   const view = progressiveContextPlan({surface: "quota_packet", payload}) as {

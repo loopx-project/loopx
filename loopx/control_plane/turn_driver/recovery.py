@@ -9,7 +9,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from ...file_lock import LockAcquireTimeoutError, exclusive_file_lock
+from ...file_lock import LOCK_HOLDER_DEAD, LOCK_HOLDER_RELEASED, lock_holder_liveness
 from ...runtime import validate_goal_id_path_segment
 from .decision_capture import stage_turn_decision_capture
 from .execution_readback import project_codex_role_observation
@@ -120,6 +120,7 @@ def inspect_loopx_turn_journal(
     retry_failed: bool = False,
     session_binding_resolver: SessionBindingResolver | None = None,
     require_decision_capture: bool = False,
+    controller_attachment: tuple[Path, str] | None = None,
 ) -> dict[str, object]:
     """Inspect one canonical Turn journal without granting execution authority."""
 
@@ -134,67 +135,108 @@ def inspect_loopx_turn_journal(
         turn_key=turn_key,
     )
     try:
-        with exclusive_file_lock(path):
-            journal = load_turn_journal(path)
-            if journal is None:
-                raise ValueError("LoopX Turn journal does not exist")
+        # Execution retains the mutation lock while the Host is running.
+        journal = load_turn_journal(path)
+        if journal is None:
+            raise ValueError("LoopX Turn journal does not exist")
 
-            request: dict[str, Any] = {}
-            session_check = None
-            recovery_error = None
-            assess_session = True
-            if retry_failed and journal.get("status") == "failed":
-                plan = journal.get("plan")
-                if isinstance(plan, Mapping):
-                    try:
-                        request = build_loopx_turn_host_request(plan)
-                    except (TypeError, ValueError) as exc:
-                        assess_session = False
-                        recovery_error = ValueError("failed-Turn Host request is invalid")
-                        session_check = {
-                            "kind": "host_session_binding",
-                            "outcome": "failed",
-                            "reason": "host_request_invalid",
-                        }
-                        recovery_error.__cause__ = exc
-
-            assessment = assess_existing_turn_recovery(
-                journal,
-                request,
-                goal_id=safe_goal_id,
-                agent_id=agent_id,
-                turn_key=turn_key,
-                retry_failed=retry_failed,
-                session_binding_resolver=session_binding_resolver,
-                assess_session=assess_session,
-                session_recovery_check=session_check,
-                recovery_error=recovery_error,
-            )
-            if (require_decision_capture
-                    and assessment.decision.get("action") == "continue"
-                    and assessment.decision.get("reinvoke_host") is True):
-                # Use dispatch's read-only check only when recovery needs Host
-                # input. Stored results and terminal replay need no new input.
+        request: dict[str, Any] = {}
+        session_check = None
+        recovery_error = None
+        assess_session = True
+        if retry_failed and journal.get("status") == "failed":
+            plan = journal.get("plan")
+            if isinstance(plan, Mapping):
                 try:
-                    stage_turn_decision_capture(
-                        journal["plan"], journal_path=path,
-                        decision=None, existing_journal=True,
-                    )
-                except json.JSONDecodeError:
-                    raise ValueError("Turn decision capture contains malformed JSON") from None
-                except OSError:
-                    raise ValueError("Turn decision capture could not be read") from None
-            inspected = assessment.inspection
-            if inspected.get("journal_consistent") is True:
-                inspected.update(project_codex_role_observation(journal, journal["plan"]))
-                host_usage = project_host_attempt_usage(journal)
-                if host_usage is not None:
-                    inspected["host_attempt_usage"] = host_usage
-            return inspected
+                    request = build_loopx_turn_host_request(plan)
+                except (TypeError, ValueError) as exc:
+                    assess_session = False
+                    recovery_error = ValueError("failed-Turn Host request is invalid")
+                    session_check = {
+                        "kind": "host_session_binding",
+                        "outcome": "failed",
+                        "reason": "host_request_invalid",
+                    }
+                    recovery_error.__cause__ = exc
+
+        assessment = assess_existing_turn_recovery(
+            journal,
+            request,
+            goal_id=safe_goal_id,
+            agent_id=agent_id,
+            turn_key=turn_key,
+            retry_failed=retry_failed,
+            session_binding_resolver=session_binding_resolver,
+            assess_session=assess_session,
+            session_recovery_check=session_check,
+            recovery_error=recovery_error,
+        )
+        if controller_attachment is not None:
+            from .codex_role_continuity import require_original_controller_attachment
+
+            if assessment.inspection.get("journal_consistent") is not True:
+                raise ValueError("Cannot attach to an inconsistent Turn journal")
+            registry_path, session_id = controller_attachment
+            registry_path = registry_path.expanduser().resolve()
+            input_enabled = journal["plan"]["host"].get("codex_role_operator_input") is True
+            registry_bytes = registry_path.read_bytes() if input_enabled else None
+            require_original_controller_attachment(
+                journal, runtime_root=runtime_root, registry_path=registry_path,
+                goal_id=safe_goal_id, session_id=session_id,
+            )
+            if registry_bytes is not None:
+                from ...registry import find_registry_goal
+                from ..effect_runtime import effect_runtime_result
+                from ..goals.activation import goal_activation_state
+                from ..goals.activation_service import goal_activation_source_fingerprint
+                from ..projects.registry_codec import decode_project_registry
+
+                if registry_path.read_bytes() != registry_bytes:
+                    raise ValueError("Goal registration changed during the Controller read")
+                goal = find_registry_goal(decode_project_registry(registry_bytes), safe_goal_id)
+                if goal is not None:
+                    assessment.inspection["controller_goal_activation"] = {
+                        "state": goal_activation_state(goal).value,
+                        "title": goal.get("display_name") or goal.get("title") or safe_goal_id,
+                        "source_fingerprint": goal_activation_source_fingerprint(
+                            goal_id=safe_goal_id, source_registry=registry_path, source_bytes=registry_bytes,
+                        ),
+                    }
+                assessment.inspection["controller_input_enabled"] = True
+                if assessment.inspection.get("journal_status") == "in_progress":
+                    holder, _ = lock_holder_liveness(path)
+                    if holder in {LOCK_HOLDER_DEAD, LOCK_HOLDER_RELEASED}:
+                        assessment.inspection["controller_execution_lost"] = True
+                inbox = effect_runtime_result("turn_journal.controller_input.project", {
+                    "journal_path": str(path), "turn_key": turn_key, "include_text": True,
+                })
+                if inbox.get("input") is not None:
+                    assessment.inspection["controller_input"] = inbox["input"]
+                assessment.inspection["controller_inputs"] = inbox["inputs"]
+                assessment.inspection["controller_input_has_capacity"] = inbox["has_capacity"]
+        if (require_decision_capture
+                and assessment.decision.get("action") == "continue"
+                and assessment.decision.get("reinvoke_host") is True):
+            # Use dispatch's read-only check only when recovery needs Host
+            # input. Stored results and terminal replay need no new input.
+            try:
+                stage_turn_decision_capture(
+                    journal["plan"], journal_path=path,
+                    decision=None, existing_journal=True,
+                )
+            except json.JSONDecodeError:
+                raise ValueError("Turn decision capture contains malformed JSON") from None
+            except OSError:
+                raise ValueError("Turn decision capture could not be read") from None
+        inspected = assessment.inspection
+        if inspected.get("journal_consistent") is True:
+            inspected.update(project_codex_role_observation(journal, journal["plan"]))
+            host_usage = project_host_attempt_usage(journal)
+            if host_usage is not None:
+                inspected["host_attempt_usage"] = host_usage
+        return inspected
     except json.JSONDecodeError:
         raise ValueError("LoopX Turn journal contains malformed JSON") from None
-    except LockAcquireTimeoutError:
-        raise
     except OSError:
         raise ValueError("LoopX Turn journal could not be read") from None
 

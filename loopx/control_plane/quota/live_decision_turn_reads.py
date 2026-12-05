@@ -9,6 +9,27 @@ from .live_decision_contracts import (
 )
 
 
+def manager_planning_request(
+    dispatch: Mapping[str, object] | None, agent_id: str | None,
+) -> dict[str, object] | None:
+    """Transport only a witness from the scoped manager hook's own read."""
+    if not dispatch or not agent_id:
+        return None
+    commands = {read["command"] for read in _turn_start_required_reads(dispatch)
+                if read.get("hook_id") == "manager.context_inbox"}
+    contexts = dispatch.get("contexts")
+    for item in contexts if isinstance(contexts, list) else []:
+        row = mapping_or_empty(item)
+        if row.get("command") not in commands:
+            continue
+        content = mapping_or_empty(row.get("content"))
+        agenda = mapping_or_empty(content.get("unfinished_delegations"))
+        request = mapping_or_empty(agenda.get("planning_request"))
+        if content.get("ok") is True and request.get("agent_id") == agent_id:
+            return dict(request)
+    return None
+
+
 def _fresh_operator_inbox_observation_count(
     dispatch: Mapping[str, object] | None,
 ) -> int:

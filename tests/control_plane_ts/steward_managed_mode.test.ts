@@ -104,16 +104,22 @@ test("signal-unavailable custom monitors admit exactly one zero-effect recovery 
     request: {...prior, monitor_restart_recovery: {original_turn_id: original.turn_id}},
     monitor_todo: monitor, monitor_restart_basis: basis};
   assert.equal(admitStewardManagedTurn(input).observation_only, true);
-  assert.equal(
-    admitStewardManagedTurn({
-      ...input,
-      monitor_restart_basis: {
-        ...basis,
-        original: {...original, error: "the portfolio scope changed after observation"},
-      },
-    }).observation_only,
-    true,
-  );
+  for (const recoverableError of [
+    "the portfolio scope changed after observation",
+    "TypeScript Effect runtime returned no verifiable response for collaboration.steward.managed_turn.admit (request budget 10s); the operation may have committed. Read its exact durable receipt before any retry",
+    "TypeScript Effect runtime did not connect for collaboration.steward.managed_turn.admit within 2.0s",
+  ]) {
+    assert.equal(
+      admitStewardManagedTurn({
+        ...input,
+        monitor_restart_basis: {
+          ...basis,
+          original: {...original, error: recoverableError},
+        },
+      }).observation_only,
+      true,
+    );
+  }
 
   for (const changed of [
     {contexts: []},
@@ -124,6 +130,7 @@ test("signal-unavailable custom monitors admit exactly one zero-effect recovery 
     {poll_absent: false},
     {lease_available: false},
     {original: {...original, error: "other transient failure"}},
+    {original: {...original, error: "TypeScript Effect runtime returned no verifiable response for collaboration.steward.monitor.plan (request budget 10s); the operation may have committed. Read its exact durable receipt before any retry"}},
     {original: {...original, upstream_turn_id: "model-started"}},
     {original: {...original, loopx_request: {...prior, monitor_restart_recovery: {original_turn_id: "3".repeat(32)}}}},
   ]) {
@@ -199,6 +206,20 @@ test("native dispatch binds the prepared actor, while an active original Turn pe
     {...active, binding: {...active.binding, goal_scope: "selected"}},
     {...active, request: {...request, validation_command: ["shell\0injection"]}},
   ]) assert.throws(() => admitStewardManagedTurn(changed));
+  const changedPortfolio = {
+    ...active,
+    binding: {...active.binding, goal_scope: "all_registered"},
+    scope: {current: "other-scope", without_actor: "not-the-original-scope"},
+  };
+  const preparation = admitStewardManagedTurn({...changedPortfolio, preparing_model_context: true});
+  assert.equal(preparation.context_rebind_required, true);
+  assert.equal(preparation.refresh_original_scope, false);
+  assert.throws(() => admitStewardManagedTurn({
+    ...changedPortfolio,
+    preparing_model_context: true,
+    binding: {...changedPortfolio.binding, goal_scope: "selected"},
+  }));
+  assert.throws(() => admitStewardManagedTurn({...changedPortfolio, preparing_model_context: "true"}));
 });
 
 test("preparation names one persistent steward, without model or scheduling authority", () => {

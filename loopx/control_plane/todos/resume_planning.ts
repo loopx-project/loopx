@@ -416,12 +416,13 @@ export function projectTodoResumePlanning(value: unknown): JsonObject {
   const resumeBlocked = blocked(sources.resume_blocked_items.length ? sources.resume_blocked_items
     : [...sources.items, ...sources.backlog_items, ...sources.first_open_items]);
   const blockedWaitItems = display.agent ? ordered(unique([
-    ...sources.items, ...sources.backlog_items, ...sources.first_open_items,
+    ...resumeBlocked, ...sources.items, ...sources.backlog_items, ...sources.first_open_items,
   ])).filter(entry => {
     const lane = claimLane(entry, display.agent!);
-    return entry.status === "blocked" && !entry.done && entry.ready !== true &&
-      ["blocker", "advancement_task"].includes(String(entry.payload.task_class)) &&
-      (lane === "current_agent" || lane === "unclaimed");
+    if (entry.done || entry.ready === true || (lane !== "current_agent" && lane !== "unclaimed")) return false;
+    return (entry.status === "blocked" && ["blocker", "advancement_task"].includes(String(entry.payload.task_class))) ||
+      (entry.status === "open" && entry.payload.task_class === "advancement_task" && entry.ready === false &&
+        entry.diagnosis?.kind === "pr_merged" && entry.diagnosis.state === "pending");
   }) : [];
   const monitorItems = monitorBlocked(resumeBlocked);
   const waits = payloads(successorWaits(resumeBlocked, deferredItems, display.agent));
