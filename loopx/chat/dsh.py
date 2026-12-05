@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
+import shutil
 import threading
 import time
 from typing import Any
@@ -18,7 +20,9 @@ import uuid
 
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
 from ..chat_agent import CodexChatAgentError, CodexChatTimeoutError
-from ..control_plane.turn_driver.host_binding import dsh_output_token_budget
+from ..control_plane.turn_driver.host_binding import (
+    MANAGED_RUNTIME_PROBE_SCHEMA_VERSION, MANAGED_TURN_HOST, dsh_output_token_budget, managed_executor_binding,
+)
 from ..hosts.dsh.turn_host_adapter import (
     build_oar_dsh_session_params,
     normalize_runner_outcome,
@@ -46,6 +50,40 @@ _OAR_TERMINAL_SESSION_ERRORS = frozenset({
     "session_released",
     "runtime_exited",
 })
+
+
+def managed_dsh_chat_binding(
+    environ: dict[str, str] | None = None, *, verify_installation: bool = False,
+    module_probe: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
+    """Project the managed profile and the installation of its selected Chat engine."""
+    uses_oar = oar_execution_engine_selected(environ)
+    binding = managed_executor_binding(
+        MANAGED_TURN_HOST, environ=environ, ordinary_dsh_uses_oar=uses_oar, module_probe=module_probe,
+    )
+    if uses_oar and binding["available"] is None:
+        # Inventory (also read while opening other Agents' model menus) only
+        # looks up the executable. Verify its native identity/version on admission.
+        env = os.environ if environ is None else environ
+        command = env.get("OAR_DSH_BIN", "").strip() or "dsh"
+        executable = shutil.which(command, path=env.get("PATH"))
+        available = executable is not None
+        scope = "oar_executable"
+        if verify_installation and executable is not None:
+            scope = "oar_runtime"
+            try:
+                probe = default_oar_client().probe_runtime("dsh", executable_path=executable)
+                available = probe.get("runtime_id") == "dsh" and probe.get("available") is True
+            except (OarHostError, OSError, ValueError):
+                available = False
+        binding["available"] = available
+        if not available:
+            binding["unavailable_reason"] = "oar_dsh_runtime_unavailable"
+        binding["runtime_probe"] = {
+            "schema_version": MANAGED_RUNTIME_PROBE_SCHEMA_VERSION,
+            "scope": scope, "runtime_id": "dsh", "available": available,
+        }
+    return binding
 
 
 @dataclass

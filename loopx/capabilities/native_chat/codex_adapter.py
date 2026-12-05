@@ -1248,7 +1248,7 @@ def start_bound_project_turn(external: ChatExternalConversations, adapter: objec
 
 def native_turn_response(session: CodexChatAgentSession, raw: str, *,
                          output_schema: JsonMap | None, reply_image_turn_id: str | None,
-                         reply_documents: bool = False) -> JsonDict:
+                         reply_documents: bool = False, envelope_intents: dict[str, bool] | None = None) -> JsonDict:
     if output_schema is not None:
         try:
             result: object = json.loads(raw)
@@ -1263,7 +1263,7 @@ def native_turn_response(session: CodexChatAgentSession, raw: str, *,
     response = parse_agent_response(raw, protected_paths=[session.work_dir],
                                     team_plan_context=getattr(session, "team_plan_context", None),
                                     image_targets=image_targets,
-                                    reply_documents=reply_documents)
+                                    reply_documents=reply_documents, envelope_intents=envelope_intents)
     if image_targets and reply_image_turn_id is not None:
         plan = capture_reply_image_plan(session.work_dir.resolve(), reply_image_turn_id, image_targets)
         if plan:

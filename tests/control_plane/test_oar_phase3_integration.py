@@ -20,6 +20,7 @@ from loopx.capabilities.multi_subagent.native_child_receipts import (
 )
 from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 from loopx.capabilities.native_chat.model_settings import observed_model_settings
+from loopx.chat import CHAT_REVIEW_CLOSE_TAG, CHAT_REVIEW_OPEN_TAG
 from loopx.chat.oar_codex_chat import is_ordinary_oar_codex_chat_eligible
 from loopx.chat_agent import (
     CodexChatAgentError,
@@ -288,6 +289,29 @@ def test_codex_chat_oar_eligibility_fails_closed_for_every_isolation_flag(
     assert is_ordinary_oar_codex_chat_eligible(**base) is True  # type: ignore[arg-type]
     base[override_key] = override_val
     assert is_ordinary_oar_codex_chat_eligible(**base) is False  # type: ignore[arg-type]
+
+
+def test_oar_codex_chat_reports_only_current_turn_envelope_intents(tmp_path: Path) -> None:
+    client = _scripted_client(tmp_path)
+    packet = {"message": "Understood.", "context_handoff": {"agent_id": "test-agent"}}
+    session = CodexChatAgentSession.start(
+        codex_bin="codex", work_dir=tmp_path, goal_id="goal-intents", objective="Inspect intents",
+        oar_client=client, oar_runtime_id="scripted", oar_scripted_turns=[
+            {"text": CHAT_REVIEW_OPEN_TAG + json.dumps(packet) + CHAT_REVIEW_CLOSE_TAG},
+            {"text": "Plain reply."},
+        ],
+    )
+    try:
+        intents = {"stale": True}
+        session.send("Describe the handoff.", envelope_intents=intents)
+        assert intents["context_handoff"] is True and intents["protected_action"] is False
+        assert "stale" not in intents
+        session.send("Reply in plain text.", envelope_intents=intents)
+        assert intents == {}
+    finally:
+        session.close()
+        client.shutdown()
+        client.close_transport()
 
 
 def test_codex_chat_agent_session_ordinary_oar_streaming_steer_interrupt_and_close(

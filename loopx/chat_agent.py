@@ -61,6 +61,10 @@ AGENT_ENDPOINT_NEXT_ACTIONS = {
     "antigravity_unavailable": (
         "Open Antigravity and sign in to its local Language Server, then retry this session."
     ),
+    "oar_dsh_runtime_unavailable": (
+        "Run `loopx doctor` in the LoopX Chat service environment. Check the OAR host and the supported "
+        "DeepSeek Harness executable selected by OAR_DSH_BIN or dsh on PATH."
+    ),
     "dsh_runtime_unavailable": (
         "The LoopX Chat service interpreter cannot import deepseek_harness. "
         "Run `loopx doctor` in that service environment and check python.executable; "
@@ -1639,6 +1643,7 @@ class CodexChatAgentSession:
         check_running: Callable[[], None] | None = None,
         reply_image_turn_id: str | None = None,
         reply_documents: bool = False,
+        envelope_intents: dict[str, bool] | None = None,
         _native_task: bool = False,
         sandbox_policy: dict[str, object] | None = None,
     ) -> dict[str, Any]:
@@ -1659,6 +1664,7 @@ class CodexChatAgentSession:
                 check_running=check_running,
                 reply_image_turn_id=reply_image_turn_id,
                 reply_documents=reply_documents,
+                envelope_intents=envelope_intents,
                 native_task=_native_task,
                 sandbox_policy=sandbox_policy,
                 error_cls=CodexChatAgentError,
@@ -1902,7 +1908,8 @@ class CodexChatAgentSession:
         emit_visible(display_filter.finish())
         raw_response = completed_agent_response if completed_agent_response is not None else "".join(parts)
         response = native_turn_response(self, raw_response, output_schema=output_schema,
-                                        reply_image_turn_id=reply_image_turn_id, reply_documents=reply_documents)
+                                        reply_image_turn_id=reply_image_turn_id, reply_documents=reply_documents,
+                                        envelope_intents=envelope_intents)
         if output_schema is None and on_event:
             if (
                 CHAT_REVIEW_OPEN_TAG not in raw_response

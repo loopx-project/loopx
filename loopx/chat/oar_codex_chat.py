@@ -264,6 +264,7 @@ def send_oar_codex_chat_turn(
     check_running: Callable[[], None] | None,
     reply_image_turn_id: str | None,
     reply_documents: bool,
+    envelope_intents: dict[str, bool] | None = None,
     native_task: bool,
     sandbox_policy: dict[str, object] | None,
     error_cls: Callable[..., Exception],
@@ -509,6 +510,7 @@ def send_oar_codex_chat_turn(
         output_schema=output_schema,
         reply_image_turn_id=reply_image_turn_id,
         reply_documents=reply_documents,
+        envelope_intents=envelope_intents,
     )
     if output_schema is None and on_event:
         if (

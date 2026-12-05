@@ -52,6 +52,7 @@ from ..capabilities.steward_executor import allocation as alloc
 from .acp import ACPStdioAdapter
 from ..chat_agent import CodexChatAgentError, agent_endpoint_error
 from .codex_goal import UPSTREAM_MODE as CODEX_GOAL_CHAT_MODE
+from .endpoint_catalog import managed_host_capability
 from ..chat_manager import (
     MANAGER_AGENT_GOAL_ID,
     MANAGER_CONTEXT_VERSION,
@@ -455,9 +456,7 @@ class ChatSessionLifecycleMixin:
                 context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
                 model=agent_config.get("model") if agent_config else None)
         if agent_id == MANAGED_TURN_HOST:
-            # The managed host has no interactive session transport, so this
-            # channel holds one bounded segment per turn on the resolved managed
-            # execution profile, authenticated by the operator credential.
+            # Both DSH engines use the same managed profile and operator credential.
             from .. import chat_runtime as _runtime
 
             operator_environ = _runtime.operator_credential_resolution(self)["environ"]
@@ -471,8 +470,7 @@ class ChatSessionLifecycleMixin:
                     goal_id=goal_id, objective=objective, project_coordination=project_coordination and not execution_mode),
                 work_dir=work_dir, provider=str(profile["provider"]), model=model, reasoning_effort=reasoning_effort,
                 timeout_sec=self.hard_timeout_sec if self.hard_timeout_sec is not None else 900.0,
-                # A segment is fresh, so this adapter carries the visible history
-                # itself instead of relying on a host session to remember it.
+                # The adapter replays visible history when opening a fresh native session.
                 history=list(history or []), credential=_runtime.operator_credential_pair(self))
         if agent_id in {"anthropic-api", "openai-api"}:
             return direct_model_from_environment(
@@ -526,7 +524,10 @@ class ChatSessionLifecycleMixin:
     ) -> tuple[dict[str, Any], bool]:
         if agent_model_id:
             agent_model_id = normalize_agent_model_id(agent_model_id)
-        capability = next((item for item in self.capabilities() if item["agent_id"] == agent_id), None)
+        if agent_id == MANAGED_TURN_HOST:
+            capability = managed_host_capability(self.store.root.parent, verify_installation=True)
+        else:
+            capability = next((item for item in self.capabilities() if item["agent_id"] == agent_id), None)
         if (
             capability
             and capability.get("available")
