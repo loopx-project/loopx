@@ -60,6 +60,7 @@ function automaticNoticeRequired(state: State, ctx: Context, path: string): bool
 }
 export function blockedBy(state: State, ctx: Context, path: string): string | null {
   const env = ctx.env;
+  if (env.LOOPX_BYOC_ZERO_EGRESS !== undefined && env.LOOPX_BYOC_ZERO_EGRESS !== "0") return "byoc_zero_egress";
   if (["0", "false", "no", "off"].includes((env.LOOPX_USAGE_PING ?? "").trim().toLowerCase())) return "LOOPX_USAGE_PING";
   if (!["", "0"].includes((env.DO_NOT_TRACK ?? "").trim())) return "DO_NOT_TRACK";
   if (!["", "0", "false"].includes((env.CI ?? "").trim().toLowerCase())) return "CI";

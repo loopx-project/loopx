@@ -20,18 +20,17 @@ export function parseIsoTimestamp(value: string): Date | null {
     secondText ?? "0",
     (fraction ?? "").slice(0, 3).padEnd(3, "0") || "0",
   ].map(Number);
-  const endOfDay = hour === 24;
-  if (
-    endOfDay &&
-    (minute !== 0 || second !== 0 || (fraction !== undefined && /[1-9]/u.test(fraction)))
-  ) return null;
-  const calendarHour = endOfDay ? 0 : hour;
+  // Hour 24 is not a clock field. Rewriting it to 00:00 lets the calendar
+  // check pass, and Date.parse then rolls the original text to the next
+  // midnight. Python and the Todo codec reject the token; a scheduler
+  // interval or an active lease deadline must not move with that rollover.
+  if (hour === 24) return null;
   const calendar = new Date(0);
-  calendar.setUTCHours(calendarHour, minute, second, millisecond);
+  calendar.setUTCHours(hour, minute, second, millisecond);
   calendar.setUTCFullYear(year, month - 1, day);
   if (
     calendar.getUTCFullYear() !== year || calendar.getUTCMonth() !== month - 1 ||
-    calendar.getUTCDate() !== day || calendar.getUTCHours() !== calendarHour ||
+    calendar.getUTCDate() !== day || calendar.getUTCHours() !== hour ||
     calendar.getUTCMinutes() !== minute || calendar.getUTCSeconds() !== second ||
     calendar.getUTCMilliseconds() !== millisecond
   ) return null;
@@ -42,6 +41,22 @@ export function parseIsoTimestamp(value: string): Date | null {
   else text = text.replace(/([+-]\d{2})$/u, "$1:00");
   const parsed = new Date(text);
   return Number.isNaN(parsed.valueOf()) ? null : parsed;
+}
+
+/** Floor the exact binary64 epoch seconds without rounding up on multiplication. */
+export function floorEpochSecondsMicros(value: unknown): bigint | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  if (Number.isInteger(value)) return BigInt(value) * 1000000n;
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, value);
+  const bits = view.getBigUint64(0);
+  const exponent = (bits >> 52n) & 0x7ffn;
+  const fraction = bits & ((1n << 52n) - 1n);
+  const significand = exponent === 0n ? fraction : (1n << 52n) + fraction;
+  const signedSignificand = (bits >> 63n) === 0n ? significand : -significand;
+  // The power accounts for the 52 fraction bits, with a fixed exponent for subnormals.
+  const power = exponent === 0n ? -1074n : exponent - 1075n;
+  return (signedSignificand * 1000000n) << power;
 }
 
 /** Compatibility codec for datetime.fromisoformat inputs used by Todo metadata.

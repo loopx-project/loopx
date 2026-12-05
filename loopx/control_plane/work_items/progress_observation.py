@@ -9,7 +9,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import cast
 
 from ...turn_identity import normalize_turn_instance_id
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..goals.goal_vision_state import normalize_goal_vision_state
 from ..todos.contract import (
     normalize_todo_task_domain,
@@ -304,6 +308,7 @@ def _obligation_baseline_and_window(obligation: PayloadView) -> tuple[PayloadVie
     return baseline, window
 
 
+@effect_runtime_request_scope()
 def semantic_delta_from_writeback(
     *,
     obligation: PayloadView,
@@ -391,6 +396,7 @@ def build_replan_context(
     newest_first_runs: Iterable[PayloadView], source_status: PayloadView | None = None,
     explore_context: PayloadView | None = None, goal_acceptance_contract: PayloadView | None = None,
     todo_items: Iterable[PayloadView] | None = None,
+    preferred_todo_id: str | None = None,
 ) -> Payload:
     from .replan_context_codec import project_replan_context
 
@@ -400,7 +406,7 @@ def build_replan_context(
         goal_id=goal_id, agent_id=resolved_agent, runs=newest_first_runs,
         obligation=obligation, source_status=source_status,
         goal_acceptance_contract=goal_acceptance_contract, history_newest_first=True,
-        explore_context=explore_context, todo_items=todo_items,
+        explore_context=explore_context, todo_items=todo_items, preferred_todo_id=preferred_todo_id,
     ))
 
 

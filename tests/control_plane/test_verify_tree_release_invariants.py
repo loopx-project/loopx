@@ -1,0 +1,692 @@
+"""VerifyTree cross-machine release invariant suite across File and SQLite backends.
+
+Exercises shipped production owners without fake stores or persistence mocks:
+1. Boundary Todo text validation (`normalize_new_todo` and `update_goal_todo`) on File + SQLite.
+2. Stale `task-lease` generation isolation (`acquire` -> `renew`/`transfer` CAS) with clean historical readback.
+3. Basis-consistency context folding guard (`Stage-then-Swap` TS/Python owner + `VerifiedClose` basis digests -> `KeepRaw`).
+4. Turn settlement and `quota_spend` idempotent replay under identical effect identity on File + SQLite.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from loopx.control_plane.coordination.local_authority import (
+    LocalCoordinationAuthorityRejection,
+    read_canonical_todos_if_promoted,
+)
+from loopx.control_plane.coordination.runtime_shadow import (
+    build_todo_runtime_shadow_projection,
+)
+from loopx.control_plane.effect_runtime import restart_effect_runtime
+from loopx.control_plane.quota.turn_envelope import (
+    build_semantic_unit_fold_swap,
+    plan_next_turn_semantic_unit_fold_projection,
+    record_semantic_unit_anchor,
+)
+from loopx.control_plane.todos.contract import format_todo_metadata_line
+from loopx.control_plane.todos.text import normalize_new_todo
+from loopx.control_plane.turn_driver import load_turn_journal, turn_journal_path
+from loopx.control_plane.turn_driver.todo_unit_settlement import (
+    _covered_exploratory_digests,
+    compute_turn_parent_prefix_digest,
+)
+from loopx.control_plane.work_items.task_lease import (
+    TaskLeaseError,
+    acquire_task_lease,
+    inspect_task_lease,
+    renew_task_lease,
+    transfer_task_lease,
+)
+from loopx.quota import spend_quota_slot
+from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
+from loopx.todos import complete_goal_todo, list_goal_todos, update_goal_todo
+from tests.capabilities.test_pr_wait_observation import _invoke_turn
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    isolate_sqlite_runtime,
+    read_fixture_todos,
+)
+from tests.test_loopx_turn_codex_cli import _fake_codex
+from tests.test_loopx_turn_driver import _write_live_fixture
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+VERIFIED_CLOSE_MODULE = REPO_ROOT / "tests/control_plane_ts/fixtures/verifier_hook_contract.ts"
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _setup_canonical_todo_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    provider: str,
+    handoff_mode: str = "soft_claim",
+) -> tuple[Path, Path, Path]:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    state = project / ".codex/goals/goal-verify/ACTIVE_GOAL_STATE.md"
+    state.parent.mkdir(parents=True)
+    rows = "\n".join(
+        "- [ ] "
+        + text
+        + "\n"
+        + format_todo_metadata_line(
+            todo_id=todo_id,
+            status="open",
+            task_class="advancement_task",
+            claimed_by=owner,
+            note="Preserved baseline note",
+        )
+        for todo_id, text, owner in (
+            ("todo_target", "Baseline verification task", "agent-a"),
+            ("todo_other", "Unrelated peer task", "agent-b"),
+        )
+    )
+    state.write_text(
+        "# Goal\n\n## User Todo / Owner Review Reading Queue\n\n"
+        "## Agent Todo\n\n"
+        + rows
+        + "\n\n## Completed Work Archive\n",
+        encoding="utf-8",
+    )
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "common_runtime_root": str(runtime),
+                "goals": [
+                    {
+                        "id": "goal-verify",
+                        "status": "active",
+                        "repo": str(project),
+                        "state_file": ".codex/goals/goal-verify/ACTIVE_GOAL_STATE.md",
+                        "coordination": {
+                            "handoff_mode": handoff_mode,
+                            "registered_agents": ["agent-a", "agent-b"],
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    todos = read_fixture_todos(state)
+    projection = build_todo_runtime_shadow_projection(
+        goal_id="goal-verify",
+        todos=todos,
+        handoff_mode=handoff_mode,
+    )
+    initialize_canonical_authority(
+        runtime,
+        "goal-verify",
+        projection,
+        state_path=state,
+        provider=provider,
+    )
+    state.unlink()
+    return registry, runtime, state
+
+
+def _canonical_records(registry: Path) -> dict[str, dict[str, Any]]:
+    return {
+        item["todo_id"]: item
+        for item in list_goal_todos(registry_path=registry, goal_id="goal-verify")["todos"]
+    }
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verify_tree_boundary_text_validation_preserves_canonical_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    registry, runtime, state = _setup_canonical_todo_workspace(
+        tmp_path, monkeypatch, provider=provider
+    )
+    assert normalize_new_todo("  Verify\u2003tree   task  ") == "Verify tree task"
+    with pytest.raises(ValueError, match="todo text must not be empty"):
+        normalize_new_todo("  \t\u2003\n ")
+
+    before_list = list_goal_todos(registry_path=registry, goal_id="goal-verify")
+    before_canonical = read_canonical_todos_if_promoted(
+        runtime_root=runtime, goal_id="goal-verify"
+    )
+    assert before_canonical is not None
+
+    for invalid_text in (123, ["Verify tree"], {"text": "Verify tree"}, b"bytes", True, "   \t\n"):
+        with pytest.raises((TypeError, ValueError, AttributeError)):
+            normalize_new_todo(invalid_text)  # type: ignore[arg-type]
+        with pytest.raises((TypeError, ValueError, AttributeError)):
+            update_goal_todo(
+                registry_path=registry,
+                goal_id="goal-verify",
+                todo_id="todo_target",
+                agent_id="agent-a",
+                text=invalid_text,  # type: ignore[arg-type]
+                update_operation_id="reject-invalid-text",
+            )
+        assert (
+            list_goal_todos(registry_path=registry, goal_id="goal-verify")["todos"]
+            == before_list["todos"]
+        )
+        assert (
+            read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-verify")
+            == before_canonical
+        )
+        assert not state.exists()
+
+    applied = update_goal_todo(
+        registry_path=registry,
+        goal_id="goal-verify",
+        todo_id="todo_target",
+        agent_id="agent-a",
+        text="  Verify\u2003tree   task  ",
+        update_operation_id="accept-normalized-text",
+    )
+    assert applied["ok"] is True
+    records = _canonical_records(registry)
+    assert records["todo_target"]["text"] == "Verify tree task"
+    assert records["todo_other"] == next(
+        row for row in before_list["todos"] if row["todo_id"] == "todo_other"
+    )
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verify_tree_stale_lease_generation_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    registry, runtime, state = _setup_canonical_todo_workspace(
+        tmp_path, monkeypatch, provider=provider, handoff_mode="hard_lease"
+    )
+    acquired = acquire_task_lease(
+        registry_path=registry,
+        runtime_root=runtime,
+        goal_id="goal-verify",
+        todo_id="todo_target",
+        owner="agent-a",
+        idempotency_key="lease-gen-1",
+        ttl_seconds=600,
+    )
+    assert acquired["lease"]["version"] == 1
+    assert acquired["lease"]["lease_epoch"] == 1
+
+    renewed = renew_task_lease(
+        registry_path=registry,
+        runtime_root=runtime,
+        goal_id="goal-verify",
+        todo_id="todo_target",
+        owner="agent-a",
+        idempotency_key="lease-gen-1",
+        expected_version=1,
+        ttl_seconds=600,
+    )
+    assert renewed["lease"]["version"] == 2
+    assert renewed["lease"]["lease_epoch"] == 1
+
+    transferred = transfer_task_lease(
+        registry_path=registry,
+        runtime_root=runtime,
+        goal_id="goal-verify",
+        todo_id="todo_target",
+        owner="agent-a",
+        idempotency_key="lease-gen-1",
+        new_owner="agent-b",
+        new_idempotency_key="lease-gen-2",
+        expected_version=2,
+        ttl_seconds=600,
+        transfer_claim=True,
+    )
+    assert transferred["lease"]["version"] == 3
+    assert transferred["lease"]["lease_epoch"] == 2
+    assert transferred["lease"]["owner"] == "agent-b"
+
+    before_todos = _canonical_records(registry)
+    before_state_bytes = state.read_bytes() if state.exists() else None
+    before_lease = inspect_task_lease(
+        registry_path=registry,
+        runtime_root=runtime,
+        goal_id="goal-verify",
+        todo_id="todo_target",
+    )
+    assert before_lease["active"] is True
+    assert before_lease["lease"]["version"] == 3
+
+    with pytest.raises(TaskLeaseError) as stale_renew:
+        renew_task_lease(
+            registry_path=registry,
+            runtime_root=runtime,
+            goal_id="goal-verify",
+            todo_id="todo_target",
+            owner="agent-b",
+            idempotency_key="lease-gen-2",
+            expected_version=1,
+            ttl_seconds=600,
+        )
+    assert stale_renew.value.code == "version_mismatch"
+
+    with pytest.raises(TaskLeaseError) as stale_prev_owner_renew:
+        renew_task_lease(
+            registry_path=registry,
+            runtime_root=runtime,
+            goal_id="goal-verify",
+            todo_id="todo_target",
+            owner="agent-a",
+            idempotency_key="lease-gen-1",
+            expected_version=2,
+            ttl_seconds=600,
+        )
+    assert stale_prev_owner_renew.value.code == "owner_conflicts_with_claim"
+
+    # Historical idempotent replay of the earlier v1->v2 renew remains readable
+    # without rolling back or advancing the current v3 generation.
+    historical_replay = renew_task_lease(
+        registry_path=registry,
+        runtime_root=runtime,
+        goal_id="goal-verify",
+        todo_id="todo_target",
+        owner="agent-a",
+        idempotency_key="lease-gen-1",
+        expected_version=1,
+        ttl_seconds=600,
+    )
+    assert historical_replay["status"] == "replayed"
+    assert historical_replay["idempotent"] is True
+    assert historical_replay["lease"]["version"] == 2
+
+    for actor, key, version, expected_update_code, expected_complete_code in (
+        ("agent-a", "lease-gen-1", 1, "update_owner_mismatch", "claim_owner_mismatch"),
+        ("agent-b", "lease-gen-1", 1, "lease_cas_mismatch", "lease_cas_mismatch"),
+        ("agent-b", "lease-gen-2", 2, "version_mismatch", "version_mismatch"),
+    ):
+        with pytest.raises(LocalCoordinationAuthorityRejection) as stale_update:
+            update_goal_todo(
+                registry_path=registry,
+                goal_id="goal-verify",
+                todo_id="todo_target",
+                agent_id=actor,
+                note="Stale generation mutation must fail closed",
+                task_lease_idempotency_key=key,
+                task_lease_expected_version=version,
+                update_operation_id=f"stale-update-{actor}-{key}-v{version}",
+            )
+        assert stale_update.value.code == expected_update_code
+
+        with pytest.raises(LocalCoordinationAuthorityRejection) as stale_complete:
+            complete_goal_todo(
+                registry_path=registry,
+                goal_id="goal-verify",
+                todo_id="todo_target",
+                agent_id=actor,
+                task_lease_idempotency_key=key,
+                task_lease_expected_version=version,
+                completion_turn_key=f"stale-complete-{actor}-{key}-v{version}",
+                evidence="Stale generation completion must fail closed",
+                no_followup=True,
+            )
+        assert stale_complete.value.code == expected_complete_code
+
+    assert _canonical_records(registry) == before_todos
+    readback = inspect_task_lease(
+        registry_path=registry,
+        runtime_root=runtime,
+        goal_id="goal-verify",
+        todo_id="todo_target",
+    )
+    assert readback["lease"] == before_lease["lease"]
+    assert (state.read_bytes() if state.exists() else None) == before_state_bytes
+
+    completed = complete_goal_todo(
+        registry_path=registry,
+        goal_id="goal-verify",
+        todo_id="todo_target",
+        agent_id="agent-b",
+        task_lease_idempotency_key="lease-gen-2",
+        task_lease_expected_version=3,
+        completion_turn_key="current-gen-complete",
+        evidence="Completed under current lease generation.",
+        no_followup=True,
+    )
+    assert completed["ok"] is True
+    assert _canonical_records(registry)["todo_target"]["status"] == "done"
+    released = inspect_task_lease(
+        registry_path=registry,
+        runtime_root=runtime,
+        goal_id="goal-verify",
+        todo_id="todo_target",
+    )
+    assert released["active"] is False
+    assert released["lease"]["status"] == "released"
+
+
+def _run_verified_close_contract(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    script = f"""
+import {{ recommendVerifiedClose }} from {json.dumps(VERIFIED_CLOSE_MODULE.as_uri())};
+import {{ readFileSync }} from "node:fs";
+const cases = JSON.parse(readFileSync(0, "utf8"));
+const results = cases.map((item) => {{
+  const receipts = new Map(Object.entries(item.receipts));
+  const evidence = new Map(Object.entries(item.evidence));
+  return recommendVerifiedClose(item.request, {{
+    readReceipt: (ref) => receipts.get(ref),
+    readEvidence: (ref) => evidence.get(ref),
+  }});
+}});
+process.stdout.write(JSON.stringify(results));
+"""
+    proc = subprocess.run(
+        ["node", "--no-warnings", "--experimental-strip-types", "--input-type=module", "-e", script],
+        input=json.dumps(cases),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    return json.loads(proc.stdout)
+
+
+def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
+    tmp_path: Path,
+) -> None:
+    source_path = tmp_path / "unit-source.json"
+    source_path.write_text('{"status":"done"}\n', encoding="utf-8")
+    source_ref = {
+        "path": str(source_path),
+        "sha256": hashlib.sha256(source_path.read_bytes()).hexdigest(),
+    }
+
+    host_request = {
+        "turn_envelope": {"schema_version": "loopx_turn_envelope_v0"},
+        "parent_prefix": "Retain acceptance criteria and failure facts.",
+        "exploratory_context": [
+            {"todo_id": "todo_fold", "text": "exploratory trace " * 512}
+        ],
+    }
+    prefix_digest = compute_turn_parent_prefix_digest(
+        host_request,
+        goal_id="goal-verify",
+        agent_id="agent-a",
+        context_epoch="epoch-1",
+        ignore_exploratory_todo_id="todo_fold",
+    )
+    covered_digests = _covered_exploratory_digests(
+        recorded_baseline=None, request=host_request, todo_id="todo_fold"
+    )
+    anchor = record_semantic_unit_anchor(
+        todo_id="todo_fold",
+        turn_instance_id="turn-fold-1",
+        anchor_step_index=2,
+        anchor_surface_seq=4,
+        prefix_digest=prefix_digest,
+        context_epoch="epoch-1",
+    )
+    completion_receipt = {
+        "todo_id": "todo_fold",
+        "completion_receipt_id": "cqr_fold_1",
+        "exit_code": 0,
+        "sha256": "c" * 64,
+        "failure_facts": [],
+        "open_obligations": [],
+        "source_ref": source_ref,
+    }
+    base_swap_kwargs = dict(
+        enabled=True,
+        anchor=anchor,
+        todo_id="todo_fold",
+        turn_instance_id="turn-fold-1",
+        context_epoch="epoch-1",
+        prefix_digest=prefix_digest,
+        now_step_index=8,
+        now_surface_seq=16,
+        completion_receipt=completion_receipt,
+        baseline_tokens=1800,
+        replacement_tokens=120,
+        tokenizer={"name": "tiktoken", "encoding": "o200k_base"},
+    )
+
+    matched_fold = build_semantic_unit_fold_swap(**base_swap_kwargs)
+    assert matched_fold["operator"] == "FoldToReceipt"
+    assert matched_fold["preserves_prefix_kv"] is True
+    assert matched_fold["preserves_raw_state"] is False
+
+    latest_fold = {**matched_fold, "covered_exploratory_digests": covered_digests}
+    matched_projection = plan_next_turn_semantic_unit_fold_projection(
+        request=host_request,
+        latest_fold=latest_fold,
+        fold_cfg={"replace_exploratory_context": True},
+        goal_id="goal-verify",
+        agent_id="agent-a",
+        context_epoch="epoch-1",
+    )
+    assert matched_projection["decision"] != "keep_raw"
+    assert matched_projection["projected_fold"]["operator"] == "FoldToReceipt"
+
+    mismatch_cases = [
+        ({"prefix_digest": "d" * 64}, "prefix_digest_mismatch"),
+        ({"context_epoch": "epoch-2"}, "context_epoch_mismatch"),
+        ({"todo_id": "todo_other"}, "todo_id_mismatch"),
+        ({"anchor": {**anchor, "anchor_sha256": "e" * 64}}, "anchor_digest_mismatch"),
+    ]
+    for overrides, expected_reason in mismatch_cases:
+        rejected = build_semantic_unit_fold_swap(**{**base_swap_kwargs, **overrides})
+        assert rejected["operator"] == "KeepRaw"
+        assert rejected["fallback_reason"] == expected_reason
+        assert rejected["preserves_raw_state"] is True
+        assert rejected["preserves_prefix_kv"] is True
+
+    drifted_prefix_projection = plan_next_turn_semantic_unit_fold_projection(
+        request={**host_request, "parent_prefix": "Acceptance basis changed."},
+        latest_fold=latest_fold,
+        fold_cfg={"replace_exploratory_context": True},
+        goal_id="goal-verify",
+        agent_id="agent-a",
+        context_epoch="epoch-1",
+    )
+    assert drifted_prefix_projection["decision"] == "keep_raw"
+    assert drifted_prefix_projection["fold_payload"]["operator"] == "KeepRaw"
+    assert drifted_prefix_projection["fold_payload"]["fallback_reason"] == "prefix_digest_mismatch"
+
+    drifted_source_projection = plan_next_turn_semantic_unit_fold_projection(
+        request={
+            **host_request,
+            "exploratory_context": [{"todo_id": "todo_fold", "text": "tampered trace"}],
+        },
+        latest_fold=latest_fold,
+        fold_cfg={"replace_exploratory_context": True},
+        goal_id="goal-verify",
+        agent_id="agent-a",
+        context_epoch="epoch-1",
+    )
+    assert drifted_source_projection["decision"] == "keep_raw"
+    assert drifted_source_projection["fold_payload"]["operator"] == "KeepRaw"
+    assert drifted_source_projection["fold_payload"]["fallback_reason"] == "source_digest_mismatch"
+
+    # Also verify VerifiedClose basis-digest matching against candidate_sha and acceptance_digest.
+    identity = {
+        "goal_id": "goal-verify",
+        "todo_id": "todo_fold",
+        "parent_epoch_ref": "epoch-1",
+        "child_scope_ref": "scope-1",
+        "candidate_sha": "sha256:" + ("a" * 64),
+        "acceptance_digest": "b" * 64,
+        "verifier_version": "v0",
+    }
+    receipt = {
+        "identity": identity,
+        "oracle_evidence_ref": "oracle:1",
+        "source_ref": "source:1",
+        "falsification_refs": [],
+        "verdict": "passed",
+        "summary_ref": "summary:1",
+    }
+    evidence = {
+        "oracle:1": {"ref": "oracle:1", "role": "oracle_evidence", "identity": identity},
+        "source:1": {"ref": "source:1", "role": "source", "identity": identity},
+        "summary:1": {"ref": "summary:1", "role": "summary", "identity": identity},
+    }
+    base_req = {
+        "identity": identity,
+        "receipt_ref": "receipt:1",
+        "overlap": "low",
+        "open_obligations": False,
+    }
+    vc_results = _run_verified_close_contract(
+        [
+            {"request": base_req, "receipts": {"receipt:1": receipt}, "evidence": evidence},
+            {
+                "request": {
+                    **base_req,
+                    "identity": {**identity, "candidate_sha": "sha256:" + ("f" * 64)},
+                },
+                "receipts": {"receipt:1": receipt},
+                "evidence": evidence,
+            },
+            {
+                "request": {
+                    **base_req,
+                    "identity": {**identity, "acceptance_digest": "f" * 64},
+                },
+                "receipts": {"receipt:1": receipt},
+                "evidence": evidence,
+            },
+        ]
+    )
+    assert vc_results[0]["action"] == "FoldToReceipt"
+    assert vc_results[1] == {"action": "KeepRaw"}
+    assert vc_results[2] == {"action": "KeepRaw"}
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    executable, invocations = _fake_codex(tmp_path)
+    output_stmt = 'output_path.write_text(json.dumps(result), encoding="utf-8")'
+    executable.write_text(
+        executable.read_text().replace(
+            output_stmt,
+            "pathlib.Path('validated-artifact').write_text('verified-marker')\n" + output_stmt,
+        )
+    )
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(invocations))
+    monkeypatch.setenv(
+        "FAKE_CODEX_TURN_EVENTS",
+        json.dumps(
+            [
+                {"type": "turn.started"},
+                {
+                    "type": "turn.completed",
+                    "usage": {"input_tokens": 120, "cached_input_tokens": 10, "output_tokens": 8},
+                },
+            ]
+        ),
+    )
+
+    run_base = [
+        "--registry",
+        str(registry),
+        "--runtime-root",
+        str(runtime),
+        "--format",
+        "json",
+        "turn",
+        "run-once",
+        "--goal-id",
+        "loopx-turn-fixture",
+        "--agent-id",
+        "codex-fixture",
+        "--host",
+        "codex-cli",
+        "--codex-bin",
+        str(executable),
+        "--project",
+        str(project),
+        "--codex-model",
+        "fixture-model",
+        "--validation-command-json",
+        json.dumps(
+            [
+                sys.executable,
+                "-c",
+                "from pathlib import Path; assert Path('validated-artifact').read_text() == 'verified-marker'",
+            ]
+        ),
+        "--no-global-sync",
+        "--execute",
+    ]
+    code, committed = _invoke_turn(
+        [*run_base, "--todo-id", "todo_fixture0001", "--turn-instance-id", "verifytree-settlement-replay"]
+    )
+    assert code == 0 and committed["status"] == "committed", committed
+    turn_key = str(committed.get("turn_key") or committed["resume_turn_key"])
+    saved = load_turn_journal(turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=turn_key))
+    settlement_effect_id = saved["receipt"]["settlement_effect_id"]
+    original_receipts = saved["settlement_result"]["receipts"]
+    assert [row["step_kind"] for row in original_receipts] == [
+        "validation",
+        "durable_writeback",
+        "quota_spend",
+    ]
+    assert all(row["effect_id"] == settlement_effect_id for row in original_receipts)
+
+    events_path = rollout_event_log_path(runtime, "loopx-turn-fixture")
+    assert sum(e["event_kind"] == "quota_spend" for e in load_rollout_events(events_path)) == 1
+    assert len(invocations.read_text().splitlines()) == 1
+
+    # Replay the exact same Turn identity: zero duplicate host or quota debit, original receipts intact.
+    replay_code, replayed = _invoke_turn([*run_base, "--resume-turn-key", turn_key])
+    assert replay_code == 0 and replayed["replayed"] is True, replayed
+    assert replayed["effects"]["host_invoked"] is False
+    assert replayed["effects"]["state_written"] is False
+    assert replayed["effects"]["quota_spent"] is False
+    assert len(invocations.read_text().splitlines()) == 1
+    assert sum(e["event_kind"] == "quota_spend" for e in load_rollout_events(events_path)) == 1
+    reloaded = load_turn_journal(turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=turn_key))
+    assert reloaded["settlement_result"]["receipts"] == original_receipts
+
+    # Direct quota spend replay under the identical effect_ref preserves receipt with zero duplicate debit.
+    spend_effect_ref = f"{settlement_effect_id}#quota_spend"
+    status_payload = {"runtime_root": str(runtime), "goal_id": "loopx-turn-fixture"}
+    spend_replay = spend_quota_slot(
+        status_payload,
+        goal_id="loopx-turn-fixture",
+        execute=True,
+        agent_id="codex-fixture",
+        effect_ref=spend_effect_ref,
+        registry_path=registry,
+    )
+    assert spend_replay["ok"] is True
+    assert spend_replay["idempotent_replay"] is True
+    assert spend_replay["effect_ref"] == spend_effect_ref
+    assert sum(e["event_kind"] == "quota_spend" for e in load_rollout_events(events_path)) == 1
+
+    # Mismatched actor identity on the same effect_ref fails closed without spending.
+    mismatch_replay = spend_quota_slot(
+        status_payload,
+        goal_id="loopx-turn-fixture",
+        execute=True,
+        agent_id="other-agent",
+        effect_ref=spend_effect_ref,
+        registry_path=registry,
+    )
+    assert mismatch_replay["ok"] is False
+    assert sum(e["event_kind"] == "quota_spend" for e in load_rollout_events(events_path)) == 1

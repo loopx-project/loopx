@@ -205,12 +205,20 @@ test("scheduler timestamp codec rejects illegal calendars and keeps offset insta
   );
   assert.equal(schedulerTimestampMilliseconds("2026-11-31t10:04:00z"), null);
   assert.equal(schedulerTimestampMilliseconds("2026-02-31t00:00:00z"), null);
+  // T24:00:00 is not a clock field. Date.parse rolls it to the next midnight,
+  // which would move a backoff anchor or a lease deadline by up to a day.
+  assert.equal(schedulerTimestampMilliseconds("2026-01-01T24:00:00Z"), null);
+  assert.equal(schedulerTimestampMilliseconds("2026-01-01T24:00:00.000Z"), null);
+  assert.equal(schedulerTimestampMilliseconds("2026-01-01T24:00:00+08:00"), null);
+  assert.equal(schedulerTimestampMilliseconds("2026-01-01 24:00:00Z"), null);
 });
 
 test("failure retention does not roll illegal calendar timestamps into the TTL window", () => {
   for (const [failedAt, referenceTime] of [
     ["2026-02-31T00:00:00Z", "2026-03-03T00:00:00Z"],
     ["2026-11-31T10:04:00Z", "2026-12-01T10:04:00Z"],
+    // Rolled to 2026-01-02T00:00:00Z, this failure would stay inside the TTL.
+    ["2026-01-01T24:00:00Z", "2026-01-02T00:30:00Z"],
   ] as const) {
     const retained = evaluateSchedulerStateOperation({
       schema_version: SCHEDULER_STATE_OPERATION_REQUEST_SCHEMA,

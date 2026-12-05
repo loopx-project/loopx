@@ -2,7 +2,8 @@ import {createHash} from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
-import {compactTodoContextSource, prepareContextDelivery, restoreContextDelivery} from "../../loopx/control_plane/quota/context_delivery.ts";
+import {compactTodoContextSource, encodeContextDelivery, fileNavigationPaths, prepareContextDelivery,
+  restoreContextDelivery} from "../../loopx/control_plane/quota/context_delivery.ts";
 import {prepareProgressiveContextDelivery} from "../../loopx/control_plane/quota/progressive_context.ts";
 import {evaluateTurnEnvelope} from "../../loopx/control_plane/quota/turn_envelope.ts";
 import {NATIVE_CONTEXT_BASIS, updateNativeContextLifecycle} from "../../loopx/control_plane/quota/native_context_lifecycle.ts";
@@ -1053,6 +1054,44 @@ test("verified file deltas inherit unchanged controls within an epoch without re
   const fallback = restoreContextDelivery({delivery: corrupted, baseline, current: prepareContextDelivery(args)});
   assert.equal(fallback.reason, "automatic_full_recovery");
   assert.deepEqual(fallback.context, current);
+});
+
+test("file deltas retain their current supporting route and restore historical whole-index encodings", () => {
+  const indexPath = ["context_details", "unread_context_index"];
+  const pointers = Array.from({length: 250}, (_, i) => `/acceptance/outcomes/${i}/requirements/0/agent_review/note`);
+  // Retain enough unchanged work for both contemporary and historical deltas.
+  const context = {objective: "Keep this complete Goal, constraints and stop conditions. ".repeat(200),
+    context_details: {instruction: "Read supporting evidence before dependent work.",
+    unread_context_index: {source: {path: "/first.json", sha256: "a".repeat(64)},
+      coverage_confirmed: false, read_before_dependent_work: true, pointers, source_blocks: []}}};
+  const baseline = full(context);
+  const current = structuredClone(context);
+  const index = current.context_details.unread_context_index;
+  index.source = {path: "/current.json", sha256: "b".repeat(64)};
+  index.pointers[2] = "/acceptance/outcomes/2/sources";
+  const args = {scope, capture_id: "capture-2", context: current};
+  const continuity = {basis: "captured_file", target: baseline.target, capture_bytes_verified: true};
+  const request = {...args, baseline, continuity};
+  const expected = prepareContextDelivery(args);
+  const compact = encodeContextDelivery(request, [], new WeakMap(), fileNavigationPaths(current));
+  assert.equal(compact.mode, "delta");
+  assert.deepEqual(inline(compact, [...indexPath, "source"]), index.source);
+  assert.deepEqual(inline(compact, [...indexPath, "read_before_dependent_work"]), true);
+  assert.equal(inline(compact, [...indexPath, "pointers", 100]), undefined);
+  assert.match(String(compact.instruction), /unread_context_index to recovery\.command/);
+  const reconstructed = restoreContextDelivery({delivery: compact, baseline, current: expected});
+  assert.equal(reconstructed.mode, "delta");
+  assert.deepEqual(reconstructed.context, current);
+  const historical = encodeContextDelivery(request, [], new WeakMap(), [indexPath]);
+  assert.equal(historical.mode, "delta");
+  assert.deepEqual(inline(historical, indexPath), index);
+  const restored = restoreContextDelivery({delivery: historical, baseline, current: expected});
+  assert.equal(restored.mode, "delta");
+  assert.deepEqual(restored.context, current);
+  assert.ok(JSON.stringify(compact).length < JSON.stringify(historical).length / 2);
+  const unknown = {context_details: {...current.context_details,
+    unread_context_index: {...index, future_obligation: true}}};
+  assert.deepEqual(fileNavigationPaths(unknown), [indexPath]);
 });
 
 test("file epochs survive ordinary resume but rotate once for an actual compaction", () => {

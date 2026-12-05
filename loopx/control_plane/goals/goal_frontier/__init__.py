@@ -979,7 +979,11 @@ def derive_goal_frontier_replan_obligation_from_summaries(
         # exact checkpoint is required to settle; generic vision gaps follow.
         key=lambda gap: gap.get("kind") not in GOAL_ACCEPTANCE_HOLD_TRIGGERS,
     )
-    if any(gap.get("vision_todo_ids") for gap in compact_acceptance_gaps):
+    if any(gap.get("kind") == "unlinked_incoming_delegation" for gap in compact_acceptance_gaps):
+        runnable = todo_scoped_runnable_advancement_count(agent_todo_summary, agent_id=agent_id)
+        if runnable is not None:
+            selectable_frontier_advancement = runnable
+    elif any(gap.get("vision_todo_ids") for gap in compact_acceptance_gaps):
         # Diagnostic claim counts retain executor-excluded work. A causal
         # acceptance obligation needs an actually selectable Todo identity.
         selectable_frontier_advancement = len(
@@ -1239,6 +1243,7 @@ def build_goal_frontier_projection_context_from_status(
     receipt_bound_replan_obligation_id: str | None = None,
     receipt_bound_guard_recorded_at: str | None = None,
     replan_explore_reader: Callable[[str, str | None], PayloadView | None] | None = None,
+    preferred_todo_id: str | None = None,
 ) -> GoalFrontierProjectionContext:
     """Build the quota-facing goal-frontier read model.
 
@@ -1282,6 +1287,18 @@ def build_goal_frontier_projection_context_from_status(
         selectable_advancement_count = (
             frontier_counts["current_agent_claimed_advancement_count"] + frontier_counts["unclaimed_advancement_count"]
         )
+    request = _as_dict(status_payload.get("delegation_planning_request"))
+    if agent_id and request.get("agent_id") == agent_id and selectable_advancement_count == 0:
+        request_id, revision = request.get("request_id"), request.get("request_revision")
+        if isinstance(request_id, str) and request_id and type(revision) is int and revision > 0:
+            source_acceptance_gaps.append({
+                "kind": "unlinked_incoming_delegation", "agent_id": agent_id,
+                "frontier_revision": f"{request_id}:{revision}",
+                "replan_trigger_summary": "An incoming delegation has no linked work on this idle lane.",
+                "resolution_hint": "Read the original delegation, roadmap and Agent responsibilities. "
+                    "Assess authority, disposition the request or link existing or new work, "
+                    "then verify ordinary selection. Preserve existing dependency waits.",
+            })
     vision_wait_state = build_goal_vision_wait_state(
         agent_todo_summary=agent_todo_summary, source_items=agent_todo_source_items, agent_id=agent_id,
         acceptance_gaps=source_acceptance_gaps, selectable_advancement_count=selectable_advancement_count,
@@ -1377,6 +1394,7 @@ def build_goal_frontier_projection_context_from_status(
         todo_items=agent_todo_source_items,
         goal_acceptance_contract=_opt_dict(_as_dict(agent_todo_summary).get("goal_acceptance_contract")),
         receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
+        preferred_todo_id=preferred_todo_id,
     )
     goal_frontier_projection = build_goal_frontier_projection_from_summaries(
         goal_id=goal_id, agent_id=agent_id, user_todo_summary=user_todo_summary,

@@ -32,12 +32,14 @@ const GOAL_B = {
 };
 
 test("released Todo manifests replay without rewriting history and allow the next capture", async (t) => {
-  const scopedMonitorFields = ["material_change_scope", "material_change_scope_generations"];
+  const withoutCreatedAt = ["created_at"];
+  const withoutMonitorScope = [...withoutCreatedAt, "material_change_scope", "material_change_scope_generations"];
   for (const absent of [
-    scopedMonitorFields,
-    [...scopedMonitorFields, "completion_receipt_id"],
-    [...scopedMonitorFields, "completion_receipt_id", "completion_result"],
-    [...scopedMonitorFields, "completion_receipt_id", "completion_result", "completion_validation_revision", "completion_validation_revision_history"],
+    withoutCreatedAt,
+    withoutMonitorScope,
+    [...withoutMonitorScope, "completion_receipt_id"],
+    [...withoutMonitorScope, "completion_receipt_id", "completion_result"],
+    [...withoutMonitorScope, "completion_receipt_id", "completion_result", "completion_validation_revision", "completion_validation_revision_history"],
   ]) {
     const f = await fixture(t);
     const commit = f.store.commitAuthority.bind(f.store);
@@ -65,10 +67,10 @@ test("released Todo manifests replay without rewriting history and allow the nex
     assert.equal(history.status, "page");
     if (history.status !== "page") continue;
     assert.equal(history.transactions.length, 3);
-    assert.equal(((history.transactions[1]!.projection.todo_read_model as JsonObject).contract_fields as string[])
-      .includes("completion_receipt_id"), !absent.includes("completion_receipt_id"));
-    assert.equal(((history.transactions[2]!.projection.todo_read_model as JsonObject).contract_fields as string[])
-      .includes("completion_receipt_id"), true);
+    const historicalFields = (history.transactions[1]!.projection.todo_read_model as JsonObject).contract_fields;
+    const currentFields = (history.transactions[2]!.projection.todo_read_model as JsonObject).contract_fields as string[];
+    assert.ok(currentFields.includes("created_at"));
+    assert.deepEqual(historicalFields, currentFields.filter((field) => !absent.includes(field)));
   }
 });
 
@@ -76,6 +78,13 @@ test("historical replay still rejects malformed manifests, record proofs and unr
   const mutations: ((head: JsonObject) => void)[] = [
     (head) => { (head.todo_read_model as JsonObject).contract_fields = ["todo_id"]; },
     (head) => { ((head.todo_read_model as JsonObject).contract_fields as string[]).reverse(); },
+    (head) => {
+      // The monitor scope predates created_at, so no release wrote this combination.
+      const model = head.todo_read_model as JsonObject;
+      model.contract_fields = (model.contract_fields as string[]).filter(
+        (field) => field !== "material_change_scope" && field !== "material_change_scope_generations",
+      );
+    },
     (head) => { (head.todo_read_model as JsonObject).records_sha256 = "0".repeat(64); },
     (head) => { (head.todo_read_model as JsonObject).todo_count = 999; },
     (head) => { (head.todo_read_model as JsonObject).unrecognized = true; },

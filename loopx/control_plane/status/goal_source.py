@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ..content_digest import BARE_SHA256_PATTERN
+from ..effect_runtime import effect_runtime_request_scope
 from ..quota.ledger_readback import _copied_goal_run_file_name
 from ..runtime.time import parse_timestamp
 from ...chat.completed_todos import CompletedTodoPages
@@ -102,8 +103,11 @@ def _text(value, field, limit=4096):
 
 
 def _run(argv, *, env=None):
+    from ...extensions.process_runtime import no_console_creationflags
+
     # Diagnostics can contain private paths; callers must not return stderr.
-    result = subprocess.run(argv, env=env, capture_output=True, check=True, timeout=25)
+    result = subprocess.run(argv, env=env, capture_output=True, check=True, timeout=25,
+                             creationflags=no_console_creationflags())
     if len(result.stdout) > _MAX_BYTES:
         raise ValueError("Source read exceeds the display limit")
     return result.stdout.decode("utf-8")
@@ -508,6 +512,7 @@ class GoalSourceReader:
         return {"ok": True, "goal_id": goal_id, "source": source.describe(),
                 "execution_ref": execution_ref, **detail}
 
+    @effect_runtime_request_scope()
     def document(self, goal_id):
         from ..effect_runtime import effect_runtime_result
 
@@ -606,6 +611,7 @@ class GoalSourceCatalog:
             reader = self._readers[source.namespace]
         return row, reader
 
+    @effect_runtime_request_scope()
     def status(self, goal_id, registry=None):
         resolved = self.resolve(goal_id, registry)
         if resolved is None:

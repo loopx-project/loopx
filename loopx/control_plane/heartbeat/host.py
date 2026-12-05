@@ -33,10 +33,14 @@ def resolve_heartbeat_capture_root(
     codex_context_dir: str | None = None,
     codex_context_root: str | None = None,
     context_delivery: str = "off",
+    captured_file: bool = False,
 ) -> Path | None:
     """Validate capture transport for an already resolved host-owned Turn."""
     enabled = context_delivery == "on"
-    if enabled and not (codex_context_dir or codex_context_root):
+    if enabled and captured_file:
+        if root is None or codex_context_dir or codex_context_root or decision_handoff_socket:
+            raise ValueError("Antigravity context delivery needs a capture root without Codex context or socket options")
+    elif enabled and not (codex_context_dir or codex_context_root):
         raise ValueError("context-delivery requires a native context location")
     if codex_context_dir is not None and codex_context_root is not None:
         raise ValueError("choose codex-context-dir or codex-context-root")

@@ -34,13 +34,13 @@ from .explore_feishu_commands import (
     register_explore_feishu_commands,
 )
 from .explore_planning_commands import register_explore_planning_commands
-
-
-PrintPayload = Callable[
-    [dict[str, object], str, Callable[[dict[str, object]], str]],
-    None,
-]
-OutputFormat = Callable[[argparse.Namespace], str]
+from .explore_turn_context import (
+    OutputFormat,
+    PrintPayload,
+    handle_explore_turn_context,
+    register_explore_turn_context,
+    render_explore_turn_context_markdown,
+)
 
 
 def register_explore_commands(
@@ -53,15 +53,7 @@ def register_explore_commands(
     )
     sub = parser.add_subparsers(dest="explore_command", required=True)
 
-    context = sub.add_parser("turn-context", help="Read bounded enabled Explore evidence and planning guidance for an agent turn.")
-    add_subcommand_format(context)
-    context.add_argument("--goal-id", required=True)
-    context.add_argument("--agent-id", required=True)
-    context.add_argument("--todo-id", help="Prioritize this current task's explicit question links; does not select or claim work.")
-    context.add_argument("--result-limit", type=int, default=3, help="Evidence details and measurement groups per page (1..20); default 3.")
-    context.add_argument("--result-offset", type=int, default=0, help="Continue using the previous page's result_revision.")
-    context.add_argument("--result-node", help="Read evidence for one question node.")
-    context.add_argument("--result-revision", help="Evidence revision returned by the previous page; rejects changed evidence.")
+    register_explore_turn_context(sub, add_subcommand_format)
 
     schema = sub.add_parser("schema", help="Print the result-board schema and LoopX mapping.")
     add_subcommand_format(schema)
@@ -346,12 +338,9 @@ def _tree_lines(tree: object, *, indent: int = 0) -> list[str]:
 
 
 def render_explore_markdown(payload: dict[str, object]) -> str:
-    if "graph_enabled" in payload and "harness_enabled" in payload:
-        return "# Explore Harness turn context\n\n```json\n" + json.dumps(payload, ensure_ascii=False, indent=2) + "\n```\n"
+    if not payload.get("ok") or ("graph_enabled" in payload and "harness_enabled" in payload):
+        return render_explore_turn_context_markdown(payload)
     lines = ["# LoopX Explore", ""]
-    if not payload.get("ok"):
-        lines.extend([f"- ok: `{payload.get('ok')}`", f"- error: `{payload.get('error')}`", ""])
-        return "\n".join(lines)
     for key in (
         "schema_version",
         "goal_id",
@@ -525,6 +514,14 @@ def handle_explore_command(
 ) -> int | None:
     if args.command != "explore":
         return None
+    if args.explore_command == "turn-context":
+        return handle_explore_turn_context(
+            args,
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+            print_payload=print_payload,
+            output_format=output_format,
+        )
     fmt = output_format(args)
     activation: dict[str, object] | None = None
     try:
@@ -559,13 +556,6 @@ def handle_explore_command(
             from ..extensions.lark.presentation.explore_results import lark_explore_schema_payload
 
             payload = lark_explore_schema_payload()
-        elif args.explore_command == "turn-context":
-            from ..capabilities.explore.turn_context import explore_turn_context
-            payload = explore_turn_context(registry_path=source_registry, runtime_root=runtime_root,
-                                           goal_id=args.goal_id, agent_id=args.agent_id,
-                                           todo_id=args.todo_id,
-                                           result_limit=args.result_limit, result_offset=args.result_offset,
-                                           result_node=args.result_node, result_revision=args.result_revision)
         elif args.explore_command == "node":
             event = build_explore_node_event(
                 goal_id=args.goal_id,

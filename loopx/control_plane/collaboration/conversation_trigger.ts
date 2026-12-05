@@ -13,6 +13,10 @@ export function resolveConversationTrigger(input: JsonObject): JsonObject {
   if (input.historical === true) reason = "historical_context_only";
   else if (input.self_message === true) reason = "self_message";
   else if (mode === "human_messages" && input.bot_message === true) reason = "bot_message";
+  else if (
+    input.co_addressed_worker === true
+    && (input.addressed === true || (mode === "human_messages" && input.human === true))
+  ) reason = "worker_co_addressed";
   else if (input.addressed === true) {
     authorized = true;
     reason = "addressed";

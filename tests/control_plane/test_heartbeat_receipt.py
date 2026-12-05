@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 
 import pytest
@@ -489,6 +490,16 @@ def _capability_guard_details(obligation_id: str) -> dict[str, object]:
     }
 
 
+def _read_turn_settlement(tmp_path):
+    return read_heartbeat_settlement(
+        tmp_path,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        todo_id=TODO_ID,
+        turn_instance_id=TURN_ID,
+    )
+
+
 def test_identity_upgrade_clearing_semantic_replan_strips_stale_review_fields(
     tmp_path: Path,
 ) -> None:
@@ -532,13 +543,7 @@ def test_identity_upgrade_clearing_semantic_replan_strips_stale_review_fields(
     ):
         assert field not in upgraded["details"]
 
-    readback = read_heartbeat_settlement(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(tmp_path)
     assert readback is not None
     assert readback.identity.failure is None
     assert readback.semantic_replan_guard == {
@@ -590,13 +595,7 @@ def test_identity_upgrade_clearing_semantic_replan_strips_stale_capability_field
     ):
         assert field not in upgraded["details"]
 
-    readback = read_heartbeat_settlement(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(tmp_path)
     assert readback is not None
     assert readback.identity.failure is None
     assert readback.semantic_replan_guard == {
@@ -1159,22 +1158,27 @@ def test_cli_recovers_legacy_main_orphaned_identity_upgrade_receipt_and_settles(
     )
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("peer_repaired", [False, True], ids=["first-repair", "peer-repaired"])
 def test_cli_recovers_prior_turn_orphaned_identity_upgrade_without_blocked_health(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    provider: str, peer_repaired: bool,
 ) -> None:
+    from loopx.cli_commands import quota_should_run
+    from loopx.entrypoint import main as loopx_cli
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID as actor,
         GOAL_ID as goal,
         TODO_ID as work,
-        _initialize_fixture_authority,
-        _run_cli,
+        _spend_run_count,
         _write_fixture,
     )
 
-    project, runtime, registry = _write_fixture(tmp_path)
-    _initialize_fixture_authority(project, runtime, provider="file")
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_fixture(tmp_path, provider=provider)
     prior_turn = "prior-turn-main-identity-upgrade"
-    _, _, expected_effect_id = _append_legacy_main_orphaned_identity_upgrade_receipt(
+    _, orphaned, expected_effect_id = _append_legacy_main_orphaned_identity_upgrade_receipt(
         runtime,
         goal_id=goal,
         agent_id=actor,
@@ -1183,9 +1187,28 @@ def test_cli_recovers_prior_turn_orphaned_identity_upgrade_without_blocked_healt
         companion_details=_digest_review_details("replan-1111111111111111"),
     )
 
-    rc, result = _run_cli(
-        registry,
-        runtime,
+    repair_counts: list[int] = []
+    if peer_repaired:
+        repair = quota_should_run.repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent
+
+        def repair_after_peer(*args, **kwargs):
+            # Place a real repair between the guard's failed read and its own repair attempt.
+            repair_counts.append(repair(*args, **kwargs))
+            own_writes = repair(*args, **kwargs)
+            repair_counts.append(own_writes)
+            return own_writes
+
+        monkeypatch.setattr(
+            quota_should_run, "repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent",
+            repair_after_peer,
+        )
+
+    monkeypatch.chdir(project)
+    capsys.readouterr()
+    rc = loopx_cli([
+        "--registry", str(registry),
+        "--runtime-root", str(runtime),
+        "--format", "json",
         "quota",
         "should-run",
         "--codex-app",
@@ -1195,7 +1218,9 @@ def test_cli_recovers_prior_turn_orphaned_identity_upgrade_without_blocked_healt
         actor,
         "--turn-instance-id",
         "fresh-followup-turn",
-    )
+        "--context-delivery", "off",
+    ])
+    result = json.loads(capsys.readouterr().out)
     assert rc == 0, result
     assert result["state"] != "blocked_health"
     assert (
@@ -1208,6 +1233,13 @@ def test_cli_recovers_prior_turn_orphaned_identity_upgrade_without_blocked_healt
     assert repaired_prior is not None
     assert repaired_prior["details"]["settlement_effect_id"] == expected_effect_id
     assert "semantic_replan_review_kind" not in repaired_prior["details"]
+    if peer_repaired:
+        assert repair_counts == [1, 0]
+    events = load_rollout_events(rollout_event_log_path(runtime, goal))
+    repairs = [event for event in events if event.get("run_id") == prior_turn
+               and event.get("causality", {}).get("source_event_id") == orphaned["event_id"]]
+    assert len(repairs) == 1
+    assert _spend_run_count(runtime) == 0
 
 
 @pytest.mark.parametrize(
@@ -1289,13 +1321,7 @@ def test_upgrade_api_recovers_existing_bound_identity_upgrade_idempotently(
     assert replayed == repaired
     assert log_path.read_bytes() == after_first
 
-    readback = read_heartbeat_settlement(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(tmp_path)
     assert readback is not None
     assert readback.identity.failure is None
     assert readback.semantic_replan_guard == {
@@ -1636,13 +1662,7 @@ def test_upgrade_api_recovers_rotated_identity_upgrade_idempotently(
     assert replayed == repaired
     assert log_path.read_bytes() == after_first
 
-    readback = read_heartbeat_settlement(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(tmp_path)
     assert readback is not None
     assert readback.identity.failure is None
     assert readback.semantic_replan_guard is not None

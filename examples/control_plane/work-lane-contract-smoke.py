@@ -173,25 +173,33 @@ def assert_contract_word_alone_does_not_trigger_outcome_followthrough() -> None:
     assert "outcome_followthrough" not in lane, lane
 
 
+def _open_lane_item(*, index, text, role, priority):
+    return {
+        "index": index,
+        "text": text,
+        "role": role,
+        "status": "open",
+        "priority": priority,
+    }
+
+
 def assert_monitor_only_todo_requires_replan_before_quiet() -> None:
     guard = build_quota_should_run(
         status_payload(
             status="typed_task_lane_planning_writeback",
             agent_todo_items=[
-                {
-                    "index": 1,
-                    "text": "[P2] Side-bypass dependency monitor: observe public-safe replay state transitions only.",
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P2",
-                },
-                {
-                    "index": 2,
-                    "text": "[P2] Meta canary/readiness observation lane: keep release readiness observable.",
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P2",
-                },
+                _open_lane_item(
+                    index=1,
+                    text="[P2] Side-bypass dependency monitor: observe public-safe replay state transitions only.",
+                    role="agent",
+                    priority="P2",
+                ),
+                _open_lane_item(
+                    index=2,
+                    text="[P2] Meta canary/readiness observation lane: keep release readiness observable.",
+                    role="agent",
+                    priority="P2",
+                ),
             ],
         ),
         goal_id=GOAL_ID,
@@ -233,29 +241,21 @@ def assert_monitor_only_with_user_todo_surfaces_user_action_without_transition()
         status_payload(
             status="typed_task_lane_planning_writeback",
             user_todo_items=[
-                {
-                    "index": 1,
-                    "text": user_todo,
-                    "role": "user",
-                    "status": "open",
-                    "priority": "P1",
-                }
+                _open_lane_item(index=1, text=user_todo, role="user", priority="P1")
             ],
             agent_todo_items=[
-                {
-                    "index": 1,
-                    "text": "[P2] Side-bypass dependency monitor: observe public-safe replay state transitions only.",
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P2",
-                },
-                {
-                    "index": 2,
-                    "text": "[P2] Meta canary/readiness observation lane: keep release readiness observable.",
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P2",
-                },
+                _open_lane_item(
+                    index=1,
+                    text="[P2] Side-bypass dependency monitor: observe public-safe replay state transitions only.",
+                    role="agent",
+                    priority="P2",
+                ),
+                _open_lane_item(
+                    index=2,
+                    text="[P2] Meta canary/readiness observation lane: keep release readiness observable.",
+                    role="agent",
+                    priority="P2",
+                ),
             ],
         ),
         goal_id=GOAL_ID,
@@ -319,22 +319,10 @@ def assert_blocked_agent_todo_with_user_gate_notifies_without_execution() -> Non
                 "Formal ALE remains gated on official gs://ale-data-public substrate proof."
             ),
             user_todo_items=[
-                {
-                    "index": 1,
-                    "text": user_todo,
-                    "role": "user",
-                    "status": "open",
-                    "priority": "P1",
-                }
+                _open_lane_item(index=1, text=user_todo, role="user", priority="P1")
             ],
             agent_todo_items=[
-                {
-                    "index": 1,
-                    "text": blocked_agent_todo,
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P1",
-                }
+                _open_lane_item(index=1, text=blocked_agent_todo, role="agent", priority="P1")
             ],
         ),
         goal_id=GOAL_ID,
@@ -364,22 +352,10 @@ def assert_blocked_agent_todo_with_user_gate_notifies_without_execution() -> Non
             status="ale_substrate_gates_documented_gcs_gate_needed",
             next_action="Formal ALE remains gated on official substrate proof.",
             user_todo_items=[
-                {
-                    "index": 1,
-                    "text": user_todo,
-                    "role": "user",
-                    "status": "open",
-                    "priority": "P1",
-                }
+                _open_lane_item(index=1, text=user_todo, role="user", priority="P1")
             ],
             agent_todo_items=[
-                {
-                    "index": 1,
-                    "text": truncated_blocked_agent_todo,
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P1",
-                }
+                _open_lane_item(index=1, text=truncated_blocked_agent_todo, role="agent", priority="P1")
             ],
         ),
         goal_id=GOAL_ID,
@@ -404,20 +380,18 @@ def assert_monitor_only_with_planning_next_action_materializes_advancement() -> 
                 "as the next eligible advancement turn."
             ),
             agent_todo_items=[
-                {
-                    "index": 1,
-                    "text": "[P2] Side-bypass dependency monitor: observe public-safe replay state transitions only.",
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P2",
-                },
-                {
-                    "index": 2,
-                    "text": "[P2] Meta canary/readiness observation lane: keep release readiness observable.",
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P2",
-                },
+                _open_lane_item(
+                    index=1,
+                    text="[P2] Side-bypass dependency monitor: observe public-safe replay state transitions only.",
+                    role="agent",
+                    priority="P2",
+                ),
+                _open_lane_item(
+                    index=2,
+                    text="[P2] Meta canary/readiness observation lane: keep release readiness observable.",
+                    role="agent",
+                    priority="P2",
+                ),
             ],
         ),
         goal_id=GOAL_ID,
@@ -449,20 +423,18 @@ def assert_monitor_only_with_adapter_next_action_materializes_advancement() -> N
                 "local-material-ready ALE task for a concrete LoopX validation hypothesis."
             ),
             agent_todo_items=[
-                {
-                    "index": 1,
-                    "text": "[P2] Side-bypass dependency monitor: observe public-safe replay state transitions only.",
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P2",
-                },
-                {
-                    "index": 2,
-                    "text": "[P2] Meta canary/readiness observation lane: keep release readiness observable.",
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P2",
-                },
+                _open_lane_item(
+                    index=1,
+                    text="[P2] Side-bypass dependency monitor: observe public-safe replay state transitions only.",
+                    role="agent",
+                    priority="P2",
+                ),
+                _open_lane_item(
+                    index=2,
+                    text="[P2] Meta canary/readiness observation lane: keep release readiness observable.",
+                    role="agent",
+                    priority="P2",
+                ),
             ],
         ),
         goal_id=GOAL_ID,
@@ -640,20 +612,13 @@ def assert_mixed_monitor_and_advancement_routes_to_advancement() -> None:
         status_payload(
             status="typed_task_lane_planning_writeback",
             agent_todo_items=[
-                {
-                    "index": 1,
-                    "text": "[P2] Side-bypass dependency monitor: observe public-safe replay state transitions only.",
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P2",
-                },
-                {
-                    "index": 2,
-                    "text": executable_todo,
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P1",
-                },
+                _open_lane_item(
+                    index=1,
+                    text="[P2] Side-bypass dependency monitor: observe public-safe replay state transitions only.",
+                    role="agent",
+                    priority="P2",
+                ),
+                _open_lane_item(index=2, text=executable_todo, role="agent", priority="P1"),
             ],
         ),
         goal_id=GOAL_ID,
@@ -670,21 +635,29 @@ def assert_mixed_monitor_and_advancement_routes_to_advancement() -> None:
     assert [item["task_class"] for item in first_items] == ["advancement_task", "continuous_monitor"], guard
 
 
+def _scheduled_monitor(*, text, priority, next_due_at):
+    return {
+        "index": 1,
+        "text": text,
+        "role": "agent",
+        "status": "open",
+        "priority": priority,
+        "task_class": "continuous_monitor",
+        "action_kind": "monitor",
+        "next_due_at": next_due_at,
+    }
+
+
 def assert_not_due_monitor_only_waits_quietly_without_replan_delta() -> None:
     guard = build_quota_should_run(
         status_payload(
             status="monitor_schedule_waiting",
             agent_todo_items=[
-                {
-                    "index": 1,
-                    "text": "[P1] Monitor update-note draft PR until the next scheduled check.",
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P1",
-                    "task_class": "continuous_monitor",
-                    "action_kind": "monitor",
-                    "next_due_at": FUTURE_DUE_AT,
-                }
+                _scheduled_monitor(
+                    text="[P1] Monitor update-note draft PR until the next scheduled check.",
+                    priority="P1",
+                    next_due_at=FUTURE_DUE_AT,
+                )
             ],
         ),
         goal_id=GOAL_ID,
@@ -750,6 +723,17 @@ def assert_due_monitor_only_requires_attempt() -> None:
     assert "agent_todo_summary: open=1 total=1 monitor_due=1" in markdown, markdown
 
 
+def _executable_item(*, index, text, priority):
+    return {
+        "index": index,
+        "text": text,
+        "role": "agent",
+        "status": "open",
+        "priority": priority,
+        "task_class": "advancement_task",
+    }
+
+
 def assert_due_monitor_lower_priority_does_not_preempt_advancement() -> None:
     due_todo = "[P2] Monitor lower-priority release note draft on its schedule."
     executable_todo = "[P1] Implement the bounded runtime repair slice."
@@ -757,24 +741,8 @@ def assert_due_monitor_lower_priority_does_not_preempt_advancement() -> None:
         status_payload(
             status="monitor_due_with_higher_priority_advancement",
             agent_todo_items=[
-                {
-                    "index": 1,
-                    "text": due_todo,
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P2",
-                    "task_class": "continuous_monitor",
-                    "action_kind": "monitor",
-                    "next_due_at": PAST_DUE_AT,
-                },
-                {
-                    "index": 2,
-                    "text": executable_todo,
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P1",
-                    "task_class": "advancement_task",
-                },
+                _scheduled_monitor(text=due_todo, priority="P2", next_due_at=PAST_DUE_AT),
+                _executable_item(index=2, text=executable_todo, priority="P1"),
             ],
         ),
         goal_id=GOAL_ID,
@@ -794,24 +762,8 @@ def assert_due_monitor_higher_priority_preempts_advancement() -> None:
         status_payload(
             status="monitor_due_preempts_lower_priority_advancement",
             agent_todo_items=[
-                {
-                    "index": 1,
-                    "text": due_todo,
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P0",
-                    "task_class": "continuous_monitor",
-                    "action_kind": "monitor",
-                    "next_due_at": PAST_DUE_AT,
-                },
-                {
-                    "index": 2,
-                    "text": executable_todo,
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P1",
-                    "task_class": "advancement_task",
-                },
+                _scheduled_monitor(text=due_todo, priority="P0", next_due_at=PAST_DUE_AT),
+                _executable_item(index=2, text=executable_todo, priority="P1"),
             ],
         ),
         goal_id=GOAL_ID,
@@ -833,22 +785,8 @@ def assert_lower_priority_executable_before_higher_priority_is_reordered() -> No
         status_payload(
             status="todo_priority_projection_fixture",
             agent_todo_items=[
-                {
-                    "index": 1,
-                    "text": p2_todo,
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P2",
-                    "task_class": "advancement_task",
-                },
-                {
-                    "index": 2,
-                    "text": p1_todo,
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P1",
-                    "task_class": "advancement_task",
-                },
+                _executable_item(index=1, text=p2_todo, priority="P2"),
+                _executable_item(index=2, text=p1_todo, priority="P1"),
             ],
         ),
         goal_id=GOAL_ID,
@@ -886,14 +824,7 @@ def assert_external_monitor_context_recommends_executable_backlog() -> None:
                     "task_class": "continuous_monitor",
                     "action_kind": "monitor",
                 },
-                {
-                    "index": 2,
-                    "text": executable_todo,
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P1",
-                    "task_class": "advancement_task",
-                },
+                _executable_item(index=2, text=executable_todo, priority="P1"),
             ],
         ),
         goal_id=GOAL_ID,
@@ -928,22 +859,15 @@ def assert_benchmark_readiness_scan_routes_to_advancement() -> None:
                 "AgentIssue-Bench unless the owner pivots back to an existing route."
             ),
             user_todo_items=[
-                {
-                    "index": 1,
-                    "text": "[P1] Optional local runtime cleanup only if returning to SWE-Marathon.",
-                    "role": "user",
-                    "status": "open",
-                    "priority": "P1",
-                }
+                _open_lane_item(
+                    index=1,
+                    text="[P1] Optional local runtime cleanup only if returning to SWE-Marathon.",
+                    role="user",
+                    priority="P1",
+                )
             ],
             agent_todo_items=[
-                {
-                    "index": 1,
-                    "text": readiness_scan_todo,
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P1",
-                }
+                _open_lane_item(index=1, text=readiness_scan_todo, role="agent", priority="P1")
             ],
         ),
         goal_id=GOAL_ID,
@@ -981,22 +905,15 @@ def assert_benchmark_source_preflight_routes_to_advancement() -> None:
                 "preflight unless the owner approves Docker service setup."
             ),
             user_todo_items=[
-                {
-                    "index": 1,
-                    "text": "[P1] Approve TheAgentCompany Docker service setup before a real run.",
-                    "role": "user",
-                    "status": "open",
-                    "priority": "P1",
-                }
+                _open_lane_item(
+                    index=1,
+                    text="[P1] Approve TheAgentCompany Docker service setup before a real run.",
+                    role="user",
+                    priority="P1",
+                )
             ],
             agent_todo_items=[
-                {
-                    "index": 1,
-                    "text": source_preflight_todo,
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P2",
-                }
+                _open_lane_item(index=1, text=source_preflight_todo, role="agent", priority="P2")
             ],
         ),
         goal_id=GOAL_ID,
@@ -1030,13 +947,7 @@ def assert_behavior_regression_suite_routes_to_advancement() -> None:
                 "LoopX CLI plus Codex CLI interaction regression."
             ),
             agent_todo_items=[
-                {
-                    "index": 1,
-                    "text": regression_todo,
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P1",
-                }
+                _open_lane_item(index=1, text=regression_todo, role="agent", priority="P1")
             ],
         ),
         goal_id=GOAL_ID,
@@ -1632,6 +1543,30 @@ def assert_scoped_user_gate_does_not_steal_other_agent_fallback() -> None:
     assert "scoped_user_gate_fallback" not in markdown, markdown
 
 
+def _deferred_advancement(deferred_action):
+    return {
+        "index": 2,
+        "text": deferred_action,
+        "role": "agent",
+        "status": "deferred",
+        "done": True,
+        "priority": "P1",
+        "task_class": "advancement_task",
+        "claimed_by": "codex-side-bypass",
+        "todo_id": "todo_issue_surface_deferred",
+        "resume_when": "todo_done:todo_cli_done",
+        "resume_ready": True,
+        "resume_condition": {
+            "schema_version": "todo_resume_condition_v0",
+            "resume_when": "todo_done:todo_cli_done",
+            "kind": "todo_done",
+            "target_todo_id": "todo_cli_done",
+            "target_status": "done",
+            "satisfied": True,
+        },
+    }
+
+
 def assert_side_agent_replans_when_deferred_successor_is_ready() -> None:
     deferred_action = "[P1] Continue the issue meta surface fixture implementation."
     payload = status_payload(
@@ -1663,50 +1598,10 @@ def assert_side_agent_replans_when_deferred_successor_is_ready() -> None:
                 "task_class": "advancement_task",
                 "todo_id": "todo_cli_done",
             },
-            {
-                "index": 2,
-                "text": deferred_action,
-                "role": "agent",
-                "status": "deferred",
-                "done": True,
-                "priority": "P1",
-                "task_class": "advancement_task",
-                "claimed_by": "codex-side-bypass",
-                "todo_id": "todo_issue_surface_deferred",
-                "resume_when": "todo_done:todo_cli_done",
-                "resume_ready": True,
-                "resume_condition": {
-                    "schema_version": "todo_resume_condition_v0",
-                    "resume_when": "todo_done:todo_cli_done",
-                    "kind": "todo_done",
-                    "target_todo_id": "todo_cli_done",
-                    "target_status": "done",
-                    "satisfied": True,
-                },
-            },
+            _deferred_advancement(deferred_action),
         ],
         "deferred_items": [
-            {
-                "index": 2,
-                "text": deferred_action,
-                "role": "agent",
-                "status": "deferred",
-                "done": True,
-                "priority": "P1",
-                "task_class": "advancement_task",
-                "claimed_by": "codex-side-bypass",
-                "todo_id": "todo_issue_surface_deferred",
-                "resume_when": "todo_done:todo_cli_done",
-                "resume_ready": True,
-                "resume_condition": {
-                    "schema_version": "todo_resume_condition_v0",
-                    "resume_when": "todo_done:todo_cli_done",
-                    "kind": "todo_done",
-                    "target_todo_id": "todo_cli_done",
-                    "target_status": "done",
-                    "satisfied": True,
-                },
-            }
+            _deferred_advancement(deferred_action)
         ],
         "deferred_resume_candidates": [
             {
@@ -1910,6 +1805,24 @@ def assert_agent_lane_next_action_prefers_capability_repair_candidate() -> None:
     assert "agent_lane_next_action: todo_id=todo_bridge_repair" in markdown, markdown
 
 
+def _review_todo(review_action, *, priority, todo_id):
+    return {
+        "index": 2,
+        "text": review_action,
+        "role": "agent",
+        "status": "open",
+        "priority": priority,
+        "task_class": "advancement_task",
+        "continuation_policy": "independent_handoff",
+        "action_kind": "review",
+        "claimed_by": "codex-main-control",
+        "todo_id": todo_id,
+        "required_capabilities": ["shell"],
+        "excluded_agents": ["codex-side-bypass"],
+        "unblocks_todo_id": "todo_frontstage_showcase",
+    }
+
+
 def assert_peer_handoff_uses_ordinary_priority_order() -> None:
     current_action = "[P0] Run SWE-Marathon full-suite polling and record compact results."
     review_action = "[P0] Review PR #464 to unblock the peer Frontstage delivery."
@@ -1933,21 +1846,7 @@ def assert_peer_handoff_uses_ordinary_priority_order() -> None:
                     "todo_id": "todo_current_suite",
                     "required_capabilities": ["shell"],
                 },
-                {
-                    "index": 2,
-                    "text": review_action,
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P0",
-                    "task_class": "advancement_task",
-                    "continuation_policy": "independent_handoff",
-                    "action_kind": "review",
-                    "claimed_by": "codex-main-control",
-                    "todo_id": "todo_review",
-                    "required_capabilities": ["shell"],
-                    "excluded_agents": ["codex-side-bypass"],
-                    "unblocks_todo_id": "todo_frontstage_showcase",
-                },
+                _review_todo(review_action, priority="P0", todo_id="todo_review"),
             ],
         ),
         goal_id=GOAL_ID,
@@ -2039,21 +1938,7 @@ def assert_handoff_does_not_cross_ordinary_priority_boundary() -> None:
                     "todo_id": "todo_current_frontier",
                     "required_capabilities": ["shell"],
                 },
-                {
-                    "index": 2,
-                    "text": review_action,
-                    "role": "agent",
-                    "status": "open",
-                    "priority": "P1",
-                    "task_class": "advancement_task",
-                    "continuation_policy": "independent_handoff",
-                    "action_kind": "review",
-                    "claimed_by": "codex-main-control",
-                    "todo_id": "todo_lower_priority_review",
-                    "required_capabilities": ["shell"],
-                    "excluded_agents": ["codex-side-bypass"],
-                    "unblocks_todo_id": "todo_frontstage_showcase",
-                },
+                _review_todo(review_action, priority="P1", todo_id="todo_lower_priority_review"),
             ],
         ),
         goal_id=GOAL_ID,

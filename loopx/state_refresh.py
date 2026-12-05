@@ -37,6 +37,8 @@ from .control_plane.quota.usage_collector import (
 from .control_plane.runtime.run_artifacts import run_file_stem as run_file_stem
 from .control_plane.runtime.time import now_local_iso as now_local_iso
 from .control_plane.todos.contract import normalize_todo_replan_obligation_id
+from .control_plane.todos.goal_todo_projection import observe_todo_acceptance
+from .control_plane.coordination.local_authority import canonical_todo_summary_fields
 from .control_plane.todos.provider_projection import recover_refresh_todo_projection
 from .control_plane.turn_driver.delivery_continuity import normalize_delivery_boundary
 from .control_plane.work_items.delivery_batch_scale import (
@@ -53,9 +55,11 @@ from .control_plane.work_items.delivery_outcome import (
 )
 from .control_plane.work_items.progress_observation import normalize_progress_observation
 from .control_plane.work_items.recommendation_source_io import (
+    load_recommendation_source_goal,
     recommendation_source_context,
     recommendation_source_guard,
 )
+from .control_plane.work_items.replan_context_codec import mark_todo_stride_meta_goal_source
 from .control_plane.work_items.refresh_recommendation import (
     DEFAULT_REFRESH_ACTION as DEFAULT_REFRESH_ACTION,
     RECOMMENDED_ACTION_SOURCE_ACTIVE_NEXT_ACTION as RECOMMENDED_ACTION_SOURCE_ACTIVE_NEXT_ACTION,
@@ -64,6 +68,7 @@ from .control_plane.work_items.refresh_recommendation import (
     RECOMMENDED_ACTION_SOURCE_DEFAULT as RECOMMENDED_ACTION_SOURCE_DEFAULT,
     RECOMMENDED_ACTION_SOURCE_EXPLICIT as RECOMMENDED_ACTION_SOURCE_EXPLICIT,
     RECOMMENDED_ACTION_SOURCE_SETTLEMENT_BOUND_TODO as RECOMMENDED_ACTION_SOURCE_SETTLEMENT_BOUND_TODO,
+    RefreshPlanningSource,
     derive_recommended_action as derive_recommended_action,
     derive_recommended_action_with_source as derive_recommended_action_with_source,
     load_refresh_planning_source as load_refresh_planning_source,
@@ -152,6 +157,66 @@ def normalize_progress_scope(value: str | None) -> str:
             "--progress-scope must be one of: " + ", ".join(PROGRESS_SCOPE_CHOICES)
         )
     return normalized
+
+
+def _project_staged_replan_successor_planning_source(
+    planning_source: RefreshPlanningSource,
+    *,
+    goal_id: str,
+    agent_id: str,
+    replan_obligation_id: str,
+    staged_todo_id: str,
+    registry_path: Path | None,
+    oracle_registry_is_source: bool,
+    registry: Mapping[str, object] | None,
+) -> RefreshPlanningSource:
+    canonical = planning_source.canonical_snapshot
+    raw_todos = canonical.get("todos")
+    if not isinstance(raw_todos, list):
+        return planning_source
+    matches = [
+        index for index, item in enumerate(raw_todos)
+        if isinstance(item, Mapping)
+        and item.get("todo_id") == staged_todo_id
+        and item.get("status") == "deferred"
+        and item.get("claimed_by") == agent_id
+        and item.get("replan_obligation_id") == replan_obligation_id
+    ]
+    if len(matches) != 1:
+        return planning_source
+    target_idx = matches[0]
+    projected_todos = [
+        ({**item, "status": "open", "done": False, "resume_when": None} if idx == target_idx else item)
+        for idx, item in enumerate(raw_todos)
+    ]
+    oracle_registry = registry_path
+    if (
+        canonical.get("goal_acceptance_oracle_observation_basis") is not None
+        and oracle_registry is not None
+        and not oracle_registry_is_source
+    ):
+        oracle_registry, _ = load_recommendation_source_goal(
+            oracle_registry,
+            goal_id,
+            registry=registry,
+        )
+    fields = observe_todo_acceptance(
+        canonical_todo_summary_fields(
+            projected_todos,
+            rollout_events=planning_source.events,
+            goal_acceptance_contract=canonical.get("goal_acceptance_contract"),
+            goal_acceptance_work_guards=canonical.get("goal_acceptance_work_guards"),
+        ),
+        canonical,
+        registry_path=oracle_registry,
+        goal_id=goal_id,
+    )
+    return RefreshPlanningSource(
+        planning_source.state_text,
+        planning_source.events,
+        dict(fields),
+        planning_source.canonical_snapshot,
+    )
 
 
 def _build_state_refresh_output_projections(
@@ -342,6 +407,7 @@ def refresh_state_run(
     task_lease_proof: Mapping[str, object] | None = None,
     allow_same_generation_lease_renewal: bool = False,
     validation_recovery_turn_instance_id: str | None = None,
+    staged_replan_successor_todo_id: str | None = None,
 ) -> dict[str, object]:
     """Validate, qualify, and persist (or preview) one ``refresh-state`` run."""
     safe_goal_id = validate_goal_id_path_segment(goal_id)
@@ -363,6 +429,13 @@ def refresh_state_run(
         raise ValueError("--replan-obligation-id is not a valid typed obligation id")
     if todo_id and normalized_replan_obligation_id:
         raise ValueError("--replan-obligation-id cannot be combined with --todo-id")
+    if staged_replan_successor_todo_id is not None:
+        if dry_run:
+            raise ValueError("staged replan successor projection is valid only on commit")
+        if not normalized_replan_obligation_id or not normalized_agent_id:
+            raise ValueError(
+                "staged replan successor projection requires --agent-id and --replan-obligation-id"
+            )
     if normalized_agent_id:
         validate_public_safe_text("agent_id", normalized_agent_id)
     if normalized_agent_lane:
@@ -472,6 +545,22 @@ def refresh_state_run(
                 goal_id=goal_id, agent_id=normalized_agent_id, todo_id=todo_id,
                 turn_instance_id=turn_instance_id, prepared_source=prepared_explore_source,
             )
+        def _load_planning_source(*ps_args: object, **ps_kwargs: object) -> RefreshPlanningSource:
+            ps_source = load_refresh_planning_source(*ps_args, **ps_kwargs)
+            if staged_replan_successor_todo_id is not None and not dry_run:
+                assert normalized_replan_obligation_id is not None
+                return _project_staged_replan_successor_planning_source(
+                    ps_source,
+                    goal_id=safe_goal_id,
+                    agent_id=normalized_agent_id,
+                    replan_obligation_id=normalized_replan_obligation_id,
+                    staged_todo_id=staged_replan_successor_todo_id,
+                    registry_path=ps_kwargs.get("registry_path"),
+                    oracle_registry_is_source=bool(ps_kwargs.get("oracle_registry_is_source")),
+                    registry=ps_kwargs.get("registry") or registry,
+                )
+            return ps_source
+
         normalized_next_action = normalize_next_action_text(next_action) if next_action else None
         goal_context = load_and_validate_goal_context(
             registry=registry, registry_path=registry_path, runtime_root=runtime_root,
@@ -479,7 +568,7 @@ def refresh_state_run(
             next_action=next_action, normalized_next_action=normalized_next_action,
             normalized_agent_id=normalized_agent_id, settlement_readback=admission.settlement_readback,
             goal_acceptance_preview=goal_acceptance_preview, research_write_guard=research_write_guard,
-            load_refresh_planning_source_fn=load_refresh_planning_source,
+            load_refresh_planning_source_fn=_load_planning_source,
             registered_agents_fn=registered_agents_for_goal,
         )
         if not normalized_progress_scope:
@@ -600,7 +689,7 @@ def refresh_state_run(
                 )
                 if current_goal is None:
                     raise ValueError("Next Action source Goal disappeared; reread status")
-                current_planning = load_refresh_planning_source(
+                current_planning = _load_planning_source(
                     runtime_root, safe_goal_id, goal_context.resolved_state_file,
                     require_display=False, registry_path=goal_context.next_action_source_registry,
                     state_text=current_text, oracle_registry_is_source=True,
@@ -678,6 +767,7 @@ def refresh_state_run(
                 if admission.settlement_readback is not None:
                     persist_external_delivery_pause(admission.settlement_readback, runtime_root, goal_ref=goal_ref)
                 generated_at = qualification.generated_at
+                mark_todo_stride_meta_goal_source(index_path, index_record)
                 runs_dir.mkdir(parents=True, exist_ok=True)
                 json_path, markdown_path = reserve_unique_run_paths(runs_dir, generated_at)
                 index_record["json_path"] = str(json_path)

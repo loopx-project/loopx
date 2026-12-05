@@ -173,6 +173,13 @@ def test_latest_openviking_uri_contract_rejects_legacy_agent_writes():
     assert scope.actor_scope_id == "goal-one-pilot"
 
 
+def _pilot_context_provider(runner, *, actor_peer_id):
+    return OpenVikingContextProvider(
+        actor_peer_id=actor_peer_id,
+        runner=runner,
+    )
+
+
 def test_peer_scope_actor_mismatch_is_rejected_before_provider_call(tmp_path: Path):
     source = tmp_path / "reward.json"
     source.write_text("{}\n", encoding="utf-8")
@@ -182,10 +189,7 @@ def test_peer_scope_actor_mismatch_is_rejected_before_provider_call(tmp_path: Pa
         calls.append(command)
         return subprocess.CompletedProcess(command, 0, "{}")
 
-    provider = OpenVikingContextProvider(
-        actor_peer_id="goal-one-pilot",
-        runner=runner,
-    )
+    provider = _pilot_context_provider(runner, actor_peer_id="goal-one-pilot")
     with pytest.raises(ValueError, match="must match"):
         provider.sync(
             namespace="reward_memory",
@@ -226,10 +230,7 @@ def test_private_preview_checks_latest_cli_without_writing(tmp_path: Path):
         assert operation == "ls"
         return subprocess.CompletedProcess(command, 0, '{"items":[]}')
 
-    result = OpenVikingContextProvider(
-        actor_peer_id=actor,
-        runner=runner,
-    ).sync(
+    result = _pilot_context_provider(runner, actor_peer_id=actor).sync(
         namespace="reward_memory",
         resources=[(str(source), target)],
         timeout_seconds=30,
@@ -280,10 +281,7 @@ def test_private_preview_accepts_typed_missing_parent_for_content_create(
             ),
         )
 
-    result = OpenVikingContextProvider(
-        actor_peer_id=actor,
-        runner=runner,
-    ).sync(
+    result = _pilot_context_provider(runner, actor_peer_id=actor).sync(
         namespace="reward_memory",
         resources=[(str(source), target)],
         timeout_seconds=30,
@@ -332,10 +330,7 @@ def test_private_preview_does_not_treat_permission_denied_as_missing_parent(
             ),
         )
 
-    result = OpenVikingContextProvider(
-        actor_peer_id=actor,
-        runner=runner,
-    ).sync(
+    result = _pilot_context_provider(runner, actor_peer_id=actor).sync(
         namespace="reward_memory",
         resources=[(str(source), target)],
         timeout_seconds=30,
@@ -382,10 +377,7 @@ def test_private_execute_uses_content_write_and_exact_readback(tmp_path: Path):
         written = True
         return subprocess.CompletedProcess(command, 0, '{"status":"ok"}')
 
-    result = OpenVikingContextProvider(
-        actor_peer_id=actor,
-        runner=runner,
-    ).sync(
+    result = _pilot_context_provider(runner, actor_peer_id=actor).sync(
         namespace="reward_memory",
         resources=[(str(source), target)],
         timeout_seconds=30,
@@ -410,10 +402,7 @@ def test_private_peer_scope_requires_current_cli_generation(tmp_path: Path):
         output = "openviking 0.4.9" if operation == "--version" else "{}"
         return subprocess.CompletedProcess(command, 0, output)
 
-    result = OpenVikingContextProvider(
-        actor_peer_id=actor,
-        runner=runner,
-    ).sync(
+    result = _pilot_context_provider(runner, actor_peer_id=actor).sync(
         namespace="reward_memory",
         resources=[
             (
@@ -444,10 +433,7 @@ def test_private_peer_scope_requires_current_server_contract(tmp_path: Path):
             pytest.fail("server version incompatibility must stop before data access")
         return subprocess.CompletedProcess(command, 0, output)
 
-    result = OpenVikingContextProvider(
-        actor_peer_id=actor,
-        runner=runner,
-    ).sync(
+    result = _pilot_context_provider(runner, actor_peer_id=actor).sync(
         namespace="reward_memory",
         resources=[
             (

@@ -413,3 +413,156 @@ def test_native_input_paginates_with_step_offset_from_tail(tmp_path, monkeypatch
     result = runtime._native_input(bound(tmp_path), text)
     assert result is not None and result[1:] == ("CASCADE_RUN_STATUS_IDLE", 140)
     assert step_offsets == [12, 72, 132]
+
+
+def test_native_input_uses_extended_timeout_for_large_trajectories(tmp_path, monkeypatch):
+    from loopx.capabilities.native_chat import antigravity_adapter as provider
+
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:1234")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "synthetic-token")
+    timeouts: list[tuple[str, object]] = []
+    text = "Continue large resident session"
+    steps = [
+        {
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {"createdAt": "2026-01-01T00:05:00Z"},
+            "userInput": {"userResponse": text},
+        }
+    ]
+
+    def read(_url, _token, method, _payload, **kwargs):
+        timeouts.append((method, kwargs.get("timeout")))
+        if method == "GetCascadeTrajectorySteps":
+            return {"steps": steps}
+        return {
+            "trajectory": {"cascadeId": "native-chat"},
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "numTotalSteps": len(steps),
+        }
+
+    monkeypatch.setattr(provider, "_rpc_post", read)
+    result = runtime._native_input(bound(tmp_path), text)
+    assert result is not None
+    assert [m for m, _ in timeouts] == [
+        "GetCascadeTrajectory",
+        "GetCascadeTrajectorySteps",
+        "GetCascadeTrajectory",
+    ]
+    assert all(isinstance(t, (int, float)) and t >= 5.0 for _, t in timeouts)
+
+
+def _install_conversation_hooks(path, *, agent_id, conversation_id, execute):
+    return _merge_managed_hooks_json(
+        config_path=path,
+        cli_bin="loopx",
+        goal_id="g1",
+        agent_id=agent_id,
+        conversation_id=conversation_id,
+        uninstall=False,
+        execute=execute,
+        resolve_local_executable=False,
+    )
+
+
+def _preview_hook_removal(path, *, conversation_id, execute):
+    return _merge_managed_hooks_json(
+        config_path=path,
+        cli_bin="loopx",
+        conversation_id=conversation_id,
+        uninstall=True,
+        execute=execute,
+        resolve_local_executable=False,
+    )
+
+
+def test_hooks_multi_session_upsert_legacy_upgrade_and_per_session_uninstall(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
+    path = tmp_path / "hooks.json"
+    personal = {"Stop": [{"type": "command", "command": "echo '{}'"}]}
+    path.write_text(json.dumps({"personal-hook": personal}), encoding="utf-8")
+
+    # 1. Bind session A, then session B -> both Stop entries coexist in hooks.json and marker.
+    assert (
+        _install_conversation_hooks(path, agent_id="a1", conversation_id="conv-alpha", execute=True)
+        == "written"
+    )
+    assert (
+        _install_conversation_hooks(path, agent_id="a2", conversation_id="conv-beta", execute=True)
+        == "written"
+    )
+    hooks = json.loads(path.read_text(encoding="utf-8"))
+    assert hooks["personal-hook"] == personal
+    assert hooks["loopx"]["enabled"] is True
+    assert len(hooks["loopx"]["Stop"]) == 2
+    assert "--conversation-id conv-alpha" in hooks["loopx"]["Stop"][0]["command"]
+    assert "--conversation-id conv-beta" in hooks["loopx"]["Stop"][1]["command"]
+
+    # 2. Unbound global refresh (no conversation_id) preserves bound sessions.
+    assert (
+        _merge_managed_hooks_json(
+            config_path=path,
+            cli_bin="loopx",
+            uninstall=False,
+            execute=True,
+            resolve_local_executable=False,
+        )
+        == "unchanged"
+    )
+
+    # 3. Simulated legacy loopx.agy_goal_mode entry alongside sibling loopx.hosts.agy entry
+    #    and stale marker cleanly upgrades session A while keeping session B verbatim.
+    sibling_cmd = hooks["loopx"]["Stop"][1]["command"]
+    hooks["loopx"]["Stop"][0]["command"] = (
+        "/old/0.15.9/bin/python -E -P -m loopx.agy_goal_mode.host_runtime "
+        "stop-hook --cli-bin loopx --goal-id g1 --agent-id a1 --conversation-id conv-alpha"
+    )
+    path.write_text(json.dumps(hooks), encoding="utf-8")
+    assert (
+        _install_conversation_hooks(path, agent_id="a1", conversation_id="conv-alpha", execute=False)
+        == "would_write"
+    )
+    assert (
+        _install_conversation_hooks(path, agent_id="a1", conversation_id="conv-alpha", execute=True)
+        == "written"
+    )
+    upgraded = json.loads(path.read_text(encoding="utf-8"))
+    assert len(upgraded["loopx"]["Stop"]) == 2
+    assert "loopx.hosts.agy.host_runtime" in upgraded["loopx"]["Stop"][0]["command"]
+    assert "--conversation-id conv-alpha" in upgraded["loopx"]["Stop"][0]["command"]
+    assert upgraded["loopx"]["Stop"][1]["command"] == sibling_cmd
+
+    # 4. Per-session uninstall removes only session A, then removing B retires loopx cleanly.
+    assert (
+        _preview_hook_removal(path, conversation_id="conv-alpha", execute=False)
+        == "would_retire"
+    )
+    assert (
+        _preview_hook_removal(path, conversation_id="conv-alpha", execute=True)
+        == "retired"
+    )
+    after_a = json.loads(path.read_text(encoding="utf-8"))
+    assert [h["command"] for h in after_a["loopx"]["Stop"]] == [sibling_cmd]
+    assert (
+        _preview_hook_removal(path, conversation_id="conv-alpha", execute=True)
+        == "absent"
+    )
+    assert (
+        _preview_hook_removal(path, conversation_id="conv-beta", execute=True)
+        == "retired"
+    )
+    assert json.loads(path.read_text(encoding="utf-8")) == {"personal-hook": personal}
+    assert not (tmp_path / ANTIGRAVITY_HOOKS_MARKER_NAME).exists()
+
+    # 5. Custom user-authored entry under `loopx` fails closed without overwriting.
+    custom = {
+        "loopx": {"enabled": True, "Stop": [{"type": "command", "command": "echo '{}'"}]}
+    }
+    path.write_text(json.dumps(custom), encoding="utf-8")
+    assert (
+        _install_conversation_hooks(path, agent_id="a1", conversation_id="conv-alpha", execute=True)
+        == "skipped_user_owned_hooks_entry"
+    )
+    assert json.loads(path.read_text(encoding="utf-8")) == custom

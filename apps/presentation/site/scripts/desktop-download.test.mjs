@@ -58,37 +58,69 @@ test("foreign URL, absent digest, duplicate asset and checksum mismatch are unav
   }
 });
 
-test("inventory is paginated; API credentials never reach manifest redirects", async () => {
-  const requests = [];
-  const request = async (url, options) => {
-    requests.push({ url, options });
-    if (url.includes("api.github.com")) {
-      assert.equal(options.headers.Authorization, "Bearer synthetic-token");
-      return Response.json(url.endsWith("page=1")
-        ? Array.from({ length: 100 }, () => ({ tag_name: "plugin-v100.0.0" })) : [newest.release]);
+const tagRefs = "https://api.github.com/repos/loopx-project/loopx/git/matching-refs/tags/v";
+const releaseByTag = "https://api.github.com/repos/loopx-project/loopx/releases/tags/";
+const refs = tags => tags.map(tag => ({ ref: `refs/tags/${tag}` }));
+// Synthetic GitHub API: one complete tag listing, releases by tag, manifests.
+function github({ tags, releases = [], requests = [], token }) {
+  return async (url, options) => {
+    requests.push(url);
+    if (url.startsWith("https://api.github.com/")) {
+      assert.equal(options.headers.Authorization, token && `Bearer ${token}`);
+      if (url === tagRefs) return Response.json(refs(tags));
+      const release = releases.find(f => url === releaseByTag + f.release.tag_name);
+      return release ? Response.json(release.release) : new Response("", { status: 404 });
     }
     assert.equal(options.headers, undefined);
-    return new Response(newest.body);
+    const owner = releases.find(f => url === `${origin}/${f.release.tag_name}/DESKTOP-SHA256SUMS`);
+    return owner ? new Response(owner.body) : new Response("", { status: 404 });
   };
+}
+
+test("one complete tag listing; API credentials never reach manifest redirects", async () => {
+  // matching-refs returns every match at once, so 100+ tags must not be read as a partial page.
+  const requests = [];
+  const tags = [...Array.from({ length: 150 }, (_, i) => `v0.0.${i}-rc.1`), "v1.4.0"];
+  const request = github({ token: "synthetic-token", requests, releases: [newest], tags });
   assert.equal((await fetchLatestDesktopDownload({ token: "synthetic-token", request })).version, "1.4.0");
-  assert.equal(requests.length, 3);
+  assert.deepEqual(requests, [tagRefs, `${releaseByTag}v1.4.0`, `${origin}/v1.4.0/DESKTOP-SHA256SUMS`]);
+});
+
+test("highest complete stable tag wins; missing or incomplete newer releases fall back", async () => {
+  const a = fixture("1.9.0"), b = fixture("1.10.0"), partial = copy(fixture("1.11.0"));
+  partial.release.assets = partial.release.assets.filter(asset => !asset.name.endsWith(".msi"));
+  const requests = [];
+  const request = github({ requests, releases: [a, older, b, partial],
+    tags: ["v1.9.0", "v1.3.1", "v1.12.0", "v1.11.0", "v1.10.0", "v2.0.0-rc.1", "vnext"] });
+  assert.deepEqual(await fetchLatestDesktopDownload({ request }),
+    { version: "1.10.0", url: `${origin}/v1.10.0/LoopX.app.zip` });
+  // v1.12.0 has no release and v1.11.0 is incomplete; lower versions are never read.
+  assert.deepEqual(requests.filter(url => url.startsWith(releaseByTag)),
+    ["v1.12.0", "v1.11.0", "v1.10.0"].map(tag => releaseByTag + tag));
+});
+
+test("a repeated tag ref means the listing is incomplete", async () => {
+  const requests = [];
+  const request = github({ requests, releases: [newest], tags: ["v1.4.0", "v1.3.1", "v1.4.0"] });
+  await assert.rejects(fetchLatestDesktopDownload({ request }), /inventory is incomplete.*repeated a ref/);
+  assert.deepEqual(requests, [tagRefs]);
 });
 
 test("API failure, missing complete release and inaccessible manifest fail publication", async () => {
-  for (const status of [403, 429, 500]) {
+  for (const status of [403, 404, 429, 500]) {
     await assert.rejects(fetchLatestDesktopDownload({ request: async () => new Response("", { status }) }), /inventory failed/);
   }
   await assert.rejects(fetchLatestDesktopDownload({ request: async () => { throw Error("network unavailable"); } }), /inventory request failed/);
   await assert.rejects(fetchLatestDesktopDownload({ request: async () => new Response("invalid JSON") }), /read as JSON/);
+  await assert.rejects(fetchLatestDesktopDownload({ request: async () => Response.json({ message: "broken API" }) }), /must be an array/);
   await assert.rejects(resolveDesktopDownload({ message: "broken API" }, read([])), /must be an array/);
   await assert.rejects(resolveDesktopDownload([], read([])), /No complete stable/);
-  await assert.rejects(fetchLatestDesktopDownload({ request: async url => url.includes("api.github.com")
-    ? Response.json([newest.release]) : new Response("", { status: 404 }) }), /manifest download failed/);
-});
-
-test("truncated inventory cannot claim latest release", async () => {
-  await assert.rejects(fetchLatestDesktopDownload({ request: async () => Response.json(
-    Array.from({ length: 100 }, () => newest.release)) }), /exceeds 1,000/);
+  await assert.rejects(fetchLatestDesktopDownload({ request: github({ tags: ["v1.4.0"] }) }), /No complete stable/);
+  const listed = github({ releases: [newest], tags: ["v1.4.0"] });
+  await assert.rejects(fetchLatestDesktopDownload({ request: async (url, options) => url.includes("api.github.com")
+    ? listed(url, options) : new Response("", { status: 404 }) }), /manifest download failed/);
+  const releaseError = async url => url === tagRefs ? Response.json(refs(["v1.4.0"])) : new Response("", { status: 500 });
+  await assert.rejects(fetchLatestDesktopDownload({ request: releaseError }), /inventory failed \(HTTP 500\)/);
 });
 
 test("only successful trusted public desktop publication triggers the release refresh", () => {

@@ -1,6 +1,6 @@
 import {planTodoCreationPriority} from "../todos/priority.ts";
 import {planMonitorSchedule} from "../todos/monitor_metadata.ts";
-import {AUTHORITY_SOURCE_CHANGED, uncheckedAuthoritySource, type AuthoritySourceCheck} from "./authority_source.ts";
+import {AUTHORITY_SOURCE_CHANGED, requireReviewedRegistrySha256, uncheckedAuthoritySource, type AuthoritySourceCheck} from "./authority_source.ts";
 import type { JsonObject } from "../effect_program.ts";
 import {CoordinationCommandReceipt} from "./command_receipt.ts";
 import type { AuthorityStore } from "./authority_store.ts";
@@ -35,6 +35,8 @@ export interface CoordinationTodoCreateInput {
   readonly operation_id: string;
   readonly dry_run: boolean;
   readonly expected_provider_revision?: string;
+  readonly observed_at?: string;
+  readonly expected_registry_sha256?: string;
   readonly now: Date;
 }
 
@@ -93,6 +95,9 @@ function normalizeCreateInput(rawInput: CoordinationTodoCreateInput,
   if (input.expected_provider_revision !== undefined) {
     requireAuthorityStoreId(input.expected_provider_revision, "expected provider revision");
   }
+  if (input.expected_registry_sha256 !== undefined) {
+    requireReviewedRegistrySha256(input.expected_registry_sha256);
+  }
   if (todo.status === "done" || todo.archive_state !== "active") {
     throw new AuthorityStoreProtocolError(
       "Todo create requires an active record that is not already done",
@@ -120,7 +125,7 @@ function semanticDuplicateResult(
   cursor: unknown,
   identityDescription = "role/text",
 ): CoordinationTodoCreateResult {
-  const ignored = new Set(["schema_version", "todo_id", "created_by", "last_actor_agent_id", "updated_at"]);
+  const ignored = new Set(["schema_version", "todo_id", "created_by", "last_actor_agent_id", "created_at", "updated_at"]);
   const mismatch = Object.entries(todo).find(([field, value]) =>
     !ignored.has(field) && !(
       // The legacy Markdown read model omits an empty capabilities list;
@@ -161,6 +166,7 @@ function createCandidate(
     schema_version: TODO_DOMAIN_ITEM_SCHEMA,
     created_by: input.actor_agent_id,
     last_actor_agent_id: input.actor_agent_id,
+    created_at: input.observed_at ?? input.now.toISOString(),
     updated_at: input.now.toISOString().replace(/\.\d{3}Z$/u, "Z"),
   };
   if (priority.priority === null) { delete candidate.priority; delete candidate.title; }
@@ -259,6 +265,8 @@ export async function executeCoordinationTodoCreate(
     dry_run: input.dry_run,
     ...(input.expected_provider_revision === undefined ? {} :
       {expected_provider_revision: input.expected_provider_revision}),
+    ...(input.expected_registry_sha256 === undefined ? {} :
+      {expected_registry_sha256: input.expected_registry_sha256}),
   });
   const receipt = createReceipt(input, requestSha);
   const existing = await receipt.read(store);

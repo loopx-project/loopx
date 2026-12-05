@@ -10,7 +10,7 @@ from ..quota.blocked_transition_notice import blocked_priority_fallback_owner_re
 from ..quota.effective_action import EffectiveAction
 from ..quota.effect_program import required_environment_arg
 from ..quota.execution_preparation import attach_interaction_execution_preparation
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
 from ...install_contract import render_host_cli_command
 
@@ -1675,6 +1675,7 @@ def _interaction_fallback_policy_required(payload: Mapping[str, object], *, mode
     } or bool(payload.get("blocked_priority_fallback"))
 
 
+@effect_runtime_request_scope()
 def unadmitted_action_selection(payload: dict[str, object]) -> bool:
     """Use the same current-obligation facts as interaction and CLI preflight."""
     qualification = payload.get("action_selection_qualification")
@@ -1694,6 +1695,7 @@ def unadmitted_action_selection(payload: dict[str, object]) -> bool:
     )
 
 
+@effect_runtime_request_scope()
 def _build_interaction_contract_projection(
     payload: dict[str, object],
     *,

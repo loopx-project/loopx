@@ -4,9 +4,11 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+from ..effect_runtime import effect_runtime_request_scope
 from .replan_semantics_codec import project_replan_semantics
 
 
+@effect_runtime_request_scope()
 def receipt_bound_lifecycle_candidate(
     *,
     selected_obligation_id: str,
@@ -48,6 +50,7 @@ def attach_receipt_replan_context(
     goal_acceptance_contract: Mapping[str, Any] | None,
     todo_items: Iterable[Mapping[str, Any]] | None = None,
     receipt_bound_replan_obligation_id: str | None = None,
+    preferred_todo_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Build the context for the current review and the exact lifecycle source."""
     from .progress_observation import build_replan_context
@@ -75,7 +78,7 @@ def attach_receipt_replan_context(
             obligation, goal_id=goal_id, agent_id=agent_id, newest_first_runs=(),
             source_status=source_status,
             explore_context=explore_context, goal_acceptance_contract=goal_acceptance_contract,
-            todo_items=todos,
+            todo_items=todos, preferred_todo_id=preferred_todo_id,
         )
     if lifecycle_candidate:
         lifecycle_candidate["obligation"]["replan_context"] = lifecycle_candidate["source_obligation"]["replan_context"]

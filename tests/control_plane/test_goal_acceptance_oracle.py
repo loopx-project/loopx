@@ -8,6 +8,15 @@ import pytest
 from test_goal_acceptance_cli import acceptance_goal as acceptance_goal
 
 
+def _export_oracle(*, source_id, input_refs):
+    return {
+        "kind": "owner_pinned_oracle",
+        "source_id": source_id,
+        "input_refs": input_refs,
+        "output_refs": ["artifact.txt"],
+    }
+
+
 def test_owner_pinned_oracle_binds_actual_versions_and_withdraws_stale_evidence(
     acceptance_goal,
 ):
@@ -24,12 +33,7 @@ def test_owner_pinned_oracle_binds_actual_versions_and_withdraws_stale_evidence(
     row["validation_files"] = [
         {"path": "check.py", "sha256": hashlib.sha256(checker.read_bytes()).hexdigest()}
     ]
-    row["oracle"] = {
-        "kind": "owner_pinned_oracle",
-        "source_id": "export-checker",
-        "input_refs": ["input.txt"],
-        "output_refs": ["artifact.txt"],
-    }
+    row["oracle"] = _export_oracle(source_id="export-checker", input_refs=["input.txt"])
     document.write_text(json.dumps(raw))
     initial = cli("inspect")[1]
     code, configured = cli(
@@ -129,12 +133,7 @@ def test_oracle_http_owner_journey_uses_same_real_authority(acceptance_goal):
                     "sha256": hashlib.sha256(checker.read_bytes()).hexdigest(),
                 }
             ],
-            oracle={
-                "kind": "owner_pinned_oracle",
-                "source_id": "http-owner-checker",
-                "input_refs": [],
-                "output_refs": ["artifact.txt"],
-            },
+            oracle=_export_oracle(source_id="http-owner-checker", input_refs=[]),
         )
         config = {
             "action": "configure",
@@ -234,12 +233,7 @@ def test_oracle_rejects_changed_or_missing_files_and_timeout(acceptance_goal, ch
                 "sha256": hashlib.sha256(checker.read_bytes()).hexdigest(),
             }
         ],
-        oracle={
-            "kind": "owner_pinned_oracle",
-            "source_id": "owner-checker",
-            "input_refs": ["input.txt"],
-            "output_refs": ["artifact.txt"],
-        },
+        oracle=_export_oracle(source_id="owner-checker", input_refs=["input.txt"]),
     )
     document.write_text(json.dumps(doc))
     before = cli("inspect")[1]
@@ -282,12 +276,7 @@ def test_pinned_file_argument_is_not_an_executed_checker(acceptance_goal):
                 "sha256": hashlib.sha256(checker.read_bytes()).hexdigest(),
             }
         ],
-        oracle={
-            "kind": "owner_pinned_oracle",
-            "source_id": "rejecting-checker",
-            "input_refs": [],
-            "output_refs": ["artifact.txt"],
-        },
+        oracle=_export_oracle(source_id="rejecting-checker", input_refs=[]),
     )
     document.write_text(json.dumps(raw))
     before = cli("inspect")[1]
@@ -342,12 +331,7 @@ def test_pinned_direct_executable_checker_runs_from_snapshot(acceptance_goal):
                 "sha256": hashlib.sha256(checker.read_bytes()).hexdigest(),
             }
         ],
-        oracle={
-            "kind": "owner_pinned_oracle",
-            "source_id": "direct-checker",
-            "input_refs": [],
-            "output_refs": ["artifact.txt"],
-        },
+        oracle=_export_oracle(source_id="direct-checker", input_refs=[]),
     )
     document.write_text(json.dumps(raw))
     before = cli("inspect")[1]

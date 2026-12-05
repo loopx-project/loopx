@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import json
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
 from typing import Any
 
-from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
-from .epoch_prefetch import reset_failed_turn_journal_with_epoch_metadata
+from ...file_lock import LOCK_HOLDER_DEAD, LOCK_HOLDER_RELEASED, lock_holder_liveness
+from ...runtime import validate_goal_id_path_segment
+from .decision_capture import stage_turn_decision_capture
+from .execution_readback import project_codex_role_observation
+from .journal_store import load_turn_journal, project_host_attempt_usage, turn_journal_path
+from .replan_successor import is_todoless_autonomous_replan_plan
 from .session_recovery import (
     SessionBindingResolver,
     assess_failed_turn_retry_request,
 )
-from .turn_contract_generated import LoopXTurnResultKind
 from .turn_journal_runtime import interpret_turn_journal_projection
 
 
@@ -67,6 +73,9 @@ def assess_existing_turn_recovery(
                 session_binding_resolver=session_binding_resolver,
             )
         )
+        remediation = host_result_contract_retry_remediation(journal)
+        if remediation:
+            resolved_request["retry_remediation"] = remediation
     inspection = interpret_turn_journal_projection(
         journal,
         goal_id=goal_id,
@@ -84,6 +93,152 @@ def assess_existing_turn_recovery(
         request=resolved_request,
         error=resolved_error,
     )
+
+
+def assess_locked_turn_recovery(
+    journal: Mapping[str, Any], request: Mapping[str, Any], *,
+    goal_id: str, agent_id: str, turn_key: str, retry_failed: bool,
+    session_binding_resolver: SessionBindingResolver | None,
+    recover_original_result: Callable[[], bool],
+) -> tuple[TurnRecoveryAssessment, bool]:
+    """Reassess under the caller's journal lock after an original result is proven."""
+    assess = partial(assess_existing_turn_recovery, journal, request,
+        goal_id=goal_id, agent_id=agent_id, turn_key=turn_key, retry_failed=retry_failed,
+        session_binding_resolver=session_binding_resolver)
+    assessment = assess()
+    if assessment.decision.get("reason") == "host_outcome_unknown" and recover_original_result():
+        return assess(), True
+    return assessment, False
+
+
+def inspect_loopx_turn_journal(
+    runtime_root: Path,
+    *,
+    goal_id: str,
+    agent_id: str,
+    turn_key: str,
+    retry_failed: bool = False,
+    session_binding_resolver: SessionBindingResolver | None = None,
+    require_decision_capture: bool = False,
+    controller_attachment: tuple[Path, str] | None = None,
+) -> dict[str, object]:
+    """Inspect one canonical Turn journal without granting execution authority."""
+
+    from .executor import build_loopx_turn_host_request
+
+    safe_goal_id = validate_goal_id_path_segment(goal_id)
+    if not agent_id or agent_id != agent_id.strip():
+        raise ValueError("agent_id must be a non-empty exact identity")
+    path = turn_journal_path(
+        runtime_root,
+        goal_id=safe_goal_id,
+        turn_key=turn_key,
+    )
+    try:
+        # Execution retains the mutation lock while the Host is running.
+        journal = load_turn_journal(path)
+        if journal is None:
+            raise ValueError("LoopX Turn journal does not exist")
+
+        request: dict[str, Any] = {}
+        session_check = None
+        recovery_error = None
+        assess_session = True
+        if retry_failed and journal.get("status") == "failed":
+            plan = journal.get("plan")
+            if isinstance(plan, Mapping):
+                try:
+                    request = build_loopx_turn_host_request(plan)
+                except (TypeError, ValueError) as exc:
+                    assess_session = False
+                    recovery_error = ValueError("failed-Turn Host request is invalid")
+                    session_check = {
+                        "kind": "host_session_binding",
+                        "outcome": "failed",
+                        "reason": "host_request_invalid",
+                    }
+                    recovery_error.__cause__ = exc
+
+        assessment = assess_existing_turn_recovery(
+            journal,
+            request,
+            goal_id=safe_goal_id,
+            agent_id=agent_id,
+            turn_key=turn_key,
+            retry_failed=retry_failed,
+            session_binding_resolver=session_binding_resolver,
+            assess_session=assess_session,
+            session_recovery_check=session_check,
+            recovery_error=recovery_error,
+        )
+        if controller_attachment is not None:
+            from .codex_role_continuity import require_original_controller_attachment
+
+            if assessment.inspection.get("journal_consistent") is not True:
+                raise ValueError("Cannot attach to an inconsistent Turn journal")
+            registry_path, session_id = controller_attachment
+            registry_path = registry_path.expanduser().resolve()
+            input_enabled = journal["plan"]["host"].get("codex_role_operator_input") is True
+            registry_bytes = registry_path.read_bytes() if input_enabled else None
+            require_original_controller_attachment(
+                journal, runtime_root=runtime_root, registry_path=registry_path,
+                goal_id=safe_goal_id, session_id=session_id,
+            )
+            if registry_bytes is not None:
+                from ...registry import find_registry_goal
+                from ..effect_runtime import effect_runtime_result
+                from ..goals.activation import goal_activation_state
+                from ..goals.activation_service import goal_activation_source_fingerprint
+                from ..projects.registry_codec import decode_project_registry
+
+                if registry_path.read_bytes() != registry_bytes:
+                    raise ValueError("Goal registration changed during the Controller read")
+                goal = find_registry_goal(decode_project_registry(registry_bytes), safe_goal_id)
+                if goal is not None:
+                    assessment.inspection["controller_goal_activation"] = {
+                        "state": goal_activation_state(goal).value,
+                        "title": goal.get("display_name") or goal.get("title") or safe_goal_id,
+                        "source_fingerprint": goal_activation_source_fingerprint(
+                            goal_id=safe_goal_id, source_registry=registry_path, source_bytes=registry_bytes,
+                        ),
+                    }
+                assessment.inspection["controller_input_enabled"] = True
+                if assessment.inspection.get("journal_status") == "in_progress":
+                    holder, _ = lock_holder_liveness(path)
+                    if holder in {LOCK_HOLDER_DEAD, LOCK_HOLDER_RELEASED}:
+                        assessment.inspection["controller_execution_lost"] = True
+                inbox = effect_runtime_result("turn_journal.controller_input.project", {
+                    "journal_path": str(path), "turn_key": turn_key, "include_text": True,
+                })
+                if inbox.get("input") is not None:
+                    assessment.inspection["controller_input"] = inbox["input"]
+                assessment.inspection["controller_inputs"] = inbox["inputs"]
+                assessment.inspection["controller_input_has_capacity"] = inbox["has_capacity"]
+        if (require_decision_capture
+                and assessment.decision.get("action") == "continue"
+                and assessment.decision.get("reinvoke_host") is True):
+            # Use dispatch's read-only check only when recovery needs Host
+            # input. Stored results and terminal replay need no new input.
+            try:
+                stage_turn_decision_capture(
+                    journal["plan"], journal_path=path,
+                    decision=None, existing_journal=True,
+                )
+            except json.JSONDecodeError:
+                raise ValueError("Turn decision capture contains malformed JSON") from None
+            except OSError:
+                raise ValueError("Turn decision capture could not be read") from None
+        inspected = assessment.inspection
+        if inspected.get("journal_consistent") is True:
+            inspected.update(project_codex_role_observation(journal, journal["plan"]))
+            host_usage = project_host_attempt_usage(journal)
+            if host_usage is not None:
+                inspected["host_attempt_usage"] = host_usage
+        return inspected
+    except json.JSONDecodeError:
+        raise ValueError("LoopX Turn journal contains malformed JSON") from None
+    except OSError:
+        raise ValueError("LoopX Turn journal could not be read") from None
 
 
 def require_turn_recovery_continuation(
@@ -104,6 +259,102 @@ def require_turn_recovery_continuation(
             "downstream effects before retrying. Preserve the original Turn journal."
         )
     raise TurnRecoveryBlockedError(assessment.decision, message)
+
+
+def _is_autonomous_replan_plan(plan: Mapping[str, Any]) -> bool:
+    if is_todoless_autonomous_replan_plan(plan):
+        return True
+    tx = plan.get("transaction")
+    settlement = tx.get("settlement_plan") if isinstance(tx, Mapping) else None
+    identity = settlement.get("identity") if isinstance(settlement, Mapping) else None
+    return isinstance(identity, Mapping) and identity.get("binding_kind") == "autonomous_replan"
+
+
+def _redact_remediation_detail(raw: object, *, limit: int = 240) -> str:
+    from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
+    from ..runtime.public_safety import PUBLIC_SAFE_LOCAL_PATH_PATTERNS, compact_text
+
+    text = str(raw or "").strip()
+    for pattern in PUBLIC_SAFE_LOCAL_PATH_PATTERNS:
+        text = pattern.sub("<local-path-redacted>", text)
+    if classify_private_text(text, categories=TEXT_OWNER_CATEGORIES, include_path_gaps=True):
+        return "private diagnostic omitted"
+    return compact_text(text, limit=limit)
+
+
+def host_result_contract_retry_remediation(
+    journal: Mapping[str, Any],
+) -> str | None:
+    """Return concise, redacted retry guidance when a prior Turn attempt failed."""
+    plan = journal.get("plan")
+    autonomous_replan = isinstance(plan, Mapping) and _is_autonomous_replan_plan(plan)
+
+    if journal.get("validation_stage") == "host_result_contract":
+        reason = str(journal.get("reason") or "").strip()
+        detail = f" ({_redact_remediation_detail(reason, limit=200)})" if reason else ""
+        if autonomous_replan:
+            if not (isinstance(plan, Mapping) and is_todoless_autonomous_replan_plan(plan)):
+                return None
+            return (
+                f"Prior host_result_contract failed on a Todo-less autonomous_replan Turn{detail}. "
+                "Set result_kind='replan_required' and supply a valid replan_successor_json "
+                "(mode='create_successor' with concise text <= 600 chars, or mode='settle_no_followup' "
+                "with agent_vision.state='no_followup' and path_delta.outcome='stop')."
+            )
+        return (
+            f"Prior host_result_contract failed{detail}. "
+            "Do not replay the rejected JSON unchanged: fix the rejected fields "
+            "before returning the JSON result. Replace absolute local paths in evidence "
+            "with workspace-relative paths or logical artifact labels."
+        )
+    receipt = journal.get("receipt")
+    failed_phase = receipt.get("failed_phase") if isinstance(receipt, Mapping) else None
+    task_validation = journal.get("task_validation")
+    if (
+        failed_phase == "validation"
+        or journal.get("validation_stage") == "task_postcondition"
+        or (isinstance(task_validation, Mapping) and task_validation.get("ok") is False)
+    ):
+        raw_summary = (
+            (task_validation.get("summary") if isinstance(task_validation, Mapping) else None)
+            or journal.get("reason")
+            or "independent task validation failed"
+        )
+        safe_summary = _redact_remediation_detail(raw_summary, limit=240)
+        if autonomous_replan:
+            return (
+                f"Prior autonomous_replan validation failed: {safe_summary}. "
+                "Fix the rejected fields (keep replan_successor_json.text <= 600 chars, and when "
+                "changing durable vision fields include path_delta with "
+                "schema_version='goal_path_delta_v0' and outcome='replan' or omit agent_vision_json)."
+            )
+        return (
+            f"Prior task validation failed: {safe_summary}. "
+            "Address the failing validation requirement before returning a completion or progress result."
+        )
+    settlement = journal.get("settlement_result")
+    failure = settlement.get("failure") if isinstance(settlement, Mapping) else None
+    if (
+        journal.get("result_kind") == "writeback_failed"
+        or failed_phase == "durable_writeback"
+        or (isinstance(failure, Mapping) and failure.get("step_kind") == "durable_writeback")
+    ):
+        raw_reason = (
+            (failure.get("reason") if isinstance(failure, Mapping) else None)
+            or journal.get("reason")
+            or "durable writeback rejected"
+        )
+        safe_reason = _redact_remediation_detail(raw_reason, limit=240)
+        if autonomous_replan:
+            return (
+                f"Prior autonomous_replan writeback was rejected: {safe_reason}. "
+                "Fix the rejected vision/path_delta or replan payload before retrying."
+            )
+        return (
+            f"Prior durable writeback was rejected: {safe_reason}. "
+            "Fix the rejected payload before retrying."
+        )
+    return None
 
 
 def build_turn_recovery_audit(
@@ -127,75 +378,3 @@ def build_turn_recovery_audit(
             "host_invoked": host_invoked,
         },
     }
-
-
-def inject_failed_turn_validation_remediation(
-    request: Mapping[str, Any],
-    journal: Mapping[str, Any],
-    *,
-    validation_reinvokes_host: bool,
-) -> dict[str, Any]:
-    """Attach public-safe retry remediation before clearing validation failure metadata."""
-
-    updated_request = dict(request)
-    if (
-        not validation_reinvokes_host
-        or journal.get("result_kind") != LoopXTurnResultKind.VALIDATION_FAILED.value
-    ):
-        return updated_request
-    attempt_no = int(journal.get("host_attempt_count") or 1)
-    prior_stage = str(journal.get("validation_stage") or "validation")
-    safe_stage = (
-        prior_stage
-        if prior_stage
-        and classify_private_text(prior_stage, categories=TEXT_OWNER_CATEGORIES) is None
-        else "validation"
-    )
-    raw_reason = " ".join(str(journal.get("reason") or "").split())[:240]
-    safe_reason = (
-        raw_reason
-        if raw_reason
-        and classify_private_text(raw_reason, categories=TEXT_OWNER_CATEGORIES) is None
-        else "prior Turn validation failed"
-    )
-    remediation = (
-        f"Retry remediation: prior attempt #{attempt_no} on this Turn failed "
-        f"{safe_stage} validation ({safe_reason}). Do NOT replay the rejected JSON "
-        "result verbatim. For host_result_contract private-looking-value errors, "
-        "replace any /tmp/..., /home/..., /Users/..., or /opt/... local paths, "
-        "file:// URLs, internal/private/loopback/metadata addresses, raw SSH "
-        "targets, or credential-like tokens in summary, recommended_action, "
-        "next_action, vision_unchanged_reason, work_evidence, and "
-        "validation_evidence with workspace-relative paths or logical artifact "
-        "names before returning the corrected JSON result (verified ordinary public "
-        "URLs required by the task remain allowed)."
-    )
-    updated_request["capability_instructions"] = [
-        *(updated_request.get("capability_instructions") or ()),
-        remediation,
-    ]
-    return updated_request
-
-
-def prepare_failed_turn_retry(
-    request: Mapping[str, Any],
-    journal: dict[str, Any],
-    *,
-    validation_reinvokes_host: bool,
-    completed_prefix: list[str],
-    epoch_metadata: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Inject validation retry remediation before resetting failed journal fields."""
-
-    updated_request = inject_failed_turn_validation_remediation(
-        request,
-        journal,
-        validation_reinvokes_host=validation_reinvokes_host,
-    )
-    reset_failed_turn_journal_with_epoch_metadata(
-        journal,
-        validation_reinvokes_host=validation_reinvokes_host,
-        completed_prefix=completed_prefix,
-        epoch_metadata=epoch_metadata,
-    )
-    return updated_request

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 if (process.argv.includes('--version')) { process.stdout.write('fixture 1.2.3\n'); process.exit(0); }
 // Antigravity ACP fixture plus the account-query and login CLI entry points.
-import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, symlinkSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { agyUsage } from './live-usage.mjs';
@@ -192,7 +192,13 @@ function runTurn(text) {
     result({ status: 'SUCCESS', response: reply });
     return;
   }
-  const body = text.replace(/<loochat-context>[\s\S]*?<\/loochat-context>/g, '').split(/<loochat-(?:coordination|team|tools|todo|progress)>/)[0].trim();
+  const body = text
+    .replace(/<loochat-context>[\s\S]*?<\/loochat-context>/g, '')
+    .replace(/<loochat-fork-anchor>[\s\S]*?<\/loochat-fork-anchor>/g, '')
+    .replace(/<loochat-forks>[\s\S]*?<\/loochat-forks>/g, '')
+    .split(/<loochat-(?:coordination|team|tools|todo|progress)>/)[0]
+    .trim();
+  const isForkContinuation = text.includes('<loochat-fork-anchor>');
   // FAKE_AGY_ADVANCE names a script file consumed one line per turn, in order: "wait:<what>[:<minutes>]"
   // ends the reply with a `[进度] 等外部` line, "doing:<note>" with `[进度] 进行中`, "review" / "blocked"
   // with their stages, "error:<message>" fails the turn, "plain:<text>" answers with no progress
@@ -229,7 +235,7 @@ function runTurn(text) {
     result({ status: 'ERROR', error: body.slice('provider-error:'.length).trim() });
     return;
   }
-  const exhaustTrigger = model !== 'claude-sonnet' && (body === 'quota-exhausted' || body.startsWith('[协作消息') && body.endsWith('quota-exhausted'));
+  const exhaustTrigger = !isForkContinuation && model !== 'claude-sonnet' && (body === 'quota-exhausted' || body.startsWith('[协作消息') && body.endsWith('quota-exhausted'));
   // FAKE_HANDOVER_EXHAUST_ONCE names a marker file of conversation ids: the quota error happens
   // once per conversation, so a test can watch the daemon retry the same ask after the "reset".
   // FAKE_HANDOVER_EXHAUST_DELAY_MS stalls the failure so a follow-up can queue behind it.
@@ -362,13 +368,40 @@ createInterface({ input: process.stdin }).on('line', async line => {
         }, 135);
         break;
       }
-      if (text.includes('run a command')) {
+      const fixtureApproval = text.startsWith('Review fixture metadata');
+      const partialApproval = text === 'Review fixture metadata (partial)';
+      if (fixtureApproval || text.includes('run a command')) {
         const id = ++approvalId;
+        const toolCall = fixtureApproval
+          ? { toolCallId: `fixture-read-${id}`, title: 'Review fixture metadata', kind: 'read', rawInput: { item: 'fixture' } }
+          : { toolCallId: `approval-command-${id}`, title: 'Run command' };
+        if (fixtureApproval) update({ sessionUpdate: 'tool_call', ...toolCall,
+          title: partialApproval ? 'Inspect fixture metadata' : toolCall.title, status: 'pending' });
         const answer = new Promise(resolve => approvals.set(id, resolve));
         out({ jsonrpc: '2.0', id, method: 'session/request_permission', params: { sessionId: conversation,
-          toolCall: { toolCallId: 'approval-command', title: 'Run command' },
+          toolCall: partialApproval ? { toolCallId: toolCall.toolCallId, title: toolCall.title } : toolCall,
           options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }, { optionId: 'reject', kind: 'reject_once', name: 'Reject' }] } });
-        const res = await answer;
+        const marker = join(process.cwd(), 'fixture-approval-step');
+        const timer = fixtureApproval ? setInterval(() => {
+          if (!existsSync(marker)) return;
+          const action = readFileSync(marker, 'utf8');
+          unlinkSync(marker);
+          if (action === 'complete') update({ sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId, status: 'completed' });
+          else if (action === 'withdraw') out({ jsonrpc: '2.0', method: '$/cancel_request', params: { requestId: id } });
+          else if (action === 'progress') update({ sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId, content: [] });
+          else if (action === 'partial-progress') update({ sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId,
+            kind: toolCall.kind, rawInput: toolCall.rawInput, status: 'in_progress' });
+          else if (action === 'other-tool') update({ sessionUpdate: 'tool_call_update', toolCallId: `other-fixture-${id}`, status: 'completed' });
+          else if (action === 'revise' || action === 'partial-revise') update({ sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId, rawInput: { item: 'revised fixture' } });
+        }, 10) : undefined;
+        let res;
+        try { res = await answer; } finally { clearInterval(timer); }
+        if (fixtureApproval) {
+          appendFileSync(join(process.cwd(), 'fixture-approval-replies.jsonl'), JSON.stringify({ id, outcome: res.outcome }) + '\n');
+          // A permission outcome settles this request. The fixture prompt then completes independently.
+          reply(msg.id, { stopReason: 'end_turn' });
+          break;
+        }
         if (res.outcome?.optionId !== 'allow') { reply(msg.id, { stopReason: 'cancelled' }); break; }
       }
       runTurn(text); break;
