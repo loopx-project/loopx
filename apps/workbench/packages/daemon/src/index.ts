@@ -41,7 +41,7 @@ import { displayForDesktop, PersonalBrowser } from './personal-browser.js';
 import { WorkerReports } from './worker-reports.js';
 import { LarkEvents } from './channels/lark-events.js';
 import { LoopxService } from './adapters/loopx/service.js';
-import { existsSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, rmSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const VERSION = '0.1.0';
@@ -279,6 +279,10 @@ async function main(): Promise<void> {
   }
 
   server.listen(config.port, config.host, () => {
+    if (process.argv.includes('--ready-fd=3')) {
+      writeSync(3, 'ready\n');
+      closeSync(3);
+    }
     console.log(`loochat daemon ${VERSION} listening on http://${config.host}:${config.port}`);
     console.log(`workdirs: ${dirs.roots().join(', ')}`);
     if (config.host === '0.0.0.0' || config.host === '::') {
