@@ -1315,7 +1315,10 @@ export function scopedReplanYardstickReversal(decision: JsonObject) {
   return {cue, fields, path: [...REPLAN_CONTEXT_PATH, "explore_basis", "work_yardsticks", index]};
 }
 
-function requiredManagerAgenda(value: unknown, requiredReads: unknown[], deferredPointer?: string): JsonObject | undefined {
+const MANAGER_AGENDA_FIELDS = ["count_unit", "incoming_count", "outgoing_count", "omitted_count",
+  "return_attention", "planning_request", "scan_complete", "unavailable_count", "observed_at", "read_command", "instruction"];
+
+function requiredManagerAgenda(value: unknown, requiredReads: unknown[], deferredAgendaPointer?: string): JsonObject | undefined {
   const {content, ...read} = jsonObject(value) ?? {};
   const source = jsonObject(content), agenda = jsonObject(source?.unfinished_delegations);
   if (read.source !== "turn_start_capability_hook" || read.kind !== "operator_inbox"
@@ -1325,14 +1328,10 @@ function requiredManagerAgenda(value: unknown, requiredReads: unknown[], deferre
       || !agenda || agenda.read_command !== read.command || agenda.count_unit !== "request"
       || agenda.scan_complete !== true || agenda.unavailable_count !== 0
       || !requiredReads.some(required => isDeepStrictEqual(required, read))) return undefined;
-  // A projected agenda keeps its counts and return cues at this exact source;
-  // only its rows move to the pinned detail capture.
-  const deferred = deferredPointer !== undefined && agenda.supporting_material_pointer === deferredPointer
-    && !Object.hasOwn(agenda, "items");
-  if ((!deferred && !Array.isArray(agenda.items))
-      || !known(agenda, ["count_unit", deferred ? "supporting_material_pointer" : "items", "incoming_count", "outgoing_count", "omitted_count",
-        "return_attention", "planning_request", "scan_complete", "unavailable_count", "observed_at", "read_command", "instruction"])) return undefined;
-  return agenda;
+  const inline = Array.isArray(agenda.items) && known(agenda, [...MANAGER_AGENDA_FIELDS, "items"]);
+  const deferred = deferredAgendaPointer !== undefined && agenda.supporting_material_pointer === deferredAgendaPointer
+    && known(agenda, [...MANAGER_AGENDA_FIELDS, "supporting_material_pointer"]);
+  return inline || deferred ? agenda : undefined;
 }
 
 /** A pending Manager Inbox read already delivers these scoped request rows. */
@@ -1348,6 +1347,7 @@ function managerAgendaOpeningFields(agenda: JsonObject | undefined): string[] | 
       || (Array.isArray(items) && (incoming + outgoing !== items.length + omitted
         || Buffer.byteLength(JSON.stringify(items), "utf8") < 2048))) return undefined;
   const fields = ["incoming_count", "outgoing_count", "scan_complete"];
+  if (agenda.supporting_material_pointer !== undefined) fields.push("supporting_material_pointer");
   if (omitted === 0) return fields;
   // A complete scan can have a bounded display. Preserve the omission count
   // and reconciliation guidance while leaving the rows to the required read.
@@ -1473,11 +1473,15 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     ? channel.required_reads : [];
   const work = ["interaction_contract", "agent_channel", "work_context"];
   const sources = object(channel?.work_context)?.sources;
-  const sourceRows = Array.isArray(sources) ? sources.map((source, index) => ({
-    source, index, agenda: requiredManagerAgenda(source, requiredInboxReads,
-      supportingSource && details && details.path === supportingSource.path && details.sha256 === supportingSource.sha256
-        ? pointer([...work, "sources", index, "content", "unfinished_delegations"]) : undefined),
-  })) : [];
+  const unreadPointers = at(details, ["unread_context_index", "pointers"]);
+  const deferred = supportingSource && details?.path === supportingSource.path
+    && details.sha256 === supportingSource.sha256 && Array.isArray(unreadPointers)
+    ? new Set(unreadPointers) : undefined;
+  const sourceRows = Array.isArray(sources) ? sources.map((source, index) => {
+    const path = pointer([...work, "sources", index, "content", "unfinished_delegations"]);
+    const agenda = requiredManagerAgenda(source, requiredInboxReads, deferred?.has(path + "/items") ? path : undefined);
+    return {source, index, agenda};
+  }) : [];
   const attentionSources = sourceRows.filter(({agenda}) => managerReturnAttention(agenda));
   const requiredReadsPath = ["interaction_contract", "agent_channel", "required_reads"];
   if (!attentionSources.length) include(...requiredReadsPath);

@@ -977,6 +977,9 @@ test("progressiveContextPlan handles agent_review basis_digest, defers large man
     {...compact, return_attention: {...attention, future_gate: true}},
   ]) assert.ok(opening(changed).includes(agendaPath));
   assert.ok(opening(compact, {...details, sha256: "other-source"}).includes(agendaPath));
+  assert.ok(opening(compact, {...details, unread_context_index: {
+    ...details.unread_context_index, pointers: ["/unrelated/items"],
+  }}).includes(agendaPath));
 
   // When selected_todo explicitly requires explore, keep Explore graph history & templates inline.
   const exploreTurn = structuredClone(payload);
