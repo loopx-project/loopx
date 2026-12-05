@@ -116,7 +116,7 @@ import { useLoopxStatus } from './loopx/use-status';
 import { needsYouGoalIds, sortGoalTree } from './loopx/status';
 import { ActivityPage } from './components/ActivityPage';
 import { LoopxGoalGroup } from './components/LoopxGoalGroup';
-import { ControllerConversation, ControllerTurnNotice, suppressOrdinaryActionSheet, useControllerTurn } from './loopx/controller-turn';
+import { ControllerConversation, ControllerTurnNotice, resolveMainConversationGoalId, suppressOrdinaryActionSheet, useControllerTurn } from './loopx/controller-turn';
 import { drivenByApp } from './loopx/session';
 import { GoalConfirm, GoalPermissionPicker } from './components/LoopxGoal';
 import { MainConversationDock, type MainDockTab } from './components/MainConversationDock';
@@ -2967,15 +2967,16 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // A member's own thread: it was sent from the lead's, which is where its way back goes.
   const atMember = Boolean(teamShown && selected!.coordination!.rootId !== selected!.id && !selected!.coordination!.retired);
   const dispatchedParent = selected && !atMember ? dispatchedParentByChild.get(selected.id) ?? null : null;
+  const controllerSuppressed = suppressOrdinaryActionSheet(controller);
   const selectedMainGoalId = useMemo(() => {
     if (!selected || isOptimisticThreadId(selected.id) || api?.demo) return null;
     const binding = goalOf(selected);
-    if (binding?.goalId) return binding.goalId;
-    if (selected.loopxInfo && !selected.loopxInfo.missing && selected.loopxInfo.goalId) {
-      return selected.loopxInfo.goalId;
-    }
-    return null;
-  }, [selected, api]);
+    const candidateGoalId = binding?.goalId
+      ?? (selected.loopxInfo && !selected.loopxInfo.missing && selected.loopxInfo.goalId
+        ? selected.loopxInfo.goalId
+        : null);
+    return resolveMainConversationGoalId(controller, candidateGoalId);
+  }, [selected, api, controllerSuppressed]);
   const [mainDockTab, setMainDockTab] = useState<MainDockTab | null>(null);
   const loopMatter = useLoopMatterState({
     api: api && !api.demo ? api : null,
@@ -3424,7 +3425,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           )}
         </header>}
 
-        {!onPage && !(host && !hostUp) && selected && selectedMainGoalId && !voice.state.active && (
+        {!onPage && !(host && !hostUp) && selected && selectedMainGoalId && !controllerSuppressed && !voice.state.active && (
           <LoopSupervisionBar
             goalId={selectedMainGoalId}
             state={loopMatter}
@@ -3732,7 +3733,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               )}
             </div>
           )}
-          {selected && selectedMainGoalId && !controller.turn && (
+          {selected && selectedMainGoalId && !controllerSuppressed && (
             <LoopInlineTaskCards
               tasks={loopMatter.classifiedTasks}
               agents={agents}
@@ -3740,7 +3741,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               onOpenApprovals={() => setMainDockTab('approvals')}
             />
           )}
-          {selected && !controller.turn && <AutoHandoverNotice api={api} thread={selected} agents={agents} onOpenThread={openThreadById} />}
+          {selected && !controllerSuppressed && <AutoHandoverNotice api={api} thread={selected} agents={agents} onOpenThread={openThreadById} />}
         </div>
         )}
 
@@ -3754,7 +3755,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
 
         {!onPage && !(host && !hostUp) && (
         <div className={`composer-slot${voice.state.active || voice.state.error ? ' voice-mode' : ''}`}>
-        {selected && selectedMainGoalId && !controller.turn && !voice.state.active && !handoffActive && (
+        {selected && selectedMainGoalId && !controllerSuppressed && !voice.state.active && !handoffActive && (
           <MainConversationDock
             api={api}
             token={token}
@@ -3886,7 +3887,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         />}
         </>}
         {/* Guided demos replace the composer, but use the same approval and question sheets. */}
-        {waitingOn && selected && !suppressOrdinaryActionSheet(controller) && (!showcase || waitingOn.target.kind !== 'hub-plan') && (
+        {waitingOn && selected && !controllerSuppressed && (!showcase || waitingOn.target.kind !== 'hub-plan') && (
           <ActionSheet
             key={waitingOn.target.item.key}
             target={waitingOn.target}

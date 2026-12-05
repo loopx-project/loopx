@@ -12,16 +12,32 @@ interface Readback {
   unavailable: boolean;
 }
 
-/**
- * Ordinary Hub approvals/plans cannot run against a C1 Controller turn or while
- * its discovery/recovery is pending; rendering ActionSheet hides ControllerTurnNotice and composer.
- */
-export function suppressOrdinaryActionSheet(controller: {
+export interface ControllerSuppressionState {
   discovering: boolean;
   turn: ControllerTurn | null;
   unavailable: boolean;
-}): boolean {
+}
+
+/**
+ * Ordinary Hub approvals/plans and main-conversation Steward supervision surfaces
+ * cannot run against a C1 Controller turn or while its discovery/recovery is pending;
+ * rendering ActionSheet hides ControllerTurnNotice/composer and rendering LoopSupervisionBar
+ * exposes dead MainConversationDock controls.
+ */
+export function suppressOrdinaryActionSheet(controller: ControllerSuppressionState): boolean {
   return Boolean(controller.discovering || controller.turn || controller.unavailable);
+}
+
+/**
+ * Gate main-conversation Goal binding and Steward matter polling on the same C1 suppression
+ * predicate so attached, discovering, or unavailable Controller sessions never poll
+ * Steward state or render LoopSupervisionBar / MainConversationDock / LoopInlineTaskCards.
+ */
+export function resolveMainConversationGoalId(
+  controller: ControllerSuppressionState,
+  candidateGoalId: string | null,
+): string | null {
+  return suppressOrdinaryActionSheet(controller) ? null : candidateGoalId;
 }
 
 /**
