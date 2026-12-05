@@ -23,6 +23,7 @@ from ..hosts.oar_client import (
     OarSessionClient,
     default_oar_client,
     is_oar_root_event,
+    oar_session_is_live,
 )
 
 EventSink = Callable[[str, dict[str, Any]], None]
@@ -353,7 +354,7 @@ class OarChatAdapter:
             self._oar_session_key = None
         if session_key is not None:
             try:
-                (self.oar_client or default_oar_client()).close_session(session_key)
+                (self.oar_client or default_oar_client()).close_session(session_key, existing_host_only=True)
             except Exception:
                 pass
 
@@ -363,23 +364,6 @@ class OarChatAdapter:
             if self._unhealthy or session_key is None:
                 return False
             client = self.oar_client or default_oar_client()
-        try:
-            listing = client.call("oar.list_sessions", timeout=5.0)
-        except (OarHostError, OSError):
-            return False
-        sessions = listing.get("sessions")
-        if not isinstance(sessions, list):
-            return False
-        for entry in sessions:
-            if not isinstance(entry, dict) or entry.get("session_key") != session_key:
-                continue
-            status = entry.get("status")
-            live = (
-                isinstance(status, dict)
-                and status.get("kind") in {"idle", "running"}
-                and status.get("released") is not True
-                and entry.get("exited") is None
-            )
-            with self.lock:
-                return live and not self._unhealthy and self._oar_session_key == session_key
-        return False
+        live = oar_session_is_live(client, session_key)
+        with self.lock:
+            return live and not self._unhealthy and self._oar_session_key == session_key

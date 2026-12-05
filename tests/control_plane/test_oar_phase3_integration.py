@@ -744,7 +744,7 @@ def test_codex_oar_model_confirmation_requires_observed_settings(
         def open_session(self, _params: object, **_kwargs: object) -> dict[str, object]:
             return {"session_key": "settings-session", "native_session_id": "settings-thread", **observed}
 
-        def close_session(self, _session_key: str) -> dict[str, object]:
+        def close_session(self, _session_key: str, *, existing_host_only=False) -> dict[str, object]:
             return {"closed": True}
 
     adapter = CodexAppServerAdapter.start(
@@ -784,7 +784,7 @@ def test_codex_chat_oar_requires_a_completed_turn_before_publishing(
             on_event({"kind": "text_delta", "text": "Partial reply."})
             return terminal
 
-        def close_session(self, _key):
+        def close_session(self, _key, *, existing_host_only=False):
             pass
 
     adapter = CodexAppServerAdapter.start(
@@ -1030,7 +1030,7 @@ def test_chat_stream_keeps_child_text_out_of_parent_answer(tmp_path: Path) -> No
                 on_event({"kind": "text_delta", "sessionId": session_id, "agentPath": path, "text": text})
             return {"kind": "ended", "outcome": {"kind": "completed"}, "text": "Root answer."}
 
-        def close_session(self, _key):
+        def close_session(self, _key, *, existing_host_only=False):
             pass
 
     adapter = CodexAppServerAdapter.start(
@@ -1054,10 +1054,11 @@ def test_codex_chat_retire_missing_session_while_host_still_lists_it(tmp_path: P
         def prompt_stream(self, *_args, **_kwargs):
             return {"kind": "rejected", "code": "session_not_found"}
 
-        def call(self, *_args, **_kwargs):
-            return {"sessions": [{"session_key": "fixture-key", "status": {"kind": "idle"}}]}
+        def session_telemetry(self, key, *, status_only, timeout):
+            assert key == "fixture-key" and status_only and timeout == 5.0
+            return {"session_key": key, "status": {"kind": "idle"}}
 
-        def close_session(self, _key):
+        def close_session(self, _key, *, existing_host_only=False):
             pass
 
     adapter = CodexAppServerAdapter.start(

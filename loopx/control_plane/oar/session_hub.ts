@@ -1750,6 +1750,7 @@ export class OarSessionHub {
       return {
         session_key: entry.sessionKey,
         status: entry.session.status().value,
+        ...(entry.view.exited == null ? {} : { exited: true }),
         model: entry.session.model().value,
         effort: entry.session.effort().value,
         context_usage: entry.session.contextUsage().value,

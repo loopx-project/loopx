@@ -490,13 +490,15 @@ class ClaudeCodeAdapter:
                 pass
 
     def close_session(self) -> None:
-        self.interrupt_turn()
         with self.lock:
+            process = self.current_process
             session_key = self._oar_session_key
             self._oar_session_key = None
+        if process is not None and process.poll() is None:
+            process.terminate()
         if session_key is not None:
             try:
-                (self.oar_client or default_oar_client()).close_session(session_key)
+                (self.oar_client or default_oar_client()).close_session(session_key, existing_host_only=True)
             except Exception:
                 pass
 

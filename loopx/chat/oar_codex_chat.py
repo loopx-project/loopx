@@ -45,6 +45,7 @@ from ..hosts.oar_client import (
     OarSessionClient,
     default_oar_client,
     is_oar_root_event,
+    oar_session_is_live,
     oar_execution_engine_selected,
 )
 
@@ -604,24 +605,7 @@ def healthcheck_oar_codex_chat(session: Any) -> bool:
     session_key: str | None = session._oar_session_key
     if client is None or session_key is None or session._oar_unhealthy:
         return False
-    try:
-        listing = client.call("oar.list_sessions", timeout=5.0)
-    except (OarHostError, OSError):
-        return False
-    sessions = listing.get("sessions")
-    if not isinstance(sessions, list):
-        return False
-    for entry in sessions:
-        if not isinstance(entry, dict) or entry.get("session_key") != session_key:
-            continue
-        status = entry.get("status")
-        return (
-            isinstance(status, dict)
-            and status.get("kind") in {"idle", "running"}
-            and status.get("released") is not True
-            and entry.get("exited") is None
-        )
-    return False
+    return oar_session_is_live(client, session_key)
 
 
 def compact_oar_codex_chat(session: Any) -> int | None:
@@ -638,6 +622,6 @@ def close_oar_codex_chat(session: Any) -> None:
     session._oar_session_key = None
     if session._oar_client is not None and session_key is not None:
         try:
-            session._oar_client.close_session(session_key)
+            session._oar_client.close_session(session_key, existing_host_only=True)
         except Exception:
             pass

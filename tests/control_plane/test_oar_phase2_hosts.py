@@ -851,7 +851,7 @@ def test_acp_oar_confirmed_model_settings_and_discovery(tmp_path: Path) -> None:
                 raise self.response
             return dict(self.response)
 
-        def close_session(self, session_key: str) -> dict[str, object]:
+        def close_session(self, session_key: str, *, existing_host_only=False) -> dict[str, object]:
             self.closed.append(session_key)
             return {"closed": True}
 
@@ -1117,7 +1117,7 @@ def test_dsh_chat_oar_tracks_active_slot_and_suppresses_interrupted_partial_text
             release.set()
             return {"outcome": {"kind": "accepted"}}
 
-        def close_session(self, session_key: str) -> dict[str, object]:
+        def close_session(self, session_key: str, *, existing_host_only=False) -> dict[str, object]:
             del session_key
             return {"closed": True}
 

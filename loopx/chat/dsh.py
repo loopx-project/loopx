@@ -447,7 +447,7 @@ class DshChatAdapter:
             self._oar_session_key = None
         if session_key is not None:
             try:
-                (self.oar_client or default_oar_client()).close_session(session_key)
+                (self.oar_client or default_oar_client()).close_session(session_key, existing_host_only=True)
             except Exception:
                 pass
 

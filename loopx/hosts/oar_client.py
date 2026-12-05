@@ -124,11 +124,28 @@ def is_oar_root_event(event: Mapping[str, object], native_session_id: str | None
     )
 
 
+def _bound_live_status(telemetry: dict[str, object], key: str) -> dict[str, object] | None:
+    status = telemetry.get("status")
+    if (telemetry.get("session_key") == key and isinstance(status, dict)
+            and status.get("kind") in ("idle", "running") and status.get("released") is not True
+            and telemetry.get("exited") is not True):
+        return status
+    return None
+
+
+def oar_session_is_live(client: OarSessionClient, session_key: str) -> bool:
+    """Check a bound Chat handle without starting another daemon."""
+    try:
+        telemetry = client.session_telemetry(session_key, status_only=True, timeout=5.0)
+    except (OarHostError, OSError):
+        return False
+    return _bound_live_status(telemetry, session_key) is not None
+
+
 def public_oar_status(telemetry: dict[str, object], key: str) -> dict[str, object]:
     """Return only user-facing status for the currently bound OAR stream."""
-    status = telemetry.get("status")
-    if (telemetry.get("session_key") != key or not isinstance(status, dict)
-            or status.get("kind") not in ("idle", "running")):
+    status = _bound_live_status(telemetry, key)
+    if status is None:
         raise ValueError("OAR session status unavailable")
     # Native status can include tool arguments, identifiers and failure text.
     # Publish only typed display values from the current session's projection.
@@ -1138,9 +1155,11 @@ class OarSessionClient:
             params["timeout_ms"] = timeout_ms
         return self.call("oar.compact", params, timeout=60.0)
 
-    def session_telemetry(self, session_key: str, *, status_only: bool = False) -> dict[str, object]:
+    def session_telemetry(
+        self, session_key: str, *, status_only: bool = False, timeout: float | None = None,
+    ) -> dict[str, object]:
         return self._exchange("oar.session_telemetry", {"session_key": session_key, "status_only": status_only},
-                              timeout=None, control_channel=True, existing_host_only=status_only)
+                              timeout=timeout, control_channel=True, existing_host_only=status_only)
 
     def read_records(
         self,

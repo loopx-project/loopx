@@ -616,7 +616,7 @@ def test_claude_chat_recovers_after_oar_session_not_found_and_marks_unhealthy_on
         def abort(self, _key):
             return {}
 
-        def close_session(self, _key):
+        def close_session(self, _key, *, existing_host_only=False):
             return {}
 
     fake_bin = tmp_path / "claude"

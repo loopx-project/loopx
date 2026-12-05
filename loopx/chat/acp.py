@@ -832,7 +832,7 @@ class ACPStdioAdapter:
             key = self._oar_session_key
             self._oar_session_key = None
             try:
-                self._oar_client.close_session(key)
+                self._oar_client.close_session(key, existing_host_only=True)
             except Exception:
                 pass
             return

@@ -466,7 +466,7 @@ def test_oar_surfaces_require_explicit_completion(tmp_path: Path, terminal, surf
         def prompt_stream(self, _params, **_kwargs):
             return {**terminal, "text": json.dumps({"result_kind": "wait", "summary": "Partial result."})}
 
-        def close_session(self, key):
+        def close_session(self, key, *, existing_host_only=False):
             self.closed.append(key)
 
     client = TerminalClient()
@@ -519,8 +519,9 @@ def test_oar_chat_terminal_rejection_prevents_reuse(tmp_path: Path, code: str, c
         def prompt_stream(self, *_args, **_kwargs):
             return {"kind": "rejected", "code": code}
 
-        def call(self, _method, **_kwargs):
-            return {"sessions": [{"session_key": "known", "status": {"kind": "idle"}}]}
+        def session_telemetry(self, key, *, status_only, timeout):
+            assert key == "known" and status_only and timeout == 5.0
+            return {"session_key": key, "status": {"kind": "idle"}}
 
     adapter = OarChatAdapter.start(runtime_id="scripted", display_name="Fixture", work_dir=tmp_path,
                                    oar_client=RejectedClient())
@@ -538,17 +539,45 @@ def test_oar_chat_terminal_rejection_prevents_reuse(tmp_path: Path, code: str, c
     (None, None, False),
 ])
 def test_oar_chat_healthcheck_requires_live_native_status(tmp_path: Path, status, exited, expected) -> None:
-    class InventoryClient:
-        def call(self, method, *, timeout):
-            assert method == "oar.list_sessions" and timeout == 5.0
-            return {"sessions": [{"session_key": "inventory-fixture", "status": status, "exited": exited}]}
+    class StatusClient:
+        def session_telemetry(self, key, *, status_only, timeout):
+            assert key == "inventory-fixture" and status_only and timeout == 5.0
+            return {"session_key": key, "status": status, "exited": exited is not None}
 
     adapter = OarChatAdapter(
         runtime_id="scripted", display_name="Fixture", work_dir=tmp_path,
-        session_id="fixture-native", oar_client=InventoryClient(),
+        session_id="fixture-native", oar_client=StatusClient(),
     )
     adapter._oar_session_key = "inventory-fixture"
     assert adapter.healthcheck() is expected
+
+
+@pytest.mark.parametrize("action", ["healthcheck", "close_session"])
+def test_disconnected_chat_handle_never_starts_a_replacement_daemon(tmp_path, monkeypatch, action):
+    runtime_dir = tmp_path / "oar"
+    owner = OarSessionClient(runtime_dir=runtime_dir, allow_scripted_runtime=True)
+    peer = OarSessionClient(runtime_dir=runtime_dir, allow_scripted_runtime=True)
+    try:
+        adapter = OarChatAdapter.start(runtime_id="scripted", display_name="Fixture", work_dir=tmp_path,
+                                       oar_client=owner)
+        assert adapter.healthcheck()
+        assert peer.health()["pid"] == owner.health()["pid"]
+        peer.shutdown()
+        # Model an observed disconnect while retaining the adapter's bound session.
+        owner.close_transport()
+        restarts = []
+        def unexpected_reconnect(*args, **kwargs):
+            restarts.append(True)
+            raise AssertionError("a stale Chat handle tried to restart the host")
+        monkeypatch.setattr(owner, "_ensure_daemon", unexpected_reconnect)
+        if action == "healthcheck":
+            assert not adapter.healthcheck()
+        else:
+            adapter.close_session()
+        assert not restarts
+    finally:
+        owner.close_transport()
+        peer.close_transport()
 
 
 def test_oar_daemon_windows_job_object_containment_lifecycle() -> None:
@@ -617,7 +646,7 @@ def test_chat_stream_keeps_child_text_out_of_parent_answer(tmp_path: Path) -> No
                 on_event({"kind": "text_delta", "sessionId": session_id, "agentPath": path, "text": text})
             return {"kind": "ended", "outcome": {"kind": "completed"}, "text": "Root answer."}
 
-        def close_session(self, _key):
+        def close_session(self, _key, *, existing_host_only=False):
             pass
 
     adapter = OarChatAdapter.start(
