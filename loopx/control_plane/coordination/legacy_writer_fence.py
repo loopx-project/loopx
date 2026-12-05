@@ -15,7 +15,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..projects.registry_codec import load_registry
 from ...paths import resolve_runtime_root
 from ...registry import find_registry_goal, registry_goals, resolve_state_file
@@ -302,14 +302,15 @@ def require_legacy_coordination_write_allowed(
             },
         ) from exc
 
-    result = effect_runtime_result(
-        LEGACY_COORDINATION_WRITE_CHECK_METHOD,
-        {
-            "schema_version": LEGACY_COORDINATION_WRITE_CHECK_REQUEST_SCHEMA,
-            "runtime_root": str(runtime_root.expanduser().resolve(strict=False)),
-            "goal_id": goal_id,
-        },
-    )
+    with effect_runtime_request_scope():
+        result = effect_runtime_result(
+            LEGACY_COORDINATION_WRITE_CHECK_METHOD,
+            {
+                "schema_version": LEGACY_COORDINATION_WRITE_CHECK_REQUEST_SCHEMA,
+                "runtime_root": str(runtime_root.expanduser().resolve(strict=False)),
+                "goal_id": goal_id,
+            },
+        )
     if not isinstance(result, dict):
         raise LegacyCoordinationWriterFenced(
             "legacy coordination writer fence returned an invalid result",

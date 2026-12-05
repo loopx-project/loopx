@@ -63,3 +63,38 @@ def test_planning_compaction_preserves_material_frontier_bytes():
              "depends_on_todo_ids": ["todo_dependency"], "updated_at": "2026-08-01T00:00:00Z"}]
     planned = todo_planning_source_items({"items": rows}, include_terminal=True)
     assert frontier_source_facts(planned) == frontier_source_facts(rows)
+
+
+def test_project_legacy_acceptance_hold_ack_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.goals.goal_frontier import acceptance
+
+    revisions: list[str | None] = []
+    trigger = next(iter(acceptance.GOAL_ACCEPTANCE_HOLD_TRIGGERS))
+
+    def _spy(method: str, params: dict, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"status": "not_loaded"}
+
+    monkeypatch.setattr(acceptance, "effect_runtime_result", _spy)
+    ack = {
+        "recorded": True,
+        "agent_id": "agent-1",
+        "todo_source": {"provider": "sqlite"},
+        "semantic_delta": {
+            "accepted": True,
+            "obligation_id": "replan-0123456789abcdef",
+            "trigger_checkpoints": [{"kind": trigger, "frontier_revision": "rev-legacy"}],
+        },
+    }
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    result = acceptance.project_legacy_acceptance_hold_ack(
+        ack,
+        acceptance_gaps=[{"kind": trigger, "frontier_revision": "rev-current"}],
+        goal_id="goal-1",
+        agent_id="agent-1",
+        runtime_root="/tmp/rt",
+    )
+    assert result == ack
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

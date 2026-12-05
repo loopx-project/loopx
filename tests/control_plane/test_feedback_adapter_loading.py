@@ -88,3 +88,30 @@ else:
     raise AssertionError('an unavailable writer must refuse before opening the registry')
 ''')
     assert result.returncode == 0, result.stderr
+
+
+def test_require_legacy_coordination_write_allowed_pins_request_runtime_revision(
+    tmp_path, monkeypatch
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.coordination import legacy_writer_fence
+
+    fence_path = legacy_writer_fence.legacy_coordination_writer_fence_path(
+        runtime_root=tmp_path, goal_id="goal-fence-scope"
+    )
+    fence_path.parent.mkdir(parents=True, exist_ok=True)
+    fence_path.write_text("{}", encoding="utf-8")
+
+    revisions: list[str | None] = []
+
+    def _spy(method: str, params: dict, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"status": "allowed", "authority_mode": "legacy_canonical"}
+
+    monkeypatch.setattr(legacy_writer_fence, "effect_runtime_result", _spy)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    legacy_writer_fence.require_legacy_coordination_write_allowed(
+        runtime_root=tmp_path, goal_id="goal-fence-scope"
+    )
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -212,8 +212,9 @@ def agent_profile_candidate_rank(
     task_class = str(item.get("task_class") or "").strip().lower()
     default_class = bool(task_class and isinstance(default_task_classes, list)
                          and task_class in default_task_classes)
-    from ..effect_runtime import _runtime_fingerprint_for_request
-    return _typed_profile_rank(avoid, prefer, default_class, _runtime_fingerprint_for_request())
+    from ..effect_runtime import _runtime_fingerprint_for_request, effect_runtime_request_scope
+    with effect_runtime_request_scope():
+        return _typed_profile_rank(avoid, prefer, default_class, _runtime_fingerprint_for_request())
 
 
 @lru_cache(maxsize=16)

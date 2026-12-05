@@ -11,7 +11,11 @@ import hashlib
 import json
 
 from ...agents.agent_scope import agent_scope_item_claimed_by_agent_or_unclaimed
-from ...effect_runtime import CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS, effect_runtime_result
+from ...effect_runtime import (
+    CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ...todos.contract import normalize_todo_replan_obligation_id
 from ..acceptance_readback import configured_checks
 
@@ -143,10 +147,11 @@ def project_legacy_acceptance_hold_ack(
     anchor = (ack or {}).get("todo_source")
     if not legacy or not isinstance(anchor, dict):
         return ack
-    source = effect_runtime_result("coordination.local_authority.todo_source", {
-        "schema_version": "loopx_local_coordination_todo_source_request_v0",
-        "runtime_root": runtime_root, "goal_id": goal_id, "source": anchor,
-    }, timeout=CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS, large_local_snapshot=True)
+    with effect_runtime_request_scope():
+        source = effect_runtime_result("coordination.local_authority.todo_source", {
+            "schema_version": "loopx_local_coordination_todo_source_request_v0",
+            "runtime_root": runtime_root, "goal_id": goal_id, "source": anchor,
+        }, timeout=CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS, large_local_snapshot=True)
     if (source.get("status") != "loaded" or source.get("goal_id") != goal_id or
             source.get("source") != anchor or source.get("decision_read_from_provider") is not True or
             source.get("legacy_fallback_used") is not False):
