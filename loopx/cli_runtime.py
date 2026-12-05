@@ -102,7 +102,8 @@ _CORE_UPDATE_COMMANDS = frozenset({"update", "upgrade"})
 
 
 # Above this many choices an invalid-choice error names the closest match
-# instead of repeating every choice; the full set stays in --help.
+# instead of repeating every choice. The root command set points at
+# `commands --registered`; other large sets stay in that command's --help.
 _INLINE_CHOICE_LIMIT = 12
 # A usage line longer than this (24 of 470 parsers; `todo` and `quota` exceed
 # 4 KB) is replaced in error output by a pointer to the command's --help.
@@ -131,7 +132,10 @@ class LoopXArgumentParser(argparse.ArgumentParser):
 		names = [str(choice) for choice in choices]
 		close = difflib.get_close_matches(str(value), names, n=3)
 		if len(names) > _INLINE_CHOICE_LIMIT:
-			detail = f"{len(names)} choices; see: {self.prog} --help"
+			if getattr(action, "_loopx_root_commands", False):
+				detail = f"{len(names)} choices; see: {self.prog} commands --registered"
+			else:
+				detail = f"{len(names)} choices; see: {self.prog} --help"
 		else:
 			detail = f"choose from {', '.join(map(repr, names))}"
 		suggestion = f"; did you mean {' or '.join(map(repr, close))}?" if close else ""
@@ -245,9 +249,12 @@ def build_cli_parser(
 		"--cli-bin", dest="control_cli_bin", type=validate_cli_bin,
 		help="Preserve this executable name/path in generated control commands; does not execute it or change permissions.",
 	)
-	# The command list belongs to `loopx --help`; spelling every command into
-	# each usage line made one mistyped word print several kilobytes.
-	return parser, parser.add_subparsers(dest="command", required=True, metavar="<command>")
+	# The complete name list is `commands --registered`, read from this parser.
+	# Spelling every command into each usage line made one mistyped word print
+	# several kilobytes. `loopx --help` stays the short home page.
+	subparsers = parser.add_subparsers(dest="command", required=True, metavar="<command>")
+	setattr(subparsers, "_loopx_root_commands", True)
+	return parser, subparsers
 
 
 def user_supplied_registry(argv: list[str] | None) -> bool:
@@ -916,8 +923,16 @@ def _dispatch_common_command(
 	if args.command == "commands":
 		from .help_surface import (
 			build_command_reference_payload, render_command_reference_markdown,
+			render_registered_commands_markdown,
 		)
 
+		if getattr(args, "registered", False):
+			print_payload(
+				{"ok": True, "commands": _registered_root_command_names()},
+				output_format(args),
+				render_registered_commands_markdown,
+			)
+			return 0
 		available_commands: frozenset[str] | None = None
 		if _standalone_core():
 			selected = set(_available_selected_commands())
@@ -1261,6 +1276,22 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
 	if result is None:  # pragma: no cover - caller guards the private interface
 		raise AssertionError(f"selected command was not dispatched: {args.command}")
 	return result
+
+
+def _registered_root_command_names() -> list[str]:
+	"""Names registered on the parser that accepts top-level commands."""
+
+	if not _standalone_core():
+		from .cli import build_parser
+
+		parser = build_parser()
+		for action in parser._actions:
+			if getattr(action, "_loopx_root_commands", False):
+				return sorted(str(name) for name in action.choices)
+	selected = set(_available_selected_commands())
+	if _workspace_installed():
+		selected |= set(_WORKSPACE_COMMANDS)
+	return sorted(selected)
 
 
 def _available_selected_commands() -> frozenset[str]:
