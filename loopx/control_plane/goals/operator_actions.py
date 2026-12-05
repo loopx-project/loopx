@@ -4,7 +4,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ...history import decode_registry_snapshot
 from ...registry import registry_goals
 from .activation import GoalActivationState, goal_activation_state
@@ -124,22 +128,23 @@ def build_goal_action_catalog(
         source_bytes=source_bytes,
     )
     try:
-        result = effect_runtime_result(
-            "goal.operator_actions.project",
-            {
-                "schema_version": GOAL_ACTION_PROJECTION_REQUEST_SCHEMA_VERSION,
-                "goal_id": normalized_goal_id,
-                "registry_locator": str(requested_registry),
-                "runtime_root_locator": authority_route.sync_runtime_root,
-                "activation_state": source_state.value,
-                "state_fingerprint": fingerprint,
-                "identity_observation": _identity_observation(
-                    route=authority_route,
-                    requested_goal=requested_goal,
-                    source_goal=source_goal,
-                ),
-            },
-        )
+        with effect_runtime_request_scope():
+            result = effect_runtime_result(
+                "goal.operator_actions.project",
+                {
+                    "schema_version": GOAL_ACTION_PROJECTION_REQUEST_SCHEMA_VERSION,
+                    "goal_id": normalized_goal_id,
+                    "registry_locator": str(requested_registry),
+                    "runtime_root_locator": authority_route.sync_runtime_root,
+                    "activation_state": source_state.value,
+                    "state_fingerprint": fingerprint,
+                    "identity_observation": _identity_observation(
+                        route=authority_route,
+                        requested_goal=requested_goal,
+                        source_goal=source_goal,
+                    ),
+                },
+            )
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from None
     if not isinstance(result, Mapping) or (

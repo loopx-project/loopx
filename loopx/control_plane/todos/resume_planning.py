@@ -6,7 +6,11 @@ import json
 from collections import Counter
 from typing import Any
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from .contract import (
     normalize_required_capabilities,
     normalize_todo_claimed_by, normalize_todo_id,
@@ -134,9 +138,14 @@ def project_todo_resume_planning(
 ) -> dict[str, Any]:
     """Project one snapshot; no business write or additional authority is granted."""
     try:
-        result = effect_runtime_result("todo.resume_planning.project",
-            build_todo_resume_planning_request(value, agent_id=agent_id,
-                item_limit=item_limit, available_capabilities=available_capabilities))
+        request = build_todo_resume_planning_request(
+            value,
+            agent_id=agent_id,
+            item_limit=item_limit,
+            available_capabilities=available_capabilities,
+        )
+        with effect_runtime_request_scope():
+            result = effect_runtime_result("todo.resume_planning.project", request)
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from None
     if not isinstance(result, dict) or result.get("schema_version") != "todo_resume_planning_v0":
