@@ -552,6 +552,22 @@ test("LoopxControlPlaneMcpBridge enforces write grants and commits claim, task l
   assert.equal(afterRevoke.payload.error_code, "turn_capability_grant_revoked");
 });
 
+test("closed healthy sessions release their persistence state with and without SQLite", async (t) => {
+  const dir = await tempDir(t, "oar-session-retention-");
+  const store = new OarSessionSqliteStore(path.join(dir, "sessions.sqlite"));
+  t.after(() => store.close());
+  const runtime = scriptedRuntime({ turn: async turn => { turn.say("ok"); } });
+  for (const sessionStore of [null, store]) {
+    const hub = new OarSessionHub({ sessionStore, runtimeResolver: async () => runtime });
+    for (let i = 0; i < 16; i++) {
+      const opened = await hub.openSession({ runtimeId: "scripted", cwd: dir, permissionMode: "read_only" });
+      await hub.closeSession(String(opened.session_key));
+    }
+    assert.equal(hub.activeSessionCount, 0);
+    assert.equal(hub["degradedPersistenceBySession"].size, 0);
+  }
+});
+
 test("OarSessionHub exposes persistence degradation and failed record seqs when SQLite appendRecord fails", async (t) => {
   const dir = await tempDir(t, "oar-sqlite-degraded-");
   const dbPath = path.join(dir, "sessions.sqlite");

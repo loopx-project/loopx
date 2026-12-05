@@ -968,7 +968,7 @@ async function buildScriptedRuntimeForTest(
 export class OarSessionHub {
   private readonly sessions = new Map<string, ManagedSessionEntry>();
   private readonly pendingSessionKeys = new Set<string>();
-  private readonly persistenceBySession = new Map<string, PersistenceHealth>();
+  private readonly degradedPersistenceBySession = new Map<string, PersistenceHealth>();
   private readonly resolveRuntime: RuntimeResolver;
   private readonly maxBufferedRecords: number;
   private readonly sessionStore: OarSessionSqliteStore | null;
@@ -1266,13 +1266,12 @@ export class OarSessionHub {
         }));
       }
       const records: RawEvent[] = [];
-      const persistence: PersistenceHealth = this.persistenceBySession.get(sessionKey) ?? {
+      const persistence: PersistenceHealth = this.degradedPersistenceBySession.get(sessionKey) ?? {
         degraded: false,
         failedRecordCount: 0,
         failedRecordSeqs: [],
         lastError: null,
       };
-      this.persistenceBySession.set(sessionKey, persistence);
       const entry: ManagedSessionEntry = {
         sessionKey,
         runtimeId: runtime.id,
@@ -1330,7 +1329,11 @@ export class OarSessionHub {
           } catch (error) {
             // Persistence failure must never interrupt live session reduction,
             // but callers MUST be able to observe which records failed to flush.
-            entry.persistence.degraded = true;
+            if (!entry.persistence.degraded) {
+              // Only failed archives need a recovery record after the live session closes.
+              entry.persistence.degraded = true;
+              this.degradedPersistenceBySession.set(sessionKey, entry.persistence);
+            }
             entry.persistence.failedRecordCount += 1;
             if (entry.persistence.failedRecordSeqs.length < 1_000) {
               entry.persistence.failedRecordSeqs.push(sanitized.seq);
@@ -1804,7 +1807,7 @@ export class OarSessionHub {
               tasks = reduceTaskState(tasks, rec);
             }
           }
-          const degradedState = this.persistenceBySession.get(persisted.session_key);
+          const degradedState = this.degradedPersistenceBySession.get(persisted.session_key);
           return {
             schema_version: "loopx_oar_records_v0",
             session_key: persisted.session_key,
