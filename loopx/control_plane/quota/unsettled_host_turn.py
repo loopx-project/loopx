@@ -206,6 +206,33 @@ def _prior_closeout_preflight(
         )
 
 
+def owed_host_turn_recovery(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    goal_ref: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Return the recovery the agent's newest unsettled Turn still owes, or None.
+
+    This asks the same read-only, two-stage owner that `quota should-run`
+    consults (closeout preflight, then the typed reducer over the bound Todo
+    facts) without excluding a current Turn. A Turn still in progress is
+    named, while a monitor-poll or lifecycle closeout the reducer accepts is not.
+    """
+    with effect_runtime_request_scope():
+        verdict = _unsettled_host_turn_recovery(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            current_turn_instance_id=None,
+            goal_ref=goal_ref,
+        )
+    return None if verdict is None else dict(verdict["recovery"])
+
+
 def _read_prior_closeout_preflight(
     *,
     runtime_root: Path,
