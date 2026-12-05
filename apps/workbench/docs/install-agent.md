@@ -70,7 +70,7 @@ Workbench 采用非侵入式叠加架构，不搬迁 `~/.codex`、`~/.claude`、
 
 ## 更新、重启与卸载
 
-从源码用 `scripts/install-local.sh` 安装为默认 CLI 时，安装器会在新版本目录构建 Workbench。后续升级若工作台输入、Node 和 npm 版本均匹配，安装器校验并复用上一版本的依赖和构建产物；产物缺失或校验失败时重新构建。首次构建需要能运行 `npm ci` 和 `npm run build`。观察安装输出中的 `Workbench runtime built and verified` 或 `Workbench runtime reused and verified` 可确认实际路径。
+从源码用 `scripts/install-local.sh` 安装为默认 CLI 时，安装器会在新版本目录构建 Workbench。后续升级若工作台输入、Node 和 npm 版本均匹配，安装器校验并复用上一版本的依赖和构建产物；产物缺失或校验失败时重新构建。首次构建需要能运行 `npm ci` 和 `npm run build`。安装目录保留网页静态产物、daemon 和内置扩展的运行依赖。若要开发或重新构建前端，请在源码检出中运行 `npm ci`。观察安装输出中的 `Workbench runtime built and verified` 或 `Workbench runtime reused and verified` 可确认实际路径。
 
 使用默认工作台目录时，下次停止并启动后使用当前 CLI 随附的工作台。通过 `--workbench-dir` 显式固定的开发目录继续生效。已在运行的会话可以等到空闲时再重启。
 
