@@ -249,6 +249,20 @@ export class OarSessionSqliteStore {
         db.exec("CREATE INDEX IF NOT EXISTS idx_oar_open_owner ON oar_sessions(owner_slot) WHERE status = 'open'");
         db.exec("PRAGMA user_version = 3;");
       }
+      if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'oar_session_owner_transition'").get()) {
+        db.exec(`UPDATE oar_sessions SET owner_slot = NULL WHERE status = 'closed' AND owner_slot IS NOT NULL;
+          CREATE TRIGGER oar_session_owner_transition AFTER UPDATE OF status ON oar_sessions
+          WHEN (NEW.status = 'closed' AND NEW.owner_slot IS NOT NULL)
+            OR (OLD.status = 'closed' AND NEW.status = 'open' AND NEW.owner_slot IS NULL)
+          BEGIN
+            -- An already-running v2 writer can resume a recordless legacy row.
+            -- It owns no slot and cannot certify the new archive as complete.
+            UPDATE oar_sessions SET owner_slot = NULL, archive_health = CASE
+              WHEN NEW.status = 'open' AND json_extract(archive_health, '$.degraded') IS NOT 1 THEN NULL
+              ELSE archive_health END
+            WHERE session_key = NEW.session_key;
+          END`);
+      }
       db.exec("COMMIT;");
       this.db = db;
       return db;
@@ -325,7 +339,7 @@ export class OarSessionSqliteStore {
     readonly openedAtMs?: number;
     readonly legacySessionId?: string | null;
     readonly openStream?: boolean;
-  }): void {
+  }): PersistenceHealth | null {
     const db = this.ensureOpen();
     const now = Date.now();
     const opened = params.openedAtMs ?? now;
@@ -343,16 +357,20 @@ export class OarSessionSqliteStore {
         service_tier = COALESCE(excluded.service_tier, oar_sessions.service_tier),
         status = CASE WHEN excluded.status = 'open' THEN 'open' ELSE oar_sessions.status END,
         owner_slot = CASE WHEN excluded.status = 'open' THEN excluded.owner_slot ELSE oar_sessions.owner_slot END,
-        archive_health = CASE WHEN excluded.status = 'open' THEN NULL ELSE oar_sessions.archive_health END,
+        archive_health = CASE
+          WHEN excluded.status <> 'open' THEN oar_sessions.archive_health
+          WHEN json_extract(oar_sessions.archive_health, '$.degraded') = 0 THEN NULL
+          ELSE COALESCE(oar_sessions.archive_health, ?) END,
         updated_at_ms = excluded.updated_at_ms,
         closed_at_ms = CASE WHEN excluded.status = 'open' THEN NULL ELSE oar_sessions.closed_at_ms END,
         legacy_session_id = COALESCE(excluded.legacy_session_id, oar_sessions.legacy_session_id)
       WHERE oar_sessions.runtime_id = excluded.runtime_id
         AND oar_sessions.native_session_id = excluded.native_session_id
+        AND (excluded.status <> 'open' OR oar_sessions.status <> 'open' OR oar_sessions.owner_slot = excluded.owner_slot)
         AND (? = 0 OR (oar_sessions.legacy_session_id IS NOT NULL AND oar_sessions.status = 'closed' AND NOT EXISTS (
           SELECT 1 FROM oar_records WHERE session_key = excluded.session_key
-        )))`,
-    ).run(
+        ))) RETURNING archive_health`,
+    ).get(
       params.sessionKey,
       params.runtimeId,
       params.nativeSessionId,
@@ -367,21 +385,28 @@ export class OarSessionSqliteStore {
       metadataOnly ? now : null,
       params.legacySessionId ?? null,
       metadataOnly ? null : this.writerSlot(),
+      JSON.stringify({ degraded: null, failedRecordCount: null, failedRecordSeqs: [], lastError: null }),
       params.openStream ? 1 : 0,
     );
-    if (!result.changes) {
+    if (!result) {
       throw new EffectRuntimeRequestError(
         `OAR session key '${params.sessionKey}' already belongs to a persisted stream`,
         "oar_session_exists",
       );
     }
+    return typeof result.archive_health === "string" ? JSON.parse(result.archive_health) as PersistenceHealth : null;
+  }
+
+  savePersistenceFailure(sessionKey: string, health: PersistenceHealth): void {
+    this.ensureOpen().prepare("UPDATE oar_sessions SET archive_health = ? WHERE session_key = ? AND owner_slot = ?")
+      .run(JSON.stringify(health), sessionKey, this.ownerLease?.slot ?? null);
   }
 
   markSessionClosed(sessionKey: string, closedAtMs = Date.now(), health?: PersistenceHealth): boolean {
     const db = this.ensureOpen();
     const result = db.prepare(
       `UPDATE oar_sessions
-       SET status = 'closed', updated_at_ms = ?, closed_at_ms = ?, archive_health = ?
+       SET status = 'closed', updated_at_ms = ?, closed_at_ms = ?, archive_health = COALESCE(?, archive_health)
        WHERE session_key = ? AND owner_slot = ?`,
     ).run(closedAtMs, closedAtMs, health ? JSON.stringify(health) : null, sessionKey, this.ownerLease?.slot ?? null);
     return Boolean(result.changes);

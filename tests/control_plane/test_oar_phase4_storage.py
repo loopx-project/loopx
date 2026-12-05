@@ -4,12 +4,73 @@ legacy JSONL chat sessions).
 """
 from __future__ import annotations
 
+import os
+import signal
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from loopx.chat_store import ChatSessionStore
 from loopx.hosts.oar_client import OarHostError, OarSessionClient
+
+
+def test_archive_retains_known_first_and_tail_failures_across_writer_crash(tmp_path: Path) -> None:
+    db_path = tmp_path / "state" / "sessions.sqlite"
+    writer = OarSessionClient(runtime_dir=tmp_path / "writer", sessions_db_path=db_path, allow_scripted_runtime=True)
+    peer = OarSessionClient(runtime_dir=tmp_path / "peer", sessions_db_path=db_path, allow_scripted_runtime=True)
+    killed = False
+    try:
+        writer.list_persisted_sessions()
+        session = {"runtimeId": "scripted", "cwd": str(tmp_path), "scriptedTurns": [{"text": "ok"}] * 3}
+        peer.open_session({**session, "sessionKey": "retained"})
+        with closing(sqlite3.connect(db_path, isolation_level=None)) as db:
+            db.executescript("""
+                CREATE TRIGGER fail_first BEFORE INSERT ON oar_records WHEN NEW.session_key = 'gaps' AND NEW.seq = 0
+                BEGIN SELECT RAISE(ABORT, 'record storage unavailable'); END;
+                CREATE TRIGGER fail_health BEFORE UPDATE OF archive_health ON oar_sessions
+                WHEN NEW.session_key = 'gaps' AND json_extract(NEW.archive_health, '$.degraded') = 1
+                BEGIN SELECT RAISE(ABORT, 'metadata storage unavailable'); END;
+            """)
+            writer.open_session({**session, "sessionKey": "gaps"})
+            writer.prompt({"session_key": "gaps", "input": "first"})
+            assert writer.read_records("gaps")["persistence"]["failed_record_seqs"] == [0]
+            assert peer.read_records("gaps")["persistence"]["degraded"] is None
+            db.execute("DROP TRIGGER fail_health")
+            writer.prompt({"session_key": "gaps", "input": "successful later records"})
+            midway = peer.read_records("gaps")
+            assert midway["status"] == "open"
+            assert midway["persistence"]["failed_record_seqs"] == [0]
+            db.executescript("""
+                CREATE TRIGGER fail_tail BEFORE INSERT ON oar_records WHEN NEW.session_key = 'gaps'
+                BEGIN SELECT RAISE(ABORT, 'tail storage unavailable'); END;
+            """)
+            writer.prompt({"session_key": "gaps", "input": "lost tail"})
+            health = writer.read_records("gaps")["persistence"]
+            failed = health["failed_record_seqs"]
+            assert failed == [0, *range(midway["last_seq"] + 1, failed[-1] + 1)]
+            assert health["failed_record_count"] == len(failed) > 1
+        pid = int(writer.health()["pid"])
+        assert peer.health()["pid"] != pid
+        if os.name == "nt":
+            writer.terminate_contained_processes()
+        else:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        killed = True
+        cold = peer.read_records("gaps")
+        assert cold["status"] == "closed"
+        assert cold["last_seq"] == midway["last_seq"]
+        assert cold["persistence"] == health
+        assert peer.read_persisted_session("gaps")["persistence"] == health
+        assert [s["session_key"] for s in peer.list_persisted_sessions(status="open")["sessions"]] == ["retained"]
+        assert peer.prompt({"session_key": "retained", "input": "after crash"})["text"] == "ok"
+    finally:
+        if not killed:
+            writer.shutdown()
+        writer.close_transport()
+        peer.shutdown()
 
 
 def test_oar_client_persists_records_across_daemon_restart_and_dual_reads_legacy(

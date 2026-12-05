@@ -1287,7 +1287,7 @@ export class OarSessionHub {
         persistence,
       };
 
-      this.sessionStore?.upsertSession({
+      const priorHealth = this.sessionStore?.upsertSession({
         sessionKey,
         runtimeId: runtime.id,
         nativeSessionId: session.id,
@@ -1301,7 +1301,9 @@ export class OarSessionHub {
         openStream: true,
       });
       persistedSessionRow = this.sessionStore !== null;
+      if (priorHealth && !persistence.degraded) Object.assign(persistence, priorHealth);
 
+      let failureNeedsFlush = false;
       const unsub = session.rawEvents(
         (record: RawEvent) => {
           entry.lastActivityMs = Date.now();
@@ -1322,16 +1324,23 @@ export class OarSessionHub {
           } catch (error) {
             // Persistence failure must never interrupt live session reduction,
             // but callers MUST be able to observe which records failed to flush.
-            if (!entry.persistence.degraded) {
-              // Only failed archives need a recovery record after the live session closes.
-              entry.persistence.degraded = true;
-              this.degradedPersistenceBySession.set(sessionKey, entry.persistence);
-            }
-            entry.persistence.failedRecordCount += 1;
+            entry.persistence.degraded = true;
+            this.degradedPersistenceBySession.set(sessionKey, entry.persistence);
+            entry.persistence.failedRecordCount = (entry.persistence.failedRecordCount ?? 0) + 1;
             if (entry.persistence.failedRecordSeqs.length < 1_000) {
               entry.persistence.failedRecordSeqs.push(sanitized.seq);
             }
             entry.persistence.lastError = error instanceof Error ? error.message : String(error);
+            failureNeedsFlush = true;
+          }
+          if (failureNeedsFlush) {
+            try {
+              this.sessionStore?.savePersistenceFailure(sessionKey, entry.persistence);
+              failureNeedsFlush = false;
+            } catch {
+              // A full database may also reject diagnostics. Retry on the next
+              // event, including a successful append, and again at normal close.
+            }
           }
         },
         { sessionId: session.id, afterSeq: -1 },

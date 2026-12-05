@@ -663,6 +663,33 @@ test("a transient record failure remains visible after closing and cold-reading 
   assert.deepEqual(fresh.readPersistedSession(sessionKey).persistence, hot.persistence);
 });
 
+test("a recordless legacy stream changes owners on resume and carries its archive health forward", async (t) => {
+  const dir = await tempDir(t);
+  const file = path.join(dir, "sessions.sqlite");
+  const first = new OarSessionSqliteStore(file);
+  const second = new OarSessionSqliteStore(file);
+  t.after(() => { first.close(); second.close(); });
+  const stream = { sessionKey: "legacy", legacySessionId: "legacy", runtimeId: "scripted",
+    nativeSessionId: "native", cwd: dir, permissionMode: "read_only", openStream: true };
+  first.upsertSession(stream);
+  const failure = { degraded: true, failedRecordCount: 1, failedRecordSeqs: [0], lastError: "SQLITE_FULL" };
+  first.markSessionClosed("legacy", Date.now(), failure);
+  assert.deepEqual(second.upsertSession(stream), failure);
+  assert.equal(first.getSession("legacy")?.status, "open");
+  assert.throws(() => first.upsertSession(stream), { code: "oar_session_exists" });
+  assert.deepEqual(first.archiveHealth("legacy"), failure);
+  assert.equal(first.markSessionClosed("legacy"), false);
+  second.markSessionClosed("legacy");
+  assert.deepEqual(first.archiveHealth("legacy"), failure);
+
+  first.upsertSession({ ...stream, sessionKey: "interrupted", legacySessionId: "interrupted" });
+  first.close();
+  assert.equal(second.getSession("interrupted")?.status, "closed");
+  const unverified = second.upsertSession({ ...stream, sessionKey: "interrupted", legacySessionId: "interrupted" });
+  assert.equal(unverified?.degraded, null);
+  assert.equal(unverified?.failedRecordCount, null);
+});
+
 test("migration preserves an older unverified open session until its original writer closes it", async (t) => {
   const dir = await tempDir(t);
   const file = path.join(dir, "sessions.sqlite");
@@ -673,11 +700,33 @@ test("migration preserves an older unverified open session until its original wr
   store.close();
   const legacy = new DatabaseSync(file);
   try {
-    legacy.exec("DROP INDEX idx_oar_open_owner; ALTER TABLE oar_sessions DROP COLUMN owner_slot; ALTER TABLE oar_sessions DROP COLUMN archive_health; PRAGMA user_version = 2");
+    legacy.exec("DROP TRIGGER oar_session_owner_transition; DROP INDEX idx_oar_open_owner; ALTER TABLE oar_sessions DROP COLUMN owner_slot; ALTER TABLE oar_sessions DROP COLUMN archive_health; PRAGMA user_version = 2");
     assert.equal(store.getSession("legacy-open")?.status, "unknown");
     assert.deepEqual(store.listSessions({ status: "open" }), []);
     assert.equal(store.listSessions({ status: "unknown" })[0]?.session_key, "legacy-open");
     legacy.prepare("UPDATE oar_sessions SET status = 'closed' WHERE session_key = ?").run("legacy-open");
     assert.equal(store.getSession("legacy-open")?.status, "closed");
+
+    // The same v2 connection can also resume a recordless archive after a v3
+    // writer closes it. Its SQL has no owner_slot or archive_health columns.
+    for (const degraded of [false, true]) {
+      const key = "legacy-resume-" + degraded;
+      store.upsertSession({ sessionKey: key, runtimeId: "scripted", nativeSessionId: "native",
+        cwd: dir, permissionMode: "read_only", legacySessionId: key, openStream: true });
+      const sealed = { degraded, failedRecordCount: degraded ? 1 : 0, failedRecordSeqs: degraded ? [0] : [],
+        lastError: degraded ? "SQLITE_FULL" : null };
+      store.markSessionClosed(key, Date.now(), sealed);
+      assert.equal(legacy.prepare("SELECT owner_slot FROM oar_sessions WHERE session_key = ?").get(key)?.owner_slot, null);
+      legacy.prepare(`INSERT INTO oar_sessions (session_key, runtime_id, native_session_id, cwd, permission_mode,
+        status, opened_at_ms, updated_at_ms, legacy_session_id) VALUES (?, 'scripted', 'native', '.', 'read_only', 'open', 1, 1, ?)
+        ON CONFLICT(session_key) DO UPDATE SET status = excluded.status, closed_at_ms = NULL
+        WHERE oar_sessions.status = 'closed' AND oar_sessions.legacy_session_id IS NOT NULL AND NOT EXISTS
+          (SELECT 1 FROM oar_records WHERE session_key = excluded.session_key)`).run(key, key);
+      assert.equal(store.getSession(key)?.status, "unknown");
+      assert.deepEqual(store.archiveHealth(key), degraded ? sealed : null);
+      legacy.prepare("UPDATE oar_sessions SET status = 'closed' WHERE session_key = ?").run(key);
+      assert.equal(store.getSession(key)?.status, "closed");
+      assert.deepEqual(store.archiveHealth(key), degraded ? sealed : null);
+    }
   } finally { legacy.close(); }
 });
