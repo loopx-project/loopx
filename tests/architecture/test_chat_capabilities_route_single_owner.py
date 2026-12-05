@@ -38,6 +38,7 @@ ROUTE = "/api/chat/capabilities"
 # hardcoded fetch fails here instead of going unnoticed.
 DECLARED_WEB_CLIENT_RESTATEMENTS = {
     "apps/presentation/dashboard/src/data/chat.ts": 1,
+    "apps/workbench/packages/web/src/loopx/lark-bridge.ts": 1,
 }
 
 

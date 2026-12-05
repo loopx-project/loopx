@@ -65,6 +65,10 @@ def test_real_pip_compiled_and_uncompiled_wheel_have_the_same_identity(tmp_path:
         "loopx/release_manifest.py": Path(manifest.__file__).read_text(),
         "loopx/doctor_git.py": Path(manifest.__file__).with_name("doctor_git.py").read_text(),
         "loopx/python_install_owner.py": Path(manifest.__file__).with_name("python_install_owner.py").read_text(),
+        "loopx/control_plane/__init__.py": "",
+        "loopx/control_plane/content_digest.py": Path(manifest.__file__).with_name(
+            "control_plane"
+        ).joinpath("content_digest.py").read_text(),
         "loopx/extensions/__init__.py": "",
         "loopx/extensions/process_runtime.py": Path(manifest.__file__).with_name(
             "extensions"
@@ -144,6 +148,10 @@ def test_missing_record_declared_file_refuses_runtime_identity_in_real_wheel(tmp
         "loopx/release_manifest.py": Path(manifest.__file__).read_text(),
         "loopx/doctor_git.py": Path(manifest.__file__).with_name("doctor_git.py").read_text(),
         "loopx/python_install_owner.py": Path(manifest.__file__).with_name("python_install_owner.py").read_text(),
+        "loopx/control_plane/__init__.py": "",
+        "loopx/control_plane/content_digest.py": Path(manifest.__file__).with_name(
+            "control_plane"
+        ).joinpath("content_digest.py").read_text(),
         "loopx/extensions/__init__.py": "",
         "loopx/extensions/process_runtime.py": Path(manifest.__file__).with_name(
             "extensions"
