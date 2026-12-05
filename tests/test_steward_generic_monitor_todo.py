@@ -1258,7 +1258,8 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
 
     def fake_start(cls, *, work_dir, objective, resume_thread_id=None, history=None,
                    runtime_profile="restricted", team_plan_context=None, executor_model=None,
-                   env=None, idle_timeout_sec=None, hard_timeout_sec=None):
+                   env=None, idle_timeout_sec=None, hard_timeout_sec=None,
+                   workspace_instructions_loaded=False):
         return _EmittingAntigravityAdapter(
             work_dir=work_dir,
             objective=objective,
@@ -1269,6 +1270,7 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
             model_placeholder="MODEL_PLACEHOLDER_M427",
             reasoning_effort="high",
             runtime_profile=runtime_profile,
+            workspace_instructions_loaded=workspace_instructions_loaded,
         )
 
     monkeypatch.setattr(AntigravityAdapter, "start", classmethod(fake_start))
