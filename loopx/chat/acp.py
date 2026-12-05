@@ -33,6 +33,7 @@ from ..chat_agent import (
     _host_tool_gate,
     _reader,
 )
+from ..hosts.oar_deadline import oar_timeout_ms
 from ..hosts.oar_client import (
     OarHostError,
     OarSessionClient,
@@ -680,7 +681,7 @@ class ACPStdioAdapter:
             "input": _turn_prompt(message, execution_mode=self.execution_mode),
         }
         if self.hard_timeout_sec is not None:
-            prompt_payload["timeoutMs"] = int(max(1.0, self.hard_timeout_sec) * 1000)
+            prompt_payload["timeoutMs"] = oar_timeout_ms(self.hard_timeout_sec)
         started_at = time.monotonic()
         stream_timeout = self.hard_timeout_sec + 15.0 if self.hard_timeout_sec is not None else None
         try:

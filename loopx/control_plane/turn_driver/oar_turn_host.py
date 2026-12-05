@@ -298,7 +298,7 @@ def run_oar_turn_host(
         if watcher is not None:
             watcher.join(timeout=2.0)
         try:
-            client.close_session(session_key)
+            deadline.close(client, session_key)
         except Exception:
             pass
 

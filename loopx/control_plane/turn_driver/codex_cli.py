@@ -712,8 +712,12 @@ def _looks_like_python_shim(resolved: str) -> bool:
     return False
 
 
-def _codex_binary_supports_oar(resolved: str, *, client_environment: Mapping[str, str] | None = None) -> bool:
+def _codex_binary_supports_oar(
+    resolved: str, *, client_environment: Mapping[str, str] | None = None, deadline: OarTurnDeadline | None = None,
+) -> bool:
     """Return True if ``resolved`` is a real Codex CLI verified by OAR's probe."""
+    if deadline is not None:
+        deadline.remaining()
     try:
         mtime_ns = Path(resolved).stat().st_mtime_ns
     except OSError:
@@ -728,10 +732,15 @@ def _codex_binary_supports_oar(resolved: str, *, client_environment: Mapping[str
             _OAR_CODEX_BINARY_CACHE[cache_key] = False
         return False
     try:
-        probe = default_oar_client().probe_runtime("codex", executable_path=resolved, client_environment=client_environment)
+        probe = default_oar_client().probe_runtime(
+            "codex", executable_path=resolved, client_environment=client_environment,
+            timeout=deadline.remaining() if deadline is not None else None,
+        )
         available = bool(probe.get("available"))
     except Exception:
         available = False
+    if deadline is not None:
+        deadline.remaining()
     with _OAR_CODEX_BINARY_CACHE_LOCK:
         _OAR_CODEX_BINARY_CACHE[cache_key] = available
     return available
@@ -900,10 +909,10 @@ def _run_codex_via_oar(
         if native_id:
             observed_session.append(native_id)
         if session_scope == "agent" and not observed_session:
-            oar_client.close_session(session_key)
+            deadline.close(oar_client, session_key)
             raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
         if session_id and native_id and native_id != session_id:
-            oar_client.close_session(session_key)
+            deadline.close(oar_client, session_key)
             raise BuiltInHostError("codex_cli_resume_session_identity_changed")
 
         stop_watch = threading.Event()
@@ -989,7 +998,7 @@ def _run_codex_via_oar(
             if watcher is not None:
                 watcher.join(timeout=2.0)
             try:
-                oar_client.close_session(session_key)
+                deadline.close(oar_client, session_key)
             except Exception:
                 pass
 
@@ -1310,9 +1319,12 @@ def run_codex_cli_host(
     check_running_cb = check_running if admission is not None else None
     launch_guard_cb = lambda: launch_scope("codex_cli_host_launch")  # noqa: E731
 
-    use_oar = oar_client is not None or (
-        oar_execution_engine_selected() and _codex_binary_supports_oar(resolved)
-    )
+    try:
+        use_oar = oar_client is not None or (
+            oar_execution_engine_selected() and _codex_binary_supports_oar(resolved, deadline=deadline)
+        )
+    except OarHostError as exc:
+        raise BuiltInHostError("codex_cli_timeout", failure_kind="executor_timeout") from exc
     if use_oar:
         # Compute only the static output schema before opening the OAR session;
         # defer finalize_request() until right before prompt_stream() inside

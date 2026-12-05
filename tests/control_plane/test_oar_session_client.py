@@ -58,6 +58,107 @@ def test_prompt_stream_distinguishes_omitted_and_unbounded_deadlines(tmp_path: P
         client.close_transport()
 
 
+def test_cold_bounded_codex_expires_while_waiting_for_daemon_startup_lock(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+    from loopx.file_lock import exclusive_file_lock
+    from loopx.hosts import oar_client, oar_deadline
+    from tests.test_loopx_turn_codex_cli import _request
+
+    runtime_dir = tmp_path / "daemon"
+    runtime_dir.mkdir(mode=0o700)
+    client = OarSessionClient(runtime_dir=runtime_dir, allow_scripted_runtime=True)
+    fingerprint = oar_client._source_fingerprint()
+    monkeypatch.setattr("loopx.hosts.oar_client._source_fingerprint", lambda: fingerprint)
+    locator = f"oar-host-{fingerprint[:16]}-scripted.json.startup"
+    startup_limits = []
+
+    def startup_lock(path, **kwargs):
+        startup_limits.append(kwargs["timeout_seconds"])
+        return exclusive_file_lock(path, **kwargs)
+
+    monkeypatch.setattr("loopx.hosts.oar_client.exclusive_file_lock", startup_lock)
+    request = _request()
+    with exclusive_file_lock(runtime_dir / locator):
+        with pytest.raises(BuiltInHostError) as timed_out:
+            run_codex_cli_host(request, project=tmp_path, runtime_root=tmp_path / "runtime",
+                               oar_client=client, oar_runtime_id="scripted", timeout_seconds=0.1)
+        assert timed_out.value.failure_kind == "executor_timeout"
+
+        # Public host preparation may spend the entire budget before opening.
+        # Inspect the real startup lock independently, with 40 ms spent on setup.
+        startup_limits.clear()
+        clock = SimpleNamespace(monotonic=lambda: 0.0)
+        monkeypatch.setattr(oar_deadline, "time", clock)
+        monkeypatch.setattr(oar_client, "time", clock)
+        deadline = oar_deadline.OarTurnDeadline(0.1)
+        clock.monotonic = lambda: 0.04
+        with pytest.raises(OarHostError) as startup_timeout:
+            deadline.open(client, {"runtimeId": "scripted", "cwd": str(tmp_path)}, startup_timeout=65)
+        assert startup_timeout.value.failure_kind == "executor_timeout"
+        assert startup_limits == pytest.approx([0.06])
+    assert list(runtime_dir.glob("oar-host-*-scripted.json")) == []
+    assert not list((tmp_path / "runtime").rglob("turn-sessions/*.json"))
+
+
+def test_expired_prompt_sends_fenced_abort_with_shared_control_channel_busy(tmp_path: Path) -> None:
+    client = OarSessionClient(runtime_dir=tmp_path / "daemon", allow_scripted_runtime=True)
+    try:
+        opened = client.open_session({
+            "runtimeId": "scripted", "cwd": str(tmp_path),
+            "scriptedTurns": [{"delayMs": 4_000, "text": "Late"}, {"text": "Ready"}],
+        })
+        key = str(opened["session_key"])
+        # Another session holds a shared control RPC. Timeout cleanup must
+        # still reach the native turn without waiting for that RPC.
+        client._control_lock.acquire()
+        release = threading.Timer(3, client._control_lock.release)
+        release.start()
+        try:
+            started = time.monotonic()
+            with pytest.raises(OarHostError, match="timed out"):
+                client.prompt_stream({"sessionKey": key, "input": "Slow", "turnId": "slow"}, timeout=0.1)
+            assert time.monotonic() - started < 2
+            assert client.prompt_stream({"sessionKey": key, "input": "Continue"}, timeout=2)["text"] == "Ready"
+            assert client.close_session(key, timeout=0.25)["closed"] is True
+        finally:
+            release.cancel()
+            release.join()
+            if client._control_lock.locked():
+                client._control_lock.release()
+    finally:
+        client.shutdown()
+        client.close_transport()
+
+
+@pytest.mark.parametrize("failure", [TimeoutError, ConnectionResetError])
+def test_bounded_codex_releases_native_session_when_open_acknowledgement_is_lost(tmp_path: Path, monkeypatch, failure):
+    from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+    from tests.test_loopx_turn_codex_cli import _request
+
+    client = OarSessionClient(runtime_dir=tmp_path / "daemon", allow_scripted_runtime=True)
+    try:
+        client.health()
+        read_line = client._read_line_from
+
+        def lose_first_reply(sock, buf, *args):
+            read_line(sock, buf, *args)
+            monkeypatch.setattr(client, "_read_line_from", read_line)
+            raise failure("dropped open acknowledgement")
+
+        monkeypatch.setattr(client, "_read_line_from", lose_first_reply)
+        with pytest.raises(BuiltInHostError if failure is TimeoutError else ConnectionResetError) as caught:
+            run_codex_cli_host(_request(), project=tmp_path, runtime_root=tmp_path / "runtime",
+                               oar_client=client, oar_runtime_id="scripted", timeout_seconds=2)
+        if failure is TimeoutError:
+            assert caught.value.failure_kind == "executor_timeout"
+        assert client.list_sessions()["active_sessions"] == 0
+    finally:
+        client.shutdown()
+        client.close_transport()
+
+
 @pytest.mark.parametrize("discard_reply", [False, True])
 def test_managed_open_socket_owns_only_its_workbench_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, discard_reply: bool,
@@ -72,8 +173,8 @@ def test_managed_open_socket_owns_only_its_workbench_session(
         if discard_reply:
             read_line = owner._read_line_from
 
-            def lose_acknowledgement(sock: socket.socket, buf: bytearray) -> bytes:
-                read_line(sock, buf)  # The native session exists, but the bridge never gets its key.
+            def lose_acknowledgement(sock: socket.socket, buf: bytearray, timeout: float, deadline: float | None) -> bytes:
+                read_line(sock, buf, timeout, deadline)  # The native session exists, but the bridge never gets its key.
                 raise TimeoutError("dropped open acknowledgement")
 
             monkeypatch.setattr(owner, "_read_line_from", lose_acknowledgement)

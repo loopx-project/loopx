@@ -23,6 +23,7 @@ from ...hosts.dsh.turn_host_adapter import (
     parse_model_json,
     render_prompt,
 )
+from ...hosts.oar_deadline import oar_timeout_ms
 from ...hosts.oar_client import OarHostError, OarSessionClient, default_oar_client
 from ..goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
@@ -437,7 +438,7 @@ def _execute_watched_oar_operation_prompt(
     prompt_payload: dict[str, object] = {
         "sessionKey": session_key,
         "input": prompt,
-        "timeoutMs": int(max(1.0, timeout_seconds) * 1000),
+        "timeoutMs": oar_timeout_ms(timeout_seconds),
         "grant": {
             "goalId": lineage["goal_id"],
             "turnId": turn_key,

@@ -31,6 +31,7 @@ class ResultClient:
         self.aborted = []
         self.guarded_dispatch = False
         self.read_timeout = ...
+        self.prompt_timeout_ms = None
         self.idle_timeout = None
 
     def open_session(self, params, **_kwargs):
@@ -42,6 +43,7 @@ class ResultClient:
 
     def prompt_stream(self, _params, *, on_event=None, timeout=None, idle_timeout=None, launch_guard=None):
         self.read_timeout = timeout
+        self.prompt_timeout_ms = _params.get("timeoutMs") if isinstance(_params, dict) else None
         self.idle_timeout = idle_timeout
         with launch_guard() if launch_guard is not None else nullcontext():
             self.guarded_dispatch = launch_guard is not None
@@ -51,7 +53,7 @@ class ResultClient:
             on_event({"sessionId": "fixture-native", "agentPath": [], "kind": "text_delta", "text": self.result["text"]})
         return self.result
 
-    def close_session(self, key):
+    def close_session(self, key, **_kwargs):
         self.closed.append(key)
 
     def abort(self, key):
@@ -252,7 +254,7 @@ def test_chat_streams_only_text_from_the_current_root_session(tmp_path, adapter_
         assert client.read_timeout is None
 
 
-@pytest.mark.parametrize(("timeout", "read_timeout"), [(None, None), (2.0, 17.0)])
+@pytest.mark.parametrize(("timeout", "read_timeout"), [(None, None), (0.05, 15.05), (2.0, 17.0)])
 def test_dsh_oar_uses_the_configured_turn_deadline(tmp_path, monkeypatch, timeout, read_timeout):
     client = ResultClient({"kind": "ended", "outcome": {"kind": "completed"}, "text": ANSWER})
     monkeypatch.setattr(turn_host_adapter, "default_oar_client", lambda: client)
@@ -263,6 +265,7 @@ def test_dsh_oar_uses_the_configured_turn_deadline(tmp_path, monkeypatch, timeou
     )
     assert result["result_kind"] == "wait"
     assert client.read_timeout == read_timeout
+    assert client.prompt_timeout_ms == (int(timeout * 1000) if timeout is not None else None)
 
 
 @pytest.mark.parametrize("terminal", INCOMPLETE)
@@ -305,16 +308,18 @@ def test_dsh_oar_rejects_unsupported_cordis_instead_of_dropping_it(tmp_path, mon
         turn_host_adapter.run_dsh_host(_signed_request(), config=config)
 
 
-def test_acp_idle_limit_is_a_stream_read_deadline_and_aborts_the_turn(tmp_path):
+@pytest.mark.parametrize("hard_limit", [0.5, 60])
+def test_acp_idle_limit_is_a_stream_read_deadline_and_aborts_the_turn(tmp_path, hard_limit):
     client = ResultClient(OarHostError("oar_prompt_timeout", "idle", failure_kind="executor_timeout"))
     adapter = acp.ACPStdioAdapter(process=None, messages=queue.Queue(), session_id="fixture-native",
                                  work_dir=tmp_path, agent_work_dir=tmp_path, agent_capabilities={},
                                  _oar_client=client, _oar_session_key="fixture-handle",
-                                 idle_timeout_sec=0.25, hard_timeout_sec=60)
+                                 idle_timeout_sec=0.25, hard_timeout_sec=hard_limit)
     with pytest.raises(CodexChatTimeoutError) as caught:
         adapter.start_turn("Status", lambda *_args: None)
     assert caught.value.error_code == "idle_timeout"
-    assert client.read_timeout == 75
+    assert client.read_timeout == hard_limit + 15
+    assert client.prompt_timeout_ms == int(hard_limit * 1000)
     assert client.idle_timeout == 0.25
     assert client.aborted == ["fixture-handle"]
 
@@ -725,6 +730,29 @@ def test_claude_chat_does_not_replay_a_possibly_dispatched_prompt(tmp_path, code
     assert client.prompts == 1
     assert len(client.opens) == 1
     assert not adapter.healthcheck()
+
+
+def test_expired_codex_probe_neither_launches_legacy_nor_caches_a_negative_result(tmp_path, monkeypatch):
+    from loopx.hosts import oar_deadline
+
+    executable = tmp_path / "codex"
+    executable.write_text("fixture native executable")
+    now = [100.0]
+    monkeypatch.setattr(oar_deadline, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+
+    def slow_probe(*args, timeout, **kwargs):
+        assert timeout == pytest.approx(0.05)
+        now[0] += 1
+        return {"available": False}
+
+    monkeypatch.setattr(codex_cli, "default_oar_client", lambda: SimpleNamespace(probe_runtime=slow_probe))
+    monkeypatch.setattr(codex_cli, "_run_codex_cli_exec_session", lambda *a, **kw: pytest.fail("late exec dispatch"))
+    with pytest.raises(BuiltInHostError) as failed:
+        codex_cli.run_codex_cli_host(_request(), runtime_root=tmp_path / "runtime", project=tmp_path,
+                                     codex_bin=str(executable), timeout_seconds=0.05)
+    assert failed.value.failure_kind == "executor_timeout"
+    assert (str(executable), executable.stat().st_mtime_ns) not in codex_cli._OAR_CODEX_BINARY_CACHE
 
 
 def test_bounded_codex_does_not_dispatch_after_open_consumes_its_deadline(tmp_path, monkeypatch):

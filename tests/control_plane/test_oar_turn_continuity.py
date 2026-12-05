@@ -117,17 +117,22 @@ def test_omitted_deadline_reaches_the_native_and_stream_transports(turn):
 
 
 def test_fractional_deadline_interrupts_native_turn_and_pins_the_recovery(tmp_path):
-    client = OarSessionClient(runtime_dir=tmp_path / "daemon", allow_scripted_runtime=True)
+    client = OarSessionClient(runtime_dir=tmp_path / "daemon", sessions_db_path=tmp_path / "sessions.db",
+                              allow_scripted_runtime=True)
     try:
+        client.health()  # This case requires a live native turn with a recoverable identity.
         with pytest.raises(BuiltInHostError) as failure:
             run_oar_turn_host(
                 _signed_request(todo_id="todo_timeout"), runtime_id="scripted", runtime_root=tmp_path,
-                project=tmp_path, oar_client=client, timeout_seconds=0.1,
-                oar_scripted_turns=[{"delayMs": 550, "text": '{"result_kind":"wait","summary":"Late"}'}],
+                project=tmp_path, oar_client=client, timeout_seconds=0.5,
+                oar_scripted_turns=[{"delayMs": 1_500, "text": '{"result_kind":"wait","summary":"Late"}'}],
             )
         assert failure.value.failure_kind == "executor_timeout"
         saved = next(tmp_path.glob("goals/*/turn-sessions/*.oar-scripted.json"))
         assert failure.value.native_session_sha256 == native_session_digest(json.loads(saved.read_text())["session_id"])
+        row, = client.list_persisted_sessions()["sessions"]
+        records = client.read_persisted_session(row["session_key"])["records"]
+        assert any(record["kind"] == "request" and record["body"]["kind"] == "prompt" for record in records)
         assert client.list_sessions()["active_sessions"] == 0
     finally:
         client.shutdown()
