@@ -35,22 +35,34 @@ from ..control_plane.turn_driver.native_context_profile import (
 
 
 def _capture_selection_transport_template(payload: dict[str, Any], args: argparse.Namespace, *,
-                                          capture_root: Path) -> str | None:
+                                          capture_root: Path,
+                                          selection_output_limit_allowed: bool | None = None) -> str | None:
     """Derive display argv without editing the captured decision."""
     interaction = payload.get("interaction_contract")
-    cli = interaction.get("cli_channel") if isinstance(interaction, dict) else None
-    selection = cli.get("selection_command") if isinstance(cli, dict) else None
+    if not isinstance(interaction, dict):
+        return None
+    cli = interaction.get("cli_channel")
+    if not isinstance(cli, dict):
+        return None
+    selection = cli.get("selection_command")
     if not isinstance(selection, dict):
         return None
     presentation = {**payload, "interaction_contract": {**interaction,
         "cli_channel": {**cli, "selection_command": dict(selection)}}}
-    bind_capture_selection_transport(presentation, args, capture_root=capture_root)
-    return presentation["interaction_contract"]["cli_channel"]["selection_command"].get("command_args_template")
+    bind_capture_selection_transport(
+        presentation,
+        args,
+        capture_root=capture_root,
+        selection_output_limit_allowed=selection_output_limit_allowed,
+    )
+    rendered = presentation["interaction_contract"]["cli_channel"]["selection_command"].get("command_args_template")
+    return rendered if isinstance(rendered, str) else None
 
 
 def bind_capture_selection_transport(payload: dict[str, Any], args: argparse.Namespace, *,
                                      capture_root: Path | None = None,
-                                     capture_directory: Path | None = None) -> None:
+                                     capture_directory: Path | None = None,
+                                     selection_output_limit_allowed: bool | None = None) -> None:
     """Retain caller display/capture options in the existing selection command.
 
     Only transport argv is composed here; the typed quota owner still selects the
@@ -79,6 +91,7 @@ def bind_capture_selection_transport(payload: dict[str, Any], args: argparse.Nam
     # caller explicitly selects another; otherwise use the validated cache.
     if root is not None or "--decision-output-root" not in words:
         selected_root = root if root is not None else capture_root
+        assert selected_root is not None
         options["--decision-output-root"] = str(Path(selected_root).expanduser().absolute())
     if getattr(args, "decision_handoff_socket", None):
         options["--decision-handoff-socket"] = args.decision_handoff_socket
@@ -91,9 +104,16 @@ def bind_capture_selection_transport(payload: dict[str, Any], args: argparse.Nam
         options["--codex-context-dir"] = args.codex_context_dir
     if getattr(args, "codex_context_root", None):
         options["--codex-context-root"] = args.codex_context_root
-    if getattr(args, "max_page_output_bytes", None) is not None:
+    if selection_output_limit_allowed is None:
+        selection_output_limit_allowed = not (
+            getattr(args, "context_delivery", None) == "off"
+            and getattr(args, "delta_delivery", None) != "auto"
+        )
+    if selection_output_limit_allowed and getattr(args, "max_page_output_bytes", None) is not None:
         options["--max-page-output-bytes"] = str(args.max_page_output_bytes)
     replaced = set(options)
+    if not selection_output_limit_allowed:
+        replaced.add("--max-page-output-bytes")
     if replaced & {"--codex-context-dir", "--codex-context-root"}:
         replaced.update(("--codex-context-dir", "--codex-context-root"))
     for option in replaced:
@@ -476,6 +496,7 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
                 # TS alone resolves the nearest container. Reuse the original
                 # escaped tokens, without parsing diagnostic prose or traversing
                 # the payload again in Python. A failed batch delivers no body.
+                assert selectors is not None
                 pointer = selectors[rejection["argument_index"] - 1]
                 parent = "/".join(pointer.split("/")[:rejection["parent_token_count"] + 1])
                 return _selection_refusal(payload, rejection, parent=parent, path=path, digest=digest,
