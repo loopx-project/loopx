@@ -4591,3 +4591,81 @@ def test_poll_refreshed_endpoint_incomplete_200_respects_hard_deadline_vs_in_bud
             for srv in (s1, s2):
                 srv.shutdown()
                 srv.server_close()
+
+
+def test_start_resume_rediscovers_once_when_endpoint_rotates_before_first_read(
+    tmp_path, monkeypatch
+) -> None:
+    from loopx.capabilities.native_chat import antigravity_adapter as provider
+    from loopx.chat_agent import CodexChatAgentError
+
+    for s2_has_session in (True, False):
+        def s1_handler(
+            method: str, body: dict[str, Any], token: str | None,
+        ) -> tuple[int, dict[str, Any]]:
+            if method == "GetCascadeTrajectory":
+                return 403, {}
+            raise AssertionError(f"unexpected s1 method: {method}")
+
+        def s2_handler(
+            method: str, body: dict[str, Any], token: str | None,
+            *, _present: bool = s2_has_session,
+        ) -> tuple[int, dict[str, Any]]:
+            assert token == "tok-2"
+            if method == "GetCascadeTrajectory":
+                if _present:
+                    return 200, {
+                        "status": "CASCADE_RUN_STATUS_IDLE",
+                        "numTotalSteps": 2,
+                        "trajectory": {"steps": [{"type": "CORTEX_STEP_TYPE_USER_INPUT"}]},
+                    }
+                return 404, {}
+            raise AssertionError(f"unexpected s2 method: {method}")
+
+        s1, s1_url, s1_calls = _start_mock_antigravity_ls(handler_fn=s1_handler)
+        s2, s2_url, s2_calls = _start_mock_antigravity_ls(handler_fn=s2_handler)
+        discover_calls = 0
+
+        model_cfg = {
+            "clientModelConfigs": [
+                {"modelId": "gemini-4-argon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}},
+            ],
+        }
+
+        def fake_discover(env=None, *, deadline=None, include_model_config=False, _u1=s1_url, _u2=s2_url, _cfg=model_cfg):
+            nonlocal discover_calls
+            discover_calls += 1
+            if discover_calls == 1:
+                return {"url": _u1, "csrf_token": "tok-1", "model_config_data": _cfg}
+            return {"url": _u2, "csrf_token": "tok-2", "model_config_data": _cfg}
+
+        monkeypatch.setattr(provider, "discover_antigravity_language_server", fake_discover)
+        try:
+            if s2_has_session:
+                adapter = provider.AntigravityAdapter.start(
+                    work_dir=tmp_path,
+                    objective="Steward",
+                    resume_thread_id="c-orig-resume",
+                )
+                assert adapter.cascade_id == "c-orig-resume"
+                assert adapter.ls_url == s2_url
+                assert adapter.csrf_token == "tok-2"
+            else:
+                with pytest.raises(CodexChatAgentError) as err:
+                    provider.AntigravityAdapter.start(
+                        work_dir=tmp_path,
+                        objective="Steward",
+                        resume_thread_id="c-missing-resume",
+                    )
+                assert err.value.error_code == "resume_failed"
+
+            assert discover_calls == 2
+            assert [m for m, _ in s1_calls] == ["GetCascadeTrajectory"]
+            assert [m for m, _ in s2_calls] == ["GetCascadeTrajectory"]
+            all_methods = [m for m, _ in (*s1_calls, *s2_calls)]
+            assert "StartCascade" not in all_methods
+            assert "SendUserCascadeMessage" not in all_methods
+        finally:
+            for srv in (s1, s2):
+                srv.shutdown()
+                srv.server_close()

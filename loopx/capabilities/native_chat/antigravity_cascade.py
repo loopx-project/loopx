@@ -38,6 +38,8 @@ from .antigravity_discovery import (
     _rpc_post,
     _subdict,
     discover_antigravity_language_server,
+    post_idempotent_with_refresh,
+    refresh_endpoint_binding,
 )
 from .manager_input import manager_input_matches
 
@@ -916,17 +918,41 @@ def resolve_initial_cascade(
     max_steps: int,
     rpc_post_fn: RpcPostFn,
     rollover_fn: Callable[[Sequence[Mapping[str, object]]], list[dict[str, str]]],
-) -> tuple[str, bool, list[dict[str, str]] | None]:
+    env: Mapping[str, str] | None = None,
+    discover_fn: DiscoverFn | None = None,
+) -> tuple[str, bool, list[dict[str, str]] | None, str, str]:
     """Resolve or rotate a resumed cascade, or start a new one."""
+    endpoint = [ls_url, csrf_token]
+    rediscovered = False
+
+    def _apply(new_url: str, new_token: str) -> bool:
+        endpoint[0], endpoint[1] = new_url, new_token
+        return True
+
+    def _refresh_once(failed_url: str, failed_token: str, timeout: float) -> bool:
+        nonlocal rediscovered
+        if rediscovered or discover_fn is None:
+            return False
+        rediscovered = True
+        return refresh_endpoint_binding(
+            current_fn=lambda: (endpoint[0], endpoint[1]),
+            apply_fn=_apply, failed_url=failed_url, failed_token=failed_token,
+            env=env, timeout=timeout, discover_fn=discover_fn,
+        )
+
     cascade_id = str(resume_thread_id or "").strip()
     resumed = False
     rotated = False
     if cascade_id:
         rotate_now = False
         try:
-            traj = rpc_post_fn(
-                ls_url, csrf_token, "GetCascadeTrajectory",
-                {"cascadeId": cascade_id}, timeout=10.0,
+            traj = post_idempotent_with_refresh(
+                current_fn=lambda: (endpoint[0], endpoint[1]),
+                refresh_fn=_refresh_once,
+                method="GetCascadeTrajectory",
+                payload={"cascadeId": cascade_id},
+                timeout=10.0,
+                rpc_post_fn=rpc_post_fn,
             )
             if _is_dict(traj) and traj.get("trajectory"):
                 resumed = True
@@ -943,7 +969,7 @@ def resolve_initial_cascade(
             if exc.error_code == "antigravity_transport_error" and max_steps > 0 and history is not None:
                 try:
                     entry = _cascade_summary_entry(
-                        rpc_post_fn(ls_url, csrf_token, "GetAllCascadeTrajectories", {}, timeout=5.0),
+                        rpc_post_fn(endpoint[0], endpoint[1], "GetAllCascadeTrajectories", {}, timeout=5.0),
                         cascade_id,
                     )
                 except CodexChatAgentError:
@@ -955,7 +981,7 @@ def resolve_initial_cascade(
                 ):
                     rotate_now = True
         if rotate_now and history is not None:
-            cascade_id = _start_cascade(ls_url, csrf_token, work_dir, rpc_post_fn=rpc_post_fn)
+            cascade_id = _start_cascade(endpoint[0], endpoint[1], work_dir, rpc_post_fn=rpc_post_fn)
             resumed, rotated, history = False, True, rollover_fn(history)
     if cascade_id and not resumed and not rotated:
         raise CodexChatAgentError(
@@ -963,5 +989,5 @@ def resolve_initial_cascade(
             gate=None, error_code="resume_failed",
         )
     if not resumed and not rotated:
-        cascade_id = _start_cascade(ls_url, csrf_token, work_dir, rpc_post_fn=rpc_post_fn)
-    return cascade_id, resumed, history
+        cascade_id = _start_cascade(endpoint[0], endpoint[1], work_dir, rpc_post_fn=rpc_post_fn)
+    return cascade_id, resumed, history, endpoint[0], endpoint[1]

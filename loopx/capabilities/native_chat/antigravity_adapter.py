@@ -394,10 +394,11 @@ class AntigravityAdapter:
         )
 
         max_steps = _max_cascade_steps(env)
-        cascade_id, resumed, history = _cascade.resolve_initial_cascade(
+        cascade_id, resumed, history, ls_url, csrf_token = _cascade.resolve_initial_cascade(
             ls_url=ls_url, csrf_token=csrf_token, work_dir=work_dir,
             resume_thread_id=resume_thread_id, history=history, max_steps=max_steps,
             rpc_post_fn=_rpc_post, rollover_fn=_rollover_history,
+            env=env, discover_fn=discover_antigravity_language_server,
         )
 
         return cls(
