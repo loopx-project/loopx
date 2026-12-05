@@ -27,6 +27,10 @@ def test_microbench_m2_l0_production_verifier_gate_tier0() -> None:
     assert m2["scenario_id"] == "m2_epoch_prefetch_semantic_fold"
     assert m2["source_attribution"]["comparison_kind"] == "same_commit_mechanism_verification"
     assert m2["source_attribution"]["production_hot_path_covered"] is True
+    attr_note = str(m2["source_attribution"].get("note") or "")
+    assert "base arm provides the unfolded baseline" in attr_note
+    assert "head arm executes and reads back live production todo_unit_settlement" in attr_note
+    assert "Both M2 arms" not in attr_note
 
     head_checks = m2["head"]["behavior_constraint"]["checks"]
     assert head_checks["production_verifier_gate_turn1_committed_fold"] is True
@@ -292,6 +296,41 @@ def test_microbench_m2_l0_plain_receipt_rejects_obs_spawn_at_any_stage(
 
     tier0 = run_tier0_differential(scenarios=("m2_epoch_prefetch_semantic_fold",))
     assert observed_exit_codes == [0, 0]
+    assert tier0["passed"] is False
+    m2 = tier0["scenarios"][0]
+    assert m2["source_attribution"]["production_hot_path_covered"] is False
+    assert m2["head"]["behavior_constraint"]["passed"] is False
+    assert m2["head"]["behavior_constraint"]["checks"]["production_plain_receipt_keep_raw_zero_obs_spawn"] is False
+
+
+@pytest.mark.parametrize("loss_turn", ["turn1", "turn2"])
+def test_microbench_m2_l0_plain_receipt_rejects_raw_loss_on_turn1_or_turn2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    loss_turn: str,
+) -> None:
+    """Counterexamples: dropping exploratory_context returned to the host on unverified Turn 1 or Turn 2 revokes KeepRaw coverage."""
+    orig_prepare = todo_unit_settlement.prepare_turn_semantic_unit_context
+    target_turn_key = "tk-m2-neg-1" if loss_turn == "turn1" else "tk-m2-neg-2"
+
+    def _dropping_prepare(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        meta, req = orig_prepare(*args, **kwargs)
+        if kwargs.get("turn_key") == target_turn_key:
+            mutated = dict(req)
+            mutated["exploratory_context"] = []
+            return meta, mutated
+        return meta, req
+
+    monkeypatch.setattr(todo_unit_settlement, "prepare_turn_semantic_unit_context", _dropping_prepare)
+    monkeypatch.setattr(microbench_scenarios, "prepare_turn_semantic_unit_context", _dropping_prepare, raising=False)
+
+    head = run_m2_deterministic_arm(prepare_m2_fixture(tmp_path / f"neg_raw_loss_{loss_turn}"), arm="head")
+    assert head["behavior_constraint"].passed is False
+    assert head["behavior_constraint"].checks["production_plain_receipt_keep_raw_zero_obs_spawn"] is False
+    assert head["production_settlement_executed"] is False
+    assert head["production_settlement_readback_ok"] is False
+
+    tier0 = run_tier0_differential(scenarios=("m2_epoch_prefetch_semantic_fold",))
     assert tier0["passed"] is False
     m2 = tier0["scenarios"][0]
     assert m2["source_attribution"]["production_hot_path_covered"] is False

@@ -1229,6 +1229,7 @@ def run_m2_deterministic_arm(
     }
     neg_todo1_item: dict[str, Any] = {"todo_id": neg_todo, "step": 1, "output": prod_bloat_suffix}
     neg_todo2_item: dict[str, Any] = {"todo_id": neg_todo_2, "step": 0, "output": "fresh unverified todo2 note"}
+    expected_neg_turn1_items = [copy.deepcopy(neg_todo1_item)]
     expected_neg_turn2_items = [copy.deepcopy(neg_todo1_item), copy.deepcopy(neg_todo2_item)]
     obs_spawn_count = 0
     with _OBS_SPY_LOCK:
@@ -1339,8 +1340,23 @@ def run_m2_deterministic_arm(
     )
     neg_obs = _mapping(neg_prod_settled.get("obs_next_cmd")) if isinstance(neg_prod_settled, Mapping) else {}
     neg_t2_fold = _mapping(neg_t2_meta.get("semantic_unit_fold")) if isinstance(neg_t2_meta, Mapping) else {}
+    neg_prep1_prefix_ok = (
+        isinstance(neg_prep1_req, Mapping)
+        and isinstance(neg_prep1_req.get("parent_prefix"), Mapping)
+        and json.dumps(neg_prep1_req.get("parent_prefix"), sort_keys=True, ensure_ascii=False)
+        == expected_parent_prefix_canonical
+    )
+    neg_t2_prefix_ok = (
+        isinstance(neg_t2_req, Mapping)
+        and isinstance(neg_t2_req.get("parent_prefix"), Mapping)
+        and json.dumps(neg_t2_req.get("parent_prefix"), sort_keys=True, ensure_ascii=False)
+        == expected_parent_prefix_canonical
+    )
     prod_neg_ok = bool(
-        isinstance(neg_prod_settled, Mapping)
+        isinstance(neg_prep1_req, Mapping)
+        and neg_prep1_prefix_ok
+        and neg_prep1_req.get("exploratory_context") == expected_neg_turn1_items
+        and isinstance(neg_prod_settled, Mapping)
         and neg_prod_settled.get("operator") == "KeepRaw"
         and neg_prod_settled.get("preserves_raw_state") is True
         and neg_prod_settled.get("executed") is False
@@ -1348,6 +1364,7 @@ def run_m2_deterministic_arm(
         and neg_t2_fold.get("operator") == "KeepRaw"
         and neg_t2_fold.get("preserves_raw_state") is True
         and isinstance(neg_t2_req, Mapping)
+        and neg_t2_prefix_ok
         and neg_t2_req.get("exploratory_context") == expected_neg_turn2_items
         and obs_spawn_count == 0
     )
