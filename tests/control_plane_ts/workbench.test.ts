@@ -78,7 +78,21 @@ test('stopped launches follow the active release and retain saved external pins'
       writeFileSync(join(state, 'launch.json'), JSON.stringify(saved));
       const launch = await prepareLaunch(state, { action: 'start', sourceRoot: active });
       assert.equal(launch.app, realpathSync(expected));
+      assert.deepEqual(launch.coreScanRoots, []);
     }
+    // Even when discovery supplies a real project, it is not a static Core grant.
+    const discovery = join(app(active), 'packages/daemon/dist/adapters/loopx');
+    mkdirSync(discovery, { recursive: true });
+    writeFileSync(join(discovery, 'core.js'), 'export const discoverWorkbenchRoots = async (_cli, _core, _checkout, candidates) => candidates;');
+    const selected = realpathSync(join(root, 'development'));
+    const options = { action: 'start' as const, sourceRoot: active, appDir: app(active), discoveryCwd: selected };
+    const inferred = await prepareLaunch(state, options);
+    assert.ok(inferred.env.LOOCHAT_WORKDIRS!.split(',').includes(selected));
+    assert.deepEqual(inferred.coreScanRoots, []);
+    const explicit = await prepareLaunch(state, { ...options, workdirs: [selected] });
+    assert.deepEqual(explicit.coreScanRoots, [selected]);
+    writeFileSync(join(state, '.env'), 'LOOCHAT_WORKDIRS=' + selected);
+    assert.deepEqual((await prepareLaunch(state, options)).coreScanRoots, [selected]);
   } finally {
     if (LOOPX_WORKBENCH_DIR !== undefined) process.env.LOOPX_WORKBENCH_DIR = LOOPX_WORKBENCH_DIR;
     if (LOOCHAT_HOME !== undefined) process.env.LOOCHAT_HOME = LOOCHAT_HOME;
