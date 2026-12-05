@@ -378,10 +378,14 @@ def _page_digest(events: Sequence[Mapping[str, Any]], page_token: str | None) ->
 
 
 def _verify_inbox_events(
-    route: Mapping[str, Any], events: Sequence[Mapping[str, Any]]
+    route: Mapping[str, Any],
+    events: Sequence[Mapping[str, Any]],
+    *,
+    verified_create_times: Mapping[str, str] | None = None,
 ) -> int:
     inbox = route["inbox"]["inbox_path"]
     verified = 0
+    prior_times = verified_create_times or {}
     for event in events:
         path = inbox / f"{event['message_id']}.json"
         expected_content = " ".join(str(event.get("content") or "").split())[:1200]
@@ -389,6 +393,7 @@ def _verify_inbox_events(
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError("Lark group-history inbox readback failed") from exc
+        prior_time = prior_times.get(str(event["message_id"]))
         if (
             not isinstance(payload, Mapping)
             or payload.get("message_id") != event["message_id"]
@@ -401,6 +406,11 @@ def _verify_inbox_events(
                 and not equivalent_create_time(
                     payload["create_time"], event["create_time"]
                 )
+            )
+            or (
+                prior_time
+                and event.get("create_time")
+                and not equivalent_create_time(prior_time, event["create_time"])
             )
         ):
             raise ValueError("Lark group-history inbox readback mismatch")
@@ -549,12 +559,14 @@ def catch_up_lark_group_history(
         events,
         route_key=route_key,
     )
+    prior_verified_times = dict(state.get("verified_create_times") or {})
     ingest = ingest_routed_lark_event_inbox(
         project=config["project"],
         config_path=config["config_path"],
         events=events,
         execute=execute,
         recover_history_parent=True,
+        verified_create_times=prior_verified_times,
     )
     if int(ingest.get("invalid_count") or 0) > 0:
         return _failed_receipt(
@@ -594,7 +606,9 @@ def catch_up_lark_group_history(
         }
 
     try:
-        verified_count = _verify_inbox_events(route, events)
+        verified_count = _verify_inbox_events(
+            route, events, verified_create_times=prior_verified_times
+        )
     except ValueError:
         return _failed_receipt(
             route_key=route_key,
@@ -602,6 +616,14 @@ def catch_up_lark_group_history(
             external_read_performed=True,
             inbox_state_mutated=bool(ingest["write_performed"]),
         )
+    merged_verified_times = {
+        **prior_verified_times,
+        **{
+            str(k): str(v)
+            for k, v in (ingest.get("verified_create_times") or {}).items()
+            if isinstance(k, str) and isinstance(v, str) and v
+        },
+    }
     updated = {
         **state,
         "next_page_token": next_page_token,
@@ -609,6 +631,7 @@ def catch_up_lark_group_history(
         "page_count": int(state["page_count"]) + 1,
         "message_count": int(state["message_count"]) + len(events),
         "last_page_digest": _page_digest(events, next_page_token),
+        **({"verified_create_times": merged_verified_times} if merged_verified_times else {}),
     }
     if not has_more:
         if updated["window_kind"] == "earlier":

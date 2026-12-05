@@ -865,6 +865,22 @@ def _recover_history_parent(path: Path, event: Mapping[str, Any]) -> bool:
     return True
 
 
+_RECONCILE_KEYS = (
+    "message_id",
+    "route_key",
+    "content",
+    "parent_id",
+    "root_id",
+    "thread_id",
+    "sender_type",
+    "create_time",
+)
+
+
+def _compact_reconcile_view(event: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: event[key] for key in _RECONCILE_KEYS if key in event}
+
+
 def _reconcile_same_batch_event(
     existing: Mapping[str, Any], candidate: Mapping[str, Any]
 ) -> dict[str, Any] | None:
@@ -879,7 +895,7 @@ def _reconcile_same_batch_event(
     if (
         existing.get("create_time")
         and candidate.get("create_time")
-        and not _equivalent_create_time(existing["create_time"], candidate["create_time"])
+        and not equivalent_create_time(existing["create_time"], candidate["create_time"])
     ):
         return None
     merged = dict(existing)
@@ -905,6 +921,7 @@ def ingest_lark_event_inbox(
     events: Sequence[object],
     execute: bool = False,
     recover_history_parent: bool = False,
+    verified_create_times: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Persist canonical compact events supplied by a host collector or backfill."""
 
@@ -912,66 +929,128 @@ def ingest_lark_event_inbox(
     if not config["enabled"]:
         raise ValueError("lark event inbox is not enabled")
     inbox = config["inbox_path"]
-    existing_events: dict[str, dict[str, Any]] = {}
-    if inbox.is_dir():
-        for path in sorted(inbox.glob("*.json")):
-            if path.name == "processed.json":
-                continue
-            existing = _event_from_file(path)
-            if existing is not None:
-                existing_events.setdefault(existing["message_id"], existing)
-    seen_in_batch: dict[str, dict[str, Any]] = {}
-    conflicting_message_ids: set[str] = set()
+    bot_display_name = str(config["reply"].get("bot_display_name") or "")
+    bot_app_id = str(config["reply"].get("bot_app_id") or "")
+    bot_open_id = str(config["reply"].get("bot_open_id") or "")
+    allow_text_addressing = config["capture_scope"] == "addressed_only"
+
     accepted: dict[str, dict[str, Any]] = {}
     parent_candidates: dict[str, dict[str, Any]] = {}
     invalid_count = 0
     duplicate_count = 0
-    for payload in events:
-        event = _event_from_payload(
-            payload,
-            bot_display_name=str(config["reply"].get("bot_display_name") or ""),
-            bot_app_id=str(config["reply"].get("bot_app_id") or ""),
-            bot_open_id=str(config["reply"].get("bot_open_id") or ""),
-            allow_text_addressing=config["capture_scope"] == "addressed_only",
-        )
-        if event is None:
-            invalid_count += 1
-            continue
-        message_id = event["message_id"]
-        if not recover_history_parent:
-            if message_id in existing_events or message_id in accepted:
+    verified_times_out: dict[str, str] = {}
+
+    if not recover_history_parent:
+        # Ordinary ingest only needs existing message IDs in memory so large
+        # inboxes never retain historical bodies across thousands of files.
+        existing_message_ids = {
+            event["message_id"]
+            for path in inbox.glob("*.json")
+            if inbox.is_dir()
+            if path.name != "processed.json"
+            if (event := _event_from_file(path)) is not None
+        }
+        for payload in events:
+            event = _event_from_payload(
+                payload,
+                bot_display_name=bot_display_name,
+                bot_app_id=bot_app_id,
+                bot_open_id=bot_open_id,
+                allow_text_addressing=allow_text_addressing,
+            )
+            if event is None:
+                invalid_count += 1
+                continue
+            message_id = event["message_id"]
+            if message_id in existing_message_ids or message_id in accepted:
                 duplicate_count += 1
                 continue
             accepted[message_id] = event
-            continue
-        if message_id in conflicting_message_ids:
-            invalid_count += 1
-            continue
-        prior = seen_in_batch.get(message_id)
-        if prior is None:
-            prior = existing_events.get(message_id)
-        if prior is not None:
-            merged = _reconcile_same_batch_event(prior, event)
-            if merged is None:
-                conflicting_message_ids.add(message_id)
-                accepted.pop(message_id, None)
-                parent_candidates.pop(message_id, None)
+    else:
+        parsed_events = [
+            _event_from_payload(
+                payload,
+                bot_display_name=bot_display_name,
+                bot_app_id=bot_app_id,
+                bot_open_id=bot_open_id,
+                allow_text_addressing=allow_text_addressing,
+            )
+            for payload in events
+        ]
+        incoming_ids = {
+            event["message_id"] for event in parsed_events if event is not None
+        }
+        existing_events: dict[str, dict[str, Any]] = {}
+        conflicting_message_ids: set[str] = set()
+        if inbox.is_dir() and incoming_ids:
+            for path in inbox.glob("*.json"):
+                if path.name == "processed.json":
+                    continue
+                existing = _event_from_file(path)
+                if existing is not None and existing["message_id"] in incoming_ids:
+                    existing_events.setdefault(
+                        existing["message_id"], _compact_reconcile_view(existing)
+                    )
+        prior_verified = verified_create_times or {}
+        for mid, existing in existing_events.items():
+            prior_time = prior_verified.get(mid)
+            if not prior_time:
+                continue
+            saved_time = existing.get("create_time")
+            if saved_time:
+                if not equivalent_create_time(saved_time, prior_time):
+                    conflicting_message_ids.add(mid)
+                    continue
+                parsed_saved = _parse_create_time(saved_time)
+                parsed_prior = _parse_create_time(prior_time)
+                if (
+                    parsed_saved is not None
+                    and parsed_prior is not None
+                    and _TIME_PRECISION_RANK[parsed_prior[1]] > _TIME_PRECISION_RANK[parsed_saved[1]]
+                ):
+                    existing["create_time"] = prior_time
+            else:
+                existing["create_time"] = prior_time
+
+        seen_in_batch: dict[str, dict[str, Any]] = {}
+        for event in parsed_events:
+            if event is None:
                 invalid_count += 1
                 continue
-            seen_in_batch[message_id] = merged
-            if message_id in accepted:
-                accepted[message_id] = merged
-            existing_on_disk = existing_events.get(message_id)
-            if merged.get("parent_id") and (
-                existing_on_disk is None or "parent_id" not in existing_on_disk
-            ):
-                parent_candidates[message_id] = merged
-            duplicate_count += 1
-            continue
-        seen_in_batch[message_id] = event
-        if event.get("parent_id"):
-            parent_candidates[message_id] = event
-        accepted[message_id] = event
+            message_id = event["message_id"]
+            if message_id in conflicting_message_ids:
+                invalid_count += 1
+                continue
+            prior = seen_in_batch.get(message_id)
+            if prior is None:
+                prior = existing_events.get(message_id)
+            if prior is not None:
+                merged = _reconcile_same_batch_event(prior, event)
+                if merged is None:
+                    conflicting_message_ids.add(message_id)
+                    accepted.pop(message_id, None)
+                    parent_candidates.pop(message_id, None)
+                    invalid_count += 1
+                    continue
+                seen_in_batch[message_id] = merged
+                if message_id in accepted:
+                    accepted[message_id] = merged
+                existing_on_disk = existing_events.get(message_id)
+                if merged.get("parent_id") and (
+                    existing_on_disk is None or "parent_id" not in existing_on_disk
+                ):
+                    parent_candidates[message_id] = merged
+                duplicate_count += 1
+                continue
+            seen_in_batch[message_id] = event
+            if event.get("parent_id"):
+                parent_candidates[message_id] = event
+            accepted[message_id] = event
+        verified_times_out = {
+            mid: str(item["create_time"])
+            for mid, item in seen_in_batch.items()
+            if mid not in conflicting_message_ids and item.get("create_time")
+        }
 
     recovered = False
     if execute and (accepted or parent_candidates):
@@ -998,6 +1077,7 @@ def ingest_lark_event_inbox(
         "invalid_count": invalid_count,
         "duplicate_count": duplicate_count,
         "write_performed": bool(execute and (accepted or recovered)),
+        **({"verified_create_times": verified_times_out} if recover_history_parent else {}),
         "local_private_content_returned": False,
         "external_reads_performed": False,
         "external_writes_performed": False,

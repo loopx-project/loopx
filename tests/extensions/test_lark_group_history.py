@@ -1698,3 +1698,133 @@ def test_verify_inbox_events_checks_create_time_consistency(tmp_path: Path) -> N
                 }
             ],
         )
+
+
+def test_history_three_page_precision_promotion_rejects_third_page_conflict_and_allows_same_second_retry(
+    tmp_path: Path,
+) -> None:
+    project, config = _project(tmp_path)
+    p1_msg = {
+        **_message("om_3page", "Three-page precision test", create_time="2026-08-20T01:00Z"),
+        "chat_id": "oc_fixture_a",
+        "reply_to": "om_parent_b",
+    }
+    p2_msg = {
+        **_message("om_3page", "Three-page precision test", create_time="2026-08-20T01:00:10Z"),
+        "chat_id": "oc_fixture_a",
+        "reply_to": "om_parent_b",
+    }
+    p3_conflict = {
+        **_message("om_3page", "Three-page precision test", create_time="2026-08-20T01:00:20Z"),
+        "chat_id": "oc_fixture_a",
+        "reply_to": "om_parent_b",
+    }
+
+    p1_runner = PageRunner([{"messages": [p1_msg], "has_more": True, "page_token": "page_2"}])
+    p1 = _catch_up(project, config, p1_runner, execute=True)
+    assert p1["ok"] is True
+    assert p1["status"] == "page_captured"
+
+    p2_runner = PageRunner([{"messages": [p2_msg], "has_more": True, "page_token": "page_3"}])
+    p2 = _catch_up(project, config, p2_runner, execute=True)
+    assert p2["ok"] is True
+    assert p2["status"] == "page_captured"
+    assert p2_runner.calls[0][-2:] == ["--page-token", "page_2"]
+
+    archive = project / ".loopx/inbox/requirements-a/om_3page.json"
+    assert json.loads(archive.read_text(encoding="utf-8"))["create_time"] == "2026-08-20T01:00Z"
+
+    p3_preview = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [p3_conflict], "has_more": False}]),
+        execute=False,
+    )
+    assert p3_preview["ok"] is False
+    assert p3_preview["status"] == "group_history_inbox_readback_failed"
+    assert p3_preview["cursor_state_mutated"] is False
+
+    p3_fail_runner = PageRunner([{"messages": [p3_conflict], "has_more": False}])
+    p3_fail = _catch_up(project, config, p3_fail_runner, execute=True)
+    assert p3_fail["ok"] is False
+    assert p3_fail["status"] == "group_history_inbox_readback_failed"
+    assert p3_fail["cursor_state_mutated"] is False
+    assert p3_fail_runner.calls[0][-2:] == ["--page-token", "page_3"]
+
+    # Retry with same-second 01:00:10Z on page_3 completes cleanly and preserves original capture time.
+    p3_ok_runner = PageRunner([{"messages": [p2_msg], "has_more": False}])
+    p3_ok = _catch_up(project, config, p3_ok_runner, execute=True)
+    assert p3_ok["ok"] is True
+    assert p3_ok["status"] == "history_complete"
+    assert p3_ok["readback"]["verified"] is True
+    assert p3_ok["cursor_state_mutated"] is True
+    assert p3_ok_runner.calls[0][-2:] == ["--page-token", "page_3"]
+    assert json.loads(archive.read_text(encoding="utf-8"))["create_time"] == "2026-08-20T01:00Z"
+
+    replay_runner = PageRunner([])
+    replayed = _catch_up(project, config, replay_runner, execute=True)
+    assert replayed["ok"] is True
+    assert replayed["cursor_transition"] == "replayed"
+    assert replay_runner.calls == []
+
+
+def test_ordinary_ingest_retains_only_ids_without_full_bodies_in_memory(
+    tmp_path: Path,
+) -> None:
+    import tracemalloc
+    from loopx.extensions.lark.event_inbox import EVENT_SCHEMA_VERSION, ingest_lark_event_inbox
+
+    project, _ = _project(tmp_path)
+    inbox_cfg = project / ".loopx/config/requirements-a-inbox.json"
+    inbox_dir = project / ".loopx/inbox/requirements-a"
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    body = "字" * 1200
+    for idx in range(1000):
+        mid = f"om_mem_{idx:04d}"
+        (inbox_dir / f"{mid}.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": EVENT_SCHEMA_VERSION,
+                    "event_id": mid,
+                    "message_id": mid,
+                    "route_key": "requirements-a",
+                    "create_time": "2026-08-20T01:00:00Z",
+                    "content": body,
+                    "attachment_count": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    new_event = {
+        "schema_version": EVENT_SCHEMA_VERSION,
+        "event_id": "om_mem_new",
+        "message_id": "om_mem_new",
+        "route_key": "requirements-a",
+        "create_time": "2026-08-20T01:00:00Z",
+        "content": "Fresh single message",
+    }
+    # Warm config/import caches before measuring allocation peak.
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_cfg,
+        events=[],
+        execute=False,
+        recover_history_parent=False,
+    )
+    tracemalloc.start()
+    try:
+        receipt = ingest_lark_event_inbox(
+            project=project,
+            config_path=inbox_cfg,
+            events=[new_event],
+            execute=True,
+            recover_history_parent=False,
+        )
+        _, peak_ordinary = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert receipt["accepted_count"] == 1
+    # 1000 x 1200 UCS-2 chars alone would add >2.4 MB if retained; ID-only peak stays < 900 KB.
+    assert peak_ordinary < 900_000
