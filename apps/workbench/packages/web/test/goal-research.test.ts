@@ -275,3 +275,107 @@ test('GoalResearch surfaces 409/503 failures honestly with retry recovery', asyn
     globalThis.fetch = saved;
   }
 });
+
+test('GoalResearch loadMore conflicting replay retains page 1, surfaces 409 alert without crashing, and recovers on retry', async () => {
+  const saved = globalThis.fetch;
+  let page2Corrupt = true;
+  let renderer: ReactTestRenderer | undefined;
+
+  const page1Item = makeFinding({
+    event_id: 'e1',
+    result_id: 'r1',
+    title: 'Arm Page 1',
+    measurements: [{
+      metric: 'accuracy',
+      value: 0.88,
+      unit: 'ratio',
+      higher_is_better: true,
+      comparison_scope: 'benchmark-a',
+      input_revision: 'rev-1',
+      evaluation_ref: 'eval://main',
+      candidate_ref: 'arm-page-1',
+      evidence_ref: 'ev://p1',
+    }],
+  });
+  const page2Conflict = makeFinding({
+    event_id: 'e1',
+    result_id: 'r1',
+    title: 'Mutated conflicting Arm Page 1',
+    measurements: [{
+      metric: 'accuracy',
+      value: 0.99,
+      unit: 'ratio',
+      higher_is_better: true,
+      comparison_scope: 'benchmark-a',
+      input_revision: 'rev-1',
+      evaluation_ref: 'eval://main',
+      candidate_ref: 'arm-page-1',
+      evidence_ref: 'ev://p1',
+    }],
+  });
+  const page2Valid = makeFinding({
+    event_id: 'e2',
+    result_id: 'r2',
+    title: 'Arm Page 2',
+    measurements: [{
+      metric: 'accuracy',
+      value: 0.95,
+      unit: 'ratio',
+      higher_is_better: true,
+      comparison_scope: 'benchmark-a',
+      input_revision: 'rev-1',
+      evaluation_ref: 'eval://main',
+      candidate_ref: 'arm-page-2',
+      evidence_ref: 'ev://p2',
+    }],
+  });
+
+  globalThis.fetch = async input => {
+    const url = String(input);
+    if (url.includes('cursor=c2')) {
+      return Response.json({
+        ok: true,
+        goal_id: 'g-res',
+        items: [page2Corrupt ? page2Conflict : page2Valid],
+        total: 2,
+        next_cursor: null,
+      });
+    }
+    return Response.json({ ok: true, goal_id: 'g-res', items: [page1Item], total: 2, next_cursor: 'c2' });
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+    assert.match(JSON.stringify(renderer!.toJSON()), /arm-page-1/);
+
+    const loadMoreBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.research.loadMore')))[0];
+    await act(async () => {
+      loadMoreBtn.props.onClick();
+      await tick();
+    });
+
+    assert.notEqual(renderer!.toJSON(), null, 'component must remain mounted after page-2 merge conflict');
+    assert.match(JSON.stringify(renderer!.toJSON()), /arm-page-1/, 'page 1 arms stay visible');
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1);
+    assert.match(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.research.errorConflict')));
+
+    // Correct page 2 and retry in place
+    page2Corrupt = false;
+    const retryBtn = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('common.retry')))[0];
+    await act(async () => {
+      retryBtn.props.onClick();
+      await tick();
+    });
+
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 0);
+    const recoveredHtml = JSON.stringify(renderer!.toJSON());
+    assert.match(recoveredHtml, /arm-page-1/);
+    assert.match(recoveredHtml, /arm-page-2/);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});

@@ -20,7 +20,7 @@ interface ResearchLoadState {
   loaded: boolean;
   loading: boolean;
   loadingMore: boolean;
-  error: { kind: 'conflict' | 'unavailable'; message: string } | null;
+  error: { kind: 'conflict' | 'unavailable'; phase: 'initial' | 'more'; message: string } | null;
 }
 
 const INITIAL_STATE: ResearchLoadState = {
@@ -58,12 +58,15 @@ function formatConfidence(confidence: number | null): string | null {
   return t('loopx.research.confidenceLabel', pct);
 }
 
-function toResearchError(cause: unknown): { kind: 'conflict' | 'unavailable'; message: string } {
+function toResearchError(
+  cause: unknown,
+  phase: 'initial' | 'more',
+): { kind: 'conflict' | 'unavailable'; phase: 'initial' | 'more'; message: string } {
   if (cause instanceof ActionError && cause.status === 409) {
-    return { kind: 'conflict', message: t('loopx.research.errorConflict') };
+    return { kind: 'conflict', phase, message: t('loopx.research.errorConflict') };
   }
   const detail = cause instanceof Error ? cause.message : String(cause);
-  return { kind: 'unavailable', message: t('loopx.research.errorUnavailable', detail) };
+  return { kind: 'unavailable', phase, message: t('loopx.research.errorUnavailable', detail) };
 }
 
 function ComparisonGroupCard({
@@ -315,6 +318,12 @@ export function GoalResearch({ token, goalId }: { token?: string; goalId: string
   const [selectedCandidate, setSelectedCandidate] = useState<string | null>(null);
   const generation = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const snapshotRef = useRef<{ events: ExploreHistoryEvent[]; total: number; nextCursor: string | null }>({
+    events: [],
+    total: 0,
+    nextCursor: null,
+  });
+  const usedCursorsRef = useRef<Set<string>>(new Set());
 
   const loadInitial = useCallback(async () => {
     const current = ++generation.current;
@@ -322,11 +331,17 @@ export function GoalResearch({ token, goalId }: { token?: string; goalId: string
     const controller = new AbortController();
     abortRef.current = controller;
     setSelectedCandidate(null);
+    usedCursorsRef.current = new Set();
+    snapshotRef.current = { events: [], total: 0, nextCursor: null };
     setState({ ...INITIAL_STATE, loading: true });
     try {
       const page = await fetchExploreHistoryPage(token, goalId, null, controller.signal);
       if (current !== generation.current) return;
+      if (page.items.length === 0 && page.nextCursor !== null) {
+        throw new ActionError(409, 'snapshot_drift', 'Explore history returned an empty page with a continuation cursor');
+      }
       const merged = mergeExploreHistoryEvents([], page.items, goalId);
+      snapshotRef.current = { events: merged, total: page.total, nextCursor: page.nextCursor };
       setState({
         events: merged,
         total: page.total,
@@ -338,6 +353,7 @@ export function GoalResearch({ token, goalId }: { token?: string; goalId: string
       });
     } catch (cause) {
       if (current !== generation.current || controller.signal.aborted) return;
+      snapshotRef.current = { events: [], total: 0, nextCursor: null };
       setState({
         events: [],
         total: 0,
@@ -345,38 +361,60 @@ export function GoalResearch({ token, goalId }: { token?: string; goalId: string
         loaded: false,
         loading: false,
         loadingMore: false,
-        error: toResearchError(cause),
+        error: toResearchError(cause, 'initial'),
       });
     }
   }, [token, goalId]);
 
   const loadMore = useCallback(async () => {
-    if (!state.nextCursor || state.loadingMore) return;
+    const snap = snapshotRef.current;
+    if (!snap.nextCursor || state.loadingMore) return;
+    if (usedCursorsRef.current.has(snap.nextCursor)) {
+      setState(prev => ({
+        ...prev,
+        loadingMore: false,
+        error: toResearchError(new ActionError(409, 'snapshot_drift', 'Repeated Explore history cursor'), 'initial'),
+      }));
+      return;
+    }
+    const cursor = snap.nextCursor;
     const current = generation.current;
     const controller = new AbortController();
     abortRef.current = controller;
     setState(prev => ({ ...prev, loadingMore: true, error: null }));
     try {
-      const page = await fetchExploreHistoryPage(token, goalId, state.nextCursor, controller.signal);
+      const page = await fetchExploreHistoryPage(token, goalId, cursor, controller.signal);
       if (current !== generation.current) return;
-      setState(prev => ({
-        events: mergeExploreHistoryEvents(prev.events, page.items, goalId),
+      if (
+        page.total !== snap.total ||
+        (page.items.length === 0 && page.nextCursor !== null) ||
+        (page.nextCursor !== null && (page.nextCursor === cursor || usedCursorsRef.current.has(page.nextCursor)))
+      ) {
+        throw new ActionError(409, 'snapshot_drift', 'Explore history snapshot changed while paging');
+      }
+      // Validate merge BEFORE React setState so conflicting replays never throw inside a state updater.
+      const merged = mergeExploreHistoryEvents(snap.events, page.items, goalId);
+      usedCursorsRef.current.add(cursor);
+      snapshotRef.current = { events: merged, total: page.total, nextCursor: page.nextCursor };
+      setState({
+        events: merged,
         total: page.total,
         nextCursor: page.nextCursor,
         loaded: true,
         loading: false,
         loadingMore: false,
         error: null,
-      }));
+      });
     } catch (cause) {
       if (current !== generation.current || controller.signal.aborted) return;
+      const isSnapshotDrift = cause instanceof ActionError && cause.code === 'snapshot_drift';
       setState(prev => ({
         ...prev,
         loadingMore: false,
-        error: toResearchError(cause),
+        error: toResearchError(cause, isSnapshotDrift ? 'initial' : 'more'),
       }));
     }
-  }, [token, goalId, state.nextCursor, state.loadingMore]);
+  }, [token, goalId, state.loadingMore]);
 
   useEffect(() => {
     void loadInitial();
@@ -459,7 +497,13 @@ export function GoalResearch({ token, goalId }: { token?: string; goalId: string
       {state.error && (
         <p className="goal-failure" role="alert">
           {state.error.message}{' '}
-          <button type="button" className="ghost" onClick={() => void loadInitial()}>{t('common.retry')}</button>
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => void (state.error?.phase === 'more' ? loadMore() : loadInitial())}
+          >
+            {t('common.retry')}
+          </button>
         </p>
       )}
 

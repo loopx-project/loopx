@@ -225,3 +225,87 @@ test('fetchExploreHistoryPage sends GET only and surfaces cursor/409 errors', as
     globalThis.fetch = saved;
   }
 });
+
+test('parseExploreHistoryPage and projectExploreComparison enforce canonical measurement fields, confidence bounds, result_id folding, non-superseded leaders, and execution_observation alignment', () => {
+  assert.throws(() => parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [makeEvent({
+      measurements: [{ metric: 'accuracy', value: 0.9, unit: 'ratio', higher_is_better: true } as unknown as RawExploreMeasurement],
+    })],
+    total: 1,
+    next_cursor: null,
+  }, 'goal-1'), /requires bounded non-empty text/);
+
+  assert.throws(() => parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [makeEvent({ confidence: 1.5 })],
+    total: 1,
+    next_cursor: null,
+  }, 'goal-1'), /within \[0, 1\]/);
+
+  const events: ExploreHistoryEvent[] = [
+    // Same result_id revision folding without explicit supersedes + superseded arm has lower latency (50ms) than active (120ms)
+    makeEvent({
+      event_id: 'evt-same-old',
+      result_id: 'res-shared',
+      title: 'Shared latency pilot (superseded by same result_id)',
+      recorded_at: '2026-12-05T01:00:00Z',
+      measurements: [makeMeasurement({
+        metric: 'latency',
+        unit: 'ms',
+        higher_is_better: false,
+        candidate_ref: 'arm-pilot',
+        value: 50,
+        evidence_ref: 'ev://pilot',
+      })],
+    }),
+    makeEvent({
+      event_id: 'evt-same-new',
+      result_id: 'res-shared',
+      title: 'Shared latency verified',
+      recorded_at: '2026-12-05T01:10:00Z',
+      measurements: [makeMeasurement({
+        metric: 'latency',
+        unit: 'ms',
+        higher_is_better: false,
+        candidate_ref: 'arm-verified',
+        value: 120,
+        evidence_ref: 'ev://verified',
+      })],
+    }),
+    // Contradictory execution_observation (evidence_ref !== result_ref) stays in findings but is excluded from numeric comparison
+    makeEvent({
+      event_id: 'evt-contradictory',
+      result_id: 'res-contradictory',
+      title: 'Contradictory execution attribution',
+      execution_observation: { input_revision: 'rev-1', result_ref: 'ev://actual-output' },
+      measurements: [makeMeasurement({
+        metric: 'latency',
+        unit: 'ms',
+        higher_is_better: false,
+        candidate_ref: 'arm-mismatched',
+        value: 10,
+        evidence_ref: 'ev://claimed-other',
+      })],
+    }),
+  ];
+
+  const projection = projectExploreComparison(events, 'goal-1');
+  assert.equal(projection.findings.length, 2, 'same result_id events fold into one head finding');
+  const folded = projection.findings.find(f => f.resultId === 'res-shared')!;
+  assert.equal(folded.eventId, 'evt-same-new');
+  assert.equal(folded.revisions.length, 2);
+  assert.equal(folded.revisions[0].superseded, true);
+  assert.equal(folded.revisions[1].superseded, false);
+
+  const group = projection.comparisonGroups[0];
+  assert.equal(group.bestValue, 120, 'superseded 50ms and contradictory 10ms must not set bestValue');
+  assert.equal(group.arms.some(a => a.candidateRef === 'arm-mismatched'), false, 'contradictory measurement is isolated');
+  const pilotArm = group.arms.find(a => a.candidateRef === 'arm-pilot')!;
+  const activeArm = group.arms.find(a => a.candidateRef === 'arm-verified')!;
+  assert.equal(pilotArm.superseded, true);
+  assert.equal(pilotArm.isLeader, false);
+  assert.equal(activeArm.isLeader, true);
+});

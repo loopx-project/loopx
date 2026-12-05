@@ -170,6 +170,29 @@ const asStringArray = (value: unknown, field: string): string[] => {
   });
 };
 
+const hasControlChars = (text: string): boolean => {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) < 0x20) return true;
+  }
+  return false;
+};
+
+const requireSingleLineText = (entry: Record<string, unknown>, key: string, maxLen: number): string => {
+  const raw = entry[key];
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > maxLen || hasControlChars(raw)) {
+    throw new ActionError(502, 'bad_explore_event', `Explore measurement "${key}" requires bounded non-empty text`);
+  }
+  return raw.trim();
+};
+
+const requireOpaqueRef = (entry: Record<string, unknown>, key: string): string => {
+  const value = requireSingleLineText(entry, key, 128);
+  if (value.toLowerCase().startsWith('file:') || value.split('/').includes('..')) {
+    throw new ActionError(502, 'bad_explore_event', `Explore measurement "${key}" requires an opaque reference`);
+  }
+  return value;
+};
+
 const parseMeasurementList = (value: unknown, field: string): RawExploreMeasurement[] | undefined => {
   if (value === undefined || value === null) return undefined;
   if (!Array.isArray(value)) throw new ActionError(502, 'bad_explore_event', `Explore measurement list "${field}" must be an array`);
@@ -177,11 +200,8 @@ const parseMeasurementList = (value: unknown, field: string): RawExploreMeasurem
     if (!isRecord(entry)) {
       throw new ActionError(502, 'bad_explore_event', `Explore measurement "${field}[${index}]" must be an object`);
     }
-    const metric = asText(entry.metric).trim();
-    if (!metric) {
-      throw new ActionError(502, 'bad_explore_event', `Explore measurement "${field}[${index}]" is missing metric`);
-    }
-    const rawValue = entry.value;
+    const metric = requireSingleLineText(entry, 'metric', 80);
+    const rawValue = Object.hasOwn(entry, 'value') ? entry.value : undefined;
     if (rawValue !== null && (typeof rawValue !== 'number' || !Number.isFinite(rawValue))) {
       throw new ActionError(502, 'bad_explore_event', `Explore measurement "${metric}" has invalid value`);
     }
@@ -191,13 +211,13 @@ const parseMeasurementList = (value: unknown, field: string): RawExploreMeasurem
     return {
       metric,
       value: rawValue,
-      unit: asText(entry.unit),
+      unit: requireSingleLineText(entry, 'unit', 40),
       higher_is_better: entry.higher_is_better,
-      comparison_scope: asText(entry.comparison_scope),
-      input_revision: asText(entry.input_revision),
-      evaluation_ref: asText(entry.evaluation_ref),
-      candidate_ref: asText(entry.candidate_ref),
-      evidence_ref: asText(entry.evidence_ref),
+      comparison_scope: requireOpaqueRef(entry, 'comparison_scope'),
+      input_revision: requireSingleLineText(entry, 'input_revision', 160),
+      evaluation_ref: requireOpaqueRef(entry, 'evaluation_ref'),
+      candidate_ref: requireOpaqueRef(entry, 'candidate_ref'),
+      evidence_ref: requireOpaqueRef(entry, 'evidence_ref'),
     };
   });
 };
@@ -220,8 +240,8 @@ export function parseExploreHistoryEvent(raw: unknown, expectedGoalId: string): 
   const rawConfidence = raw.confidence;
   let confidence: number | null = null;
   if (rawConfidence !== undefined && rawConfidence !== null) {
-    if (typeof rawConfidence !== 'number' || !Number.isFinite(rawConfidence)) {
-      throw new ActionError(502, 'bad_explore_event', 'Explore event confidence must be finite or null');
+    if (typeof rawConfidence !== 'number' || !Number.isFinite(rawConfidence) || rawConfidence < 0 || rawConfidence > 1) {
+      throw new ActionError(502, 'bad_explore_event', 'Explore event confidence must be within [0, 1] or null');
     }
     confidence = rawConfidence;
   }
@@ -345,12 +365,54 @@ export function measurementComparisonKey(measurement: RawExploreMeasurement): st
   ]);
 }
 
-function supersededTargetIds(events: readonly ExploreHistoryEvent[]): Set<string> {
-  const targets = new Set<string>();
-  for (const event of events) {
-    if (event.supersedes) targets.add(event.supersedes);
+function hasContradictoryExecutionObservation(
+  event: ExploreHistoryEvent,
+  measurements: readonly RawExploreMeasurement[],
+): boolean {
+  const obs = event.execution_observation;
+  if (!isRecord(obs)) return false;
+  const inputRev = typeof obs.input_revision === 'string' ? obs.input_revision.trim() : '';
+  if (inputRev && measurements.some(item => item.input_revision !== inputRev)) {
+    return true;
   }
-  return targets;
+  const resultRef = typeof obs.result_ref === 'string' ? obs.result_ref.trim() : '';
+  if (resultRef && measurements.some(item => item.evidence_ref !== resultRef)) {
+    return true;
+  }
+  return false;
+}
+
+function resolveSupersessionMap<T extends { eventId: string; resultId: string; supersedes: string }>(
+  records: readonly T[],
+): { supersededBy: Map<T, T>; supersededEventIds: Set<string> } {
+  const byEventId = new Map<string, T>();
+  const lastByResultId = new Map<string, T>();
+  const firstByResultId = new Map<string, T>();
+  const supersededBy = new Map<T, T>();
+  for (const record of records) {
+    byEventId.set(record.eventId, record);
+    if (record.resultId) {
+      const prevSameResult = lastByResultId.get(record.resultId);
+      if (prevSameResult && prevSameResult !== record) {
+        supersededBy.set(prevSameResult, record);
+      } else if (!firstByResultId.has(record.resultId)) {
+        firstByResultId.set(record.resultId, record);
+      }
+      lastByResultId.set(record.resultId, record);
+    }
+  }
+  for (const record of records) {
+    if (!record.supersedes) continue;
+    const prev = byEventId.get(record.supersedes) ?? firstByResultId.get(record.supersedes);
+    if (prev && prev !== record) {
+      supersededBy.set(prev, record);
+    }
+  }
+  const supersededEventIds = new Set<string>();
+  for (const prev of supersededBy.keys()) {
+    supersededEventIds.add(prev.eventId);
+  }
+  return { supersededBy, supersededEventIds };
 }
 
 function collectEventMeasurements(event: ExploreHistoryEvent): RawExploreMeasurement[] {
@@ -375,19 +437,9 @@ function collectEventMeasurements(event: ExploreHistoryEvent): RawExploreMeasure
 function buildChain<T extends { eventId: string; resultId: string; supersedes: string; superseded: boolean }>(
   records: T[],
 ): (T & { revisions: T[] })[] {
-  const byRef = new Map<string, T>();
-  for (const record of records) {
-    if (record.resultId) byRef.set(record.resultId, record);
-    byRef.set(record.eventId, record);
-  }
+  const { supersededBy } = resolveSupersessionMap(records);
   const latestRoots: T[] = [];
   const childrenByLatest = new Map<T, T[]>();
-  const supersededBy = new Map<T, T>();
-  for (const record of records) {
-    if (!record.supersedes) continue;
-    const prev = byRef.get(record.supersedes);
-    if (prev && prev !== record) supersededBy.set(prev, record);
-  }
   const headOf = (item: T): T => {
     let curr = item;
     const visited = new Set<T>([curr]);
@@ -409,6 +461,7 @@ function buildChain<T extends { eventId: string; resultId: string; supersedes: s
   }
   return latestRoots.map(head => ({
     ...head,
+    superseded: false,
     revisions: [...(childrenByLatest.get(head) ?? []), { ...head, superseded: false }],
   }));
 }
@@ -424,12 +477,22 @@ export function projectExploreComparison(
   totalEvents?: number,
 ): ExploreComparisonProjection {
   const uniqueEvents = mergeExploreHistoryEvents([], events, goalId);
-  const supersededTargets = supersededTargetIds(uniqueEvents);
   const candidateRefSet = new Set<string>();
 
   const rawFindings: ExploreFindingRevision[] = [];
   const rawNodes: ExploreNodeRevision[] = [];
   const edges: ExploreEdgeEntry[] = [];
+
+  const findingSuperseded = resolveSupersessionMap(
+    uniqueEvents
+      .filter(e => e.event_kind === 'finding')
+      .map(e => ({ eventId: e.event_id, resultId: e.result_id, supersedes: e.supersedes })),
+  ).supersededEventIds;
+  const nodeSuperseded = resolveSupersessionMap(
+    uniqueEvents
+      .filter(e => e.event_kind === 'node')
+      .map(e => ({ eventId: e.event_id, resultId: e.result_id, supersedes: e.supersedes })),
+  ).supersededEventIds;
 
   type PendingGroup = {
     meta: {
@@ -446,9 +509,7 @@ export function projectExploreComparison(
   const groups = new Map<string, PendingGroup>();
 
   for (const event of uniqueEvents) {
-    const isSuperseded =
-      (event.result_id !== '' && supersededTargets.has(event.result_id)) ||
-      supersededTargets.has(event.event_id);
+    const isSuperseded = findingSuperseded.has(event.event_id) || nodeSuperseded.has(event.event_id);
 
     if (event.event_kind === 'finding') {
       rawFindings.push({
@@ -495,6 +556,9 @@ export function projectExploreComparison(
 
     if (event.event_kind === 'finding' || event.event_kind === 'node') {
       const measurements = collectEventMeasurements(event);
+      if (measurements.length === 0 || hasContradictoryExecutionObservation(event, measurements)) {
+        continue;
+      }
       for (let index = 0; index < measurements.length; index++) {
         const m = measurements[index];
         const key = measurementComparisonKey(m);
@@ -536,14 +600,17 @@ export function projectExploreComparison(
   }
 
   const comparisonGroups: ExploreComparisonGroup[] = Array.from(groups.values()).map(({ meta, arms }) => {
-    const numericValues = arms.map(a => a.value).filter((v): v is number => v !== null && Number.isFinite(v));
-    const bestValue = numericValues.length > 0
-      ? (meta.higherIsBetter ? Math.max(...numericValues) : Math.min(...numericValues))
+    const activeNumericValues = arms
+      .filter(a => !a.superseded)
+      .map(a => a.value)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const bestValue = activeNumericValues.length > 0
+      ? (meta.higherIsBetter ? Math.max(...activeNumericValues) : Math.min(...activeNumericValues))
       : null;
 
     const scoredArms: ExploreComparisonArm[] = arms.map(arm => {
       const hasNumeric = arm.value !== null && Number.isFinite(arm.value) && bestValue !== null;
-      const isLeader = hasNumeric && arm.value === bestValue;
+      const isLeader = !arm.superseded && hasNumeric && arm.value === bestValue;
       const deltaFromBest = hasNumeric && bestValue !== null
         ? (meta.higherIsBetter ? arm.value! - bestValue : bestValue - arm.value!)
         : null;
@@ -563,6 +630,7 @@ export function projectExploreComparison(
         isTiedLeader: arm.isLeader && hasTie,
       }))
       .sort((a, b) => {
+        if (a.superseded !== b.superseded) return a.superseded ? 1 : -1;
         if (a.value !== null && b.value !== null) {
           return meta.higherIsBetter ? b.value - a.value : a.value - b.value;
         }
@@ -576,8 +644,8 @@ export function projectExploreComparison(
       bestValue,
       hasTie,
       leaderCount,
-      measuredCount: numericValues.length,
-      unmeasuredCount: arms.length - numericValues.length,
+      measuredCount: activeNumericValues.length,
+      unmeasuredCount: arms.filter(arm => !arm.superseded && (arm.value === null || !Number.isFinite(arm.value))).length,
       historicalBestNotAccepted: true,
       arms: finalizedArms,
     };
