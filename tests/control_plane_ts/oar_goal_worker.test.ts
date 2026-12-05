@@ -547,6 +547,11 @@ test("runOarGoalWorker persists native session and inFlightDispatch before waiti
     );
     assert.ok(capturedInputId);
 
+    // Pre-archive checkpoints have a native ID but no saved stream key.
+    const oldCheckpoint = await store.read("goal-reconcile-completed");
+    assert.ok(oldCheckpoint?.inFlightDispatch);
+    const { sessionKey: _oldStreamKey, ...legacyDispatch } = oldCheckpoint.inFlightDispatch;
+    await store.write(oldCheckpoint.goalId, { ...oldCheckpoint, inFlightDispatch: legacyDispatch });
     shouldCrashB = false;
     sendCallsB = 0;
     const decisionsB = [runNowDecision(), terminalDecision()];
@@ -1116,7 +1121,10 @@ test("durable OAR archive reconciles completed, rejected, and unknown dispatches
 
     // A fresh Hub backed by the original durable archive reconciles and settles with 0 new dispatches.
     const store2 = new OarSessionSqliteStore(dbPath);
-    const hub2 = new OarSessionHub({ runtimeResolver: async () => runtime, sessionStore: store2 });
+    const hub2 = new OarSessionHub({
+      runtimeResolver: async () => { throw new Error("Native provider is offline"); },
+      sessionStore: store2,
+    });
     const notices: string[] = [];
     let probeCount = 0;
     try {
@@ -1141,6 +1149,24 @@ test("durable OAR archive reconciles completed, rejected, and unknown dispatches
       assert.equal(finalState?.initialTaskDelivered, true);
       assert.equal(finalState?.pendingTaskBody, null);
       assert.equal(finalState?.inFlightDispatch, null);
+
+      // Goal closure may already have updated quota before the worker lost its receipt.
+      await workerStore.write(afterCrash.goalId, afterCrash);
+      const turnsAtProbe: number[] = [];
+      const terminal = await runOarGoalWorker({
+        hub: hub2, goalId: afterCrash.goalId, directory: dir, stateDir,
+        quotaProbe: async state => {
+          turnsAtProbe.push(state.turns);
+          return terminalDecision();
+        },
+      });
+      assert.equal(terminal.kind, "completed");
+      assert.equal(terminal.turns, 1);
+      assert.deepEqual(turnsAtProbe, [1]);
+      const closed = await workerStore.read(afterCrash.goalId);
+      assert.equal(closed?.initialTaskDelivered, true);
+      assert.equal(closed?.inFlightDispatch, null);
+      assert.deepEqual(nativeExecutions, ["Execute exactly once"]);
     } finally {
       await hub2.disposeAll();
       store2.close();
