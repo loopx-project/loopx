@@ -108,19 +108,16 @@ def observe_source_chat(coordination_root: Path, route: dict[str, Any]) -> tuple
     session_id = session_dir.name
     client_turn_id = _opaque_id(route.get("client_turn_id"), field="client_turn_id")
     session = _read_json(session_dir / "session.json")
-    turns_dir = session_dir / "turns"
     turn_id = route.get("turn_id")
-    paths = (sorted(turns_dir.glob("*.json")) if turn_id is None
-             else [turns_dir / f"{_opaque_id(turn_id, field='turn_id')}.json"])
-    turns = [value for path in paths
+    turns = [value for path in sorted((session_dir / "turns").glob("*.json"))
              if not path.name.endswith(".events.json")
              and (value := _read_json(path)).get("schema_version") == CHAT_TURN_SCHEMA_VERSION
-             and value.get("client_turn_id") == client_turn_id
-             and (turn_id is None or value.get("turn_id") == turn_id)]
+             and value.get("client_turn_id") == client_turn_id]
     if (session.get("schema_version") != CHAT_SESSION_SCHEMA_VERSION
             or session.get("session_id") != session_id or session.get("status") == "closed"
             or session.get("channel_id") != route.get("channel_id") or len(turns) != 1
-            or turns[0].get("session_id") != session_id):
+            or turns[0].get("session_id") != session_id
+            or (turn_id is not None and turns[0].get("turn_id") != turn_id)):
         raise ValueError(
             "original source conversation unavailable for peer context forwarding; "
             "recover its provenance through the original Chat host, then retry"
