@@ -100,6 +100,7 @@ def count_verifiable_tokens(
     text: str,
     *,
     encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
+    allow_fold_fallback: bool = False,
     token_counter: Callable[[str], int] | None = None,
 ) -> tuple[int, dict[str, Any]] | None:
     """Count tokens using an inspectable tokenizer (`tiktoken` or explicit callable)."""
@@ -130,7 +131,25 @@ def count_verifiable_tokens(
         except Exception:  # noqa: BLE001
             pkg_version = "unknown"
         return count, {"name": "tiktoken", "version": pkg_version, "encoding": encoding_name}
-    except Exception:  # noqa: BLE001 - missing/unavailable tokenizer fails closed
+    except ModuleNotFoundError as exc:
+        if not allow_fold_fallback or exc.name != "tiktoken" or encoding_name != "o200k_base":
+            return None
+        from ..effect_runtime import effect_runtime_result
+
+        try:
+            result = effect_runtime_result(
+                "turn.measure_ordinary_tokens",
+                {"encoding": encoding_name, "text": text},
+                timeout=3,
+                retry_safe=False,
+            )
+        except (OSError, RuntimeError, ValueError):
+            return None
+        count = result.get("count") if isinstance(result, dict) else None
+        if type(count) is not int or count < 0:
+            return None
+        return count, {"name": "gpt-tokenizer", "version": "4.1.2", "encoding": encoding_name}
+    except Exception:  # noqa: BLE001 - unavailable tokenizer fails closed
         return None
 
 
@@ -785,6 +804,7 @@ def _adjudicate_candidate_prompt_gate(
     policy_cfg: Mapping[str, Any] | None,
     encoding_name: str,
     token_counter: Callable[[str], int] | None,
+    allow_fold_fallback: bool = False,
     raw_prompt: str | None,
     epoch_prompt: str | None,
     has_inline_exploratory: bool,
@@ -797,12 +817,18 @@ def _adjudicate_candidate_prompt_gate(
     before_bytes = len(raw_prompt.encode("utf-8")) if raw_prompt is not None else None
     after_bytes = len(epoch_prompt.encode("utf-8")) if epoch_prompt is not None else None
     before_counted = (
-        count_verifiable_tokens(raw_prompt, encoding_name=encoding_name, token_counter=token_counter)
+        count_verifiable_tokens(
+            raw_prompt, encoding_name=encoding_name, token_counter=token_counter,
+            allow_fold_fallback=allow_fold_fallback,
+        )
         if host_input_measurable and raw_prompt is not None
         else None
     )
     after_counted = (
-        count_verifiable_tokens(epoch_prompt, encoding_name=encoding_name, token_counter=token_counter)
+        count_verifiable_tokens(
+            epoch_prompt, encoding_name=encoding_name, token_counter=token_counter,
+            allow_fold_fallback=allow_fold_fallback,
+        )
         if host_input_measurable and epoch_prompt is not None
         else None
     )
