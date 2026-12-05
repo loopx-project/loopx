@@ -242,12 +242,15 @@ class FileChatDiscovery:
         project: Callable[[Path, _RowDictT], _RowDictT | None],
         known_fingerprints: Mapping[Path, tuple[int, ...]] | None = None,
         copy_cached: bool = True,
+        mirror_to: FileChatDiscovery | None = None,
     ) -> Iterator[tuple[Path, _RowDictT, tuple[int, ...] | None]]:
         seen: set[Path] = set()
         with self._lock:
             cached_snapshot = dict(self._directories.setdefault(directory, {}))
         updates: dict[Path, tuple[tuple[int, ...], dict[str, object]]] = {}
+        mirrored: dict[Path, tuple[tuple[int, ...], dict[str, object]]] = {}
         removals: set[Path] = set()
+        should_mirror = mirror_to is not None and mirror_to is not self
         exhausted = False
         try:
             for path in paths:
@@ -265,6 +268,8 @@ class FileChatDiscovery:
                     saved = None
                 if saved is not None:
                     cached_view = cast(_RowDictT, saved[1])
+                    if should_mirror and before is not None:
+                        mirrored[path] = before, saved[1]
                     yield path, (_clone_cached_view(cached_view) if copy_cached else cached_view), before
                     continue
                 # Preserve the owning reader's missing/unreadable/strict behavior.
@@ -291,6 +296,19 @@ class FileChatDiscovery:
                     if exhausted:
                         for path in entries.keys() - seen:
                             del entries[path]
+            if should_mirror and (removals or updates or mirrored or exhausted):
+                assert mirror_to is not None
+                with mirror_to._lock:
+                    mirror_entries = mirror_to._directories.setdefault(directory, {})
+                    for path in removals:
+                        mirror_entries.pop(path, None)
+                    for path, record in mirrored.items():
+                        mirror_entries[path] = record[0], _clone_cached_view(record[1])
+                    for path, record in updates.items():
+                        mirror_entries[path] = record[0], _clone_cached_view(record[1])
+                    if exhausted:
+                        for path in mirror_entries.keys() - seen:
+                            del mirror_entries[path]
 
     def rows(
         self,

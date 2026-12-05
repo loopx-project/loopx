@@ -73,7 +73,9 @@ if len(sys.argv) > 5:
         pause = runtime / 'pause-apply'
         if (operation == 'coordination.cold_source.import'
                 and payload.get('action') == 'apply' and pause.exists()):
-            pause.with_suffix('.selected').write_text(payload['expected_source_registry'])
+            selected_tmp = pause.with_suffix('.selected.tmp')
+            selected_tmp.write_text(payload['expected_source_registry'], encoding='utf-8')
+            selected_tmp.replace(pause.with_suffix('.selected'))
             deadline = time.monotonic() + 20
             while not pause.with_suffix('.resume').exists():
                 if time.monotonic() >= deadline:

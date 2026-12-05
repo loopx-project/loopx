@@ -476,7 +476,9 @@ def read_context_read_reference(value: str) -> tuple[Path, dict[str, Any]]:
     return path, payload
 
 
-def read_context_capture_file(value: str, digest: str, *, private: bool = False) -> tuple[Path, bytes, dict[str, Any]]:
+def read_context_capture_file(
+    value: str, digest: str, *, private: bool = False, allow_oversized: bool = False,
+) -> tuple[Path, bytes, dict[str, Any]]:
     """One bounded physical-file/hash check for readers and native observations."""
     from ..effect_runtime import MAX_REQUEST_BYTES
 
@@ -492,7 +494,7 @@ def read_context_capture_file(value: str, digest: str, *, private: bool = False)
     descriptor = open_regular_capture(path)
     with os.fdopen(descriptor, "rb") as stream:
         metadata = os.fstat(stream.fileno())
-        if metadata.st_size > MAX_REQUEST_BYTES:
+        if not allow_oversized and metadata.st_size > MAX_REQUEST_BYTES:
             raise ValueError("capture must be a regular JSON file within the existing transport size limit")
         if private and (metadata.st_uid != uid or metadata.st_mode & 0o077):
             raise ValueError("native context requires a private capture owned by this user")
