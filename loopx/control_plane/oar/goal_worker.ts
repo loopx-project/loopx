@@ -25,6 +25,7 @@ import { resolveOarRuntimeId } from "./runtime_loader.ts";
 import type { LoopxPermissionMode } from "./session_policy.ts";
 
 const execFile = promisify(execFileCallback);
+const QUOTA_PROBE_TIMEOUT_MS = 30_000;
 
 export const OAR_GOAL_WORKER_STATE_SCHEMA = "loopx_oar_goal_worker_v0";
 export const TERMINAL_STATE_SCHEMA_VERSION = "goal_terminal_state_v0";
@@ -136,7 +137,7 @@ export interface GoalWorkerStateStore {
 
 export type GoalQuotaProbe = (
   state: GoalWorkerState,
-  options: { readonly directory: string },
+  options: { readonly directory: string; readonly signal?: AbortSignal },
 ) => Promise<GoalQuotaDecision>;
 
 export interface RunOarGoalWorkerOptions {
@@ -503,22 +504,30 @@ export function createGoalQuotaProbe(options: {
   readonly bin?: string;
 } = {}): GoalQuotaProbe {
   const bin = options.bin ?? process.env.LOOPX_BIN ?? "loopx";
-  return async (state, { directory }) => {
+  return async (state, { directory, signal }) => {
+    signal?.throwIfAborted();
+    const execution = execFile(bin, buildGoalQuotaArgs(state), {
+      cwd: state.directory || directory,
+      timeout: QUOTA_PROBE_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    // execFile forwards AbortSignal to spawn without its configured killSignal.
+    const stopProbe = () => { execution.child.kill("SIGKILL"); };
+    signal?.addEventListener("abort", stopProbe, { once: true });
     let stdout = "";
     try {
-      const res = await execFile(bin, buildGoalQuotaArgs(state), {
-        cwd: state.directory || directory,
-        timeout: 30_000,
-        maxBuffer: 4 * 1024 * 1024,
-      });
-      stdout = res.stdout;
+      stdout = (await execution).stdout;
     } catch (error) {
+      signal?.throwIfAborted();
       const errOut = (error as { readonly stdout?: unknown })?.stdout;
       if (typeof errOut === "string" && errOut.trim()) {
         stdout = errOut;
       } else {
         throw error;
       }
+    } finally {
+      signal?.removeEventListener("abort", stopProbe);
     }
     const decision = JSON.parse(stdout || "{}") as GoalQuotaDecision;
     if (!decision || typeof decision !== "object" || Array.isArray(decision)) {
@@ -611,6 +620,7 @@ export async function runOarGoalWorker(
   let openSessionKey: string | null = null;
   let lastText: string | null = null;
   let leaseLost = false;
+  let activeProbe: AbortController | undefined;
   let leaseLostReason: string | null = null;
   let resolveLeaseLost!: () => void;
   const leaseLostPromise = new Promise<void>((resolve) => {
@@ -628,6 +638,7 @@ export async function runOarGoalWorker(
       heartbeatTimer = null;
     }
     resolveLeaseLost();
+    activeProbe?.abort();
     if (openSessionKey !== null && typeof hub.abortTurn === "function") {
       void hub.abortTurn(openSessionKey).catch(() => {});
     }
@@ -764,6 +775,48 @@ export async function runOarGoalWorker(
       }
     };
 
+    const pauseAtDurationLimit = async (): Promise<RunOarGoalWorkerResult> => {
+      state.paused = true;
+      state.pausedReason = "duration_budget_exhausted";
+      await store.write(state.goalId, state);
+      options.onNotice?.({
+        kind: "budget_exhausted",
+        message: "LoopX stopped this goal after the duration budget was exhausted.",
+      });
+      return {
+        kind: "budget_exhausted",
+        runtimeId: resolvedRuntime,
+        goalId: state.goalId,
+        sessionId: state.nativeSessionId,
+        turns: state.turns,
+        reason: state.pausedReason,
+        lastText,
+      };
+    };
+
+    const durationExceeded = new Error("Goal duration budget exhausted");
+    const probeWithDeadline = async (remainingMs: number): Promise<GoalQuotaDecision> => {
+      const controller = new AbortController();
+      activeProbe = controller;
+      const timeoutMs = Math.min(QUOTA_PROBE_TIMEOUT_MS, remainingMs);
+      const timer = setTimeout(
+        () => controller.abort(remainingMs <= QUOTA_PROBE_TIMEOUT_MS ? durationExceeded : undefined),
+        Math.ceil(timeoutMs),
+      );
+      const aborted = new Promise<never>((_, reject) => {
+        controller.signal.onabort = () => reject(controller.signal.reason);
+      });
+      try {
+        return await Promise.race([aborted, quotaProbe(state, { directory: state.directory, signal: controller.signal })]);
+      } catch (error) {
+        controller.signal.throwIfAborted();
+        throw error;
+      } finally {
+        clearTimeout(timer);
+        activeProbe = undefined;
+      }
+    };
+
     const pauseAfterNativeHandling = async (): Promise<RunOarGoalWorkerResult> => {
       // A native handler took ownership. Replaying this input may repeat its side effects.
       if (state.inFlightDispatch?.isInitialTask) {
@@ -820,31 +873,15 @@ export async function runOarGoalWorker(
         };
       }
 
-      if (now() - state.startedAt >= maxDurationMs) {
-        state.paused = true;
-        state.pausedReason = "duration_budget_exhausted";
-        await store.write(state.goalId, state);
-        options.onNotice?.({
-          kind: "budget_exhausted",
-          message: "LoopX stopped this goal after the duration budget was exhausted.",
-        });
-        return {
-          kind: "budget_exhausted",
-          runtimeId: resolvedRuntime,
-          goalId: state.goalId,
-          sessionId: state.nativeSessionId,
-          turns: state.turns,
-          reason: state.pausedReason,
-          lastText,
-        };
-      }
+      const remainingProbeMs = maxDurationMs - (now() - state.startedAt);
+      if (remainingProbeMs <= 0) return await pauseAtDurationLimit();
 
       let decision: GoalQuotaDecision;
       try {
-        decision = await quotaProbe(state, { directory: state.directory });
-        state.probeRetryCount = 0;
-      } catch {
+        decision = await probeWithDeadline(remainingProbeMs);
+      } catch (error) {
         if (leaseLost) return leaseLostResult(state);
+        if (error === durationExceeded || now() - state.startedAt >= maxDurationMs) return await pauseAtDurationLimit();
         const retry = computeGoalRetryPlan(state);
         state.probeRetryCount = retry.probeRetryCount;
         await store.write(state.goalId, state);
@@ -855,6 +892,8 @@ export async function runOarGoalWorker(
       }
 
       if (leaseLost) return leaseLostResult(state);
+      if (now() - state.startedAt >= maxDurationMs) return await pauseAtDurationLimit();
+      state.probeRetryCount = 0;
 
       if (isGoalTerminalNoFollowup(decision)) {
         state.paused = true;
@@ -945,24 +984,7 @@ export async function runOarGoalWorker(
         }
 
         const remainingDurationMs = maxDurationMs - (now() - state.startedAt);
-        if (remainingDurationMs <= 0) {
-          state.paused = true;
-          state.pausedReason = "duration_budget_exhausted";
-          await store.write(state.goalId, state);
-          options.onNotice?.({
-            kind: "budget_exhausted",
-            message: "LoopX stopped this goal after the duration budget was exhausted.",
-          });
-          return {
-            kind: "budget_exhausted",
-            runtimeId: resolvedRuntime,
-            goalId: state.goalId,
-            sessionId: state.nativeSessionId,
-            turns: state.turns,
-            reason: state.pausedReason,
-            lastText,
-          };
-        }
+        if (remainingDurationMs <= 0) return await pauseAtDurationLimit();
         const effectiveTurnTimeoutMs = Math.max(1, Math.min(turnTimeoutMs, remainingDurationMs));
 
         const isInitialTask = !state.initialTaskDelivered && Boolean(state.pendingTaskBody);

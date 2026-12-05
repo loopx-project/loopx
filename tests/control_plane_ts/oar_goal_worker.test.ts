@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -9,6 +9,7 @@ import {
   buildGoalQuotaArgs,
   computeGoalWaitPlan,
   createGoalWorkerStateStore,
+  createGoalQuotaProbe,
   GoalWorkerLeaseLostError,
   isGoalTerminalNoFollowup,
   parseOarGoalWorkerArgs,
@@ -615,6 +616,94 @@ test("quota waits and probe retries release the Goal lease at the duration deadl
     assert.equal(result.reason, "duration_budget_exhausted");
     assert.equal((await store.read(goalId))?.pausedReason, result.reason);
     assert.equal((await store.acquireLease(goalId, "successor")).acquired, true);
+  }
+});
+
+test("a quota result arriving at the Goal deadline cannot mark it completed or schedule a retry", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-goal-late-probe-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const goalId of ["late-terminal", "late-failure"]) {
+    let now = 0;
+    const store = createGoalWorkerStateStore({ root: dir, now: () => now });
+    const result = await runOarGoalWorker({
+      goalId, directory: dir, stateStore: store, now: () => now, maxDurationMs: 60_000,
+      quotaProbe: async () => {
+        now += 60_000;
+        if (goalId === "late-failure") throw new Error("probe failed after its deadline");
+        return terminalDecision();
+      },
+    });
+    assert.equal(result.reason, "duration_budget_exhausted");
+    const saved = await store.read(goalId);
+    assert.equal(saved?.pausedReason, result.reason);
+    assert.equal(saved?.probeRetryCount, 0);
+    assert.equal((await store.acquireLease(goalId, "successor")).acquired, true);
+  }
+});
+
+test("cancelling the native quota probe reaps a child that ignores SIGTERM", {
+  skip: process.platform === "win32", timeout: 10_000,
+}, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-goal-probe-process-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, "quota-probe");
+  const pidFile = path.join(dir, "started");
+  const finished = path.join(dir, "finished");
+  await writeFile(bin, [
+    "#!/usr/bin/env node", 'const fs = require("node:fs");',
+    'process.on("SIGTERM", () => {});', `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+    `setTimeout(() => fs.writeFileSync(${JSON.stringify(finished)}, "late"), 2500);`,
+  ].join("\n"), { mode: 0o700 });
+  const probe = createGoalQuotaProbe({ bin });
+  const result = await runOarGoalWorker({
+    goalId: "native-probe", directory: dir, stateDir: dir,
+    quotaProbe: async (state, options) => {
+      const controller = new AbortController();
+      const execution = probe(state, { ...options, signal: controller.signal });
+      await t.waitFor(() => stat(pidFile));
+      const pid = Number(await readFile(pidFile, "utf8"));
+      controller.abort();
+      await assert.rejects(execution, { name: "AbortError" });
+      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+      await assert.rejects(stat(finished), { code: "ENOENT" });
+      return terminalDecision();
+    },
+    maxCycles: 1, sleepImpl: async () => {},
+  });
+  assert.equal(result.reason, "validated_terminal_no_followup");
+});
+
+test("a stalled quota probe is cancelled on deadline or loss of lease", { timeout: 5_000 }, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-goal-cancel-probe-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const goalId of ["deadline", "takeover"]) {
+    const store = createGoalWorkerStateStore({ root: dir });
+    let signal: AbortSignal | undefined;
+    const result = await runOarGoalWorker({
+      goalId, directory: dir, maxDurationMs: goalId === "deadline" ? 150 : 2_000,
+      leaseHeartbeatIntervalMs: 15,
+      stateStore: {
+        ...store,
+        async refreshLease(id, owner) {
+          if (signal && goalId === "takeover") throw new Error("lease lost during probe");
+          await store.refreshLease(id, owner);
+        },
+      },
+      quotaProbe: (_state, options) => {
+        signal = options.signal;
+        return new Promise<GoalQuotaDecision>(() => {});
+      },
+    });
+    assert.equal(signal?.aborted, true);
+    const saved = await store.read(goalId);
+    if (goalId === "deadline") {
+      assert.equal(result.reason, "duration_budget_exhausted");
+      assert.equal(saved?.pausedReason, result.reason);
+      assert.equal((await store.acquireLease(goalId, "successor")).acquired, true);
+    } else {
+      assert.equal(result.kind, "lease_held");
+      assert.equal(saved?.paused, false);
+    }
   }
 });
 
