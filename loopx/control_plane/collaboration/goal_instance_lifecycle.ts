@@ -132,6 +132,7 @@ function proveCommittedRequest(value: unknown): JsonObject {
   }
   if (typeof route.client_turn_id !== "string" || !route.client_turn_id
       || route.client_turn_id !== turn.client_turn_id
+      || (route.turn_id !== undefined && route.turn_id !== turn.turn_id)
       || facts?.authorized_source_id !== request.source_id) {
     return { kind: "unproved", reason: "source_mismatch" };
   }
