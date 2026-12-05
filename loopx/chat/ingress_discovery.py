@@ -4,13 +4,20 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterator, Mapping
 from functools import cached_property
+import json
 from pathlib import Path
 import re
 from threading import Lock
 from typing import cast
 
 from ..capabilities.native_chat.file_discovery import FileChatDiscovery, iter_directory_entries
-from .ingress_common import IngressStoreHostProtocol, read_chat_json
+from .ingress_common import (
+    ChatTurnAcceptanceReadError,
+    IngressStoreHostProtocol,
+    NONTERMINAL_TURN_STATES,
+    is_valid_turn_record,
+    read_chat_json,
+)
 
 _CLIENT_TURN_HINT_MAX_SESSIONS = 64
 _CLIENT_TURN_HINT_MAX_PER_SESSION = 2048
@@ -237,6 +244,40 @@ def turn_discovery_rows(
         yield path, observation, fresh.pop(path, None)
 
 
+def read_strict_turn_state(path: Path, *, session_id: str) -> dict[str, object]:
+    from ..chat_store import CHAT_TURN_SCHEMA_VERSION, TERMINAL_TURN_STATES
+
+    try:
+        payload: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise OSError("Queued Turn state is unreadable") from exc
+    if not is_valid_turn_record(
+        payload,
+        schema_version=CHAT_TURN_SCHEMA_VERSION,
+        valid_statuses=TERMINAL_TURN_STATES | NONTERMINAL_TURN_STATES,
+        session_id=session_id,
+        turn_id=path.stem,
+    ):
+        raise OSError("Queued Turn state is invalid")
+    return payload
+
+
+def admission_turn_rows(
+    host: IngressStoreHostProtocol,
+    session_id: str,
+    turns_dir: Path,
+) -> Iterator[tuple[Path, dict[str, object], dict[str, object] | None]]:
+    def read(path: Path) -> dict[str, object]:
+        return read_strict_turn_state(path, session_id=session_id)
+
+    try:
+        yield from host._turn_discovery_rows(session_id, turns_dir, read)
+    except OSError as exc:
+        raise ChatTurnAcceptanceReadError(
+            "Existing Chat Turn state could not be verified; retry the same client_turn_id."
+        ) from exc
+
+
 def matched_discovered_turn(
     session_id: str,
     client_id: str,
@@ -246,14 +287,18 @@ def matched_discovered_turn(
     """Validate and return the complete Turn record matched during discovery."""
     from ..control_plane.collaboration.source_chat_observation import CHAT_TURN_SCHEMA_VERSION
 
-    payload = fresh if fresh is not None else read_chat_json(path)
+    unavailable = "Matched Chat Turn is unavailable; retry the same client_turn_id."
+    try:
+        payload = fresh if fresh is not None else read_strict_turn_state(path, session_id=session_id)
+    except OSError as exc:
+        raise ChatTurnAcceptanceReadError(unavailable) from exc
     if (
         payload.get("schema_version") != CHAT_TURN_SCHEMA_VERSION
         or payload.get("session_id") != session_id
         or payload.get("turn_id") != path.stem
         or payload.get("client_turn_id") != client_id
     ):
-        raise ValueError("Matched Chat Turn is unavailable; retry the same client_turn_id.")
+        raise ChatTurnAcceptanceReadError(unavailable)
     return payload
 
 
