@@ -215,6 +215,15 @@ test("scalar and digest review sources exclude evidence windows and restricted d
   assert.deepEqual(projectReplanSemantics({...request, obligation: {...source,
     stop_condition: "s".repeat(241), triggers: [{kind: "periodic_review_due"}]}}), {review_source: {
     kind: "periodic_review_due", stop_condition: "s".repeat(241)}});
+  const repeated = {trigger_count: 3, omitted_trigger_kind_counts: {goal_outcome_uncovered: 2}};
+  assert.deepEqual(projectReplanSemantics({...request, obligation: {...source, ...repeated}}),
+    projectReplanSemantics(request));
+  for (const counts of [{goal_outcome_uncovered: 1}, {goal_outcome_uncovered: -2},
+    {goal_outcome_uncovered: 2.5}, {goal_outcome_uncovered: "2"}, {unknown_kind: 2},
+    {vision_acceptance_gap: 2}, {goal_acceptance_stale: 2}]) {
+    assert.deepEqual(projectReplanSemantics({...request, obligation: {...source, trigger_count: 3,
+      omitted_trigger_kind_counts: counts}}), {review_source: null});
+  }
   for (const patch of [{required: false}, {schema_version: "unknown"}, {agent_id: "another-agent"},
     {triggers: []}, {trigger_count: 2}, {trigger_count: undefined},
     {triggers: [{kind: "goal_outcome_uncovered"}, {kind: "external_progress_review_drift"}]},

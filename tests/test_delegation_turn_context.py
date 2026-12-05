@@ -607,6 +607,16 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
                     assert int(argv[argv.index(option) + 1]) == reader_output_bytes
             before = read_receipts()
             raw = bytearray()
+            if reader_output_bytes == 5_000:
+                first = page["first_page"]
+                assert len(stdout.encode("utf-8")) <= 5_000
+                assert first["sha256"] == pinned and first["offset"] == 0 and not first["eof"]
+                raw.extend(first["content"].encode("utf-8"))
+                assert first["next_offset"] == len(raw) > 0
+                reader = shlex.split(first["next_command"])
+                assert int(reader[reader.index("--offset") + 1]) == len(raw)
+            else:
+                assert "first_page" not in page
             while reader:
                 stdout = invoke(reader, reader_output_bytes)
                 largest_reader_output = max(largest_reader_output, len(stdout.encode("utf-8")))

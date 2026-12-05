@@ -27,6 +27,7 @@ from ..control_plane.turn_driver.decision_capture import (
     write_context_read_reference,
     private_capture_supported,
     private_capture_uid as private_capture_uid,
+    read_context_capture_file,
     open_regular_capture as open_regular_capture,
 )
 from ..control_plane.turn_driver.native_context_profile import (
@@ -117,13 +118,18 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
     reference = ({"path": str(wire), "sha256": hashlib.sha256(raw).hexdigest()}
         if publish_wire else captured_recovery or projected["recovery"])
     current = captured_recovery or (projected.get("recovery") if typed else None) or reference
-    current_raw = Path(current["path"]).read_bytes() if typed or captured_recovery is not None else raw
-    if hashlib.sha256(current_raw).hexdigest() != current["sha256"]:
-        raise QuotaDecisionTransportError("Current context capture changed; restore its original bytes without rerunning admission.")
+    if typed or captured_recovery is not None:
+        try:
+            verified_path, current_raw, current_document = read_context_capture_file(current["path"], current["sha256"])
+        except (OSError, ValueError) as exc:
+            raise QuotaDecisionTransportError(
+                "Current context capture is unreadable; restore its original bytes without rerunning admission."
+            ) from exc
+    else:
+        verified_path, current_raw, current_document = Path(current["path"]), raw, json.loads(raw)
     if initial_read_plan is not None and initial_read_plan.get("capture") != {
             key: current[key] for key in ("path", "sha256")}:
         raise QuotaDecisionTransportError("Native read plan does not match the current immutable capture.")
-    current_document = json.loads(current_raw)
     if not publish_wire:
         raw = current_raw
 
@@ -260,7 +266,7 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
         if opening_observation is None or opening_observation["path"] != str(first):
             return result
     if not page_attached and initial_read_plan and initial_read_plan.get("linked_opening_detail"):
-        return budgeted_ready_opening(result, initial_read_plan, current_document, initial_read_content,
+        return budgeted_ready_opening(result, initial_read_plan, verified_path, current_document, initial_read_content,
             page_bytes=first_page_bytes, output_bytes=first_output_bytes, reader_argv=reader_argv,
             context_directory=context_directory, observation=opening_observation)
     return result
