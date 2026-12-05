@@ -15,7 +15,7 @@ import { isWithinWorkdirs } from '../../workdirs.js';
 export const CORE_URL_DEFAULT = 'http://127.0.0.1:8767';
 const PREFIX = '/api/loopx';
 
-const STATUS_ONLY_EXACT = new Set([
+const CORE_STATUS_ROUTES = new Set([
   '/periodic-report-workspace',
   '/periodic-report-workspace-projection',
   '/review-material',
@@ -23,12 +23,12 @@ const STATUS_ONLY_EXACT = new Set([
   '/extension-projection',
   '/ssh-hosts',
 ]);
-const STATUS_ONLY_PREFIXES = ['/reward/', '/control-plane/configure-goal/'];
+const CORE_STATUS_PREFIXES = ['/reward/', '/control-plane/configure-goal/'];
 
-/** Whether a core path belongs to the status-surface endpoints (routable to LOOCHAT_LOOPX_STATUS_URL when set). */
-export function isStatusOnlyPath(path: string): boolean {
+/** Status routes outside the Core API namespace. */
+function isCoreStatusPath(path: string): boolean {
   if (!path.startsWith('/') || path.includes('..')) return false;
-  return STATUS_ONLY_EXACT.has(path) || STATUS_ONLY_PREFIXES.some((prefix) => path.startsWith(prefix));
+  return CORE_STATUS_ROUTES.has(path) || CORE_STATUS_PREFIXES.some((prefix) => path.startsWith(prefix));
 }
 
 /** The core path a loochat path maps to, or null when it is not a core route. */
@@ -36,7 +36,7 @@ export function corePath(path: string): string | null {
   if (!path.startsWith(`${PREFIX}/`)) return null;
   const rest = path.slice(PREFIX.length);
   if (rest.includes('..')) return null;
-  if (rest === '/status.json' || rest === '/healthz' || rest.startsWith('/api/') || isStatusOnlyPath(rest)) return rest;
+  if (rest === '/status.json' || rest === '/healthz' || rest.startsWith('/api/') || isCoreStatusPath(rest)) return rest;
   return null;
 }
 
@@ -56,12 +56,6 @@ function forwardable(headers: IncomingMessage['headers'], drop: Set<string>): Re
 
 export function coreUrl(env: NodeJS.ProcessEnv = process.env): URL {
   return new URL(env.LOOCHAT_LOOPX_CORE_URL || CORE_URL_DEFAULT);
-}
-
-/** Target upstream URL for a mapped core path; uses LOOCHAT_LOOPX_STATUS_URL for status-only routes when configured. */
-export function targetUrlForCorePath(path: string, env: NodeJS.ProcessEnv = process.env): URL {
-  if (isStatusOnlyPath(path) && env.LOOCHAT_LOOPX_STATUS_URL) return new URL(env.LOOCHAT_LOOPX_STATUS_URL);
-  return coreUrl(env);
 }
 
 function proxiedWorkspaceRef(root: string): string {
@@ -155,7 +149,7 @@ export function proxyToCore(
   res: ServerResponse,
   path: string,
   search: string,
-  core = targetUrlForCorePath(path),
+  core = coreUrl(),
   options?: ProxyToCoreOptions,
 ): Promise<void> {
   return new Promise<void>((resolve) => {
