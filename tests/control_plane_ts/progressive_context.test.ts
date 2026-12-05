@@ -543,8 +543,9 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
   const reasonUpdate = plan.instructions.find(inst => inst.path.at(-1) === "reason");
   assert.ok(typeof reasonUpdate?.value === "string");
   assert.ok(!reasonUpdate.value.includes("cumulative outcome requirements"));
-  assert.ok(reasonUpdate.value.includes("Active/suggested outcomes retain complete requirements here"));
-  assert.ok(reasonUpdate.value.includes("historical non-selected outcome requirements remain in context_details"));
+  assert.ok(reasonUpdate.value.includes("Use the opening's recovery hints for omitted applicable requirements"));
+  assert.ok(!reasonUpdate.value.includes("outcomes retain complete requirements here"));
+  assert.ok(reasonUpdate.value.includes("Historical non-selected outcome requirements remain in context_details"));
 
   // Autonomous replan obligation carriers retain full requirements inline for all outcomes.
   const replanPlan = progressiveContextPlan({
