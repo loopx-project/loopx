@@ -342,7 +342,8 @@ def _result_schema(
 
 
 def normalize_codex_result(
-    request: Mapping[str, Any], result: Mapping[str, Any],
+    request: Mapping[str, Any], result: Mapping[str, Any], *,
+    native_session_id: str | None = None,
 ) -> dict[str, Any]:
     """Translate strict-output null placeholders at both Codex boundaries."""
     normalized = dict(result)
@@ -357,10 +358,26 @@ def normalize_codex_result(
         if execution_profile_present(request) and any(
             normalized.get(field) is None for field in HOST_RESULT_EVIDENCE_LIMITS
         ):
-            raise BuiltInHostError("codex_material_result_missing_evidence")
+            raise BuiltInHostError(
+                "codex_material_result_missing_evidence", native_session_id=native_session_id,
+            )
     # Preserve non-null evidence, including malformed/empty arrays, for the
     # existing executor validator. Legacy material results may omit evidence.
     return normalized
+
+
+def _read_codex_cli_final_result(
+    request: Mapping[str, Any], output_path: Path, *, native_session_id: str | None,
+) -> dict[str, Any]:
+    try:
+        result = json.loads(output_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise BuiltInHostError(
+            "codex_cli_final_result_missing", native_session_id=native_session_id,
+        ) from exc
+    if not isinstance(result, dict):
+        raise BuiltInHostError("codex_cli_final_result_not_object", native_session_id=native_session_id)
+    return normalize_codex_result(request, result, native_session_id=native_session_id)
 
 
 def _prompt(request: Mapping[str, Any]) -> str:
@@ -1180,7 +1197,7 @@ def run_codex_cli_host(
     goal_ref = request.get("goal_ref")
     exact_goal_ref = dict(goal_ref) if isinstance(goal_ref, Mapping) else None
 
-    def store_session(observed_session_id: str) -> None:
+    def store_session(observed_session_id: str) -> bool:
         written_doc: dict[str, Any] | None = None
 
         def commit() -> None:
@@ -1201,6 +1218,7 @@ def run_codex_cli_host(
             goal_admission.accept_result(commit)
         if written_doc is not None and on_session_stored is not None:
             on_session_stored(written_doc)
+        return written_doc is not None
 
     def discard_session() -> None:
         def commit() -> None:
@@ -1338,10 +1356,11 @@ def run_codex_cli_host(
         category = failures.category(complete=not output_observation_incomplete)
         if binding is not None and session_scope == "todo" and returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES:
             discard_session()
+        session_stored = False
         if observed_session and (
             returncode == 0 or category not in SESSION_INVALIDATING_FAILURE_CATEGORIES
         ):
-            store_session(observed_session[0])
+            session_stored = store_session(observed_session[0])
         if returncode != 0:
             raise BuiltInHostError(
                 f"codex_cli_{category}",
@@ -1353,10 +1372,9 @@ def run_codex_cli_host(
                     else None
                 ),
             )
-        try:
-            result = json.loads(output_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise BuiltInHostError("codex_cli_final_result_missing") from exc
-        if not isinstance(result, dict):
-            raise BuiltInHostError("codex_cli_final_result_not_object")
-        return normalize_codex_result(request, result)
+        recoverable_session_id = (
+            observed_session[0]
+            if session_stored and len(observed_session) == 1 and not output_observation_incomplete
+            else None
+        )
+        return _read_codex_cli_final_result(request, output_path, native_session_id=recoverable_session_id)
