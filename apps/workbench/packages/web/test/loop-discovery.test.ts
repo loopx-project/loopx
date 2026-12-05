@@ -7,7 +7,8 @@ import { en } from '../src/i18n/locales/en';
 import { ja } from '../src/i18n/locales/ja';
 import { LoopDiscoverySession, type DiscoveryView } from '../src/loopx/discovery-session';
 import { discoveryIsRunning, visibleCandidates, type LoopDiscoveryCandidate, type LoopDiscoveryStatus } from '../src/loopx/discovery';
-import { starterTemplates, goalPrefill } from '../src/loopx/starter-templates';
+import { boundedSchedule, cadenceLabel, cronLabel, defaultMaxRuns, goalPrefill, starterTemplates } from '../src/loopx/starter-templates';
+import { goalDraftInput } from '../src/loopx/goal-draft';
 import { createConfirmedGoal } from '../src/loopx/goal-creation';
 import { previewGoal } from '../src/loopx/launch';
 
@@ -53,8 +54,10 @@ test('three starters and candidate prefill preserve complete editable fields in 
       for (const row of templates) {
         for (const field of ['title', 'summary', 'objective', 'completion', 'boundary'] as const) assert.ok(row[field].trim());
         assert.ok(row.schedule.prompt.trim());
-        assert.ok(row.schedule.label.trim());
         assert.equal(row.schedule.cron.trim().split(/\s+/).length, 5);
+        // Every starter comes with a cadence that stops by itself, worded on the card in the language on screen.
+        assert.ok(row.schedule.maxRuns != null || row.schedule.endAt != null, row.id);
+        assert.ok(!cadenceLabel(row.schedule).includes('*'), `${row.id}: ${cadenceLabel(row.schedule)}`);
         assert.deepEqual(goalPrefill(row, '/workspace'), {
           text: row.objective, initialTitle: row.title, initialCompletion: row.completion, initialBoundary: row.boundary,
           initialPermission: row.suggestedPermission, initialCwd: '/workspace', suggestedSchedule: row.schedule,
@@ -62,10 +65,18 @@ test('three starters and candidate prefill preserve complete editable fields in 
       }
       assert.equal(templates[0].suggestedPermission, 'read_only');
       assert.equal(templates[1].suggestedPermission, 'workspace_auto');
-      assert.equal(templates[2].schedule.maxRuns, 7);
     }
+    // Cadence defaults by the nature of the work, each bounded and editable afterwards.
+    setLocale('zh');
+    assert.deepEqual(starterTemplates().map(row => [row.id, row.schedule.cron, row.schedule.maxRuns, row.schedule.endAt ?? null]), [
+      ['feedback', '0 10 * * 1-5', 20, null], ['ui', '0 10 * * 1', 8, null], ['launch', '0 10 * * 1-5', 20, null],
+    ]);
+    assert.deepEqual(starterTemplates().map(row => cadenceLabel(row.schedule)), ['每个工作日 10:00 · 最多 20 次', '每周一 10:00 · 最多 8 次', '每个工作日 10:00 · 最多 20 次']);
     assert.equal(goalPrefill({ ...candidate, cwd: '/candidate-workspace' }, '/draft').initialCwd, '/candidate-workspace');
     assert.equal(goalPrefill(candidate, '/draft').initialCwd, '/draft');
+    // A candidate's own cadence is used; one without a stop condition gets the default cap.
+    assert.equal(goalPrefill(candidate, '/draft').suggestedSchedule, candidate.schedule);
+    assert.deepEqual(goalPrefill({ ...candidate, schedule: { cron: '0 9 * * 3', prompt: 'Weekly', maxRuns: null } }, '/draft').suggestedSchedule, { cron: '0 9 * * 3', prompt: 'Weekly', maxRuns: 8 });
     const keys = Object.keys(zh).filter(key => key.startsWith('loopStarter.') || key.startsWith('loopDiscovery.') || key.startsWith('loopx.goal.schedule')) as Array<keyof typeof zh>;
     for (const dictionary of [en, ja]) for (const key of keys) assert.equal(typeof dictionary[key], typeof zh[key], key);
     assert.equal(en['loopDiscovery.cached'](1), 'View 1 candidate');

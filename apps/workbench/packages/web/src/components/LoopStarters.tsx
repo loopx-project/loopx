@@ -3,13 +3,35 @@ import type { Api } from '../api';
 import { t } from '../i18n';
 import { discoveryIsRunning, visibleCandidates } from '../loopx/discovery';
 import { LoopDiscoverySession, type DiscoveryView } from '../loopx/discovery-session';
-import { goalPrefill, starterTemplates, type GoalPrefill } from '../loopx/starter-templates';
+import type { GoalPermission } from '../loopx/launch';
+import { createLoopOneClick, type CreatedLoop, type OneClickSource } from '../loopx/one-click';
+import { boundedSchedule, cadenceLabel, goalPrefill, starterTemplates, type GoalPrefill } from '../loopx/starter-templates';
 import { IconActivity, IconPalette, IconSearch, IconTarget } from './icons';
 
-export function LoopStarters({ api, cwd, onChoose }: { api: Api; cwd: string; onChoose: (prefill: GoalPrefill) => void }) {
+interface Props {
+  api: Api;
+  cwd: string;
+  token: string | undefined;
+  /** The composer's draft agent, model and effort: a one-click Goal runs on them, like the dialog's. */
+  agent: string;
+  model: string | null;
+  effort: string | null;
+  /** The permission a one-click Goal runs with: the template's suggestion when the agent supports it, else the composer's. */
+  permissionFor: (prefill: GoalPrefill) => GoalPermission;
+  onCreated: (created: CreatedLoop) => void;
+  /** The secondary entry: the full dialog, prefilled with the same card. */
+  onCustomize: (prefill: GoalPrefill) => void;
+}
+
+/** The create button creates at once; the quiet customize / adjust-first entry opens the full dialog with the same card prefilled. */
+export function LoopStarters({ api, cwd, token, agent, model, effort, permissionFor, onCreated, onCustomize }: Props) {
   const session = useRef<LoopDiscoverySession | null>(null);
   const [view, setView] = useState<DiscoveryView>({ status: null, expanded: false, busy: false, error: null, dismissed: new Set() });
   const [demoNotice, setDemoNotice] = useState(false);
+  // One creation at a time; the ref closes the door before the state has repainted.
+  const [busy, setBusy] = useState<{ key: string; phase: 'drafting' | 'creating' } | null>(null);
+  const busyRef = useRef(false);
+  const [errors, setErrors] = useState<Record<string, string>>({});
   useEffect(() => {
     if (api.demo) return;
     const current = new LoopDiscoverySession(api, cwd, setView);
@@ -21,13 +43,36 @@ export function LoopStarters({ api, cwd, onChoose }: { api: Api; cwd: string; on
   const candidates = visibleCandidates(view.status, view.dismissed);
   const scanning = discoveryIsRunning(view.status);
   const icons = { feedback: IconActivity, ui: IconPalette, launch: IconTarget };
+  const phaseLabel = (key: string) => busy?.key === key ? (busy.phase === 'drafting' ? t('loopStarter.generating') : t('loopx.goal.creating')) : null;
+  const create = async (key: string, source: OneClickSource, permission: GoalPermission) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy({ key, phase: 'drafting' }); setErrors(current => { const next = { ...current }; delete next[key]; return next; });
+    try {
+      const created = await createLoopOneClick({ api, token, agent, model, effort, permission, source, onPhase: phase => setBusy({ key, phase }) });
+      session.current?.refresh();
+      onCreated(created);
+    } catch (error) {
+      setErrors(current => ({ ...current, [key]: error instanceof Error ? error.message : String(error) }));
+    } finally { busyRef.current = false; setBusy(null); }
+  };
+  const failure = (key: string) => errors[key] ? <p className="loop-starter-error" role="alert">{t('loopStarter.createFailed', errors[key])}</p> : null;
   return <section className="loop-starters" aria-label={t('loopStarter.label')}>
     <div className="loop-starter-grid">
       {starterTemplates().map(template => {
         const Icon = icons[template.id];
-        return <button type="button" className="loop-starter-card" key={template.id} onClick={() => api.demo ? setDemoNotice(true) : onChoose(goalPrefill(template, cwd))}>
-          <Icon size={19} /><span><strong>{template.title}</strong><span>{template.summary}</span></span>
-        </button>;
+        const prefill = goalPrefill(template, cwd);
+        return <div className="loop-starter" key={template.id}>
+          <button type="button" className="loop-starter-card" disabled={busy !== null} aria-busy={busy?.key === template.id || undefined}
+            onClick={() => api.demo ? setDemoNotice(true) : void create(template.id, { template: template.id, row: template, cwd }, permissionFor(prefill))}>
+            <Icon size={19} /><span><strong>{template.title}</strong><span>{template.summary}</span>
+              <span className="loop-starter-cadence">{phaseLabel(template.id) ?? cadenceLabel(template.schedule!)}</span></span>
+          </button>
+          <div className="loop-starter-tools">
+            <button type="button" className="loop-discovery-action" disabled={busy !== null} onClick={() => api.demo ? setDemoNotice(true) : onCustomize(prefill)}>{t('loopStarter.customize')}</button>
+          </div>
+          {failure(template.id)}
+        </div>;
       })}
       <button type="button" className="loop-starter-card loop-starter-discover" aria-expanded={view.expanded || demoNotice} aria-controls="loop-discovery-panel"
         onClick={() => api.demo ? setDemoNotice(true) : session.current?.open()}>
@@ -44,14 +89,21 @@ export function LoopStarters({ api, cwd, onChoose }: { api: Api; cwd: string; on
       </li>)}</ul> : null}
       {(view.error || view.status?.error) && <div className="loop-discovery-error" role="alert"><p>{view.error ?? view.status?.error}</p>
         <button type="button" className="loop-discovery-action" disabled={view.busy} onClick={() => session.current?.open(true)}>{t('loopDiscovery.retry')}</button></div>}
-      <div className="loop-discovery-candidates">{candidates.map(candidate => <article className="loop-discovery-candidate" key={candidate.id}>
-        <span className="loop-discovery-category">{t(`loopDiscovery.category.${candidate.category}`)}</span>
-        <h4>{candidate.title}</h4><p>{candidate.summary}</p>
-        <blockquote><span>{t('loopDiscovery.evidence')}</span>{candidate.evidence}</blockquote>
-        {candidate.schedule && <p className="loop-discovery-note">{candidate.schedule.label}</p>}
-        <footer><button type="button" className="loop-discovery-create" onClick={() => onChoose(goalPrefill(candidate, cwd))}>{t('loopDiscovery.create')}</button>
-          <button type="button" className="loop-discovery-action" onClick={() => void session.current?.dismiss(candidate.id)}>{t('loopDiscovery.dismiss')}</button></footer>
-      </article>)}</div>
+      <div className="loop-discovery-candidates">{candidates.map(candidate => {
+        const schedule = boundedSchedule(candidate.schedule);
+        const prefill = goalPrefill(candidate, cwd);
+        return <article className="loop-discovery-candidate" key={candidate.id}>
+          <span className="loop-discovery-category">{t(`loopDiscovery.category.${candidate.category}`)}</span>
+          <h4>{candidate.title}</h4><p>{candidate.summary}</p>
+          <blockquote><span>{t('loopDiscovery.evidence')}</span>{candidate.evidence}</blockquote>
+          {schedule && <p className="loop-discovery-note">{cadenceLabel(schedule)}</p>}
+          <footer><button type="button" className="loop-discovery-create" disabled={busy !== null} aria-busy={busy?.key === candidate.id || undefined}
+              onClick={() => void create(candidate.id, { row: candidate, cwd }, permissionFor(prefill))}>{phaseLabel(candidate.id) ?? t('loopDiscovery.create')}</button>
+            <button type="button" className="loop-discovery-action" disabled={busy !== null} onClick={() => onCustomize(prefill)}>{t('loopDiscovery.adjust')}</button>
+            <button type="button" className="loop-discovery-action" disabled={busy !== null} onClick={() => void session.current?.dismiss(candidate.id)}>{t('loopDiscovery.dismiss')}</button></footer>
+          {failure(candidate.id)}
+        </article>;
+      })}</div>
       {view.status?.state === 'ready' && !candidates.length && <p className="loop-discovery-note">{t('loopDiscovery.empty')}</p>}
     </section>}
   </section>;

@@ -51,6 +51,9 @@ export class LoopDiscoverySession {
     }
   }
 
+  /** After a loop was created from a candidate: the daemon hides candidates that now have a Goal, so the view is read again. */
+  refresh() { if (this.view.expanded) void this.load(false); }
+
   async dismiss(id: string) {
     if (this.view.dismissed.has(id) || this.lifetime.signal.aborted) return;
     this.update({ dismissed: new Set([...this.view.dismissed, id]), error: null });

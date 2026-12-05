@@ -77,6 +77,14 @@
 .loop-starter-discover { background: var(--loop-pill-mist-bg); color: var(--loop-pill-mist-fg); border-color: var(--loopx-blue-soft); }
 .loop-starter-discover > svg, .loop-starter-discover span span { color: inherit; }
 .loop-starter-discover:hover { background: var(--loop-pill-mist-on-bg); }
+/* A starter is a card that creates at once, with the quiet "customize" entry under it; the card fills its cell so the row stays even. */
+.loop-starter { display: flex; flex-direction: column; min-width: 0; }
+.loop-starter-card { flex: 1; }
+.loop-starter-card:disabled, .loop-discovery-create:disabled { cursor: progress; }
+.loop-starter-card[aria-busy='true'] > svg { color: var(--loopx-blue); }
+.loop-starter-cadence { font-size: 12px; }
+.loop-starter-tools { display: flex; justify-content: flex-end; margin-top: 2px; }
+.loop-starter-error { margin: 6px 0 0; color: var(--danger); font-size: 12.5px; line-height: 1.5; }
 .loop-starter-card:focus-visible, .loop-discovery-action:focus-visible, .loop-discovery-create:focus-visible { outline: 2px solid var(--loop-kbd-focus); outline-offset: 3px; }
 .loop-discovery-panel { margin-top: 18px; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
 .loop-discovery-panel > header, .loop-discovery-candidate > footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }

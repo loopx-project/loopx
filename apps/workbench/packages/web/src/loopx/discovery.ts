@@ -1,6 +1,7 @@
 export type LoopDiscoverySourceId = 'lark-calendar' | 'loochat-threads' | 'git-activity' | 'lark-messages';
 export interface LoopDiscoveryStep { source: LoopDiscoverySourceId; state: 'pending' | 'running' | 'done' | 'skipped' | 'failed'; line?: string; read?: string; reason?: string; }
-export interface LoopSuggestedSchedule { label: string; cron: string; prompt: string; maxRuns?: number | null; endAt?: string | null; }
+/** The daemon's `label` is Chinese; the web words the cadence itself from `cron` (`cadenceLabel`). */
+export interface LoopSuggestedSchedule { label?: string; cron: string; prompt: string; maxRuns?: number | null; endAt?: string | null; }
 export type LoopCandidateCategory = 'meeting' | 'launch' | 'feedback' | 'ui' | 'recurring';
 export interface LoopDiscoveryCandidate {
   id: string; category: LoopCandidateCategory; title: string; summary: string; evidence: string;

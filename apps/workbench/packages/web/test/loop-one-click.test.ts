@@ -1,0 +1,193 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { Api } from '../src/api';
+import { setLocale, t } from '../src/i18n';
+import type { LoopDiscoveryCandidate, LoopSuggestedSchedule } from '../src/loopx/discovery';
+import { goalDraftInput, type GoalDraftResult } from '../src/loopx/goal-draft';
+import { createLoopOneClick } from '../src/loopx/one-click';
+import { boundedSchedule, cadenceLabel, cronLabel, defaultMaxRuns, starterTemplates } from '../src/loopx/starter-templates';
+
+// Synthetic contract fixture, never a fallback for the production endpoints.
+const candidate: LoopDiscoveryCandidate = {
+  id: 'candidate-test', category: 'launch', source: 'git-activity',
+  title: 'Synthetic launch task', summary: 'Fixture summary', evidence: 'Fixture evidence: synthetic issue #1',
+  objective: 'Review the launch', completion: 'Link each finding to its evidence', boundary: 'Do not publish',
+  suggestedPermission: 'read_only', cwd: '/candidate-workspace',
+  schedule: { cron: '0 10 * * mon-fri', prompt: 'Review the launch', maxRuns: null },
+};
+const modelReply = (patch: Partial<GoalDraftResult> = {}): GoalDraftResult => ({
+  title: 'Synthetic launch task', objective: 'Concrete objective for the project', completion: 'Concrete completion', boundary: 'Concrete boundary',
+  schedule: { cron: '0 9 * * 1-5', prompt: 'Model prompt', maxRuns: 5, endAt: null }, generatedBy: 'model', ...patch,
+});
+
+test('cron shapes of starters and candidates are worded in each language; others show the expression', () => {
+  try {
+    setLocale('zh');
+    assert.equal(cronLabel('0 10 * * *'), '每天 10:00');
+    assert.equal(cronLabel('0 10 * * 1-5'), '每个工作日 10:00');
+    assert.equal(cronLabel('0 10 * * mon-fri'), '每个工作日 10:00');
+    assert.equal(cronLabel('0 10 * * 1'), '每周一 10:00');
+    assert.equal(cronLabel('0 10 * * mon'), '每周一 10:00');
+    assert.equal(cronLabel('30 15 * * 2,5'), '每周二、周五 15:30');
+    assert.equal(cronLabel('0 10 * * 1-5,7'), '每周一、周二、周三、周四、周五、周日 10:00');
+    for (const other of ['*/5 * * * *', '0 10,15 * * *', '0 10 1 * *', '0 10 * * 1-8', '60 10 * * *', '0 10 * *', 'nope']) assert.equal(cronLabel(other), null, other);
+    assert.equal(cadenceLabel({ cron: '0 10 * * 1-5', maxRuns: 20, endAt: null }), '每个工作日 10:00 · 最多 20 次');
+    assert.equal(cadenceLabel({ cron: '*/5 * * * *', maxRuns: null, endAt: '2027-01-01T00:00:00.000Z' }), '*/5 * * * * · 到 2027/1/1');
+    assert.equal(cadenceLabel({ cron: '0 10 * * *', maxRuns: null, endAt: null }), '每天 10:00');
+    setLocale('en');
+    assert.equal(cronLabel('0 10 * * 1-5'), 'Weekdays at 10:00');
+    assert.equal(cronLabel('0 10 * * 1'), 'Mondays at 10:00');
+    assert.equal(cronLabel('30 15 * * 2,5'), 'Tuesdays, Fridays at 15:30');
+    assert.equal(cadenceLabel({ cron: '0 10 * * 1-5', maxRuns: 20, endAt: null }), 'Weekdays at 10:00 · up to 20 runs');
+    setLocale('ja');
+    assert.equal(cronLabel('0 10 * * 1'), '毎週月曜日 10:00');
+    assert.equal(cadenceLabel({ cron: '0 10 * * 1', maxRuns: 8, endAt: null }), '毎週月曜日 10:00 · 最大 8 回');
+  } finally { setLocale('zh'); }
+});
+
+test('every cadence ends by itself: daily and weekday work gets 20 runs, weekly 8; a stop condition that is there stays', () => {
+  assert.equal(defaultMaxRuns('0 10 * * *'), 20);
+  assert.equal(defaultMaxRuns('0 10 * * 1-5'), 20);
+  assert.equal(defaultMaxRuns('0 10 * * mon-fri'), 20);
+  assert.equal(defaultMaxRuns('0 10 * * 1'), 8);
+  assert.equal(defaultMaxRuns('30 15 * * 2,5'), 8);
+  const weekly: LoopSuggestedSchedule = { cron: '0 10 * * 1', prompt: 'Weekly', maxRuns: null };
+  assert.deepEqual(boundedSchedule(weekly), { ...weekly, maxRuns: 8 });
+  assert.deepEqual(boundedSchedule({ ...weekly, endAt: '2027-01-01T00:00:00.000Z' }), { ...weekly, endAt: '2027-01-01T00:00:00.000Z' });
+  const bounded = { ...weekly, maxRuns: 3 };
+  assert.equal(boundedSchedule(bounded), bounded);
+  assert.equal(boundedSchedule(null), null);
+  assert.equal(boundedSchedule(undefined), null);
+  for (const row of starterTemplates()) assert.ok(boundedSchedule(row.schedule)!.maxRuns != null);
+});
+
+test('the draft request carries the static draft, the cadence and the source, with the evidence line and nothing else', () => {
+  const input = goalDraftInput(candidate, '/draft-workspace');
+  assert.deepEqual(input, {
+    cwd: '/candidate-workspace',
+    draft: { title: candidate.title, objective: candidate.objective, completion: candidate.completion, boundary: candidate.boundary },
+    schedule: { cron: '0 10 * * mon-fri', prompt: 'Review the launch', maxRuns: null, endAt: null },
+    source: { candidate: { id: 'candidate-test', category: 'launch', evidence: 'Fixture evidence: synthetic issue #1' } },
+  });
+  assert.equal(goalDraftInput({ ...candidate, cwd: null }, '/draft-workspace').cwd, '/draft-workspace');
+  assert.equal(goalDraftInput({ ...candidate, evidence: 'e'.repeat(400) }, '/draft-workspace').source.candidate?.evidence?.length, 300);
+  const template = starterTemplates()[0];
+  assert.deepEqual(goalDraftInput(template, '/draft-workspace', template.id), {
+    cwd: '/draft-workspace', draft: { title: template.title, objective: template.objective, completion: template.completion, boundary: template.boundary },
+    schedule: { cron: '0 10 * * 1-5', prompt: template.schedule!.prompt, maxRuns: 20, endAt: null }, source: { template: 'feedback' },
+  });
+});
+
+test('the goal-draft API posts the draft with the hub token and passes cancellation through', async context => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => { calls.push({ url: String(input), init }); return Response.json(modelReply()); });
+  const controller = new AbortController();
+  const result = await new Api('test-token').goalDraft(goalDraftInput(candidate, '/draft'), controller.signal);
+  assert.equal(result.generatedBy, 'model');
+  assert.equal(calls[0].url, '/api/loopx/goal-draft');
+  assert.equal(calls[0].init?.method, 'POST');
+  assert.equal(calls[0].init?.signal, controller.signal);
+  assert.equal(new Headers(calls[0].init?.headers).get('Authorization'), 'Bearer test-token');
+  assert.deepEqual(JSON.parse(String(calls[0].init?.body)), goalDraftInput(candidate, '/draft'));
+});
+
+function core(draft: (input: unknown) => Promise<GoalDraftResult> | GoalDraftResult, options: { apply?: 'ok' | 'denied'; schedule?: 'ok' | 'denied' | 'unbounded' } = {}) {
+  const calls: Array<{ url: string; body: Record<string, unknown> | undefined }> = [];
+  let schedule: Record<string, unknown>;
+  const fetch_ = async (input: unknown, init?: RequestInit) => {
+    const url = String(input), body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+    calls.push({ url, body });
+    if (url.endsWith('/api/loopx/goal-draft')) return Response.json(await draft(body));
+    if (url.endsWith('/launch/preview')) return Response.json({ proposalId: `proposal-${String(body?.objective).length}`, title: `Title: ${String(body?.title)}` });
+    if (url.endsWith('/launch/apply')) return options.apply === 'denied' ? Response.json({ error: 'Apply denied' }, { status: 403 }) : Response.json({ threadId: 'thread-test', goalId: 'goal-test' });
+    if (url.endsWith('/api/threads/thread-test')) return Response.json({ agent: 'actual-agent', cwd: '/actual-workspace', permissionMode: 'default' });
+    if (url.endsWith('/api/schedules')) {
+      if (options.schedule === 'denied') return Response.json({ error: 'Schedule unavailable' }, { status: 503 });
+      schedule = { ...body, id: 'schedule-test' };
+      if (options.schedule === 'unbounded') delete schedule.maxRuns;
+      return Response.json(schedule);
+    }
+    if (url.endsWith('/api/schedules/schedule-test')) return Response.json({ ...schedule, enabled: true });
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+  return { calls, fetch_, api: new Api('test-token'), drafts: () => calls.filter(call => call.url.endsWith('/goal-draft')).map(call => call.body) };
+}
+const input = { agent: 'draft-agent', permission: 'read_only' as const, model: 'model-x', effort: 'high', source: { row: candidate, cwd: '/draft' } };
+
+test('one click asks the model first, then creates the Goal with its texts and its bounded cadence, without another question', async context => {
+  const h = core(() => modelReply());
+  context.mock.method(globalThis, 'fetch', h.fetch_);
+  const phases: string[] = [];
+  const created = await createLoopOneClick({ ...input, api: h.api, token: 'test-token', onPhase: phase => phases.push(phase) });
+  assert.deepEqual(phases, ['drafting', 'creating']);
+  assert.equal(created.threadId, 'thread-test');
+  assert.equal(created.goalId, 'goal-test');
+  assert.equal(created.title, 'Title: Synthetic launch task');
+  assert.equal(created.generatedBy, 'model');
+  assert.equal(created.cadence, '每个工作日 09:00 · 最多 5 次');
+  assert.equal(created.scheduleId, 'schedule-test');
+  assert.equal(created.scheduleError, undefined);
+  assert.deepEqual(h.calls.map(call => call.url), ['/api/loopx/goal-draft', '/api/loopx/launch/preview', '/api/loopx/launch/apply', '/api/threads/thread-test', '/api/schedules', '/api/schedules/schedule-test']);
+  assert.deepEqual(h.drafts()[0], goalDraftInput(candidate, '/draft'));
+  assert.deepEqual(h.calls[1].body, { agent: 'draft-agent', cwd: '/candidate-workspace', permission: 'read_only', objective: 'Concrete objective for the project', title: 'Synthetic launch task', completion: 'Concrete completion', boundary: 'Concrete boundary' });
+  assert.deepEqual(h.calls[2].body, { proposalId: 'proposal-34', agent: 'draft-agent', permission: 'read_only', model: 'model-x', effort: 'high' });
+  assert.deepEqual(h.calls[4].body, { name: 'Title: Synthetic launch task', agent: 'actual-agent', cwd: '/actual-workspace', permissionMode: 'default', mode: 'same', threadId: 'thread-test',
+    enabled: false, prompt: 'Model prompt', cron: '0 9 * * 1-5', maxRuns: 5, endAt: null });
+  assert.deepEqual(h.calls[5].body, { enabled: true });
+});
+
+test('when the model is unavailable, fails or answers unusably, the static draft is created with its own bounded cadence', async context => {
+  for (const draft of [() => Promise.reject(new Error('goal draft unavailable')), () => Response.json({ error: 'no agent' }, { status: 503 }),
+    () => ({ objective: '' }), () => ({ objective: 'x', schedule: null }), () => 'not an object'] as const) {
+    let h: ReturnType<typeof core>;
+    const fetch_ = async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (!url.endsWith('/api/loopx/goal-draft')) return h.fetch_(input as never, init);
+      calls.push(url);
+      try { const value = await draft(); return value instanceof Response ? value : Response.json(value); } catch (error) { return Response.json({ error: (error as Error).message }, { status: 503 }); }
+    };
+    const calls: string[] = [];
+    h = core(() => modelReply());
+    context.mock.method(globalThis, 'fetch', fetch_);
+    const created = await createLoopOneClick({ ...input, api: h.api, token: 'test-token' });
+    assert.equal(created.generatedBy, 'rules', String(draft));
+    assert.equal(created.title, `Title: ${candidate.title}`);
+    assert.equal(created.cadence, '每个工作日 10:00 · 最多 20 次');
+    assert.equal(created.scheduleError, undefined);
+    assert.deepEqual(h.calls[0].body, { agent: 'draft-agent', cwd: '/candidate-workspace', permission: 'read_only', objective: candidate.objective, title: candidate.title, completion: candidate.completion, boundary: candidate.boundary });
+    assert.deepEqual(h.calls[3].body, { name: `Title: ${candidate.title}`, agent: 'actual-agent', cwd: '/actual-workspace', permissionMode: 'default', mode: 'same', threadId: 'thread-test',
+      enabled: false, prompt: candidate.schedule!.prompt, cron: '0 10 * * mon-fri', maxRuns: 20, endAt: null });
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('a Goal that cannot be created fails the click; a Goal whose schedule cannot be confirmed is reported with a remedy, never hidden', async context => {
+  let h = core(() => modelReply(), { apply: 'denied' });
+  context.mock.method(globalThis, 'fetch', h.fetch_);
+  await assert.rejects(createLoopOneClick({ ...input, api: h.api, token: 'test-token' }), /Apply denied/);
+  assert.deepEqual(h.calls.map(call => call.url), ['/api/loopx/goal-draft', '/api/loopx/launch/preview', '/api/loopx/launch/apply']);
+  for (const schedule of ['denied', 'unbounded'] as const) {
+    h = core(() => modelReply(), { schedule });
+    context.mock.method(globalThis, 'fetch', h.fetch_);
+    const created = await createLoopOneClick({ ...input, api: h.api, token: 'test-token' });
+    assert.equal(created.threadId, 'thread-test', schedule);
+    assert.ok(created.scheduleError, schedule);
+    assert.equal(created.scheduleId, undefined, schedule);
+    assert.equal(created.cadence, '每个工作日 09:00 · 最多 5 次', schedule);
+    assert.ok(t('loopStarter.createdScheduleFailed', created.title, created.scheduleError!).includes(created.title));
+    assert.ok(t('loopStarter.createdScheduleFailed', created.title, created.scheduleError!).includes(created.scheduleError!));
+  }
+  // Without a model and without the composer's model preference, the Goal is still created with the agent's default.
+  h = core(() => { throw new Error('offline'); });
+  context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => String(input).endsWith('/goal-draft') ? Response.json({ error: 'offline' }, { status: 503 }) : h.fetch_(input as never, init));
+  const created = await createLoopOneClick({ ...input, api: h.api, token: 'test-token', model: null, effort: null });
+  assert.equal(created.generatedBy, 'rules');
+  assert.deepEqual(h.calls[1].body, { proposalId: `proposal-${candidate.objective.length}`, agent: 'draft-agent', permission: 'read_only' });
+});
+
+test('without a workspace nothing is created and the dialog is the way', async context => {
+  const calls: string[] = [];
+  context.mock.method(globalThis, 'fetch', async (input: unknown) => { calls.push(String(input)); throw new Error(`Unexpected URL: ${String(input)}`); });
+  await assert.rejects(createLoopOneClick({ ...input, source: { row: { ...candidate, cwd: null }, cwd: null }, api: new Api('test-token'), token: 'test-token' }), new RegExp(t('loopx.goal.workspaceMissing')));
+  assert.deepEqual(calls, []);
+});
