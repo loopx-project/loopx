@@ -198,7 +198,9 @@ export class LoopGoalDraft {
         const prompt = text(proposed.prompt, LIMITS.prompt, 'prompt', true);
         const maxRuns = runsOrNull(proposed.maxRuns, 'maxRuns', LIMITS.modelMaxRuns, false);
         const endAt = isoOrNull(proposed.endAt, 'endAt', false);
-        schedule = this.bounded({ cron, prompt, maxRuns, endAt });
+        // A proposal with a stop condition is the model's (an end time replaces a run cap). One without any inherits the
+        // stop condition that was sent, the cap the page showed: never the daemon's own default, which the page never showed.
+        schedule = maxRuns != null || endAt != null ? { cron, prompt, maxRuns, endAt } : { cron, prompt, maxRuns: fallback.schedule.maxRuns, endAt: fallback.schedule.endAt };
       } catch { schedule = fallback.schedule; }
     }
     return { title: input.draft.title, objective, completion, boundary, schedule, generatedBy: 'model' };

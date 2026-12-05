@@ -73,6 +73,9 @@ test('goal draft: without a configured agent the static draft comes back as sent
     assert.equal(unbounded.generatedBy, 'rules');
     assert.equal(unbounded.title, candidate.draft.title); assert.equal(unbounded.objective, candidate.draft.objective);
     assert.deepEqual(unbounded.schedule, { ...candidate.schedule, maxRuns: DEFAULT_MAX_RUNS }, 'a cadence without a stop condition gets the default run cap');
+    // The page bounds a cadence before the click and sends that: a cap that came with the request is never replaced by the default.
+    const weekly = { ...candidate, schedule: { cron: '0 18 * * 4', prompt: '只读整理周报草稿。', maxRuns: 8, endAt: null } };
+    assert.deepEqual((await draft.draft(weekly)).schedule, weekly.schedule, 'the cap the card showed comes back as sent');
     const until = await draft.draft({ ...candidate, schedule: { ...candidate.schedule, maxRuns: null, endAt: '2027-01-01T18:00:00+08:00' } });
     assert.deepEqual(until.schedule, { ...candidate.schedule, endAt: '2027-01-01T10:00:00.000Z' }, 'an end time is kept and normalized');
     assert.equal(f.store.hubSetting('loopDiscovery', null), null, 'nothing is written to the settings');
@@ -134,12 +137,17 @@ test('goal draft: a model that fails, times out or overreaches hands back the st
       assert.equal(result.objective, '针对 demo-project，持续核对近期发布后的错误与反馈。');
       assert.deepEqual(result.schedule, { ...candidate.schedule, maxRuns: DEFAULT_MAX_RUNS }, JSON.stringify(schedule));
     }
-    // A usable cadence without a stop condition is kept and given the default cap.
+    // A usable cadence without a stop condition is kept and given the stop condition that was sent (the daemon's default only when none was).
     for (const input of [candidate, starter]) {
       const capped = await f.drafts({ ask: f.onAsk(modelReply({ schedule: { cron: '0 10 * * *', prompt: 'ok', maxRuns: null, endAt: null } }), asks) }).draft(input);
       assert.deepEqual(capped.schedule, { cron: '0 10 * * *', prompt: 'ok', maxRuns: DEFAULT_MAX_RUNS, endAt: null }, 'an unbounded proposal gets the default cap');
     }
-    assert.equal(asks.length, 14, 'every path asked exactly once');
+    // The cap the card showed is the cap that is enabled: a weekly candidate arrives with 8, and a proposal without a stop keeps 8.
+    const weekly = { ...candidate, schedule: { cron: '0 18 * * 4', prompt: '只读整理周报草稿。', maxRuns: 8, endAt: null } };
+    const inherited = await f.drafts({ ask: f.onAsk(modelReply({ schedule: { cron: '0 18 * * 4', prompt: '只读整理周报。', maxRuns: null, endAt: null } }), asks) }).draft(weekly);
+    assert.equal(inherited.generatedBy, 'model');
+    assert.deepEqual(inherited.schedule, { cron: '0 18 * * 4', prompt: '只读整理周报。', maxRuns: 8, endAt: null }, 'an unbounded proposal inherits the cap that was sent, not the default');
+    assert.equal(asks.length, 15, 'every path asked exactly once');
   } finally { await f.close(); }
 });
 

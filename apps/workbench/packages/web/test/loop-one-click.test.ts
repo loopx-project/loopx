@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { Api } from '../src/api';
 import { setLocale, t } from '../src/i18n';
 import type { LoopDiscoveryCandidate, LoopSuggestedSchedule } from '../src/loopx/discovery';
-import { goalDraftInput, type GoalDraftResult } from '../src/loopx/goal-draft';
+import { goalDraftInput, type GoalDraftInput, type GoalDraftResult } from '../src/loopx/goal-draft';
 import { createLoopOneClick } from '../src/loopx/one-click';
 import { boundedSchedule, cadenceLabel, cronLabel, defaultMaxRuns, starterTemplates } from '../src/loopx/starter-templates';
 
@@ -61,14 +61,21 @@ test('every cadence ends by itself: daily and weekday work gets 20 runs, weekly 
   for (const row of starterTemplates()) assert.ok(boundedSchedule(row.schedule)!.maxRuns != null);
 });
 
-test('the draft request carries the static draft, the cadence and the source, with the evidence line and nothing else', () => {
+test('the draft request carries the static draft, the cadence as the card shows it, and the source, with the evidence line and nothing else', () => {
   const input = goalDraftInput(candidate, '/draft-workspace');
   assert.deepEqual(input, {
     cwd: '/candidate-workspace',
     draft: { title: candidate.title, objective: candidate.objective, completion: candidate.completion, boundary: candidate.boundary },
-    schedule: { cron: '0 10 * * mon-fri', prompt: 'Review the launch', maxRuns: null, endAt: null },
+    schedule: { cron: '0 10 * * mon-fri', prompt: 'Review the launch', maxRuns: 20, endAt: null },
     source: { candidate: { id: 'candidate-test', category: 'launch', evidence: 'Fixture evidence: synthetic issue #1' } },
   });
+  // A cadence that arrived without a stop is sent with the cap the card shows (8 for a weekly one), so the daemon never substitutes its own default.
+  const unbounded = { cron: '0 18 * * 4', prompt: 'Prepare the weekly report', maxRuns: null };
+  assert.equal(cadenceLabel(boundedSchedule(unbounded)!), '每周四 18:00 · 最多 8 次', 'what the card shows');
+  const weekly = goalDraftInput({ ...candidate, id: 'candidate-weekly', category: 'meeting', schedule: unbounded }, '/draft-workspace');
+  assert.deepEqual(weekly.schedule, { cron: '0 18 * * 4', prompt: 'Prepare the weekly report', maxRuns: 8, endAt: null });
+  assert.deepEqual(goalDraftInput({ ...candidate, schedule: { cron: '0 18 * * 4', prompt: 'Until March', maxRuns: null, endAt: '2027-03-01T00:00:00.000Z' } }, '/draft-workspace').schedule,
+    { cron: '0 18 * * 4', prompt: 'Until March', maxRuns: null, endAt: '2027-03-01T00:00:00.000Z' }, 'an end time is a stop condition and stays the only one');
   assert.equal(goalDraftInput({ ...candidate, cwd: null }, '/draft-workspace').cwd, '/draft-workspace');
   assert.equal(goalDraftInput({ ...candidate, evidence: 'e'.repeat(400) }, '/draft-workspace').source.candidate?.evidence?.length, 300);
   const template = starterTemplates()[0];
@@ -159,6 +166,28 @@ test('when the model is unavailable, fails or answers unusably, the static draft
       enabled: false, prompt: candidate.schedule!.prompt, cron: '0 10 * * mon-fri', maxRuns: 20, endAt: null });
     assert.equal(calls.length, 1);
   }
+});
+
+test('without a configured model, the cap the card shows is the cap that is enabled: the weekly candidate', async context => {
+  // A weekly meeting candidate arrives without a stop condition; the card shows it bounded to 8.
+  const weekly: LoopDiscoveryCandidate = { ...candidate, id: 'candidate-weekly', category: 'meeting', title: 'Synthetic weekly review', schedule: { cron: '0 18 * * 4', prompt: 'Prepare the weekly report', maxRuns: null } };
+  const card = cadenceLabel(boundedSchedule(weekly.schedule)!);
+  assert.equal(card, '每周四 18:00 · 最多 8 次');
+  // The daemon without a draft agent: the static draft comes back as sent, bounded only when nothing was sent.
+  const daemon = (input: unknown): GoalDraftResult => {
+    const body = input as GoalDraftInput;
+    return { ...body.draft, schedule: { ...body.schedule, maxRuns: body.schedule.maxRuns ?? 20 }, generatedBy: 'rules' };
+  };
+  const h = core(daemon);
+  context.mock.method(globalThis, 'fetch', h.fetch_);
+  const created = await createLoopOneClick({ ...input, api: h.api, token: 'test-token', source: { row: weekly, cwd: '/draft' } });
+  assert.equal(created.generatedBy, 'rules');
+  assert.equal((h.drafts()[0] as GoalDraftInput | undefined)?.schedule.maxRuns, 8, 'the draft request carries the cap the card showed');
+  assert.equal(h.calls[4]?.body?.maxRuns, 8, 'the schedule is created with the cap the card showed');
+  assert.equal(h.calls[4]?.body?.cron, '0 18 * * 4');
+  assert.equal(created.cadence, card, 'the row names the cadence the card showed');
+  // The daemon's own default would have been 20: with the cap sent, there is nothing left for it to bound.
+  assert.notEqual(created.cadence, cadenceLabel({ cron: '0 18 * * 4', maxRuns: 20, endAt: null }));
 });
 
 test('a Goal that cannot be created fails the click; a Goal whose schedule cannot be confirmed is reported with a remedy, never hidden', async context => {
