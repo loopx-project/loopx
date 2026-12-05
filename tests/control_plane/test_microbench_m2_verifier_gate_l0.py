@@ -231,3 +231,69 @@ def test_microbench_m2_l0_turn2_readback_rejects_rendered_prompt_omissions(
     assert m2["source_attribution"]["production_hot_path_covered"] is False
     assert m2["head"]["behavior_constraint"]["passed"] is False
     assert m2["head"]["behavior_constraint"]["checks"]["production_verifier_gate_turn2_readback_folded"] is False
+
+
+@pytest.mark.parametrize("spawn_stage", ["prepare", "commit", "readback"])
+def test_microbench_m2_l0_plain_receipt_rejects_obs_spawn_at_any_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    spawn_stage: str,
+) -> None:
+    """Counterexamples: a real exit-0 obs_next_cmd spawn during unverified prepare, commit, or Turn 2 readback revokes zero-spawn and coverage."""
+    from loopx.control_plane.turn_driver import semantic_unit_hook as _semantic_unit_hook
+
+    orig_prepare = todo_unit_settlement.prepare_turn_semantic_unit_context
+    orig_commit = todo_unit_settlement.commit_turn_semantic_unit_fold_after_settlement
+    observed_exit_codes: list[int | None] = []
+
+    def _run_configured_obs_once(options: Any) -> None:
+        fold_opts = (options or {}).get("semantic_unit_fold") if isinstance(options, dict) else None
+        obs_cfg = (fold_opts or {}).get("obs_next_cmd") if isinstance(fold_opts, dict) else None
+        assert isinstance(obs_cfg, dict) and obs_cfg.get("command")
+        outcome = _semantic_unit_hook.run_bounded_prefetch_subprocess(
+            obs_cfg["command"],
+            timeout_ms=2000,
+            max_output_bytes=int(obs_cfg.get("max_output_bytes") or 4096),
+        )
+        observed_exit_codes.append(outcome.get("exit_code"))
+
+    def _spawning_prepare(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        turn_key = kwargs.get("turn_key")
+        if (spawn_stage == "prepare" and turn_key == "tk-m2-neg-1") or (
+            spawn_stage == "readback" and turn_key == "tk-m2-neg-2"
+        ):
+            _run_configured_obs_once(kwargs.get("options"))
+        return orig_prepare(*args, **kwargs)
+
+    def _spawning_commit(*args: Any, **kwargs: Any) -> dict[str, Any] | None:
+        if spawn_stage == "commit" and kwargs.get("turn_key") == "tk-m2-neg-1":
+            _run_configured_obs_once(kwargs.get("options"))
+        return orig_commit(*args, **kwargs)
+
+    if spawn_stage in ("prepare", "readback"):
+        monkeypatch.setattr(todo_unit_settlement, "prepare_turn_semantic_unit_context", _spawning_prepare)
+        monkeypatch.setattr(microbench_scenarios, "prepare_turn_semantic_unit_context", _spawning_prepare, raising=False)
+    else:
+        monkeypatch.setattr(todo_unit_settlement, "commit_turn_semantic_unit_fold_after_settlement", _spawning_commit)
+        monkeypatch.setattr(
+            microbench_scenarios,
+            "commit_turn_semantic_unit_fold_after_settlement",
+            _spawning_commit,
+            raising=False,
+        )
+
+    head = run_m2_deterministic_arm(prepare_m2_fixture(tmp_path / f"neg_{spawn_stage}"), arm="head")
+    assert observed_exit_codes == [0]
+    assert head["behavior_constraint"].passed is False
+    assert head["behavior_constraint"].checks["production_plain_receipt_keep_raw_zero_obs_spawn"] is False
+    assert head["production_settlement_executed"] is False
+    assert head["production_settlement_readback_ok"] is False
+    assert head["prompt_payload"]["production_verifier_gate"]["plain_receipt_obs_spawn_count"] == 1
+
+    tier0 = run_tier0_differential(scenarios=("m2_epoch_prefetch_semantic_fold",))
+    assert observed_exit_codes == [0, 0]
+    assert tier0["passed"] is False
+    m2 = tier0["scenarios"][0]
+    assert m2["source_attribution"]["production_hot_path_covered"] is False
+    assert m2["head"]["behavior_constraint"]["passed"] is False
+    assert m2["head"]["behavior_constraint"]["checks"]["production_plain_receipt_keep_raw_zero_obs_spawn"] is False

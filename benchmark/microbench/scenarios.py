@@ -37,6 +37,7 @@ from loopx.control_plane.testing.canary_harness import (
     write_fixture_registry,
 )
 from loopx.control_plane.todos.list_readback import list_goal_todos
+from loopx.control_plane.turn_driver import epoch_prefetch as _epoch_prefetch
 from loopx.control_plane.turn_driver import semantic_unit_hook as _semantic_unit_hook
 from loopx.control_plane.turn_driver.codex_context import codex_context_hook
 from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
@@ -1200,50 +1201,63 @@ def run_m2_deterministic_arm(
     )
 
     # Negative production paired check: plain completion receipt without VerifierScopeReceipt
-    # under verifier_gate=enabled must fail closed to KeepRaw with zero obs_next_cmd spawn.
+    # under verifier_gate=enabled must fail closed to KeepRaw across prepare, commit, and Turn 2
+    # readback with zero obs_next_cmd subprocess spawns.
     neg_todo = "todo_m2_unverified"
+    neg_todo_2 = "todo_m2_unverified_2"
+    neg_epoch = "epoch-m2-prod-neg"
     neg_journal_path = fixture.runtime_root / "goals" / prod_goal_id / "turns_neg" / "turn-m2-neg-1.json"
     neg_journal_path.parent.mkdir(parents=True, exist_ok=True)
+    neg_plan: dict[str, Any] = {
+        "host": {"kind": "dsh", "supported_capabilities": ["in_tree_span_fold"]},
+        "session": {"action": "start_new", "context_epoch": neg_epoch, "cwd": str(fixture.root)},
+    }
+    neg_obs_cmd = {"command": ["cat", str(raw_path)], "max_output_bytes": 4096}
     neg_opts_t1: dict[str, Any] = {
         "host": "dsh",
         "semantic_unit_fold": {
             "enabled": True,
             "todo_id": neg_todo,
             "turn_instance_id": "turn-m2-neg-1",
-            "context_epoch": "epoch-m2-prod-neg",
+            "context_epoch": neg_epoch,
             "parent_prefix": copy.deepcopy(prod_shared_prefix),
             "baseline_text": prod_bloat_suffix,
             "surface_op": "replace",
             "verifier_gate": {"enabled": True},
-            "obs_next_cmd": {"command": ["cat", str(raw_path)], "max_output_bytes": 4096},
+            "obs_next_cmd": copy.deepcopy(neg_obs_cmd),
         },
     }
-    _, neg_prep1_req = prepare_turn_semantic_unit_context(
-        plan=prod_plan,
-        request={
-            "parent_prefix": copy.deepcopy(prod_shared_prefix),
-            "exploratory_context": [{"todo_id": neg_todo, "step": 1, "output": prod_bloat_suffix}],
-        },
-        journal_path=neg_journal_path,
-        goal_id=prod_goal_id,
-        agent_id=prod_agent_id,
-        turn_key="tk-m2-neg-1",
-        settlement_lineage={"todo_id": neg_todo, "turn_instance_id": "turn-m2-neg-1"},
-        options=neg_opts_t1,
-        existing_journal=None,
-        needs_host=True,
-    )
+    neg_todo1_item: dict[str, Any] = {"todo_id": neg_todo, "step": 1, "output": prod_bloat_suffix}
+    neg_todo2_item: dict[str, Any] = {"todo_id": neg_todo_2, "step": 0, "output": "fresh unverified todo2 note"}
+    expected_neg_turn2_items = [copy.deepcopy(neg_todo1_item), copy.deepcopy(neg_todo2_item)]
     obs_spawn_count = 0
     with _OBS_SPY_LOCK:
-        orig_run_prefetch = _semantic_unit_hook.run_bounded_prefetch_subprocess
+        orig_hook_run_prefetch = _semantic_unit_hook.run_bounded_prefetch_subprocess
+        orig_epoch_run_prefetch = _epoch_prefetch.run_bounded_prefetch_subprocess
 
         def _spy_run_prefetch(*args: Any, **kwargs: Any) -> Any:
             nonlocal obs_spawn_count
             obs_spawn_count += 1
-            return orig_run_prefetch(*args, **kwargs)
+            return orig_hook_run_prefetch(*args, **kwargs)
 
         _semantic_unit_hook.run_bounded_prefetch_subprocess = _spy_run_prefetch
+        _epoch_prefetch.run_bounded_prefetch_subprocess = _spy_run_prefetch
         try:
+            _, neg_prep1_req = prepare_turn_semantic_unit_context(
+                plan=neg_plan,
+                request={
+                    "parent_prefix": copy.deepcopy(prod_shared_prefix),
+                    "exploratory_context": [copy.deepcopy(neg_todo1_item)],
+                },
+                journal_path=neg_journal_path,
+                goal_id=prod_goal_id,
+                agent_id=prod_agent_id,
+                turn_key="tk-m2-neg-1",
+                settlement_lineage={"todo_id": neg_todo, "turn_instance_id": "turn-m2-neg-1"},
+                options=neg_opts_t1,
+                existing_journal=None,
+                needs_host=True,
+            )
             neg_prod_settled = commit_turn_semantic_unit_fold_after_settlement(
                 settled={"ok": True, "status": "committed", "effects": {"quota_spent": True}},
                 result={
@@ -1256,7 +1270,7 @@ def run_m2_deterministic_arm(
                     "request": neg_prep1_req,
                     "writeback": {"ok": True, "completion": {"event_id": "evt_m2_neg_1"}},
                 },
-                plan=prod_plan,
+                plan=neg_plan,
                 journal_path=neg_journal_path,
                 goal_id=prod_goal_id,
                 agent_id=prod_agent_id,
@@ -1264,8 +1278,35 @@ def run_m2_deterministic_arm(
                 settlement_lineage={"todo_id": neg_todo, "turn_instance_id": "turn-m2-neg-1"},
                 options=neg_opts_t1,
             )
+            neg_t2_meta, neg_t2_req = prepare_turn_semantic_unit_context(
+                plan=neg_plan,
+                request={
+                    "parent_prefix": copy.deepcopy(prod_shared_prefix),
+                    "exploratory_context": [copy.deepcopy(neg_todo1_item), copy.deepcopy(neg_todo2_item)],
+                },
+                journal_path=neg_journal_path,
+                goal_id=prod_goal_id,
+                agent_id=prod_agent_id,
+                turn_key="tk-m2-neg-2",
+                settlement_lineage={"todo_id": neg_todo_2, "turn_instance_id": "turn-m2-neg-2"},
+                options={
+                    "host": "dsh",
+                    "semantic_unit_fold": {
+                        "enabled": True,
+                        "todo_id": neg_todo_2,
+                        "context_epoch": neg_epoch,
+                        "parent_prefix": copy.deepcopy(prod_shared_prefix),
+                        "surface_op": "replace",
+                        "verifier_gate": {"enabled": True},
+                        "obs_next_cmd": copy.deepcopy(neg_obs_cmd),
+                    },
+                },
+                existing_journal=None,
+                needs_host=True,
+            )
         finally:
-            _semantic_unit_hook.run_bounded_prefetch_subprocess = orig_run_prefetch
+            _semantic_unit_hook.run_bounded_prefetch_subprocess = orig_hook_run_prefetch
+            _epoch_prefetch.run_bounded_prefetch_subprocess = orig_epoch_run_prefetch
 
     prod_turn1_ok = bool(
         prep1_meta is not None
@@ -1297,12 +1338,17 @@ def run_m2_deterministic_arm(
         expected_turn2_item=expected_turn2_item_snapshot,
     )
     neg_obs = _mapping(neg_prod_settled.get("obs_next_cmd")) if isinstance(neg_prod_settled, Mapping) else {}
+    neg_t2_fold = _mapping(neg_t2_meta.get("semantic_unit_fold")) if isinstance(neg_t2_meta, Mapping) else {}
     prod_neg_ok = bool(
         isinstance(neg_prod_settled, Mapping)
         and neg_prod_settled.get("operator") == "KeepRaw"
         and neg_prod_settled.get("preserves_raw_state") is True
         and neg_prod_settled.get("executed") is False
         and neg_obs.get("exit_code") is None
+        and neg_t2_fold.get("operator") == "KeepRaw"
+        and neg_t2_fold.get("preserves_raw_state") is True
+        and isinstance(neg_t2_req, Mapping)
+        and neg_t2_req.get("exploratory_context") == expected_neg_turn2_items
         and obs_spawn_count == 0
     )
 
