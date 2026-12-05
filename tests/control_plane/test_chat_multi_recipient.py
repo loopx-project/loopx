@@ -67,3 +67,27 @@ def test_exact_batch_http_cli_return_and_receipt_identity_isolation(api, capsys)
         "agent_id": "agent-b", "request_id": receipts[1]["request_id"]}
     assert call(path="/api/chat/request-control?" + urlencode(route))[0] == 400
     assert (f["state"].read_bytes(), f["registry"].read_bytes()) == original
+
+
+def test_collaboration_contracts_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import collaboration, effect_runtime
+
+    revisions = []
+    original = collaboration.effect_runtime_result
+
+    def spy_effect_runtime_result(method, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(method, payload, **kwargs)
+
+    monkeypatch.setattr(
+        collaboration, "effect_runtime_result", spy_effect_runtime_result
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    trigger = collaboration.conversation_trigger(addressed=True)
+    scope = collaboration.conversation_scope({"channel_id": "ch_1"})
+    reply = collaboration.conversation_reply_context({"message_id": "m_1"})
+    assert isinstance(trigger, dict)
+    assert isinstance(scope, dict)
+    assert isinstance(reply, dict)
+    assert len(revisions) == 3 and all(rev is not None for rev in revisions)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
