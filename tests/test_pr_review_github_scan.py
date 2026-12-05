@@ -1387,6 +1387,61 @@ def test_merge_readiness_keeps_latest_pending_and_ambiguous_attempts() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("old_label", "old_conclusion", "new_label"),
+    [
+        pytest.param("checks (${{ matrix.shard }}/1)", "CANCELLED", "checks (1/1)", id="cancelled-placeholder"),
+        pytest.param("checks (1/1)", "FAILURE", "checks (1/1)", id="same-label-different-job"),
+        pytest.param("checks (1/1)", "FAILURE", "Checks (1/1)", id="different-label-case"),
+        pytest.param(None, None, "checks (1/1)", id="all-checks-successful"),
+    ],
+)
+def test_merge_readiness_cli_retains_matrix_checks_without_job_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, old_label: str | None,
+    old_conclusion: str | None, new_label: str,
+) -> None:
+    pr = _merge_ready_pr()
+    newer = {
+        "__typename": "CheckRun", "workflowName": "CI",
+        "name": new_label, "status": "COMPLETED", "conclusion": "SUCCESS",
+        "startedAt": "2026-09-09T11:05:00Z",
+        "detailsUrl": "https://github.com/owner/repo/actions/runs/102/job/1002",
+    }
+    checks = [newer]
+    if old_label is not None:
+        checks.insert(0, dict(
+            newer, name=old_label, conclusion=old_conclusion, startedAt="2026-09-09T11:00:00Z",
+            detailsUrl="https://github.com/owner/repo/actions/runs/101/job/1001",
+        ))
+    pr["statusCheckRollup"] = checks
+
+    def github(args, *, cwd=None):
+        if args[:2] == ["pr", "view"]:
+            return dict(pr)
+        assert args[:2] == ["api", "graphql"], args
+        return {}  # The provider did not supply complete suite provenance.
+
+    monkeypatch.setattr(merge_readiness_module, "_run_gh_json", github)
+    monkeypatch.setattr(pr_review_cli_module, "resolve_current_github_login", lambda: "maintainer")
+    monkeypatch.setattr(
+        pr_review_cli_module, "fetch_github_review_thread_summary", lambda **_: _complete_review_threads(),
+    )
+    out: list[dict[str, object]] = []
+    result = pr_review_cli_module.handle_pr_review_command(
+        _merge_readiness_args(goal_id=None),
+        runtime_root=tmp_path,
+        registry_path=_goal_registry(tmp_path),
+        output_format=lambda _args: "json",
+        print_payload=_capture_payload(out),
+    )
+
+    ready = old_label is None
+    assert result == (0 if ready else 1)
+    assert out[0]["ready"] is ready
+    assert out[0]["checks"]["superseded"] == 0
+    assert out[0]["checks"]["failures"] == ([] if ready else [old_label])
+
+
 def test_merge_readiness_accepts_titled_author_owned_approval_only_with_bypass() -> (
     None
 ):
