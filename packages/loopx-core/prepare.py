@@ -17,6 +17,8 @@ from runpy import run_path
 REPOSITORY = Path(__file__).resolve().parents[2]
 # These are distribution exclusions, not an authority or activation policy.
 EXCLUDED_TREES = ("loopx/web/", "loopx/canary/")
+CORE_METER_WORKER = Path("loopx/control_plane/measure-worker.cjs")
+CORE_METER_ASSETS = Path("loopx/control_plane/meter_assets")
 META_SOURCE_PACKAGE = "loopx-meta"
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
 WORKSPACE_MODULES = {
@@ -175,7 +177,11 @@ def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
     repository = repository.resolve()
     sources = _tracked_loopx_sources(repository)
     optional = set().union(*_optional_capability_sources(sources).values())
-    sources = [path for path in sources if path.suffix in SOURCE_SUFFIXES
+    sources = [path for path in sources if (
+                   path.suffix in SOURCE_SUFFIXES
+                   or path == CORE_METER_WORKER
+                   or path.is_relative_to(CORE_METER_ASSETS)
+               )
                and path not in optional
                and path.as_posix() != "loopx/cli.py"
                and not _workspace_source(path)
@@ -227,6 +233,8 @@ def _stage_source(output: Path, repository: Path, distribution: str, sources: li
         manifest = "include VERSION requires-release.txt\n"
     elif distribution == WORKSPACE_DISTRIBUTION:
         manifest += "graft loopx/web/chat\n"
+    elif distribution == "loopx-core":
+        manifest += f"include {CORE_METER_WORKER.as_posix()}\ngraft {CORE_METER_ASSETS.as_posix()}\n"
     (output / "MANIFEST.in").write_text(manifest, encoding="utf-8")
     return output
 

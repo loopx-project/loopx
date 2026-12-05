@@ -16,6 +16,8 @@ import threading
 import pytest
 
 from loopx.state_backup import build_state_backup_plan, execute_state_backup_plan
+from loopx.control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
+from loopx.paths import OPERATION_DELIVERY_JOURNAL_DIR_ENV, operation_delivery_journal_root, operation_delivery_route_directory
 from loopx.control_plane.state_recovery_io import StateRecoveryError, read_state_recovery_audit, render_state_recovery_markdown, verify_state_backup
 from tests.control_plane.canonical_authority_fixture import promoted_create_fixture
 
@@ -49,6 +51,52 @@ def _backup(root: Path, provider: str | None = None) -> tuple[Path, Path]:
         registry_path=registry, output_dir=root / "backups", backup_id="source", include_registry_projects=False,
         include_automations=False, include_skills=False))
     return Path(result["archive_path"]), Path(result["manifest_path"])
+
+
+@pytest.mark.parametrize("configured", [False, True], ids=["default", "configured"])
+def test_backup_excludes_operation_delivery_journal_when_runtime_is_in_project(
+    tmp_path: Path, monkeypatch, configured: bool,
+) -> None:
+    project = tmp_path / "project"
+    runtime = project / ".loopx" / "runtime"
+    runtime.mkdir(parents=True)
+    registry = project / ".loopx" / "registry.json"
+    registry.write_text(json.dumps({"goals": []}))
+    home = project / ".loopx" / "account-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    default = operation_delivery_journal_root(runtime)
+    storage = project / ".loopx" / "retained-storage"
+    if configured:
+        storage.mkdir()
+        (storage / "ordinary-state.txt").write_text("ordinary saved data")
+        monkeypatch.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(storage))
+    journal = OperationDeliveryJournal(runtime)
+    journal.bind_route()
+    authority_record = journal.root / "retained-dispatch.json"
+    authority_record.write_text("retained local evidence")
+    journals = [default, journal.root, operation_delivery_route_directory(runtime)]
+    if configured:
+        default.mkdir()
+        (default / "legacy-dispatch.json").write_text("retained legacy evidence")
+        monkeypatch.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(storage / "replacement"))
+        selected = operation_delivery_journal_root(runtime)
+        selected.mkdir(parents=True)
+        (selected / "active-dispatch.json").write_text("retained active evidence")
+        journals.append(selected)
+    (runtime / "action-state.json").write_text("ordinary snapshot state")
+    backup = execute_state_backup_plan(build_state_backup_plan(
+        project=project, registry_path=registry, runtime_root=runtime, output_dir=tmp_path / "backups",
+        include_registry_projects=False, include_automations=False, include_skills=False,
+    ))
+    with tarfile.open(backup["archive_path"]) as archive:
+        assert "runtime-root/action-state.json" in archive.getnames()
+        assert all(root.name not in Path(name).parts for root in journals for name in archive.getnames())
+        assert all(Path(name).name != "binding.json" for name in archive.getnames())
+        if configured:
+            assert "project/.loopx/retained-storage/ordinary-state.txt" in archive.getnames()
+    assert authority_record.read_text() == "retained local evidence"
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

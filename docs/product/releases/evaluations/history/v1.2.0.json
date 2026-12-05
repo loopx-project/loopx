@@ -1,6 +1,6 @@
 {
   "schema_version": "loopx_release_evaluation_v0",
-  "rubric_version": "rubric_v0",
+  "rubric_version": "rubric_v1",
   "generation_status": "eol",
   "evaluation_mode": "retrospective_git_audit",
   "semver": {
@@ -33,8 +33,8 @@
     ]
   },
   "a_scale": {
-    "score": 24.3,
-    "delta_from_prior": 2.2,
+    "score": 24.2,
+    "delta_from_prior": 2.1,
     "domain_scores": {
       "D1": 28.0,
       "D2": 20.0,
@@ -52,10 +52,36 @@
     "score": null,
     "delta_from_prior": null,
     "domain_scores": null,
-    "note": "Retrospective git audit calibrated on the unified 41-battleline a-Scale; formal 30-line 2.x b-Scale started at v2.3.0."
+    "note": "Retrospective git audit calibrated on the unified 41-battleline a-Scale; formal 31-line 2.x b-Scale started at v2.3.0."
   },
   "battleline_breakdown_scope": "domain_aggregate",
   "battlelines": [],
+  "archived_assessments": {
+    "rubric_v0": {
+      "a_scale": {
+        "score": 24.3,
+        "delta_from_prior": 2.2,
+        "domain_scores": {
+          "D1": 28.0,
+          "D2": 20.0,
+          "D3": 19.0,
+          "D4": 22.5,
+          "D5": 30.0,
+          "D6": 27.0,
+          "D7": 19.5,
+          "D8": 33.5
+        }
+      },
+      "b_scale": {
+        "generation_major": 1,
+        "battleline_count": null,
+        "score": null,
+        "delta_from_prior": null,
+        "domain_scores": null,
+        "note": "Retrospective git audit calibrated on the unified 41-battleline a-Scale; formal 30-line 2.x b-Scale started at v2.3.0."
+      }
+    }
+  },
   "summary": "Bounded vision/portfolio closeout (#5025) and typed shared-session wake boundaries across Codex resume qualification through v1.2.4.",
   "summary_zh": "落地有界目标收口预算（#5025）并类型化共享会话唤醒边界直至 v1.2.4。"
 }

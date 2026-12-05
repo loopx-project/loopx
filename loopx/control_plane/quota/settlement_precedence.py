@@ -1,9 +1,38 @@
 from __future__ import annotations
 
-from typing import Any, cast
-from .effective_action import EffectiveAction
-from .selected_todo_projection import selected_todo_projection
+from collections.abc import Mapping
+import json
+from typing import TYPE_CHECKING, Any, cast
+
+from .. import compact_control_plane_policy
+from ..agents.agent_scope import (
+    AgentScopeFrontierAction,
+    _attach_agent_identity_contracts,
+)
+from ..scheduler.external_evidence_observation import (
+    build_external_evidence_observation_obligation,
+)
+from ..todos.contract import normalize_todo_claimed_by
+from ..todos.quota_summary import compact_quota_todo_summary_for_payload
+from ..work_items.execution_obligation import build_execution_obligation
 from ..work_items.work_lane import work_lane_contract_is_receipt_bound_monitor_settled
+from ._supporting_projections import (
+    _attach_quota_supporting_projections,
+    _attach_truthy_fields,
+    _compact_autonomous_candidate_context,
+    _dict_field,
+    _quota_payload_context,
+)
+from .effective_action import EffectiveAction
+from .recent_runs import (
+    recent_external_monitor_observation_unchanged as _recent_external_monitor_observation_unchanged,
+)
+from .selected_todo_projection import selected_todo_projection
+from .stall_repair import stall_repair_payload
+
+if TYPE_CHECKING:
+    from .should_run_packet import _QuotaDecisionRoute
+    from .should_run_prepare import _QuotaDecisionPreparation
 
 
 
@@ -153,3 +182,133 @@ def apply_settled_monitor_precedence(payload: dict[str, Any]) -> None:
     )
     if selected_todo is not None:
         payload["selected_todo"] = selected_todo
+
+
+def reference_duplicate_fallback_guidance(payload: dict[str, Any]) -> dict[str, Any]:
+    """Reference a CLI-only mirror through the existing legacy packet owner."""
+    fallback = payload.get("blocked_priority_fallback")
+    recommendation = payload.get("heartbeat_recommendation")
+    if not isinstance(fallback, dict) or not isinstance(recommendation, dict):
+        return payload
+    mirror = recommendation.get("blocked_priority_fallback")
+    if not isinstance(mirror, dict):
+        return payload
+    # Compare JSON types too: Python equality conflates False with 0.
+    if mirror is not fallback and (
+        json.dumps(mirror, sort_keys=True, ensure_ascii=False)
+        != json.dumps(fallback, sort_keys=True, ensure_ascii=False)
+    ):
+        return payload
+    recommendation = dict(recommendation)
+    recommendation.pop("blocked_priority_fallback")
+    recommendation["blocked_priority_fallback_ref"] = "$.blocked_priority_fallback"
+    return {**payload, "heartbeat_recommendation": recommendation}
+
+
+def _execution_obligation(
+    *,
+    should_run: bool,
+    effective_action: str,
+    heartbeat_recommendation: dict[str, Any],
+    work_lane_contract: dict[str, Any] | None = None,
+    external_evidence_observation: dict[str, Any] | None = None,
+    user_gate_owns_frontier: bool = False,
+    blocked_retry_wait: dict[str, Any] | None = None,
+    workspace_guard: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    return build_execution_obligation(
+        should_run=should_run,
+        effective_action=effective_action,
+        heartbeat_recommendation=heartbeat_recommendation,
+        work_lane_contract=work_lane_contract,
+        external_evidence_observation=external_evidence_observation,
+        user_gate_owns_frontier=user_gate_owns_frontier,
+        blocked_retry_wait=blocked_retry_wait,
+        workspace_guard=workspace_guard,
+        successor_replan_mode=AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value,
+    )
+
+
+def _resolve_external_evidence_observation(
+    prepared: _QuotaDecisionPreparation,
+    *,
+    state: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Suppress unchanged or premature polls before choosing a delivery route."""
+
+    external_evidence_observation = build_external_evidence_observation_obligation(
+        prepared.item,
+        state=state,
+        agent_todo_summary=prepared.agent_todo_summary,
+        work_lane_contract=prepared.work_lane_contract,
+    )
+    external_evidence_observation_recent = None
+    if external_evidence_observation:
+        external_evidence_observation_recent = _recent_external_monitor_observation_unchanged(
+            prepared.status_payload,
+            goal_id=prepared.safe_goal_id,
+            agent_id=(
+                normalize_todo_claimed_by(prepared.agent_identity.get("agent_id"))
+                if isinstance(prepared.agent_identity, dict)
+                else None
+            ),
+        )
+        if external_evidence_observation_recent or (
+            external_evidence_observation.get("poll_window_status") == "before_next_due"
+        ):
+            external_evidence_observation = None
+    return external_evidence_observation, external_evidence_observation_recent
+
+
+def _build_settled_quota_payload(
+    prepared: _QuotaDecisionPreparation, route: _QuotaDecisionRoute,
+) -> dict[str, Any]:
+    payload = {
+        **_quota_payload_context(prepared, route),
+        **settled_replay_fields(),
+        "goal_frontier_projection": {
+            key: value for key, value in prepared.goal_frontier_projection.items()
+            if key not in {"autonomous_replan_decision", "replan_ack_feedback",
+                           "replan_obligation", "vision_continuation_audit", "vision_wait_state"}
+        },
+    }
+    if payload["safe_bypass_policy"] is None:
+        payload.pop("safe_bypass_policy")
+    _attach_agent_identity_contracts(payload=payload, agent_identity=prepared.agent_identity)
+    _attach_truthy_fields(
+        payload,
+        action_selection_qualification=prepared.action_selection_qualification,
+        automation_prompt_upgrade=prepared.automation_prompt_upgrade,
+        work_lane_contract=route.payload_work_lane_contract,
+        monitor_debt_arbitration=prepared.monitor_debt_arbitration if prepared.monitor_debt_arbitration.get("active") else None,
+        external_evidence_observation_recent=route.external_evidence_observation_recent,
+        control_plane=compact_control_plane_policy(prepared.item.get("control_plane")),
+        missing_gates=prepared.item.get("missing_gates"),
+        agent_todo_summary=compact_quota_todo_summary_for_payload(prepared.agent_todo_summary) if prepared.agent_todo_summary else None,
+        user_todo_summary=compact_quota_todo_summary_for_payload(prepared.user_todo_summary) if prepared.user_todo_summary else None,
+        bounded_research_frontier=(_dict_field(_dict_field(prepared.status_payload, "bounded_research_frontier") or {}, "public_projection")
+                                  or _dict_field(prepared.status_payload, "bounded_research_frontier")),
+    )
+    if prepared.agent_scoped_user_todo_override:
+        payload[str(prepared.agent_scoped_user_todo_override["kind"])] = prepared.agent_scoped_user_todo_override
+    payload.update(stall_repair_payload(prepared.stall_self_repair))
+    attention_queue = _dict_field(prepared.status_payload, "attention_queue") or {}
+    for field in ("autonomous_backlog_candidates", "autonomous_monitor_candidates"):
+        value = _compact_autonomous_candidate_context(attention_queue.get(field), goal_id=prepared.safe_goal_id)
+        if value:
+            payload[field] = value
+    _attach_quota_supporting_projections(
+        payload, status_payload=prepared.status_payload, item=prepared.item,
+        project_asset=prepared.project_asset, goal_id=prepared.safe_goal_id,
+        selected_recommended_action=route.selected_recommended_action, state=route.state,
+        user_todo_summary=prepared.user_todo_summary, should_run=False,
+        state_action_projection_warning=None, next_action_warning=None,
+        replan_obligation=None, work_lane=_dict_field(payload, "work_lane_contract"),
+        notify_gate=False,
+    )
+    # Work-mode diagnostics survive settlement, while execution authority comes
+    # only from the settled result, never a fallback readback or the monitor
+    # precedence mutator.
+    if prepared.agent_monitor_only and not prepared.inbox_priority_due:
+        payload.update(agent_work_mode="monitor_only", blocked_action_scope="advancement_work")
+    return payload

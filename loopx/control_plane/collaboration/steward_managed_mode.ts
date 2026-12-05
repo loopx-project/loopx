@@ -27,6 +27,8 @@ const WORKER_EXITED_ERROR =
   "The LoopX Chat execution worker exited before this turn finished. Your conversation is saved; execution may have occurred. This turn was not retried automatically.";
 const FILE_LOCK_TIMEOUT_ERROR_PATTERN =
   /^file lock acquisition timed out \((?:recorded holder pid [1-9]\d*|lock busy, current holder unknown)\)$/;
+const READONLY_STEWARD_ADMIT_TIMEOUT_ERROR_PATTERN =
+  /^TypeScript Effect runtime (?:returned no verifiable response for collaboration\.steward\.managed_turn\.admit \(request budget \d+(?:\.\d+)?(?:e[+-]?\d+)?s\); the operation may have committed\. Read its exact durable receipt before any retry|did not connect for collaboration\.steward\.managed_turn\.admit within \d+(?:\.\d+)?(?:e[+-]?\d+)?s)$/;
 const MONITOR_RECOVERY_RETRY_COOLDOWN_MICROS = 300_000_000n;
 const REPORT_VALIDATOR_PREFIX =
   "from pathlib import Path; from loopx.capabilities.periodic_report.private_generation import validate_private_generation; "
@@ -131,7 +133,10 @@ function admitMonitorRestartRecovery(
       || original.error === "the portfolio scope changed after observation"
       || original.error === "disk I/O error"
       || original.error === WORKER_EXITED_ERROR
-      || (typeof original.error === "string" && FILE_LOCK_TIMEOUT_ERROR_PATTERN.test(original.error))
+      || (typeof original.error === "string" && (
+        FILE_LOCK_TIMEOUT_ERROR_PATTERN.test(original.error)
+        || READONLY_STEWARD_ADMIT_TIMEOUT_ERROR_PATTERN.test(original.error)
+      ))
     )
   );
   const completedAt = typeof original.completed_at === "string"
@@ -894,11 +899,14 @@ export function admitStewardManagedTurn(params: JsonObject): JsonObject {
       // external-conversation isolation boundary.
       const knownSelfRegistration = current.binding.goal_scope === "all_registered"
         && scope.without_actor && current.session.manager_authorization_scope_id === scope.without_actor;
-      // A due report may enter only the existing context-preparation owner.
-      // It must discard old model context before strict execution admission;
-      // this phase never updates the saved scope hash or permits a model call.
+      // A due report or steward native follow-up may enter only the existing
+      // context-preparation owner. It must discard old model context before
+      // strict execution admission; this phase never updates the saved scope
+      // hash or permits a model call.
+      const supportsContextRebind = request.work_kind === "report"
+        || request.work_kind === "native_turn" || request.work_kind === undefined;
       rebindContext = !knownSelfRegistration && current.binding.goal_scope === "all_registered"
-        && request.work_kind === "report" && params.preparing_model_context === true;
+        && supportsContextRebind && params.preparing_model_context === true;
       if (!knownSelfRegistration && !observationOnly && !rebindContext) {
         throw new EffectRuntimeRequestError("the original portfolio changed beyond the prepared steward creation");
       }
@@ -1095,32 +1103,133 @@ function prAuthorLogin(item: JsonObject): string {
   return typeof raw === "string" ? raw.trim().toLowerCase() : "";
 }
 
+function actionableExactHeadReviewVerdict(
+  review: JsonObject,
+): "DISMISSED" | "CONFLICT" | "APPROVE" | "REQUEST_CHANGES" | null {
+  if (review.state === "DISMISSED") return "DISMISSED";
+  const verdict = review.verdict === "APPROVE" || review.verdict === "REQUEST_CHANGES" ? review.verdict : null;
+  if (review.valid_verdict_review === true) return verdict;
+  const formal = review.author_is_pr_author === true
+    ? null
+    : (review.formal_github_verdict === "APPROVE" || review.formal_github_verdict === "REQUEST_CHANGES"
+      ? review.formal_github_verdict
+      : null);
+  if (formal !== null && verdict !== null && formal !== verdict) return "CONFLICT";
+  if (formal !== null) return formal;
+  return null;
+}
+
+function classifyApprovalSource(review: JsonObject): string {
+  const declaration = String(review.reviewer_declaration ?? "").trim().toLowerCase();
+  if (declaration) {
+    if (declaration.includes("gpt") || declaration.includes("openai")) {
+      return "declared_gpt_openai";
+    }
+    if (declaration.includes("gemini") || declaration.includes("google") || declaration.includes("antigravity")) {
+      return "declared_gemini_antigravity";
+    }
+    return "declared_other";
+  }
+  if (review.valid_verdict_review === true) {
+    return "legacy_bilingual_no_declaration";
+  }
+  if (review.author_is_pr_author !== true && review.formal_github_verdict === "APPROVE") {
+    return "formal_github_approved_no_declaration";
+  }
+  return "other_approved";
+}
+
+function activeExactHeadReviewMap(
+  reviewSummary: JsonObject,
+): { latestByActor: Map<string, { verdict: string; declaration: string; review: JsonObject }>; hasConflict: boolean } {
+  const exactReviews = Array.isArray(reviewSummary.exact_head_reviews) ? reviewSummary.exact_head_reviews : [];
+  const latestByActor = new Map<string, { verdict: string; declaration: string; review: JsonObject }>();
+  let hasConflict = reviewSummary.has_review_conflict === true;
+  for (const entry of exactReviews) {
+    const review = jsonObject(entry);
+    if (!review) continue;
+    const actionable = actionableExactHeadReviewVerdict(review);
+    if (actionable === null) continue;
+    const actorKey = `${String(review.author_login ?? "").trim().toLowerCase()}\0${String(review.reviewer_declaration ?? "").trim().toLowerCase()}`;
+    if (actionable === "DISMISSED") {
+      latestByActor.delete(actorKey);
+    } else if (actionable === "CONFLICT") {
+      hasConflict = true;
+      latestByActor.set(actorKey, {
+        verdict: "REQUEST_CHANGES",
+        declaration: String(review.reviewer_declaration ?? "").toLowerCase(),
+        review,
+      });
+    } else {
+      latestByActor.set(actorKey, {
+        verdict: actionable,
+        declaration: String(review.reviewer_declaration ?? "").toLowerCase(),
+        review,
+      });
+    }
+  }
+  return { latestByActor, hasConflict };
+}
+
 function hasMatchingApprovedReviewerDeclaration(item: JsonObject, requiredTokens: string[]): boolean {
   const reviewSummary = jsonObject(item.review_summary);
   if (!reviewSummary || reviewSummary.effective_verdict !== "APPROVE" || reviewSummary.has_review_conflict === true) {
     return false;
   }
-  const exactReviews = Array.isArray(reviewSummary.exact_head_reviews) ? reviewSummary.exact_head_reviews : [];
-  const latestByActor = new Map<string, { verdict: string; declaration: string }>();
-  for (const entry of exactReviews) {
-    const review = jsonObject(entry);
-    if (!review) continue;
-    const actorKey = `${String(review.author_login ?? "").trim().toLowerCase()}\0${String(review.reviewer_declaration ?? "").trim().toLowerCase()}`;
-    if (review.state === "DISMISSED") {
-      latestByActor.delete(actorKey);
-    } else if (
-      review.valid_verdict_review === true
-      && (review.verdict === "APPROVE" || review.verdict === "REQUEST_CHANGES")
-    ) {
-      latestByActor.set(actorKey, {
-        verdict: review.verdict,
-        declaration: String(review.reviewer_declaration ?? "").toLowerCase(),
-      });
-    }
-  }
+  const { latestByActor, hasConflict } = activeExactHeadReviewMap(reviewSummary);
+  if (hasConflict) return false;
   return Array.from(latestByActor.values()).some(
     (entry) => entry.verdict === "APPROVE" && requiredTokens.some((tok) => entry.declaration.includes(tok)),
   );
+}
+
+function collectApprovalSources(item: JsonObject): string[] {
+  const reviewSummary = jsonObject(item.review_summary);
+  if (!reviewSummary || reviewSummary.effective_verdict !== "APPROVE" || reviewSummary.has_review_conflict === true) {
+    return [];
+  }
+  const { latestByActor, hasConflict } = activeExactHeadReviewMap(reviewSummary);
+  if (hasConflict) return [];
+  const sources = new Set<string>();
+  for (const entry of latestByActor.values()) {
+    if (entry.verdict === "APPROVE") {
+      sources.add(classifyApprovalSource(entry.review));
+    }
+  }
+  if (sources.size === 0 && Array.isArray(reviewSummary.approval_sources)) {
+    for (const raw of reviewSummary.approval_sources) {
+      if (typeof raw === "string" && raw.trim()) sources.add(raw.trim());
+    }
+  }
+  if (sources.size === 0) {
+    sources.add("other_approved");
+  }
+  return [...sources].sort();
+}
+
+function buildApprovalSourceBuckets(items: JsonObject[]): JsonObject {
+  const buckets = new Map<string, Set<number>>();
+  for (const item of items) {
+    const prNumber = typeof item.number === "number" && Number.isInteger(item.number) ? item.number : null;
+    if (prNumber === null) continue;
+    for (const source of collectApprovalSources(item)) {
+      let numbers = buckets.get(source);
+      if (!numbers) {
+        numbers = new Set<number>();
+        buckets.set(source, numbers);
+      }
+      numbers.add(prNumber);
+    }
+  }
+  return Object.fromEntries(
+    [...buckets.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([bucket, numbers]) => [bucket, [...numbers].sort((a, b) => a - b)]),
+  );
+}
+
+function hasIncompleteReviewCoverage(item: JsonObject, reviewSummary: JsonObject | null): boolean {
+  return item.reviews_coverage_incomplete === true || reviewSummary?.reviews_coverage_incomplete === true;
 }
 
 const MICROS_PER_HOUR = 3_600_000_000n;
@@ -1170,7 +1279,15 @@ function filterScopedRepositoryItems(
     const item = jsonObject(rawItem);
     if (!item) continue;
     if (filter?.exclude_drafts === true && item.isDraft === true) continue;
+    if (authorMode !== null && authors !== null) {
+      const login = prAuthorLogin(item);
+      if (authorMode === "include" && (!login || !authors.has(login))) continue;
+      if (authorMode === "exclude" && login && authors.has(login)) continue;
+    }
     const reviewSummary = jsonObject(item.review_summary);
+    if (hasIncompleteReviewCoverage(item, reviewSummary)) {
+      return { items: [], observationIncomplete: true };
+    }
     if (
       filter?.exclude_conflicting === true
       && (String(item.mergeable ?? "").toUpperCase() === "CONFLICTING" || reviewSummary?.has_review_conflict === true)
@@ -1183,11 +1300,6 @@ function filterScopedRepositoryItems(
     }
     if (requiredApprovers !== null && !hasMatchingApprovedReviewerDeclaration(item, requiredApprovers)) {
       continue;
-    }
-    if (authorMode !== null && authors !== null) {
-      const login = prAuthorLogin(item);
-      if (authorMode === "include" && (!login || !authors.has(login))) continue;
-      if (authorMode === "exclude" && login && authors.has(login)) continue;
     }
     if (thresholdMicros !== null && observedAtMicros !== null) {
       const authorReplied = item.author_replied_after_request_changes === true
@@ -1233,6 +1345,15 @@ function filterScopedRepositoryItems(
   return { items: matched, observationIncomplete: false };
 }
 
+const PAGINATION_AND_DERIVED_ITEM_FIELDS = [
+  "reviews_coverage_incomplete",
+] as const;
+
+const PAGINATION_AND_DERIVED_REVIEW_SUMMARY_FIELDS = [
+  "reviews_coverage_incomplete",
+  "approval_sources",
+] as const;
+
 const AGE_FILTER_ITEM_FIELDS = [
   "stalled_since",
   "author_replied_after_request_changes",
@@ -1261,17 +1382,23 @@ function projectRepositoryItemForMaterialHash(rawItem: unknown, usesStalledAgeFi
     const hasStalledSinceClock = typeof item.stalled_since === "string"
       || typeof reviewSummary?.stalled_since === "string";
     const omittedItemFields = hasStalledSinceClock
-      ? ["comments_coverage_incomplete", "updatedAt"]
-      : ["comments_coverage_incomplete"];
+      ? ["comments_coverage_incomplete", "updatedAt", ...PAGINATION_AND_DERIVED_ITEM_FIELDS]
+      : ["comments_coverage_incomplete", ...PAGINATION_AND_DERIVED_ITEM_FIELDS];
     const projectedItem = omitKeys(item, omittedItemFields);
     if (reviewSummary !== null) {
-      projectedItem.review_summary = omitKeys(reviewSummary, ["comments_coverage_incomplete"]);
+      projectedItem.review_summary = omitKeys(reviewSummary, [
+        "comments_coverage_incomplete",
+        ...PAGINATION_AND_DERIVED_REVIEW_SUMMARY_FIELDS,
+      ]);
     }
     return projectedItem;
   }
-  const projectedItem = omitKeys(item, AGE_FILTER_ITEM_FIELDS);
+  const projectedItem = omitKeys(item, [...AGE_FILTER_ITEM_FIELDS, ...PAGINATION_AND_DERIVED_ITEM_FIELDS]);
   if (reviewSummary !== null) {
-    projectedItem.review_summary = omitKeys(reviewSummary, AGE_FILTER_REVIEW_SUMMARY_FIELDS);
+    projectedItem.review_summary = omitKeys(reviewSummary, [
+      ...AGE_FILTER_REVIEW_SUMMARY_FIELDS,
+      ...PAGINATION_AND_DERIVED_REVIEW_SUMMARY_FIELDS,
+    ]);
   }
   return projectedItem;
 }
@@ -1291,13 +1418,21 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
   };
   const signalScope = normalizeStewardSignalMonitorScope(params.signal_scope);
   const repo = params.repository_snapshot == null ? null : requireJsonObject(params.repository_snapshot, "repository signal");
-  if (repo !== null && repo.status === "unavailable") {
+  if (repo !== null && (repo.status === "unavailable" || repo.truncated === true)) {
     return incompleteObservation;
   }
   const portfolio = params.portfolio_observation == null ? null
     : requireJsonObject(params.portfolio_observation, "portfolio observation");
   const inboxItems = Array.isArray(params.inbox_items) ? params.inbox_items : [];
   const rawRepoItems = repo === null ? null : (Array.isArray(repo.items) ? repo.items : []);
+  if (signalScope === null && rawRepoItems !== null) {
+    for (const rawItem of rawRepoItems) {
+      const item = jsonObject(rawItem);
+      if (item && hasIncompleteReviewCoverage(item, jsonObject(item.review_summary))) {
+        return incompleteObservation;
+      }
+    }
+  }
   const prFilter = signalScope === null ? null : jsonObject(signalScope.pr_filter);
   const rawMinStalledHours = prFilter?.min_stalled_hours;
   const usesStalledAgeFilter = typeof rawMinStalledHours === "number"
@@ -1341,6 +1476,12 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
       .map(([key, item]) => [key, canonical(item)]));
     return value;
   }
+  const effectiveVerdicts = Array.isArray(prFilter?.effective_verdicts)
+    ? new Set(prFilter.effective_verdicts.map(String))
+    : null;
+  const approvalSourceBuckets = scopedRepoItems !== null && effectiveVerdicts?.has("APPROVE")
+    ? buildApprovalSourceBuckets(scopedRepoItems)
+    : null;
   const resultHash = "sha256:" + createHash("sha256").update(JSON.stringify(canonical(facts))).digest("hex");
   return {
     result_hash: resultHash,
@@ -1348,6 +1489,7 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
     observation_incomplete: false,
     own_monitor_bookkeeping_excluded: true,
     ...(scopedRepoItems !== null ? { scoped_repository_items: scopedRepoItems } : {}),
+    ...(approvalSourceBuckets !== null ? { approval_source_buckets: approvalSourceBuckets } : {}),
   };
 }
 

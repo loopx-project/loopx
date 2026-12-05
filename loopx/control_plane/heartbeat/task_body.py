@@ -724,6 +724,26 @@ Size and validate work by evidence, risk and the active Goal. Preserve cumulativ
 `agent_read_required`: drain/read/triage before work; settle/ACK.
 
 P0 blocked: admitted P1/P2; no wait spend.{policy_sections}"""
+def render_observed_app_wake(payload: dict[str, Any]) -> str:
+    """Only unchanged unbound App loaders reuse an observed cold policy."""
+    prequota = payload.get("pr_review_pre_quota_command")
+    commands = "\n".join(filter(None, (render_turn_bootstrap(), prequota, payload["quota_guard_command"])))
+    from .agent import render_peer_agent_scope_instruction
+
+    scope = render_peer_agent_scope_instruction(goal_id=payload["goal_id"], agent_id=payload["agent_id"],
+        agent_scopes=payload.get("agent_scopes", []), cli_bin=payload["cli_bin"], thin=True)
+    policies = _render_compact_policy_tail(material_queue_rule=payload["material_queue_rule"],
+                                          permission_rule=payload["permission_rule"])
+    return f"""Resume `{payload['goal_id']}` under the unchanged wake rules. If those rules are missing, rerun the same loader with --format markdown to read them in full before work.
+{scope}
+{policies}
+Use this wake's current_time_iso once. Run the assignment and commands as separate statements in one shell; reuse the Turn on retries.
+```sh
+{commands}
+```
+Read this Turn's work_context and required_reads before work. Honor its current authorization, stops, execution obligation and notification separately. Validate work and settle only through the original Turn and its settlement_plan.ordered_steps. Recover ambiguous effects before retry; no spend for waiting."""
+
+
 def render_heartbeat_generator_inputs_markdown(payload: dict[str, Any]) -> str:
     interface_budget = payload.get("interface_budget") if isinstance(payload.get("interface_budget"), dict) else {}
     active_state = payload.get("active_state")

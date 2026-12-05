@@ -747,13 +747,13 @@ def _contains_ordinary_opening(content: str, document: dict[str, Any], plan: dic
 
 
 def budgeted_ready_opening(navigation: dict[str, Any], plan: dict[str, Any],
-                           document: dict[str, Any], content: bytes, *,
+                           path: Path, document: dict[str, Any], content: bytes, *,
                            page_bytes: int, output_bytes: int, reader_argv: list[str] | None,
                            context_directory: str | None,
                            observation: dict[str, Any] | None) -> dict[str, Any]:
     """Keep the ordinary reader when its actual first page carries the controls."""
     capture = plan["capture"]
-    path, digest = Path(capture["path"]), capture["sha256"]
+    digest = capture["sha256"]
     if observation is not None:
         content = observation["content"]
     reference = navigation.get("first_read_reference")
@@ -776,19 +776,23 @@ def budgeted_ready_opening(navigation: dict[str, Any], plan: dict[str, Any],
         remaining = observed_remaining_read_reference(context_directory, navigation["target"],
             capture, document, observation, plan["remaining"])
     return _bounded_initial_read(navigation, plan, page_bytes=page_bytes, output_bytes=output_bytes,
-        reader_argv=reader_argv, attach_page=False, remaining_reference=remaining) or navigation
+        reader_argv=reader_argv, attach_page=False, remaining_reference=remaining, verified_capture=(path, document)) or navigation
 
 
 def _bounded_initial_read(navigation: dict[str, Any], plan: dict[str, Any], *,
                           page_bytes: int, output_bytes: int, reader_argv: list[str] | None,
                           attach_page: bool = True, remaining_reference: Path | None = None,
-                          ordinary_page: dict[str, Any] | None = None) -> dict[str, Any] | None:
+                          ordinary_page: dict[str, Any] | None = None,
+                          verified_capture: tuple[Path, dict[str, Any]] | None = None) -> dict[str, Any] | None:
     """Try the typed opening and keep the remainder pinned to the same capture."""
     if "opening" not in plan or "first_read_command" not in navigation:
         return None
     try:
-        path, _, document = _read_capture(plan["capture"]["path"], plan["capture"]["sha256"])
-        digest = plan["capture"]["sha256"]
+        path, digest = Path(plan["capture"]["path"]), plan["capture"]["sha256"]
+        if verified_capture is None:
+            path, _, document = _read_capture(str(path), digest)
+        else:
+            path, document = verified_capture
         if ordinary_page and _contains_ordinary_opening(ordinary_page["content"], document, plan):
             return None
         opening_instruction = plan.get("opening_context_instruction")
