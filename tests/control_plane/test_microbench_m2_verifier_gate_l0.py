@@ -336,3 +336,39 @@ def test_microbench_m2_l0_plain_receipt_rejects_raw_loss_on_turn1_or_turn2(
     assert m2["source_attribution"]["production_hot_path_covered"] is False
     assert m2["head"]["behavior_constraint"]["passed"] is False
     assert m2["head"]["behavior_constraint"]["checks"]["production_plain_receipt_keep_raw_zero_obs_spawn"] is False
+
+
+@pytest.mark.parametrize("turn1_mutation", ["drop_exploratory_context", "mutate_parent_prefix"])
+def test_microbench_m2_l0_verified_turn1_rejects_raw_or_prefix_loss(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    turn1_mutation: str,
+) -> None:
+    """Counterexamples: losing exploratory_context or mutating parent_prefix on verified Turn 1 revokes production coverage."""
+    orig_prepare = todo_unit_settlement.prepare_turn_semantic_unit_context
+
+    def _mutated_prepare(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        meta, req = orig_prepare(*args, **kwargs)
+        if kwargs.get("turn_key") == "tk-m2-prod-1":
+            mutated = dict(req)
+            if turn1_mutation == "drop_exploratory_context":
+                mutated["exploratory_context"] = []
+            else:
+                mutated["parent_prefix"] = {"goal_policy": "mutated verified turn1 prefix"}
+            return meta, mutated
+        return meta, req
+
+    monkeypatch.setattr(todo_unit_settlement, "prepare_turn_semantic_unit_context", _mutated_prepare)
+    monkeypatch.setattr(microbench_scenarios, "prepare_turn_semantic_unit_context", _mutated_prepare, raising=False)
+
+    head = run_m2_deterministic_arm(prepare_m2_fixture(tmp_path / f"prod_turn1_{turn1_mutation}"), arm="head")
+    assert head["behavior_constraint"].passed is False
+    assert head["behavior_constraint"].checks["production_verifier_gate_turn1_committed_fold"] is False
+    assert head["production_settlement_executed"] is False
+
+    tier0 = run_tier0_differential(scenarios=("m2_epoch_prefetch_semantic_fold",))
+    assert tier0["passed"] is False
+    m2 = tier0["scenarios"][0]
+    assert m2["source_attribution"]["production_hot_path_covered"] is False
+    assert m2["head"]["behavior_constraint"]["passed"] is False
+    assert m2["head"]["behavior_constraint"]["checks"]["production_verifier_gate_turn1_committed_fold"] is False

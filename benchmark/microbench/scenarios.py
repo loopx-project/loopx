@@ -1115,6 +1115,7 @@ def run_m2_deterministic_arm(
         "session": {"action": "start_new", "context_epoch": prod_epoch, "cwd": str(fixture.root)},
     }
     prod_todo1_item: dict[str, Any] = {"todo_id": prod_todo_1, "step": 1, "output": prod_bloat_suffix}
+    expected_prod_turn1_items = [copy.deepcopy(prod_todo1_item)]
     prod_opts_t1: dict[str, Any] = {
         "host": "dsh",
         "semantic_unit_fold": {
@@ -1132,7 +1133,7 @@ def run_m2_deterministic_arm(
         plan=prod_plan,
         request={
             "parent_prefix": copy.deepcopy(prod_shared_prefix),
-            "exploratory_context": [prod_todo1_item],
+            "exploratory_context": [copy.deepcopy(prod_todo1_item)],
         },
         journal_path=prod_journal_path,
         goal_id=prod_goal_id,
@@ -1309,8 +1310,17 @@ def run_m2_deterministic_arm(
             _semantic_unit_hook.run_bounded_prefetch_subprocess = orig_hook_run_prefetch
             _epoch_prefetch.run_bounded_prefetch_subprocess = orig_epoch_run_prefetch
 
+    prod_prep1_prefix_ok = (
+        isinstance(prep1_req, Mapping)
+        and isinstance(prep1_req.get("parent_prefix"), Mapping)
+        and json.dumps(prep1_req.get("parent_prefix"), sort_keys=True, ensure_ascii=False)
+        == expected_parent_prefix_canonical
+    )
     prod_turn1_ok = bool(
         prep1_meta is not None
+        and isinstance(prep1_req, Mapping)
+        and prod_prep1_prefix_ok
+        and prep1_req.get("exploratory_context") == expected_prod_turn1_items
         and isinstance(prod_settled, Mapping)
         and prod_settled.get("operator") == "FoldToReceipt"
         and prod_settled.get("preserves_prefix_kv") is True
